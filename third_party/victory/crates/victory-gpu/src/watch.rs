@@ -54,6 +54,7 @@ pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
     })
 }
 
+mod fault_predict;
 mod guard4k;
 
 /// (feedcard, #88) `VICTORY_GUARD_4K_JOIN`, for the flush profile's line.
@@ -807,6 +808,7 @@ fn port6_count(what: usize, n: u64) {
 /// Renderer port #6's line of the frame lines, per frame.
 pub(crate) fn port_guard_line(frames: f64) {
     guard4k::line(frames);
+    fault_predict::line(frames);
     if frames <= 0.0 {
         return;
     }
