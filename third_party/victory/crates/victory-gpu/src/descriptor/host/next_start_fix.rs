@@ -161,7 +161,7 @@ impl Spans {
                 .copied()
         };
         let Some(outer) = outer else {
-            return (inner.map(|(&(at, _), _)| at).next(), 0);
+            return (self.next_start(start, end), 0);
         };
         let mut aged = 0;
         for (span, _) in inner {
