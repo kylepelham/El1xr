@@ -769,6 +769,7 @@ impl State {
         self.fresh_tables.clear();
         self.recording = 0;
         crate::readable_once::forget();
+        crate::resource::host_side_fast::forget();
         self.ready_tables.clear();
         self.seen_tables.clear();
         self.root_srv_slots.clear();
@@ -1434,6 +1435,7 @@ impl State {
         cbv_slab.clear();
         *recording = 0;
         crate::readable_once::forget();
+        crate::resource::host_side_fast::forget();
         ready_tables.clear();
         if ready_tables.capacity() > 4096 {
             ready_tables.shrink_to(1024);
@@ -5279,6 +5281,7 @@ impl State {
             let mut cbv_copied_unshadowed = 0u64;
             let mut null_run_start = 0u32;
             let mut null_run_len = 0u32;
+            let _keep_scope = crate::descriptor::host::keep_per_list::Scope::new(list);
             let mut plain = ready_tables_on() && !group.has_uav;
             let mut deferred = false;
             textures.clear();
@@ -6855,39 +6858,43 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             // One lookup of the host copy (and twin) for the upload, the
             // twin and the state: each lookup takes the texture's lock, and
             // the copy's flags are kept, not asked of the driver.
-            let Some((copy, twin)) = crate::resource::host_side(*resource as This) else {
-                return;
-            };
-            if !aliased && copy.title_written() {
-                // Of a texture the title placed, the mips the view shows.
-                let first = match (&placed, view) {
-                    (Some(_), View::Shader(_, Some(desc))) => crate::resource::first_mip(desc),
-                    _ => 0,
+            // One lookup of the host copy and twin, lent (`VICTORY_HOST_SIDE_FAST`: without the
+            // texture's lock when unchanged since this thread last read them).
+            let lent = crate::resource::with_host_side(*resource as This, |copy, twin| {
+                if !aliased && copy.title_written() {
+                    // Of a texture the title placed, the mips the view shows.
+                    let first = match (&placed, view) {
+                        (Some(_), View::Shader(_, Some(desc))) => crate::resource::first_mip(desc),
+                        _ => 0,
+                    };
+                    crate::texture::upload_from(list, *resource as This, &copy.texture, first);
+                }
+                // A depth texture shaders also write: what they wrote, first.
+                if let Some(twin) = twin {
+                    list.twin_use_held(copy, twin, false, false);
+                }
+                // The depth target the draw only tests is read in both ways at
+                // once: both read states, which its preparation asks for too.
+                let (tested, _) = TESTED_DEPTH.get();
+                let state = if tested != 0 && tested == *resource {
+                    TESTED_DEPTH.set((tested, true));
+                    DEPTH_READ | SHADER_RESOURCE
+                } else {
+                    SHADER_RESOURCE
                 };
-                crate::texture::upload_from(list, *resource as This, &copy.texture, first);
-            }
-            // A depth texture shaders also write: what they wrote, first.
-            if let Some(twin) = &twin {
-                list.twin_use_held(&copy, twin, false, false);
-            }
-            // The depth target the draw only tests is read in both ways at
-            // once: both read states, which its preparation asks for too.
-            let (tested, _) = TESTED_DEPTH.get();
-            let state = if tested != 0 && tested == *resource {
-                TESTED_DEPTH.set((tested, true));
-                DEPTH_READ | SHADER_RESOURCE
-            } else {
-                SHADER_RESOURCE
-            };
-            crate::list::ensure_held_state(list, &copy, state);
-            if let Some(marks) = marks
-                && placed.is_none()
-                && !aliased
-                && twin.is_none()
-                && state == SHADER_RESOURCE
-                && (!copy.title_written() || crate::resource::staged_first(*resource as This) == 0)
-            {
-                crate::readable_once::made_ready(list, *resource, marks);
+                crate::list::ensure_held_state(list, copy, state);
+                if let Some(marks) = marks
+                    && placed.is_none()
+                    && !aliased
+                    && twin.is_none()
+                    && state == SHADER_RESOURCE
+                    && (!copy.title_written() || crate::resource::staged_first(*resource as This) == 0)
+                {
+                    crate::readable_once::made_ready(list, *resource, marks);
+                }
+            });
+            if lent.is_none() {
+                return;
             }
             #[cfg(feature = "diagnostics")]
             if let Some(t) = crate::resource::host_resource(*resource as This) {

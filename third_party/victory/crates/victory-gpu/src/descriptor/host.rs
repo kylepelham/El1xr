@@ -44,6 +44,7 @@ mod view_addresses;
 pub(crate) mod buffer_ranges;
 pub(crate) mod view_cache;
 pub(crate) mod fast_alloc;
+pub(crate) mod keep_per_list;
 pub(crate) mod view_memo;
 pub(crate) use list_views::on as list_views;
 
@@ -3667,6 +3668,12 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
+        if index >= self.count
+            && let Some(r) = &resource
+            && keep_per_list::hold(r)
+        {
+            return;
+        }
         if let Some(slot) = self.kept.get(index as usize) {
             let old = {
                 let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -3692,6 +3699,9 @@ impl HostHeap {
     /// Slot `index` now views `resource`, avoiding a COM clone and retire when
     /// the slot already holds the exact same resource pointer.
     pub(crate) fn keep_ref(&self, index: u32, resource: &ID3D12Resource) {
+        if index >= self.count && keep_per_list::hold(resource) {
+            return;
+        }
         if let Some(slot) = self.kept.get(index as usize) {
             let old = {
                 let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
