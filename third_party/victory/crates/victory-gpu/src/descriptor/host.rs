@@ -4181,7 +4181,8 @@ impl HostHeap {
                     && self
                         .kept
                         .get(index as usize)
-                        .is_some_and(|k| k.lock().unwrap_or_else(|e| e.into_inner()).is_some());
+                        .is_some_and(|k| k.lock().unwrap_or_else(|e| e.into_inner()).is_some())
+                    && !keep_shown::char_refuses(index, &old, &view);
                 if same || other {
                     if same { &KEPT_VIEWS } else { &KEPT_OTHER_VIEWS }
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
