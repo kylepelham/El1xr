@@ -57,8 +57,10 @@ use windows::Win32::Graphics::Direct3D12::*;
 use crate::host::host;
 
 pub(crate) mod ahead;
+pub(crate) mod batch_send;
 #[cfg(test)]
 mod bench;
+pub(crate) mod join;
 pub(crate) mod serial;
 
 /// The card's tile: 64 KiB.
@@ -635,6 +637,28 @@ impl Tiled {
         texture: &ID3D12Resource,
         levels: u32,
     ) -> u32 {
+        let on_host_queue = host().is_some_and(|h| h.queue() == queue);
+        self.map_locked_opts(
+            given,
+            queue,
+            device,
+            texture,
+            levels,
+            join::on(),
+            batch_send::on() && on_host_queue,
+        )
+    }
+
+    fn map_locked_opts(
+        &self,
+        given: &mut Given,
+        queue: &ID3D12CommandQueue,
+        device: &ID3D12Device,
+        texture: &ID3D12Resource,
+        levels: u32,
+        join_on: bool,
+        send_batched: bool,
+    ) -> u32 {
         let now = |level: u32| level < 32 && levels & (1 << level) != 0;
         let first_packed = self.standard.len() as u32;
         // (subresource, tiles, the level if it has tiles of its own) to map now.
@@ -668,23 +692,26 @@ impl Tiled {
             }
         }
 
-        let mut batches: std::collections::BTreeMap<usize, HeapBatch> = std::collections::BTreeMap::new();
-        for (subresource, tiles, level) in wanted {
+        let new_batch = |heap: ID3D12Heap, index: usize| HeapBatch {
+            heap,
+            index,
+            coords: Vec::new(),
+            sizes: Vec::new(),
+            flags: Vec::new(),
+            starts: Vec::new(),
+            counts: Vec::new(),
+            levels: Vec::new(),
+            runs: Vec::new(),
+            total_tiles: 0,
+        };
+        let push_single = |batches: &mut std::collections::BTreeMap<usize, HeapBatch>,
+                           subresource: u32,
+                           tiles: u32,
+                           level: Option<usize>| {
             let Some((heap, index, runs)) = take(device, tiles) else {
-                continue;
+                return;
             };
-            let batch = batches.entry(index).or_insert_with(|| HeapBatch {
-                heap,
-                index,
-                coords: Vec::new(),
-                sizes: Vec::new(),
-                flags: Vec::new(),
-                starts: Vec::new(),
-                counts: Vec::new(),
-                levels: Vec::new(),
-                runs: Vec::new(),
-                total_tiles: 0,
-            });
+            let batch = batches.entry(index).or_insert_with(|| new_batch(heap, index));
             // Transfer run ownership immediately so any unwind returns uncommitted tiles cleanly.
             batch.runs.extend_from_slice(&runs);
             batch.coords.push(D3D12_TILED_RESOURCE_COORDINATE {
@@ -697,21 +724,126 @@ impl Tiled {
                 NumTiles: tiles,
                 ..Default::default()
             });
-            batch.flags.resize(batch.flags.len() + runs.len(), D3D12_TILE_RANGE_FLAG_NONE);
-            batch.starts.extend(runs.iter().map(|run| run.0));
-            batch.counts.extend(runs.iter().map(|run| run.1));
+            if join_on {
+                join::push_runs(&mut batch.flags, &mut batch.starts, &mut batch.counts, &runs);
+            } else {
+                batch.flags.resize(batch.flags.len() + runs.len(), D3D12_TILE_RANGE_FLAG_NONE);
+                batch.starts.extend(runs.iter().map(|run| run.0));
+                batch.counts.extend(runs.iter().map(|run| run.1));
+            }
             batch.levels.push(level);
             batch.total_tiles += tiles;
+        };
+
+        let mut batches: std::collections::BTreeMap<usize, HeapBatch> = std::collections::BTreeMap::new();
+        let mut takes_saved = 0usize;
+        if join_on {
+            for group in join::group(&wanted, HEAP_TILES, false) {
+                if let Some((heap, index, runs)) = take(device, group.total_tiles) {
+                    let batch = batches.entry(index).or_insert_with(|| new_batch(heap, index));
+                    batch.runs.extend_from_slice(&runs);
+                    for region in &group.regions {
+                        batch.coords.push(D3D12_TILED_RESOURCE_COORDINATE {
+                            X: 0,
+                            Y: 0,
+                            Z: 0,
+                            Subresource: region.start_subresource,
+                        });
+                        batch.sizes.push(D3D12_TILE_REGION_SIZE {
+                            NumTiles: region.num_tiles,
+                            ..Default::default()
+                        });
+                    }
+                    join::push_runs(&mut batch.flags, &mut batch.starts, &mut batch.counts, &runs);
+                    for &(_, _, level) in &group.items {
+                        batch.levels.push(level);
+                    }
+                    batch.total_tiles += group.total_tiles;
+                    takes_saved += group.items.len().saturating_sub(1);
+                } else {
+                    for (subresource, tiles, level) in group.items {
+                        push_single(&mut batches, subresource, tiles, level);
+                    }
+                }
+            }
+            if !batches.is_empty() {
+                let items: usize = batches.values().map(|b| b.levels.len()).sum();
+                let regions: usize = batches.values().map(|b| b.coords.len()).sum();
+                let ranges: usize = batches.values().map(|b| b.starts.len()).sum();
+                join::counted(items, regions, ranges, takes_saved);
+            }
+        } else {
+            for (subresource, tiles, level) in wanted {
+                push_single(&mut batches, subresource, tiles, level);
+            }
+        }
+        if batches.is_empty() {
+            return 0;
+        }
+        let commit = |given: &mut Given, batch: &mut HeapBatch| -> u32 {
+            given.runs.reserve(batch.runs.len());
+            let mut mapped = 0u32;
+            let mapped_levels = batch.levels.len() as u64;
+            for level in batch.levels.drain(..) {
+                match level {
+                    Some(level) => {
+                        given.levels[level] = true;
+                        mapped |= 1 << level;
+                    }
+                    None => {
+                        given.packed = true;
+                        mapped |= self.with_level(first_packed);
+                    }
+                }
+            }
+            let index = batch.index;
+            for (start, count) in batch.runs.drain(..) {
+                given.runs.push((index, start, count));
+            }
+            STATS[2].fetch_add(u64::from(batch.total_tiles) * TILE, Ordering::Relaxed);
+            STATS[5].fetch_add(mapped_levels, Ordering::Relaxed);
+            mapped
+        };
+        if send_batched {
+            let enqueue_began = std::time::Instant::now();
+            let is_ahead = ahead::is_ahead();
+            let mut ops = Vec::with_capacity(batches.len());
+            for batch in batches.values_mut() {
+                ops.push(batch_send::Op {
+                    queue: queue.clone(),
+                    texture: texture.clone(),
+                    heap: batch.heap.clone(),
+                    coords: std::mem::take(&mut batch.coords),
+                    sizes: std::mem::take(&mut batch.sizes),
+                    flags: std::mem::take(&mut batch.flags),
+                    starts: std::mem::take(&mut batch.starts),
+                    counts: std::mem::take(&mut batch.counts),
+                    ahead: is_ahead,
+                });
+            }
+            match crate::host::send_thread::hand_over_tiles(ops) {
+                Ok(()) => {
+                    batch_send::enqueued(enqueue_began);
+                }
+                Err(ops) => {
+                    let began = std::time::Instant::now();
+                    crate::host::send_thread::wait_idle();
+                    ahead::waited(began);
+                    batch_send::run_batch(&ops);
+                }
+            }
+            let mut mapped = 0u32;
+            for (_, mut batch) in batches {
+                mapped |= commit(given, &mut batch);
+            }
+            return mapped;
         }
         // After the lists handed to the thread that sends (`VICTORY_SEND_THREAD`).
-        if !batches.is_empty() {
-            let began = std::time::Instant::now();
-            crate::host::send_thread::wait_idle();
-            ahead::waited(began);
-        }
+        let began = std::time::Instant::now();
+        crate::host::send_thread::wait_idle();
+        ahead::waited(began);
         let mut mapped = 0u32;
         for (_, mut batch) in batches {
-            given.runs.reserve(batch.runs.len());
             let began = serial::call(serial::on(), || {
                 let began = std::time::Instant::now();
                 // SAFETY: a live reserved texture and a live heap of ours;
@@ -738,25 +870,7 @@ impl Tiled {
             STATS[6].fetch_add(1, Ordering::Relaxed);
             STATS[7].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
             ahead::mapped(began);
-            let mapped_levels = batch.levels.len() as u64;
-            for level in batch.levels.drain(..) {
-                match level {
-                    Some(level) => {
-                        given.levels[level] = true;
-                        mapped |= 1 << level;
-                    }
-                    None => {
-                        given.packed = true;
-                        mapped |= self.with_level(first_packed);
-                    }
-                }
-            }
-            let index = batch.index;
-            for (start, count) in batch.runs.drain(..) {
-                given.runs.push((index, start, count));
-            }
-            STATS[2].fetch_add(u64::from(batch.total_tiles) * TILE, Ordering::Relaxed);
-            STATS[5].fetch_add(mapped_levels, Ordering::Relaxed);
+            mapped |= commit(given, &mut batch);
         }
         mapped
     }
@@ -901,6 +1015,8 @@ pub(crate) fn status() {
     );
     ahead::line();
     serial::line();
+    batch_send::line();
+    join::line();
 }
 
 /// On the card, without the title: what levels on demand relies on, with
@@ -1656,6 +1772,83 @@ void look() {
         assert_eq!(other_tiles.given_bytes(), 0, "without room nothing is given ahead");
     }
 
+    /// (ix, worldstream `VICTORY_TILES_JOIN`) Joining consecutive standard mip
+    /// levels and coalescing heap tile ranges passes the D3D12 debug layer
+    /// without errors and reads back every mapped level (including packed mips
+    /// and non-contiguous gaps) byte-for-byte.
+    fn levels_joined(rig: &mut Rig) {
+        rig.step = "step 9, joined tile regions and heap ranges (VICTORY_TILES_JOIN)";
+        for format in [DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_BC3_UNORM] {
+            let desc = Rig::desc(format, SIDE, LEVELS, true);
+            let (texture, tiled) = rig.reserved(&desc);
+            let layout = rig.footprints(&desc);
+            let upload = rig.filled(&layout, |level| level as u8 + 11);
+            // Map a contiguous tail (levels 2..end, including packed mips) with join=true.
+            let held = from_level(2);
+            {
+                let mut given = tiled.given.lock().unwrap();
+                let mapped = tiled.map_locked_opts(&mut given, &rig.queue, &rig.device, &texture, held, true, false);
+                assert!(mapped != 0);
+                tiled.shown_locked(&given, held);
+            }
+            rig.check("joined tail mapped");
+            let read = rig.round_trip(&texture, &layout, Some(&upload));
+            for (level, bytes) in read.iter().enumerate() {
+                let want = if tiled.has_tiles(level as u32) { level as u8 + 11 } else { 0 };
+                assert!(all(bytes, want), "joined tail format {}: level {level} reads {bytes:?}, wanted {want}", format.0);
+            }
+            // Now map level 0 (gap at level 1) then level 1 with join=true.
+            for extra in [1u32 << 0, 1u32 << 1] {
+                let mut given = tiled.given.lock().unwrap();
+                let mapped = tiled.map_locked_opts(&mut given, &rig.queue, &rig.device, &texture, extra, true, false);
+                assert_eq!(mapped, extra);
+                tiled.shown_locked(&given, tiled.every_level());
+            }
+            rig.check("joined remaining levels mapped");
+            let read = rig.round_trip(&texture, &layout, Some(&upload));
+            for (level, bytes) in read.iter().enumerate() {
+                assert!(all(bytes, level as u8 + 11), "joined whole format {}: level {level} reads {bytes:?}", format.0);
+            }
+            assert!(tiled.whole());
+        }
+    }
+
+    /// (x, worldstream `VICTORY_TILES_BATCH_SEND`) Enqueueing tile mappings onto
+    /// `victory-send` completes in FIFO order before any subsequent list that
+    /// uploads/reads the texture (after `send_thread::wait_idle()`), with zero
+    /// D3D12 debug layer errors and byte-for-byte readback across every level.
+    fn levels_batched_on_send_thread(rig: &mut Rig) {
+        rig.step = "step 10, tile mappings queued onto victory-send (VICTORY_TILES_BATCH_SEND)";
+        let desc = Rig::desc(DXGI_FORMAT_BC7_UNORM, SIDE, LEVELS, true);
+        let (texture, tiled) = rig.reserved(&desc);
+        let layout = rig.footprints(&desc);
+        let upload = rig.filled(&layout, |level| level as u8 + 33);
+        let held = from_level(1);
+        let calls_before = STATS[6].load(Ordering::Relaxed);
+        {
+            let mut given = tiled.given.lock().unwrap();
+            let mapped = ahead::on_ahead(|| {
+                tiled.map_locked_opts(&mut given, &rig.queue, &rig.device, &texture, held, true, true)
+            });
+            given.fresh |= mapped;
+            assert!(mapped != 0);
+        }
+        // As `Host::submit` does before executing lists (or FIFO inside victory-send):
+        crate::host::send_thread::wait_idle();
+        rig.check("batched tile mapping drained on victory-send");
+        assert!(STATS[6].load(Ordering::Relaxed) > calls_before, "mapping ran on victory-send");
+        // Upload claim sees tiles already mapped (no new UpdateTileMappings call).
+        let calls_after = STATS[6].load(Ordering::Relaxed);
+        let (changed, waiting) = tiled.uploaded_on(&rig.queue, &rig.device, &texture, held, true);
+        assert_eq!(STATS[6].load(Ordering::Relaxed), calls_after, "no submission mapping call needed");
+        assert!(changed && !waiting);
+        let read = rig.round_trip(&texture, &layout, Some(&upload));
+        for (level, bytes) in read.iter().enumerate() {
+            let want = if tiled.has_tiles(level as u32) { level as u8 + 33 } else { 0 };
+            assert!(all(bytes, want), "batch_send: level {level} reads {bytes:?}, wanted {want}");
+        }
+    }
+
     /// On the software adapter unless `VICTORY_TILES_TEST_CARD=1`.
     #[test]
     #[ignore = "on the card: run it by name with --ignored --nocapture"]
@@ -1673,6 +1866,8 @@ void look() {
         a_full_card_keeps_new_levels_waiting(&mut rig);
         a_claim_given_up_is_made_again(&mut rig);
         levels_given_ahead(&mut rig);
+        levels_joined(&mut rig);
+        levels_batched_on_send_thread(&mut rig);
         for (min_lod, expected) in [(0.0, [32, 0]), (3.0, [64, 64])] {
             let Some(read) = sample_resident_views(&mut rig, min_lod) else {
                 eprintln!("the view test's shader or objects could not be made; that part was skipped");

@@ -40,8 +40,8 @@ impl Fake {
 }
 
 impl Work for Fake {
-    fn fence(&self) -> u64 {
-        self.fence
+    fn fence(&self) -> Option<u64> {
+        Some(self.fence)
     }
 
     fn run(&mut self) -> Result<(), String> {
@@ -360,4 +360,103 @@ fn a_card_list_recorded_on_the_thread_writes_the_same_bytes() {
         // SAFETY: a plain query.
         assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
     }
+}
+
+/// A non-submission item (like a tile mapping batch) has no fence and does not
+/// disturb submission fence ordering or submission job counts, while staying in
+/// strict FIFO order with submissions.
+struct NonFence {
+    tag: String,
+    queue: Arc<Mutex<Vec<String>>>,
+    /// Runs only once this is set.
+    gate: Arc<std::sync::atomic::AtomicBool>,
+}
+
+enum Mixed {
+    Sub(Fake),
+    Other(NonFence),
+}
+
+impl Work for Mixed {
+    fn fence(&self) -> Option<u64> {
+        match self {
+            Mixed::Sub(f) => f.fence(),
+            Mixed::Other(_) => None,
+        }
+    }
+
+    fn is_job(&self) -> bool {
+        matches!(self, Mixed::Sub(_))
+    }
+
+    fn run(&mut self) -> Result<(), String> {
+        match self {
+            Mixed::Sub(f) => f.run(),
+            Mixed::Other(o) => {
+                while !o.gate.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+                o.queue.lock().unwrap().push(o.tag.clone());
+                Ok(())
+            }
+        }
+    }
+
+    fn rescue(&mut self) {
+        if let Mixed::Sub(f) = self {
+            f.rescue();
+        }
+    }
+
+    fn failed(what: &str) {
+        Fake::failed(what);
+    }
+}
+
+#[test]
+fn non_fence_items_stay_in_fifo_order_without_disorder_or_wait_starvation() {
+    use std::sync::atomic::AtomicBool;
+    let s: &'static Sender<Mixed> = Box::leak(Box::new(Sender::new("victory-send-mixed")));
+    let q = queue();
+    let gate_a = Arc::new(AtomicBool::new(false));
+    let gate_late = Arc::new(AtomicBool::new(false));
+    s.hand_over(Mixed::Sub(Fake::new(1, &q))).ok().unwrap();
+    s.hand_over(Mixed::Other(NonFence {
+        tag: "tiles A".to_string(),
+        queue: q.clone(),
+        gate: gate_a.clone(),
+    }))
+    .ok()
+    .unwrap();
+    s.hand_over(Mixed::Sub(Fake::new(2, &q))).ok().unwrap();
+    // Once the main thread waits, another item is handed over that cannot run
+    // until the wait has returned: a wait for what was handed before it ends.
+    let (q_bg, gate_a_bg, gate_late_bg) = (q.clone(), gate_a.clone(), gate_late.clone());
+    let pusher = std::thread::spawn(move || {
+        while s.state.lock().unwrap().waiters == 0 {
+            std::thread::yield_now();
+        }
+        s.hand_over(Mixed::Other(NonFence {
+            tag: "tiles late".to_string(),
+            queue: q_bg,
+            gate: gate_late_bg,
+        }))
+        .ok()
+        .unwrap();
+        gate_a_bg.store(true, Ordering::Release);
+    });
+    s.wait_until(true);
+    let prefix = q.lock().unwrap().clone();
+    assert_eq!(prefix, ["lists 1", "signal 1", "tiles A", "lists 2", "signal 2"]);
+    gate_late.store(true, Ordering::Release);
+    pusher.join().unwrap();
+    s.wait_until(false);
+    let all = q.lock().unwrap().clone();
+    assert_eq!(
+        all,
+        ["lists 1", "signal 1", "tiles A", "lists 2", "signal 2", "tiles late"]
+    );
+    let st = s.take_stats();
+    assert_eq!(st[JOBS], 2, "only submissions count as jobs");
+    assert_eq!(st[DISORDER], 0);
 }
