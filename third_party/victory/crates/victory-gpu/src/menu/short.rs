@@ -128,6 +128,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_LDS_PRIVATE", "Wave64 compute with per-lane LDS runs in waves of 32, no barriers."),
     ("VICTORY_LDS_UNIFORM_STRICT", "Stricter check before treating a shared-memory read as wave-uniform."),
     ("VICTORY_LIMIT_EXITS", "Plain-jump compute loops test their limit at their exits."),
+    ("VICTORY_LIVE_RESOLUTION", "Resolution, upscaler and quality change in game, without a restart."),
     ("VICTORY_LOG", "Log filter, such as info or debug."),
     ("VICTORY_LOOPS_WAVE", "Translates wave64 compute loops so each host wave branches together."),
     ("VICTORY_LOOP_CAP_WATCH", "Logs which translated programs stop loops at the iteration limit."),
