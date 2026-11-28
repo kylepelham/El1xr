@@ -8,6 +8,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_ALIAS_PINS", "Keeps alias copy sources alive, fixing random or specked surfaces."),
     ("VICTORY_ALIAS_RUNS", "Maps a run of alias pages with one view instead of one per page."),
     ("VICTORY_ALIAS_SKIP", "Skips alias copies whose source and target are unchanged since last copy."),
+    ("VICTORY_ALIAS_STALE_SKIP", "Fills light views from a newer writer when their target sits idle."),
     ("VICTORY_ALLOC", "Memory allocator: system uses the process heap instead of mimalloc."),
     ("VICTORY_AMBIENT_SPECULAR_ALPHA", "Glass and foam use the ambient estimate too (0: keep the game's sky)."),
     ("VICTORY_ASK_ASIDE", "Asks which memory the title wrote on a thread of its own, beside the walk."),
