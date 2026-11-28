@@ -49,6 +49,8 @@ mod descriptor_data;
 pub(super) mod heap_address;
 #[path = "buffer_address.rs"]
 pub(super) mod buffer_address;
+#[path = "typed_address.rs"]
+pub(super) mod typed_address;
 #[path = "mask_elsewhere.rs"]
 pub(super) mod mask_elsewhere;
 
@@ -6349,7 +6351,7 @@ impl<'a> Lower<'a> {
     // some values; correct it with an integer check if a title compares
     // converted values exactly.
     fn format_load(&mut self, h: V, off: V, format: u8, channels: u32) -> Result<Vec<V>, Why> {
-        let (bits, numeric) = buffer_format(format).ok_or("a buffer format")?;
+        let (bits, _) = buffer_format(format).ok_or("a buffer format")?;
         let c = self.cur;
         let total: u32 = bits.iter().sum();
         let (u, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
@@ -6381,6 +6383,14 @@ impl<'a> Lower<'a> {
         } else {
             load(self, off, total / 32)
         };
+        self.format_fields(&words, format, channels)
+    }
+
+    /// The channels of an element of GFX10 buffer format `format` from its dwords `words`
+    /// (one shifted down to the element for a format below a dword), as [`Self::format_load`].
+    fn format_fields(&mut self, words: &[V], format: u8, channels: u32) -> Result<Vec<V>, Why> {
+        let (bits, numeric) = buffer_format(format).ok_or("a buffer format")?;
+        let c = self.cur;
         let float = |l: &mut Self, f: V| l.as_int(f);
         let mut out = Vec::new();
         let mut at = 0;

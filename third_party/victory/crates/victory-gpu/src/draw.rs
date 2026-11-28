@@ -942,7 +942,7 @@ fn heap_buffer_look(
 ) -> crate::heap_pass_split::Look<(std::sync::Arc<crate::shadow::Shadow>, u32)> {
     use crate::heap_pass_split::Look;
     let made = resolved.is_some();
-    let stride = crate::descriptor::host::view_stride(view).unwrap_or(0);
+    let stride = crate::descriptor::host::buffer_ranges::range_stride(view);
     match resolved.or_else(|| crate::descriptor::host::buffer_copy(view)) {
         Some((copy, address, len)) => Look::Keep {
             copy: (copy, stride),
