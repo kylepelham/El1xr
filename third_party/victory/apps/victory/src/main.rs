@@ -7,6 +7,7 @@ mod census;
 mod inspect;
 #[cfg(windows)]
 mod live_hooks;
+mod live_res;
 mod run;
 mod shader;
 mod translate;

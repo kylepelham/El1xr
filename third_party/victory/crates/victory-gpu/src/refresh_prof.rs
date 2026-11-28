@@ -57,9 +57,12 @@ pub(crate) enum P {
     WritingUs,
     UnwatchedCalls,
     UnwatchedUs,
+    // (feedcard, #88) watch::subpages() time inside StaleCopyUs (VICTORY_SUBPAGES_SKIP).
+    SubpagesCalls,
+    SubpagesUs,
 }
 
-const COUNT: usize = P::UnwatchedUs as usize + 1;
+const COUNT: usize = P::SubpagesUs as usize + 1;
 
 static STATS: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
 
@@ -93,9 +96,10 @@ pub(crate) fn log(frames: f64) {
     tracing::info!(
         "host copy refreshes per frame (all threads): {:.0} calls over {:.0} MB; \
          flush prepass [views {:.0}/{:.2} ms, private {:.0}/{:.2} ms]; \
-         clean {:.0} in {:.2} ms; ask {:.0} in {:.2} ms \
+         clean {:.0} in {:.2} ms (VICTORY_CLEAN_LOCKFREE={}); ask {:.0} in {:.2} ms \
          [published {:.0}, kernel {:.0}/{:.2} ms, guard {:.0}/{:.2} ms]; \
-         stale copy {:.2} ms ({:.1} MB); pending lock {:.0}/{:.2} ms (VICTORY_PENDING_SHARED={}); \
+         stale copy {:.2} ms ({:.1} MB; subpages {:.0}/{:.2} ms, VICTORY_SUBPAGES_SKIP={}); \
+         pending lock {:.0}/{:.2} ms (VICTORY_PENDING_SHARED={}); \
          writing {:.0}/{:.2} ms; unwatched {:.0}/{:.2} ms",
         per(P::Calls),
         mb(P::Span),
@@ -105,6 +109,7 @@ pub(crate) fn log(frames: f64) {
         ms(P::PreparePrivUs),
         per(P::CleanCalls),
         ms(P::CleanUs),
+        u8::from(crate::shadow::clean_lockfree::on()),
         per(P::AskCalls),
         ms(P::AskUs),
         per(P::PublishedCalls),
@@ -114,6 +119,9 @@ pub(crate) fn log(frames: f64) {
         ms(P::GuardUs),
         ms(P::StaleCopyUs),
         mb(P::StaleBytes),
+        per(P::SubpagesCalls),
+        ms(P::SubpagesUs),
+        u8::from(crate::watch::subpages_skip::on()),
         per(P::PendingCalls),
         ms(P::PendingUs),
         u8::from(crate::shadow::pending_shared::on()),
