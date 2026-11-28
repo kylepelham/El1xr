@@ -82,6 +82,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_DSTORAGE_WORLD_BOOST", "Disk reads run at normal priority for a while after world entry."),
     ("VICTORY_EARLY_TEXTURES_MS", "Time budget per frame for early placed textures, in ms."),
     ("VICTORY_EXPOSURE_EARLY", "Makes the auto-exposure pipelines early, so the world is not black."),
+    ("VICTORY_EXPOSURE_RESET_SKIP", "Hack: camera changes keep the exposure (black photo inspect)."),
     ("VICTORY_EXPOSURE_WATCH", "Logs the exposure passes' targets and the constants they read."),
     ("VICTORY_F16_FMA_ONCE", "16-bit fused multiply-adds round once, as on the console."),
     ("VICTORY_F16_ROUND_MODE", "Rounds 16-bit float results as the console's MODE register says."),
