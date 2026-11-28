@@ -275,6 +275,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_TILE_ARGS_WATCH", "Logs the indirect records skin lighting draws ran with, per draw."),
     ("VICTORY_TILE_ARGS_WATCH_RESOLVE", "Adds the skin scattering resolve draws to the tile args watch."),
     ("VICTORY_TITLE_BOOST", "Keeps the priority boost on when the title asks to turn it off."),
+    ("VICTORY_TITLE_HEAP_EXTRA_MB", "A larger title graphics heap: room for DLAA at the whole 4K output."),
     ("VICTORY_TITLE_WAITS", "Logs title-thread write faults and which die title and our threads ran."),
     ("VICTORY_TRIM_IDLE_RINGS", "Trims idle upload, staging, scratch, and spare rings every 5 seconds."),
     ("VICTORY_TYPELESS_VIEW_DESC", "Fixes typeless RTV/DSV dimensions and Format=0 views on typeless copies."),
