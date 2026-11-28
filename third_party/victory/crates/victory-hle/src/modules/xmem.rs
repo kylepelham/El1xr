@@ -1818,8 +1818,10 @@ impl Drop for Call {
         WORK[5].fetch_add(1, Relaxed);
         WORK[6].fetch_add(us, Relaxed);
         CALL_SPLIT[0].fetch_max(us, Relaxed);
+        victory_gpu::hitch::remap_note(victory_gpu::hitch::remap_part::LONGEST_US, us);
         if us >= 1000 {
             CALL_SPLIT[1].fetch_add(1, Relaxed);
+            victory_gpu::hitch::remap_note(victory_gpu::hitch::remap_part::LONG_CALLS, 1);
         }
         work_line();
     }
@@ -1834,7 +1836,9 @@ static CALL_SPLIT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 fn physical_timed() -> MutexGuard<'static, Physical> {
     let asked = std::time::Instant::now();
     let held = physical();
-    CALL_SPLIT[2].fetch_add(asked.elapsed().as_micros() as u64, Ordering::Relaxed);
+    let us = asked.elapsed().as_micros() as u64;
+    CALL_SPLIT[2].fetch_add(us, Ordering::Relaxed);
+    victory_gpu::hitch::remap_note(victory_gpu::hitch::remap_part::PAGE_TABLE_US, us);
     held
 }
 
@@ -1842,7 +1846,9 @@ fn physical_timed() -> MutexGuard<'static, Physical> {
 fn told_gpu(tell: impl FnOnce()) {
     let began = std::time::Instant::now();
     tell();
-    CALL_SPLIT[4].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+    let us = began.elapsed().as_micros() as u64;
+    CALL_SPLIT[4].fetch_add(us, Ordering::Relaxed);
+    victory_gpu::hitch::remap_note(victory_gpu::hitch::remap_part::GPU_SIDE_US, us);
 }
 
 /// The remapping lock (`victory_gpu::title_memory_remapping_range`) for a
@@ -1854,7 +1860,9 @@ fn changing(physical: &Physical, base: usize, len: usize) -> victory_gpu::Remapp
     let (lo, hi) = touched(physical, base, len);
     let asked = std::time::Instant::now();
     let held = victory_gpu::title_memory_remapping_range(lo, (hi - lo).max(1));
-    CALL_SPLIT[3].fetch_add(asked.elapsed().as_micros() as u64, Ordering::Relaxed);
+    let us = asked.elapsed().as_micros() as u64;
+    CALL_SPLIT[3].fetch_add(us, Ordering::Relaxed);
+    victory_gpu::hitch::remap_note(victory_gpu::hitch::remap_part::REMAP_LOCK_US, us);
     held
 }
 

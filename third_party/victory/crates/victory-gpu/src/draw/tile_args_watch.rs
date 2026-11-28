@@ -1,6 +1,6 @@
 //! `VICTORY_TILE_ARGS_WATCH` (`crate::tile_args_watch`): the first indirect record each skin
-//! lighting draw reads, copied on the card right before its `ExecuteIndirect`, and what the draw
-//! is bound with.
+//! lighting draw (and, with `VICTORY_TILE_ARGS_WATCH_RESOLVE=1`, each resolve draw) reads,
+//! copied on the card right before its `ExecuteIndirect`, and what the draw is bound with.
 
 use super::*;
 use std::sync::Arc;
@@ -38,7 +38,17 @@ impl State {
     ) {
         const DRAW: u32 = 0;
         const INDEXED: u32 = 1;
-        if !matches!(kind, DRAW | INDEXED) || !p.stages.iter().any(|s| s.shader.skin()) {
+        if !matches!(kind, DRAW | INDEXED) {
+            return;
+        }
+        let pass = if p.stages.iter().any(|s| s.shader.skin()) {
+            Some(crate::skin_watch::LIGHTING)
+        } else if crate::tile_args_watch::RESOLVE.get_bool() {
+            self.skin_watch_kind(false)
+        } else {
+            None
+        };
+        if !crate::tile_args_watch::watched(pass) {
             return;
         }
         let frame = crate::frame::current();
@@ -99,6 +109,11 @@ impl State {
             }
         }
         let id = list.ops.id();
+        let mut rest = self.tile_args_rest(list, args, arguments, bytes, p, frame);
+        if pass == Some(crate::skin_watch::RESOLVE) {
+            rest.push(' ');
+            rest.push_str(&crate::tile_args_watch::sss_tiles_at(id, frame));
+        }
         let draw = crate::tile_args_watch::Draw {
             frame,
             list: id,
@@ -113,7 +128,7 @@ impl State {
             max,
             at: arguments,
             cpu,
-            rest: self.tile_args_rest(list, args, arguments, bytes, p, frame),
+            rest,
         };
         let counted = count.is_some();
         list.defer_after(move || {
@@ -176,8 +191,8 @@ impl State {
         )
     }
 
-    /// After a dispatch that ran: noted when it is `CS_GenerateMaterialMasks` or
-    /// `CS_SetMaterialTileIndirectArgs`.
+    /// After a dispatch that ran: noted when it is `CS_GenerateMaterialMasks`,
+    /// `CS_SetMaterialTileIndirectArgs` or `CS_SSSTileClassification`.
     pub(super) fn tile_args_producer(&self, list: &HostList) {
         if let Some(kind) = self.skin_watch_kind(true) {
             crate::tile_args_watch::producer(kind, list.ops.id());

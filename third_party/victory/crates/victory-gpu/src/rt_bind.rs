@@ -276,20 +276,22 @@ fn auto(
     COUNTS[4][row as usize].fetch_add(1, Ordering::Relaxed);
     summary();
     let bound = auto_bound(b.per_wave, titles, matched);
-    log_auto(b.per_wave, titles, matched, bound.is_some());
+    log_auto(b.hash, b.per_wave, titles, matched, bound.is_some());
     bound
 }
 
 /// The first few distinct candidate sets of automatically spliced programs, logged.
-fn log_auto(per_wave: bool, titles: [Option<u64>; 2], host: [u64; 2], bound: bool) {
-    static SEEN: Mutex<Vec<[Option<u64>; 2]>> = Mutex::new(Vec::new());
+fn log_auto(kind: &str, per_wave: bool, titles: [Option<u64>; 2], host: [u64; 2], bound: bool) {
+    static SEEN: Mutex<Vec<(String, [Option<u64>; 2])>> = Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    if seen.len() >= 16 || seen.contains(&titles) {
+    let key = (kind.to_owned(), titles);
+    if seen.len() >= 16 || seen.contains(&key) {
         return;
     }
-    seen.push(titles);
+    seen.push(key);
     let at = |k: usize| titles[k].map_or("none".to_owned(), |a| format!("{a:#x} host={}", host[k] != 0));
     tracing::info!(
+        kind,
         per_wave,
         first = %at(0),
         second = %at(1),
