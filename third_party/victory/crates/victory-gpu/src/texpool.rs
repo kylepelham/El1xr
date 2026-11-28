@@ -37,7 +37,9 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 mod buffers;
 mod fence_rest;
 mod maker;
+mod pool_trim;
 mod reuse;
+pub(crate) use pool_trim::{Frag, Trimmed};
 #[cfg(test)]
 mod unmap_costs;
 #[cfg(test)]
@@ -141,7 +143,7 @@ impl Ripe {
     };
 
     fn now() -> Ripe {
-        Ripe::ahead(crate::poolslack::spares(SPARES.load(Ordering::Relaxed)))
+        Ripe::ahead(crate::heap_trim::cap(0, crate::poolslack::spares(SPARES.load(Ordering::Relaxed))))
     }
 
     /// Now, with at most `most` blocks made ahead.
@@ -244,6 +246,11 @@ struct Block<B> {
     used_to: u64,
     /// The submissions begun when it was made ([`Ripe`]).
     made: u64,
+    /// (El1xr) When a trim first saw it empty (ms; 0: not empty), since when it drains (ms;
+    /// 0: not) and until when it is not drained again (`pool_trim`).
+    empty_since: u64,
+    drain: u64,
+    pinned_until: u64,
 }
 
 struct Pool<B> {
@@ -418,6 +425,7 @@ impl<B: Clone> Pool<B> {
         let fresh = self.only_unused();
         for (i, block) in self.blocks.iter_mut().enumerate() {
             if let Some(block) = block
+                && block.drain == 0
                 && ripe.is(block)
                 && let Some(start) = block.free.take(len, align, if fresh { block.used_to } else { 0 })
             {
@@ -430,7 +438,7 @@ impl<B: Clone> Pool<B> {
                 self.blocks.iter().enumerate().filter_map(|(i, b)| Some((b.as_ref()?.made, i))).collect();
             unripe.sort_unstable();
             found = unripe.into_iter().find_map(|(_, i)| {
-                let least = self.least(self.blocks[i].as_ref()?);
+                let least = self.least(self.blocks[i].as_ref().filter(|b| b.drain == 0)?);
                 Some((i, self.blocks[i].as_mut()?.free.take(len, align, least)?))
             });
         }
@@ -444,6 +452,7 @@ impl<B: Clone> Pool<B> {
         let block = self.blocks[i].as_mut()?;
         let again = start < block.used_to;
         block.used_to = block.used_to.max(start + len);
+        block.empty_since = 0;
         Some((Piece { block: i, start, len }, block.memory.clone(), again))
     }
 
@@ -501,6 +510,9 @@ impl<B: Clone> Pool<B> {
             free: Ranges::new(BLOCK),
             used_to: 0,
             made,
+            empty_since: 0,
+            drain: 0,
+            pinned_until: 0,
         });
         self.alive.fetch_add(1, Ordering::Relaxed);
         i
@@ -910,6 +922,38 @@ pub(crate) fn trim_slack(keep: usize) -> [u64; 5] {
     let b = buffers::trim_slack(at, finished, keep);
     n[2..].copy_from_slice(&b);
     n
+}
+
+/// (El1xr) `VICTORY_HEAP_POOL_TRIM` (`crate::heap_trim`): every pool's rested pieces freed and
+/// its empty blocks past `reserve[pool]` let go once empty for `idle_ms` (drained ones at once);
+/// with `drain`, sparse blocks drain. Per pool, as [`blocks_alive`] names them.
+pub(crate) fn heap_pool_trim(idle_ms: u64, reserve: [usize; 5], drain: bool) -> [Trimmed; 5] {
+    let at = now();
+    let finished = crate::host::submissions_finished();
+    let mut done = [Trimmed::default(); 5];
+    let (freed, d) = {
+        let mut p = lock(&TEXTURES);
+        let spares = p.spares();
+        p.idle_trim(at, finished, spares, idle_ms, reserve[0], drain)
+    };
+    done[0] = d;
+    let_go(Which::Texture, freed);
+    let (freed, d) = {
+        let mut p = lock(&STAGING);
+        let spares = p.spares();
+        p.idle_trim(at, finished, spares, idle_ms, reserve[1], drain)
+    };
+    done[1] = d;
+    let_go(Which::Staging, freed);
+    let b = buffers::heap_pool_trim(at, finished, idle_ms, [reserve[2], reserve[3], reserve[4]], drain);
+    done[2..].copy_from_slice(&b);
+    done
+}
+
+/// (El1xr) How full every pool's blocks are, as [`blocks_alive`] names them.
+pub(crate) fn frag_census() -> [Frag; 5] {
+    let b = buffers::frag();
+    [lock(&TEXTURES).frag(), lock(&STAGING).frag(), b[0], b[1], b[2]]
 }
 
 /// (El1xr) Frees the pieces of the pools of the PC's memory (staging,

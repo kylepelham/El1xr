@@ -138,6 +138,9 @@ enum Step {
         from: String,
         before_changed: usize,
     },
+    /// The player view's Advanced entry opened the full menu, then Esc came back to it.
+    AdvancedOpen,
+    AdvancedBack,
     Closed,
     InputBack,
     /// A warning that does not stop the pass.
@@ -270,7 +273,12 @@ impl Selftest {
                 }
                 log(t, format!("opened (title input blocked={blocked}) by {by}"));
                 let want = if self.pad { Device::Pad } else { Device::Keys };
-                let hints: Vec<String> = d.menu.hints.pairs().into_iter().map(|(c, w)| format!("{c} {w}")).collect();
+                let pairs = if d.menu.player_view() {
+                    super::player::hints(d.menu.hints.device, &d.menu.hints.hotkey)
+                } else {
+                    d.menu.hints.pairs()
+                };
+                let hints: Vec<String> = pairs.into_iter().map(|(c, w)| format!("{c} {w}")).collect();
                 if d.menu.hints.device == want {
                     log(t, format!("hints for the {want:?}: {}", hints.join(", ")));
                 } else {
@@ -302,7 +310,7 @@ impl Selftest {
             }
             Step::Grab(name) => t.out.push(Out::Grab(name)),
             Step::BackOnDisplay => {
-                if d.menu.tab != Tab::DISPLAY {
+                if d.menu.tab != Tab::DISPLAY && d.menu.tab != Tab::Player(0) {
                     warn(
                         t,
                         format!(
@@ -395,6 +403,20 @@ impl Selftest {
                     let _ = d.model.set(name, &from);
                 }
             }
+            Step::AdvancedOpen => {
+                if d.menu.open && d.menu.advanced {
+                    log(t, format!("advanced settings opened from the player menu on {}", d.menu.tab.title()));
+                } else {
+                    warn(t, format!("advanced settings did not open (open={} advanced={})", d.menu.open, d.menu.advanced));
+                }
+            }
+            Step::AdvancedBack => {
+                if d.menu.open && d.menu.player_view() && d.menu.tab == Tab::Player(super::player::ADVANCED) {
+                    log(t, "back on the player menu's Advanced entry".into());
+                } else {
+                    warn(t, format!("not back on the player menu (open={} advanced={} tab={})", d.menu.open, d.menu.advanced, d.menu.tab.title()));
+                }
+            }
             Step::Note(why) => warn(t, why),
             Step::Closed => {
                 if d.menu.open {
@@ -432,6 +454,10 @@ impl Selftest {
 
     /// The rest of a pass once the menu is open: every tab, the change and its undo, the close.
     fn plan_pass(&mut self, d: &Driver, at: &str) {
+        if d.menu.player_view() {
+            self.plan_player_pass(d, at);
+            return;
+        }
         let model = &*d.model;
         let tabs = d.menu.tabs(model);
         let n = tabs.len();
@@ -496,6 +522,59 @@ impl Selftest {
             }
             Err(why) => steps.push(Step::Note(why)),
         }
+        steps.push(Step::Press(Key::Esc));
+        steps.push(Step::Closed);
+        steps.push(Step::InputBack);
+        steps.push(Step::Settle);
+        steps.push(Step::Grab(format!("menu-{at}s-closed.png")));
+        self.steps.extend(steps);
+    }
+
+    /// The player view's pass: every tab and the Advanced entry, the performance overlay changed
+    /// and put back, the full menu opened from Advanced and Esc back, then the close.
+    fn plan_player_pass(&mut self, d: &Driver, at: &str) {
+        use super::player::{self, Item};
+        let model = &*d.model;
+        let get = |n: &str| model.get(n);
+        let tabs = player::tabs();
+        let n = tabs.len();
+        let mut steps = Vec::new();
+        for (i, &tab) in tabs.iter().enumerate() {
+            let rows = player::rows(i as u8, &get).len();
+            steps.push(Step::Settle);
+            steps.push(Step::OnTab { i, n, tab, rows });
+            steps.push(Step::Grab(format!("menu-{at}s-player-{:02}-{}.png", i + 1, file_part(tab.title()))));
+            steps.push(Step::Press(Key::NextTab));
+        }
+        steps.push(Step::BackOnDisplay);
+        // The overlay row on Performance: Off goes up to FPS, FPS down to Off, FPS and graph
+        // down to FPS (the graph is the setting that changes then).
+        let perf = player::rows(2, &get);
+        let row = perf.iter().position(|&i| i == Item::Overlay).unwrap_or(0);
+        let shown = player::value_text(Item::Overlay, &get, None);
+        let (name, there, back) = match shown.as_str() {
+            "Off" => ("VICTORY_OVERLAY", Key::Right, Key::Left),
+            "FPS" => ("VICTORY_OVERLAY", Key::Left, Key::Right),
+            _ => ("VICTORY_FRAME_GRAPH", Key::Left, Key::Right),
+        };
+        let from = model.get(name).unwrap_or_default();
+        steps.extend([Step::Press(Key::NextTab), Step::Press(Key::NextTab)]);
+        steps.extend((0..row).map(|_| Step::Press(Key::Down)));
+        steps.push(Step::Selected { row, name });
+        steps.push(Step::Press(there));
+        steps.push(Step::Changed { name, from: from.clone() });
+        steps.push(Step::Settle);
+        steps.push(Step::Grab(format!("menu-{at}s-player-live-{}.png", file_part(name))));
+        steps.push(Step::Press(back));
+        steps.push(Step::Restored { name, from });
+        // Advanced: its entry, the full menu, Esc back to the entry.
+        steps.push(Step::Press(Key::NextTab));
+        steps.push(Step::Press(Key::Enter));
+        steps.push(Step::AdvancedOpen);
+        steps.push(Step::Settle);
+        steps.push(Step::Grab(format!("menu-{at}s-player-advanced.png")));
+        steps.push(Step::Press(Key::Esc));
+        steps.push(Step::AdvancedBack);
         steps.push(Step::Press(Key::Esc));
         steps.push(Step::Closed);
         steps.push(Step::InputBack);
@@ -658,6 +737,45 @@ mod tests {
         assert_eq!(*grabs.last().unwrap(), "menu-1s-closed.png");
         assert!(!d.menu.open && !d.blocked());
         assert_eq!(d.model.get(PREFERRED), before);
+        assert!(d.model.pending_restart().is_empty());
+        let _ = d.model.set(PREFERRED, "");
+    }
+
+    /// `VICTORY_MENU_PLAYER=1`: a keys pass and a pad pass step the player tabs and the Advanced
+    /// entry, flip the overlay and put it back, open the full menu and come back, then close.
+    #[test]
+    fn player_passes_step_its_tabs_open_advanced_and_come_back() {
+        let _lock = registry_lock();
+        struct Off;
+        impl Drop for Off {
+            fn drop(&mut self) {
+                let _ = victory_core::settings::set("VICTORY_MENU_PLAYER", "");
+            }
+        }
+        let _off = Off;
+        victory_core::settings::set("VICTORY_MENU_PLAYER", "1").unwrap();
+        let mut d = Driver::new(Box::new(Registry::default()));
+        assert!(d.menu.player);
+        let mut test = Selftest::new(parse("1,40").unwrap());
+        let out = run(&mut test, &mut d, 80_000);
+        let warns: Vec<&Out> = out.iter().filter(|o| matches!(o, Out::Warn(_))).collect();
+        assert!(warns.is_empty(), "{warns:?}");
+        let logs: Vec<&str> = out.iter().filter_map(|o| match o { Out::Log(s) => Some(s.as_str()), _ => None }).collect();
+        let count = |s: &str| logs.iter().filter(|l| l.contains(s)).count();
+        for (i, title) in super::super::player::TITLES.iter().enumerate() {
+            assert_eq!(count(&format!("tab {}/4 {title} drawn", i + 1)), 2, "{logs:#?}");
+        }
+        assert_eq!(count("value set VICTORY_OVERLAY \"1\" -> \"0\""), 2, "{logs:#?}");
+        assert_eq!(count("value restored VICTORY_OVERLAY -> \"1\""), 2);
+        assert_eq!(count("advanced settings opened from the player menu"), 2);
+        assert_eq!(count("back on the player menu's Advanced entry"), 2);
+        assert_eq!(count("input returned to title"), 2);
+        assert!(count("hints for the Pad: D-pad select") == 1, "{logs:#?}");
+        let grabs: Vec<&str> = out.iter().filter_map(|o| match o { Out::Grab(s) => Some(s.as_str()), _ => None }).collect();
+        assert_eq!(grabs[0], "menu-1s-player-01-display.png");
+        assert_eq!(grabs[3], "menu-1s-player-04-advanced.png");
+        assert!(grabs.contains(&"menu-1s-player-advanced.png"));
+        assert!(!d.menu.open && !d.blocked());
         assert!(d.model.pending_restart().is_empty());
         let _ = d.model.set(PREFERRED, "");
     }

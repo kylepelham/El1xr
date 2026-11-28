@@ -2,9 +2,7 @@
 //! luminance pass's target and the views its heap offsets name, as the
 //! host shows them.
 
-use victory_shader::{ResourceType, RootType};
-
-use super::{HostList, Root, State};
+use super::{HostList, State};
 use crate::descriptor::View;
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
@@ -12,7 +10,8 @@ use crate::pipeline::host::HostPipeline;
 impl State {
     pub(super) fn exposure_watch(&self, list: &HostList, p: &HostPipeline, compute: bool) {
         use crate::exposure_watch::{
-            BASE_DWORDS, OFFSETS, first_this_frame, registers, slot, texel, watched,
+            OFFSETS, base_dwords, first_this_frame, registers, slot, texel, user_data_words,
+            watched,
         };
         let named: Vec<String> = p
             .stages
@@ -25,9 +24,15 @@ impl State {
                 format!("{}={} ({name})", s.shader.stage, s.shader.hash)
             })
             .collect();
-        if !named.iter().any(|n| watched(n)) {
+        let Some(stage) = p
+            .stages
+            .iter()
+            .zip(&named)
+            .find(|(_, n)| watched(n))
+            .map(|(s, _)| s)
+        else {
             return;
-        }
+        };
         let frame = crate::frame::current();
         if !first_this_frame(frame, std::ptr::from_ref(p) as u64) {
             return;
@@ -52,29 +57,12 @@ impl State {
                 rt_text.push_str(&format!(" rt0_texel={v:?}"));
             }
         }
-        let roots = if compute {
-            &self.compute
-        } else {
-            &self.graphics
-        };
-        let b0 = p.stages.iter().find_map(|s| {
-            let u = s
-                .translated()
-                .used
-                .iter()
-                .find(|u| u.kind == ResourceType::Cbv && u.lower_bound == 0)?;
-            match (u.root, roots.get(usize::from(u.slot))) {
-                (RootType::Table, Some(&Root::Table(table))) => {
-                    match crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4) {
-                        Some(View::Constant(a, _)) => Some(a),
-                        _ => None,
-                    }
-                }
-                (RootType::Descriptor, Some(&Root::View(a))) => Some(a),
-                _ => None,
-            }
+        // `b0` in translated shaders is `USER_DATA_SPACE` (space 0) root constants
+        // (`host.user_data`), not a title `ResourceType::Cbv` at register 0.
+        let host = &stage.translated().host;
+        let words = user_data_words(&host.user_data, host.user_data_dwords(), |s, r, d| {
+            self.user_value(compute, s, r, d)
         });
-        let words = b0.and_then(|a| crate::heap_find::entry::read_words(a, 48));
         let heap = self
             .heaps
             .iter()
@@ -82,13 +70,9 @@ impl State {
             .map(|&h| crate::descriptor::heap(h as This))
             .find(|h| !h.samplers());
         let mut slots = Vec::new();
-        if let (Some(words), Some(heap)) = (words.as_ref(), heap) {
+        if let Some(heap) = heap {
             let host_count = heap.host().map_or(0, |h| h.count());
-            for d in BASE_DWORDS {
-                let base = words[d];
-                if base == 0 {
-                    continue;
-                }
+            for (d, base) in base_dwords(&host.user_data, &words) {
                 for k in OFFSETS {
                     let s = slot(base, k);
                     let handle = heap.start + u64::from(s) * crate::heap_find::SLOT_BYTES;
@@ -134,7 +118,7 @@ impl State {
             list = format_args!("{:#x}", std::ptr::from_ref(list) as usize),
             shaders = named.join(" "),
             rt0 = rt_text,
-            b0 = format_args!("{:x?}", words.as_deref().unwrap_or(&[])),
+            b0 = format_args!("{words:x?}"),
             slots = slots.join("; "),
             "exposure watch: pass"
         );
