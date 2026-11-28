@@ -114,6 +114,9 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_HEAP_CAP", "Title views past the card's 1M heap: null (1-2), packed (3-5)."),
     ("VICTORY_HEAP_NET_IN_PLACE", "Updates the heap pass's safety-net look in place, not from empty."),
     ("VICTORY_HEAP_PASS_SPLIT", "Looks at the heap-buffers pass's slots on helper threads."),
+    ("VICTORY_HEAP_POOL_DRAIN", "With pool trim, sparse blocks stop taking new pieces until they empty."),
+    ("VICTORY_HEAP_POOL_TRIM", "Lets go of pool blocks empty for a while, keeping a small reserve."),
+    ("VICTORY_HEAP_POOL_TRIM_S", "Seconds a pool block stands empty before the pool trim lets it go."),
     ("VICTORY_HEAP_ROUND_AHEAD", "Asks a queued submission's heap-sync round when the title sends it."),
     ("VICTORY_HEAP_SKIP_CBV_VIEWS", "With HEAP_BUFFER_ADDRESS=1, skips host CBV views on title slots."),
     ("VICTORY_HEAP_TABLE_BUFFERS", "With HEAP_BUFFER_ADDRESS=1, reads table buffer SRVs by title address."),
@@ -283,6 +286,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_WIDE_LOCK", "Listed shaders keep their wave-wide form when translated at once."),
     ("VICTORY_WIDE_REFRESH", "Spreads a flush's host copy refreshes over helper threads."),
     ("VICTORY_WIDE_WAKE_ONE", "Wakes only as many helper threads as there are jobs."),
+    ("VICTORY_WORKING_SET_FLOOR", "Keeps a floor of game RAM Windows cannot trim when the PC runs short."),
     ("VICTORY_WREXEC_SCC", "Waterfall loops leave SCC false after them, instead of a refusal."),
     ("VICTORY_ZERO_OUT", "Listed shader programs clear their outputs instead of running."),
 ];

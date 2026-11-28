@@ -33,6 +33,8 @@ mod commit_rest;
 #[cfg(windows)]
 mod idle_rings;
 #[cfg(windows)]
+mod heap_trim;
+#[cfg(windows)]
 mod inplace_free;
 #[cfg(windows)]
 mod poolslack;
@@ -298,6 +300,8 @@ mod bvh_declare;
 mod skin_fill;
 #[cfg(windows)]
 mod ramline;
+#[cfg(windows)]
+mod working_set_floor;
 #[cfg(windows)]
 mod shadow;
 #[cfg(windows)]
