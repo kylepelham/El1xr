@@ -132,6 +132,9 @@ fn build(wave_wide: bool, wave_pairs: bool, wave_pairs_vt: bool, strict: bool) -
     if victory_shader::emit::native_vbuffer() {
         h.update(b"VICTORY_NATIVE_VBUFFER=1");
     }
+    if victory_shader::emit::native_vbuffer_near() {
+        h.update(b"VICTORY_NATIVE_VBUFFER_NEAR=1");
+    }
     if victory_shader::emit::heap_view_address() {
         h.update(b"VICTORY_HEAP_VIEW_ADDRESS=1");
     }
@@ -260,8 +263,44 @@ fn wave_pairs_vt_on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_WAVE_PAIRS_VT").is_ok_and(|v| v.trim() == "1"))
 }
 
+/// The title's depth-of-field compute programs (wave64 on the console): the 8x8 tile
+/// classifiers, their 3x3 neighbourhood and boundary passes (with the looking-glass variants),
+/// the boundary prefilters, the blurs and the composite. Each reduces a tile's circle of
+/// confusion with wave-wide sums, prefix counts, ballots and first-lane reads. #96: the stair-step
+/// dark squares over the bright diner window in the opening cutscene (about 44 s) sit only where
+/// a strongly out-of-focus foreground silhouette meets the bright background, the halo
+/// Vice-Tay #208 saw with the other wave64 forms around dark silhouettes against the sky.
+const WAVE_PAIRS_VT_DOF: [&str; 12] = [
+    "291822a279c07067", "317f9d22d946ff2e", "6aa0d2e1c65940f3", "2b17036bf3a1d615",
+    "f83f0ca30c60c3ac", "f8a6133bfedc5759", "445c61b3089eb8f0", "44fdeb707f882b7d",
+    "2d6aa72e59ad512f", "03c01507703d7449", "71a05a51672e23a0", "8bdf68156179f2a0",
+];
+
+/// `VICTORY_WAVE_PAIRS_VT_ADD=<hash,hash,..|dof>` (none by default): more containers, by their
+/// 16-digit log hash, that take the paired form with Vice-Tay #208's rules first, as
+/// `VICTORY_WAVE_PAIRS_VT=1` does for its list (and independently of it). `dof` names
+/// [`WAVE_PAIRS_VT_DOF`]. Only these containers' cache keys change.
+static WAVE_PAIRS_VT_ADD: OnceLock<Vec<String>> = OnceLock::new();
+
+fn parse_vt_add(value: Option<&str>) -> Vec<String> {
+    parse_hash_list(value, &[])
+        .into_iter()
+        .flat_map(|h| {
+            if h == "dof" {
+                WAVE_PAIRS_VT_DOF.iter().map(|&d| d.to_owned()).collect()
+            } else {
+                vec![h]
+            }
+        })
+        .collect()
+}
+
 fn allow_wave_pairs_vt(container: &[u8]) -> bool {
-    wave_pairs_vt_on() && WAVE_PAIRS_VT.contains(&&blake3::hash(container).to_hex()[..16])
+    (wave_pairs_vt_on() && WAVE_PAIRS_VT.contains(&&blake3::hash(container).to_hex()[..16]))
+        || hash_in_list(
+            container,
+            WAVE_PAIRS_VT_ADD.get_or_init(|| parse_vt_add(std::env::var("VICTORY_WAVE_PAIRS_VT_ADD").ok().as_deref())),
+        )
 }
 
 /// Whether `VICTORY_WAVE_PAIRS_VT=1` names this container (its 16-digit log hash): for the
@@ -786,6 +825,18 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn vt_add_names_hashes_and_the_dof_programs() {
+        assert!(parse_vt_add(None).is_empty());
+        assert!(parse_vt_add(Some("0")).is_empty());
+        assert_eq!(parse_vt_add(Some(" 0123456789ABCDEF ")), ["0123456789abcdef"]);
+        let dof = parse_vt_add(Some("dof,0123456789abcdef"));
+        assert_eq!(dof.len(), WAVE_PAIRS_VT_DOF.len() + 1);
+        assert!(WAVE_PAIRS_VT_DOF.iter().all(|h| dof.iter().any(|d| d == h)));
+        // None of them is already on Vice-Tay's list: the switch adds programs.
+        assert!(WAVE_PAIRS_VT_DOF.iter().all(|h| !WAVE_PAIRS_VT.contains(h)));
+    }
 
     pub(crate) fn shader() -> HostShader {
         HostShader {

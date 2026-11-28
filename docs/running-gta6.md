@@ -8,7 +8,7 @@ The launch goes through [VIctory](https://github.com/Marvisak/VIctory) (Marvisak
 
 ## Quick start (El1xr, November 2026)
 
-1. Install [Git](https://git-scm.com/), Rust through [rustup](https://rustup.rs/) (the pinned toolchain installs itself on the first build), and Visual Studio 2022 or 2026 Build Tools with the "Desktop development with C++" workload.
+1. Install [Git](https://git-scm.com/), Rust through [rustup](https://rustup.rs/) (the pinned toolchain installs itself on the first build), and Visual Studio 2022 or 2026 Build Tools with the "Desktop development with C++" workload, keeping its Windows 11 SDK (10.0.26100): El1xr validates the shaders it translates with the SDK's `dxil.dll`.
 2. Set the Windows page file to a fixed 64 GB on a drive with room for it. The game commits 33-35 GB; with too small a page file it stops with Windows error 1455 in `crashes.log`.
 3. Get the code:
 
@@ -17,7 +17,7 @@ The launch goes through [VIctory](https://github.com/Marvisak/VIctory) (Marvisak
    cd El1xr
    ```
 
-4. First launch: builds El1xr (several minutes the first time), translates the game's shaders and makes its pipelines ahead (several minutes, about 13 GB of cache), then starts the game:
+4. First launch: builds El1xr (several minutes the first time), translates the game's shaders and makes its compute pipelines ahead, then starts the game. Translating the shaders alone took about 8 minutes on the test PC with 12 threads while other work ran, and wrote about 1 GB to `%LOCALAPPDATA%\victory\cache`; the compute pipelines add to that, and the GPU driver keeps a cache of its own (on the test PC, after many runs, NVIDIA's had grown to 12 GB plus 26 GB). Graphics pipelines are made while the game plays, the first time each one is needed.
 
    ```powershell
    .\tools\lancer_victory.ps1 -GameDir <game folder> -Precompile -Warm

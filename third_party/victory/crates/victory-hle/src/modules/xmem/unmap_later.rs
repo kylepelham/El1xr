@@ -122,6 +122,7 @@ pub(super) fn hand_on(physical: &mut Physical, base: usize, len: usize) {
             unshow(physical, &slice, k, at + k * PAGE);
         }
         victory_gpu::titlemem::title_range_free(at);
+        super::tell_joined::flush();
         super::told_gpu(|| victory_gpu::title_memory_remapped(at, size));
         // The placeholder the unmap will leave, exactly the view.
         if lean() {

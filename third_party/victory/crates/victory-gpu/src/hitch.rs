@@ -152,6 +152,8 @@ fn bank() -> usize {
 pub fn title_presents() {
     TITLE.store(thread_id(), Ordering::Relaxed);
     #[cfg(windows)]
+    crate::title_path::present();
+    #[cfg(windows)]
     stacks::title_presents(thread_id());
     #[cfg(windows)]
     if every_frame() {
@@ -184,6 +186,8 @@ fn every_frame() -> bool {
 }
 
 fn credit(phase: Phase, micros: u64, call: bool) {
+    #[cfg(windows)]
+    crate::title_path::credit(phase, micros);
     let bank = bank();
     MICROS[bank][phase as usize].fetch_add(micros, Ordering::Relaxed);
     crate::boot_prof::phase(phase as usize, micros);
@@ -313,6 +317,7 @@ pub(crate) fn presented(frame: u64) {
         })
     });
     let remap: [u64; 5] = std::array::from_fn(|i| REMAP[i].swap(0, Ordering::Relaxed));
+    let bind = crate::hitch_bind::take();
     let last = LAST.lock().unwrap_or_else(|e| e.into_inner()).replace(now);
     let Some(last) = last else {
         return;
@@ -332,11 +337,9 @@ pub(crate) fn presented(frame: u64) {
         return;
     }
     COUNTS[0].fetch_add(1, Ordering::Relaxed);
-    if hitch_remap() {
-        tracing::info!("{}{}", line(frame, frame_us, &taken), remap_suffix(&remap));
-    } else {
-        tracing::info!("{}", line(frame, frame_us, &taken));
-    }
+    let remap = if hitch_remap() { remap_suffix(&remap) } else { String::new() };
+    let bind = if crate::hitch_bind::on() { crate::hitch_bind::suffix(&bind) } else { String::new() };
+    tracing::info!("{}{remap}{bind}", line(frame, frame_us, &taken));
 }
 
 /// Every frame of 250 ms or more is named; shorter hitches at most four

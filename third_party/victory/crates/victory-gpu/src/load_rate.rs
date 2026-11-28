@@ -65,9 +65,22 @@ fn unpaced_loading() -> bool {
 /// The world's first frame has been seen.
 static WORLD: AtomicBool = AtomicBool::new(false);
 
+/// When the world's first frame was seen, in `crate::host::now_ms` plus one
+/// (0: not yet).
+static WORLD_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// When the world's first frame was seen (`crate::host::now_ms`).
+pub(crate) fn world_ms() -> Option<u64> {
+    WORLD_AT.load(Ordering::Relaxed).checked_sub(1)
+}
+
 /// The world's first frame (`crate::draw`, the first pass over the heap's
 /// buffer views).
 pub(crate) fn world_frame() {
+    if !WORLD.load(Ordering::Relaxed) {
+        let at = crate::host::now_ms() + 1;
+        let _ = WORLD_AT.compare_exchange(0, at, Ordering::Relaxed, Ordering::Relaxed);
+    }
     if !WORLD.swap(true, Ordering::Relaxed) && (end_at_world() || unpaced_loading()) {
         if unpaced_loading() {
             crate::frame::rebase();

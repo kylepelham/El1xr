@@ -91,6 +91,7 @@ fn sized(
         .unwrap_or(TITLE_OUTPUT);
     let (w, h) = target;
     if name == "VICTORY_RESOLUTION" {
+        if let Some(l) = victory_core::live_resolution::resolution_line(target) { return Some(l); }
         let chosen = get(name).unwrap_or_default();
         if chosen.trim().is_empty() && plan.as_ref().is_some_and(|p| p.defaulted) {
             let monitor = native().map_or(String::new(), |(mw, mh)| format!(" {mw}x{mh}"));

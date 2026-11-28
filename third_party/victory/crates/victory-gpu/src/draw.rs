@@ -952,7 +952,7 @@ fn heap_buffer_look_own(
 ) -> (crate::heap_pass_split::Look<(std::sync::Arc<crate::shadow::Shadow>, u32)>, bool) {
     use crate::heap_pass_split::Look;
     let made = resolved.is_some();
-    let stride = crate::descriptor::host::view_stride(view).unwrap_or(0);
+    let stride = crate::descriptor::host::buffer_ranges::range_stride(view);
     let found = match resolved {
         Some(copy) => Some((copy, false)),
         None => crate::descriptor::host::buffer_copy_own(view),
@@ -1040,10 +1040,12 @@ impl Drop for BindLap {
     #[inline]
     fn drop(&mut self) {
         if let Some((part, began)) = self.0 {
-            BIND_NS[part].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            let ns = began.elapsed().as_nanos() as u64;
+            BIND_NS[part].fetch_add(ns, Ordering::Relaxed);
             if part == 0 {
                 BIND_NS[4].fetch_add(1, Ordering::Relaxed);
             }
+            crate::hitch_bind::lap(part, ns);
         }
     }
 }
@@ -2157,6 +2159,13 @@ impl State {
             // Its geometry stage would turn each triangle into a rectangle.
             once!("a rectangle pipeline drawn with another topology");
         }
+        if crate::exposure_reset_skip::on()
+            && crate::exposure_reset_skip::skips(p.stages.iter().map(|s| s.shader.hash.as_str()))
+        {
+            crate::exposure_reset_skip::skipped();
+            crate::drop_why::set("exposure reset skipped (VICTORY_EXPOSURE_RESET_SKIP, a hack)");
+            return false;
+        }
         // `VICTORY_SKIN_FILL=1`: skin's probe inputs before its first draw of a frame.
         if crate::skin_fill::on() {
             self.skin_fill(list, p);
@@ -2992,6 +3001,8 @@ impl State {
             .or_insert_with(|| PickedRanges::new(crate::heap_pass::full_pass()));
         // `VICTORY_HEAP_NET_IN_PLACE`: a look at every slot keeps what is known.
         ranges.set_net_in_place(crate::heap_pass_split::net_in_place());
+        // `VICTORY_HEAP_NET_SPREAD`: that look spread over the passes after it.
+        ranges.set_net_spread(crate::heap_pass::net_spread());
         let changed = host.buffer_changes();
         let record = |index: u32| heap.handle(index).map(crate::descriptor::record_at);
         // Always take dirty pages (including on pass 0) so `buffer_written`
@@ -3046,6 +3057,7 @@ impl State {
             ..Default::default()
         };
         let all = ranges.last_all();
+        let net = ranges.net_part();
         use crate::heap_pass_split::Look;
         // `VICTORY_HEAP_PASS_SPLIT`: the slots that show their view already are
         // looked at on helper threads first (`heap_pass_split`), and taken in
@@ -3091,6 +3103,8 @@ impl State {
         if same.is_some() {
             crate::descriptor::host::slot_same::pass(slots.len(), epoch);
         }
+        // `VICTORY_HEAP_KEEP_BATCH`: what each slot's look found, applied after the makes.
+        let mut ops = crate::heap_pass::batch::Ops::new(crate::heap_pass::batch::on(), slots.len());
         let counts = crate::heap_pass_split::run(
             &slots,
             pre,
@@ -3158,14 +3172,15 @@ impl State {
                     );
                     crate::host::log_removal_context();
                 }
+                use crate::heap_pass::batch::Op;
                 let Some(record) = seen.take() else {
-                    ranges.forget(index);
+                    ops.note(Op::Forget(index), ranges);
                     return;
                 };
                 let entry = crate::descriptor::record_entry(record);
                 match look {
-                    Look::Forget => ranges.forget(index),
-                    Look::Orphan => ranges.orphan(index, record, entry),
+                    Look::Forget => ops.note(Op::Forget(index), ranges),
+                    Look::Orphan => ops.note(Op::Orphan(index, record, entry), ranges),
                     Look::Keep { copy: (copy, stride), from, to, made } => {
                         // Whether making the view just resolved the copy the
                         // slot reads: the slot then shows that copy.
@@ -3179,11 +3194,13 @@ impl State {
                             host.write_buffer_range_shadow(index, &copy, from, to - from, stride);
                         }
                         let key = std::sync::Arc::as_ptr(&copy) as usize;
-                        ranges.keep(index, key, &copy, [from, to], record, entry);
+                        let range = [from, to];
+                        ops.note(Op::Keep { slot: index, key, copy, range, record, entry }, ranges);
                     }
                 }
             },
         );
+        ops.finish(ranges);
         times.keep = keeping.elapsed().as_micros() as u64;
         if same.is_some() {
             crate::descriptor::host::slot_same::taken(counts[1]);
@@ -3235,7 +3252,7 @@ impl State {
         }
         drop(kept);
         times.spans = spanning.elapsed().as_micros() as u64;
-        crate::heap_pass_split::line(slots.len(), all, threads, counts, copies, times);
+        crate::heap_pass_split::line(slots.len(), all, net, threads, counts, copies, times);
         let textures_began = std::time::Instant::now();
         {
             let _hitch = crate::hitch::span(crate::hitch::Phase::HeapTextures);
@@ -3651,6 +3668,9 @@ impl State {
         let none_left = load_left.is_some_and(|left| left.is_zero());
         let (mut due, census) =
             host.texture_slots_due(frame, if only || none_left { 0 } else { slot_limit });
+        for stuck in host.texture_slots_stuck(frame) {
+            stuck.log(frame, &crate::descriptor::host::stuck_slots::describe(heap, stuck.index));
+        }
         // (`VICTORY_BAKE_INPUTS`) A bake draw's own textures go first, outside the budgets, in a
         // pass whose uploads must be there now.
         let pinned = if PASS_BUDGET.get().is_some_and(|(_, _, now)| now) {

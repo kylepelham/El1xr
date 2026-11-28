@@ -264,7 +264,7 @@ pub fn track(
                 Ok(())
             };
             match &inst.fields {
-                Fields::Image { rsrc, .. } if inst.name().starts_with("image_bvh") => {
+                Fields::Image { rsrc, cache, .. } if inst.name().starts_with("image_bvh") => {
                     // The ray and node test names no texture. A descriptor
                     // whose flag dwords the code sets as numbers and whose
                     // type is a ray-tracing structure is a range of title
@@ -280,6 +280,7 @@ pub fn track(
                     };
                     match (word(1), word(3)) {
                         _ if let Some(m) = crate::emit::glass_splice::marker(rsrc) => {
+                            let m = crate::emit::glass_splice::Marker { front: cache.slc, ..m };
                             out.bvh.push((site, BvhNodes::Native(m)));
                         }
                         (Some(Term::Const(word1)), Some(Term::Const(word3)))

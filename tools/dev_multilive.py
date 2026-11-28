@@ -124,7 +124,7 @@ def _arm(where: str, raw: object, launch: dict[str, str], kinds: dict[str, str] 
         key = _key(name)
         if not sep or not re.fullmatch(r"VICTORY_[A-Z0-9_]+", key):
             raise MultiLiveError(f"{where}: '{word}' is not KEY=value")
-        if kinds is not None and kinds.get(key) != "Live":
+        if kinds is not None and dev_live.kind_of(kinds, key, launch) != "Live":
             kind = kinds.get(key, "not in the settings registry")
             raise MultiLiveError(f"{where}: {key} is {kind}, not Live: it needs its own boot (a set arm)")
         a = launch.get(key, "")
