@@ -110,6 +110,9 @@ mod idiom;
 mod link;
 mod null_view_size;
 mod loops_wave;
+mod lds_private;
+#[cfg(all(test, windows))]
+mod lds_private_tests;
 mod lower;
 pub mod meet;
 mod mesh_launch;
