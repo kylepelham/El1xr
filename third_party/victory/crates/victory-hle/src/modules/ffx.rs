@@ -206,6 +206,10 @@ extern "system" fn dispatch(context: *mut *mut c_void, desc: *const Header) -> u
             }
             #[cfg(windows)]
             let live = off_guard(live_mode(), d.upscale);
+            // VICTORY_LIVE_RESOLUTION=1: the size this frame was drawn at;
+            // a change asked for is written for the next one.
+            #[cfg(windows)]
+            let sized = victory_core::live_resolution::on_upscale();
             // (None: the hook is only observing for `VICTORY_CAMERA_CAPTURE`.)
             #[cfg(windows)]
             if live.is_some() && live != Some(victory_gpu::upscale_live::Live::Native) {
@@ -216,10 +220,10 @@ extern "system" fn dispatch(context: *mut *mut c_void, desc: *const Header) -> u
                     exposure: d.exposure.resource as u64,
                     output: d.output.resource as u64,
                     reactive: d.reactive.resource as u64,
-                    render: d.render,
+                    render: sized.render.map_or(d.render, |(w, h)| [w, h]),
                     jitter: d.jitter,
                     motion_scale: d.motion_scale,
-                    reset: d.reset != 0 || mode_changed(),
+                    reset: d.reset != 0 || mode_changed() || sized.first_at_new.is_some(),
                     pre_exposure: d.pre_exposure,
                     near: d.camera_near,
                     far: d.camera_far,
@@ -228,7 +232,12 @@ extern "system" fn dispatch(context: *mut *mut c_void, desc: *const Header) -> u
                     fov_y: d.camera_fov,
                     metres_per_unit: d.view_to_meters,
                 };
-                if victory_gpu::upscale::upscale(d.list, &up) {
+                let started = std::time::Instant::now();
+                let done = victory_gpu::upscale::upscale(d.list, &up);
+                if let Some(applied) = sized.first_at_new {
+                    tracing::info!("{}", applied.line(started.elapsed().as_secs_f64() * 1e3));
+                }
+                if done {
                     return 0;
                 }
             }

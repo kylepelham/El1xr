@@ -344,6 +344,10 @@ if (-not $NoTunedSettings) {
         VICTORY_DSTORAGE_POLL_WAIT       = '1'         # batch 5T/U: the title's disk-read poll returns as reads finish (loading bundle)
         VICTORY_BAKE_STAGE_ALL           = '1'         # batch 5T/U: bake passes staged together while loading (loading bundle)
         VICTORY_WIDE_LOCK                = '1'         # batch 5W/X: lock around wave-wide/paired shader translation overrides (fixes race caching wrong form)
+        VICTORY_BUDGET_ON_CARD           = '1'         # batch 5Y: indirect clamp budgets in GPU memory, not PCIe system memory (gpu_busy 34.4 -> 24.2 ms, 0 slots lost)
+        VICTORY_MESH_LINK                = '1'         # batch 5X/Y: oversize mesh+pixel pairs linked per pipeline so the mesh writes only what the pixel reads (valid DXIL)
+        VICTORY_TABLE_FAST_ALLOC         = '1'         # batch 5AA: premade null views + 256-slot dynamic chunks per list (fps 21.6 -> 23.4, p99 152.7 -> 99.3 ms)
+        VICTORY_TABLE_CBV_FAST           = '1'         # batch 5AA: table CBVs skip impossible shadow finds, slab staging, per-list reuse (64.7% hits)
         VICTORY_MENU                     = '1'         # in-game settings menu: F9 (or View+Menu held 1 s); inert while closed
     }
     foreach ($name in $tuned.Keys) {

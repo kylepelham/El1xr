@@ -120,9 +120,20 @@ fn count(path: Path, heap: bool, began: Instant) {
     SPLIT[t].fetch_add(us(began), Relaxed);
 }
 
+/// Whether this thread is currently inside `Tiled::ahead`.
+pub(super) fn is_ahead() -> bool {
+    PATH.get() != Path::Submit
+}
+
 /// An `UpdateTileMappings` call begun at `began` returned.
 pub(super) fn mapped(began: Instant) {
     count(PATH.get(), false, began);
+}
+
+/// An `UpdateTileMappings` call run on `victory-send` (`VICTORY_TILES_BATCH_SEND=1`)
+/// is still attributed to the path (ahead vs submission) that requested it.
+pub(super) fn mapped_on(ahead: bool, began: Instant) {
+    count(if ahead { Path::Ahead } else { Path::Submit }, false, began);
 }
 
 /// A heap of the pool begun at `began` is made.

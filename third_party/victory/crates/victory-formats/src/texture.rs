@@ -1016,6 +1016,29 @@ impl Layout {
                 }
             }
             runs.push((first_tiled, first_linear, bytes - first_linear));
+            let width = if FIXED_RUNS.load(std::sync::atomic::Ordering::Relaxed) {
+                fixed_width(&runs)
+            } else {
+                None
+            };
+            match width {
+                Some(16) => {
+                    return self.walk_flip_runs::<16, DETILE>(
+                        src, dst, flips, m, first, row_pitch, depth_pitch, &runs,
+                    );
+                }
+                Some(32) => {
+                    return self.walk_flip_runs::<32, DETILE>(
+                        src, dst, flips, m, first, row_pitch, depth_pitch, &runs,
+                    );
+                }
+                Some(64) => {
+                    return self.walk_flip_runs::<64, DETILE>(
+                        src, dst, flips, m, first, row_pitch, depth_pitch, &runs,
+                    );
+                }
+                _ => {}
+            }
             for z in 0..depth {
                 let (s, _) = self.split(first + z);
                 let base = u64::from(s) * self.slice_size + m.offset;
@@ -1097,6 +1120,44 @@ impl Layout {
                 &plan,
                 &row_off,
             ),
+        }
+        Ok(())
+    }
+
+    /// The rows of a swizzle with flips ([`Layout::walk`]) when every run is
+    /// `W` bytes ([`fixed_width`]): each run is one copy of a known size, not
+    /// a call to copy a run of any length. The same bytes as the walk's own
+    /// loop.
+    #[allow(clippy::too_many_arguments)]
+    fn walk_flip_runs<const W: usize, const DETILE: bool>(
+        &self,
+        src: &[u8],
+        dst: &mut [u8],
+        flips: &Flips,
+        m: &Mip,
+        first: u32,
+        row_pitch: usize,
+        depth_pitch: usize,
+        runs: &[(u64, usize, usize)],
+    ) -> Result<(), Error> {
+        #[cfg(test)]
+        FIXED_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        for z in 0..m.depth {
+            let (s, _) = self.split(first + z);
+            let base = u64::from(s) * self.slice_size + m.offset;
+            for y in 0..m.height {
+                let linear_row = z as usize * depth_pitch + y as usize * row_pitch;
+                let (row, xor) = self.row_xor(flips, m, y, first + z);
+                let (row, xor) = (base + row, u64::from(xor));
+                for &(tiled, linear, _) in runs {
+                    let at = (row + (tiled ^ xor)) as usize;
+                    let to = linear_row + linear;
+                    let (from, to) = if DETILE { (at, to) } else { (to, at) };
+                    let run: &[u8; W] = src[from..from + W].try_into().expect("W bytes");
+                    let out: &mut [u8; W] = (&mut dst[to..to + W]).try_into().expect("W bytes");
+                    *out = *run;
+                }
+            }
         }
         Ok(())
     }
@@ -1233,6 +1294,26 @@ impl RowRuns {
             .then(|| (column(tail_start), tail_start * n, (width - tail_start) * n));
         Some(RowRuns { w, cols, tail })
     }
+}
+
+/// `VICTORY_DETILE_FIXED_RUNS` (set by the GPU crate, [`set_fixed_runs`]):
+/// rows of swizzles with flips whose runs are all 16, 32 or 64 bytes copy
+/// each as one fixed-size copy ([`Layout::walk_flip_runs`]).
+static FIXED_RUNS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+static FIXED_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Turns [`FIXED_RUNS`] on or off; the bytes copied are the same either way.
+pub fn set_fixed_runs(on: bool) {
+    FIXED_RUNS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The length of every run of a row when they are all one of the widths
+/// [`Layout::walk_flip_runs`] is made for.
+fn fixed_width(runs: &[(u64, usize, usize)]) -> Option<usize> {
+    let w = runs.first()?.2;
+    (matches!(w, 16 | 32 | 64) && runs.iter().all(|r| r.2 == w)).then_some(w)
 }
 
 fn copy_run<const DETILE: bool>(
@@ -1638,6 +1719,108 @@ mod tests {
 
     /// Every element of every mip and slice lands on its own address, inside
     /// the texture, and tiling then detiling gives the rows back.
+    /// `VICTORY_DETILE_FIXED_RUNS`: the fixed-size run copies give the same
+    /// bytes as the walk's own loop, both ways, for every swizzle with flips
+    /// the pipes have, every element size, odd sizes, mips, slices and 3D,
+    /// with odd pitches (the only test that turns the switch).
+    #[test]
+    fn fixed_run_copies_are_byte_exact() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let swizzles = [
+            Swizzle::SW_4KB_S_X,
+            Swizzle::SW_4KB_D_X,
+            Swizzle::SW_4KB_R_X,
+            Swizzle::SW_64KB_Z_X,
+            Swizzle::SW_64KB_S_X,
+            Swizzle::SW_64KB_D_X,
+            Swizzle::SW_64KB_R_X,
+            Swizzle::SW_64KB_S_T,
+            Swizzle::SW_64KB_D_T,
+        ];
+        let hits = FIXED_HITS.load(Relaxed);
+        let mut compared = 0;
+        for swizzle in swizzles {
+            for (bpe, block) in [(16, 4), (8, 4), (4, 1), (8, 1), (16, 1), (1, 1), (2, 1)] {
+                for (w, h, mips, depth, dim) in [
+                    (1024, 512, 4, 1, Dimension::Tex2d),
+                    (300, 172, 9, 2, Dimension::Tex2d),
+                    (64, 64, 7, 1, Dimension::Tex2d),
+                    (128, 64, 3, 8, Dimension::Tex3d),
+                ] {
+                    for (pipes, xor) in [(Pipes::SERIES_X, 0x55), (Pipes::SERIES_S, 0x2d)] {
+                        let d = Desc { block, depth, dimension: dim, ..desc(w, h, mips, bpe, swizzle) };
+                        let Ok(l) = Layout::for_gpu(&d, pipes, xor) else { continue };
+                        if l.flips.is_none() {
+                            continue;
+                        }
+                        let tiled: Vec<u8> =
+                            (0..l.size as usize).map(|i| (i * 31 + i / 251) as u8).collect();
+                        let slices = if dim == Dimension::Tex3d { 1 } else { depth };
+                        for slice in 0..slices {
+                            for mip in 0..mips {
+                                let m = l.mips[mip as usize];
+                                let row = m.width as usize * bpe as usize + 48;
+                                let plane = row * m.height as usize + 16;
+                                let len = plane * m.depth as usize;
+                                let mut out = [vec![0xa5u8; len], vec![0xa5u8; len]];
+                                let mut back = [vec![0x5au8; tiled.len()], vec![0x5au8; tiled.len()]];
+                                for (on, (out, back)) in out.iter_mut().zip(&mut back).enumerate() {
+                                    set_fixed_runs(on == 1);
+                                    l.detile(&tiled, mip, slice, out, row, plane).unwrap();
+                                    l.tile(back, mip, slice, out, row, plane).unwrap();
+                                }
+                                set_fixed_runs(false);
+                                assert!(out[0] == out[1], "{d:?} mip {mip} slice {slice} detile");
+                                assert!(back[0] == back[1], "{d:?} mip {mip} slice {slice} tile");
+                                compared += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(compared > 100, "{compared}");
+        assert!(FIXED_HITS.load(Relaxed) > hits + 50, "the fixed copies ran");
+    }
+
+    /// `cargo test --release -p victory-formats --lib detile_fixed_runs_bench
+    /// -- --ignored --nocapture`: MB/s of large BC levels with and without
+    /// `VICTORY_DETILE_FIXED_RUNS`.
+    #[test]
+    #[ignore]
+    fn detile_fixed_runs_bench() {
+        for (name, w, bpe, swizzle) in [
+            ("bc7 2048 64KB_S_X", 2048, 16, Swizzle::SW_64KB_S_X),
+            ("bc7 2048 64KB_R_X", 2048, 16, Swizzle::SW_64KB_R_X),
+            ("bc7 2048 64KB_D_X", 2048, 16, Swizzle::SW_64KB_D_X),
+            ("bc1 2048 64KB_S_X", 2048, 8, Swizzle::SW_64KB_S_X),
+            ("bc7 512 4KB_S_X", 512, 16, Swizzle::SW_4KB_S_X),
+        ] {
+            let d = Desc { block: 4, ..desc(w, w, 1, bpe, swizzle) };
+            let l = Layout::for_gpu(&d, Pipes::SERIES_X, 0x55).unwrap();
+            let tiled: Vec<u8> = (0..l.size as usize).map(|i| i as u8).collect();
+            let m = l.mips[0];
+            let row = m.width as usize * bpe as usize;
+            let len = row * m.height as usize;
+            let mut lin = vec![0u8; len];
+            let mut rates = [0.0; 2];
+            for _ in 0..3 {
+                for (on, rate) in rates.iter_mut().enumerate() {
+                    set_fixed_runs(on == 1);
+                    l.detile(&tiled, 0, 0, &mut lin, row, len).unwrap();
+                    let t = std::time::Instant::now();
+                    for _ in 0..50 {
+                        l.detile(&tiled, 0, 0, &mut lin, row, len).unwrap();
+                    }
+                    let r = (len * 50) as f64 / 1e6 / t.elapsed().as_secs_f64();
+                    *rate = f64::max(*rate, r);
+                }
+            }
+            set_fixed_runs(false);
+            println!("{name}: {:.0} MB/s off, {:.0} MB/s on ({:.2}x)", rates[0], rates[1], rates[1] / rates[0]);
+        }
+    }
+
     #[test]
     fn addresses_are_a_bijection_and_copies_round_trip() {
         let cases = [

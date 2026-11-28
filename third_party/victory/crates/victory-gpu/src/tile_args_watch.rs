@@ -20,6 +20,16 @@
 //! which, frames ago, and whether the twin was written after the last plane: `stale=yes`), the last
 //! `CS_GenerateMaterialMasks`/`CS_SetMaterialTileIndirectArgs` dispatch, the viewport's depth range
 //! and the pipeline's depth bias. A summary of verdicts every 300 frames.
+//!
+//! `VICTORY_TILE_ARGS_WATCH_RESOLVE=1` (diagnostic, live, off by default; with the watch on):
+//! the screen-space scattering resolve draws (`PS_SSSResolve`, pixel `e070816c3b889df0`,
+//! indirect rectangles, depth "equal", additive) get the same line, with the last
+//! `CS_SSSTileClassification` dispatch (`sss_tiles=`). #96: in batch 5 runs 04_fc and 06_fn the
+//! face went dark blue-cyan (warm diffuse gone) with every face texture `ok` and every skin pass
+//! run; the only per-frame change was the resolve's: 17-57 texels it added each lit frame
+//! (f1394-1398), none for f1399-1429 (the dark span), then 20-53 again from f1430. The skin
+//! lighting draws' first target never changed in any run (lit or dark), so the warm light the
+//! face loses is the resolve's.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
@@ -34,6 +44,20 @@ fn parse(v: Option<&str>) -> u64 {
 
 pub(crate) fn on() -> bool {
     ON.get() > 0
+}
+
+/// `VICTORY_TILE_ARGS_WATCH_RESOLVE=1`: the resolve draws are watched too.
+pub(crate) static RESOLVE: victory_core::settings::Live =
+    victory_core::settings::Live::flag("VICTORY_TILE_ARGS_WATCH_RESOLVE");
+
+/// Whether a draw of watched pass `kind` (`crate::skin_watch::pass_of`; the skin lighting draws
+/// are `skin_light`) gets a line.
+pub(crate) fn watched(kind: Option<&str>) -> bool {
+    match kind {
+        Some(crate::skin_watch::LIGHTING) => true,
+        Some(crate::skin_watch::RESOLVE) => RESOLVE.get_bool(),
+        _ => false,
+    }
 }
 
 /// Whether `frame`'s draws are watched (every frame for `1`, every Nth for `N`).
@@ -101,9 +125,9 @@ fn twin_log(twin: usize) -> TwinLog {
         .unwrap_or_default()
 }
 
-/// The passes before the skin lighting draws whose last dispatch is told.
-const PRODUCERS: [&str; 2] = ["material_masks", "tile_args"];
-static LAST: Mutex<[Option<Event>; 2]> = Mutex::new([None; 2]);
+/// The passes before the skin lighting (and resolve) draws whose last dispatch is told.
+const PRODUCERS: [&str; 3] = ["material_masks", "tile_args", "sss_tiles"];
+static LAST: Mutex<[Option<Event>; 3]> = Mutex::new([None; 3]);
 
 /// A dispatch of pass `kind` (`crate::skin_watch::pass_of`) ran in list `list`.
 pub(crate) fn producer(kind: &str, list: u64) {
@@ -165,6 +189,12 @@ pub(crate) fn producers_at(list: u64, frame: u64) -> String {
         place(last[0], list, frame),
         place(last[1], list, frame)
     )
+}
+
+/// The resolve's producer part of a line: `sss_tiles=<place>`.
+pub(crate) fn sss_tiles_at(list: u64, frame: u64) -> String {
+    let last = LAST.lock().unwrap_or_else(|e| e.into_inner())[2];
+    format!("sss_tiles={}", place(last, list, frame))
 }
 
 /// The work a draw record of `kind` (0 draw, 1 indexed) asks for: its vertices or indices times
@@ -432,16 +462,37 @@ mod tests {
                 twin_written(twin, list);
                 plane_drawn(twin, list);
                 producer("tile_args", list);
+                producer("sss_tiles", list);
                 let t = twin_log(twin);
                 (
                     t.written.is_some_and(|e| e.list == list),
                     t.plane
                         .is_some_and(|p| t.written.is_some_and(|w| p.seq > w.seq)),
-                    producers_at(list, crate::frame::current()).contains("tile_args=here/f-0"),
+                    producers_at(list, crate::frame::current()).contains("tile_args=here/f-0")
+                        && sss_tiles_at(list, crate::frame::current()) == "sss_tiles=here/f-0",
                 )
             },
             (false, false, false),
             (true, true, true),
+        );
+    }
+
+    /// Skin lighting draws always get a line; resolve draws only with the resolve switch.
+    #[test]
+    fn resolve_draws_are_watched_with_their_switch() {
+        use crate::skin_watch::{LIGHTING, RESOLVE as RESOLVE_PASS};
+        victory_core::settings::check_live(
+            "VICTORY_TILE_ARGS_WATCH_RESOLVE",
+            "1",
+            || {
+                (
+                    watched(Some(LIGHTING)),
+                    watched(Some(RESOLVE_PASS)),
+                    watched(Some("sss_tiles")) || watched(None),
+                )
+            },
+            (true, false, false),
+            (true, true, false),
         );
     }
 
