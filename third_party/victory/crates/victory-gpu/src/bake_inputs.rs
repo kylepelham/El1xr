@@ -111,9 +111,11 @@ pub(crate) enum C {
     /// Microseconds of the passes run for a bake draw's textures alone (after the frame's bake
     /// budget was spent).
     OwnUs,
+    /// Bake draws in the world kept to their own textures (`VICTORY_BAKE_WORLD_OWN`).
+    WorldOwn,
 }
-const N: usize = 7;
-const NAMES: [&str; N] = ["bakes", "inputs", "uploaded", "short", "pending", "unread", "own_us"];
+const N: usize = 8;
+const NAMES: [&str; N] = ["bakes", "inputs", "uploaded", "short", "pending", "unread", "own_us", "world_own"];
 static COUNTS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 static FRAME: AtomicU64 = AtomicU64::new(0);
 static LINES: AtomicU64 = AtomicU64::new(0);
@@ -250,8 +252,8 @@ mod tests {
     #[test]
     fn the_frame_line_names_every_count() {
         assert_eq!(
-            line(&[3, 12, 9, 1, 3, 0, 4100]),
-            "bakes=3 inputs=12 uploaded=9 short=1 pending=3 unread=0 own_us=4100"
+            line(&[3, 12, 9, 1, 3, 0, 4100, 2]),
+            "bakes=3 inputs=12 uploaded=9 short=1 pending=3 unread=0 own_us=4100 world_own=2"
         );
     }
 }
