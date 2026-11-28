@@ -125,6 +125,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_HEAP_SLOT_SAME", "Heap pass reuses a slot's last copy lookup when nothing in it changed."),
     ("VICTORY_HEAP_TABLE_BUFFERS", "With HEAP_BUFFER_ADDRESS=1, reads table buffer SRVs by title address."),
     ("VICTORY_HEAP_TYPED_BUFFERS", "With HEAP_BUFFER_ADDRESS=1, reads typed buffers by address, shader decode."),
+    ("VICTORY_HEAP_UAV_BUFFERS", "With HEAP_BUFFER_ADDRESS=1, writes table buffer UAVs by title address."),
     ("VICTORY_HEAP_VIEW_ADDRESS", "Shaders that read a heap view's address as numbers get it from the host."),
     ("VICTORY_HEAP_WARM", "Prepares view heap buffers on the loading screen for a faster first frame."),
     ("VICTORY_HELPER_PRIORITY", "Priority of the helper threads a frame waits on, from -2 to 2."),

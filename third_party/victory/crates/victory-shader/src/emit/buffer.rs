@@ -175,6 +175,23 @@ impl Lower<'_> {
             }
             return Ok(());
         }
+        // (`VICTORY_HEAP_UAV_BUFFERS=1`) A dword load through a table buffer UAV, by title address.
+        if !typed
+            && !store
+            && atomic.is_none()
+            && narrow.is_none()
+            && format.is_none()
+            && !d16
+            && let Some(xs) = self.uav_load(src, index, off, count, guard)?
+        {
+            let Some(Operand::Vector { reg, .. }) = *data else {
+                return Err("a buffer result");
+            };
+            for (k, x) in xs.into_iter().enumerate() {
+                self.write(inst, Reg::V(reg + k as u8), x, guard);
+            }
+            return Ok(());
+        }
         // A buffer the program picks from the view heap by an index it
         // computes: no used-resource entry gives its stride, the host's
         // table by heap slot does; the access becomes a raw one at the
@@ -331,6 +348,22 @@ impl Lower<'_> {
         if let Some(op) = atomic {
             let d = data.as_ref().ok_or("buffer atomic data")?;
             let vals = self.vgprs(inst, d, if op == u32::MAX { 2 } else { 1 })?;
+            // (`VICTORY_HEAP_UAV_BUFFERS=1`) by title address
+            if super::uav_address::on_uav()
+                && let Operand::Vector { reg, .. } = *d
+            {
+                let returns = matches!(inst.fields, Fields::Buffer { cache, .. } if cache.glc);
+                let old = match inst.read(Reg::V(reg)) {
+                    Some(v) if returns => self.i32_of(v)?,
+                    _ => self.s.m.i32(0),
+                };
+                if let Some(r) = self.uav_atomic(src, index, off, op, &vals, guard, old)? {
+                    if returns {
+                        self.write(inst, Reg::V(reg), r, None);
+                    }
+                    return Ok(());
+                }
+            }
             let (h, coords) = match index {
                 // A raw buffer (stride 1) read by index: the index is the byte.
                 Some(index) if used.is_some_and(|u| u.stride == 1) => {
@@ -411,6 +444,10 @@ impl Lower<'_> {
                     wide.push(self.as_int(f));
                 }
                 vals = wide;
+            }
+            // (`VICTORY_HEAP_UAV_BUFFERS=1`) dword stores by title address
+            if !typed && self.uav_store(src, index, off, &vals, guard)? {
+                return Ok(());
             }
             let mut args = Vec::new();
             let (op, name) = if typed {

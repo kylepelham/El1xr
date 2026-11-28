@@ -1079,6 +1079,8 @@ mod tests {
             heap_shaders: BTreeMap<&'static str, usize>,
             typed_dropped: usize,
             typed_ops: BTreeMap<String, usize>,
+            zero_if: BTreeMap<&'static str, usize>,
+            uav_ops: BTreeMap<String, usize>,
         }
         let add = |a: &mut BTreeMap<&'static str, usize>, b: BTreeMap<&'static str, usize>| {
             for (k, v) in b {
@@ -1214,12 +1216,22 @@ mod tests {
                                 } else {
                                     "other"
                                 };
+                                const DIMS: [&str; 8] = ["dim_1d", "dim_2d", "dim_3d", "dim_cube", "dim_1d_array", "dim_2d_array", "dim_2d_msaa", "dim_2d_msaa_array"];
+                                let extra: Option<&'static str> = match &inst.fields {
+                                    victory_shader::gfx10::Fields::Image { dim, .. } => DIMS.get(usize::from(*dim)).copied(),
+                                    _ if name.contains("d16") => Some("buf_d16"),
+                                    _ => None,
+                                };
+                                let is_write = name.contains("store") || name.contains("atomic");
                                 for leaf in d.source.leaves() {
                                     let Src::Loaded { load, first } = *leaf else { continue };
                                     let Some(a) = scalar.get(&load) else { continue };
                                     let Some(rp) = p.layout.get(a.param) else { continue };
                                     match rp.root {
                                         RootType::ResourceHeap => {
+                                            if is_write && name.starts_with("buffer_") {
+                                                *st.uav_ops.entry(format!("heap {name}")).or_default() += 1;
+                                            }
                                             *st.heap_ops.entry(op).or_default() += 1;
                                             heap_seen.insert(op);
                                         }
@@ -1231,7 +1243,14 @@ mod tests {
                                                 .filter(|u| u.root == RootType::Table && u.slot == rp.slot && u.table_offset_dwords <= dword)
                                                 .max_by_key(|u| u.table_offset_dwords)
                                             {
-                                                uses.entry((u.slot, u.table_offset_dwords)).or_default().insert(op);
+                                                let e = uses.entry((u.slot, u.table_offset_dwords)).or_default();
+                                                e.insert(op);
+                                                if let Some(x) = extra {
+                                                    e.insert(x);
+                                                }
+                                                if is_write && u.kind == ResourceType::Uav && name.starts_with("buffer_") {
+                                                    *st.uav_ops.entry(format!("table {name}")).or_default() += 1;
+                                                }
                                             }
                                         }
                                         _ => {}
@@ -1257,19 +1276,43 @@ mod tests {
                                     ResourceType::Cbv => "cbv_kept",
                                     ResourceType::Sampler => "sampler",
                                     _ if ops.is_none() => if u.kind == ResourceType::Uav { "uav_untraced" } else { "srv_untraced" },
-                                    ResourceType::Srv if has("image_read") || has("image_write") => "srv_texture",
+                                    ResourceType::Srv if has("image_read") || has("image_write") => {
+                                        match ops.and_then(|s| s.iter().find(|o| o.starts_with("dim_"))) {
+                                            Some(&"dim_1d") => "srv_texture_1d",
+                                            Some(&"dim_2d") => "srv_texture_2d",
+                                            Some(&"dim_3d") => "srv_texture_3d",
+                                            Some(&"dim_cube") => "srv_texture_cube",
+                                            Some(&"dim_1d_array") => "srv_texture_1d_array",
+                                            Some(&"dim_2d_array") => "srv_texture_2d_array",
+                                            Some(&"dim_2d_msaa") => "srv_texture_2d_msaa",
+                                            Some(&"dim_2d_msaa_array") => "srv_texture_2d_msaa_array",
+                                            _ => "srv_texture_other",
+                                        }
+                                    }
                                     ResourceType::Srv if has("bvh") => "srv_bvh",
+                                    ResourceType::Srv
+                                        if has("buf_d16") || host.half_views.contains(&(u.slot, u.table_offset_dwords)) =>
+                                    {
+                                        "srv_typed_d16_or_halves"
+                                    }
                                     ResourceType::Srv if has("buf_typed_load") => "srv_typed_buffer",
                                     ResourceType::Srv if has("buf_narrow_load") => "srv_narrow_buffer",
                                     ResourceType::Srv if has("buf_raw_load") || has("smem_load") => "srv_raw_buffer_kept",
                                     ResourceType::Srv => "srv_other",
                                     ResourceType::Uav if has("image_write") || has("image_read") => "uav_texture",
                                     ResourceType::Uav if has("buf_typed_store") || has("buf_typed_load") => "uav_typed_buffer",
+                                    ResourceType::Uav if u.stride > 1 => "uav_structured_buffer",
                                     ResourceType::Uav => "uav_raw_buffer",
                                     _ => "other",
                                 };
                                 *st.remaining.entry(cat).or_default() += 1;
                                 cats.insert(cat);
+                            }
+                            if cats.len() == 1 {
+                                *st.zero_if.entry(cats.iter().next().copied().unwrap_or("none")).or_default() += 1;
+                            }
+                            if !cats.is_empty() && cats.iter().all(|c| matches!(*c, "uav_raw_buffer" | "uav_structured_buffer")) {
+                                *st.zero_if.entry("uav_raw_or_structured_buffer").or_default() += 1;
                             }
                             for c in cats {
                                 *st.remaining_shaders.entry(c).or_default() += 1;
@@ -1297,6 +1340,10 @@ mod tests {
                     add(&mut t.heap_ops, st.heap_ops);
                     add(&mut t.heap_shaders, st.heap_shaders);
                     t.typed_dropped += st.typed_dropped;
+                    add(&mut t.zero_if, st.zero_if);
+                    for (k, v) in st.uav_ops {
+                        *t.uav_ops.entry(k).or_default() += v;
+                    }
                     for (k, v) in st.typed_ops {
                         *t.typed_ops.entry(k).or_default() += v;
                     }
@@ -1325,6 +1372,10 @@ mod tests {
         println!("HEAP ops {:?}", s.heap_ops);
         println!("HEAP shaders {:?}", s.heap_shaders);
         println!("TYPED typed={} dropped_typed_entries={}", emit::heap_typed_buffers(), s.typed_dropped);
+        println!("ZERO_IF {:?}", s.zero_if);
+        for (k, v) in &s.uav_ops {
+            println!("UAV op {k}: {v}");
+        }
         for (k, v) in &s.typed_ops {
             println!("TYPED op {k}: {v}");
         }

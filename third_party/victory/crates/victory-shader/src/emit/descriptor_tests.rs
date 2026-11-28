@@ -747,6 +747,19 @@ pub(super) fn run_by_address_with(
     words: &dyn Fn(RootType, u32) -> Option<u32>,
     n: usize,
 ) -> Vec<u32> {
+    run_by_address_all(host, label, shader, views, ranges, directory, words)[0][..n].to_vec()
+}
+
+/// [`run_by_address_with`], every UAV's words after the dispatch.
+pub(super) fn run_by_address_all(
+    host: &Host,
+    label: &str,
+    shader: &HostShader,
+    views: &[View],
+    ranges: &[u32],
+    directory: &[u32],
+    words: &dyn Fn(RootType, u32) -> Option<u32>,
+) -> Vec<Vec<u32>> {
     use super::shader::{
         MEMORY_FAULTS, SLOT_BUFFER_RANGES, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
         USER_MEMORY_BASE,
@@ -793,7 +806,7 @@ pub(super) fn run_by_address_with(
             },
         )
         .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
-    words[0][..n].to_vec()
+    words
 }
 
 #[test]

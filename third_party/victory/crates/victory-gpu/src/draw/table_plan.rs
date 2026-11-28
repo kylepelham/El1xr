@@ -83,7 +83,7 @@ impl TablePlan {
         table_address_places: &[(u8, u32)],
     ) -> Self {
         let srv_dropped = |u: &UsedResource| {
-            u.kind == ResourceType::Srv
+            matches!(u.kind, ResourceType::Srv | ResourceType::Uav)
                 && !table_address_srvs.is_empty()
                 && table_address_srvs
                     .binary_search(&(u.slot, u.table_offset_dwords))
