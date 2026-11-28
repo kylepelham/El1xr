@@ -327,6 +327,7 @@ fn present_paced(swap_chain: &IDXGISwapChain3, ready: Instant, ticket: Option<u6
     } else {
         0.0
     };
+    crate::frame_times::window(&w.intervals);
     if let Some(s) = summarize(&mut w.intervals) {
         tracing::info!("{}", line(elapsed.as_secs_f64(), &s, draws));
     }
