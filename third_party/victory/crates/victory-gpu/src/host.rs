@@ -2637,6 +2637,9 @@ struct CardPlan {
     /// slabs free for reuse) when `Host::card_done` lets the plan go, which is after the
     /// submission has run on the card.
     _uploads: Vec<crate::windowup::Chunk>,
+    /// (`VICTORY_CARD_SYNC_UPLOAD`) Upload-heap chunks staged during `SyncRec::record`,
+    /// kept alive until `Host::card_done` after the submission fence completes.
+    _staged: Option<std::sync::Arc<std::sync::Mutex<Vec<crate::windowup::Chunk>>>>,
     /// The lists of ours the plan recorded (whether the compare, the
     /// list), given back by `Host::card_done`.
     lists: Vec<(bool, Prelude)>,
@@ -9424,3 +9427,7 @@ use step_reads::blocked_by;
 #[cfg(test)]
 #[path = "host_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "host_card_bench.rs"]
+mod card_bench;

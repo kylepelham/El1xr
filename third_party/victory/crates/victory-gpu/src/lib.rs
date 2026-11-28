@@ -21,6 +21,8 @@ mod capture;
 mod barrier_skip;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod card_share;
+mod card_skip_compare;
+mod card_sync_upload;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod cold_skip;
 pub mod console;
