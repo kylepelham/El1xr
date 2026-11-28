@@ -65,7 +65,8 @@ def frame_line(t, fps, prep, draws=5000):
 
 
 def pacing_line(t, p50, p99, over100=0, draws=5000):
-    return (f"{stamp(t)}  INFO victory_gpu::pacing: frame pacing: 150 frames in 5.0 s (30.0 fps), frame time p50 "
+    frames = round(5000.0 / p50)  # consistent with the median frame, so window fps follows it
+    return (f"{stamp(t)}  INFO victory_gpu::pacing: frame pacing: {frames} frames in 5.0 s ({frames / 5:.1f} fps), frame time p50 "
             f"{p50:.1f} ms p95 {p99 - 1:.1f} ms p99 {p99:.1f} ms max {p99:.1f} ms, 3 over 50 ms, {over100} over 100 ms, "
             f"present interval sd 2.0 ms jitter 1.0 ms; {draws} draws/frame")
 
@@ -248,7 +249,8 @@ def test_a_live_verdict_takes_its_floor_from_its_own_segments():
     fps = {"A": [30.0, 0, 31.0, 0], "B": [0, 35.0, 0, 36.0]}
     result = dev_live.analyse(arm_of(), live_log(lambda label, i: fps[label][i] if i >= 0 else 30.0))
     row = dev_verdict.live_verdict(result)
-    assert row["verdict"] == "KEEP" and "fps +5.0 (floor 1.0)" in row["why"][0]
+    assert row["verdict"] == "KEEP" and row["why"][0].startswith("paired fps +14.4%")
+    assert "fps +5.0 (floor 1.0)" in row["why"][-1]  # the median rule, kept beside it
 
 
 def test_warm_stamps_follow_the_exe_and_the_overrides(tmp_path):

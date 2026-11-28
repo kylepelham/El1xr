@@ -19,6 +19,12 @@ CLUSTER_S of each other. Every frame line, pacing window and hitch line is attri
 less the first `drop_s` seconds and anything before the world settled. Per set: the median over its segments of
 fps, prep ms, p50, p99 and hitches a minute; and a noise flag for every figure whose same-set spread (A vs A,
 B vs B) exceeds the A-vs-B difference.
+
+`paired` (#273 round 6h, `bracketed`): every B segment against the mean of the A segments before and after it, in
+log fps frame-weighted over its pacing windows: the paired test `train --verdict` judges live arms by. On the fast-boot
+save, segments from world entry +80 s on lie in the static prison cell (null spread 2.8 % per launch); earlier ones in
+the diner cutscene (10 %), and `paired["diner"]` says so. Best: `start_s = 110`, `segment_s = 10`, `segments = 7`
+(world entry is about 28 s after launch; the cell is known static to world +150 s), `seconds` >= 190.
 """
 
 from __future__ import annotations
@@ -42,6 +48,8 @@ MIN_KEPT_S = 10.0
 EDGE_S = 0.25
 WORLD_DRAWS_MIN = 100.0
 LOADING_P50_MS = 100.0
+CELL_FROM_WORLD_S = 80.0
+WORLD_ENTRY_DRAWS = 200.0
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+Z)\s+")
@@ -237,6 +245,7 @@ def _figures(log: LiveLog, lo: datetime, hi: datetime) -> dict[str, float] | Non
         "p99_ms": statistics.median(w[4] for w in windows) if windows else 0.0,
         "over100_min": sum(w[5] for w in windows) / secs * 60.0 if secs else 0.0,
         "over250_min": over250 / kept * 60.0 if kept else 0.0,
+        "fw_fps": sum(w[2] for w in windows) / secs if secs else 0.0,
         "frame_lines": float(len(frames)),
         "windows": float(len(windows)),
     }
@@ -264,6 +273,33 @@ def summarise(segments: list[dict[str, object]], metrics: tuple = METRICS) -> tu
     return sets, delta, spread, noisy
 
 
+def world_entry(log: LiveLog) -> datetime | None:
+    """Start of the first pacing window with WORLD_ENTRY_DRAWS draws a frame or more."""
+    first = next((w for w in log.pacing if w[6] >= WORLD_ENTRY_DRAWS), None)
+    return first[0] - timedelta(seconds=first[1]) if first else None
+
+
+def bracketed(segments: list[dict[str, object]], world: datetime | None) -> dict[str, object] | None:
+    """Each B segment with figures against the mean of the A segments next to it (one or both), in percent of log
+    fps: mean, standard error, the differences, and whether any judged segment starts before world + CELL_FROM_WORLD_S."""
+    diffs, diner = [], False
+    for i, s in enumerate(segments):
+        if s["label"] != "B" or "figures" not in s or s["figures"]["fw_fps"] <= 0:
+            continue
+        around = [segments[j] for j in (i - 1, i + 1) if 0 <= j < len(segments) and segments[j]["label"] == "A"
+                  and "figures" in segments[j] and segments[j]["figures"]["fw_fps"] > 0]
+        if not around:
+            continue
+        base = statistics.fmean(math.log(a["figures"]["fw_fps"]) for a in around)
+        diffs.append(100.0 * (math.log(s["figures"]["fw_fps"]) - base))
+        if world is None or any(float(x["start_s"]) < CELL_FROM_WORLD_S for x in (s, *around)):
+            diner = True
+    if not diffs:
+        return None
+    se = statistics.stdev(diffs) / math.sqrt(len(diffs)) if len(diffs) >= 2 else float("inf")
+    return {"n": len(diffs), "mean_pct": statistics.fmean(diffs), "se_pct": se, "diffs": diffs, "diner": diner}
+
+
 def analyse(arm: LiveArm, text: str) -> dict[str, object]:
     """Segments, per-set medians, B-A deltas, noisy figures and problems of a live arm's log."""
     log = parse_log(text)
@@ -274,6 +310,7 @@ def analyse(arm: LiveArm, text: str) -> dict[str, object]:
         problems.append("no `settings: segment` lines: the schedule was not applied (no settings registry?)")
     elif len(groups) != arm.segments:
         problems.append(f"{len(groups)} segments logged, {arm.segments} scheduled")
+    world = world_entry(log)
     segments = []
     for i, (ts, n, values) in enumerate(groups):
         end = groups[i + 1][0] if i + 1 < len(groups) else (log.end or ts)
@@ -282,7 +319,8 @@ def analyse(arm: LiveArm, text: str) -> dict[str, object]:
         if settle is not None and settle > lo:
             lo = settle
         seg: dict[str, object] = {"index": i + 1, "n": n, "label": label, "values": values,
-                                  "kept_s": max(0.0, (end - lo).total_seconds())}
+                                  "kept_s": max(0.0, (end - lo).total_seconds()),
+                                  "start_s": (lo - world).total_seconds() if world else -1.0}
         if label == "?":
             problems.append(f"segment {i + 1} (n={n}) matches neither set: {values}")
         if settle is None or seg["kept_s"] < MIN_KEPT_S:
@@ -300,7 +338,8 @@ def analyse(arm: LiveArm, text: str) -> dict[str, object]:
         problems.append(f"segment order {''.join(seen)}, scheduled {''.join(expected)}")
     sets, delta, spread, noisy = summarise(segments)
     return {"a": arm.a, "b": arm.b, "keys": {k: list(v) for k, v in arm.keys.items()}, "segments": segments,
-            "sets": sets, "delta": delta, "spread": spread, "noisy": noisy, "problems": problems}
+            "sets": sets, "delta": delta, "spread": spread, "noisy": noisy, "problems": problems,
+            "paired": bracketed(segments, world)}
 
 
 def report_lines(rid: str, result: dict[str, object]) -> list[str]:
@@ -327,6 +366,11 @@ def report_lines(rid: str, result: dict[str, object]) -> list[str]:
             lines.append("| same-set spread | | " + " | ".join(f"{spread[k]:{spec}}" for k, _, spec, _ in METRICS) + " |")
     if result["noisy"]:
         lines += ["", f"A-vs-A spread exceeds A-vs-B for: {', '.join(result['noisy'])} (noise, not an effect)."]
+    paired = result.get("paired")
+    if paired:
+        where = "includes diner segments (before world +80 s)" if paired["diner"] else "cell segments"
+        lines += ["", (f"Paired (B against the A segments around it): {paired['mean_pct']:+.1f}% fps, se "
+                       f"{paired['se_pct']:.1f}%, {paired['n']} B segments ({where}).")]
     skipped = [f"{s['index']}{s['label']} ({s['skipped']})" for s in result["segments"] if "skipped" in s]
     if skipped:
         lines += ["", f"Segments left out: {', '.join(skipped)}."]
