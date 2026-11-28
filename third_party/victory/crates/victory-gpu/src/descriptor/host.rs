@@ -5319,6 +5319,9 @@ pub(crate) fn make(
                     let d = whole_typeless(resource, texture, false)?;
                     Some(format_cast::whole_srv(&d, d.Format.0 as u32))
                 });
+                if let Some(d) = &mut desc {
+                    super::typeless_views::fill_inherited_srv(resource, texture, d);
+                }
                 if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false) {
                     return None;
                 }
@@ -5426,6 +5429,8 @@ pub(crate) fn make(
                         && let Some(d) = whole_typeless(resource, texture, true)
                     {
                         desc = Some(format_cast::whole_uav(&d, d.Format.0 as u32));
+                    } else if let Some(d) = &mut desc {
+                        super::typeless_views::fill_inherited_uav(resource, texture, d);
                     }
                     texture
                 }

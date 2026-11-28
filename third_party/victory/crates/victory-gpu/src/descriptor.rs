@@ -21,6 +21,8 @@ mod sync_in_place;
 #[cfg(windows)]
 mod tabled_all;
 #[cfg(windows)]
+pub(crate) mod typeless_views;
+#[cfg(windows)]
 pub(crate) mod views_once;
 
 const HEAP_IIDS: [Iid; 4] = [
@@ -777,6 +779,9 @@ impl RtvRecord {
     pub(crate) fn desc(
         &self,
     ) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_RENDER_TARGET_VIEW_DESC> {
+        if typeless_views::on() {
+            return typeless_views::rtv_desc(self.resource, self.described, self.desc);
+        }
         const TEXTURE_2D: u32 = 4;
         self.host_desc(TEXTURE_2D)
     }
@@ -786,6 +791,9 @@ impl RtvRecord {
     pub(crate) fn depth_desc(
         &self,
     ) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_DEPTH_STENCIL_VIEW_DESC> {
+        if typeless_views::on() {
+            return typeless_views::dsv_desc(self.resource, self.described, self.desc);
+        }
         const TEXTURE_2D: u32 = 3;
         self.host_desc(TEXTURE_2D)
     }
