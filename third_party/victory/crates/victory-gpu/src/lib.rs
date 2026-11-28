@@ -29,6 +29,12 @@ pub mod console;
 #[cfg(windows)]
 mod commitline;
 #[cfg(windows)]
+mod commit_rest;
+#[cfg(windows)]
+mod idle_rings;
+#[cfg(windows)]
+mod inplace_free;
+#[cfg(windows)]
 mod poolslack;
 #[cfg(windows)]
 mod staging_hold;
@@ -81,9 +87,12 @@ mod bake_reuse;
 #[cfg(windows)]
 mod bake_spread;
 #[cfg(windows)]
+mod bake_world_own;
+#[cfg(windows)]
 mod bind_hash;
 #[cfg(windows)]
 mod root_memo;
+mod brlock;
 #[cfg(windows)]
 mod table_cbv_fast;
 mod table_prof;
@@ -278,6 +287,8 @@ mod tile_args_watch;
 #[cfg(windows)]
 mod material_demand;
 #[cfg(windows)]
+mod char_keep;
+#[cfg(windows)]
 mod memory;
 #[cfg(windows)]
 pub mod bvh_premap;
@@ -367,7 +378,7 @@ pub use defrag::log_defrag_counters;
 #[cfg(windows)]
 pub use host::on_failure;
 #[cfg(windows)]
-pub use inplace::{title_memory_freeing, title_memory_section, title_memory_view};
+pub use inplace::{before_virtual_free, free_hook_on, free_with_eviction, note_err87, title_memory_freeing, title_memory_section, title_memory_view};
 #[cfg(windows)]
 pub use wc_skip::title_memory_reserved;
 #[cfg(windows)]

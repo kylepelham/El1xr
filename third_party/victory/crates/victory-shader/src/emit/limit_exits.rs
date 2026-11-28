@@ -230,4 +230,50 @@ mod tests {
             v.validate(&mut off.dxil.clone()).expect("off validates");
         }
     }
+
+    /// Same loop in a console wave64 program lowered for a 32-lane host: ON moves the cap to the
+    /// exit, removes the abort block, and validates.
+    #[test]
+    fn wave64_switch_changes_translation_and_validates() {
+        let native = native_of(
+            &[
+                0x7E02_0280, // v_mov_b32 v1, 0
+                0x7D84_0300, // loop: v_cmp_eq_u32 vcc, v0, v1
+                0xBF87_0002, // s_cbranch_vccnz past the loop
+                0x4A02_0281, // v_add_nc_u32 v1, 1, v1
+                0xBF82_FFFC, // s_branch loop
+                0xD765_0002, // v_mbcnt_lo_u32_b32 v2, -1, 0
+                0x0001_00C1,
+                0xE070_0000, // buffer_store_dword v2, off, s[8:11], 0
+                0x8002_0200,
+            ],
+            true,
+            64,
+        );
+        let p = ir::build(&native.code, true, 16).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let bytes = crate::dxbc::build(&[]);
+        let c = crate::emit::Container::parse(&bytes).unwrap();
+        let wave = super::super::TEST_HOST_WAVE.replace(Some(32));
+        let translate = |on: bool| {
+            let was = FORCED.replace(Some(on));
+            let r = crate::emit::emit(&c, &native, &p, &st, &io, &res);
+            FORCED.set(was);
+            r.unwrap()
+        };
+        let (off, on) = (translate(false), translate(true));
+        let off_again = translate(false);
+        super::super::TEST_HOST_WAVE.set(wave);
+        assert_ne!(off.dxil, on.dxil);
+        assert_eq!(off_again.dxil, off.dxil);
+        #[cfg(windows)]
+        if let Ok(mut v) = crate::emit::validator::Validator::load(
+            crate::emit::validator::Validator::default_path().as_deref(),
+        ) {
+            v.validate(&mut on.dxil.clone()).expect("on validates");
+            v.validate(&mut off.dxil.clone()).expect("off validates");
+        }
+    }
 }

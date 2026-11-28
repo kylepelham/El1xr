@@ -190,6 +190,8 @@ fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
         root_uavs: lowered.root_uavs,
         root_indexed_views: res.root_indexed_views,
         half_views: lowered.half_views,
+        table_address_srvs: lowered.table_address_srvs,
+        table_address_places: lowered.table_address_places,
     };
 
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
@@ -1731,6 +1733,8 @@ fn whole_wave_f64_sum_and_cvt_f32_f64() {
         root_uavs: lowered.root_uavs,
         root_indexed_views: Vec::new(),
         half_views: lowered.half_views,
+        table_address_srvs: lowered.table_address_srvs,
+        table_address_places: lowered.table_address_places,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();
@@ -1885,6 +1889,8 @@ fn halves_go_through_a_table_as_they_are_and_name_their_views() {
         root_uavs: lowered.root_uavs,
         root_indexed_views: res.root_indexed_views,
         half_views: lowered.half_views,
+        table_address_srvs: lowered.table_address_srvs,
+        table_address_places: lowered.table_address_places,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut dxil = shader.dxil.clone();
@@ -2173,6 +2179,8 @@ fn a_format_load_read_as_halves_loads_the_integer() {
             root_uavs: l.root_uavs,
             root_indexed_views: res.root_indexed_views,
             half_views: l.half_views,
+            table_address_srvs: l.table_address_srvs,
+            table_address_places: l.table_address_places,
         }
     };
     // v1 = first[v0] (one channel).
@@ -3444,4 +3452,51 @@ fn f16_fused_multiply_adds_round_once() {
     for (backend, way) in ways {
         assert!(way[0] || way[1], "{backend}: v_pk_fma_f16 is not the exact sum rounded either way");
     }
+}
+
+/// `VICTORY_SELECT_ARMS=1`: selects on one lane condition read through arithmetic by an arm of
+/// another select on it give that arm, and the program stores the same bits on WARP and the
+/// hardware as without the pass, for ordinary values, zeros of both signs, infinities and NaNs.
+#[test]
+fn selects_read_by_an_arm_of_their_condition_store_the_same() {
+    let body = [
+        // v_cmp_lt_f32_e64 s20, v1, v2
+        &vop3(0x001, 20, vgpr(1), vgpr(2), 0)[..],
+        // v_cndmask_b32_e64 v5, v3, v4, s20: s20 ? v4 : v3
+        &vop3(0x101, 5, vgpr(3), vgpr(4), sgpr(20)),
+        // v_add_f32 v6, v5, v1; v_cndmask_b32_e64 v0, v2, v6, s20: s20 ? v4 + v1 : v2
+        &[vop2(0x03, 6, vgpr(5), 1)],
+        &vop3(0x101, 0, vgpr(2), vgpr(6), sgpr(20)),
+        // v_mul_f32 v7, v5, v5; v_cndmask_b32_e64 v7, v7, v3, s20: s20 ? v3 : v3 * v3
+        &[vop2(0x08, 7, vgpr(5), 5)],
+        &vop3(0x101, 7, vgpr(7), vgpr(3), sgpr(20)),
+        // v_add_f32 v0, v0, v7
+        &[vop2(0x03, 0, vgpr(0), 7)],
+    ]
+    .concat();
+    let build = |on: bool| {
+        super::bitcode::opt::arms::FORCED.set(on);
+        let s = build_valu_cs(&body);
+        super::bitcode::opt::arms::FORCED.set(false);
+        s
+    };
+    let (off, on) = (build(false), build(true));
+    // (the inner select goes; its register read as a float is made again of each arm)
+    assert_ne!(on.dxil, off.dxil, "the pass changed nothing");
+    let f = f32::to_bits;
+    let (nan, inf) = (f32::NAN.to_bits(), f32::INFINITY.to_bits());
+    let mut cases = Vec::new();
+    for a in [f(1.0), f(-2.5), f(0.0), f(-0.0), inf, nan] {
+        for b in [f(2.0), f(-3.0), f(0.0), nan] {
+            cases.push([a, b, f(1.5), f(-0.75)]);
+            cases.push([a, b, f(-0.0), inf]);
+        }
+    }
+    let mut want = std::collections::HashMap::new();
+    run_cases(&off, &cases, |backend, i, _, got| {
+        want.insert((backend.to_string(), i), got);
+    });
+    run_cases(&on, &cases, |backend, i, c, got| {
+        assert_eq!(Some(&got), want.get(&(backend.to_string(), i)), "{backend}: case {c:08x?}");
+    });
 }
