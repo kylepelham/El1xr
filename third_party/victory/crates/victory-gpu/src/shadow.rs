@@ -38,6 +38,8 @@ pub(crate) mod plan_split;
 pub(crate) mod plan_snapshot;
 #[path = "shadow_copied_shared.rs"]
 pub(crate) mod copied_shared;
+#[path = "shadow_pending_shared.rs"]
+pub(crate) mod pending_shared;
 #[path = "shadow_refresh_stamp.rs"]
 pub(crate) mod refresh_stamp;
 #[path = "shadow_merge_due.rs"]
@@ -757,7 +759,7 @@ pub(crate) struct Shadow {
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
     /// title memory there is older than the copy.
-    pending: Mutex<pending::Pending>,
+    pending: pending_shared::PendingLock,
     /// Lock-free mirror of `!pending.is_empty()` so read-only buffers and
     /// windows skip acquiring `pending` on every refresh and flight check.
     has_pending: AtomicBool,
@@ -5183,7 +5185,7 @@ impl Shadow {
             len,
             copied: copied_shared::CopiedLock::new(CopiedPages::with_base(pages, (start / PAGE as u64) as usize)),
             watched: AtomicU8::new(0),
-            pending: Mutex::default(),
+            pending: pending_shared::PendingLock::default(),
             has_pending: AtomicBool::new(false),
             stamp: refresh_stamp::Stamp::default(),
             flights: Mutex::default(),
@@ -5352,11 +5354,7 @@ impl Shadow {
         let need_resync = self.resync_count.load(Ordering::Acquire) > 0;
         if from < to && (need_other || need_resync) {
             let busy_raw: Vec<(usize, usize)> = if self.has_pending.load(Ordering::Acquire) {
-                self.pending
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .overlapping(from, to)
-                    .collect()
+                self.pending.look().overlapping(from, to).collect()
             } else {
                 Vec::new()
             };
@@ -5903,8 +5901,7 @@ impl Shadow {
         }
         let busy: Vec<(usize, usize)> = self
             .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .look()
             .overlapping(from, to)
             .map(|(a, e)| (a.max(from), e.min(to)))
             .collect();
@@ -5957,8 +5954,7 @@ impl Shadow {
         }
         let busy: Vec<(usize, usize)> = self
             .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .look()
             .overlapping(from, to)
             .map(|(a, e)| (a.max(from), e.min(to)))
             .collect();
@@ -6012,8 +6008,7 @@ impl Shadow {
         }
         let busy: Vec<(usize, usize)> = self
             .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .look()
             .overlapping(from, to)
             .map(|(a, e)| (a.max(from), e.min(to)))
             .collect();
@@ -6205,7 +6200,7 @@ impl Shadow {
         if crate::trace_va::on() {
             let end = address + len;
             let busy = if self.has_pending.load(Ordering::Acquire) {
-                let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                let pending = self.pending.look();
                 pending.overlapping(address, end).count() as u64
             } else {
                 0
@@ -6282,12 +6277,12 @@ impl Shadow {
             }
             return bytes;
         }
-        let mut busy: Vec<(usize, usize)> = self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .overlapping(from, to)
-            .collect();
+        let prof_p = crate::refresh_prof::start();
+        let mut busy: Vec<(usize, usize)> = self.pending.look().overlapping(from, to).collect();
+        if prof_p.is_some() {
+            crate::refresh_prof::add(crate::refresh_prof::P::PendingCalls, 1);
+            crate::refresh_prof::finish(crate::refresh_prof::P::PendingUs, prof_p);
+        }
         if !busy.is_empty() {
             // Around ranges shaders are writing: the gaps, each as below
             // (in the world most submissions have such ranges; copying the
@@ -6465,6 +6460,7 @@ impl Shadow {
         }
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
+        let prof_u = crate::refresh_prof::start();
         let bytes = if self.deferred_count.load(Ordering::Acquire) > 0 {
             self.copy_unwatched_skipping_deferred(from, to)
         } else if !in_wide() && to - from >= 1 << 20 && wide_threads() > 1 {
@@ -6482,6 +6478,10 @@ impl Shadow {
         } else {
             self.copy(from, to)
         };
+        if prof_u.is_some() {
+            crate::refresh_prof::add(crate::refresh_prof::P::UnwatchedCalls, 1);
+            crate::refresh_prof::finish(crate::refresh_prof::P::UnwatchedUs, prof_u);
+        }
         self.profiled(profiled, from, to, bytes, true);
         #[cfg(feature = "diagnostics")]
         {

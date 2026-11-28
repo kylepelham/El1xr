@@ -259,6 +259,7 @@ fn refresh_wide(copies: Vec<HostCopy>) {
         let tasks = Arc::new(tasks);
         let keys = Arc::new(keys);
         let total = tasks.len();
+        add(F::SplitUs, pass.elapsed().as_micros() as u64);
         crate::shadow::wide_chunks(total, 1, move |start, end| {
             let mut copied = 0usize;
             let mut busy_us = 0u64;
@@ -401,9 +402,10 @@ pub(super) enum F {
     TexturesUs,
     Textures,
     TotalUs,
+    SplitUs,
 }
 
-const COUNT: usize = F::TotalUs as usize + 1;
+const COUNT: usize = F::SplitUs as usize + 1;
 
 /// Index 0: flushes in the middle of a submission (before a step that writes
 /// title memory); 1: the flush that ends its preparing.
@@ -502,7 +504,7 @@ pub(super) fn log(frames: f64) {
         let per = |f: F| s[f as usize] as f64 / frames;
         tracing::info!(
             "batch flush per frame, {name}: {:.1} flushes of {:.0} copies, {:.2} ms in all; asking ahead {:.2} ms; \
-             refreshes {:.2} ms ({:.1} passes, {:.0} tasks of them {:.0} pieces of long refreshes, {:.2} ms busy \
+             refreshes {:.2} ms ({:.1} passes, pass split {:.2} ms, {:.0} tasks of them {:.0} pieces of long refreshes, {:.2} ms busy \
              on all threads, the longest task {:.2} ms over {:.2} MB, the longest pass {:.2} ms, a copy alone \
              at the end {:.2} ms, {:.1} MB copied); fills {:.2} ms ({:.0}, {:.2} MB); textures {:.2} ms ({:.0})",
             per(F::Flushes),
@@ -511,6 +513,7 @@ pub(super) fn log(frames: f64) {
             ms(F::AskAheadUs),
             ms(F::RefreshUs),
             per(F::Passes),
+            ms(F::SplitUs),
             per(F::Tasks),
             per(F::Chunks),
             ms(F::BusyUs),
