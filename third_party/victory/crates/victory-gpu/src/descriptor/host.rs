@@ -34,11 +34,14 @@ pub(crate) mod remade_safe;
 mod shown_already;
 mod slot_wait;
 mod srgb_cast;
+pub(crate) mod stale_packed;
 pub(crate) mod swap_watch;
 mod sweep_fast;
 pub(crate) mod view_ages;
 mod view_addresses;
+pub(crate) mod buffer_ranges;
 pub(crate) mod view_cache;
+pub(crate) mod view_memo;
 pub(crate) use list_views::on as list_views;
 
 /// [`HostHeap::slot_flags`]: title slot `index` is in the queue of
@@ -237,6 +240,9 @@ pub(crate) struct HostHeap {
     /// (`VICTORY_HEAP_VIEW_ADDRESS=1`) View heaps: the title address of the view at each title
     /// slot ([`view_addresses`]).
     addresses: Option<(ID3D12Resource, u64, usize)>,
+    /// (`VICTORY_HEAP_BUFFER_ADDRESS=1`) View heaps: the buffer range of the view at each title
+    /// slot ([`buffer_ranges`]).
+    ranges: Option<buffer_ranges::Table>,
     /// Title slots holding buffer views. Such a view gets its host slot
     /// (and its memory a host copy) only when something reads it: a draw
     /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
@@ -364,7 +370,11 @@ fn views_remade_quiet() -> bool {
 /// cutscene the car seat was a green and blue checkerboard for two seconds.
 pub(crate) fn show_after() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SHOW_AFTER").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| show_after_from(std::env::var_os("VICTORY_SHOW_AFTER").as_deref()))
+}
+
+fn show_after_from(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|v| v != std::ffi::OsStr::new("0"))
 }
 
 /// Commits a texture view slot whose host descriptor was held back by
@@ -534,14 +544,71 @@ impl Spans {
 
     /// The spans that say otherwise than that a texture with the resource
     /// description `desc` lies in `[start, end)`.
-    fn against(&self, start: u64, end: u64, desc: &[u32; 14]) -> Vec<(u64, u64)> {
-        let mut spans = self.overlapping(start, end);
+    /// When `packed` is true (`VICTORY_STALE_PACKED=1`), cross-start conflicts
+    /// are limited to head spans `[s, min(e, s + HEAD))`, so packed neighbours
+    /// starting at least `HEAD` (4 KiB) apart coexist while same-start and
+    /// `< HEAD` overlaps (including overlapping sub-4 KiB linear textures)
+    /// still clash.
+    fn against_with(
+        &self,
+        start: u64,
+        end: u64,
+        desc: &[u32; 14],
+        packed: bool,
+    ) -> Vec<(u64, u64)> {
+        if end <= start {
+            return Vec::new();
+        }
+        let mut spans = if packed {
+            let lo = start.saturating_sub(HEAD - 1);
+            let hi = end.min(start.saturating_add(HEAD));
+            self.spans
+                .range((lo, 0)..(hi, 0))
+                .map(|(&span, _)| span)
+                .filter(|span| span.1 > start)
+                .collect()
+        } else {
+            self.overlapping(start, end)
+        };
         spans.retain(|span| {
             let same = span.0 == start
                 && (span.1 == end || self.spans.get(span).is_some_and(|s| s.0 == *desc));
             !same
         });
         spans
+    }
+
+    /// Packed-neighbour slots overlapping `[start, end)` strictly outside its
+    /// head span `[start, min(end, start + HEAD))`: the exact slots full-span
+    /// overlap would have evicted or blocked as `Claim::Other`.
+    fn packed_tail_neighbours(&self, start: u64, end: u64) -> u64 {
+        if end <= start {
+            return 0;
+        }
+        let lo = start.saturating_sub(HEAD - 1);
+        let hi = end.min(start.saturating_add(HEAD));
+        let before_tail = self
+            .spans
+            .range(..(start, 0))
+            .next_back()
+            .map(|(&(at, _), _)| at)
+            .filter(|&at| at < lo)
+            .map_or(0u64, |at| {
+                self.spans
+                    .range((at, 0)..=(at, u64::MAX))
+                    .filter(|(span, _)| span.1 > start)
+                    .map(|(_, s)| s.1.len() as u64)
+                    .sum()
+            });
+        let after_tail: u64 = if hi < end {
+            self.spans
+                .range((hi, 0)..(end, 0))
+                .map(|(_, s)| s.1.len() as u64)
+                .sum()
+        } else {
+            0
+        };
+        before_tail + after_tail
     }
 
     /// Slot `index` holds a view of a texture with the resource description
@@ -557,17 +624,33 @@ impl Spans {
         desc: &[u32; 14],
         newer: bool,
     ) -> Vec<u32> {
+        let (stale, kept) = self.note_with(index, start, end, desc, newer, stale_packed::on());
+        if kept > 0 {
+            stale_packed::note_kept(kept);
+        }
+        stale
+    }
+
+    fn note_with(
+        &mut self,
+        index: u32,
+        start: u64,
+        end: u64,
+        desc: &[u32; 14],
+        newer: bool,
+        packed: bool,
+    ) -> (Vec<u32>, u64) {
         if self.by_slot.get(&index) == Some(&(start, end)) {
-            return Vec::new();
+            return (Vec::new(), 0);
         }
         self.forget(index);
         if end <= start {
-            return Vec::new();
+            return (Vec::new(), 0);
         }
         let mut stale = Vec::new();
-        for span in self.against(start, end, desc) {
+        for span in self.against_with(start, end, desc, packed) {
             if !newer {
-                return stale;
+                return (stale, 0);
             }
             if let Some((_, slots)) = self.spans.remove(&span) {
                 for slot in slots {
@@ -577,13 +660,18 @@ impl Spans {
                 }
             }
         }
+        let kept = if packed && newer {
+            self.packed_tail_neighbours(start, end)
+        } else {
+            0
+        };
         self.spans
             .entry((start, end))
             .or_insert_with(|| (*desc, Default::default()))
             .1
             .insert(index);
         self.by_slot.insert(index, (start, end));
-        stale
+        (stale, kept)
     }
 
     /// The view in slot `index` starts at level `first` of its texture.
@@ -644,14 +732,35 @@ impl Spans {
         end: u64,
         desc: &[u32; 14],
     ) -> (Claim, Option<(u64, u64)>) {
-        if self.by_slot.get(&index) == Some(&(start, end)) {
-            return (Claim::Own, None);
+        let (claim, against, unblocked) =
+            self.claim_with(index, start, end, desc, stale_packed::on());
+        if unblocked {
+            stale_packed::note_unblocked();
         }
-        let spans = self.against(start, end, desc);
+        (claim, against)
+    }
+
+    fn claim_with(
+        &self,
+        index: u32,
+        start: u64,
+        end: u64,
+        desc: &[u32; 14],
+        packed: bool,
+    ) -> (Claim, Option<(u64, u64)>, bool) {
+        if self.by_slot.get(&index) == Some(&(start, end)) {
+            return (Claim::Own, None, false);
+        }
+        let spans = self.against_with(start, end, desc, packed);
         match spans.first() {
-            None => (Claim::Free, None),
-            Some(&span) if spans.iter().all(|s| s.0 == start) => (Claim::SameStart, Some(span)),
-            Some(&span) => (Claim::Other, Some(span)),
+            None => {
+                let unblocked = packed && self.packed_tail_neighbours(start, end) > 0;
+                (Claim::Free, None, unblocked)
+            }
+            Some(&span) if spans.iter().all(|s| s.0 == start) => {
+                (Claim::SameStart, Some(span), false)
+            }
+            Some(&span) => (Claim::Other, Some(span), false),
         }
     }
 
@@ -1391,7 +1500,7 @@ pub(crate) static OBJECT_TEXTURE_SLOTS: std::sync::atomic::AtomicU64 =
 /// Bytes per element of a buffer view, as the console's descriptor holds
 /// them for indexed reads (structured: the stride; raw: 1, the index is the
 /// byte; typed: the format's); `None` if `view` is not a buffer view.
-fn view_stride(view: &View) -> Option<u32> {
+pub(crate) fn view_stride(view: &View) -> Option<u32> {
     const BUFFER: u32 = 1;
     let (words, unordered): (&[u32; 10], bool) = match view {
         View::Shader(_, Some(d)) if d[1] == BUFFER => (d, false),
@@ -1700,6 +1809,7 @@ impl HostHeap {
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
             addresses: (!sampler).then(view_addresses::make).flatten(),
+            ranges: (!sampler).then(buffer_ranges::make).flatten(),
             buffers: Mutex::default(),
             changed: Mutex::default(),
             textures: Mutex::new(TextureQueue::with_marks(marks.clone())),
@@ -1941,6 +2051,24 @@ impl HostHeap {
     /// and GPU address.
     pub(crate) fn addresses(&self) -> Option<(&ID3D12Resource, u64)> {
         self.addresses.as_ref().map(|a| (&a.0, a.1))
+    }
+
+    /// (`VICTORY_HEAP_BUFFER_ADDRESS=1`) The table of buffer ranges by title slot.
+    pub(crate) fn buffer_ranges(&self) -> Option<&buffer_ranges::Table> {
+        self.ranges.as_ref()
+    }
+
+    /// (`VICTORY_HEAP_BUFFER_ADDRESS=1`) Upgrades slot `index`'s buffer range entry using the
+    /// already-resolved `shadow` from the heap buffer pass (avoids a second shadow lookup).
+    pub(crate) fn write_buffer_range_shadow(
+        &self,
+        index: u32,
+        shadow: &std::sync::Arc<crate::shadow::Shadow>,
+        at: u64,
+        len: u64,
+        stride: u32,
+    ) {
+        buffer_ranges::write_shadow(&self.ranges, index, shadow, at, len, stride);
     }
 
     /// Up to `max` title slots whose texture view is due at `frame`, each
@@ -3202,6 +3330,7 @@ impl HostHeap {
             };
         }
         view_addresses::write(&self.addresses, index, view);
+        buffer_ranges::write(&self.ranges, index, view);
         // The set is only written here: a slot with its flag set is in it,
         // and the lock is taken only to put one in or to take one out.
         let flagged = self.slot_flags.get(index as usize);
@@ -3750,6 +3879,9 @@ impl HostHeap {
         record_change: bool,
     ) -> Option<(View, Option<BufferCopy>)> {
         if !self.slot_in_bounds(index, for_draw) {
+            if let Some(table) = &self.ranges {
+                buffer_ranges::write_past(table, index, handle);
+            }
             return None;
         }
         // SAFETY: the handle is a descriptor slot in title memory.
@@ -3833,6 +3965,9 @@ impl HostHeap {
             );
             for stale in stale {
                 if stale != index && !self.stale_kept(made, stale) {
+                    if made.get(stale as usize).copied().unwrap_or(0) != 0 {
+                        stale_packed::note_stale_nulled();
+                    }
                     self.unmake(made, stale);
                 }
             }
@@ -3932,6 +4067,10 @@ impl HostHeap {
                 crate::flicker_catch::count(crate::flicker_catch::Kind::SlotsMade);
                 let prior = made[index as usize];
                 made[index as usize] = key;
+                if matches!(view, View::Constant(..)) && buffer_ranges::skip_cbv_views() {
+                    buffer_ranges::note_cbv_view_skipped();
+                    self.keep(index, None);
+                } else {
                 match make(&view, self.cpu(index)) {
                     Some((kept, copy)) => {
                         self.keep(index, kept);
@@ -3964,6 +4103,7 @@ impl HostHeap {
                             }
                         }
                     }
+                }
                 }
                 self.made_too[index as usize].store(key, std::sync::atomic::Ordering::Release);
             }
@@ -5843,6 +5983,18 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The registry's default is what an unset `VICTORY_SHOW_AFTER` does
+    /// (the menu showed it off while it ran on).
+    #[test]
+    fn show_after_is_on_unless_zero_as_the_registry_says() {
+        use std::ffi::OsStr;
+        assert!(show_after_from(None));
+        assert!(show_after_from(Some(OsStr::new("1"))));
+        assert!(!show_after_from(Some(OsStr::new("0"))));
+        let default = victory_core::settings::info("VICTORY_SHOW_AFTER").unwrap().default;
+        assert_eq!(show_after_from(Some(OsStr::new(default))), show_after_from(None));
+    }
 
     #[test]
     fn the_reread_and_magenta_switches_are_live() {

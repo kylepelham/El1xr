@@ -70,6 +70,10 @@ pub(super) struct SyncItem {
     /// the chunk's buffer and offset, and each copy's offset after it (the
     /// masked runs' blocks are at their third field).
     pub(super) own: Option<(ID3D12Resource, u64, Vec<u64>)>,
+    /// (`VICTORY_CARD_SYNC_UPLOAD`) Byte offsets of the masked runs' blocks in
+    /// table order, captured at preparing so `SyncRec::record` can stage them
+    /// into upload memory without reading the raw mask pointer across threads.
+    pub(super) masked_blocks: Vec<usize>,
 }
 
 /// Everything the sync list records.
@@ -88,6 +92,12 @@ pub(super) struct SyncRec {
     /// (`VICTORY_SEND_OWN`) The chunks the items' `own` point into; the plan
     /// takes them and keeps them until its submission has run.
     pub(super) own: Vec<crate::windowup::Chunk>,
+    /// (`VICTORY_CARD_SYNC_UPLOAD`) Whether `CARD_PATCH` was compiled with
+    /// `OWN_BIT` support so masked blocks can also stage into upload memory.
+    pub(super) patch_own: bool,
+    /// (`VICTORY_CARD_SYNC_UPLOAD`) Chunks staged during [`SyncRec::record`],
+    /// shared with `CardPlan::_staged` so they outlive the GPU flight.
+    pub(super) staged: Arc<std::sync::Mutex<Vec<crate::windowup::Chunk>>>,
 }
 
 /// (`VICTORY_SEND_OWN`) Takes each item's sends out of its CPU side into a
@@ -164,11 +174,28 @@ impl SyncRec {
         masks: Option<&(ID3D12Resource, usize, u64)>,
         whole: &[Arc<crate::shadow::Shadow>],
     ) -> SyncRec {
+        let send_own = crate::send_own::on();
+        let patch_own = send_own || crate::card_sync_upload::launched_on();
         let mut items = Vec::with_capacity(dirty.len());
         for ((shadow, ranges), (copies, masked)) in dirty.iter_mut().zip(sends) {
             let Some((Some(staging), before, size)) = shadow.card_sides() else {
                 continue;
             };
+            let mut masked_blocks = Vec::new();
+            if patch_own && !send_own && !masked.is_empty() {
+                if let Some(&(_, data, _)) = masks {
+                    for &(table_at, n, _) in &masked {
+                        for k in 0..n {
+                            // SAFETY: `masks` was written by `card_before` with `n`
+                            // table entries of two u32s at `table_at`; no list reads it yet.
+                            let x = unsafe {
+                                ((data + table_at + k * 8) as *const u32).read_unaligned()
+                            };
+                            masked_blocks.push(x as usize);
+                        }
+                    }
+                }
+            }
             items.push(SyncItem {
                 shadow: shadow.clone(),
                 staging: staging.clone(),
@@ -179,12 +206,15 @@ impl SyncRec {
                 masked,
                 whole: whole.iter().any(|s| Arc::ptr_eq(s, shadow)),
                 own: None,
+                masked_blocks,
             });
         }
-        let own = if crate::send_own::on() { take_own(&mut items, masks) } else { Vec::new() };
+        let own = if send_own { take_own(&mut items, masks) } else { Vec::new() };
         SyncRec {
             items,
             own,
+            patch_own,
+            staged: Arc::new(std::sync::Mutex::new(Vec::new())),
             uploads: uploads
                 .iter()
                 .map(|(shadow, parts)| {
@@ -225,16 +255,47 @@ impl SyncRec {
             // Resolve each dirty copy's card sides once and execute in
             // 3 batched phases (Copy -> CARD_PATCH -> Rehash) to
             // collapse per-buffer barriers and compute PSO binds.
+            // (`VICTORY_CARD_SYNC_UPLOAD`) Stage permanent copies out of snooped
+            // `shared_buffer` (WB L0) into pooled upload-heap chunks (WC L0 / ReBAR)
+            // here on `send_thread` before recording Phase 1 / Phase 2.
+            let staged_items: Vec<Option<crate::card_sync_upload::StagedItem>> =
+                if crate::card_sync_upload::on() && !self.items.is_empty() {
+                    let views: Vec<crate::card_sync_upload::StageView<'_>> = self
+                        .items
+                        .iter()
+                        .map(|item| crate::card_sync_upload::StageView {
+                            shadow: &item.shadow,
+                            size: item.size,
+                            copies: item.copies.as_deref().unwrap_or(item.ranges.as_slice()),
+                            masked_runs: &item.masked,
+                            masked_blocks: &item.masked_blocks,
+                            already_owned: item.own.is_some(),
+                        })
+                        .collect();
+                    let (staged, chunks) =
+                        crate::card_sync_upload::stage_items(&views, self.patch_own);
+                    if !chunks.is_empty() {
+                        self.staged
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .extend(chunks);
+                    }
+                    staged
+                } else {
+                    Vec::new()
+                };
             let mut states = Vec::with_capacity(self.items.len());
             let mut total_bytes = 0u64;
             let mut total_ranges = 0u64;
-            for item in &self.items {
+            for (idx, item) in self.items.iter().enumerate() {
                 let copies = item.copies.as_deref().unwrap_or(item.ranges.as_slice());
                 crate::prep_cut::add(crate::prep_cut::F::SyncCopies, copies.len() as u64);
+                let staged = staged_items.get(idx).and_then(|s| s.as_ref());
                 for (i, &(a, b)) in copies.iter().enumerate() {
-                    let (from, at) = match &item.own {
-                        Some((chunk, base, at)) => (chunk, base + at[i]),
-                        None => (&item.staging, a as u64),
+                    let (from, at) = match (&item.own, staged) {
+                        (Some((chunk, base, at)), _) => (chunk, base + at[i]),
+                        (None, Some(s)) => (&s.buffer, s.base + s.range_offsets[i]),
+                        (None, None) => (&item.staging, a as u64),
                     };
                     list.CopyBufferRegion(&item.shadow.buffer, a as u64, from, at, (b - a) as u64);
                 }
@@ -289,10 +350,14 @@ impl SyncRec {
                     list.SetComputeRootSignature(root);
                     list.SetPipelineState(pso);
                     list.SetComputeRootShaderResourceView(2, mask_buffer.GetGPUVirtualAddress());
-                    for item in &self.items {
+                    for (idx, item) in self.items.iter().enumerate() {
                         if item.masked.is_empty() {
                             continue;
                         }
+                        let staged = staged_items
+                            .get(idx)
+                            .and_then(|s| s.as_ref())
+                            .filter(|s| s.has_masked);
                         list.SetComputeRootShaderResourceView(
                             1,
                             item.staging.GetGPUVirtualAddress(),
@@ -301,10 +366,17 @@ impl SyncRec {
                             3,
                             item.shadow.buffer.GetGPUVirtualAddress(),
                         );
-                        for &(table_at, blocks, own_at) in &item.masked {
+                        for (run_idx, &(table_at, blocks, own_at)) in
+                            item.masked.iter().enumerate()
+                        {
                             let mut constants = [table_at as u32, blocks as u32];
                             if let Some((chunk, base, _)) = &item.own {
                                 let at = chunk.GetGPUVirtualAddress() + base + own_at as u64;
+                                list.SetComputeRootShaderResourceView(1, at);
+                                constants[1] |= crate::send_own::OWN_BIT;
+                            } else if let Some(s) = staged {
+                                let run_off = s.masked_run_offsets[run_idx] as u64;
+                                let at = s.buffer.GetGPUVirtualAddress() + s.base + run_off;
                                 list.SetComputeRootShaderResourceView(1, at);
                                 constants[1] |= crate::send_own::OWN_BIT;
                             }

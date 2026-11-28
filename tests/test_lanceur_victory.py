@@ -85,6 +85,7 @@ REGLAGES = {
     "VICTORY_DSTORAGE_STAGING_MB": "256",
     "VICTORY_DSTORAGE_POLL_WAIT": "1",
     "VICTORY_BAKE_STAGE_ALL": "1",
+    "VICTORY_WIDE_LOCK": "1",
     "VICTORY_MENU": "1",
     "VICTORY_ASYNC_SUBMIT": "1",
 }
@@ -544,6 +545,18 @@ def test_precompile_ray_tracing_also_warms_the_other_variant(tmp_path, faux_outi
     fini, appels, _, _ = _lancer(tmp_path / "seul", faux_outil, options=("-Precompile",), code_victory=0)
     assert [a.split()[1] for a in appels[1:]] == ["warm", "run"], appels
 
+    fini, appels, _, _ = _lancer(
+        tmp_path / "native",
+        faux_outil,
+        echo=(nom,),
+        code_victory=0,
+        commande="-Precompile -PrecompileRayTracing -Override @{ VICTORY_RAY_TRACING_NATIVE = '1' }",
+    )
+    assert fini.returncode == 0, fini.stderr
+    assert [a.split()[1] for a in appels[1:]] == ["warm", "warm", "warm", "run"], appels
+    vus = [l.split("=", 1)[1] for l in fini.stdout.splitlines() if l.startswith(nom + "=")]
+    assert vus == ["unset", "on", "native", "unset"]
+
 
 def test_mute_switch_sets_victory_mute_and_allows_override(tmp_path, faux_outil):
     texte = _lanceur()
@@ -675,3 +688,60 @@ def test_dev_runs_ignore_the_users_settings_file():
     import dev
     cmd = dev.build_launcher_command(game_dir=Path("G:/jeu"), diag=False, overrides={})
     assert cmd[-1].startswith("$env:VICTORY_SETTINGS_FILE = 'none'; $env:VICTORY_AUTO_A_PADS = '1'; & ")
+
+
+def test_skip_build_runs_existing_victory_without_invoking_cargo(tmp_path, faux_outil):
+    # Even if cargo would fail, -SkipBuild must never invoke it (prevents deadlock under dev.py --quiet).
+    fini, appels, _, jeu = _lancer(
+        tmp_path / "rel", faux_outil, code_cargo=CODE_ECHEC_CARGO, options=("-SkipBuild",),
+    )
+    assert fini.returncode == CODE_SORTIE_VICTORY, fini.stderr
+    assert appels == [f"victory run {jeu / 'game_scarlett_master.exe'} --execute"]
+    assert "discord: 0" in fini.stdout.splitlines()
+
+    fini, appels, _, jeu = _lancer(
+        tmp_path / "lto", faux_outil, code_cargo=CODE_ECHEC_CARGO,
+        options=("-SkipBuild", "-CargoProfile", "release-lto"),
+    )
+    assert fini.returncode == CODE_SORTIE_VICTORY, fini.stderr
+    assert appels == [f"victory run {jeu / 'game_scarlett_master.exe'} --execute"]
+
+    fini, appels, _, jeu = _lancer(
+        tmp_path / "pre", faux_outil, code_cargo=CODE_ECHEC_CARGO,
+        options=("-SkipBuild", "-Precompile", "-NoGame"), code_victory=0,
+    )
+    assert fini.returncode == 0, fini.stderr
+    assert len(appels) == 1 and appels[0].startswith("victory warm ")
+
+
+def test_skip_build_fails_clearly_when_victory_exe_is_missing(tmp_path, faux_outil):
+    base = tmp_path / "missing"
+    script = base / "depot" / "tools" / "lancer_victory.ps1"
+    script.parent.mkdir(parents=True)
+    shutil.copy(RACINE / "tools" / "lancer_victory.ps1", script)
+    manifeste = base / "depot" / "third_party" / "victory" / "Cargo.toml"
+    manifeste.parent.mkdir(parents=True)
+    manifeste.write_text("", encoding="utf-8")
+    jeu = base / "jeu"
+    jeu.mkdir()
+    (jeu / "game_scarlett_master.exe").write_bytes(b"")
+    cible, outils = base / "cible", base / "outils"
+    cible.mkdir()
+    outils.mkdir()
+    _poser_outil(faux_outil, outils / "cargo.exe")
+    journal = base / "appels.log"
+    env = {
+        **os.environ,
+        "PATH": f"{outils}{os.pathsep}{os.environ['PATH']}",
+        "CARGO_TARGET_DIR": str(cible),
+        "FAKE_TOOL_LOG": str(journal),
+        "VICTORY_SETTINGS_FILE": "none",
+    }
+    fini = subprocess.run(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script),
+         "-GameDir", str(jeu), "-SkipBuild"],
+        env=env, capture_output=True, text=True, timeout=120,
+    )
+    assert fini.returncode != 0
+    assert "-SkipBuild requested" in fini.stderr and "does not exist" in fini.stderr
+    assert not journal.exists() or journal.read_text(encoding="utf-8").strip() == ""
