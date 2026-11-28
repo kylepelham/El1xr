@@ -1034,6 +1034,263 @@ mod tests {
         assert_eq!(worker_threads(Some(8), Some(32)), 8);
         assert_eq!(worker_threads(Some(0), Some(32)), 1);
     }
+
+    /// Offline corpus audit for `VICTORY_HEAP_TABLE_BUFFERS` (run with
+    /// `VICTORY_HEAP_BUFFER_ADDRESS=1 VICTORY_HEAP_TABLE_BUFFERS=1 ... -- --ignored --nocapture`):
+    /// table entries left for `TablePlan` with the constant buffers read by address
+    /// (`HEAP_BUFFER_ADDRESS=1` alone) and with the table buffer SRVs dropped too, and what kind
+    /// of access the remaining table entries and the heap-indexed descriptors serve.
+    #[test]
+    #[ignore = "offline corpus audit over shaders.rpf (EL1XR_SHADERS_RPF)"]
+    fn audit_table_buffers_and_remaining_table_drivers() {
+        use super::{AtomicUsize, HashSet, Mutex, Ordering, ShaderError, emit, lock};
+        use std::collections::{BTreeMap, BTreeSet, HashMap};
+        use victory_shader::emit::{TABLE_SLOT_KEPT, USER_TABLE_SLOT};
+        use victory_shader::resource::{Role, Source as Src};
+        use victory_shader::{Container, FourCC, HwStage, ResourceType, RootType, io, resource};
+        use victory_shader::{native_programs, structure};
+
+        let path = std::env::var_os("EL1XR_SHADERS_RPF")
+            .map_or_else(|| std::path::PathBuf::from(r"E:\Gta6\Game\shaders.rpf"), Into::into);
+        let data = std::fs::read(&path).expect("shaders.rpf");
+        let jobs = crate::shader::sources(&data);
+        let seen = Mutex::new(HashSet::new());
+        let next = AtomicUsize::new(0);
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(12);
+
+        #[derive(Default)]
+        struct Stats {
+            programs: usize,
+            emitted: usize,
+            failed: BTreeMap<String, usize>,
+            // [shaders with any table entry, entries, groups] off / hba / hba+tb
+            plans: [[usize; 3]; 3],
+            shaders_dropping: usize,
+            dropped: usize,
+            places: usize,
+            groups_emptied: usize,
+            shaders_emptied: usize,
+            remaining: BTreeMap<&'static str, usize>,
+            remaining_shaders: BTreeMap<&'static str, usize>,
+            heap_ops: BTreeMap<&'static str, usize>,
+            heap_shaders: BTreeMap<&'static str, usize>,
+        }
+        let add = |a: &mut BTreeMap<&'static str, usize>, b: BTreeMap<&'static str, usize>| {
+            for (k, v) in b {
+                *a.entry(k).or_default() += v;
+            }
+        };
+        let total = Mutex::new(Stats::default());
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                scope.spawn(|| {
+                    let mut st = Stats::default();
+                    while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        let Some(bytes) = job.bytes() else { continue };
+                        let Ok(container) = Container::parse(&bytes) else { continue };
+                        let Some(dxil) = container.part(FourCC::DXIL).map(|p| p.data) else { continue };
+                        if !lock(&seen).insert(blake3::hash(dxil)) {
+                            continue;
+                        }
+                        let Ok(mut programs) = native_programs(dxil) else { continue };
+                        for program in &mut programs {
+                            emit::host_form(&container, program);
+                        }
+                        for p in programs {
+                            if !matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs) {
+                                continue;
+                            }
+                            let Ok(program) = victory_shader::spill::build(&p) else { continue };
+                            let Ok(s) = structure::structure(&program) else { continue };
+                            let Ok(r) = resource::track(&program, &p.layout, p.stage, Some(&s)) else { continue };
+                            let Ok(i) = io::raise(&program, &p) else { continue };
+                            st.programs += 1;
+                            let emitted = match emit::emit(&container, &p, &program, &s, &i, &r) {
+                                Err(ShaderError::Unsupported { what, .. }) if what == "a constant lane mask" => {
+                                    structure::without_live_quads(|| structure::structure(&program))
+                                        .and_then(|s| emit::emit(&container, &p, &program, &s, &i, &r))
+                                }
+                                other => other,
+                            };
+                            let host = match emitted {
+                                Ok(h) => h,
+                                Err(e) => {
+                                    let why = match e {
+                                        ShaderError::Unsupported { what, .. } => what.to_string(),
+                                        e => e.to_string(),
+                                    };
+                                    let hash = blake3::hash(&bytes).to_hex()[..16].to_owned();
+                                    *st.failed.entry(format!("{why} #{hash} {:?}", p.stage)).or_default() += 1;
+                                    continue;
+                                }
+                            };
+                            st.emitted += 1;
+                            // `table_plan::cbvs_by_address`
+                            let asks = |slot: u8, dword: u32| {
+                                host.user_data.iter().any(|u| {
+                                    u.root == RootType::Other(USER_TABLE_SLOT) && u.slot == slot && u.dword == dword
+                                })
+                            };
+                            let by_address: BTreeSet<u8> = host
+                                .user_data
+                                .iter()
+                                .filter(|u| u.root == RootType::Other(USER_TABLE_SLOT) && u.dword == 0)
+                                .map(|u| u.slot)
+                                .filter(|&slot| !asks(slot, TABLE_SLOT_KEPT))
+                                .collect();
+                            let off: Vec<_> = p.used.iter().filter(|u| u.root == RootType::Table).collect();
+                            let hba: Vec<_> = off
+                                .iter()
+                                .copied()
+                                .filter(|u| !(u.kind == ResourceType::Cbv && by_address.contains(&u.slot)))
+                                .collect();
+                            let tb: Vec<_> = hba
+                                .iter()
+                                .copied()
+                                .filter(|u| {
+                                    !(u.kind == ResourceType::Srv
+                                        && host.table_address_srvs.contains(&(u.slot, u.table_offset_dwords)))
+                                })
+                                .collect();
+                            let half: BTreeSet<u8> = host.half_views.iter().map(|&(s, _)| s).collect();
+                            let groups = |v: &[&victory_shader::UsedResource]| -> BTreeSet<u8> {
+                                v.iter().map(|u| u.slot).chain(half.iter().copied()).collect()
+                            };
+                            let (g_off, g_hba, g_tb) = (groups(&off), groups(&hba), groups(&tb));
+                            for (k, (v, g)) in [(&off, &g_off), (&hba, &g_hba), (&tb, &g_tb)].into_iter().enumerate() {
+                                st.plans[k][0] += usize::from(!g.is_empty());
+                                st.plans[k][1] += v.len();
+                                st.plans[k][2] += g.len();
+                            }
+                            let dropped = hba.len() - tb.len();
+                            st.shaders_dropping += usize::from(dropped > 0);
+                            st.dropped += dropped;
+                            st.places += host.table_address_places.len();
+                            st.groups_emptied += g_hba.difference(&g_tb).count();
+                            st.shaders_emptied += usize::from(!g_hba.is_empty() && g_tb.is_empty());
+
+                            // What each descriptor access does, by table entry and for the heap.
+                            let scalar: HashMap<_, _> = r.scalar.iter().copied().collect();
+                            let mut uses: HashMap<(u8, u32), BTreeSet<&'static str>> = HashMap::new();
+                            let mut heap_seen = BTreeSet::new();
+                            for d in r.descriptors.iter().filter(|d| d.role == Role::Resource) {
+                                let name = program.blocks[d.site.0].insts[d.site.1].name();
+                                let typed = name.contains("format") || name.starts_with("tbuffer");
+                                let narrow = ["byte", "short", "d16"].iter().any(|n| name.contains(n));
+                                let op: &'static str = if name.starts_with("image_bvh") {
+                                    "bvh"
+                                } else if name.starts_with("image_") {
+                                    if name.contains("store") || name.contains("atomic") { "image_write" } else { "image_read" }
+                                } else if name.starts_with("s_buffer_load") {
+                                    "smem_load"
+                                } else if name.starts_with("buffer_atomic") {
+                                    "buf_atomic"
+                                } else if name.contains("store") {
+                                    if typed { "buf_typed_store" } else if narrow { "buf_narrow_store" } else { "buf_raw_store" }
+                                } else if name.starts_with("buffer_") || name.starts_with("tbuffer_") {
+                                    if typed { "buf_typed_load" } else if narrow { "buf_narrow_load" } else { "buf_raw_load" }
+                                } else {
+                                    "other"
+                                };
+                                for leaf in d.source.leaves() {
+                                    let Src::Loaded { load, first } = *leaf else { continue };
+                                    let Some(a) = scalar.get(&load) else { continue };
+                                    let Some(rp) = p.layout.get(a.param) else { continue };
+                                    match rp.root {
+                                        RootType::ResourceHeap => {
+                                            *st.heap_ops.entry(op).or_default() += 1;
+                                            heap_seen.insert(op);
+                                        }
+                                        RootType::Table => {
+                                            let dword = a.offset / 4 + u32::from(first);
+                                            if let Some(u) = p
+                                                .used
+                                                .iter()
+                                                .filter(|u| u.root == RootType::Table && u.slot == rp.slot && u.table_offset_dwords <= dword)
+                                                .max_by_key(|u| u.table_offset_dwords)
+                                            {
+                                                uses.entry((u.slot, u.table_offset_dwords)).or_default().insert(op);
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            for op in heap_seen {
+                                *st.heap_shaders.entry(op).or_default() += 1;
+                            }
+                            let mut cats = BTreeSet::new();
+                            for u in &tb {
+                                let ops = uses.get(&(u.slot, u.table_offset_dwords));
+                                let has = |o: &str| ops.is_some_and(|s| s.contains(o));
+                                let cat = match u.kind {
+                                    ResourceType::Cbv => "cbv_kept",
+                                    ResourceType::Sampler => "sampler",
+                                    _ if ops.is_none() => if u.kind == ResourceType::Uav { "uav_untraced" } else { "srv_untraced" },
+                                    ResourceType::Srv if has("image_read") || has("image_write") => "srv_texture",
+                                    ResourceType::Srv if has("bvh") => "srv_bvh",
+                                    ResourceType::Srv if has("buf_typed_load") => "srv_typed_buffer",
+                                    ResourceType::Srv if has("buf_narrow_load") => "srv_narrow_buffer",
+                                    ResourceType::Srv if has("buf_raw_load") || has("smem_load") => "srv_raw_buffer_kept",
+                                    ResourceType::Srv => "srv_other",
+                                    ResourceType::Uav if has("image_write") || has("image_read") => "uav_texture",
+                                    ResourceType::Uav if has("buf_typed_store") || has("buf_typed_load") => "uav_typed_buffer",
+                                    ResourceType::Uav => "uav_raw_buffer",
+                                    _ => "other",
+                                };
+                                *st.remaining.entry(cat).or_default() += 1;
+                                cats.insert(cat);
+                            }
+                            for c in cats {
+                                *st.remaining_shaders.entry(c).or_default() += 1;
+                            }
+                        }
+                    }
+                    let mut t = lock(&total);
+                    t.programs += st.programs;
+                    t.emitted += st.emitted;
+                    for (k, v) in st.failed {
+                        *t.failed.entry(k).or_default() += v;
+                    }
+                    for k in 0..3 {
+                        for j in 0..3 {
+                            t.plans[k][j] += st.plans[k][j];
+                        }
+                    }
+                    t.shaders_dropping += st.shaders_dropping;
+                    t.dropped += st.dropped;
+                    t.places += st.places;
+                    t.groups_emptied += st.groups_emptied;
+                    t.shaders_emptied += st.shaders_emptied;
+                    add(&mut t.remaining, st.remaining);
+                    add(&mut t.remaining_shaders, st.remaining_shaders);
+                    add(&mut t.heap_ops, st.heap_ops);
+                    add(&mut t.heap_shaders, st.heap_shaders);
+                });
+            }
+        });
+        let s = total.into_inner().unwrap_or_else(|e| e.into_inner());
+        println!(
+            "AUDIT hba={} tb={} programs={} emitted={} failed={:?}",
+            emit::heap_buffer_address(),
+            emit::heap_table_buffers(),
+            s.programs,
+            s.emitted,
+            s.failed
+        );
+        for (name, k) in [("off", 0), ("hba", 1), ("hba+tb", 2)] {
+            let [shaders, entries, groups] = s.plans[k];
+            println!("PLAN {name}: shaders_with_table_entries={shaders} entries={entries} groups={groups}");
+        }
+        println!(
+            "TB vs HBA: shaders_dropping={} entries_dropped={} address_places={} groups_emptied={} shaders_emptied={}",
+            s.shaders_dropping, s.dropped, s.places, s.groups_emptied, s.shaders_emptied
+        );
+        println!("REMAINING entries {:?}", s.remaining);
+        println!("REMAINING shaders {:?}", s.remaining_shaders);
+        println!("HEAP ops {:?}", s.heap_ops);
+        println!("HEAP shaders {:?}", s.heap_shaders);
+    }
 }
 
 /// (bootfast) `victory warm --recipes`: the host pipeline of every recipe in

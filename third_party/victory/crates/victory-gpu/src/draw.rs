@@ -2012,26 +2012,33 @@ impl State {
         crate::memory::ready_buffers(list, heap)
     }
 
-    /// (`VICTORY_HEAP_BUFFER_ADDRESS=1`) Ensures `SLOT_BUFFER_RANGES` entries and host copies are
-    /// ready for every table constant buffer read by title address before the draw runs.
-    fn ensure_cbv_address_slots(&self, compute: bool, slots: &[(u8, u32)]) {
+    /// (`VICTORY_HEAP_BUFFER_ADDRESS=1`, `VICTORY_HEAP_TABLE_BUFFERS=1`) Ensures
+    /// `SLOT_BUFFER_RANGES` entries and host copies are ready for every table constant buffer
+    /// and table buffer SRV read by title address before the draw runs.
+    fn ensure_address_slots(
+        &self,
+        list: &HostList,
+        compute: bool,
+        slots: &[(u8, u32)],
+        indexed: &[victory_shader::resource::RootIndexedView],
+    ) {
         let roots = self.roots_ref(compute);
         let mut last: Option<(u8, u64, &'static crate::descriptor::Heap, &crate::descriptor::host::HostHeap)> = None;
-        for &(root_slot, desc) in slots {
+        let mut ensure = |root_slot: u8, desc: u32| {
             let (table, heap, host) = match last {
                 Some((s, t, hp, hh)) if s == root_slot => (t, hp, hh),
                 _ => {
                     let Some(&Root::Table(table)) = roots.get(usize::from(root_slot)) else {
-                        continue;
+                        return;
                     };
                     let Some(heap) = self.heap_of(table) else {
-                        continue;
+                        return;
                     };
                     if heap.samplers() || (table - heap.start) % 32 != 0 {
-                        continue;
+                        return;
                     }
                     let Some(host) = heap.host() else {
-                        continue;
+                        return;
                     };
                     last = Some((root_slot, table, heap, host));
                     (table, heap, host)
@@ -2039,7 +2046,20 @@ impl State {
             };
             let title_slot = ((table - heap.start) / 32) as u32 + desc;
             let view = crate::descriptor::view(table + u64::from(desc) * 32);
-            crate::descriptor::host::buffer_ranges::ensure_slot(host, title_slot, view.as_ref());
+            crate::descriptor::host::buffer_ranges::ensure_slot(list, host, title_slot, view.as_ref());
+        };
+        for &(root_slot, desc) in slots {
+            ensure(root_slot, desc);
+        }
+        for idx in indexed {
+            let constant = self.user_value(
+                compute,
+                idx.constant_slot,
+                RootType::Constants,
+                idx.constant_dword,
+            );
+            let desc = idx.byte_offset.wrapping_add(constant << idx.shift) / 32;
+            ensure(idx.table_slot, desc);
         }
     }
 
@@ -2311,10 +2331,16 @@ impl State {
             // copied back into title memory afterwards.
             let writes = (t.stores || !write_skip())
                 && !crate::pipeline::builder_quarantined(self.pipeline as This);
-            // (`VICTORY_HEAP_BUFFER_ADDRESS=1`) Populate table constant buffer ranges and
-            // copies before `memory_ready` so per-draw tables never flash zeros on frame 1.
-            if !t.tables.cbv_address_slots.is_empty() {
-                self.ensure_cbv_address_slots(compute, &t.tables.cbv_address_slots);
+            // (`VICTORY_HEAP_BUFFER_ADDRESS=1`, `VICTORY_HEAP_TABLE_BUFFERS=1`) Populate table
+            // CBV and buffer SRV ranges and copies before `memory_ready` so per-draw tables never
+            // flash zeros on frame 1.
+            if !t.tables.address_slots.is_empty() || !t.tables.address_indexed.is_empty() {
+                self.ensure_address_slots(
+                    list,
+                    compute,
+                    &t.tables.address_slots,
+                    &t.tables.address_indexed,
+                );
             }
             // Title memory by address: what the shader finds it by.
             let memory = if t
@@ -4916,6 +4942,8 @@ impl State {
                     // that reads them in the title's formats.)
                     hash = (hash.rotate_left(5) ^ u64::from(group.has_half(k * 8)))
                         .wrapping_mul(K);
+                    hash = (hash.rotate_left(5) ^ u64::from(group.has_address_srv(k * 8)))
+                        .wrapping_mul(K);
                 }
                 // (Another table than the same slots made with their constant buffers.)
                 hash = (hash.rotate_left(5) ^ u64::from(group.cbv_by_address)).wrapping_mul(K);
@@ -5114,6 +5142,8 @@ impl State {
                 match view {
                     // (`VICTORY_HEAP_BUFFER_ADDRESS=1`) Read by title address: nothing to copy.
                     Some(View::Constant(..)) if group.cbv_by_address => host.make_null(index),
+                    // (`VICTORY_HEAP_TABLE_BUFFERS=1`) Buffer SRV read by title address: no host view.
+                    Some(_) if group.has_address_srv(k * 8) => host.make_null(index),
                     Some(View::Constant(address, size)) => {
                         let written = crate::port_cbv::written_level();
                         if written > 0

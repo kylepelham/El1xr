@@ -562,6 +562,8 @@ fn run_on_card(
         root_uavs: out.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
         half_views: out.half_views,
+        table_address_srvs: out.table_address_srvs,
+        table_address_places: out.table_address_places,
     };
     assert!(shader.root_cbvs.is_empty() && shader.root_uavs.is_empty());
     let mut srvs = shader.root_srvs.clone();

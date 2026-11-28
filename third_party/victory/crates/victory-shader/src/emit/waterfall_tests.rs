@@ -97,6 +97,8 @@ fn lower_cs32_with(words: &[u32], buffers: bool) -> (HostShader, u32, bool) {
         root_uavs: lowered.root_uavs,
         root_indexed_views: Vec::new(),
         half_views: lowered.half_views,
+        table_address_srvs: lowered.table_address_srvs,
+        table_address_places: lowered.table_address_places,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone())

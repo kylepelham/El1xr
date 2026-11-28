@@ -1067,3 +1067,228 @@ fn a_direct_buffer_range_reads_its_copy_without_touching_the_memory_directory() 
     assert_eq!(run(2, 0), [0xCC33, 0xDD44], "second direct slot");
     assert_eq!(run(5, 0), [0, 0], "empty slot returns 0");
 }
+
+fn translate_table_buffers(native: &NativeProgram, hba: bool, table_buffers: bool) -> HostShader {
+    let was_hba = super::lower::buffer_address::FORCED.replace(Some(hba));
+    let was_tb = super::lower::buffer_address::FORCED_TABLE_BUFFERS.replace(Some(table_buffers));
+    let shader = translate(native);
+    super::lower::buffer_address::FORCED.set(was_hba);
+    super::lower::buffer_address::FORCED_TABLE_BUFFERS.set(was_tb);
+    shader
+}
+
+/// A program that loads two dwords at byte `s1` from a raw buffer SRV at dword 0 of its table
+/// (root parameter 1, `s4`) and stores them to the raw UAV at dword 8 of the table.
+fn table_raw_srv_program() -> NativeProgram {
+    let mut program = native_of(&[], 4, 0);
+    let words = [
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+        0xF408_0402,
+        0xFA00_0020, // s_load_dwordx4 s[16:19], s[4:5], 0x20
+        0x7E00_0201, // v_mov_b32 v0, s1
+        0xE034_1000,
+        0x8002_0100, // buffer_load_dwordx2 v[1:2], v0, s[8:11], 0 offen
+        0xE074_0000,
+        0x8004_0100, // buffer_store_dwordx2 v[1:2], off, s[16:19], 0
+        S_ENDPGM,
+    ];
+    program.code = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    program.used[0].kind = ResourceType::Srv;
+    program.used[0].stride = 1;
+    program
+}
+
+/// A program that loads two dwords at element `s0` + byte `s1` from a 16-byte structured buffer
+/// SRV at dword 0 of its table and stores them to the raw UAV at dword 8 of the table.
+fn table_structured_srv_program() -> NativeProgram {
+    let mut program = native_of(&[], 4, 16);
+    let words = [
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+        0xF408_0402,
+        0xFA00_0020, // s_load_dwordx4 s[16:19], s[4:5], 0x20
+        0x7E00_0200, // v_mov_b32 v0, s0 (element index)
+        0x7E02_0201, // v_mov_b32 v1, s1 (byte offset within element)
+        0xE034_3000,
+        0x8002_0200, // buffer_load_dwordx2 v[2:3], v[0:1], s[8:11], 0 idxen offen
+        0xE074_0000,
+        0x8004_0200, // buffer_store_dwordx2 v[2:3], off, s[16:19], 0
+        S_ENDPGM,
+    ];
+    program.code = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    program.used[0].kind = ResourceType::Srv;
+    program
+}
+
+#[test]
+fn table_raw_and_structured_buffer_srvs_read_same_bytes_and_oob_zero_on_warp() {
+    use super::shader::{BUFFER_RANGE_DIRECT, SLOT_BUFFER_RANGES, SLOT_MEMORY, USER_TABLE_SLOT};
+    let raw_prog = table_raw_srv_program();
+    let struct_prog = table_structured_srv_program();
+    let mut scalar_prog = table_constants_program();
+    scalar_prog.used[0].kind = ResourceType::Srv;
+
+    // Gating: VICTORY_HEAP_TABLE_BUFFERS=1 requires VICTORY_HEAP_BUFFER_ADDRESS=1.
+    let gated_off = translate_table_buffers(&raw_prog, false, true);
+    assert!(!gated_off.root_srvs.contains(&SLOT_BUFFER_RANGES));
+    assert!(gated_off.table_address_srvs.is_empty());
+    assert!(gated_off.table_address_places.is_empty());
+
+    // With HEAP_BUFFER_ADDRESS=1 alone, table buffer SRVs stay on host descriptors.
+    let hba_only = translate_table_buffers(&raw_prog, true, false);
+    assert!(!hba_only.root_srvs.contains(&SLOT_BUFFER_RANGES));
+    assert!(hba_only.table_address_srvs.is_empty());
+
+    // With both switches on: raw, structured, and scalar table SRVs lower via USER_TABLE_SLOT
+    // + SLOT_BUFFER_RANGES and report (1, 0) in table_address_srvs & table_address_places.
+    let raw_by_addr = translate_table_buffers(&raw_prog, true, true);
+    let struct_plain = translate_table_buffers(&struct_prog, false, false);
+    let struct_by_addr = translate_table_buffers(&struct_prog, true, true);
+    let scalar_plain = translate_table_buffers(&scalar_prog, false, false);
+    let scalar_by_addr = translate_table_buffers(&scalar_prog, true, true);
+    for (tag, s) in [
+        ("raw", &raw_by_addr),
+        ("struct", &struct_by_addr),
+        ("scalar", &scalar_by_addr),
+    ] {
+        assert!(s.root_srvs.contains(&SLOT_BUFFER_RANGES), "{tag}");
+        assert!(s.root_srvs.contains(&SLOT_MEMORY), "{tag}");
+        assert!(
+            s.user_data
+                .iter()
+                .any(|u| u.root == RootType::Other(USER_TABLE_SLOT) && u.slot == 1 && u.dword == 0),
+            "{tag}"
+        );
+        assert_eq!(s.table_address_srvs, vec![(1, 0)], "{tag}: places={:?}", s.table_address_places);
+        assert_eq!(s.table_address_places, vec![(1, 0)], "{tag}");
+    }
+
+    // 12 dwords = 48 bytes = 3 elements of stride 16, placed at offset 0x20 inside direct copy 1.
+    let data: Vec<u32> = (0..12).map(|k| 0x400 + k).collect();
+    let mut copy_bytes = vec![0xDEAD_BEEFu32; 64];
+    copy_bytes[8..20].copy_from_slice(&data);
+    let raw_views = [
+        View::Buffer {
+            data: &data,
+            stride: super::host::Stride::Raw,
+        },
+        View::RawUav(8),
+        View::RawUavData(&copy_bytes),
+    ];
+    let struct_views = [
+        View::Buffer {
+            data: &data,
+            stride: super::host::Stride::Raw,
+        },
+        View::RawUav(8),
+        View::RawUavData(&copy_bytes),
+    ];
+    // Table title slots start at 4 (raw, stride=1) and 5 (structured, stride=16); slot 6 empty.
+    let mut ranges = vec![0u32; 4 * 8];
+    ranges[16..20].copy_from_slice(&[0x20, BUFFER_RANGE_DIRECT | 1, 48, 1]);
+    ranges[20..24].copy_from_slice(&[0x20, BUFFER_RANGE_DIRECT | 1, 48, 16]);
+    // Empty memory directory proves BUFFER_RANGE_DIRECT never touches SLOT_MEMORY.
+    let directory = vec![0u32; 2 * 8];
+
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(true) else {
+        eprintln!("no SM 6.6 warp device; skipped");
+        return;
+    };
+    let run_with = |shader: &HostShader, views: &[View], s0: u32, s1: u32, title: u32, n: usize| {
+        let words = move |root: RootType, dword: u32| match (root, dword) {
+            (RootType::Constants, 0) => Some(s0),
+            (RootType::Constants, 1) => Some(s1),
+            (RootType::Other(USER_TABLE_SLOT), 0) => Some(title),
+            _ => None,
+        };
+        run_by_address_with(&host, "warp", shader, views, &ranges, &directory, &words, n)
+    };
+
+    // 1. Raw buffer SRV: identical bytes + partial/full OOB + empty slot -> 0.
+    for (off, want) in [
+        (0u32, vec![0x400, 0x401]),
+        (16, vec![0x404, 0x405]),
+        (40, vec![0x40a, 0x40b]),
+        (44, vec![0x40b, 0]),
+        (48, vec![0, 0]),
+        (4096, vec![0, 0]),
+    ] {
+        assert_eq!(run_with(&hba_only, &raw_views, 0, off, 4, 2), want, "raw descriptor off={off}");
+        assert_eq!(run_with(&raw_by_addr, &raw_views, 0, off, 4, 2), want, "raw direct off={off}");
+    }
+    assert_eq!(run_with(&raw_by_addr, &raw_views, 0, 0, 6, 2), [0, 0], "raw empty title slot");
+
+    // 2. Structured buffer SRV (stride=16): identical bytes across elements + OOB -> 0.
+    for (elem, off, want) in [
+        (0u32, 0u32, vec![0x400, 0x401]),
+        (1, 8, vec![0x406, 0x407]),
+        (2, 4, vec![0x409, 0x40a]),
+        (2, 12, vec![0x40b, 0]),
+        (3, 0, vec![0, 0]),
+        (99, 0, vec![0, 0]),
+    ] {
+        assert_eq!(
+            run_with(&struct_plain, &struct_views, elem, off, 5, 2),
+            want,
+            "structured descriptor elem={elem} off={off}"
+        );
+        assert_eq!(
+            run_with(&struct_by_addr, &struct_views, elem, off, 5, 2),
+            want,
+            "structured direct elem={elem} off={off}"
+        );
+    }
+    assert_eq!(run_with(&struct_by_addr, &struct_views, 0, 0, 6, 2), [0, 0], "structured empty slot");
+
+    // 3. Scalar s_buffer_load_dwordx8 on a table buffer SRV: identical bytes + OOB -> 0.
+    for (off, want) in [
+        (0u32, data[0..8].to_vec()),
+        (16, data[4..12].to_vec()),
+        (32, [data[8..12].to_vec(), vec![0; 4]].concat()),
+        (48, vec![0; 8]),
+    ] {
+        assert_eq!(run_with(&scalar_plain, &raw_views, 0, off, 4, 8), want, "scalar desc off={off}");
+        assert_eq!(run_with(&scalar_by_addr, &raw_views, 0, off, 4, 8), want, "scalar direct off={off}");
+    }
+}
+
+#[test]
+fn table_buffer_srv_mixed_with_narrow_load_stays_kept_in_table_plan() {
+    // Same table descriptor 0 read by BOTH buffer_load_dword (lowered by address) and
+    // buffer_load_ubyte (stays on host descriptor): table_address_srvs must stay empty so
+    // TablePlan keeps the entry, while table_address_places still records (1, 0) for pre-pop.
+    let mut program = native_of(&[], 4, 1);
+    let words = [
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+        0xF408_0402,
+        0xFA00_0020, // s_load_dwordx4 s[16:19], s[4:5], 0x20
+        0x7E00_0201, // v_mov_b32 v0, s1
+        0xE030_1000,
+        0x8002_0100, // buffer_load_dword v1, v0, s[8:11], 0 offen
+        0xE020_1000,
+        0x8002_0200, // buffer_load_ubyte v2, v0, s[8:11], 0 offen
+        0xE074_0000,
+        0x8004_0100, // buffer_store_dwordx2 v[1:2], off, s[16:19], 0
+        S_ENDPGM,
+    ];
+    program.code = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    program.used[0].kind = ResourceType::Srv;
+    let shader = translate_table_buffers(&program, true, true);
+    assert!(
+        shader.table_address_srvs.is_empty(),
+        "descriptor also read by buffer_load_ubyte must stay in TablePlan"
+    );
+    assert_eq!(
+        shader.table_address_places,
+        vec![(1, 0)],
+        "lowered dword load still needs its slot ensured in SLOT_BUFFER_RANGES"
+    );
+}

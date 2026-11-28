@@ -659,6 +659,16 @@ fn encode(s: &HostShader) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, dword);
     }
+    word(&mut out, s.table_address_srvs.len() as u32);
+    for &(slot, dword) in &s.table_address_srvs {
+        word(&mut out, u32::from(slot));
+        word(&mut out, dword);
+    }
+    word(&mut out, s.table_address_places.len() as u32);
+    for &(slot, dword) in &s.table_address_places {
+        word(&mut out, u32::from(slot));
+        word(&mut out, dword);
+    }
     out
 }
 
@@ -732,6 +742,16 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     for _ in 0..n {
         half_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
+    let n = r.word()? as usize;
+    let mut table_address_srvs = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        table_address_srvs.push((u8::try_from(r.word()?).ok()?, r.word()?));
+    }
+    let n = r.word()? as usize;
+    let mut table_address_places = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        table_address_places.push((u8::try_from(r.word()?).ok()?, r.word()?));
+    }
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -743,6 +763,8 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_uavs,
         root_indexed_views,
         half_views,
+        table_address_srvs,
+        table_address_places,
     })
 }
 
@@ -778,6 +800,8 @@ pub(crate) mod tests {
                 shift: 5,
             }],
             half_views: vec![(0, 8), (4, 0)],
+            table_address_srvs: vec![(1, 16)],
+            table_address_places: vec![(1, 16), (1, 24)],
         }
     }
 
