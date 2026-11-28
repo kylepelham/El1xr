@@ -191,10 +191,33 @@ fn unpack(bits: u64) -> [f32; 2] {
     [f32::from_bits((bits >> 32) as u32), f32::from_bits(bits as u32)]
 }
 
+/// `VICTORY_PROBE_NO_AMBIENT=1` (off by default, live): while screen-probe BVH
+/// traces run as clean misses (`VICTORY_PROBE_TRACE=1` + `VICTORY_BVH_NO_HIT=1`),
+/// step aside for the diffuse stand-in (`Role::Resolve`), the inject clear
+/// (`probes_blind`), and `VICTORY_SKIN_FILL` while keeping `Role::Air` and
+/// `Role::Radiance`/specular stand-ins active.
+fn probe_no_ambient() -> bool {
+    static SET: victory_core::settings::Live =
+        victory_core::settings::Live::new("VICTORY_PROBE_NO_AMBIENT", |v| u64::from(v == Some("1")));
+    SET.get_bool()
+}
+
+/// Whether live screen-probe misses replace the stand-in for `role`.
+fn probe_steps_aside(role: Role, probe_active: bool, no_ambient: bool) -> bool {
+    probe_active && no_ambient && role == Role::Resolve
+}
+
+/// Whether live screen-probe misses replace the diffuse stand-in and probe atlas
+/// fills (`Role::Resolve`, `zero_out`'s inject clear, `VICTORY_SKIN_FILL`).
+pub(crate) fn probe_diffuse_live() -> bool {
+    probe_steps_aside(Role::Resolve, crate::pipeline::probe_trace_active(), probe_no_ambient())
+}
+
 /// Whether the stand-in following `role` is on: set, and the title's rays
 /// find nothing there ([`rays_find`]).
 pub(crate) fn on(role: Role) -> bool {
     (set() != Set::Off || specular().is_some())
+        && !probe_steps_aside(role, crate::pipeline::probe_trace_active(), probe_no_ambient())
         && !(crate::pipeline::builder_runs()
             && rays_find(
                 role,
@@ -207,13 +230,14 @@ pub(crate) fn on(role: Role) -> bool {
 /// Whether the screen probes' rays find nothing ([`rays_find`] for the diffuse light), the
 /// stand-in set or not (`crate::zero_out`'s inject).
 pub(crate) fn probes_blind() -> bool {
-    !(crate::pipeline::builder_runs()
-        && rays_find(
-            Role::Resolve,
-            victory_core::settings::ray_tracing::on(),
-            crate::rt_hit_only::reflections_walk(),
-            crate::rt_hit_only::probes_walk(),
-        ))
+    !probe_diffuse_live()
+        && !(crate::pipeline::builder_runs()
+            && rays_find(
+                Role::Resolve,
+                victory_core::settings::ray_tracing::on(),
+                crate::rt_hit_only::reflections_walk(),
+                crate::rt_hit_only::probes_walk(),
+            ))
 }
 
 /// With the structure builder running: whether the rays `role`'s stand-in
@@ -1541,6 +1565,17 @@ mod tests {
         assert_eq!(role(b"..CS_CacheScreenSpaceRadiance_eed2fc35.."), Some(Role::Radiance));
         assert_eq!(role(b"CS_AccumulateLocalLightInscatteringVolume_7e2f5eef"), Some(Role::Air));
         assert_eq!(role(b"CS_TemporalResolve"), None);
+    }
+
+    #[test]
+    fn probe_no_ambient_steps_aside_only_for_diffuse_resolve() {
+        assert!(probe_steps_aside(Role::Resolve, true, true));
+        for other in [Role::Radiance, Role::Air, Role::Miss, Role::Reflect, Role::Knee] {
+            assert!(!probe_steps_aside(other, true, true), "{other:?} stays on");
+        }
+        assert!(!probe_steps_aside(Role::Resolve, false, true));
+        assert!(!probe_steps_aside(Role::Resolve, true, false));
+        assert!(!probe_steps_aside(Role::Resolve, false, false));
     }
 
     /// `VICTORY_AMBIENT_LEFTOVER`: kept unless set otherwise; its `hue` and

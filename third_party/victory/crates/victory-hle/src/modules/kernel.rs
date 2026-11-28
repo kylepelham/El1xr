@@ -432,6 +432,22 @@ fn refuse(file: &str) {
 
 const ERROR_MOD_NOT_FOUND: u32 = 126;
 
+/// Title `VirtualFree`: with `VICTORY_INPLACE_FREE_HOOK=1`, evicts any standing in-place D3D12
+/// heap covering the range first so Windows does not fail the free with error 87.
+pub extern "system" fn VirtualFree(address: *mut c_void, size: usize, free_type: u32) -> i32 {
+    host::virtual_free(address, size, free_type)
+}
+
+/// Title `VirtualFreeEx`: same in-place eviction when targeting the current process.
+pub extern "system" fn VirtualFreeEx(
+    process: *mut c_void,
+    address: *mut c_void,
+    size: usize,
+    free_type: u32,
+) -> i32 {
+    host::virtual_free_ex(process, address, size, free_type)
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "kernel",
@@ -439,12 +455,15 @@ pub(crate) fn module() -> HleModule {
             "kernel32.dll",
             "kernelbase.dll",
             "api-ms-win-core-libraryloader-*",
+            "api-ms-win-core-memory-*",
             "api-ms-win-core-processthreads-*",
             "api-ms-win-core-debug-*",
             "api-ms-win-core-errorhandling-*",
             "api-ms-win-crt-runtime-*",
         ],
         exports: vec![
+            hle_export!(VirtualFree),
+            hle_export!(VirtualFreeEx),
             hle_export!(GetModuleHandleW),
             hle_export!(GetModuleHandleA),
             hle_export!(GetModuleFileNameW),
@@ -569,6 +588,32 @@ mod host {
         unsafe { crt_abort() }
     }
 
+    pub(super) fn virtual_free(address: *mut c_void, size: usize, free_type: u32) -> i32 {
+        use windows_sys::Win32::System::Memory::VirtualFree as HostVirtualFree;
+        victory_gpu::free_with_eviction(address as usize, size, free_type, || {
+            // SAFETY: forwarding the title's own arguments to host VirtualFree.
+            unsafe { HostVirtualFree(address, size, free_type) }
+        })
+    }
+
+    pub(super) fn virtual_free_ex(
+        process: *mut c_void,
+        address: *mut c_void,
+        size: usize,
+        free_type: u32,
+    ) -> i32 {
+        use windows_sys::Win32::System::Memory::VirtualFreeEx as HostVirtualFreeEx;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        // SAFETY: forwarding the title's own arguments to host VirtualFreeEx.
+        let free = || unsafe { HostVirtualFreeEx(process, address, size, free_type) };
+        // SAFETY: pseudo-handle, no side effects.
+        if process == unsafe { GetCurrentProcess() } {
+            victory_gpu::free_with_eviction(address as usize, size, free_type, free)
+        } else {
+            free()
+        }
+    }
+
     pub(super) fn terminate_process(process: *mut c_void, code: u32) -> i32 {
         // SAFETY: see above.
         unsafe { TerminateProcess(process, code) }
@@ -667,6 +712,14 @@ mod host {
 
     pub(super) fn abort() -> ! {
         std::process::abort()
+    }
+
+    pub(super) fn virtual_free(_: *mut c_void, _: usize, _: u32) -> i32 {
+        0
+    }
+
+    pub(super) fn virtual_free_ex(_: *mut c_void, _: *mut c_void, _: usize, _: u32) -> i32 {
+        0
     }
 
     pub(super) fn terminate_process(_: *mut c_void, code: u32) -> i32 {
@@ -823,6 +876,22 @@ mod tests {
         assert_eq!(
             GetProcAddress(kernel32, c"CreateFileW".as_ptr().cast()) as usize,
             ours
+        );
+        // `VirtualFree` and `VirtualFreeEx` resolve to our overrides on kernel32, kernelbase,
+        // and the `api-ms-win-core-memory-*` API set.
+        let vf = crate::registry::lookup("kernel32.dll", "VirtualFree").unwrap();
+        assert_eq!(vf, VirtualFree as *const () as usize);
+        assert_eq!(
+            crate::registry::lookup("kernelbase.dll", "VirtualFree"),
+            Some(vf)
+        );
+        assert_eq!(
+            crate::registry::lookup("api-ms-win-core-memory-l1-1-0.dll", "VirtualFree"),
+            Some(vf)
+        );
+        assert_eq!(
+            GetProcAddress(kernel32, c"VirtualFree".as_ptr().cast()) as usize,
+            vf
         );
         // A plain name stays the host's.
         let host = host::get_proc_address(kernel32, c"GetTickCount".as_ptr().cast());

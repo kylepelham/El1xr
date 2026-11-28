@@ -29,6 +29,14 @@ pub mod console;
 #[cfg(windows)]
 mod commitline;
 #[cfg(windows)]
+mod commit_rest;
+#[cfg(windows)]
+mod idle_rings;
+#[cfg(windows)]
+mod heap_trim;
+#[cfg(windows)]
+mod inplace_free;
+#[cfg(windows)]
 mod poolslack;
 #[cfg(windows)]
 mod staging_hold;
@@ -38,6 +46,7 @@ mod idle_evict;
 mod copystat;
 #[cfg(windows)]
 mod gpucost;
+mod gpucost_pass;
 mod gpucost_slow;
 #[cfg(feature = "mimalloc")]
 pub mod heap;
@@ -83,9 +92,12 @@ mod bake_spread;
 #[cfg(windows)]
 mod bake_world_own;
 #[cfg(windows)]
+mod boot_cpu;
+#[cfg(windows)]
 mod bind_hash;
 #[cfg(windows)]
 mod root_memo;
+mod brlock;
 #[cfg(windows)]
 mod table_cbv_fast;
 mod table_prof;
@@ -124,6 +136,7 @@ pub mod fence;
 #[cfg(windows)]
 mod flight_settle;
 pub mod frame;
+mod frame_times;
 pub mod frametime;
 pub mod hitch;
 pub mod host_facts;
@@ -280,6 +293,8 @@ mod tile_args_watch;
 #[cfg(windows)]
 mod material_demand;
 #[cfg(windows)]
+mod char_keep;
+#[cfg(windows)]
 mod memory;
 #[cfg(windows)]
 pub mod bvh_premap;
@@ -289,6 +304,8 @@ mod bvh_declare;
 mod skin_fill;
 #[cfg(windows)]
 mod ramline;
+#[cfg(windows)]
+mod working_set_floor;
 #[cfg(windows)]
 mod shadow;
 #[cfg(windows)]
@@ -361,13 +378,15 @@ mod watch;
 mod wc_skip;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod default_back;
+#[cfg(windows)]
+mod machine_load;
 
 #[cfg(windows)]
 pub use defrag::log_defrag_counters;
 #[cfg(windows)]
 pub use host::on_failure;
 #[cfg(windows)]
-pub use inplace::{title_memory_freeing, title_memory_section, title_memory_view};
+pub use inplace::{before_virtual_free, free_hook_on, free_with_eviction, note_err87, title_memory_freeing, title_memory_section, title_memory_view};
 #[cfg(windows)]
 pub use wc_skip::title_memory_reserved;
 #[cfg(windows)]

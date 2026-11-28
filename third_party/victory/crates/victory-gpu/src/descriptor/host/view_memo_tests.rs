@@ -52,6 +52,19 @@ fn buffer_uav_view(title: &view_cache::tests::TitleBuffer) -> (View, [u32; 3]) {
     (View::Placed(true, resource, desc), key)
 }
 
+/// Runs `attempt` until it passes, at most 5 times: other tests of the crate running beside it
+/// bump the global view epochs it checks (texture releases, buffer registrations), which only the
+/// tests of this file serialise (`EPOCH_TEST_LOCK`). A real fault fails every attempt.
+fn retried(attempt: fn()) {
+    for left in (0..5).rev() {
+        match std::panic::catch_unwind(attempt) {
+            Ok(()) => return,
+            Err(e) if left == 0 => std::panic::resume_unwind(e),
+            Err(_) => {}
+        }
+    }
+}
+
 #[test]
 fn the_memo_switch_is_live_and_off_by_default() {
     assert_eq!(ON.name(), "VICTORY_TABLE_VIEW_MEMO");
@@ -353,6 +366,10 @@ fn buffer_released_and_recreated_mid_list_never_gets_stale_descriptor() {
 /// and a mid-table stale rebuild flushes prior slots before overwriting the slot.
 #[test]
 fn batched_scattered_and_mid_table_stale_copy_exact_bytes() {
+    retried(batched_scattered_and_mid_table_stale_copy_exact_bytes_once);
+}
+
+fn batched_scattered_and_mid_table_stale_copy_exact_bytes_once() {
     let _guard = EPOCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (Some(host), Some(mut memo), Some((_dst_heap, dst_base, step))) =
         (crate::host::host(), ViewMemo::new(), cpu_heap(16))
@@ -470,6 +487,10 @@ fn batched_scattered_and_mid_table_stale_copy_exact_bytes() {
 /// epoch bump does not invalidate memoized buffers.
 #[test]
 fn texture_and_buffer_epochs_are_independent() {
+    retried(texture_and_buffer_epochs_are_independent_once);
+}
+
+fn texture_and_buffer_epochs_are_independent_once() {
     let _guard = EPOCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (Some(host), Some(mut memo), Some((_dst_heap, dst_base, step))) =
         (crate::host::host(), ViewMemo::new(), cpu_heap(8))

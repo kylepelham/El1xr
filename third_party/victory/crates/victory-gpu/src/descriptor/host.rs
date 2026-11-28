@@ -26,7 +26,10 @@ pub(crate) mod host_textures;
 mod keep_shown;
 mod levels_wait;
 mod list_views;
+mod next_start_fix;
 pub(crate) mod mirror_known;
+/// (feedcard, #88) `VICTORY_HEAP_SLOT_SAME`: heap-buffers pass slots found as they were.
+pub(crate) mod slot_same;
 pub(crate) mod live_watch;
 pub(crate) mod queue_marks;
 mod recheck_tail;
@@ -43,6 +46,7 @@ mod view_addresses;
 pub(crate) mod buffer_ranges;
 pub(crate) mod view_cache;
 pub(crate) mod fast_alloc;
+pub(crate) mod keep_per_list;
 pub(crate) mod view_memo;
 pub(crate) use list_views::on as list_views;
 
@@ -308,17 +312,17 @@ static PLACED_SPANS: Mutex<Vec<std::sync::Weak<Mutex<Spans>>>> = Mutex::new(Vec:
 /// texture at `start` ends there, whatever its full size. `None`: no view
 /// in a slot shaders pick by index describes memory in that range.
 pub(crate) fn next_start(start: u64, end: u64) -> Option<u64> {
-    let heaps = PLACED_SPANS.lock().unwrap_or_else(|e| e.into_inner());
-    heaps
-        .iter()
-        .filter_map(std::sync::Weak::upgrade)
-        .filter_map(|spans| {
-            spans
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .next_start(start, end)
-        })
-        .min()
+    let at = {
+        let heaps = PLACED_SPANS.lock().unwrap_or_else(|e| e.into_inner());
+        let heaps: Vec<_> = heaps.iter().filter_map(std::sync::Weak::upgrade).collect();
+        next_start_fix::next_start_in(
+            heaps.iter().map(|spans| spans.lock().unwrap_or_else(|e| e.into_inner())),
+            start,
+            end,
+        )
+    };
+    next_start_fix::answered(start, at);
+    at
 }
 
 /// The lowest level that a view of the placed texture at `start` shows,
@@ -506,6 +510,8 @@ pub(crate) struct Spans {
     sizes: std::collections::HashMap<([u32; 14], u32), Option<u64>>,
     /// (El1xr) `VICTORY_VIEW_REPOINT`: slots left out, by span ([`repoint`]).
     orphans: repoint::Orphans,
+    /// When each span was made (`VICTORY_NEXT_START_AGE`, [`next_start_fix`]).
+    born: std::collections::HashMap<(u64, u64), u64>,
 }
 
 /// The first bytes of a texture's memory hold its smallest levels: a texture that starts
@@ -628,7 +634,11 @@ impl Spans {
         desc: &[u32; 14],
         newer: bool,
     ) -> Vec<u32> {
+        let fresh = next_start_fix::age_ms() != 0 && !self.spans.contains_key(&(start, end));
         let (stale, kept) = self.note_with(index, start, end, desc, newer, stale_packed::on());
+        if fresh && self.spans.contains_key(&(start, end)) {
+            self.span_born((start, end), crate::host::now_ms());
+        }
         if kept > 0 {
             stale_packed::note_kept(kept);
         }
@@ -660,6 +670,7 @@ impl Spans {
                 return (stale, 0);
             }
             if let Some((_, slots)) = self.spans.remove(&span) {
+                self.span_gone(span);
                 for slot in slots {
                     self.by_slot.remove(&slot);
                     self.first.remove(&slot);
@@ -727,6 +738,7 @@ impl Spans {
             if span.1.is_empty() {
                 self.spans.remove(&at);
                 self.orphans.touched(at.0, at.1, repoint::Why::Freed, crate::host::now_ms());
+                self.span_gone(at);
             }
         }
     }
@@ -2384,6 +2396,7 @@ impl HostHeap {
     pub(crate) fn texture_slots_remapped(&self, frame: u64) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
         self.texture_slots_page_written(frame);
+        self.next_start_requeued(frame);
         let mut ranges = if heap_notices::subscribed(self.id) {
             heap_notices::take(self.id, heap_notices::Kind::Remapped)
         } else {
@@ -2913,6 +2926,63 @@ impl HostHeap {
                 })
             })
             .collect()
+    }
+
+    /// (El1xr) Synchronously clears every slot (title or dynamic) currently holding one of the
+    /// D3D12 resources in `raws`, dropping the old `ID3D12Resource`s directly (without `retire`).
+    /// Caller must have waited for GPU idle first (used by `crate::inplace_free`).
+    pub(crate) fn evict_resources_sync(
+        &self,
+        raws: &std::collections::HashSet<usize>,
+    ) -> u64 {
+        let mut matches = Vec::new();
+        for (i, slot) in self.kept.iter().enumerate() {
+            let hit = {
+                let r = slot.lock().unwrap_or_else(|e| e.into_inner());
+                r.as_ref()
+                    .is_some_and(|res| raws.contains(&(windows::core::Interface::as_raw(res) as usize)))
+            };
+            if hit {
+                matches.push(i as u32);
+            }
+        }
+        if matches.is_empty() {
+            return 0;
+        }
+        let mut dropped = Vec::with_capacity(matches.len());
+        {
+            // Lock order: `made` before `kept`, matching `mirror`.
+            let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+            for index in matches {
+                if let Some(slot) = self.kept.get(index as usize) {
+                    let old = {
+                        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard.as_ref().is_some_and(|res| {
+                            raws.contains(&(windows::core::Interface::as_raw(res) as usize))
+                        }) {
+                            guard.take()
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(old) = old {
+                        if let Some(m) = made.get_mut(index as usize) {
+                            *m = 0;
+                        }
+                        if let Some(m) = self.made_too.get(index as usize) {
+                            m.store(0, std::sync::atomic::Ordering::Release);
+                        }
+                        if !self.sampler {
+                            null_buffer_view(self.cpu(index));
+                        }
+                        dropped.push(old);
+                    }
+                }
+            }
+        }
+        let n = dropped.len() as u64;
+        drop(dropped);
+        n
     }
 
     /// (El1xr) [`HostHeap::slots_showing`] for `crate::resource::idle_sweep`: every slot
@@ -3600,6 +3670,12 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
+        if index >= self.count
+            && let Some(r) = &resource
+            && keep_per_list::hold(r)
+        {
+            return;
+        }
         if let Some(slot) = self.kept.get(index as usize) {
             let old = {
                 let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -3625,6 +3701,9 @@ impl HostHeap {
     /// Slot `index` now views `resource`, avoiding a COM clone and retire when
     /// the slot already holds the exact same resource pointer.
     pub(crate) fn keep_ref(&self, index: u32, resource: &ID3D12Resource) {
+        if index >= self.count && keep_per_list::hold(resource) {
+            return;
+        }
         if let Some(slot) = self.kept.get(index as usize) {
             let old = {
                 let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -4171,7 +4250,8 @@ impl HostHeap {
                     && self
                         .kept
                         .get(index as usize)
-                        .is_some_and(|k| k.lock().unwrap_or_else(|e| e.into_inner()).is_some());
+                        .is_some_and(|k| k.lock().unwrap_or_else(|e| e.into_inner()).is_some())
+                    && !keep_shown::char_refuses(index, &old, &view);
                 if same || other {
                     if same { &KEPT_VIEWS } else { &KEPT_OTHER_VIEWS }
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -4594,6 +4674,12 @@ fn view_extent() -> bool {
 /// buffer object. The slot then showed a copy nothing brought up to date,
 /// and what shaders wrote through it was looked for in the other copy.
 pub(crate) fn buffer_copy(view: &View) -> Option<BufferCopy> {
+    buffer_copy_own(view).map(|(copy, _)| copy)
+}
+
+/// [`buffer_copy`], and whether the copy is one of the view's own bytes
+/// (`own_bytes`, looked up by `crate::shadow::exact`).
+pub(crate) fn buffer_copy_own(view: &View) -> Option<(BufferCopy, bool)> {
     let (address, len) = buffer_range(view)?;
     if len == 0 {
         return None;
@@ -4618,14 +4704,14 @@ pub(crate) fn buffer_copy(view: &View) -> Option<BufferCopy> {
             )
             && let Some(own) = crate::shadow::exact(start, bytes)
         {
-            return Some((own, start, bytes));
+            return Some(((own, start, bytes), true));
         }
         // (The console is lax: a view may begin past its buffer's end.)
         if view_extent() && address >= base && address - base < width.max(1) {
-            return Some((whole, address, len));
+            return Some(((whole, address, len), false));
         }
     }
-    crate::shadow::find(address, len).map(|shadow| (shadow, address, len))
+    crate::shadow::find(address, len).map(|shadow| ((shadow, address, len), false))
 }
 
 /// [`buffer_range`] of an unordered access view of memory at `base`.
@@ -8132,5 +8218,38 @@ mod dynamic_bits_tests {
         assert_eq!(d.Format, DXGI_FORMAT_R32_UINT);
         // SAFETY: plain device query.
         assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    }
+
+    #[test]
+    fn evict_resources_sync_clears_slot_and_drops_com_ref_synchronously() {
+        use super::*;
+        let Some(host) = host() else {
+            return;
+        };
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return;
+        };
+        let Some((buffer, _)) = host.upload_buffer(4096) else {
+            return;
+        };
+        let base_refs = crate::host::references(&buffer);
+        {
+            let mut made = heap.made.lock().unwrap();
+            made[2] = 0x1234_5678;
+            heap.made_too[2].store(0x1234_5678, std::sync::atomic::Ordering::Release);
+            *heap.kept[2].lock().unwrap() = Some(buffer.clone());
+        }
+        assert!(crate::host::references(&buffer) > base_refs);
+        let mut raws = std::collections::HashSet::new();
+        raws.insert(windows::core::Interface::as_raw(&buffer) as usize);
+        assert_eq!(heap.evict_resources_sync(&raws), 1);
+        assert!(heap.kept[2].lock().unwrap().is_none());
+        assert_eq!(heap.made.lock().unwrap()[2], 0);
+        assert_eq!(heap.made_too[2].load(std::sync::atomic::Ordering::Acquire), 0);
+        assert_eq!(
+            crate::host::references(&buffer),
+            base_refs,
+            "evict_resources_sync must drop the slot's COM ref synchronously"
+        );
     }
 }

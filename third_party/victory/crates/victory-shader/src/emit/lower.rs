@@ -49,6 +49,8 @@ mod descriptor_data;
 pub(super) mod heap_address;
 #[path = "buffer_address.rs"]
 pub(super) mod buffer_address;
+#[path = "fault_on_miss.rs"]
+pub(super) mod fault_on_miss;
 #[path = "mask_elsewhere.rs"]
 pub(super) mod mask_elsewhere;
 
@@ -108,6 +110,7 @@ pub(super) mod halves_lane;
 #[path = "wide_auto.rs"]
 pub(super) mod wide_auto;
 pub(crate) use halves::nan_scrub;
+pub use halves::scrub_keep_int;
 use halves::{all_lane_blocks, lane_constant_masks, lane_scalars, lds_meetings, whole_masks};
 pub(super) use halves::{branches_around, lane_uniform};
 
@@ -217,6 +220,10 @@ pub(crate) struct Lowered {
     pub root_uavs: Vec<u8>,
     /// See [`super::HostShader::half_views`].
     pub half_views: Vec<(u8, u32)>,
+    /// See [`super::HostShader::table_address_srvs`].
+    pub table_address_srvs: Vec<(u8, u32)>,
+    /// See [`super::HostShader::table_address_places`].
+    pub table_address_places: Vec<(u8, u32)>,
     pub user_data: Vec<UserData>,
     pub samplers: Vec<[u32; 4]>,
     /// The wave size the shader requires of the host, if any.
@@ -393,6 +400,12 @@ struct Lower<'a> {
     half_views: std::collections::BTreeSet<(u8, u32)>,
     /// [`Self::places_read_as_halves`], found before the code is lowered.
     halves_only: std::collections::BTreeSet<(u8, u32)>,
+    /// (`VICTORY_HEAP_TABLE_BUFFERS=1`) Table SRV `UsedResource` keys `(slot, table_offset_dwords)`
+    /// lowered to read by title address, and those still read through `self.handle()`.
+    table_srv_by_address: std::collections::BTreeSet<(u8, u32)>,
+    table_srv_kept: std::collections::BTreeSet<(u8, u32)>,
+    /// (`VICTORY_HEAP_TABLE_BUFFERS=1`) Table descriptor places `(slot, dword)` read by address.
+    table_address_places: std::collections::BTreeSet<(u8, u32)>,
     /// (`VICTORY_F16_ROUND_MODE`) [`f16_round::modes`], made at the first f16 result.
     f16_modes: Option<HashMap<usize, Option<u8>>>,
     samplers: Vec<[u32; 4]>,
@@ -1415,6 +1428,9 @@ impl<'a> Lower<'a> {
             user_reads: BTreeMap::new(),
             half_views: Default::default(),
             halves_only: Default::default(),
+            table_srv_by_address: Default::default(),
+            table_srv_kept: Default::default(),
+            table_address_places: Default::default(),
             f16_modes: None,
             samplers: Vec::new(),
             descriptors: x
@@ -2510,6 +2526,14 @@ impl<'a> Lower<'a> {
         let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let half_views = std::mem::take(&mut self.half_views).into_iter().collect();
+        let table_address_srvs = self
+            .table_srv_by_address
+            .difference(&self.table_srv_kept)
+            .copied()
+            .collect();
+        let table_address_places = std::mem::take(&mut self.table_address_places)
+            .into_iter()
+            .collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
         if let Some(what) = self.meet.refuse {
@@ -2524,6 +2548,8 @@ impl<'a> Lower<'a> {
             root_srvs,
             root_uavs,
             half_views,
+            table_address_srvs,
+            table_address_places,
             #[cfg(test)]
             nonuniform_handles: self.s.nonuniform_handles,
             #[cfg(test)]
@@ -3194,18 +3220,23 @@ impl<'a> Lower<'a> {
         let place = self.s.m.bin(c, Bin::Add, place, one);
         let k2 = k(self, 2);
         let place = self.s.m.bin(c, Bin::Shl, place, k2);
-        let place = self.s.m.select(c, missing, place, zero);
-        let faults = self.s.root_uav_handle(SLOT_FAULTS);
-        let void = self.s.t.void;
-        let mask = self.s.m.i8(1);
-        self.s.op(
-            c,
-            "rawBufferStore.i32",
-            Attr::NoUnwind,
-            void,
-            140,
-            &[faults, place, iu, page, iu, iu, iu, mask, align],
-        );
+        if fault_on_miss::on() {
+            self.fault_store_on_miss(missing, place, page);
+        } else {
+            let place = self.s.m.select(c, missing, place, zero);
+            let faults = self.s.root_uav_handle(SLOT_FAULTS);
+            let void = self.s.t.void;
+            let mask = self.s.m.i8(1);
+            self.s.op(
+                c,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                void,
+                140,
+                &[faults, place, iu, page, iu, iu, iu, mask, align],
+            );
+        }
+        let c = self.cur;
         let k64k = k(self, 0xFFFF);
         let within = self.s.m.bin(c, Bin::And, lo, k64k);
         let byte = self.s.m.bin(c, Bin::Add, start, within);
@@ -3217,8 +3248,9 @@ impl<'a> Lower<'a> {
         (handle, byte)
     }
 
-    /// [`Lower::memory`] with the copy number, zero for a missing page. A BVH walker needs this
-    /// distinction because zero is a valid child pointer in a box node.
+    /// [`Lower::memory`] plus the copy number, which is zero for a missing
+    /// page. A BVH walker needs this distinction because zero is a valid
+    /// child pointer in a box node.
     pub(super) fn memory_entry(&mut self, lo: V, hi: V, guard: Option<V>) -> (V, V, V) {
         use super::shader::USER_MEMORY_BASE;
         let (copy, byte) = self.memory_lookup(lo, hi, guard);
@@ -6162,6 +6194,13 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         if matches!(kind, Some(u) if u.kind == ResourceType::Srv) {
+            // (`VICTORY_HEAP_TABLE_BUFFERS=1`) Scalar read of a table buffer SRV by title address.
+            if let Some(xs) = self.table_buffer_load(&src, None, addr, count, None)? {
+                for (k, x) in xs.into_iter().enumerate() {
+                    self.write(inst, Reg::S(code + k as u8), x, None);
+                }
+                return Ok(());
+            }
             let h = self.handle(site, src, false, (11, 0))?;
             for k in 0..count {
                 let off = self.s.m.i32(4 * k);
@@ -6546,7 +6585,7 @@ impl<'a> Lower<'a> {
         props: (u32, u32),
     ) -> Result<V, Why> {
         if !sampler {
-            self.table_cbv_kept(src);
+            self.table_view_kept(src);
         }
         match src {
             Source::Loaded { load, first } => {

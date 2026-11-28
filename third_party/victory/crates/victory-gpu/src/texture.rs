@@ -23,9 +23,12 @@ use windows::Win32::Graphics::Direct3D12::*;
 use crate::host::{HostList, host};
 use crate::object::This;
 
+#[cfg(all(test, windows))]
+mod alias_cast;
 pub(crate) mod alias_skip;
 pub(crate) mod blind_hash;
 pub(crate) mod card_mips;
+mod detile_fixed;
 mod gpu_detile;
 mod hash_behind;
 mod inside_copy;
@@ -236,11 +239,25 @@ static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
 pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     const COPY_DEST: u32 = 0x400;
     const COPY_SOURCE: u32 = 0x800;
-    crate::resource::card_kept::alias_fill(placed, source);
-    let (Some(to), Some(from)) = (
-        crate::resource::host_resource(placed),
-        crate::resource::host_resource(source),
-    ) else {
+    let stale = crate::resource::card_kept::alias_fill(placed, source);
+    let Some(to) = crate::resource::host_resource(placed) else {
+        return false;
+    };
+    // `VICTORY_ALIAS_STALE_SKIP`: a stale target's fill from a newer writer, or left out.
+    let to_raw = windows::core::Interface::as_raw(to) as usize;
+    let (choice, newer) = crate::resource::alias_stale::decide(placed, source, to_raw, stale);
+    let source = match (choice, &newer) {
+        (crate::resource::alias_stale::Choice::Skip, _) => {
+            crate::resource::card_kept::alias_not_taken(source);
+            return true;
+        }
+        (crate::resource::alias_stale::Choice::From(_), Some(newer)) => {
+            crate::resource::card_kept::alias_not_taken(source);
+            newer.get()
+        }
+        _ => source,
+    };
+    let Some(from) = crate::resource::host_resource(source) else {
         return false;
     };
     let Some(host) = host() else { return false };
@@ -365,6 +382,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     if !first && before.is_none() {
         return true;
     }
+    crate::resource::alias_stale::filled(placed, source, to_raw);
     card_writes(list, placed, to, None);
     crate::list::ensure_state(list, placed, COPY_DEST);
     let predicate = alias_skip::on()
@@ -1034,6 +1052,7 @@ pub(crate) fn forget(resource: usize) {
     }
     crate::target_reuse::forget(resource);
     crate::face_watch::result_gone(resource);
+    crate::bake_check::forget(resource);
 }
 
 /// `texture`'s size, format, mips and layers, for a log line.
@@ -2261,6 +2280,7 @@ impl Staging {
             return;
         }
         let started = gpu_detile::on().then(std::time::Instant::now);
+        detile_fixed::apply();
         for (i, (footprint, &rows)) in self.footprints.iter().zip(&self.rows).enumerate() {
             let (mip, slice) = self.part(i);
             let f = footprint.Footprint;

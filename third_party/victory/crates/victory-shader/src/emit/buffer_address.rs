@@ -21,6 +21,8 @@ use crate::resource::Source;
 thread_local! {
     /// Tests: the switch for this thread.
     pub(in crate::emit) static FORCED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Tests: `VICTORY_HEAP_TABLE_BUFFERS` for this thread.
+    pub(in crate::emit) static FORCED_TABLE_BUFFERS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether heap-picked buffers are read by address (`VICTORY_HEAP_BUFFER_ADDRESS=1`).
@@ -31,6 +33,20 @@ pub fn on() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_BUFFER_ADDRESS").is_some_and(|v| v == "1"))
+}
+
+/// Whether descriptor-table raw/structured buffer SRVs are read by title address
+/// (`VICTORY_HEAP_TABLE_BUFFERS=1`, builds on `VICTORY_HEAP_BUFFER_ADDRESS=1`).
+pub fn table_buffers() -> bool {
+    if !on() {
+        return false;
+    }
+    #[cfg(test)]
+    if let Some(flag) = FORCED_TABLE_BUFFERS.get() {
+        return flag;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_TABLE_BUFFERS").is_some_and(|v| v == "1"))
 }
 
 impl Lower<'_> {
@@ -92,22 +108,12 @@ impl Lower<'_> {
         Ok(Some(self.load_by_slot(slot, index, off, count, guard)))
     }
 
-    /// (`VICTORY_HEAP_BUFFER_ADDRESS=1`) A scalar load of `count` dwords at byte `off` of the
-    /// constant buffer `src` names in a descriptor table, by title address; `None` when `src` is
-    /// not a table's constant buffer loaded from the table or the switch is off. The table's
-    /// title slot is a host word ([`super::super::shader::USER_TABLE_SLOT`]): the root
-    /// argument may name the host's fresh copy of the table, whose slots the ranges table
-    /// does not know; the descriptor is the same distance past the start in both.
-    pub(super) fn table_cbv_load(
-        &mut self,
-        src: &Source,
-        off: V,
-        count: u32,
-    ) -> Result<Option<Vec<V>>, Why> {
+    /// The title slot of the descriptor `src` loads from a descriptor table, if it does:
+    /// `USER_TABLE_SLOT(rp.slot) + descriptor_index_within_table`. The root argument may name
+    /// the host's fresh copy of the table, whose slots the ranges table does not know; the
+    /// descriptor is the same distance past the table's start in both.
+    fn table_slot(&mut self, src: &Source) -> Result<Option<V>, Why> {
         use super::super::shader::USER_TABLE_SLOT;
-        if !on() {
-            return Ok(None);
-        }
         let Source::Loaded { load, first } = *src else {
             return Ok(None);
         };
@@ -121,7 +127,18 @@ impl Lower<'_> {
             return Ok(None);
         }
         let c = self.cur;
-        // the slot the root argument names, and the table's start there
+        let title = self.host_word(RootType::Other(USER_TABLE_SLOT), rp.slot, 0);
+        if a.dynamic.is_none() {
+            let desc = a.offset.wrapping_add(4 * u32::from(first)) >> 5;
+            let slot = if desc == 0 {
+                title
+            } else {
+                let past = self.s.m.i32(desc);
+                self.s.m.bin(c, Bin::Add, title, past)
+            };
+            return Ok(Some(slot));
+        }
+        // Dynamic table index: the slot the root argument names minus the table's start.
         let bound = self.heap_index(load, first, false)?;
         let Val::I32(start) = self.user(a.param, 0) else {
             return Ok(None);
@@ -129,26 +146,204 @@ impl Lower<'_> {
         let five = self.s.m.i32(5);
         let start = self.s.m.bin(c, Bin::LShr, start, five);
         let past = self.s.m.bin(c, Bin::Sub, bound, start);
-        let title = self.host_word(RootType::Other(USER_TABLE_SLOT), rp.slot, 0);
         let slot = self.s.m.bin(c, Bin::Add, title, past);
+        Ok(Some(slot))
+    }
+
+    /// (`VICTORY_HEAP_BUFFER_ADDRESS=1`) A scalar load of `count` dwords at byte `off` of the
+    /// constant buffer `src` names in a descriptor table, by title address; `None` when `src` is
+    /// not a table's constant buffer loaded from the table or the switch is off.
+    pub(super) fn table_cbv_load(
+        &mut self,
+        src: &Source,
+        off: V,
+        count: u32,
+    ) -> Result<Option<Vec<V>>, Why> {
+        if !on() {
+            return Ok(None);
+        }
+        let Some(slot) = self.table_slot(src)? else {
+            return Ok(None);
+        };
         Ok(Some(self.load_by_slot(slot, None, off, count, None)))
     }
 
-    /// (`VICTORY_HEAP_BUFFER_ADDRESS=1`) A descriptor of a table's constant buffer read through
-    /// the table after all: the host keeps the table's constant buffers made
-    /// ([`super::super::shader::TABLE_SLOT_KEPT`]).
-    pub(super) fn table_cbv_kept(&mut self, src: &Source) {
+    /// (`VICTORY_HEAP_TABLE_BUFFERS=1`, requires `VICTORY_HEAP_BUFFER_ADDRESS=1`) A read-only
+    /// raw or structured load of `count` dwords from the buffer SRV `src` names in a descriptor
+    /// table, by title address via [`super::super::shader::USER_TABLE_SLOT`] and
+    /// [`super::super::shader::SLOT_BUFFER_RANGES`].
+    pub(super) fn table_buffer_load(
+        &mut self,
+        src: &Source,
+        index: Option<V>,
+        off: V,
+        count: u32,
+        guard: Option<V>,
+    ) -> Result<Option<Vec<V>>, Why> {
+        if !table_buffers() {
+            return Ok(None);
+        }
+        let Some(slot) = self.table_slot(src)? else {
+            return Ok(None);
+        };
+        let place = self.table_place(src);
+        if let Some(u) = self.used_kind(src)
+            && u.root == RootType::Table
+            && u.kind == super::ResourceType::Srv
+        {
+            self.table_srv_by_address
+                .insert((u.slot, u.table_offset_dwords));
+            if place.is_none() {
+                self.table_address_places
+                    .insert((u.slot, u.table_offset_dwords));
+            }
+        }
+        if let Some(place) = place {
+            self.table_address_places.insert(place);
+        }
+        Ok(Some(self.load_by_slot(slot, index, off, count, guard)))
+    }
+
+    /// (`VICTORY_HEAP_TABLE_BUFFERS=1`) Reads dword 2 (record count) of a table raw/structured
+    /// buffer SRV from `SLOT_BUFFER_RANGES` without touching a host descriptor handle.
+    pub(super) fn table_buffer_record_count(
+        &mut self,
+        src: &Source,
+        used: Option<&super::UsedResource>,
+        props: (u32, u32),
+    ) -> Result<Option<V>, Why> {
+        use super::super::shader::{BUFFER_RANGES_COUNT, SLOT_BUFFER_RANGES};
+        if !table_buffers() {
+            return Ok(None);
+        }
+        let Some(slot) = self.table_slot(src)? else {
+            return Ok(None);
+        };
+        let place = self.table_place(src);
+        if let Some(u) = used
+            && u.root == RootType::Table
+            && u.kind == super::ResourceType::Srv
+        {
+            self.table_srv_by_address
+                .insert((u.slot, u.table_offset_dwords));
+            if place.is_none() {
+                self.table_address_places
+                    .insert((u.slot, u.table_offset_dwords));
+            }
+        }
+        if let Some(place) = place {
+            self.table_address_places.insert(place);
+        }
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let last = self.s.m.i32(BUFFER_RANGES_COUNT - 1);
+        let slot = self
+            .s
+            .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[slot, last]);
+        self.s.m.tag(slot, Tag::Clamp);
+        let four = self.s.m.i32(4);
+        let at = self.s.m.bin(c, Bin::Shl, slot, four);
+        let h = self.s.root_srv_handle(SLOT_BUFFER_RANGES);
+        let (iu, all, align) = (self.s.m.undef(i32t), self.s.m.i8(0xF), self.s.m.i32(4));
+        let r = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[h, at, iu, all, align],
+        );
+        let size = self.s.m.extract(c, r, 2);
+        let size = self.as_int(size);
+        let used_stride = used.map_or(0, |u| u.stride);
+        let n = if used_stride > 1 {
+            let k = self.s.m.i32(used_stride);
+            self.s.m.bin(c, Bin::UDiv, size, k)
+        } else if props.0 & 0xFF == 12 {
+            let stride = self.s.m.extract(c, r, 3);
+            let stride = self.as_int(stride);
+            let zero = self.s.m.i32(0);
+            let one = self.s.m.i32(1);
+            let nonzero = self.s.m.cmp(c, pred::NE, stride, zero);
+            let denom = self.s.m.select(c, nonzero, stride, one);
+            let q = self.s.m.bin(c, Bin::UDiv, size, denom);
+            self.s.m.select(c, nonzero, q, zero)
+        } else {
+            size
+        };
+        Ok(Some(n))
+    }
+
+    /// Whether SSA value `v` is read by any phi or any instruction in a non-descriptor operand
+    /// (as data rather than purely as a buffer/image/smem resource descriptor).
+    pub(super) fn value_read_as_data(&self, v: super::Value) -> bool {
+        if self
+            .x
+            .p
+            .blocks
+            .iter()
+            .flat_map(|b| &b.phis)
+            .any(|phi| phi.args.contains(&v))
+        {
+            return true;
+        }
+        self.x.p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+            if !i.reads.iter().any(|r| r.1 == v) {
+                return false;
+            }
+            match &i.fields {
+                Fields::Image { .. } => false,
+                Fields::Buffer { soffset, .. } => {
+                    matches!(*soffset, Operand::Scalar { code, .. } if i.read(Reg::S(code)) == Some(v))
+                }
+                Fields::Smem { soffset, .. } if i.name().starts_with("s_buffer_load_") => {
+                    matches!(*soffset, Operand::Scalar { code, .. } if i.read(Reg::S(code)) == Some(v))
+                }
+                _ => true,
+            }
+        })
+    }
+
+    /// (`VICTORY_HEAP_BUFFER_ADDRESS=1`, `VICTORY_HEAP_TABLE_BUFFERS=1`) A table descriptor read
+    /// through a host descriptor handle after all: keeps its table CBVs (`TABLE_SLOT_KEPT`) or
+    /// its table SRV entry (`table_srv_kept`) in `TablePlan`.
+    pub(super) fn table_view_kept(&mut self, src: &Source) {
         use super::super::shader::{TABLE_SLOT_KEPT, USER_TABLE_SLOT};
         if !on() {
             return;
         }
+        match src {
+            Source::Phi { args, .. }
+            | Source::Select { args, .. }
+            | Source::Lanes { args, .. } => {
+                for a in args {
+                    self.table_view_kept(a);
+                }
+                return;
+            }
+            Source::LanePhi { args, .. } => {
+                for a in args.iter().flatten() {
+                    self.table_view_kept(a);
+                }
+                return;
+            }
+            _ => {}
+        }
         let Some(u) = self.used_kind(src) else {
             return;
         };
-        if u.root != RootType::Table || u.kind != super::ResourceType::Cbv {
+        if u.root != RootType::Table {
             return;
         }
-        let _ = self.host_word(RootType::Other(USER_TABLE_SLOT), u.slot, TABLE_SLOT_KEPT);
+        match u.kind {
+            super::ResourceType::Cbv => {
+                let _ = self.host_word(RootType::Other(USER_TABLE_SLOT), u.slot, TABLE_SLOT_KEPT);
+            }
+            super::ResourceType::Srv if table_buffers() => {
+                self.table_srv_kept.insert((u.slot, u.table_offset_dwords));
+            }
+            _ => {}
+        }
     }
 
     /// A read-only load of `count` dwords at byte `off` (of element `index`, if indexed) of the
