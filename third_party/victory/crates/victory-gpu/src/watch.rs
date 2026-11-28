@@ -5628,12 +5628,43 @@ pub fn title_memory_reading() -> Reading {
 /// [`title_memory_reading`] for `[at, at + len)` only: changes of mapping
 /// elsewhere go on meanwhile.
 pub fn title_memory_reading_range(at: usize, len: usize) -> Reading {
-    Reading(
+    use std::sync::atomic::Ordering::Relaxed;
+    let asked = std::time::Instant::now();
+    let reading = Reading(
         shards(at, len)
             .into_iter()
-            .map(|s| MAPPING[s].read().unwrap_or_else(|e| e.into_inner()))
+            .map(|s| match MAPPING[s].try_read() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    READERS_WAITING[s].fetch_add(1, Relaxed);
+                    let guard = MAPPING[s].read().unwrap_or_else(|e| e.into_inner());
+                    READERS_WAITING[s].fetch_sub(1, Relaxed);
+                    guard
+                }
+            })
             .collect(),
-    )
+    );
+    READ_WAIT_US.fetch_max(asked.elapsed().as_micros() as u64, Relaxed);
+    reading
+}
+
+/// Reads in place waiting for each shard of [`MAPPING`] (`VICTORY_REMAP_LOCK_RUNS` yields to them
+/// between runs).
+static READERS_WAITING: [std::sync::atomic::AtomicU32; SHARDS] = [const { std::sync::atomic::AtomicU32::new(0) }; SHARDS];
+
+/// Whether a read in place waits for a shard of `[at, at + len)`.
+pub fn title_memory_readers_waiting(at: usize, len: usize) -> bool {
+    shards(at, len).into_iter().any(|s| READERS_WAITING[s].load(std::sync::atomic::Ordering::Relaxed) != 0)
+}
+
+/// The longest wait of a read in place for the remapping lock since the last asking, in
+/// microseconds (the remap calls split line; `VICTORY_REMAP_LOCK_RUNS` shortens it).
+static READ_WAIT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`READ_WAIT_US`], taken.
+pub fn title_memory_reading_longest_wait_us() -> u64 {
+    READ_WAIT_US.swap(0, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// [`title_memory_reading_range`] if it can be had at once: `None` while
