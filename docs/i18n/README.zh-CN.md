@@ -42,7 +42,7 @@ El1xr 让 Xbox Series 版 Grand Theft Auto VI（版本 1.0.2.1）在 Windows PC 
 | 餐馆中的单帧变暗闪烁 | 0（此前每次运行 12-19 次） | 无 |
 | 180 秒后的 GPU 缓冲区内存 | 2.9 GB（此前为 4.5 GB） | |
 
-这些数据来自第 5 批（2026 年 11 月 28 日完成），使用启动器当时开启的开关；第 5 批后期保留的改动（见下文）是之后才加入的。每次运行都在无其他负载的条件下进行：机器上的其他工作被暂停或压低，游戏从固定的存档点快速启动，数据读取自模拟器自身的帧日志（帧率和 CPU 时间取一次运行中世界内后半段帧的中位数）。110 秒的数据来自两组连续进行的加载对比运行，180 秒的数据来自 `CARD_BLOCK_REUSE` 的对比运行，460 秒的数据来自一次 CPU 测试启动。帧率取决于场景和运行时长，因此只应在同一组对比运行内比较数据。每次运行都开启了部分诊断日志。
+这些数字来自第 5 批（2026 年 11 月 28 日完成），使用启动器当时开启的开关；第 5 批后期保留的改动（见下文）是之后才加入的。每个数字来自一到两对运行：110 秒的数字来自两对连续的加载运行，180 秒的数字来自 `CARD_BLOCK_REUSE` 这一对，460 秒的数字来自一次 CPU 测试启动。这些运行中编译已暂停，游戏从固定检查点快速启动，但当时没有记录其他程序的 CPU 占用；之后开始记录的运行发现，即便如此其他程序仍占用 6-8 个核心。帧率是运行在世界中后半段帧的 5 秒窗口中位数，取自模拟器自己的帧日志。它比之后测试使用的固定场景窗口按帧加权的帧率偏高（某次运行为 24.3 对 18.6 fps），而且仅场景本身就会让它变化约 1.5 fps，因此低于 2 fps 的差异应视为噪声，数字只应在同一对运行之间比较。每次运行都开启了部分诊断日志。
 
 ![一帧的时间去向：游戏渲染通道 22.8 ms，El1xr 的 GPU 工作 7.0 ms，未计时 3.8 ms，GPU 空闲 6.2 ms，对照 30 fps 对应的 33.3 ms 线](../images/frame-budget.svg)
 
@@ -50,28 +50,28 @@ El1xr 让 Xbox Series 版 Grand Theft Auto VI（版本 1.0.2.1）在 Windows PC 
 
 ![第 5 批：使用加载开关组后，从启动到世界第一帧由 26.2-26.7 秒缩短至 23.1-24.6 秒；使用 TABLE_NULL_ONCE 后，餐馆中的单帧变暗闪烁由每次运行 12-19 次降至 0 次；使用 HEAP_WARM 后，世界第一帧耗时 614-702 ms，而不是 781-1048 ms](../images/load-times.svg)
 
-第 5 批保留了以下改动，现已在启动器中默认开启。第 3 批和第 4 批的开关继续保持开启。
+第 5 批保留了以下改动，现在由启动器默认开启。第 3、4 批的开关仍然开启。第 5 批中针对单个开关测得的帧率都只来自一对运行，经不起此后采用的更严格的测量（两对运行、固定场景窗口、低于 2 fps 的差异视为噪声），因此这里不再给出。
 
-- **更快的加载**（`VICTORY_TEXTURE_HEAPS=1`、`VICTORY_TEXTURE_BLOCK_THREAD=1`、`VICTORY_DSTORAGE_STAGING_MB=256`、`VICTORY_DSTORAGE_POLL_WAIT=1`、`VICTORY_BAKE_STAGE_ALL=1`）：流式加载的纹理共享在独立线程上创建的大内存块；同时进行中的 DirectStorage 读取最多为 256 MiB，而不是 32 MiB；游戏轮询已完成的磁盘读取时，读取一完成就立即返回；烘焙通道在加载期间集中暂存。在用于确认的无负载对比运行中，帧率不变，从启动到世界第一帧由 26.7 秒缩短至 24.6 秒，从启动到第一帧完整的世界画面由 29.2 秒缩短至 26.2 秒，最差帧由 1049 ms 降至 832 ms。第一组对比运行的结果一致（由 26.2 秒缩短至 23.1 秒）。
+- **更快的加载**（`VICTORY_TEXTURE_HEAPS=1`、`VICTORY_TEXTURE_BLOCK_THREAD=1`、`VICTORY_DSTORAGE_STAGING_MB=256`、`VICTORY_DSTORAGE_POLL_WAIT=1`、`VICTORY_BAKE_STAGE_ALL=1`）：流式纹理共享在独立线程上创建的大内存块，同时进行的 DirectStorage 读取从 32 MiB 增加到最多 256 MiB，游戏对已完成磁盘读取的轮询在读取完成后立即返回，烘焙通道在加载期间集中准备。在两对无干扰的运行中，从启动到世界第一帧的时间从 26.7 秒降到 24.6 秒，以及从 26.2 秒降到 23.1 秒。
 - **修复餐馆闪烁**（`VICTORY_TABLE_NULL_ONCE=1`）：在餐馆中，背景大约每 2 秒变暗一帧，每次运行 12-19 次。原因是每当某个纹理的准备工作被裁剪掉时，描述符表就会清空该纹理的槽位；现在一个槽位最多只清空一次。开启此开关后，在一次 110 秒运行和两段 18 秒的测试片段中都没有再出现这样的帧，也没有可测量的代价。
 - **消除进入世界时的停顿**（`VICTORY_RAW_CHECK=2`）：由游戏着色器写入的间接绘制记录会在执行前接受检查。第 5 批早期，每次运行都会在进入世界约 4 秒后冻结 8.2-9.0 秒（5 次中 5 次）；此改动之后检查过的 47 次启动中没有一次出现停顿。
 - **减少每帧的 CPU 时间**：
-  - `VICTORY_SKIP_WC_BACK=1`：对写合并内存的大块着色器写入留在显卡上，不再复制回来。2 次运行中 2 次达到 24.6 fps，而不开此开关时最好的无负载运行为 21.5 fps，每帧 CPU 时间减少 7.3 ms。
-  - `VICTORY_CARD_BLOCK_REUSE=1`：GPU 内存块被清零后复用，而不是重新分配。在一组无负载的 180 秒对比运行中，帧率由 23.6 fps 提升至 26.0 fps，结束时的 GPU 缓冲区内存为 2.9 GB，而不是 4.5 GB。
+  - `VICTORY_SKIP_WC_BACK=1`：着色器对写合并内存的大块写入留在显卡上，不再拷回。
+  - `VICTORY_CARD_BLOCK_REUSE=1`：GPU 内存块清零后重复使用，而不是重新分配。180 秒后 GPU 缓冲区内存为 2.9 GB，而不是 4.5 GB。
   - `VICTORY_SEND_THREAD=1` 和 `VICTORY_CARD_RECORD_SEND=1`：命令列表的提交和 GPU 同步列表的录制在独立线程上进行。帧线程上的提交时间由 1.56 ms 降至 0.11 ms。
-  - `VICTORY_FLUSH_BESIDE=1`、`VICTORY_RESET_ASIDE=1`、`VICTORY_COPIED_SHARED=1`、`VICTORY_TEXTURE_HASH_BEHIND=1`、`VICTORY_RESULT_RING=1`，以及 `VICTORY_WIDE_WAKE_ONE=1` 搭配 `VICTORY_WAIT_SPIN=50`：每项带来较小的改善，每帧 CPU 时间减少 0.5-1.8 ms，或帧率最多提高 1.4 fps，均通过在同一次运行中开关各项来测量。
+  - `VICTORY_FLUSH_BESIDE=1`、`VICTORY_RESET_ASIDE=1`、`VICTORY_COPIED_SHARED=1`、`VICTORY_TEXTURE_HASH_BEHIND=1`、`VICTORY_RESULT_RING=1`，以及 `VICTORY_WIDE_WAKE_ONE=1` 配合 `VICTORY_WAIT_SPIN=50`：小幅削减每帧的 CPU 工作。
 - **更快进入世界**（`VICTORY_HEAP_WARM=1`）：游戏视图堆的宿主机副本在加载画面期间创建，因此世界第一帧耗时 614 ms，而不是 1048 ms（第二组对比运行；第一组由 781 ms 降至 702 ms）。
-- **更少的慢帧**（`VICTORY_AMBIENT_ONCE=1`）：游戏环境光照的替代实现只计算一次反弹。在同一次运行内的测试中，第 99 百分位帧时间降低了 11 ms。
+- **更省的环境光**（`VICTORY_AMBIENT_ONCE=1`）：游戏环境光的替代实现只计算一次反弹。
 
 在第 5 批的最后几部分（11 月 28 日），以下改动也被保留，并已在启动器中开启：
 
 - **修复了监狱窗台**（`VICTORY_VIEW_REPOINT=1` 配合 `VICTORY_STALE_PACKED=1`）：被重叠视图遗漏的纹理视图，会在其下方内存被映射或写入时立即重建，而不必等纹理扫描找到它们。在 2 次运行中，窗台 2 次都从监狱的第一帧起就正确；没有这对开关时，最近 5 次运行中有 3 次在镜头的前 2-5 秒出错。镜头后段窗台变暗是游戏本身的光照。
-- **更稳定的流式加载**（`VICTORY_SWEEP_FAST=1`、`VICTORY_PLACED_FIRST_MIP_ARRAY=1`、`VICTORY_POOL_FENCE_REST=1`，配合 `VICTORY_STALE_PACKED=1`）：丢失的纹理被更早找到，小型纹理数组不再挤掉相邻纹理，池内存会等待使用它的 GPU 工作完成。与两次基准运行相比：帧率相同（20.2 对 19.8-19.9 fps），第 99 百分位帧 137 ms 对 156-196 ms，最差帧 802 ms 对 958-2168 ms。
-- **更快的描述符表**（`VICTORY_TABLE_FAST_ALLOC=1`、`VICTORY_TABLE_CBV_FAST=1`）：表槽位和常量缓冲区视图分批填充，锁更少。23.4 对 21.6 fps，第 99 百分位帧 99 ms 对 153 ms，画面相同。
-- **更少的 GPU 时间**（`VICTORY_BUDGET_ON_CARD=1`）：间接绘制的预算放在显卡内存而不是 PC 内存中，GPU 不再通过 PCIe 去读取。GPU 每帧忙碌时间从 34.4 ms 降到 24.2 ms，画面正常。
-- **着色器**（`VICTORY_MESH_LINK=1`、`VICTORY_WIDE_LOCK=1`）：输出很大的网格管线由一起转换的一对程序生成，因此不会被拒绝（在其测试运行中 15.8 对 12.7 fps）；按整个波工作的着色器在锁内转换，因此同时转换的两个不会取错形式（无卡死；第 99 百分位帧 216 ms 对 320 ms）。这两项和 `BUDGET_ON_CARD` 是在机器上有其他工作、并开启部分诊断时测得的：每个数字只应与其自身的对比运行比较。
+- **世界中的烘焙卡顿消失**（`VICTORY_BAKE_WORLD_OWN=1`）：在世界中，面部或皮肤的烘焙绘制只生成它读取的纹理。在其测试运行中，烘焙监视在世界中标记的卡顿为 0 次，两次基准运行中分别为 93 次和 98 次。
+- **没有被拒绝的管线**（`VICTORY_HEAP_VIEW_ADDRESS=1`、`VICTORY_MASK_ELSEWHERE=1`、`VICTORY_VOLUMETRICS_WIDE=2`）：原先被拒绝的阴影光线和水体体积效果着色器现在可以转换。在一次预热缓存的餐馆运行中，无论游戏中还是提前创建，都没有管线被拒绝（基准运行中为 1 和 6-7），画面也正常。水下场景尚未用它们检查。
+- **更少的内存**（`VICTORY_HEAP_POOL_TRIM=1`、`VICTORY_DROP_DXIL_AHEAD=1`、`VICTORY_TRIM_IDLE_RINGS=1`，在同一次餐馆启动中依次开启）：归还堆池中的空块（释放 832 MB，进程内存减少 0.72 GB），提前转换之后也从内存中释放已转换的着色器代码（从 585 MB 降到 0），并缩减空闲的上传和暂存环（进程内存减少 0.99 GB）。没有出现新的慢帧。
+- **同样开启、对帧率没有测得效果的：** 流式加载组（`VICTORY_SWEEP_FAST=1`、`VICTORY_PLACED_FIRST_MIP_ARRAY=1`、`VICTORY_POOL_FENCE_REST=1`）、更快的描述符表（`VICTORY_TABLE_FAST_ALLOC=1`、`VICTORY_TABLE_CBV_FAST=1`）、间接绘制预算放在显卡内存中（`VICTORY_BUDGET_ON_CARD=1`）、由一起转换的程序生成的网格管线（`VICTORY_MESH_LINK=1`）、在锁内转换的波着色器（`VICTORY_WIDE_LOCK=1`）、无锁的干净检查（`VICTORY_CLEAN_LOCKFREE=1`）以及固定大小的反平铺拷贝（`VICTORY_DETILE_FIXED_RUNS=1`）。
 
-在 4K 下开启超分辨率不再崩溃：三次开启超分辨率的启动都没有出现除以零（0xc0000094）。DLSS 超分辨率画面清晰，但不会提高帧率，因为帧在等待 CPU。DLSS 帧生成（`-FrameGen`，或在 F9 菜单中设置 Frame generation = dlss）可以从 22-24 个真实帧呈现约 44-47 fps；在人工目视检查生成的帧之前，它默认保持关闭。第 5 批还弃用了一些造成问题或拖慢速度的开关，其中包括 `PIPELINE_PIECES`（黑屏）、`BAKE_SPREAD=12`（慢 1.2-2.2 fps）和 `GUARD_PUBLISH_TRY`（崩溃）。游戏的光线追踪构建器开启后可以工作，但只有 0.6-1.1 fps，因此保持关闭。
+4K 下的超分辨率缩放不再崩溃：三次开启缩放的启动都没有出现除以零错误（0xc0000094）。DLSS 缩放画面清晰，但不会提升帧率，因为帧在等待 CPU。DLSS 帧生成（`-FrameGen`，或 F9 菜单中的 Frame generation = dlss）每个真实帧约显示两帧；在生成的帧经过肉眼检查之前，它默认保持关闭。第 5 批还放弃了一些会造成问题的开关，其中包括 `PIPELINE_PIECES`（黑屏）和 `GUARD_PUBLISH_TRY`（崩溃）。游戏的光线追踪构建器开启后可以工作，但只能跑到 0.6-1.1 fps，因此保持关闭。
 
 ### 测试机器
 
