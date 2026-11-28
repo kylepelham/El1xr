@@ -91,8 +91,8 @@ pub(crate) mod shadow_splice;
 mod div_zero;
 mod glass_patch;
 mod shadow_patch;
-#[cfg(test)]
 mod walk_find;
+mod walk_splice;
 mod hit_only;
 #[cfg(all(test, windows))]
 mod descriptor_tests;
@@ -124,6 +124,7 @@ mod rect;
 mod sampler;
 mod shader;
 mod shadow_raster;
+mod store_hold;
 mod sync_full;
 mod threading;
 mod underwater;
@@ -157,6 +158,7 @@ pub use lower::with_uniform_strict;
 pub use rect::rect_list_gs;
 pub use glass_splice::{GLASS_TRACE, Marker, native_glass};
 pub use shadow_splice::native_shadow;
+pub use walk_splice::{native_shadow_auto, shadow_auto_binding};
 pub use shadow_patch::{ShadowBinding, shadow_binding};
 pub use miss_sky::miss_sky_key;
 pub use shadow_raster::shadow_raster_key;
@@ -168,10 +170,12 @@ pub use shader::{
     title_view_limit, view_heap_limit, REMAP_BASE, REMAP_LEN, SLOT_REMAP, set_title_remap_len,
     title_remap_len, FULL_REMAP, set_title_remap_full, title_remap_full, FAULT_DWORDS, FAULT_FLAG,
     set_title_fault_slot, title_fault_slot, SLOT_VIEW_ADDRESSES, VIEW_ADDRESSES_COUNT,
+    SLOT_BUFFER_RANGES, BUFFER_RANGES_COUNT, BUFFER_RANGE_DIRECT, USER_TABLE_SLOT, TABLE_SLOT_KEPT, NO_TABLE_SLOT,
     LOOP_CAP_PROGRAMS, SLOT_LOOP_CAP, USER_LOOP_CAP_ID,
 };
 pub use lower::thread_limit::on as dispatchx_mask;
 pub use lower::heap_address::on as heap_view_address;
+pub use lower::buffer_address::on as heap_buffer_address;
 pub use lower::mask_elsewhere::on as mask_elsewhere;
 pub use lower::halves::{HalfViewsOff, half_views_off};
 pub use lower::f16_round::on as f16_round_mode;
@@ -422,11 +426,13 @@ pub struct UserData {
 /// already translated came out changed (an extra evaluation in each), for
 /// the sake of 9 that did not translate.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
-    miss_sky::with_container(container, || match translate_retried(container) {
-        Err(ShaderError::Unsupported { what, .. }) if what == lower::CONSTANT_MASK => {
-            structure::without_live_quads(|| translate_retried(container))
-        }
-        other => other,
+    store_hold::with_container(container, || {
+        miss_sky::with_container(container, || match translate_retried(container) {
+            Err(ShaderError::Unsupported { what, .. }) if what == lower::CONSTANT_MASK => {
+                structure::without_live_quads(|| translate_retried(container))
+            }
+            other => other,
+        })
     })
 }
 
@@ -449,6 +455,9 @@ pub fn host_form(c: &Container, native: &mut NativeProgram) -> bool {
         return true;
     }
     if shadow_splice::native_shadow() && shadow_patch::rewrite(&c.digest, native) {
+        return true;
+    }
+    if walk_splice::native_shadow_auto() && walk_splice::rewrite(native) {
         return true;
     }
     lower::host_max_wave() == 32
