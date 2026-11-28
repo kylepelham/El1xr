@@ -1156,6 +1156,14 @@ impl<'a> Lower<'a> {
             let mut wave = if x.native.wave64 { 64 } else { 32 };
             let group = cs.threads.iter().product::<u32>();
             let one_wave = group <= wave;
+            // `VICTORY_LDS_PRIVATE=1` (LooperSalty #489): LDS no two lanes of a console wave can
+            // share (per-thread BVH stacks) is not shared LDS.
+            let lds_private = wave == 64
+                && host_max_wave() == 32
+                && s.lds_dwords > 0
+                && super::lds_private::on()
+                && super::lds_private::is_lane_private(p, x.st, x.native);
+            let shared_lds = s.lds_dwords > 0 && !lds_private;
             // A host whose waves are at most 32 lanes (NVIDIA) refuses `WaveSize(64)`. A console
             // wave64 program whose cross-lane code stays inside 32-lane halves – DPP rows,
             // `ds_swizzle`, `v_permlane16` / `v_permlanex16`, `ds_bpermute`, which the ISA
@@ -1163,10 +1171,10 @@ impl<'a> Lower<'a> {
             // host wave one half of a console wave (lanes 32k..32k+31). Not when it crosses
             // halves (`v_mbcnt`, `v_readlane`, `v_writelane`, `ds_permute`, masks as numbers or
             // lane-constant masks), nor when LDS may be shared within the console wave without
-            // barriers (a group over 32 threads with LDS): those still need 64-lane waves.
+            // barriers (a group over 32 threads with shared LDS): those still need 64-lane waves.
             if wave == 64
                 && host_max_wave() == 32
-                && (console_lanes || one_wave && s.lds_dwords > 0)
+                && (console_lanes || one_wave && shared_lds)
             {
                 let crosses = insts().any(|i| {
                     let n = i.name();
@@ -1176,7 +1184,7 @@ impl<'a> Lower<'a> {
                         || reads_mask_as_data(x.st, i)
                 }) || lane_constant_masks(x.st)
                     || !x.st.wide.is_empty();
-                if !crosses && (s.lds_dwords == 0 || group <= 32) {
+                if !crosses && (!shared_lds || group <= 32) {
                     wave = 32;
                 } else {
                     // (Groups of several console waves too: each console wave is two host
@@ -1195,7 +1203,7 @@ impl<'a> Lower<'a> {
                                 .iter()
                                 .all(|inst| !lds(inst) || all.get(b).copied().unwrap_or(false))
                         });
-                        let mut lds_ok = !(s.lds_dwords > 0 && group > 32) || ok;
+                        let mut lds_ok = !(shared_lds && group > 32) || ok;
                         if !lds_ok && let Some(meet) = lds_meetings(p, x.st, &all) {
                             lds_meet = Some((all.clone(), meet));
                             lds_ok = true;
@@ -1213,7 +1221,7 @@ impl<'a> Lower<'a> {
                         }
                         if lds_ok {
                             wave = 32;
-                            split_lds = s.lds_dwords > 0 && group > 32;
+                            split_lds = shared_lds && group > 32;
                             if crosses {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
                                 // numbers go through exchange dwords past the program's LDS
@@ -1257,7 +1265,7 @@ impl<'a> Lower<'a> {
                     if lane_constant_masks(x.st) {
                         why.push("lane-constant mask");
                     }
-                    if s.lds_dwords > 0 && group > 32 {
+                    if shared_lds && group > 32 {
                         why.push("LDS in a group over 32");
                         match all_lane_blocks(x.st) {
                             None => why.push("an indirect exit"),
@@ -1270,7 +1278,7 @@ impl<'a> Lower<'a> {
                     why.sort_unstable();
                     eprintln!(
                         "WAVE64-WHY group={group} lds={} [{}]",
-                        s.lds_dwords > 0,
+                        shared_lds,
                         why.join(", ")
                     );
                 }
@@ -1284,7 +1292,7 @@ impl<'a> Lower<'a> {
                 ticket = Some(s.lds_dwords);
                 s.lds_dwords += 1;
             }
-            if console_lanes || one_wave && s.lds_dwords > 0 {
+            if console_lanes || one_wave && shared_lds {
                 s.wave_size = Some(wave);
             }
         }
@@ -3144,6 +3152,17 @@ impl<'a> Lower<'a> {
     /// heap handle is built.
     fn memory_lookup(&mut self, lo: V, hi: V, guard: Option<V>) -> (V, V) {
         use super::shader::{MEMORY_FAULTS, MEMORY_PAGES, SLOT_FAULTS, SLOT_MEMORY};
+    fn memory(&mut self, lo: V, hi: V, guard: Option<V>) -> (V, V) {
+        let (handle, byte, _) = self.memory_entry(lo, hi, guard);
+        (handle, byte)
+    }
+
+    /// The copy number is zero for a missing page. A BVH walker needs this
+    /// distinction because zero is a valid child pointer in a box node.
+    pub(super) fn memory_entry(&mut self, lo: V, hi: V, guard: Option<V>) -> (V, V, V) {
+        use super::shader::{
+            MEMORY_FAULTS, MEMORY_PAGES, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE,
+        };
         let c = self.cur;
         let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
@@ -3214,6 +3233,10 @@ impl<'a> Lower<'a> {
             .s
             .heap_handle(c, slot, false, true, (self.window_properties, 0));
         (h, byte)
+        let k64k = k(self, 0xFFFF);
+        let within = self.s.m.bin(c, Bin::And, lo, k64k);
+        let byte = self.s.m.bin(c, Bin::Add, start, within);
+        (h, byte, copy)
     }
 
     /// `global_load_*`, `global_store_*` and `global_atomic_*` on title
