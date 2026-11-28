@@ -306,6 +306,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_WAVE_LOOP_SKIPS", "Wave-wide shaders skip loops with no active lanes."),
     ("VICTORY_WAVE_PAIRS_MORE", "Four more wave64 programs run in paired form on 32-lane hardware."),
     ("VICTORY_WAVE_PAIRS_VT", "A ported list of compute programs run in paired wave form."),
+    ("VICTORY_WAVE_PAIRS_VT_ADD", "More compute programs (or dof) run in the paired wave form."),
     ("VICTORY_WAVE_WHY", "Diagnoses whether brown face patches come from the face network."),
     ("VICTORY_WAVE_WIDE_MORE", "More wave64 programs run in wave-wide form on 32-lane hardware."),
     ("VICTORY_WIDE_LOCK", "Listed shaders keep their wave-wide form when translated at once."),
