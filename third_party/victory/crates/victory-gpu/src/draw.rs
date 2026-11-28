@@ -952,7 +952,7 @@ fn heap_buffer_look_own(
 ) -> (crate::heap_pass_split::Look<(std::sync::Arc<crate::shadow::Shadow>, u32)>, bool) {
     use crate::heap_pass_split::Look;
     let made = resolved.is_some();
-    let stride = crate::descriptor::host::view_stride(view).unwrap_or(0);
+    let stride = crate::descriptor::host::buffer_ranges::range_stride(view);
     let found = match resolved {
         Some(copy) => Some((copy, false)),
         None => crate::descriptor::host::buffer_copy_own(view),
