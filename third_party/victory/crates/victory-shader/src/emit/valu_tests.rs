@@ -3208,3 +3208,209 @@ fn clamped_u32_add_sub_saturates_and_keeps_the_carry() {
         assert_eq!(got, want, "{backend}: v_add3_u32 on {a:#x}, {b:#x}, {c:#x}");
     });
 }
+
+/// `VICTORY_FP32_DENORM`: a denormal 32-bit result (2^-126 * 0.5 = 2^-127) is kept with
+/// `preserve` and flushed to +0 with `ftz`, the console's mode (FLOAT_MODE 0xC0), on every
+/// host; without the switch the entry has no attribute and the host picks.
+#[test]
+fn fp32_denormal_results_follow_the_switch() {
+    // v_mul_f32 v0, v1, v2
+    let mul = vop2(0x08, 0, vgpr(1), 2);
+    let cases = [[0x0080_0000, 0.5f32.to_bits(), 0, 0]];
+    let shader = |mode| {
+        super::denorm::FORCED.set(mode);
+        let s = build_valu_cs(&[mul]);
+        super::denorm::FORCED.set(None);
+        s
+    };
+    let (any, ftz, preserve) = (shader(None), shader(Some("ftz")), shader(Some("preserve")));
+    assert_eq!(string_attributes(&any.dxil), Vec::<String>::new());
+    assert_eq!(string_attributes(&ftz.dxil), ["fp32-denorm-mode=ftz"]);
+    assert_eq!(string_attributes(&preserve.dxil), ["fp32-denorm-mode=preserve"]);
+    run_cases(&any, &cases, |backend, _, _, got| {
+        eprintln!("{backend}: without the attribute 2^-127 comes out {got:#010x}");
+    });
+    run_cases(&ftz, &cases, |backend, _, _, got| assert_eq!(got, 0, "{backend}: ftz"));
+    run_cases(&preserve, &cases, |backend, _, _, got| {
+        assert_eq!(got, 0x0040_0000, "{backend}: preserve");
+    });
+}
+
+/// The string attributes (`key=value`) of the attribute groups of the bitcode in `dxil`. The
+/// writer starts the module block with its version record and then the attribute group
+/// block, all unabbreviated.
+fn string_attributes(dxil: &[u8]) -> Vec<String> {
+    fn bits(b: &[u8], pos: &mut usize, n: u32) -> u64 {
+        let mut v = 0;
+        for i in 0..n {
+            v |= u64::from(b[*pos / 8] >> (*pos % 8) & 1) << i;
+            *pos += 1;
+        }
+        v
+    }
+    fn vbr(b: &[u8], pos: &mut usize, n: u32) -> u64 {
+        let (mut v, mut shift) = (0, 0);
+        loop {
+            let c = bits(b, pos, n);
+            v |= (c & ((1 << (n - 1)) - 1)) << shift;
+            shift += n - 1;
+            if c >> (n - 1) == 0 {
+                return v;
+            }
+        }
+    }
+    fn enter(b: &[u8], pos: &mut usize, width: u32, id: u64) {
+        assert_eq!(bits(b, pos, width), 1, "ENTER_SUBBLOCK");
+        assert_eq!(vbr(b, pos, 8), id);
+        assert_eq!(vbr(b, pos, 4), 3, "abbreviation width");
+        *pos = pos.next_multiple_of(32) + 32;
+    }
+    fn record(b: &[u8], pos: &mut usize) -> Option<Vec<u64>> {
+        match bits(b, pos, 3) {
+            0 => None,
+            3 => {
+                let _code = vbr(b, pos, 6);
+                let n = vbr(b, pos, 6);
+                Some((0..n).map(|_| vbr(b, pos, 6)).collect())
+            }
+            other => panic!("abbreviation {other} in the writer's output"),
+        }
+    }
+    fn string(ops: &mut impl Iterator<Item = u8>) -> String {
+        String::from_utf8(ops.take_while(|&c| c != 0).collect()).expect("utf-8")
+    }
+    let at = dxil.windows(4).position(|w| w == b"BC\xC0\xDE").expect("bitcode");
+    let b = &dxil[at + 4..];
+    let mut pos = 0;
+    enter(b, &mut pos, 2, 8); // MODULE_BLOCK
+    record(b, &mut pos).expect("version record");
+    enter(b, &mut pos, 3, 10); // PARAMATTR_GROUP_BLOCK
+    let mut out = Vec::new();
+    while let Some(r) = record(b, &mut pos) {
+        let mut ops = r[2..].iter().map(|&c| c as u8);
+        while let Some(kind) = ops.next() {
+            match kind {
+                0 => _ = ops.next(),
+                1 => _ = ops.nth(1),
+                3 => out.push(string(&mut ops)),
+                4 => {
+                    let key = string(&mut ops);
+                    let value = string(&mut ops);
+                    out.push(format!("{key}={value}"));
+                }
+                other => panic!("attribute kind {other}"),
+            }
+        }
+    }
+    out
+}
+
+/// The exact value of an f16 (`bits`), times 2^24.
+fn f16_scaled(bits: u16) -> i128 {
+    let (exp, man) = (i32::from(bits >> 10 & 0x1F), i128::from(bits & 0x3FF));
+    let m = if exp == 0 { man } else { man | 0x400 } << (exp.max(1) - 1);
+    if bits >> 15 != 0 { -m } else { m }
+}
+
+/// `x` (times 2^48) rounded to an f16, to nearest even or toward zero; finite results only.
+fn f16_round_scaled(x: i128, toward_zero: bool) -> u16 {
+    let sign = if x < 0 { 0x8000 } else { 0 };
+    let m = x.unsigned_abs();
+    let top = 127 - m.leading_zeros() as i32;
+    let e = (top - 48).max(-14);
+    let shift = e + 38;
+    let ulp = 1u128 << shift;
+    let (mut q, rem) = (m >> shift, m & (ulp - 1));
+    if !toward_zero && (rem > ulp / 2 || rem == ulp / 2 && q & 1 != 0) {
+        q += 1;
+    }
+    let bits = (((e + 14) << 10) as u128 + q) as u16;
+    assert!(bits < 0x7C00, "f16 overflow");
+    sign | bits
+}
+
+/// `VICTORY_F16_FMA_ONCE=1`: `v_fma_f16` and `v_pk_fma_f16` round the exact `a * b + c` once,
+/// to nearest (MODE at entry) and toward zero (after `hwreg(MODE, 2, 2) = 3`), where the f32
+/// FMad rounds the sum twice. The cases are halves whose exact sum is just off an f16 halfway
+/// point (or value), so the two roundings differ, and a set of plain ones.
+#[test]
+fn f16_fused_multiply_adds_round_once() {
+    let mut seed = 0x2545_F491_4F6C_DD1Du64;
+    let mut next = |lo: u16, hi: u16| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        let exp = lo + (seed >> 40) as u16 % (hi - lo);
+        (seed >> 16 & 0x8000) as u16 | exp << 10 | (seed & 0x3FF) as u16
+    };
+    let exact = |a: u16, b: u16, c: u16| f16_scaled(a) * f16_scaled(b) + (f16_scaled(c) << 24);
+    // The f32 FMad: the product is exact in f32, the sum rounds to f32.
+    let twice = |a: u16, b: u16, c: u16| {
+        let f = |h: u16| f16_scaled(h) as f32 / (1u32 << 24) as f32;
+        let s = f(a) * f(b) + f(c);
+        (s as f64 * 2f64.powi(48)) as i128
+    };
+    let (mut odd, mut plain) = (Vec::new(), Vec::new());
+    while odd.len() < 24 || plain.len() < 8 {
+        let (a, b, c) = (next(8, 20), next(8, 20), next(2, 24));
+        let x = exact(a, b, c);
+        if x == 0 || x.unsigned_abs() >> 48 > 30_000 {
+            continue;
+        }
+        let differs = [false, true]
+            .iter()
+            .any(|&z| f16_round_scaled(x, z) != f16_round_scaled(twice(a, b, c), z));
+        if differs && odd.len() < 24 {
+            odd.push([a, b, c]);
+        } else if !differs && plain.len() < 8 {
+            plain.push([a, b, c]);
+        }
+    }
+    let all: Vec<[u16; 3]> = odd.iter().chain(&plain).copied().collect();
+    let cases: Vec<[u32; 4]> = all.iter().map(|&[a, b, c]| [a.into(), b.into(), c.into(), 0]).collect();
+    // v_fma_f16 v0, v1, v2, v3 (v0 = 0 on entry: the high half stays 0).
+    let fma = vop3(0x34B, 0, vgpr(1), vgpr(2), vgpr(3));
+    let setreg = [0xBA80_0881u32, 3];
+    let build = |once: bool, body: &[u32]| {
+        super::lower::f16_round::FORCED.set(true);
+        super::lower::fma16::FORCED.set(once);
+        let s = build_valu_cs(body);
+        super::lower::fma16::FORCED.set(false);
+        super::lower::f16_round::FORCED.set(false);
+        s
+    };
+    for (zero, body) in [(false, fma.to_vec()), (true, [&setreg[..], &fma[..]].concat())] {
+        for once in [true, false] {
+            let shader = build(once, &body);
+            run_cases(&shader, &cases, |backend, i, _, got| {
+                let [a, b, c] = all[i];
+                let x = if once { exact(a, b, c) } else { twice(a, b, c) };
+                let want = u32::from(f16_round_scaled(x, zero));
+                assert_eq!(
+                    got, want,
+                    "{backend}: fma({a:#06x}, {b:#06x}, {c:#06x}) toward zero {zero}, once {once}"
+                );
+            });
+        }
+    }
+    // v_pk_fma_f16 v0, v1, v2, v3 (op_sel_hi on every source): (a, b) * (b, a) + (c, c). Its f16 conversion is the host's, to nearest or toward zero:
+    // every case must round one way, exactly.
+    let pair = |lo: u16, hi: u16| u32::from(lo) | u32::from(hi) << 16;
+    let mut pk = vop3p(0x0E, 0, vgpr(1), vgpr(2), vgpr(3));
+    pk[0] |= 1 << 14;
+    let pk_cases: Vec<[u32; 4]> =
+        all.iter().map(|&[a, b, c]| [pair(a, b), pair(b, a), pair(c, c), 0]).collect();
+    let shader = build(true, &pk);
+    let mut ways: std::collections::HashMap<String, [bool; 2]> = Default::default();
+    run_cases(&shader, &pk_cases, |backend, i, _, got| {
+        let [a, b, c] = all[i];
+        let way = ways.entry(backend.to_string()).or_insert([true; 2]);
+        for (z, ok) in way.iter_mut().enumerate() {
+            let r = f16_round_scaled(exact(a, b, c), z == 1);
+            *ok &= got == u32::from(r) * 0x1_0001;
+        }
+    });
+    for (backend, way) in ways {
+        assert!(way[0] || way[1], "{backend}: v_pk_fma_f16 is not the exact sum rounded either way");
+    }
+}

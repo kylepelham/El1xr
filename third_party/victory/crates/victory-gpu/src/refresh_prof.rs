@@ -49,9 +49,17 @@ pub(crate) enum P {
     SnapPublished,
     SnapRedone,
     SnapHeldUs,
+    // (feedcard, #88) pending-writes lock in update_inner, Shadow::writing in ShadowBatch,
+    // and unwatched copies in update_free (closes the busy-time account in FLUSH_PROF).
+    PendingCalls,
+    PendingUs,
+    WritingCalls,
+    WritingUs,
+    UnwatchedCalls,
+    UnwatchedUs,
 }
 
-const COUNT: usize = P::SnapHeldUs as usize + 1;
+const COUNT: usize = P::UnwatchedUs as usize + 1;
 
 static STATS: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
 
@@ -87,7 +95,8 @@ pub(crate) fn log(frames: f64) {
          flush prepass [views {:.0}/{:.2} ms, private {:.0}/{:.2} ms]; \
          clean {:.0} in {:.2} ms; ask {:.0} in {:.2} ms \
          [published {:.0}, kernel {:.0}/{:.2} ms, guard {:.0}/{:.2} ms]; \
-         stale copy {:.2} ms ({:.1} MB)",
+         stale copy {:.2} ms ({:.1} MB); pending lock {:.0}/{:.2} ms (VICTORY_PENDING_SHARED={}); \
+         writing {:.0}/{:.2} ms; unwatched {:.0}/{:.2} ms",
         per(P::Calls),
         mb(P::Span),
         per(P::PrepareViewsCalls),
@@ -105,6 +114,13 @@ pub(crate) fn log(frames: f64) {
         ms(P::GuardUs),
         ms(P::StaleCopyUs),
         mb(P::StaleBytes),
+        per(P::PendingCalls),
+        ms(P::PendingUs),
+        u8::from(crate::shadow::pending_shared::on()),
+        per(P::WritingCalls),
+        ms(P::WritingUs),
+        per(P::UnwatchedCalls),
+        ms(P::UnwatchedUs),
     );
     tracing::info!(
         "stale copy and guards split per frame (VICTORY_FLUSH_PROF, VICTORY_STALE_BATCH={}): \

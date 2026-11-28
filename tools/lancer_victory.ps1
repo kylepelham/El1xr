@@ -51,6 +51,10 @@
   Optional. The release-family cargo profile to build and run (default release; release-lto: fat LTO and one codegen
   unit, in target\release-lto). -Diag wins over it.
 
+.PARAMETER SkipBuild
+  Optional. Skips `cargo build` and runs the already-built victory.exe directly (fails clearly if missing).
+  Required under `dev.py --quiet` where other worktrees' cargo processes are suspended.
+
 .PARAMETER SkipPipelines
   Optional. Passed unchanged to VICTORY_SKIP_PIPELINES when given.
 
@@ -138,6 +142,7 @@ param(
     [switch]$FrametimeDump,
     [switch]$Diag,
     [ValidateSet('release', 'release-lto')][string]$CargoProfile = 'release',
+    [switch]$SkipBuild,
     [string]$SkipPipelines,
     [switch]$NoTunedSettings,
     [switch]$Dred,
@@ -184,20 +189,27 @@ if ($useDiag) {
     $exe = Join-Path $target 'release\victory.exe'
 }
 
-# Always ask cargo: it does nothing when victory.exe is current, and rebuilds it after a pull that changes
-# third_party/victory (an old victory.exe would ignore the settings the new tree reads).
+# Always ask cargo unless -SkipBuild is passed: cargo does nothing when victory.exe is current, and rebuilds it after
+# a pull that changes third_party/victory (an old victory.exe would ignore the settings the new tree reads).
 Write-Host 'El1xr by Bone/Nevaa, running on VIctory (Marvisak and contributors).'
-Write-Host "Building VIctory ($(if ($useDiag) { 'diag profile, diagnostics feature' } else { $CargoProfile }))..."
-# Windows PowerShell 5.1 wraps redirected native stderr (`2>`) in NativeCommandError, which
-# $ErrorActionPreference = 'Stop' turns into a terminating error on benign warnings; rely on $LASTEXITCODE.
-$prevErrorAction = $ErrorActionPreference
-try {
-    $ErrorActionPreference = 'Continue'
-    & cargo build @profileArgs --manifest-path $manifest
-} finally {
-    $ErrorActionPreference = $prevErrorAction
+if ($SkipBuild) {
+    if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
+        throw "-SkipBuild requested but '$exe' does not exist (build it first with dev.py build or cargo build)."
+    }
+    Write-Host "Skipping cargo build; using existing $exe"
+} else {
+    Write-Host "Building VIctory ($(if ($useDiag) { 'diag profile, diagnostics feature' } else { $CargoProfile }))..."
+    # Windows PowerShell 5.1 wraps redirected native stderr (`2>`) in NativeCommandError, which
+    # $ErrorActionPreference = 'Stop' turns into a terminating error on benign warnings; rely on $LASTEXITCODE.
+    $prevErrorAction = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        & cargo build @profileArgs --manifest-path $manifest
+    } finally {
+        $ErrorActionPreference = $prevErrorAction
+    }
+    if ($LASTEXITCODE -ne 0) { throw "cargo build failed (exit code $LASTEXITCODE)." }
 }
-if ($LASTEXITCODE -ne 0) { throw "cargo build failed (exit code $LASTEXITCODE)." }
 
 # No victory.toml is needed: VIctory reads the game folder from VICTORY_GAME_DIR.
 $env:VICTORY_GAME_DIR = $GameDir
@@ -240,7 +252,7 @@ if (-not $NoTunedSettings) {
         VICTORY_WIDE_THREADS             = '16'
         VICTORY_UNDER_WRITES_MASKS_LEAST = '1'         # small changes go up in one pass per buffer
         VICTORY_INDIRECT_RAW             = '2'         # indirect draws use the game's own arguments
-        VICTORY_TEXTURE_HASH_EVERY       = '8'         # re-hash unguarded textures at default cadence instead of every 32 frames
+        VICTORY_TEXTURE_HASH_EVERY       = '8'         # guarded textures no write was seen to are read and hashed every 8 frames (the code default)
         VICTORY_LEVELS_ON_DEMAND         = '1'         # card memory only for the mip levels the game holds
         VICTORY_VIEWS_REMADE_QUIET       = '0'         # apply mip/LOD view promotions immediately instead of deferring while submissions are in flight
         VICTORY_BVH_NO_HIT               = '1'         # ray tests return clean miss when BVH builder is off: fixes oily skin, lit corners, and GPU cost
@@ -331,6 +343,7 @@ if (-not $NoTunedSettings) {
         VICTORY_DSTORAGE_STAGING_MB      = '256'       # batch 5T/U: 256 MiB of DirectStorage source in flight, not 32 (loading bundle)
         VICTORY_DSTORAGE_POLL_WAIT       = '1'         # batch 5T/U: the title's disk-read poll returns as reads finish (loading bundle)
         VICTORY_BAKE_STAGE_ALL           = '1'         # batch 5T/U: bake passes staged together while loading (loading bundle)
+        VICTORY_WIDE_LOCK                = '1'         # batch 5W/X: lock around wave-wide/paired shader translation overrides (fixes race caching wrong form)
         VICTORY_MENU                     = '1'         # in-game settings menu: F9 (or View+Menu held 1 s); inert while closed
     }
     foreach ($name in $tuned.Keys) {

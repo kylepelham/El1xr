@@ -97,8 +97,12 @@ pub(super) struct Walk<'a> {
     pub head: usize,
     /// Where the arm goes on: the merge, or past the console reads after it.
     pub resume: usize,
-    /// The SGPR holding the walk's lanes.
+    /// The SGPR holding the walk's lanes (skip-test walks only).
     pub lanes: u32,
+    /// For a walk with no skip test (`walk_find::Entry::Branch`): the loop body's byte offset
+    /// that the unconditional `s_branch` at `skip` jumps to. `None` for a skip-test walk
+    /// (`cmp`, `past`, `lanes` used); `Some(body)` copies no set-up and traces under `exec_lo`.
+    pub body: Option<usize>,
     /// The host top level: 0 the first ([`super::shader::SLOT_TLAS`]), 1 the second
     /// ([`super::shader::SLOT_TLAS_NEAR`]).
     pub structure: u8,
@@ -111,6 +115,8 @@ pub(super) struct Walk<'a> {
     pub origin: [u8; 3],
     pub direction: [u8; 3],
     pub extent: u8,
+    /// Minimum hit distance VGPR (0.0 when `None`), passed in `ray + 1` of the marker.
+    pub tmin: Option<u8>,
     /// The instance mask for the query (`InstanceMask & mask != 0`): 0xff where the title's
     /// walk tests none.
     pub mask: u32,
@@ -176,11 +182,13 @@ const CHECKERBOARD: Trace = Trace {
         head: 0x1464,
         resume: 0x20b8,
         lanes: 22,
+        body: None,
         structure: 0,
         choose: None,
         origin: [11, 14, 13],
         direction: [18, 19, 53],
         extent: 15,
+        tmin: None,
         mask: 0xff,
         outs: &[Out::Hit(17, ONE), Out::HitT(15), Out::Always(24, ZERO)],
     }],
@@ -240,27 +248,27 @@ const DISTANT_LEAK_PLUG_UPSAMPLE: Trace = Trace {
 
 #[rustfmt::skip]
 const DISTANT_WALKS: &[Walk] = &[
-    Walk { cmp: 0xbf06802e, skip: 0x8bc, past: 0x1718, head: 0x908, resume: 0x17d8, lanes: 46, structure: 0, choose: None, origin: [12, 17, 18], direction: [14, 15, 16], extent: 27, mask: 0xff, outs: &[Out::Always(22, ZERO), Out::Always(23, ZERO), Out::Contribution(22), Out::Geometry(23), Out::Exec { saved: 1, hits: 0 }] },
-    Walk { cmp: 0xbf06802e, skip: 0x1968, past: 0x27a8, head: 0x19a0, resume: 0x27a8, lanes: 46, structure: 1, choose: None, origin: [12, 17, 18], direction: [14, 15, 16], extent: 21, mask: 0xff, outs: &[Out::Hit(25, ONE), Out::HitT(21)] },
-    Walk { cmp: 0xbf068022, skip: 0x2ccc, past: 0x3b28, head: 0x2d18, resume: 0x3be8, lanes: 34, structure: 0, choose: None, origin: [17, 18, 19], direction: [14, 15, 16], extent: 28, mask: 0xff, outs: &[Out::Always(23, ZERO), Out::Always(24, ZERO), Out::Contribution(23), Out::Geometry(24), Out::Exec { saved: 1, hits: 0 }] },
-    Walk { cmp: 0xbf068023, skip: 0x3d74, past: 0x4bb8, head: 0x3db0, resume: 0x4bb8, lanes: 35, structure: 1, choose: None, origin: [17, 18, 19], direction: [14, 15, 16], extent: 22, mask: 0xff, outs: &[Out::Hit(26, ONE), Out::HitT(22)] },
+    Walk { cmp: 0xbf06802e, skip: 0x8bc, past: 0x1718, head: 0x908, resume: 0x17d8, lanes: 46, body: None, structure: 0, choose: None, origin: [12, 17, 18], direction: [14, 15, 16], extent: 27, tmin: None, mask: 0xff, outs: &[Out::Always(22, ZERO), Out::Always(23, ZERO), Out::Contribution(22), Out::Geometry(23), Out::Exec { saved: 1, hits: 0 }] },
+    Walk { cmp: 0xbf06802e, skip: 0x1968, past: 0x27a8, head: 0x19a0, resume: 0x27a8, lanes: 46, body: None, structure: 1, choose: None, origin: [12, 17, 18], direction: [14, 15, 16], extent: 21, tmin: None, mask: 0xff, outs: &[Out::Hit(25, ONE), Out::HitT(21)] },
+    Walk { cmp: 0xbf068022, skip: 0x2ccc, past: 0x3b28, head: 0x2d18, resume: 0x3be8, lanes: 34, body: None, structure: 0, choose: None, origin: [17, 18, 19], direction: [14, 15, 16], extent: 28, tmin: None, mask: 0xff, outs: &[Out::Always(23, ZERO), Out::Always(24, ZERO), Out::Contribution(23), Out::Geometry(24), Out::Exec { saved: 1, hits: 0 }] },
+    Walk { cmp: 0xbf068023, skip: 0x3d74, past: 0x4bb8, head: 0x3db0, resume: 0x4bb8, lanes: 35, body: None, structure: 1, choose: None, origin: [17, 18, 19], direction: [14, 15, 16], extent: 22, tmin: None, mask: 0xff, outs: &[Out::Hit(26, ONE), Out::HitT(22)] },
 ];
 #[rustfmt::skip]
 const DISTANT_LEAK_PLUG_WALKS: &[Walk] = &[
-    Walk { cmp: 0xbf06802e, skip: 0x1688, past: 0x24d8, head: 0x16d0, resume: 0x2598, lanes: 46, structure: 0, choose: None, origin: [18, 19, 20], direction: [14, 15, 16], extent: 32, mask: 0xff, outs: &[Out::Always(24, ZERO), Out::Always(25, ZERO), Out::Contribution(24), Out::Geometry(25), Out::Exec { saved: 1, hits: 0 }] },
-    Walk { cmp: 0xbf06802e, skip: 0x2728, past: 0x3560, head: 0x2760, resume: 0x3560, lanes: 46, structure: 1, choose: None, origin: [18, 19, 20], direction: [14, 15, 16], extent: 21, mask: 0xff, outs: &[Out::Hit(29, ONE), Out::HitT(21)] },
-    Walk { cmp: 0xbf068024, skip: 0x3a88, past: 0x48d0, head: 0x3ad0, resume: 0x4990, lanes: 36, structure: 0, choose: None, origin: [17, 18, 19], direction: [14, 15, 16], extent: 31, mask: 0xff, outs: &[Out::Always(23, ZERO), Out::Always(24, ZERO), Out::Contribution(23), Out::Geometry(24), Out::Exec { saved: 2, hits: 1 }] },
-    Walk { cmp: 0xbf068024, skip: 0x4b1c, past: 0x5950, head: 0x4b50, resume: 0x5950, lanes: 36, structure: 1, choose: None, origin: [17, 18, 19], direction: [14, 15, 16], extent: 22, mask: 0xff, outs: &[Out::Hit(28, ONE), Out::HitT(22)] },
+    Walk { cmp: 0xbf06802e, skip: 0x1688, past: 0x24d8, head: 0x16d0, resume: 0x2598, lanes: 46, body: None, structure: 0, choose: None, origin: [18, 19, 20], direction: [14, 15, 16], extent: 32, tmin: None, mask: 0xff, outs: &[Out::Always(24, ZERO), Out::Always(25, ZERO), Out::Contribution(24), Out::Geometry(25), Out::Exec { saved: 1, hits: 0 }] },
+    Walk { cmp: 0xbf06802e, skip: 0x2728, past: 0x3560, head: 0x2760, resume: 0x3560, lanes: 46, body: None, structure: 1, choose: None, origin: [18, 19, 20], direction: [14, 15, 16], extent: 21, tmin: None, mask: 0xff, outs: &[Out::Hit(29, ONE), Out::HitT(21)] },
+    Walk { cmp: 0xbf068024, skip: 0x3a88, past: 0x48d0, head: 0x3ad0, resume: 0x4990, lanes: 36, body: None, structure: 0, choose: None, origin: [17, 18, 19], direction: [14, 15, 16], extent: 31, tmin: None, mask: 0xff, outs: &[Out::Always(23, ZERO), Out::Always(24, ZERO), Out::Contribution(23), Out::Geometry(24), Out::Exec { saved: 2, hits: 1 }] },
+    Walk { cmp: 0xbf068024, skip: 0x4b1c, past: 0x5950, head: 0x4b50, resume: 0x5950, lanes: 36, body: None, structure: 1, choose: None, origin: [17, 18, 19], direction: [14, 15, 16], extent: 22, tmin: None, mask: 0xff, outs: &[Out::Hit(28, ONE), Out::HitT(22)] },
 ];
 #[rustfmt::skip]
 const DISTANT_UPSAMPLE_WALKS: &[Walk] = &[
-    Walk { cmp: 0xbf06801d, skip: 0x910, past: 0x17d4, head: 0x970, resume: 0x1890, lanes: 29, structure: 0, choose: None, origin: [19, 20, 21], direction: [17, 18, 22], extent: 30, mask: 0xff, outs: &[Out::Always(25, ZERO), Out::Always(27, ZERO), Out::Contribution(25), Out::Geometry(27), Out::Exec { saved: 8, hits: 0 }] },
-    Walk { cmp: 0xbf06801e, skip: 0x1a4c, past: 0x28f0, head: 0x1a98, resume: 0x28f0, lanes: 30, structure: 1, choose: None, origin: [19, 20, 21], direction: [17, 18, 22], extent: 26, mask: 0xff, outs: &[Out::Hit(28, ONE), Out::HitT(26)] },
+    Walk { cmp: 0xbf06801d, skip: 0x910, past: 0x17d4, head: 0x970, resume: 0x1890, lanes: 29, body: None, structure: 0, choose: None, origin: [19, 20, 21], direction: [17, 18, 22], extent: 30, tmin: None, mask: 0xff, outs: &[Out::Always(25, ZERO), Out::Always(27, ZERO), Out::Contribution(25), Out::Geometry(27), Out::Exec { saved: 8, hits: 0 }] },
+    Walk { cmp: 0xbf06801e, skip: 0x1a4c, past: 0x28f0, head: 0x1a98, resume: 0x28f0, lanes: 30, body: None, structure: 1, choose: None, origin: [19, 20, 21], direction: [17, 18, 22], extent: 26, tmin: None, mask: 0xff, outs: &[Out::Hit(28, ONE), Out::HitT(26)] },
 ];
 #[rustfmt::skip]
 const DISTANT_LEAK_PLUG_UPSAMPLE_WALKS: &[Walk] = &[
-    Walk { cmp: 0xbf068013, skip: 0x1730, past: 0x25d4, head: 0x1788, resume: 0x2690, lanes: 19, structure: 0, choose: None, origin: [21, 22, 23], direction: [18, 19, 20], extent: 38, mask: 0xff, outs: &[Out::Always(28, ZERO), Out::Always(29, ZERO), Out::Contribution(28), Out::Geometry(29), Out::Exec { saved: 2, hits: 1 }] },
-    Walk { cmp: 0xbf068013, skip: 0x2840, past: 0x36c8, head: 0x2888, resume: 0x36c8, lanes: 19, structure: 1, choose: None, origin: [21, 22, 23], direction: [18, 19, 20], extent: 25, mask: 0xff, outs: &[Out::Hit(30, ONE), Out::HitT(25)] },
+    Walk { cmp: 0xbf068013, skip: 0x1730, past: 0x25d4, head: 0x1788, resume: 0x2690, lanes: 19, body: None, structure: 0, choose: None, origin: [21, 22, 23], direction: [18, 19, 20], extent: 38, tmin: None, mask: 0xff, outs: &[Out::Always(28, ZERO), Out::Always(29, ZERO), Out::Contribution(28), Out::Geometry(29), Out::Exec { saved: 2, hits: 1 }] },
+    Walk { cmp: 0xbf068013, skip: 0x2840, past: 0x36c8, head: 0x2888, resume: 0x36c8, lanes: 19, body: None, structure: 1, choose: None, origin: [21, 22, 23], direction: [18, 19, 20], extent: 25, tmin: None, mask: 0xff, outs: &[Out::Hit(30, ONE), Out::HitT(25)] },
 ];
 
 /// The TraceShadowRays variants' candidate top levels: t357 (table 0 dword 112) and t353 (table 1
@@ -304,18 +312,18 @@ const EIGHTH: Trace = Trace {
 
 #[rustfmt::skip]
 const QUARTER_WALKS: &[Walk] = &[
-    Walk { cmp: 0xbf06805a, skip: 0x1e18, past: 0x72d8, head: 0x1e58, resume: 0x73e0, lanes: 90, structure: 0, choose: Some(12), origin: [21, 22, 23], direction: [24, 25, 26], extent: 28, mask: 0xff, outs: &[Out::HitT(28), Out::Hit(33, ONE), Out::Always(36, ZERO), Out::Barycentric(32, 0), Out::Barycentric(31, 1), Out::Prefix { from: 0x72e8, to: 0x7328, execz: 0x8448 }, Out::Contribution(21), Out::Geometry(22), Out::Saved(1), Out::Primitive { at: 0x7504, mask: 8 }] },
-    Walk { cmp: 0xbf06805a, skip: 0x48bc, past: 0x7688, head: 0x4900, resume: 0x7790, lanes: 90, structure: 0, choose: Some(12), origin: [21, 22, 23], direction: [24, 25, 26], extent: 28, mask: 0xff, outs: &[Out::HitT(28), Out::Hit(33, ONE), Out::Always(36, ZERO), Out::Barycentric(32, 0), Out::Barycentric(31, 1), Out::Prefix { from: 0x7698, to: 0x76d8, execz: 0x8448 }, Out::Contribution(21), Out::Geometry(22), Out::Saved(1), Out::Primitive { at: 0x78b4, mask: 8 }] },
+    Walk { cmp: 0xbf06805a, skip: 0x1e18, past: 0x72d8, head: 0x1e58, resume: 0x73e0, lanes: 90, body: None, structure: 0, choose: Some(12), origin: [21, 22, 23], direction: [24, 25, 26], extent: 28, tmin: None, mask: 0xff, outs: &[Out::HitT(28), Out::Hit(33, ONE), Out::Always(36, ZERO), Out::Barycentric(32, 0), Out::Barycentric(31, 1), Out::Prefix { from: 0x72e8, to: 0x7328, execz: 0x8448 }, Out::Contribution(21), Out::Geometry(22), Out::Saved(1), Out::Primitive { at: 0x7504, mask: 8 }] },
+    Walk { cmp: 0xbf06805a, skip: 0x48bc, past: 0x7688, head: 0x4900, resume: 0x7790, lanes: 90, body: None, structure: 0, choose: Some(12), origin: [21, 22, 23], direction: [24, 25, 26], extent: 28, tmin: None, mask: 0xff, outs: &[Out::HitT(28), Out::Hit(33, ONE), Out::Always(36, ZERO), Out::Barycentric(32, 0), Out::Barycentric(31, 1), Out::Prefix { from: 0x7698, to: 0x76d8, execz: 0x8448 }, Out::Contribution(21), Out::Geometry(22), Out::Saved(1), Out::Primitive { at: 0x78b4, mask: 8 }] },
 ];
 #[rustfmt::skip]
 const HALF_WALKS: &[Walk] = &[
-    Walk { cmp: 0xbf068058, skip: 0x1d70, past: 0x7220, head: 0x1db0, resume: 0x7328, lanes: 88, structure: 0, choose: Some(12), origin: [17, 18, 19], direction: [21, 22, 23], extent: 20, mask: 0xff, outs: &[Out::HitT(20), Out::Hit(29, ONE), Out::Always(31, ZERO), Out::Barycentric(28, 0), Out::Barycentric(27, 1), Out::Prefix { from: 0x7230, to: 0x7270, execz: 0x8390 }, Out::Contribution(17), Out::Geometry(18), Out::Saved(1), Out::Primitive { at: 0x744c, mask: 0 }] },
-    Walk { cmp: 0xbf068058, skip: 0x4804, past: 0x75d0, head: 0x4848, resume: 0x76d8, lanes: 88, structure: 0, choose: Some(12), origin: [17, 18, 19], direction: [21, 22, 23], extent: 20, mask: 0xff, outs: &[Out::HitT(20), Out::Hit(29, ONE), Out::Always(31, ZERO), Out::Barycentric(28, 0), Out::Barycentric(27, 1), Out::Prefix { from: 0x75e0, to: 0x7620, execz: 0x8390 }, Out::Contribution(17), Out::Geometry(18), Out::Saved(1), Out::Primitive { at: 0x77fc, mask: 0 }] },
+    Walk { cmp: 0xbf068058, skip: 0x1d70, past: 0x7220, head: 0x1db0, resume: 0x7328, lanes: 88, body: None, structure: 0, choose: Some(12), origin: [17, 18, 19], direction: [21, 22, 23], extent: 20, tmin: None, mask: 0xff, outs: &[Out::HitT(20), Out::Hit(29, ONE), Out::Always(31, ZERO), Out::Barycentric(28, 0), Out::Barycentric(27, 1), Out::Prefix { from: 0x7230, to: 0x7270, execz: 0x8390 }, Out::Contribution(17), Out::Geometry(18), Out::Saved(1), Out::Primitive { at: 0x744c, mask: 0 }] },
+    Walk { cmp: 0xbf068058, skip: 0x4804, past: 0x75d0, head: 0x4848, resume: 0x76d8, lanes: 88, body: None, structure: 0, choose: Some(12), origin: [17, 18, 19], direction: [21, 22, 23], extent: 20, tmin: None, mask: 0xff, outs: &[Out::HitT(20), Out::Hit(29, ONE), Out::Always(31, ZERO), Out::Barycentric(28, 0), Out::Barycentric(27, 1), Out::Prefix { from: 0x75e0, to: 0x7620, execz: 0x8390 }, Out::Contribution(17), Out::Geometry(18), Out::Saved(1), Out::Primitive { at: 0x77fc, mask: 0 }] },
 ];
 #[rustfmt::skip]
 const EIGHTH_WALKS: &[Walk] = &[
-    Walk { cmp: 0xbf068058, skip: 0x1e70, past: 0x7320, head: 0x1ea8, resume: 0x7428, lanes: 88, structure: 0, choose: Some(12), origin: [23, 24, 25], direction: [26, 27, 28], extent: 30, mask: 0xff, outs: &[Out::HitT(30), Out::Hit(35, ONE), Out::Always(38, ZERO), Out::Barycentric(34, 0), Out::Barycentric(33, 1), Out::Prefix { from: 0x7330, to: 0x7370, execz: 0x8490 }, Out::Contribution(23), Out::Geometry(24), Out::Saved(1), Out::Primitive { at: 0x754c, mask: 0 }] },
-    Walk { cmp: 0xbf068058, skip: 0x490c, past: 0x76d0, head: 0x4948, resume: 0x77d8, lanes: 88, structure: 0, choose: Some(12), origin: [23, 24, 25], direction: [26, 27, 28], extent: 30, mask: 0xff, outs: &[Out::HitT(30), Out::Hit(35, ONE), Out::Always(38, ZERO), Out::Barycentric(34, 0), Out::Barycentric(33, 1), Out::Prefix { from: 0x76e0, to: 0x7720, execz: 0x8490 }, Out::Contribution(23), Out::Geometry(24), Out::Saved(1), Out::Primitive { at: 0x78fc, mask: 0 }] },
+    Walk { cmp: 0xbf068058, skip: 0x1e70, past: 0x7320, head: 0x1ea8, resume: 0x7428, lanes: 88, body: None, structure: 0, choose: Some(12), origin: [23, 24, 25], direction: [26, 27, 28], extent: 30, tmin: None, mask: 0xff, outs: &[Out::HitT(30), Out::Hit(35, ONE), Out::Always(38, ZERO), Out::Barycentric(34, 0), Out::Barycentric(33, 1), Out::Prefix { from: 0x7330, to: 0x7370, execz: 0x8490 }, Out::Contribution(23), Out::Geometry(24), Out::Saved(1), Out::Primitive { at: 0x754c, mask: 0 }] },
+    Walk { cmp: 0xbf068058, skip: 0x490c, past: 0x76d0, head: 0x4948, resume: 0x77d8, lanes: 88, body: None, structure: 0, choose: Some(12), origin: [23, 24, 25], direction: [26, 27, 28], extent: 30, tmin: None, mask: 0xff, outs: &[Out::HitT(30), Out::Hit(35, ONE), Out::Always(38, ZERO), Out::Barycentric(34, 0), Out::Barycentric(33, 1), Out::Prefix { from: 0x76e0, to: 0x7720, execz: 0x8490 }, Out::Contribution(23), Out::Geometry(24), Out::Saved(1), Out::Primitive { at: 0x78fc, mask: 0 }] },
 ];
 
 /// Every shadow trace the splice knows.
@@ -372,8 +380,9 @@ pub(super) fn region(walk: &Walk<'_>, code: &[u8], start: usize, own: u8) -> Vec
         None => 2,
         Some(_) => 6,
     };
+    let title_len = if walk.body.is_some() { 1 } else { 3 };
     let title = start + 4 * head;
-    let mut at = title + 4 * 3;
+    let mut at = title + 4 * title_len;
     let mut starts = Vec::new();
     for &k in &arms {
         starts.push(at);
@@ -394,9 +403,13 @@ pub(super) fn region(walk: &Walk<'_>, code: &[u8], start: usize, own: u8) -> Vec
     }
     debug_assert_eq!(here(&w), title);
     // The title's own walk, as before the splice.
-    w.push(walk.cmp);
-    w.push(sopp(S_CBRANCH_SCC1, here(&w), walk.past));
-    w.push(sopp(S_BRANCH, here(&w), walk.skip + 4));
+    if let Some(body) = walk.body {
+        w.push(sopp(S_BRANCH, here(&w), body));
+    } else {
+        w.push(walk.cmp);
+        w.push(sopp(S_CBRANCH_SCC1, here(&w), walk.past));
+        w.push(sopp(S_BRANCH, here(&w), walk.skip + 4));
+    }
     for (&k, &at) in arms.iter().zip(&starts) {
         debug_assert_eq!(here(&w), at);
         w.extend(native_arm(walk, code, at, own, k));
@@ -407,9 +420,12 @@ pub(super) fn region(walk: &Walk<'_>, code: &[u8], start: usize, own: u8) -> Vec
 /// One native arm at byte `at` on top level `structure`: the walk's set-up (straight code, the
 /// same wherever it runs), [`arm`], the jump to where the walk's results are read.
 fn native_arm(walk: &Walk<'_>, code: &[u8], at: usize, own: u8, structure: u8) -> Vec<u32> {
-    let setup = &code[walk.skip + 4..walk.head];
-    let mut w: Vec<u32> =
-        setup.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+    let mut w: Vec<u32> = if walk.body.is_some() {
+        Vec::new()
+    } else {
+        let setup = &code[walk.skip + 4..walk.head];
+        setup.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect()
+    };
     arm(&mut w, walk, own, structure, code, at);
     let here = at + 4 * w.len();
     w.push(sopp(S_BRANCH, here, walk.resume));
@@ -422,7 +438,8 @@ pub(super) fn arm(w: &mut Vec<u32>, walk: &Walk<'_>, own: u8, structure: u8, cod
     let hit = own + RAY_DWORDS;
     let ids = hit + HIT_DWORDS;
     let (extent, origin, direction) = (ray + 2, ray + 3, ray + 6);
-    w.extend([v_mov(ray, LITERAL), walk.mask, v_mov(ray + 1, ZERO)]);
+    let tmin = walk.tmin.map_or(ZERO, v);
+    w.extend([v_mov(ray, LITERAL), walk.mask, v_mov(ray + 1, tmin)]);
     w.push(v_mov(extent, v(walk.extent)));
     for k in 0..3u8 {
         w.push(v_mov(origin + k, v(walk.origin[usize::from(k)])));
@@ -430,18 +447,27 @@ pub(super) fn arm(w: &mut Vec<u32>, walk: &Walk<'_>, own: u8, structure: u8, cod
         w.push(v_mov(direction + 3 + k, ZERO));
     }
     let indices = walk.outs.iter().any(|o| matches!(o, Out::Contribution(_) | Out::Geometry(_)));
-    // The walk's lanes only: ttmp1 keeps exec. ttmp0/4 trace the first top level, ttmp8/12
-    // the second; the first of each pair gives the hit part, the second the indices.
+    // The walk's lanes only: ttmp1 keeps exec for a skip-test walk (a no-skip-test walk
+    // already runs under exec_lo). ttmp0/4 trace the first top level, ttmp8/12 the second;
+    // the first of each pair gives the hit part, the second the indices.
     let first = TTMP0 + 8 * u32::from(structure);
-    w.push(and_saveexec(TTMP0 + 1, walk.lanes));
-    w.extend(marker(hit, ray, first));
-    if indices {
-        w.extend(marker(ids, ray, first + 4));
+    if walk.body.is_some() {
+        w.extend(marker(hit, ray, first));
+        if indices {
+            w.extend(marker(ids, ray, first + 4));
+        }
+        w.push(vopc(V_CMP_NE_U32, ZERO, hit));
+        w.push(sop2(S_AND, TTMP0, VCC_LO, EXEC_LO));
+    } else {
+        w.push(and_saveexec(TTMP0 + 1, walk.lanes));
+        w.extend(marker(hit, ray, first));
+        if indices {
+            w.extend(marker(ids, ray, first + 4));
+        }
+        w.push(s_mov(EXEC_LO, TTMP0 + 1));
+        w.push(vopc(V_CMP_NE_U32, ZERO, hit));
+        w.push(sop2(S_AND, TTMP0, VCC_LO, walk.lanes));
     }
-    w.push(s_mov(EXEC_LO, TTMP0 + 1));
-    // ttmp0: the walk's lanes with a hit.
-    w.push(vopc(V_CMP_NE_U32, ZERO, hit));
-    w.push(sop2(S_AND, TTMP0, VCC_LO, walk.lanes));
     for out in walk.outs {
         match *out {
             Out::HitT(r) => w.extend(cndmask(r, v(r), v(hit + 1), TTMP0)),
