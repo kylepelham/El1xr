@@ -3414,3 +3414,50 @@ fn f16_fused_multiply_adds_round_once() {
         assert!(way[0] || way[1], "{backend}: v_pk_fma_f16 is not the exact sum rounded either way");
     }
 }
+
+/// `VICTORY_SELECT_ARMS=1`: selects on one lane condition read through arithmetic by an arm of
+/// another select on it give that arm, and the program stores the same bits on WARP and the
+/// hardware as without the pass, for ordinary values, zeros of both signs, infinities and NaNs.
+#[test]
+fn selects_read_by_an_arm_of_their_condition_store_the_same() {
+    let body = [
+        // v_cmp_lt_f32_e64 s20, v1, v2
+        &vop3(0x001, 20, vgpr(1), vgpr(2), 0)[..],
+        // v_cndmask_b32_e64 v5, v3, v4, s20: s20 ? v4 : v3
+        &vop3(0x101, 5, vgpr(3), vgpr(4), sgpr(20)),
+        // v_add_f32 v6, v5, v1; v_cndmask_b32_e64 v0, v2, v6, s20: s20 ? v4 + v1 : v2
+        &[vop2(0x03, 6, vgpr(5), 1)],
+        &vop3(0x101, 0, vgpr(2), vgpr(6), sgpr(20)),
+        // v_mul_f32 v7, v5, v5; v_cndmask_b32_e64 v7, v7, v3, s20: s20 ? v3 : v3 * v3
+        &[vop2(0x08, 7, vgpr(5), 5)],
+        &vop3(0x101, 7, vgpr(7), vgpr(3), sgpr(20)),
+        // v_add_f32 v0, v0, v7
+        &[vop2(0x03, 0, vgpr(0), 7)],
+    ]
+    .concat();
+    let build = |on: bool| {
+        super::bitcode::opt::arms::FORCED.set(on);
+        let s = build_valu_cs(&body);
+        super::bitcode::opt::arms::FORCED.set(false);
+        s
+    };
+    let (off, on) = (build(false), build(true));
+    // (the inner select goes; its register read as a float is made again of each arm)
+    assert_ne!(on.dxil, off.dxil, "the pass changed nothing");
+    let f = f32::to_bits;
+    let (nan, inf) = (f32::NAN.to_bits(), f32::INFINITY.to_bits());
+    let mut cases = Vec::new();
+    for a in [f(1.0), f(-2.5), f(0.0), f(-0.0), inf, nan] {
+        for b in [f(2.0), f(-3.0), f(0.0), nan] {
+            cases.push([a, b, f(1.5), f(-0.75)]);
+            cases.push([a, b, f(-0.0), inf]);
+        }
+    }
+    let mut want = std::collections::HashMap::new();
+    run_cases(&off, &cases, |backend, i, _, got| {
+        want.insert((backend.to_string(), i), got);
+    });
+    run_cases(&on, &cases, |backend, i, c, got| {
+        assert_eq!(Some(&got), want.get(&(backend.to_string(), i)), "{backend}: case {c:08x?}");
+    });
+}
