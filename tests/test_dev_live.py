@@ -132,7 +132,7 @@ def test_a_live_arm_launches_with_a_and_schedules_every_differing_key():
         ('[live.x]\na = "off"\nb = "nope"\n', None, "'nope' is not a set"),
         ('[live.x]\na = "off"\nb = "off"\n', None, "do not differ"),
         ('[live.x]\na = "off"\nb = "on"\n', {"VICTORY_FOO": "Retranslate"}, "Retranslate, not Live"),
-        ('[live.x]\na = "off"\nb = "on"\nsegment_s = 12\n', None, "longer than drop_s"),
+        ('[live.x]\na = "off"\nb = "on"\nsegment_s = 9\n', None, "at least drop_s"),
         ('[live.x]\na = "off"\nb = "on"\npattern = "AA"\n', None, "both"),
         ('[live.x]\na = "off"\nb = "on"\nwhat = 1\n', None, "unknown keys what"),
         ('[live.on]\na = "off"\nb = "awake"\n', None, "a set has that name"),

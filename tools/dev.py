@@ -1325,7 +1325,9 @@ def write_verdict(
     window_from_logs(done, train_dir)
     noisy = dev_verdict.noisy_runs(done)
     rows, floor, sources = dev_verdict.set_verdicts(plan.sets, plan.baseline, done, flagged, noisy)
-    rows += [dev_verdict.live_verdict(r) for _, r in sorted(train_lives(plan, done, train_dir).items())]
+    lives = sorted(train_lives(plan, done, train_dir).items())
+    rows += [dev_verdict.live_verdict(r) for _, r in lives]
+    rows += dev_verdict.pooled_live_rows([(str(done[s]["set"]), r) for s, r in lives])
     rows += dev_mlrun.verdict_rows(dev_mlrun.analyses(plan, done, train_dir, read_log_text))
     notes = dev_verdict.gpu_cost_warning(plan.sets, plan.order)
     notes += [f"Left out as noisy: {dev_train.run_id(s, str(done[s]['set']))}: {why}" for s, why in sorted(noisy.items())]
@@ -1582,7 +1584,8 @@ def train_arm(
     )
     bench_args = argparse.Namespace(
         game_dir=args.game_dir, fast_boot=plan.fast_boot, save=plan.save, skip_intro=False, title_args=[],
-        unmute=plan.unmute, diag=False, seconds=seconds, quiet=quiet, snap_every=plan.snap_every, monitor=monitor,
+        unmute=plan.unmute, diag=False, seconds=seconds, quiet=quiet, snap_every=dev_train.step_snap_every(plan, name),
+        monitor=monitor,
         profile=dev_train.step_profile(plan, name), build=getattr(args, "build", None),
     )
     ahead = None
