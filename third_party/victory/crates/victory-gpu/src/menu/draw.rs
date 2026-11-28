@@ -838,9 +838,12 @@ mod tests {
     /// room, a listed setting's line wider than its room, and a description longer than the band
     /// under the list.
     fn cut(w: i32, h: i32) -> Vec<String> {
-        let model = Registry::default();
+        cut_in(&Registry::default(), w, h)
+    }
+
+    fn cut_in(model: &dyn MenuModel, w: i32, h: i32) -> Vec<String> {
         let mut menu = Menu::default();
-        let all = tabs(&model, true);
+        let all = tabs(model, true);
         let l = super::super::layout::layout(w, h, &mut menu, &all, 6, &|_| false, false);
         let text = Text::new(l.s).expect("fonts");
         let r = l.rows[0].1;
@@ -848,7 +851,7 @@ mod tests {
         let room = l.badge(r).x - l.px(16.0) - x;
         let mut cut = Vec::new();
         for tab in all {
-            for row in rows(&model, tab, true) {
+            for row in rows(model, tab, true) {
                 let name = match row {
                     Row::Setting(i) => model.infos()[i].name.to_string(),
                     Row::Preset(p) => model.presets()[p].name.to_string(),
@@ -864,11 +867,11 @@ mod tests {
                     let info = &model.infos()[i];
                     wide(LABEL, "label", info.label, room);
                     if !info.expert {
-                        wide(HELP, "line", &setting_line(info, &model, false), room);
+                        wide(HELP, "line", &setting_line(info, model, false), room);
                     }
                 }
                 for expert in [false, true] {
-                    let lines = text.wrap(HELP, &about(row, &model, expert), l.about.w);
+                    let lines = text.wrap(HELP, &about(row, model, expert), l.about.w);
                     if lines.len() > ABOUT_LINES {
                         cut.push(format!("{w}x{h} {} {name} about: {} lines", tab.title(), lines.len()));
                     }
@@ -924,7 +927,7 @@ mod tests {
         }
         // Check every filter bar label fits its rect at this size.
         let mut fm = Menu { filter_on: true, ..Menu::default() };
-        let fl = super::super::layout::layout(w, h, &mut fm, &tabs(&model, true), 6, &|_| false, true);
+        let fl = super::super::layout::layout(w, h, &mut fm, &tabs(model, true), 6, &|_| false, true);
         let f = fl.filter.expect("filter bar");
         for (what, font, label, rect) in [
             ("changed", CAPS, "CHANGED (999)", f.changed),
@@ -1070,6 +1073,15 @@ mod tests {
             cut.len(),
             cut.join("\n")
         );
+    }
+
+    #[test]
+    fn nothing_in_the_trainer_is_cut_at_1080_or_1440() {
+        use crate::modmenu::model::{OPTIONS, Trainer};
+        let trainer = Trainer::new(OPTIONS, Box::leak(Box::default()));
+        let cut: Vec<String> =
+            [(1920, 1080), (2560, 1440)].iter().flat_map(|&(w, h)| cut_in(&trainer, w, h)).collect();
+        assert!(cut.is_empty(), "{} cut in the trainer:\n{}", cut.len(), cut.join("\n"));
     }
 
     #[test]
