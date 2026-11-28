@@ -92,6 +92,7 @@ mod bake_world_own;
 mod bind_hash;
 #[cfg(windows)]
 mod root_memo;
+mod brlock;
 #[cfg(windows)]
 mod table_cbv_fast;
 mod table_prof;

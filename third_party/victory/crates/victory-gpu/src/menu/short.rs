@@ -211,6 +211,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_SHADOW_RASTER_TILES", "Sends sun shadow tiles to the shadow maps when rays always miss."),
     ("VICTORY_SHADOW_TILE_WATCH", "Logs sun-shadow tile programs that changed path between frames."),
     ("VICTORY_SHADOW_TRACE_IDLE", "Without ray hits, the sun shadow trace runs no groups (no lit tiles)."),
+    ("VICTORY_SHARDED_READ_LOCKS", "View lookups and buffer finds take a lock shard of their own thread."),
     ("VICTORY_SHARED_CONVERSIONS", "A shader two threads miss at once is translated once and shared."),
     ("VICTORY_SKIN_FILL", "Fills skin's probe radiance atlas with ambient light before skin draws."),
     ("VICTORY_SKIN_WATCH", "Logs per frame how skin lighting passes ran and what they wrote."),
