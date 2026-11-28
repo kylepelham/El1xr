@@ -245,11 +245,16 @@ pub mod shader_cache;
 #[cfg(windows)]
 mod shader_pack;
 #[cfg(windows)]
+mod shader_prefetch;
+#[cfg(windows)]
 mod wave_more;
 mod zero_out;
 mod zero_fill;
+mod shadow_idle;
 #[cfg(windows)]
 mod face_watch;
+#[cfg(windows)]
+mod exposure_watch;
 #[cfg(windows)]
 mod target_reuse;
 #[cfg(windows)]
