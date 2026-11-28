@@ -38,6 +38,23 @@ pub(crate) fn on() -> bool {
     ON.get() > 0
 }
 
+/// `VICTORY_SKIN_WATCH_TARGET=N` (diagnostic, live, default 0): the skin lighting draws' output
+/// read-backs read their target `N` instead of the first. #96: target 0 of all six skin lighting
+/// draws was `lit_nothing` in every frame of batch 5 runs 04_fc, 05_ff and 06_fn, lit faces and
+/// dark alike (they bind two targets): the watch did not see what they light. The resolve draws
+/// keep reading their first target.
+pub(crate) static TARGET: victory_core::settings::Live =
+    victory_core::settings::Live::new("VICTORY_SKIN_WATCH_TARGET", parse);
+
+/// The index of the target the output read-backs of pass `kind` read.
+pub(crate) fn target_of(kind: &str) -> usize {
+    if kind == LIGHTING {
+        usize::try_from(TARGET.get()).unwrap_or(0)
+    } else {
+        0
+    }
+}
+
 /// Whether this frame's read-backs are taken (every frame for `1`, every Nth for `N`).
 pub(crate) fn reads_this_frame(frame: u64) -> bool {
     let every = ON.get();
@@ -641,6 +658,17 @@ mod tests {
 
     /// Read-backs: at most 8 skin lighting and 4 resolve outputs a frame, each with its index;
     /// none on frames `N` skips.
+    #[test]
+    fn the_lighting_draws_read_the_target_asked_for() {
+        victory_core::settings::check_live(
+            "VICTORY_SKIN_WATCH_TARGET",
+            "1",
+            || (target_of(LIGHTING), target_of(RESOLVE)),
+            (0, 0),
+            (1, 0),
+        );
+    }
+
     #[test]
     fn read_backs_are_capped_a_frame() {
         let _ = victory_core::settings::check_live("VICTORY_SKIN_WATCH", "1", on, false, true);
