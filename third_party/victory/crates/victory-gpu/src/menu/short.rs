@@ -38,6 +38,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_BARRIER_DEDUP", "Merges one barrier call's transitions of the same texture into one."),
     ("VICTORY_BIND_FAST_HASH", "Uses a faster hash for draw binding lookups; same results, less CPU."),
     ("VICTORY_BLOCKED_INDEX", "Notes which list steps read game memory, so flight checks look at fewer."),
+    ("VICTORY_BOOT_CPU", "Ends each boot prof second with the CPU of our, title and other threads."),
     ("VICTORY_BUDGET_ON_CARD", "Keeps indirect clamp budgets in card memory: no PCIe atomics per draw."),
     ("VICTORY_BVH_NO_HIT", "Ray tests return a clean miss when the BVH builder is off."),
     ("VICTORY_BVH_RESIDENT_BOXES", "BVH box tests ignore children whose head or tail page is not resident."),
