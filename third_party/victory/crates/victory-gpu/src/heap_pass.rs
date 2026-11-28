@@ -33,6 +33,32 @@ pub(crate) fn full_pass() -> bool {
     *ON.get_or_init(|| !std::env::var_os("VICTORY_HEAP_PASS_DIRTY").is_some_and(|v| v == "1"))
 }
 
+/// `VICTORY_HEAP_NET_SPREAD=N` (#115, Live): the safety net's look at every slot (every
+/// [`FULL_EVERY`] passes, 104,000-147,000 slots in the diner) is spread over the passes that
+/// follow, `N` slots a pass (1: [`NET_SPREAD_DEFAULT`]; 0 or unset: all in one pass, as
+/// before). In batch 5 (`b5z/03_g0`, `05_st`, `b5aa/08_g0h`) each net pass took 108-203 ms on
+/// the title's recording thread, exactly 256 frames apart, the run's worst `heap buffers`
+/// hitches; `VICTORY_HEAP_NET_IN_PLACE=1` left them at 134-196 ms in game (`b5y/03_hn`).
+static NET_SPREAD: victory_core::settings::Live =
+    victory_core::settings::Live::new("VICTORY_HEAP_NET_SPREAD", parse_net_spread);
+
+/// Slots a spread net pass looks at with `VICTORY_HEAP_NET_SPREAD=1`: at the census's
+/// 0.8 us a slot about 6.5 ms a pass, the whole net in some 17 passes.
+pub(crate) const NET_SPREAD_DEFAULT: u64 = 8192;
+
+fn parse_net_spread(v: Option<&str>) -> u64 {
+    match v.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) {
+        0 => 0,
+        1 => NET_SPREAD_DEFAULT,
+        n => n.clamp(1024, 1 << 20),
+    }
+}
+
+/// Slots a pass of a spread safety net looks at (0: the net in one pass).
+pub(crate) fn net_spread() -> u64 {
+    NET_SPREAD.get()
+}
+
 /// A slot's record in title memory: the tag and two words
 /// (`descriptor::record_at`).
 pub(crate) type Record = [u32; 3];
@@ -103,6 +129,16 @@ pub(crate) struct Picked<C> {
     /// The incremental pass's looks at every slot keep what they know
     /// (`VICTORY_HEAP_NET_IN_PLACE`): [`Picked::look_at_all`].
     net_in_place: bool,
+    /// `VICTORY_HEAP_NET_SPREAD`: slots a pass of a spread net looks at (0: none spread).
+    net_spread: u64,
+    /// The slots of the net under way that are left (sorted), from `net_next` on, and the
+    /// first slot index the next part covers.
+    net_left: Vec<u32>,
+    net_next: usize,
+    net_from: u32,
+    /// Parts of the net under way: done, and how many in all; whether the last plan took one.
+    net_parts: (u32, u32),
+    net_took: bool,
 }
 
 impl<C: Clone> Picked<C> {
@@ -127,7 +163,83 @@ impl<C: Clone> Picked<C> {
             rescan_slices: rescan_slices.clamp(1, 1024),
             last_all: false,
             net_in_place: false,
+            net_spread: 0,
+            net_left: Vec::new(),
+            net_next: 0,
+            net_from: 0,
+            net_parts: (0, 0),
+            net_took: false,
         }
+    }
+
+    /// Slots a pass of a spread safety net looks at (`VICTORY_HEAP_NET_SPREAD`; 0: the net
+    /// in one pass, and a net under way is finished in the next).
+    pub(crate) fn set_net_spread(&mut self, slots: u64) {
+        self.net_spread = slots;
+    }
+
+    /// The part of a spread net the last plan took: (part, parts); `None`: none.
+    pub(crate) fn net_part(&self) -> Option<(u32, u32)> {
+        self.net_took.then_some(self.net_parts)
+    }
+
+    /// Starts a spread net over `all` (every slot holding a buffer view now).
+    fn net_start(&mut self, mut all: Vec<u32>) {
+        if !all.is_sorted() {
+            all.sort_unstable();
+        }
+        let per = self.net_spread.max(1) as usize;
+        self.net_parts = (0, all.len().div_ceil(per).max(1) as u32);
+        self.net_left = all;
+        self.net_next = 0;
+        self.net_from = 0;
+    }
+
+    /// The next part of the spread net under way into `due`: what is kept of a slot in the
+    /// part's index range that held no buffer view at the net's start is let go, the others
+    /// are looked at, over what is kept (as [`Picked::look_at_all`] in place does at once).
+    /// A slot written meanwhile is looked at as changed; one gone, by the scan of records.
+    fn net_take(&mut self, due: &mut Vec<u32>) {
+        self.net_took = false;
+        if self.net_parts.1 == 0 {
+            return;
+        }
+        let left = self.net_left.len() - self.net_next;
+        let take = if self.net_spread == 0 { left } else { left.min(self.net_spread as usize) };
+        let end = self.net_next + take;
+        let to = self.net_left.get(end).copied();
+        let from = self.net_from;
+        let in_part = |slot: &u32| to.is_none_or(|to| *slot < to);
+        let part = &self.net_left[self.net_next..end];
+        let mut stale: Vec<u32> = self.slots.range(from..).map(|(&s, _)| s).take_while(in_part).collect();
+        stale.extend(self.orphans.range(from..).map(|(&s, _)| s).take_while(in_part));
+        stale.retain(|s| part.binary_search(s).is_err());
+        due.extend_from_slice(part);
+        for slot in stale {
+            self.forget(slot);
+        }
+        self.net_took = true;
+        self.net_parts.0 += 1;
+        match to {
+            Some(to) => {
+                self.net_next = end;
+                self.net_from = to;
+            }
+            None => {
+                self.net_parts.0 = self.net_parts.1;
+                self.net_left = Vec::new();
+                self.net_next = 0;
+                self.net_from = 0;
+            }
+        }
+    }
+
+    fn net_cancel(&mut self) {
+        self.net_left = Vec::new();
+        self.net_next = 0;
+        self.net_from = 0;
+        self.net_parts = (0, 0);
+        self.net_took = false;
     }
 
     /// Whether the incremental pass's looks at every slot keep what they
@@ -238,14 +350,29 @@ impl<C: Clone> Picked<C> {
             }
             return due;
         }
+        let finished = self.net_parts.1 > 0 && self.net_parts.0 == self.net_parts.1;
+        if finished {
+            self.net_parts = (0, 0);
+        }
         let Some(forgotten) = forgotten else {
+            self.net_cancel();
             return self.look_at_all(all());
         };
+        let mut all = Some(all);
         if self.rescan_slices <= 1 && pass.is_multiple_of(FULL_EVERY) {
-            return self.look_at_all(all());
+            let all = all.take().map_or_else(Vec::new, |all| all());
+            if self.net_spread == 0 || pass == 0 {
+                self.net_cancel();
+                return self.look_at_all(all);
+            }
+            self.net_start(all);
         }
         let mut due = changed;
-        if self.rescan_slices > 1 && pass > 0 {
+        self.net_take(&mut due);
+        if self.rescan_slices > 1
+            && pass > 0
+            && let Some(all) = all
+        {
             let stride = (FULL_EVERY / self.rescan_slices).max(1);
             if pass.is_multiple_of(stride) {
                 let slices = self.rescan_slices as u32;
@@ -830,5 +957,182 @@ mod tests {
             assert_eq!(records(&forget), records(&in_place), "pass {pass}: slots kept");
         }
         assert_eq!(alls, 4);
+    }
+
+    #[test]
+    fn the_spread_switch_parses_and_is_live() {
+        assert_eq!(parse_net_spread(None), 0);
+        assert_eq!(parse_net_spread(Some("0")), 0);
+        assert_eq!(parse_net_spread(Some("x")), 0);
+        assert_eq!(parse_net_spread(Some("1")), NET_SPREAD_DEFAULT);
+        assert_eq!(parse_net_spread(Some(" 16384")), 16384);
+        assert_eq!(parse_net_spread(Some("2")), 1024);
+        victory_core::settings::check_live("VICTORY_HEAP_NET_SPREAD", "1", net_spread, 0, NET_SPREAD_DEFAULT);
+    }
+
+    /// (#115) A spread net looks at every slot of the net's start, `N` a pass in index order,
+    /// lets go of what is kept of slots that went without a word, and leaves the passes
+    /// before and after it as they were.
+    #[test]
+    fn a_spread_net_looks_at_every_slot_a_part_a_pass() {
+        let mut heap = heap(1000);
+        let mut p = Picked::new(false);
+        p.set_net_spread(128);
+        assert_eq!(pass(&mut p, &heap, vec![], vec![]).len(), 1000, "pass 0 looks at all at once");
+        assert_eq!(p.net_part(), None);
+        for _ in 1..FULL_EVERY - 1 {
+            assert!(pass(&mut p, &heap, vec![], vec![]).is_empty());
+        }
+        // Slot 900 goes without a word (the record stays: only the net finds it), slot 3 is
+        // written.
+        let mut all_but: Vec<u32> = (0..1000).filter(|&s| s != 900).collect();
+        heap.records.insert(3, [1, 333, 1]);
+        assert_eq!(pass(&mut p, &heap, vec![3], vec![]), vec![3]);
+        let gone = heap.records.remove(&900).unwrap();
+        // The net's own pass and those after it: 128 slots each, in order.
+        let mut seen = Vec::new();
+        let net = |p: &mut Picked<u32>, heap: &Heap| {
+            p.note_forgotten(Some(&[]));
+            p.plan(vec![], || (0..1000).filter(|&s| s != 900).collect(), |s| heap.record(s), entry)
+        };
+        heap.records.insert(900, gone);
+        for part in 1..=8u32 {
+            let due = net(&mut p, &heap);
+            assert_eq!(p.net_part(), Some((part, 8)), "part {part}");
+            assert!(due.len() <= 128, "part {part}: {}", due.len());
+            for &slot in &due {
+                let record = heap.record(slot).unwrap();
+                p.keep(slot, (slot / 4) as usize, &(slot / 4), [u64::from(slot) * 16, u64::from(slot) * 16 + 16], record, entry(record));
+            }
+            seen.extend(due);
+        }
+        all_but.sort_unstable();
+        assert_eq!(seen, all_but, "every slot of the net's start once, in order");
+        assert!(!p.slots.contains_key(&900), "the slot that held no view at the start was let go");
+        assert!(net(&mut p, &heap).is_empty(), "the net is done");
+        assert_eq!(p.net_part(), None);
+    }
+
+    /// A spread net ends where the net in place would: same slots, orphans and spans once
+    /// it is done, whatever was written, copied past the API or went meanwhile.
+    #[test]
+    fn a_spread_net_ends_as_the_net_in_place() {
+        let mut heap = heap(600);
+        let (mut in_place, mut spread) = (Picked::new(false), Picked::new(false));
+        in_place.set_net_in_place(true);
+        spread.set_net_in_place(true);
+        spread.set_net_spread(64);
+        let mut seed = 0x0bad_cafe_1234_5679u64;
+        let mut next = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let mut compared = 0;
+        let mut parts_seen = 0;
+        for pass in 0..4 * FULL_EVERY {
+            let mut changed = Vec::new();
+            let quiet = pass % FULL_EVERY < 20;
+            for _ in 0..if quiet { 0 } else { 6 } {
+                let slot = next(700) as u32;
+                match next(4) {
+                    0 => {
+                        heap.records.remove(&slot);
+                    }
+                    1 => {
+                        heap.records.insert(slot, [1, 100 + slot, next(40) as u32]);
+                        changed.push(slot);
+                    }
+                    _ => {
+                        if heap.records.contains_key(&slot) {
+                            heap.records.insert(slot, [1, 100 + slot, next(40) as u32]);
+                        }
+                    }
+                }
+            }
+            varied_pass(&mut in_place, &heap, changed.clone());
+            varied_pass(&mut spread, &heap, changed);
+            parts_seen += usize::from(spread.net_part().is_some());
+            // Ten parts of 64 cover the net; compare once it is done and before the next.
+            if pass % FULL_EVERY == 15 {
+                compared += 1;
+                let (mut sa, mut sb) = (in_place.spans(), spread.spans());
+                sa.sort_unstable();
+                sb.sort_unstable();
+                assert_eq!(sa, sb, "pass {pass}: spans");
+                assert_eq!(in_place.orphans, spread.orphans, "pass {pass}: orphans");
+                let records = |p: &Picked<u32>| p.slots.iter().map(|(&s, k)| (s, k.copy, k.from, k.to, k.record)).collect::<Vec<_>>();
+                assert_eq!(records(&in_place), records(&spread), "pass {pass}: slots kept");
+            }
+        }
+        assert_eq!(compared, 4);
+        assert!(parts_seen >= 3 * 5, "three spread nets in parts: {parts_seen}");
+    }
+
+    /// The diner's safety net in the pass's own part (plan, and taking each due slot in),
+    /// at once vs spread: 140,000 slots over 6,000 copies. The game's pass also makes or
+    /// checks a view per due slot (0.87 us a slot: 120 ms over 137,942 slots in `b5z/03_g0`
+    /// f823), which scales with the slots a pass takes as this part does. Per setting, the
+    /// best of 3 runs of the worst pass and of the net's whole time. Ignored (timing):
+    /// `cargo test -p victory-gpu --lib heap_pass::tests::net_spread_bench -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn net_spread_bench() {
+        const SLOTS: u32 = 140_000;
+        let heap = Heap {
+            records: (0..SLOTS).map(|s| (s, [1, 100_000 + s, 1])).collect(),
+        };
+        let all: Vec<u32> = (0..SLOTS).collect();
+        for spread in [0, 4096, NET_SPREAD_DEFAULT, 16384] {
+            let (mut worst, mut whole, mut most) = (f64::MAX, f64::MAX, 0);
+            for _ in 0..3 {
+                let mut p = Picked::new(false);
+                p.set_net_in_place(true);
+                p.set_net_spread(spread);
+                let (mut w, mut sum, mut slots) = (0f64, 0f64, 0);
+                for _ in 0..FULL_EVERY + 40 {
+                    let began = std::time::Instant::now();
+                    p.note_forgotten(Some(&[]));
+                    // No page written (the game's pass reads only the written pages').
+                    let due = p.plan_in_ranges(vec![], || all.clone(), |s| heap.record(s), entry, Some(&[]));
+                    for &slot in &due {
+                        let record = heap.record(slot).unwrap();
+                        let from = u64::from(slot) * 16;
+                        p.keep(slot, (slot / 24) as usize, &(slot / 24), [from, from + 16], record, entry(record));
+                    }
+                    let ms = began.elapsed().as_secs_f64() * 1e3;
+                    if p.passes > 1 {
+                        w = w.max(ms);
+                        sum += ms;
+                        slots = slots.max(due.len());
+                    }
+                }
+                (worst, whole, most) = (worst.min(w), whole.min(sum), slots);
+            }
+            let game = most as f64 * 0.87e-3;
+            println!(
+                "spread {spread:>5}: most slots in a pass {most:>6} (game views at 0.87 us: {game:>5.1} ms), \
+                 worst pass here {worst:>5.1} ms, all passes {whole:>6.1} ms"
+            );
+        }
+    }
+
+    /// Switched off while a net is under way: the rest is looked at in the next pass.
+    #[test]
+    fn a_spread_net_switched_off_finishes_at_once() {
+        let heap = heap(1000);
+        let mut p = Picked::new(false);
+        p.set_net_spread(100);
+        pass(&mut p, &heap, vec![], vec![]);
+        for _ in 1..FULL_EVERY {
+            pass(&mut p, &heap, vec![], vec![]);
+        }
+        assert_eq!(pass(&mut p, &heap, vec![], vec![]).len(), 100);
+        assert_eq!(p.net_part(), Some((1, 10)));
+        p.set_net_spread(0);
+        assert_eq!(pass(&mut p, &heap, vec![], vec![]).len(), 900);
+        assert_eq!(p.net_part(), Some((10, 10)));
+        assert!(pass(&mut p, &heap, vec![], vec![]).is_empty());
     }
 }
