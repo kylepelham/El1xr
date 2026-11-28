@@ -354,6 +354,14 @@ if (-not $NoTunedSettings) {
         VICTORY_PLACED_FIRST_MIP_ARRAY   = '1'         # batch 5AB streaming bundle: placed array textures described from their first mip
         VICTORY_POOL_FENCE_REST          = '1'         # batch 5AB streaming bundle: pool pieces rest on their fence before reuse (held 0)
         VICTORY_BAKE_WORLD_OWN           = '1'         # batch 5AB: world bake draws make only their own textures (world bake stalls 0 vs 93-98, >250 ms frames 4 vs 7-10)
+        VICTORY_HEAP_VIEW_ADDRESS        = '1'         # batch 5AC: descriptors read as data by address (with MASK_ELSEWHERE + VOLUMETRICS_WIDE=2: refused=0, refused_ahead=0)
+        VICTORY_MASK_ELSEWHERE           = '1'         # batch 5AC: lane masks holding lanes elsewhere translate (zero refused pipelines)
+        VICTORY_VOLUMETRICS_WIDE         = '2'         # batch 5AC: all three water volumetrics shaders in 32-lane waves (zero refused pipelines)
+        VICTORY_HEAP_POOL_TRIM           = '1'         # batch 5AC: empty heap pool blocks released after 10 s idle (private -0.72 GB)
+        VICTORY_DROP_DXIL_AHEAD          = '1'         # batch 5AC: translated DXIL dropped after translate-ahead too (585 MB -> 0)
+        VICTORY_TRIM_IDLE_RINGS          = '1'         # batch 5AC: idle upload/staging rings trimmed (private -0.99 GB)
+        VICTORY_CLEAN_LOCKFREE           = '1'         # batch 5AC: clean checks read page stamps without the lock (clean 2.2 -> 0.7 ms)
+        VICTORY_DETILE_FIXED_RUNS        = '1'         # batch 5AC: detiler copies fixed-size runs (detiling 7.6 -> 5.5 ms, byte-exact)
         VICTORY_MENU                     = '1'         # in-game settings menu: F9 (or View+Menu held 1 s); inert while closed
     }
     foreach ($name in $tuned.Keys) {
