@@ -28,6 +28,8 @@ mod levels_wait;
 mod list_views;
 mod next_start_fix;
 pub(crate) mod mirror_known;
+/// (feedcard, #88) `VICTORY_HEAP_SLOT_SAME`: heap-buffers pass slots found as they were.
+pub(crate) mod slot_same;
 pub(crate) mod live_watch;
 pub(crate) mod queue_marks;
 mod recheck_tail;
@@ -4673,6 +4675,12 @@ fn view_extent() -> bool {
 /// buffer object. The slot then showed a copy nothing brought up to date,
 /// and what shaders wrote through it was looked for in the other copy.
 pub(crate) fn buffer_copy(view: &View) -> Option<BufferCopy> {
+    buffer_copy_own(view).map(|(copy, _)| copy)
+}
+
+/// [`buffer_copy`], and whether the copy is one of the view's own bytes
+/// (`own_bytes`, looked up by `crate::shadow::exact`).
+pub(crate) fn buffer_copy_own(view: &View) -> Option<(BufferCopy, bool)> {
     let (address, len) = buffer_range(view)?;
     if len == 0 {
         return None;
@@ -4697,14 +4705,14 @@ pub(crate) fn buffer_copy(view: &View) -> Option<BufferCopy> {
             )
             && let Some(own) = crate::shadow::exact(start, bytes)
         {
-            return Some((own, start, bytes));
+            return Some(((own, start, bytes), true));
         }
         // (The console is lax: a view may begin past its buffer's end.)
         if view_extent() && address >= base && address - base < width.max(1) {
-            return Some((whole, address, len));
+            return Some(((whole, address, len), false));
         }
     }
-    crate::shadow::find(address, len).map(|shadow| (shadow, address, len))
+    crate::shadow::find(address, len).map(|shadow| ((shadow, address, len), false))
 }
 
 /// [`buffer_range`] of an unordered access view of memory at `base`.

@@ -122,6 +122,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_HEAP_POOL_TRIM_S", "Seconds a pool block stands empty before the pool trim lets it go."),
     ("VICTORY_HEAP_ROUND_AHEAD", "Asks a queued submission's heap-sync round when the title sends it."),
     ("VICTORY_HEAP_SKIP_CBV_VIEWS", "With HEAP_BUFFER_ADDRESS=1, skips host CBV views on title slots."),
+    ("VICTORY_HEAP_SLOT_SAME", "Heap pass reuses a slot's last copy lookup when nothing in it changed."),
     ("VICTORY_HEAP_TABLE_BUFFERS", "With HEAP_BUFFER_ADDRESS=1, reads table buffer SRVs by title address."),
     ("VICTORY_HEAP_VIEW_ADDRESS", "Shaders that read a heap view's address as numbers get it from the host."),
     ("VICTORY_HEAP_WARM", "Prepares view heap buffers on the loading screen for a faster first frame."),
