@@ -821,7 +821,7 @@ pub(crate) struct Shadow {
     /// the title's own bytes and nothing is copied either way. The heap,
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
-    place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64, crate::inplace_free::LiveGuard)>,
+    place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
     /// Per-64 KiB page state for opt-in lazy GPU-resident write-back
     /// (`VICTORY_LAZY_COPYBACK=1`). Zero overhead when unused.
     lazy_state: Vec<AtomicU8>,
@@ -5190,12 +5190,13 @@ impl Shadow {
         LIVE[1].fetch_sub(len, Ordering::Relaxed);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
-        let guard = crate::inplace_free::register(
+        crate::inplace_free::register(
             start,
             len,
             windows::core::Interface::as_raw(&shadow.buffer) as usize,
+            &placed.heap,
         );
-        shadow.place = Some((placed.heap, placed.bias, guard));
+        shadow.place = Some((placed.heap, placed.bias));
         IN_PLACE_LIVE.fetch_add(1, Ordering::Relaxed);
         shadow
     }

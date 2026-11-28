@@ -184,6 +184,7 @@ pub(super) const EXPERT: &[(&str, Apply)] = &[
     ("VICTORY_HEAP_FIND_REFS", Apply::Live),
     ("VICTORY_HEAP_FIND_WINDOW", Apply::Live),
     ("VICTORY_HEAP_NOTICES", Apply::Restart),
+    ("VICTORY_HEAP_POOL_REPLAY", Apply::Restart),
     ("VICTORY_HEAP_RECHECK", Apply::Restart),
     ("VICTORY_HEAP_RECHECK_MIPS", Apply::Restart),
     ("VICTORY_HEAP_RESCAN_SLICES", Apply::Restart),
