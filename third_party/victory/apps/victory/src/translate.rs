@@ -501,6 +501,9 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
     );
     victory_gpu::host_facts::shader_pack_sync();
     let (hits, misses) = victory_gpu::host_facts::shader_cache_counts();
+    if hits + misses > 0 {
+        victory_gpu::host_facts::mark_rt_warm();
+    }
     println!("warm cache   {hits} from the cache, {misses} translated now");
     Ok(())
 }

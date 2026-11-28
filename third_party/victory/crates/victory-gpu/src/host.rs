@@ -830,9 +830,17 @@ fn create() -> windows::core::Result<Host> {
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
         // The debug layer only in builds with diagnostics.
-        let debug =
-            cfg!(feature = "diagnostics") && std::env::var_os("VICTORY_D3D12_DEBUG").is_some();
-        if debug {
+        #[cfg(test)]
+        let test_debug = crate::test_d3d12_debug::wanted();
+        #[cfg(not(test))]
+        let test_debug = false;
+        let debug = test_debug
+            || (cfg!(feature = "diagnostics") && std::env::var_os("VICTORY_D3D12_DEBUG").is_some());
+        #[cfg(test)]
+        if test_debug {
+            crate::test_d3d12_debug::enable();
+        }
+        if debug && !test_debug {
             let mut layer: Option<ID3D12Debug> = None;
             match D3D12GetDebugInterface(&mut layer) {
                 Ok(()) => layer.iter().for_each(|l| l.EnableDebugLayer()),
@@ -943,6 +951,10 @@ fn create() -> windows::core::Result<Host> {
 /// Whether the host device is the software adapter (WARP): diagnostics
 /// builds with `VICTORY_D3D12_WARP`.
 pub(crate) fn on_warp() -> bool {
+    #[cfg(test)]
+    if crate::test_d3d12_debug::wanted() {
+        return true;
+    }
     cfg!(feature = "diagnostics") && std::env::var_os("VICTORY_D3D12_WARP").is_some()
 }
 
@@ -1032,6 +1044,8 @@ pub(crate) struct HostList {
     /// Incremented on every deferred title write (lock-free mirror of
     /// constant-buffer snapshot invalidations, read on every draw's table check).
     cbv_epoch: std::sync::atomic::AtomicU64,
+    /// Monotonic count of [`HostList::reset`] calls (invalidates per-State CBV slabs).
+    reset_gen: std::sync::atomic::AtomicU64,
     /// True only while at least one depth twin in `twins` has `writing = true`,
     /// avoiding a `twins` mutex lock on every draw and dispatch.
     twins_writing: std::sync::atomic::AtomicBool,
@@ -2638,6 +2652,9 @@ struct CardPlan {
     /// slabs free for reuse) when `Host::card_done` lets the plan go, which is after the
     /// submission has run on the card.
     _uploads: Vec<crate::windowup::Chunk>,
+    /// (`VICTORY_CARD_SYNC_UPLOAD`) Upload-heap chunks staged during `SyncRec::record`,
+    /// kept alive until `Host::card_done` after the submission fence completes.
+    _staged: Option<std::sync::Arc<std::sync::Mutex<Vec<crate::windowup::Chunk>>>>,
     /// The lists of ours the plan recorded (whether the compare, the
     /// list), given back by `Host::card_done`.
     lists: Vec<(bool, Prelude)>,
@@ -3562,10 +3579,12 @@ impl Host {
     fn new_warp() -> Option<Host> {
         // SAFETY: plain WARP D3D12 object creation for unit tests.
         unsafe {
+            crate::test_d3d12_debug::enable();
             let adapter = warp_adapter().ok()?;
             let mut device: Option<ID3D12Device> = None;
             D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
             let device = device?;
+            let messages = crate::test_d3d12_debug::messages(&device);
             let queue: ID3D12CommandQueue = device
                 .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
                     Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -3581,7 +3600,7 @@ impl Host {
                 submitted: Mutex::new(0),
                 submitted_fence: std::sync::atomic::AtomicU64::new(0),
                 event,
-                messages: None,
+                messages,
                 presenter: Mutex::new(None),
                 adapter: None,
             })
@@ -3763,6 +3782,7 @@ impl Host {
                 indirect_args: Mutex::default(),
                 kept_pipeline: std::sync::atomic::AtomicUsize::new(0),
                 cbv_epoch: std::sync::atomic::AtomicU64::new(0),
+                reset_gen: std::sync::atomic::AtomicU64::new(0),
                 twins_writing: std::sync::atomic::AtomicBool::new(false),
                 card_constants: Default::default(),
                 memory_ready: Default::default(),
@@ -5137,6 +5157,10 @@ impl Host {
                     let text = String::from_utf8_lossy(text);
                     let text = text.trim_end_matches('\0');
                     tracing::warn!(id = m.ID.0, severity = m.Severity.0, "D3D12: {text}");
+                    #[cfg(test)]
+                    if crate::test_d3d12_debug::wanted() && m.Severity.0 <= D3D12_MESSAGE_SEVERITY_WARNING.0 {
+                        eprintln!("d3d12 debug layer (host): severity {} id {}: {text}", m.Severity.0, m.ID.0);
+                    }
                     if m.Severity.0 <= D3D12_MESSAGE_SEVERITY_ERROR.0 && first_error.is_none() {
                         first_error = Some(text.to_owned());
                     }
@@ -5301,6 +5325,7 @@ impl HostList {
             .readable = false;
         self.kept_pipeline.store(0, Ordering::Relaxed);
         self.cbv_epoch.store(0, Ordering::Relaxed);
+        self.reset_gen.fetch_add(1, Ordering::Relaxed);
         self.twins_writing.store(false, Ordering::Relaxed);
         self.changes.fetch_add(1, Ordering::Relaxed);
         self.card_constants.clear();
@@ -5902,6 +5927,12 @@ impl HostList {
         self.cbv_epoch.load(Ordering::Relaxed)
     }
 
+    /// Monotonic reset counter for this host list.
+    #[inline]
+    pub(crate) fn reset_gen(&self) -> u64 {
+        self.reset_gen.load(Ordering::Relaxed)
+    }
+
     /// Scratch-memory snapshot of `size` bytes of title constant data at
     /// `address`, reusing the list's earlier snapshot for `(address, size)`
     /// when no deferred title write has intervened.
@@ -5998,6 +6029,21 @@ impl HostList {
         let wait = *WAIT
             .get_or_init(|| std::env::var_os("VICTORY_CONSTANTS_WAIT").is_some_and(|v| v == "1"));
         self.deferred().push_step(Step::Fill(dst as usize, src as usize, len, !wait));
+    }
+
+    /// (`VICTORY_TABLE_CBV_FAST`) Batched [`HostList::defer_constants`] taking
+    /// `self.deferred` once per table instead of once per constant buffer.
+    pub(crate) fn defer_constants_batch(&self, fills: &[(usize, usize, usize)]) {
+        if fills.is_empty() {
+            return;
+        }
+        static WAIT: OnceLock<bool> = OnceLock::new();
+        let wait = *WAIT
+            .get_or_init(|| std::env::var_os("VICTORY_CONSTANTS_WAIT").is_some_and(|v| v == "1"));
+        let mut deferred = self.deferred();
+        for &(dst, src, len) in fills {
+            deferred.push_step(Step::Fill(dst, src, len, !wait));
+        }
     }
 
     /// Records a submission-time fill for a misaligned root CBV. Copies and
@@ -6257,6 +6303,50 @@ impl HostList {
         let at = s.used;
         s.used += len;
         Some((held, gpu + at, (data + at as usize) as *mut u8))
+    }
+
+    /// (`VICTORY_TABLE_CBV_FAST`) Sub-allocates a 256-byte aligned staging slab
+    /// of `[min_len, want_len]` bytes from `self.scratch` under one lock,
+    /// returning `(buffer, buf_gpu, buf_width, offset_in_buf, data_ptr, slice_len)`.
+    pub(crate) fn scratch_slab(
+        &self,
+        min_len: u64,
+        want_len: u64,
+    ) -> Option<(ID3D12Resource, u64, u64, u64, *mut u8, u64)> {
+        let host = host()?;
+        let min_len = min_len.max(1).next_multiple_of(256);
+        let want_len = want_len.max(min_len).next_multiple_of(256);
+        let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        if min_len > SCRATCH_CHUNK {
+            let (buffer, data) = host.upload_buffer(min_len)?;
+            name(&buffer, || format!("list scratch {min_len:#x}"));
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            let held = buffer.clone();
+            self.deferred().hold_upload(buffer, min_len);
+            return Some((held, gpu, min_len, 0, data, min_len));
+        }
+        while s.current < s.chunks.len() && s.used + min_len > s.chunks[s.current].1 {
+            (s.current, s.used) = (s.current + 1, 0);
+        }
+        if s.current == s.chunks.len() {
+            let size = if scratch_pool() && s.chunks.is_empty() && min_len <= SCRATCH_FIRST {
+                SCRATCH_FIRST
+            } else {
+                SCRATCH_CHUNK
+            };
+            let (chunk, size) = take_chunk(host, size)?;
+            s.chunks.push((chunk, size));
+            s.used = 0;
+        }
+        let chunk_size = s.chunks[s.current].1;
+        let left = chunk_size - s.used;
+        let take = left.min(want_len);
+        let chunk = &s.chunks[s.current].0;
+        let (held, data, gpu) = (chunk.buffer.clone(), chunk.data, chunk.gpu);
+        let at = s.used;
+        s.used += take;
+        Some((held, gpu, chunk_size, at, (data + at as usize) as *mut u8, take))
     }
 
     /// The bytes of scratch chunks the list holds now (after a reset:
@@ -6706,7 +6796,12 @@ impl ShadowBatch<std::sync::Arc<crate::shadow::Shadow>> {
                 ShadowStep::Write(address, len) => {
                     #[cfg(feature = "diagnostics")]
                     let snapshot = std::time::Instant::now();
+                    let prof_w = crate::refresh_prof::start();
                     self.shadow.writing(address, len);
+                    if prof_w.is_some() {
+                        crate::refresh_prof::add(crate::refresh_prof::P::WritingCalls, 1);
+                        crate::refresh_prof::finish(crate::refresh_prof::P::WritingUs, prof_w);
+                    }
                     #[cfg(feature = "diagnostics")]
                     crate::copystat::add(
                         crate::copystat::C::SnapshotUs,
@@ -6734,7 +6829,12 @@ impl ShadowBatch<std::sync::Arc<crate::shadow::Shadow>> {
                 ShadowStep::Write(address, len) => {
                     #[cfg(feature = "diagnostics")]
                     let snapshot = std::time::Instant::now();
+                    let prof_w = crate::refresh_prof::start();
                     self.shadow.writing(address, len);
+                    if prof_w.is_some() {
+                        crate::refresh_prof::add(crate::refresh_prof::P::WritingCalls, 1);
+                        crate::refresh_prof::finish(crate::refresh_prof::P::WritingUs, prof_w);
+                    }
                     #[cfg(feature = "diagnostics")]
                     crate::copystat::add(
                         crate::copystat::C::SnapshotUs,
@@ -6906,6 +7006,51 @@ impl Batch {
             .insert(std::sync::Arc::as_ptr(staging) as *const () as usize)
     }
 
+    /// Batch-level lazy access guard when no lazy pages are armed, letting
+    /// upload-memory fills bypass per-fill `lazy_hold_access` + `lazy_read_bypass`.
+    fn fills_lazy_hold() -> Option<crate::shadow::LazyAccessHold> {
+        if !crate::shadow::lazy_copyback() {
+            (crate::shadow::LAZY_ARMED_COUNT.load(Ordering::Acquire) == 0)
+                .then(|| crate::shadow::lazy_hold_access(0, 0))
+        } else if crate::shadow::LAZY_ARMED_COUNT.load(Ordering::Acquire) == 0 {
+            let hold = crate::shadow::lazy_hold_access(0, 9 * crate::watch::PAGE);
+            (crate::shadow::LAZY_ARMED_COUNT.load(Ordering::SeqCst) == 0).then_some(hold)
+        } else {
+            None
+        }
+    }
+
+    /// Takes any queued upload-memory fills so [`beside`] can run them on the
+    /// submitting thread beside host-copy refreshes (`VICTORY_FLUSH_FILLS_BESIDE`).
+    pub(super) fn take_fills(&mut self) -> Vec<(usize, usize, usize)> {
+        std::mem::take(&mut self.pending_fills)
+    }
+
+    /// Copies `fills` into upload memory on the calling thread alone (no
+    /// `wide_chunks` wake-up, so it does not contend with concurrent refreshes).
+    pub(super) fn flush_fills_serial(fills: Vec<(usize, usize, usize)>) -> u64 {
+        if fills.is_empty() {
+            return 0;
+        }
+        let started = std::time::Instant::now();
+        let total_bytes: usize = fills.iter().map(|&(_, _, len)| len).sum();
+        let _lazy_hold = Self::fills_lazy_hold();
+        let no_lazy = _lazy_hold.is_some();
+        for (dst, src, len) in fills {
+            if no_lazy {
+                copy_mapped_direct(dst as *mut u8, src as *const u8, len);
+            } else {
+                copy_mapped(dst as *mut u8, src as *const u8, len, false);
+            }
+        }
+        let us = started.elapsed().as_micros() as u64;
+        crate::copy_profile::fill(total_bytes, us);
+        PREPARING[0].fetch_add(us, Ordering::Relaxed);
+        PREPARING[1].fetch_add(total_bytes as u64, Ordering::Relaxed);
+        flush::fills(us, total_bytes);
+        us
+    }
+
     /// Copies queued upload-memory fills, in parallel when large enough and
     /// `VICTORY_WIDE_REFRESH=1`.
     fn flush_fills(&mut self) {
@@ -6914,18 +7059,7 @@ impl Batch {
         }
         let started = std::time::Instant::now();
         let total_bytes: usize = self.pending_fills.iter().map(|&(_, _, len)| len).sum();
-        // When no lazy pages are armed, hold one batch-level access guard so
-        // concurrent relay threads cannot arm a page mid-batch, and bypass
-        // per-fill `lazy_hold_access` + `lazy_read_bypass`.
-        let _lazy_hold = if !crate::shadow::lazy_copyback() {
-            (crate::shadow::LAZY_ARMED_COUNT.load(Ordering::Acquire) == 0)
-                .then(|| crate::shadow::lazy_hold_access(0, 0))
-        } else if crate::shadow::LAZY_ARMED_COUNT.load(Ordering::Acquire) == 0 {
-            let hold = crate::shadow::lazy_hold_access(0, 9 * crate::watch::PAGE);
-            (crate::shadow::LAZY_ARMED_COUNT.load(Ordering::SeqCst) == 0).then_some(hold)
-        } else {
-            None
-        };
+        let _lazy_hold = Self::fills_lazy_hold();
         let no_lazy = _lazy_hold.is_some();
         let cut = crate::wide_copy::on() && crate::wide_copy::split_fills(&mut self.pending_fills);
         if wide_refresh() && total_bytes >= 32 * 1024 && (self.pending_fills.len() >= 8 || cut) {
@@ -7344,6 +7478,10 @@ fn rearm_guard(page: usize) {
 /// Whether constant-buffer scratch snapshots are reused within a command list
 /// until a deferred title write intervenes. On by default;
 /// `VICTORY_CBV_SNAPSHOT_REUSE=0` disables reuse.
+pub(crate) fn reuse_cbv_snapshots_on() -> bool {
+    reuse_cbv_snapshots()
+}
+
 fn reuse_cbv_snapshots() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_CBV_SNAPSHOT_REUSE").is_none_or(|v| v != "0"))
@@ -8399,12 +8537,15 @@ impl Meter {
                     back,
                 ] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
                     .map(|i: usize| crate::descriptor::host::SWEPT[i].load(Ordering::Relaxed));
+                let [stale_nulled, packed_kept, packed_unblocked] =
+                    crate::descriptor::host::stale_packed::stats();
                 tracing::info!(
                     "placed texture views in the heap at the last look: {views}, of them {shown} shown, {waiting} in the queue, \
                      {tables} read through tables, {gone} without memory; with memory and nothing to bring them up to date: \
                      {own} of their own memory, {free} of memory no other view describes, {start} of memory another texture \
                      begins at, {other} of another's memory ({shows} of all these show another view); {back} put back into the \
-                     queue since the start"
+                     queue since the start; {stale_nulled} stale-nulled since the start, {packed_kept} packed neighbours kept, \
+                     {packed_unblocked} sweep lockouts avoided (VICTORY_STALE_PACKED=1)"
                 );
             }
             {
@@ -8671,6 +8812,7 @@ impl Host {
             let watched = crate::popwatch::take(&self.device, list, texture);
             let audited = crate::present_audit::take(&self.device, list, texture, index, frame);
             let caught = crate::flicker_catch::pass::take(&self.device, list, texture, frame);
+            let pixel_watched = crate::pixel_watch::gpu::present_take(&self.device, list, texture, frame);
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
             // A second plane over the first (the title's UI over its game plane).
@@ -8719,6 +8861,9 @@ impl Host {
             }
             if let Some(caught) = caught {
                 crate::flicker_catch::pass::sent(caught, flown);
+            }
+            if let Some(taken) = pixel_watched {
+                crate::pixel_watch::gpu::present_sent(taken, flown);
             }
             crate::snap::finish(snap, slot.map_or(0, |i| p.ahead[i].1));
             crate::report::sent(report, slot.map_or(0, |i| p.ahead[i].1));
@@ -9429,3 +9574,7 @@ use step_reads::blocked_by;
 #[cfg(test)]
 #[path = "host_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "host_card_bench.rs"]
+mod card_bench;

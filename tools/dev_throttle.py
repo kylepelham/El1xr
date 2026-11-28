@@ -19,10 +19,12 @@
 
 from __future__ import annotations
 
+import atexit
 import contextlib
 import json
 import os
 import shutil
+import signal
 import threading
 import time
 from dataclasses import dataclass, field
@@ -225,18 +227,155 @@ def _worktree_tools(psutil) -> list:
     return found
 
 
+SUSPENDED_STATE = "suspended_builds.json"
+
+
+def _proc_create_time(proc) -> float | None:
+    fn = getattr(proc, "create_time", None)
+    if fn is None:
+        return None
+    try:
+        return float(fn())
+    except Exception:
+        return None
+
+
+def _proc_ppid(proc) -> int | None:
+    fn = getattr(proc, "ppid", None)
+    if fn is None:
+        return None
+    try:
+        return int(fn())
+    except Exception:
+        return None
+
+
+def _is_stopped(psutil, proc) -> bool:
+    stopped = getattr(psutil, "STATUS_STOPPED", "stopped")
+    fn = getattr(proc, "status", None)
+    if fn is None:
+        return False
+    try:
+        return fn() == stopped
+    except Exception:
+        return False
+
+
+def _pid_alive(psutil, pid: int, created: float | None = None) -> bool:
+    try:
+        proc = psutil.Process(pid)
+        running_fn = getattr(proc, "is_running", None)
+        if running_fn is not None and not running_fn():
+            return False
+        if created is not None:
+            actual = _proc_create_time(proc)
+            if actual is not None and abs(actual - created) > 1.0:
+                return False
+        return True
+    except Exception:
+        return False
+
+
+def _safe_resume(proc, created: float | None = None, psutil=None) -> bool:
+    """Resumes `proc` if it is still the same process (matching create_time when available).
+    Calls `resume()` up to 8 times while Windows still reports it stopped (in case it was
+    suspended more than once). Returns True if resumed."""
+    try:
+        if created is not None:
+            actual = _proc_create_time(proc)
+            if actual is not None and abs(actual - created) > 1.0:
+                return False
+        proc.resume()
+        if psutil is not None:
+            for _ in range(7):
+                if not _is_stopped(psutil, proc):
+                    break
+                proc.resume()
+        return True
+    except Exception:
+        return False
+
+
+def _in_own_tree(proc, own_tree: set[int]) -> bool:
+    """Whether `proc` is in `own_tree` or descends from any PID in `own_tree`, read from the
+    candidate itself so a process this dev.py starts between two scans (the launcher, the game)
+    or a child whose intermediate parent already exited is never taken for a writer's.
+    Unknown counts as ours: better to leave a writer's test running than to pause the game."""
+    if proc.pid in own_tree:
+        return True
+    ppid = _proc_ppid(proc)
+    if ppid is not None and ppid in own_tree:
+        own_tree.add(proc.pid)
+        return True
+    try:
+        chain = proc.parents()
+    except Exception:
+        return True
+    for i, parent in enumerate(chain):
+        if parent.pid in own_tree:
+            own_tree.add(proc.pid)
+            for mid in chain[:i]:
+                own_tree.add(mid.pid)
+            return True
+    return False
+
+
 def _started_by(proc, pid: int) -> bool:
     """Whether `pid` is among `proc`'s ancestors, read from the candidate itself so a process this
     dev.py starts between two scans (the launcher's cargo, the game) is never taken for a writer's.
     Unknown counts as ours: better to leave a writer's test running than to pause the game."""
+    return _in_own_tree(proc, {pid})
+
+
+def _write_suspended_state(
+    state_file: Path | None, owner_pid: int, owner_created: float | None,
+    paused: dict[int, tuple[object, float | None]],
+) -> None:
+    if state_file is None:
+        return
     try:
-        return any(parent.pid == pid for parent in proc.parents())
-    except Exception:
-        return True
+        state_file.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "owner_pid": owner_pid,
+            "owner_create_time": owner_created,
+            "pids": [{"pid": pid, "create_time": created} for pid, (_, created) in sorted(paused.items())],
+        }
+        tmp = state_file.with_name(f"{state_file.name}.{owner_pid}.tmp")
+        tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, state_file)
+    except OSError:
+        pass
+
+
+def _read_suspended_state(state_file: Path) -> dict | None:
+    try:
+        data = json.loads(state_file.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _clear_suspended_state(state_file: Path | None, owner_pid: int) -> None:
+    if state_file is None:
+        return
+    data = _read_suspended_state(state_file)
+    if data is None or data.get("owner_pid") == owner_pid:
+        with contextlib.suppress(OSError):
+            state_file.unlink()
+
+
+def _managed_signals() -> list[int]:
+    sigs = [signal.SIGINT, signal.SIGTERM]
+    sigbreak = getattr(signal, "SIGBREAK", None)
+    if sigbreak is not None:
+        sigs.append(sigbreak)
+    return sigs
 
 
 @contextlib.contextmanager
-def builds_suspended(psutil_module=None, rescan_s: float = 1.0, builds: bool = True) -> Iterator[int]:
+def builds_suspended(
+    psutil_module=None, rescan_s: float = 1.0, builds: bool = True, state_file: Path | None = None,
+) -> Iterator[int]:
     """`--quiet` without the wait: suspends every build (`_build_tree`) and worktree tool or test
     executable (`_worktree_tools`, which includes writers' GPU tests) for the duration and resumes
     them after, so a quiet run starts at once and nothing competes with the game for the CPU or the
@@ -244,7 +383,10 @@ def builds_suspended(psutil_module=None, rescan_s: float = 1.0, builds: bool = T
     dev.py, its parents and everything it starts (the game, its prewarm) are spared. `builds=False`
     leaves builds running and suspends only the worktree tools (loud runs: builds go on at idle
     priority, but no test may share the card with the game). Yields how many were suspended at the
-    start. A no-op without psutil."""
+    start. Installs SIGINT/SIGTERM/SIGBREAK handlers (on the main thread) and an atexit hook so
+    suspended processes are always resumed on exit, and records suspended PIDs in `state_file` (when
+    given) so `resume_stale_builds` / `dev.py resume-builds` can recover after an uncatchable kill.
+    A no-op without psutil."""
     psutil = psutil_module
     if psutil is None:
         try:
@@ -255,59 +397,208 @@ def builds_suspended(psutil_module=None, rescan_s: float = 1.0, builds: bool = T
         yield 0
         return
     me = psutil.Process()
-    parents: set[int] = {me.pid}
+    owner_created = _proc_create_time(me)
+    ancestors: set[int] = {me.pid}
     try:
-        parents.update(p.pid for p in me.parents())
+        ancestors.update(p.pid for p in me.parents())
     except Exception:
         pass
-    paused: dict[int, object] = {}
+    own_tree: set[int] = {me.pid}
+    paused: dict[int, tuple[object, float | None]] = {}
     lock = threading.Lock()
-
-    spared = set(parents)
-
-    def sweep() -> None:
-        # Once spared, always spared: the game stays spared if the launcher between it and dev.py exits.
-        try:
-            spared.update(c.pid for c in me.children(recursive=True))
-        except Exception:
-            pass
-        for proc in (_build_tree(psutil) if builds else []) + _worktree_tools(psutil):
-            if proc.pid in spared or proc.pid in paused:
-                continue
-            if _started_by(proc, me.pid):
-                spared.add(proc.pid)
-                continue
-            try:
-                proc.suspend()
-            except Exception:
-                continue
-            with lock:
-                paused[proc.pid] = proc
-
-    sweep()
-    first = len(paused)
     stop = threading.Event()
 
-    def loop() -> None:
-        while not stop.wait(rescan_s):
-            sweep()
+    def sweep() -> None:
+        if stop.is_set():
+            return
+        # Once in own_tree, always in own_tree: the game stays spared if the launcher between it and dev.py exits.
+        try:
+            own_tree.update(c.pid for c in me.children(recursive=True))
+        except Exception:
+            pass
+        changed = False
+        for proc in (_build_tree(psutil) if builds else []) + _worktree_tools(psutil):
+            if stop.is_set():
+                return
+            if proc.pid in ancestors or proc.pid in own_tree:
+                continue
+            if _in_own_tree(proc, own_tree):
+                continue
+            with lock:
+                if stop.is_set() or proc.pid in paused:
+                    continue
+                created = _proc_create_time(proc)
+                try:
+                    proc.suspend()
+                except Exception:
+                    continue
+                paused[proc.pid] = (proc, created)
+                changed = True
+        if changed:
+            with lock:
+                snapshot = dict(paused)
+            _write_suspended_state(state_file, me.pid, owner_created, snapshot)
 
-    watcher = threading.Thread(target=loop, name="quiet-suspend", daemon=True)
-    if rescan_s > 0:
-        watcher.start()
-    try:
-        yield first
-    finally:
+    watcher = threading.Thread(
+        target=lambda: _watch_loop(stop, rescan_s, sweep), name="quiet-suspend", daemon=True,
+    )
+
+    def resume_all() -> None:
         stop.set()
-        if watcher.is_alive():
+        if watcher.is_alive() and threading.current_thread() is not watcher:
             watcher.join(timeout=10)
         with lock:
-            procs = list(paused.values())
-        for proc in procs:
+            items = list(paused.values())
+            paused.clear()
+        for proc, created in items:
+            _safe_resume(proc, created, psutil)
+        _clear_suspended_state(state_file, me.pid)
+
+    prev_handlers: dict[int, object] = {}
+    resuming = False
+    deferred: list[tuple[int, object]] = []
+
+    def _raise_for_signal(signum: int, frame) -> None:
+        prev = prev_handlers.get(signum)
+        if signum == signal.SIGINT:
+            if callable(prev) and prev is not signal.default_int_handler:
+                prev(signum, frame)
+            raise KeyboardInterrupt
+        if callable(prev):
+            prev(signum, frame)
+        raise SystemExit(128 + signum)
+
+    def _on_signal(signum: int, frame) -> None:
+        if resuming:
+            deferred.append((signum, frame))
+            return
+        _raise_for_signal(signum, frame)
+
+    on_main = threading.current_thread() is threading.main_thread()
+    if on_main:
+        for sig in _managed_signals():
             try:
-                proc.resume()
-            except Exception:
+                prev_handlers[sig] = signal.getsignal(sig)
+                signal.signal(sig, _on_signal)
+            except (OSError, ValueError):
                 pass
+
+    atexit.register(resume_all)
+    try:
+        sweep()
+        first = len(paused)
+        if rescan_s > 0:
+            watcher.start()
+        yield first
+    finally:
+        resuming = True
+        try:
+            resume_all()
+        finally:
+            atexit.unregister(resume_all)
+            for sig, prev in prev_handlers.items():
+                with contextlib.suppress(OSError, ValueError):
+                    signal.signal(sig, prev)
+            resuming = False
+        if deferred:
+            _raise_for_signal(*deferred[0])
+
+
+def _watch_loop(stop: threading.Event, rescan_s: float, sweep: Callable[[], None]) -> None:
+    while not stop.wait(rescan_s):
+        sweep()
+
+
+def resume_suspended_builds(
+    psutil_module=None, state_file: Path | None = None, force: bool = False,
+) -> list[int]:
+    """Resumes any cargo/rustc/worktree-tool processes currently suspended (`STATUS_STOPPED`), plus
+    any PIDs recorded in `state_file` whose owning `dev.py` is no longer running (or always when
+    `force=True`). Returns the sorted list of resumed PIDs."""
+    psutil = psutil_module
+    if psutil is None:
+        try:
+            import psutil
+        except ImportError:
+            psutil = None
+    if psutil is None:
+        return []
+    me = psutil.Process()
+    own_tree: set[int] = {me.pid}
+    try:
+        own_tree.update(p.pid for p in me.parents())
+    except Exception:
+        pass
+    resumed: set[int] = set()
+    if state_file is not None and state_file.exists():
+        data = _read_suspended_state(state_file)
+        if data is not None:
+            owner_pid = data.get("owner_pid")
+            owner_created = data.get("owner_create_time")
+            owner_live = (
+                isinstance(owner_pid, int)
+                and owner_pid != me.pid
+                and _pid_alive(psutil, owner_pid, owner_created)
+            )
+            if force or not owner_live:
+                for entry in data.get("pids") or ():
+                    pid = entry.get("pid") if isinstance(entry, dict) else None
+                    created = entry.get("create_time") if isinstance(entry, dict) else None
+                    if not isinstance(pid, int) or pid in own_tree:
+                        continue
+                    try:
+                        proc = psutil.Process(pid)
+                    except Exception:
+                        continue
+                    status_fn = getattr(proc, "status", None)
+                    if status_fn is None or _is_stopped(psutil, proc):
+                        if _safe_resume(proc, created, psutil):
+                            resumed.add(pid)
+                with contextlib.suppress(OSError):
+                    state_file.unlink()
+    for proc in _build_tree(psutil) + _worktree_tools(psutil):
+        if proc.pid in own_tree or proc.pid in resumed:
+            continue
+        if _in_own_tree(proc, own_tree):
+            continue
+        if _is_stopped(psutil, proc) and _safe_resume(proc, None, psutil):
+            resumed.add(proc.pid)
+    return sorted(resumed)
+
+
+def resume_stale_builds(
+    locks_dir: Path, psutil_module=None, check_gpu_lock: bool = True,
+    out: Callable[[str], None] | None = None,
+) -> list[int]:
+    """Automatic startup recovery: if `suspended_builds.json` was left behind by a killed `--quiet`
+    run (owner dead, and `gpu.lock` not held by another run when `check_gpu_lock=True`), resumes
+    every stale suspended build/worktree-tool process and removes the state file. Fast O(1) no-op
+    when no state file is present."""
+    state_file = locks_dir / SUSPENDED_STATE
+    if not state_file.exists():
+        return []
+    if check_gpu_lock and held_by_other(locks_dir / "gpu.lock"):
+        return []
+    psutil = psutil_module
+    if psutil is None:
+        try:
+            import psutil
+        except ImportError:
+            psutil = None
+    if psutil is None:
+        return []
+    data = _read_suspended_state(state_file)
+    if data is not None:
+        owner_pid = data.get("owner_pid")
+        owner_created = data.get("owner_create_time")
+        if isinstance(owner_pid, int) and owner_pid != os.getpid() and _pid_alive(psutil, owner_pid, owner_created):
+            return []
+    resumed = resume_suspended_builds(psutil_module=psutil, state_file=state_file)
+    if resumed and out is not None:
+        sample = ",".join(str(p) for p in resumed[:10])
+        more = f",+{len(resumed) - 10}" if len(resumed) > 10 else ""
+        out(f"DEV throttle: resumed {len(resumed)} stale suspended build/tool processes (pids {sample}{more})")
+    return resumed
 
 
 # The 9950X3D's second CCD (logical CPUs 16-31, 32 MB L3): builds and worktree tests go there while

@@ -86,6 +86,8 @@ pub(super) use half_meet::{half_meets, meet_lds_sites, meet_sites, with_half_mee
 pub(super) mod halves;
 #[path = "f16_round.rs"]
 pub(super) mod f16_round;
+#[path = "fma16.rs"]
+pub(super) mod fma16;
 
 /// Infinities held at ±65504 by the NaN scrub, colours held to the HDR range
 /// (`VICTORY_NAN_SCRUB_INF=1`, `VICTORY_HDR_CLAMP`).
@@ -2362,8 +2364,8 @@ impl<'a> Lower<'a> {
                 self.s.m.new_block()
             });
         }
-        if isa_fixes::Fix::FixedTrips.on() {
-            self.trips = trips::trips(p, &self.rpo);
+        if isa_fixes::Fix::FixedTrips.on() || isa_fixes::Fix::FixedTripsChain.on() {
+            self.trips = trips::trips_with(p, &self.rpo, isa_fixes::Fix::FixedTripsChain.on());
         }
         // Loop headers count iterations (`LOOP_LIMIT`).
         for &b in &order {

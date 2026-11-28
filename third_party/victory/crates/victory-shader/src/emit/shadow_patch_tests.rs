@@ -847,3 +847,94 @@ fn a_per_wave_walk_takes_the_picked_top_level_on_the_card() {
         assert_eq!(got[1], outside, "outside the walk: got {:x?}", got[1]);
     }
 }
+
+/// A no-skip-test (`body: Some(...)`) per-wave walk spliced into a program and run on the card:
+/// - runs under `exec_lo` (inactive lanes outside the walk are untouched without `walk.lanes`);
+/// - honors `walk.mask` (ignores a closer instance outside the mask);
+/// - honors `walk.tmin` (rejects a hit closer than `tmin`);
+/// - falls back to `s_branch body` when selector == 0 or when `choose` matches neither candidate.
+#[test]
+fn a_no_skip_branch_walk_uses_exec_tmin_mask_and_fallback_on_the_card() {
+    use super::super::shader::{USER_GLASS_NATIVE, USER_SHADOW_BASE_FIRST, USER_SHADOW_BASE_SECOND};
+    let Some(host) = card() else { return };
+    let _one = super::super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let model = &CHECKERBOARD.walks[0];
+    let mut w = prologue(model, &[17]);
+    w.push(v_mov(50, ZERO));
+    w.push(v_mov(52, 1)); // v52 = s1 (root constant 1: tmin as f32 bits)
+    w.push(s_mov(30, 0)); // s30 = s0 (root constant 0: picked TLAS base)
+    // Narrow exec_lo to the walking lanes (as an outer branch in Mixed does).
+    w.push(and_saveexec(28, model.lanes));
+    let skip = 4 * w.len();
+    let head = skip + 4;
+    let body = head + 4;
+    let resume = body + 4;
+    let walk = Walk {
+        cmp: 0,
+        skip,
+        past: 0,
+        head,
+        resume,
+        lanes: 0,
+        body: Some(body),
+        structure: 0,
+        choose: Some(30),
+        origin: model.origin,
+        direction: model.direction,
+        extent: model.extent,
+        tmin: Some(52),
+        mask: 0x40,
+        outs: &[Out::Hit(17, ONE), Out::HitT(15)],
+    };
+    w.push(sopp(S_BRANCH, skip, body)); // entry replaced by splice
+    w.push(sop2(S_AND, EXEC_LO, EXEC_LO, model.lanes)); // head (never fallen into)
+    w.push(v_mov(50, ONE)); // title body fallback marker
+    assert_eq!(4 * w.len(), resume);
+    w.push(s_mov(EXEC_LO, 28)); // restore exec_lo at resume
+    let mut native = program(w, [v(17), v(15), v(50), ZERO]);
+    native.vgprs = 80;
+    let trace = Trace {
+        walks: Box::leak(Box::new([walk])),
+        per_wave: true,
+        ..CHECKERBOARD
+    };
+    apply(&trace, &mut native);
+    let lane = |walks| Lane {
+        walks,
+        origin: [-0.5, -0.5, 0.0],
+        dz: 1.0,
+        extent: 100.0,
+    };
+    let lanes = [lane(true), lane(false)];
+    let (a, b) = (0x00ab_cd01, 0x00ab_cd02);
+    // Scene A: mask 0x80 at z=5 (must be ignored by mask 0x40) + mask 0x40 at z=7.
+    let scene_a = || Some(triangles(&[([0.0, 0.0, 0.0], 0x80, 0), ([0.0, 0.0, 2.0], 0x40, 0)], 1));
+    // Scene B: mask 0x40 at z=5.
+    let scene_b = || Some(triangles(&[([0.0, 0.0, 0.0], 0x40, 0)], 1));
+    let f = f32::to_bits;
+    for (picked, selector, tmin, want) in [
+        (a, 1, 0.0f32, [1, f(7.0), 0, 0]),
+        (b, 1, 0.0f32, [1, f(5.0), 0, 0]),
+        (b, 1, 6.0f32, [7, f(100.0), 0, 0]),
+        (a, 0, 0.0f32, [7, f(100.0), 1, 0]),
+        (0x00ab_cd03, 1, 0.0f32, [7, f(100.0), 1, 0]),
+    ] {
+        let words = [
+            (RootType::Constants, 0, picked),
+            (RootType::Constants, 1, f(tmin)),
+            (RootType::Other(USER_GLASS_NATIVE), 0, selector),
+            (RootType::Other(USER_SHADOW_BASE_FIRST), 0, a),
+            (RootType::Other(USER_SHADOW_BASE_SECOND), 0, b),
+        ];
+        let got = run_on_card(&host, &native, [scene_a(), scene_b()], &lanes, &words);
+        assert_eq!(
+            got[0], want,
+            "picked {picked:#x}, selector {selector}, tmin {tmin}: got {:x?}",
+            got[0]
+        );
+        // Inactive lane stays untouched on both native and fallback paths.
+        assert_eq!(got[1], [7, f(100.0), 0, 0], "inactive lane: got {:x?}", got[1]);
+    }
+}

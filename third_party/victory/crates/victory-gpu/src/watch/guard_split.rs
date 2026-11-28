@@ -47,9 +47,14 @@ pub(super) enum S {
     PreSettled,
     PreHoleCalls,
     PreHoleNs,
+    /// Of the pre-check hole queries: those on confirmed placeholder holes, those on ordinary
+    /// reservations, and placeholder blocks skipped without `VirtualQuery` (`VICTORY_PLACEHOLDER_SKIP`).
+    PreHolePhCalls,
+    PreHoleOrdCalls,
+    PreHolePhSkipped,
 }
 
-const S_COUNT: usize = S::PreHoleNs as usize + 1;
+const S_COUNT: usize = S::PreHolePhSkipped as usize + 1;
 static STATS: [AtomicU64; S_COUNT] = [const { AtomicU64::new(0) }; S_COUNT];
 
 /// Who held the guards' lock alone.
@@ -188,7 +193,8 @@ pub(super) fn log(frames: f64) {
     tracing::info!(
         "guard path split per frame (VICTORY_FLUSH_PROF, VICTORY_GUARD_NOTE_ONCE={}): \
          shared lock {:.0} holds, {:.2} ms waiting; checks before the walk {:.2} ms ({:.0} calls, \
-         {:.0} answered there; their hole queries {:.0} in {:.2} ms; holes kept {:.0}, \
+         {:.0} answered there; their hole queries {:.0} ({:.0} placeholder, {:.0} ordinary; \
+         {:.0} placeholder blocks skipped, VICTORY_PLACEHOLDER_SKIP={}) in {:.2} ms; holes kept {:.0}, \
          VICTORY_GUARD_HOLES_KEPT={}; hole marks {:.0} answered, {:.0} queries, {:.0} runs marked, \
          {:.0} free left unmarked, {:.0} lost to a commit told meanwhile, VICTORY_GUARD_HOLE_MARKS={}); \
          walk {:.2} ms (alias lookups {:.2} ms, {:.0} answered without the views' lock, {:.0} took it, \
@@ -206,6 +212,10 @@ pub(super) fn log(frames: f64) {
         per(S::PreCalls),
         per(S::PreSettled),
         per(S::PreHoleCalls),
+        per(S::PreHolePhCalls),
+        per(S::PreHoleOrdCalls),
+        per(S::PreHolePhSkipped),
+        u8::from(super::placeholder_skip_enabled()),
         ms(S::PreHoleNs) / 1000.0,
         super::holes::KEPT_HITS.swap(0, Relaxed) as f64 / frames,
         u8::from(super::holes::kept_on()),
