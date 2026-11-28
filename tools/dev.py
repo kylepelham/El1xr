@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import math
 import os
 import re
 import shlex
@@ -28,6 +29,7 @@ import dev_early
 import dev_gate
 import dev_greps
 import dev_live
+import dev_longrun
 import dev_look
 import dev_mlrun
 import dev_multilive
@@ -39,6 +41,7 @@ import dev_stats
 import dev_throttle
 import dev_train
 import dev_verdict
+import dev_window
 import dev_visual
 import dev_warm
 
@@ -591,6 +594,7 @@ def parse_victory_log(text: str) -> dict[str, object]:
     last_ts: datetime | None = None
     frame_lines = 0
     hang_stall_s = 0.0
+    window = dev_window.Window()
 
     for raw_line in text.splitlines():
         line = ANSI_RE.sub("", raw_line)
@@ -601,6 +605,7 @@ def parse_victory_log(text: str) -> dict[str, object]:
             if first_ts is None:
                 first_ts = line_ts
             last_ts = line_ts
+            window.feed(line_ts, line)
         stood = dev_early.stall_seconds(line)
         if stood is not None:
             hang_stall_s = max(hang_stall_s, stood)
@@ -675,6 +680,7 @@ def parse_victory_log(text: str) -> dict[str, object]:
         "hang_stall_s": hang_stall_s,
         **summarize_pacing(pacing_windows),
         **dev_stats.world_phase(timed_windows, hitches),
+        **window.stats(),
     }
 
 
@@ -847,6 +853,9 @@ def run_bench(
     game_dir = resolve_game_dir(args.game_dir)
     profile = getattr(args, "profile", None) or "release"
     skip_build = should_skip_build(args, diag=args.diag, profile=profile)
+    user = sorted(f"{k}={v}" for k, v in overrides.items())
+    if getattr(args, "longrun", False):
+        overrides = {**overrides, dev_longrun.FRAME_TIMES: "1"}
     overrides = apply_fast_boot(args, overrides)
     title_args = parse_title_args(args.title_args)
     if args.save:
@@ -871,11 +880,80 @@ def run_bench(
             resets_before = dev_driver.resets_since_boot()
             end = run_timed_victory(cmd, log_path, args.seconds, *([monitor] if monitor is not None else []))
             resets_after = dev_driver.resets_since_boot()
+    append_run_line(log_path, run_facts(args, what, user, resets_before, resets_after, profile, end, monitor))
     text = read_log_text(log_path)
     stats = apply_death(parse_victory_log(text), end, text)
     _print_commit_min(what, stats)
     snaps = len(list(snap_dir.glob("snap-*.png"))) if args.snap_every > 0 else 0
     return stats, resets_before, resets_after, snaps
+
+
+# At most this many PNGs a `bench --longrun` (`--snap-every`; train plans' short runs take up to
+# 200): a half-size 4K snap is 2-5 MB and each costs a readback copy on the present list. The
+# longrun's 1500 s cap at --snap-every 60 is 25.
+SNAP_BUDGET = 120
+
+
+def check_snap_budget(seconds: float, snap_every: float) -> None:
+    """Raises ValueError when `seconds / snap_every` snaps would pass SNAP_BUDGET."""
+    if snap_every > 0 and seconds / snap_every > SNAP_BUDGET:
+        raise ValueError(
+            f"--snap-every {snap_every:g} over {seconds:g} s writes {seconds / snap_every:.0f} PNGs, "
+            f"over the budget of {SNAP_BUDGET}: use --snap-every {math.ceil(seconds / SNAP_BUDGET)} or more"
+        )
+
+
+def _git(*cmd: str) -> str:
+    try:
+        return subprocess.run(
+            ["git", "-C", str(REPO_ROOT), *cmd], capture_output=True, text=True, timeout=30, check=False,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def cpu_name() -> str | None:
+    """The CPU's marketing name (Windows registry), else None."""
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as key:
+            return str(winreg.QueryValueEx(key, "ProcessorNameString")[0]).strip()
+    except (ImportError, OSError):
+        return None
+
+
+def run_facts(
+    args: argparse.Namespace, what: str, user: list[str], resets_before: int | None, resets_after: int | None,
+    profile: str, end: RunEnd, monitor: object | None,
+) -> dict[str, object]:
+    """What `dev.py` knows of a run that the game's log does not: the `DEV run:` line."""
+    head = _git("rev-parse", "HEAD") or None
+    head_time = _git("log", "-1", "--format=%ct")
+    exe = dev_warm.victory_exe(REPO_ROOT, diag=args.diag, profile=profile)
+    exe_time = exe.stat().st_mtime if exe.is_file() else None
+    return {
+        "what": what,
+        "seconds_cap": args.seconds,
+        "ran_s": end.ran_s,
+        "ended": (getattr(monitor, "ended", None) or {}).get("how") or ("time" if end.timed_out else "exited"),
+        "quiet": bool(getattr(args, "quiet", False)),
+        "fast_boot": bool(getattr(args, "fast_boot", False)),
+        "save": args.save,
+        "driver_resets_before": resets_before,
+        "driver_resets_after": resets_after,
+        "build": head,
+        "dirty": bool(_git("status", "--porcelain", "--untracked-files=no")) if head else None,
+        "exe_older_than_head": (exe_time < float(head_time)) if (exe_time and head_time.isdigit()) else None,
+        "cpu": cpu_name(),
+        "user_overrides": user,
+    }
+
+
+def append_run_line(log_path: Path, facts: dict[str, object]) -> None:
+    """Appends `DEV run: {json}` to the run's log (read back by `dev_longrun`)."""
+    with log_path.open("ab") as logf:
+        logf.write(f"\nDEV run: {json.dumps(facts, sort_keys=True)}\n".encode())
 
 
 def bench_ok(stats: dict[str, object]) -> bool:
@@ -886,8 +964,16 @@ def bench_ok(stats: dict[str, object]) -> bool:
 def cmd_bench(args: argparse.Namespace) -> int:
     log_path = DEV_DIR / "bench.log"
     snap_dir = DEV_DIR / "bench_snaps"
+    if args.longrun:
+        run_dir = DEV_DIR / f"longrun_{datetime.now(UTC).strftime('%Y%m%d_%H%M%S')}"
+        run_dir.mkdir(parents=True, exist_ok=True)
+        log_path, snap_dir = run_dir / "bench.log", run_dir / "snaps"
+        args.seconds = max(args.seconds, int(args.window + LONGRUN_BOOT_S))
+        args.monitor = dev_longrun.WorldClock(args.window)
     user_overrides: dict[str, str] = {}
     try:
+        if args.longrun:
+            check_snap_budget(args.seconds, args.snap_every)
         user_overrides = parse_overrides(args.override)
         stats, resets_before, resets_after, snaps = run_bench(args, user_overrides, log_path, snap_dir)
     except (FileNotFoundError, ValueError) as exc:
@@ -899,10 +985,43 @@ def cmd_bench(args: argparse.Namespace) -> int:
     menu = menu_pngs_field(user_overrides, snap_dir)
     snapped = f" snaps={snaps}{menu} snap_dir={snap_dir}" if args.snap_every > 0 or menu else ""
     reports = reports_field(user_overrides, snap_dir)
-    print(f"{_dev_line('bench', ok, {})}{bench_fields(stats)} driver_resets={_count(resets_after)}{snapped}{reports}{died_field(stats)}")
+    print(f"{_dev_line('bench', ok, {})}{bench_fields(stats)}{dev_window.fields(stats)} driver_resets={_count(resets_after)}{snapped}{reports}{died_field(stats)}")
     _print_driver_warning(resets_before, resets_after)
     _print_hang_lines(log_path)
+    if args.longrun:
+        ok = report_run(log_path, args.window) == 0 and ok
     return 0 if ok else 1
+
+
+# `bench --longrun`: the game's time cap is the window plus this much for the boot; the run ends
+# sooner, once the window (and 10 s) of world frames is logged (`dev_longrun.WorldClock`).
+LONGRUN_BOOT_S = 600
+
+
+def report_run(log_path: Path, window_s: float) -> int:
+    """`longrun.json`, `longrun.md` and (when the numbers allow it) `readme_section.md` beside the
+    run's log; one DEV line. 0 when the README section could be written."""
+    text = read_log_text(log_path)
+    report = dev_longrun.build_report(text, parse_victory_log(text), window_s, str(log_path))
+    paths = dev_longrun.write(report, log_path.parent)
+    why = dev_longrun.refusals(report)
+    fields = (
+        f"measured_s={report['measured_s']:.1f} frames={report['frames']} avg_fps={report['avg_fps']} "
+        f"low1_fps={report['low1_fps']} low01_fps={report['low01_fps']} p99_ms={report['p99_ms']} "
+        f"over100={(report['hitches'] or {}).get('100')} boot_s={report['boot_s']} refused={report['refused']}"
+    )
+    readme = f"readme={paths[2]}" if len(paths) > 2 else f"readme=refused ({'; '.join(why)})"
+    print(f"DEV report {'PASS' if not why else 'FAIL'} {fields} md={paths[1]} {readme}")
+    return 0 if not why else 1
+
+
+def cmd_report(args: argparse.Namespace) -> int:
+    run = Path(args.run)
+    log_path = run / "bench.log" if run.is_dir() else run
+    if not log_path.is_file():
+        print(f"DEV report FAIL no log at {log_path}")
+        return 1
+    return report_run(log_path, args.window)
 
 
 PROFILE_SLACK_S = 30
@@ -1170,6 +1289,17 @@ def train_lives(plan: dev_train.Plan, done: dict[int, dict[str, object]], train_
     return out
 
 
+def window_from_logs(done: dict[int, dict[str, object]], train_dir: Path) -> None:
+    """Runs recorded before the window figures existed get them from their logs (in memory only)."""
+    for step, rec in done.items():
+        stats = rec.get("stats")
+        if not isinstance(stats, dict) or "fw_window" in stats:
+            continue
+        log = train_dir / f"{dev_train.run_id(step, str(rec['set']))}.log"
+        if log.exists():
+            stats.update(dev_window.from_text(read_log_text(log)))
+
+
 def write_verdict(
     plan: dev_train.Plan, done: dict[int, dict[str, object]], train_dir: Path
 ) -> tuple[str, list[dict[str, object]], list[str]]:
@@ -1182,10 +1312,14 @@ def write_verdict(
         if found:
             rid = dev_train.run_id(s, str(done[s]["set"]))
             flagged.setdefault(str(done[s]["set"]), []).append(f"{rid}: " + "; ".join(f.split(':')[0] for f in found))
-    rows, floor, sources = dev_verdict.set_verdicts(plan.sets, plan.baseline, done, flagged)
+    window_from_logs(done, train_dir)
+    noisy = dev_verdict.noisy_runs(done)
+    rows, floor, sources = dev_verdict.set_verdicts(plan.sets, plan.baseline, done, flagged, noisy)
     rows += [dev_verdict.live_verdict(r) for _, r in sorted(train_lives(plan, done, train_dir).items())]
     rows += dev_mlrun.verdict_rows(dev_mlrun.analyses(plan, done, train_dir, read_log_text))
-    text = "\n".join(dev_verdict.verdict_lines(rows, floor, sources, plan.name, plan.baseline)) + "\n"
+    notes = dev_verdict.gpu_cost_warning(plan.sets, plan.order)
+    notes += [f"Left out as noisy: {dev_train.run_id(s, str(done[s]['set']))}: {why}" for s, why in sorted(noisy.items())]
+    text = "\n".join(dev_verdict.verdict_lines(rows, floor, sources, plan.name, plan.baseline, notes)) + "\n"
     train_dir.mkdir(parents=True, exist_ok=True)
     (train_dir / "verdict.md").write_text(text, encoding="utf-8")
     (train_dir / "verdict.json").write_text(json.dumps({"floor": floor, "rows": rows}, indent=2), encoding="utf-8")
@@ -1312,6 +1446,8 @@ def cmd_train(args: argparse.Namespace) -> int:
         return 1
     train_dir = DEV_DIR / f"train_{plan.name}"
     done = dev_train.load_results(train_dir)
+    for warning in dev_verdict.gpu_cost_warning(plan.sets, plan.order):
+        print(warning)
     if args.list:
         print(dev_train.listing(plan, done), end="")
         print(dev_train.totals(plan, done))
@@ -1367,7 +1503,7 @@ def cmd_train(args: argparse.Namespace) -> int:
     ahead_info = record["ahead"]
     ahead_field = f"{ahead_info['set']}:{ahead_info['translated'] if ahead_info['ok'] else 'failed'}" if ahead_info else "none"
     print(
-        f"{_dev_line('train', ok, {'run': rid})} {bench_fields(stats)} driver_resets={_count(after)} "
+        f"{_dev_line('train', ok, {'run': rid})} {bench_fields(stats)}{dev_window.fields(stats)} driver_resets={_count(after)} "
         f"snaps={record['snaps']} next={nxt_id}{ttl} prewarm={record['prewarm']} ahead={ahead_field} "
         f"ended={record['ended']['how']}:{record['ended'].get('at_s', record['seconds'])}s"
         f"{' reason=' + str(record['ended']['why']) if record['ended']['how'] == 'died' else ''} log={record['log']}"
@@ -1789,8 +1925,21 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_bench = sub.add_parser("bench", help="Run timed release benchmark under gpu.lock.")
     p_bench.add_argument("--seconds", type=int, default=75, help="Run duration in seconds (default: 75).")
+    p_bench.add_argument(
+        "--longrun", action="store_true",
+        help="README numbers: logs every frame time (VICTORY_FRAME_TIMES=1) into dev/longrun_<time>/, runs until "
+        "--window seconds of world frames are logged (cap: window + 600 s for the boot), then `report`.",
+    )
+    p_bench.add_argument("--window", type=float, default=dev_longrun.WINDOW_S, help="--longrun's measured seconds (default: 900).")
     add_bench_args(p_bench)
     p_bench.set_defaults(func=cmd_bench)
+
+    p_report = sub.add_parser(
+        "report", help="Long-run figures from a run's log: longrun.md, longrun.json and readme_section.md beside it.",
+    )
+    p_report.add_argument("run", help="The run's bench.log, or its folder (dev/longrun_<time>).")
+    p_report.add_argument("--window", type=float, default=dev_longrun.WINDOW_S, help="Measured seconds (default: 900).")
+    p_report.set_defaults(func=cmd_report)
 
     p_prof = sub.add_parser(
         "profile",
