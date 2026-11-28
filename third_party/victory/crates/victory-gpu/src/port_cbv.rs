@@ -72,7 +72,7 @@ fn copies_value(value: Option<&str>) -> bool {
 /// copy into one before any view of it is not.
 pub(crate) fn copy_order_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    copies_on()
+    (copies_on() || victory_shader::emit::heap_buffer_address())
         && *ON.get_or_init(|| {
             std::env::var_os("VICTORY_PORT_CBV_COPY_ORDER").is_none_or(|v| v != "0")
         })
@@ -221,6 +221,14 @@ pub(crate) fn in_copy(size: u32) {
 /// is in place or a host copy but not on 16 bytes.
 pub(crate) fn copied(aligned: bool) {
     STATS[if aligned { 2 } else { 3 }].fetch_add(1, Relaxed);
+}
+
+/// Batched version of [`copied`] for `aligned = true` (one atomic add per table).
+#[inline]
+pub(crate) fn copied_many(n: u64) {
+    if n > 0 {
+        STATS[2].fetch_add(n, Relaxed);
+    }
 }
 
 /// A title slot's constant buffer view was made as a raw view.

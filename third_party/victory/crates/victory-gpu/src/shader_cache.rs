@@ -127,7 +127,7 @@ fn build(wave_wide: bool, wave_pairs: bool, wave_pairs_vt: bool, strict: bool) -
         h.update(b"VICTORY_NATIVE_SHADOW=1");
     }
     if victory_shader::emit::native_shadow_auto() {
-        h.update(b"VICTORY_NATIVE_SHADOW_AUTO=1");
+        h.update(b"VICTORY_NATIVE_SHADOW_AUTO=2");
     }
     if victory_shader::emit::heap_view_address() {
         h.update(b"VICTORY_HEAP_VIEW_ADDRESS=1");
@@ -149,6 +149,12 @@ fn build(wave_wide: bool, wave_pairs: bool, wave_pairs_vt: bool, strict: bool) -
     }
     if victory_shader::emit::div_inf_zero() {
         h.update(b"VICTORY_DIV_INF_ZERO=1");
+    }
+    if victory_shader::emit::f16_fma_once() {
+        h.update(b"VICTORY_F16_FMA_ONCE=1");
+    }
+    if let Some(mode) = victory_shader::emit::fp32_denorm() {
+        h.update(format!("VICTORY_FP32_DENORM={mode}").as_bytes());
     }
     if let Some(key) = victory_shader::emit::miss_sky_key() {
         h.update(key.as_bytes());
