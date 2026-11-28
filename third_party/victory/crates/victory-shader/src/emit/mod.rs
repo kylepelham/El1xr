@@ -188,6 +188,7 @@ pub use lower::mask_elsewhere::on as mask_elsewhere;
 pub use lower::halves::{HalfViewsOff, half_views_off};
 pub use lower::f16_round::on as f16_round_mode;
 pub use lower::fma16::on as f16_fma_once;
+pub use bitcode::opt::arms::on as select_arms;
 pub use div_zero::on as div_inf_zero;
 pub use denorm::mode as fp32_denorm;
 pub use lower::scrub_keep_int;

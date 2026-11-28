@@ -9,6 +9,9 @@
 //! then). Every five seconds the sums per frame are logged with the top 15
 //! labels; "ours:" labels are the layer's own work.
 //!
+//! `VICTORY_GPU_PASS_TIMES` (`crate::gpucost_pass`) uses the same stamps at
+//! level 2's labels in one frame of every N, for its table by pipeline.
+//!
 //! Timestamps are written at the end of the pipe: draws that overlap share
 //! their time with their neighbours, so a label's time is approximate, and
 //! the sums are the card's time in the timed lists.
@@ -49,14 +52,15 @@ fn level() -> u8 {
     })
 }
 
-/// Whether the breakdown is on.
+/// Whether the breakdown is on (or the table by pipeline).
 pub(crate) fn on() -> bool {
-    level() > 0
+    level() > 0 || crate::gpucost_pass::on()
 }
 
-/// Whether title commands get their own labels (level 2).
+/// Whether title commands get their own labels (level 2, or the table by
+/// pipeline).
 pub(crate) fn fine() -> bool {
-    level() > 1
+    level() > 1 || crate::gpucost_pass::on()
 }
 
 /// The title's work in coarse mode, and the first label of a host list.
@@ -87,6 +91,8 @@ struct Stamps {
     heap: ID3D12QueryHeap,
     back: ID3D12Resource,
     labels: Vec<Label>,
+    /// The commands each label's stretch covered.
+    calls: Vec<u32>,
     /// Resolved at the list's close since its last reset.
     closed: bool,
     /// Our list number (`victory list #N`), 0 for lists of ours without one.
@@ -167,6 +173,7 @@ fn make() -> Option<Stamps> {
         heap: heap?,
         back,
         labels: Vec::new(),
+        calls: Vec::new(),
         closed: false,
         id: 0,
     })
@@ -209,6 +216,7 @@ fn frequency() -> u64 {
 /// Adds the last run's stamps of `s` to [`TOTALS`] (its run is over).
 fn collect(s: &mut Stamps) {
     let labels = std::mem::take(&mut s.labels);
+    let calls = std::mem::take(&mut s.calls);
     let closed = std::mem::replace(&mut s.closed, false);
     if labels.is_empty() || !closed {
         return;
@@ -270,6 +278,17 @@ fn collect(s: &mut Stamps) {
             .or_insert(0) += 1;
         return;
     }
+    crate::gpucost_pass::add(
+        labels
+            .iter()
+            .cloned()
+            .zip(calls)
+            .zip(stamps.windows(2))
+            .map(|((l, c), w)| (l, c, w[1] - w[0])),
+    );
+    if level() == 0 {
+        return;
+    }
     RUNS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     INTERVALS
         .lock()
@@ -308,10 +327,14 @@ pub(crate) fn begin_as(list: &ID3D12GraphicsCommandList, label: impl Into<Label>
         },
     };
     collect(s);
+    if !crate::gpucost_pass::sampling(level() > 0) {
+        return;
+    }
     s.id = id;
     // SAFETY: an open list and its own heap.
     unsafe { list.EndQuery(&s.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0) };
     s.labels.push(label.into());
+    s.calls.push(1);
 }
 
 /// A stamp in `list` before what is about to be recorded, under the label
@@ -333,11 +356,15 @@ pub(crate) fn mark<L: Into<Label>>(list: &ID3D12GraphicsCommandList, label: impl
         label = Cow::Borrowed(TITLE);
     }
     if s.labels.last() == Some(&label) {
+        if let Some(n) = s.calls.last_mut() {
+            *n += 1;
+        }
         return;
     }
     // SAFETY: an open list and its own heap.
     unsafe { list.EndQuery(&s.heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
     s.labels.push(label);
+    s.calls.push(1);
 }
 
 /// `list` is about to close: its last stamp, and the resolve of them all.
@@ -369,7 +396,8 @@ pub(crate) fn title(kind: &str, pipeline: &str) -> Label {
 
 /// Logs the sums per frame since the last line, `frames` frames.
 pub(crate) fn log(frames: f64, frame_ms: f64) {
-    if !on() {
+    crate::gpucost_pass::log(frequency());
+    if level() == 0 {
         return;
     }
     let frames = frames.max(1.0);

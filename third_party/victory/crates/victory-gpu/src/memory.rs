@@ -60,6 +60,12 @@ use crate::descriptor::host::HostHeap;
 use crate::host::{HostList, host};
 use crate::shadow::Shadow;
 
+#[path = "memory_dir.rs"]
+mod dir;
+#[cfg(all(test, windows))]
+#[path = "memory_dir_tests.rs"]
+mod dir_tests;
+
 /// Copies that can be numbered without `VICTORY_HEAP_BUFFER_ADDRESS=1` (the
 /// run of heap slots is one longer).
 const COPIES: u32 = 1023;
@@ -124,8 +130,9 @@ impl ListReady {
 }
 
 struct Memory {
+    /// The directory (`VICTORY_MEMORY_DIR_VRAM`: [`dir`]).
+    directory: dir::Directory,
     /// Buffer, its mapping, its GPU address.
-    directory: (ID3D12Resource, *mut u32, u64),
     faults: (ID3D12Resource, *mut u32, u64),
     /// Copy `n` is `copies[n - 1]`.
     copies: Vec<Arc<Shadow>>,
@@ -188,9 +195,9 @@ impl Memory {
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };
             Some((buffer, data.cast::<u32>(), gpu))
         };
-        let directory = make(u64::from(MEMORY_PAGES) * 2, "directory")?;
+        let directory = dir::Directory::new(host, u64::from(MEMORY_PAGES) * 2, dir::on())?;
         let faults = make(u64::from(MEMORY_FAULTS), "faults")?;
-        DIR_GPU.store(directory.2, Ordering::Release);
+        DIR_GPU.store(directory.gpu, Ordering::Release);
         FAULTS_GPU.store(faults.2, Ordering::Release);
         tracing::info!(
             cap = max_copies(),
@@ -222,8 +229,7 @@ impl Memory {
         if page >= u64::from(MEMORY_PAGES) - 1 {
             return None;
         }
-        // SAFETY: inside the directory's mapping.
-        let n = unsafe { self.directory.1.add(page as usize * 2).read() };
+        let n = self.directory.get(page as usize * 2);
         (n != 0).then(|| n as usize - 1)
     }
 
@@ -295,14 +301,9 @@ impl Memory {
         // structure is more than 64 KiB.
         let mut at = s.next_multiple_of(PAGE);
         while at + PAGE <= s + l && at / PAGE < u64::from(MEMORY_PAGES) - 1 {
-            // SAFETY: inside the directory's mapping.
-            let other = unsafe { self.directory.1.add((at / PAGE) as usize * 2) };
-            // SAFETY: as above; the offset first, as below.
-            unsafe {
-                if other.read() == 0 {
-                    other.add(1).write_volatile((at - s) as u32);
-                    other.write_volatile(num);
-                }
+            let other = (at / PAGE) as usize * 2;
+            if self.directory.get(other) == 0 {
+                self.directory.fill(other, (at - s) as u32, num);
             }
             at += PAGE;
         }
@@ -318,10 +319,8 @@ impl Memory {
         if page >= u64::from(MEMORY_PAGES) - 1 {
             return;
         }
-        // SAFETY: inside the directory's mapping.
-        let entry = unsafe { self.directory.1.add(page as usize * 2) };
-        // SAFETY: as above.
-        if unsafe { entry.read() } != 0 {
+        let entry = page as usize * 2;
+        if self.directory.get(entry) != 0 {
             return;
         }
         let start = page * PAGE;
@@ -359,11 +358,7 @@ impl Memory {
         };
         let offset = shadow.offset_in(start).unwrap_or(0);
         // The offset first: a shader that sees the number sees it too.
-        // SAFETY: inside the directory's mapping.
-        unsafe {
-            entry.add(1).write_volatile(offset as u32);
-            entry.write_volatile(n as u32 + 1);
-        }
+        self.directory.fill(entry, offset as u32, n as u32 + 1);
     }
 
     /// The pages shaders found empty since the last frame.
@@ -651,7 +646,7 @@ pub(crate) fn ready_buffers(list: &HostList, heap: &HostHeap) -> Option<Ready> {
     let prev_seen = list.memory_ready.seen.load(Ordering::Relaxed) as usize;
     m.refresh_for_list(list, frame, first_read, prev_seen);
     if first_read {
-        list.keep(&m.directory.0);
+        list.keep(&m.directory.buffer);
         list.keep(&m.faults.0);
     }
     let cur_gen = GEN.load(Ordering::Acquire);
@@ -663,7 +658,7 @@ pub(crate) fn ready_buffers(list: &HostList, heap: &HostHeap) -> Option<Ready> {
     list.memory_ready.frame.store(frame, Ordering::Relaxed);
     list.memory_ready.epoch.store(cur_gen, Ordering::Release);
     Some(Ready {
-        directory: m.directory.2,
+        directory: m.directory.gpu,
         faults: m.faults.2,
         base,
     })
@@ -756,7 +751,7 @@ pub(crate) fn ready(
         check(m, list, frame);
     }
     if first_read {
-        list.keep(&m.directory.0);
+        list.keep(&m.directory.buffer);
         list.keep(&m.faults.0);
     }
     let key = std::ptr::from_ref(heap) as usize;
@@ -770,7 +765,7 @@ pub(crate) fn ready(
         .epoch
         .store(GEN.load(Ordering::Acquire), Ordering::Release);
     Some(Ready {
-        directory: m.directory.2,
+        directory: m.directory.gpu,
         faults: m.faults.2,
         base,
     })

@@ -194,8 +194,12 @@ def test_loud_capture_holds_free_slots(tmp_path, monkeypatch):
     monkeypatch.setenv("ANYXBOXX_BUILD_SLOTS", "3")
     monkeypatch.setattr(dev.dev_throttle, "builds_idle", lambda: contextlib.nullcontext(0))
     monkeypatch.setattr(dev.dev_throttle, "builds_aside", lambda **_: contextlib.nullcontext(0))
+    suspended = []
+    monkeypatch.setattr(dev.dev_throttle, "builds_suspended", lambda **kw: suspended.append(kw) or contextlib.nullcontext(0))
     args = dev.build_parser().parse_args(["capture"])
     with dev._quiet(args, "capture"):
+        # A loud run suspends the worktree test programs (not the builds), as a quiet one does.
+        assert suspended == [{"builds": False, "state_file": tmp_path / dev_throttle.SUSPENDED_STATE}]
         with dev_throttle.build_slot(tmp_path, "writer", timeout_s=0.3):
             with pytest.raises(TimeoutError):
                 with dev_throttle.build_slot(tmp_path, "writer2", timeout_s=0.3):

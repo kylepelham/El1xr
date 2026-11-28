@@ -138,6 +138,57 @@ pub(crate) fn alloc(n: u64) -> Option<Chunk> {
     Some(Chunk { slab, offset: 0 })
 }
 
+impl Pool {
+    /// Drops idle slabs (`live == 0`) beyond `keep_slabs` and returns them so the caller drops
+    /// their D3D12 resources outside `POOL`. Active slabs (`live > 0`) are never touched.
+    fn take_idle_slabs(&mut self, keep_slabs: usize) -> Vec<Arc<Slab>> {
+        let mut kept_idle = 0usize;
+        let mut dropped = Vec::new();
+        let mut next = Vec::with_capacity(self.slabs.len());
+        let mut new_cur = 0usize;
+        let mut cur_kept = false;
+        for (i, slab) in self.slabs.drain(..).enumerate() {
+            let idle = slab.live.load(Ordering::Acquire) == 0;
+            if idle && kept_idle >= keep_slabs {
+                dropped.push(slab);
+            } else {
+                if idle {
+                    kept_idle += 1;
+                }
+                if i == self.cur {
+                    new_cur = next.len();
+                    cur_kept = true;
+                }
+                next.push(slab);
+            }
+        }
+        self.slabs = next;
+        if cur_kept {
+            self.cur = new_cur;
+        } else {
+            self.cur = 0;
+            self.at = 0;
+        }
+        dropped
+    }
+}
+
+/// Drops idle pooled slabs beyond `keep_slabs`, returning `(slabs_dropped, bytes_dropped)`.
+pub(crate) fn trim_idle(keep_slabs: usize) -> (u64, u64) {
+    let dropped = POOL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take_idle_slabs(keep_slabs);
+    if dropped.is_empty() {
+        return (0, 0);
+    }
+    let count = dropped.len() as u64;
+    let bytes: u64 = dropped.iter().map(|s| s.size).sum();
+    POOLED.fetch_sub(bytes, Ordering::Relaxed);
+    drop(dropped);
+    (count, bytes)
+}
+
 /// For the ram line: pool bytes now, peak, overflow slabs alive (bytes), overflow allocations so far.
 pub(crate) fn stats() -> [u64; 4] {
     [
@@ -146,4 +197,51 @@ pub(crate) fn stats() -> [u64; 4] {
         OVERFLOW_LIVE.load(Ordering::Relaxed),
         OVERFLOWS.load(Ordering::Relaxed),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn take_idle_slabs_keeps_active_and_requested_idle_slabs() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let make_small = |live: u64| {
+            let (buffer, base) = host.upload_buffer(64 << 10).expect("small upload buffer");
+            Arc::new(Slab {
+                buffer,
+                base,
+                size: 64 << 10,
+                live: AtomicU64::new(live),
+                overflow: false,
+            })
+        };
+        // 5 slabs: idle, active, idle, idle, active
+        let mut pool = Pool {
+            slabs: vec![
+                make_small(0),
+                make_small(2),
+                make_small(0),
+                make_small(0),
+                make_small(1),
+            ],
+            cur: 4,
+            at: 4096,
+        };
+        let dropped = pool.take_idle_slabs(1);
+        assert_eq!(dropped.len(), 2, "two excess idle slabs dropped");
+        assert_eq!(pool.slabs.len(), 3, "1 idle + 2 active slabs remain");
+        assert_eq!(pool.slabs.iter().filter(|s| s.live.load(Ordering::Relaxed) > 0).count(), 2);
+        assert_eq!(pool.cur, 2, "cur remapped to the same active slab");
+        assert_eq!(pool.at, 4096, "offset preserved on kept cur slab");
+        // If cur itself was an excess idle slab, cur/at reset cleanly.
+        pool.slabs[2].live.store(0, Ordering::Relaxed);
+        let dropped2 = pool.take_idle_slabs(0);
+        assert_eq!(dropped2.len(), 2);
+        assert_eq!(pool.slabs.len(), 1);
+        assert_eq!(pool.cur, 0);
+        assert_eq!(pool.at, 0);
+    }
 }
