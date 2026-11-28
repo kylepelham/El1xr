@@ -75,6 +75,24 @@ def test_a_crashed_binary_counts_as_a_failure(tmp_path):
     assert not step.ok and step.failed == 1
 
 
+def test_a_step_times_out_on_running_seconds_only_not_while_a_quiet_run_suspends_it():
+    sleeper = [sys.executable, "-c", "import time; time.sleep(30)"]
+    proc = subprocess.Popen(sleeper, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    polls = []
+
+    def held(pid):
+        polls.append(pid)
+        return len(polls) <= 3  # suspended for the first three polls
+    _, timed_out = dev_gate.wait_running(proc, timeout_s=0.2, poll_s=0.1, is_suspended=held)
+    assert timed_out and len(polls) == 5, "3 suspended polls did not count, then 2 running ones"
+    quick = subprocess.Popen(
+        [sys.executable, "-c", "print('done')"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )
+    out, timed_out = dev_gate.wait_running(quick, timeout_s=30, poll_s=0.1, is_suspended=lambda _: False)
+    assert (out.strip(), timed_out) == ("done", False)
+    assert dev_gate.suspended(2**31 - 1) is False, "no such process"
+
+
 def test_unsharded_binaries_run_on_the_default_and_pytest_on_xdist_workers(tmp_path, monkeypatch):
     monkeypatch.setattr(dev_gate, "pytest_command", lambda python: [python, "-m", "pytest", "-q", "-n", "4"])
     build = dev_gate.Build(True, 1.0, [("victory_formats", "f.exe")])

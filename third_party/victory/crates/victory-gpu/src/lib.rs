@@ -92,6 +92,8 @@ mod bake_spread;
 #[cfg(windows)]
 mod bake_world_own;
 #[cfg(windows)]
+mod boot_cpu;
+#[cfg(windows)]
 mod bind_hash;
 #[cfg(windows)]
 mod root_memo;
@@ -134,6 +136,7 @@ pub mod fence;
 #[cfg(windows)]
 mod flight_settle;
 pub mod frame;
+mod frame_times;
 pub mod frametime;
 pub mod hitch;
 pub mod host_facts;
