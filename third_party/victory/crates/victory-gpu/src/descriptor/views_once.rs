@@ -63,7 +63,7 @@ impl TableViews {
 /// lock taken at most once for them all.
 pub(crate) fn views_at(table: u64, n: u32, out: &mut Vec<Option<View>>) {
     out.clear();
-    let mut held: Option<std::sync::RwLockReadGuard<'static, Views>> = None;
+    let mut held: Option<crate::brlock::ReadGuard<'static, Views>> = None;
     for k in 0..u64::from(n) {
         let handle = table + k * 32;
         // SAFETY: a descriptor slot of the table, in title memory (as `view` reads it).

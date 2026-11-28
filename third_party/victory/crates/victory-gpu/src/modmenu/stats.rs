@@ -9,7 +9,7 @@
 //! health setters found offline skip peds, so the ped setter, armour and wanted are found by the pair finder: each candidate setter
 //! is called with [`VALUE`] and the getters that read it back afterwards name the pair.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed};
 
 use super::candidates;
 use super::queue::{Call, Queue};
@@ -53,6 +53,15 @@ static WANTED_SET: Found = Found::new();
 static WANTED_GET: AtomicU64 = AtomicU64::new(0);
 static GOD: AtomicBool = AtomicBool::new(false);
 static NEVER_WANTED: AtomicBool = AtomicBool::new(false);
+/// The wanted level Freeze wanted keeps (`-1`: off) and the one Wanted level set last.
+static WANTED_HOLD: AtomicI64 = AtomicI64::new(-1);
+static WANTED_LAST: AtomicI64 = AtomicI64::new(-1);
+
+/// The wanted levels the rows take.
+pub const WANTED_LEVELS: &[&str] = &["0", "1", "2", "3", "4", "5"];
+pub const WANTED_HOLDS: &[&str] = &["off", "0", "1", "2", "3", "4", "5"];
+/// What the wanted read shows before Find stats named the getter.
+pub const NOT_FOUND: u64 = u64::MAX;
 
 /// The found setters for the settings file ([`super::found`]): (hash, slots, float) and, for
 /// armour and wanted, the getter that read them back.
@@ -319,6 +328,67 @@ pub fn clear_wanted_script(call: &mut Native, _: &[u64]) -> Option<[u64; 4]> {
     }
 }
 
+/// Script: wanted level `args[0]` through the found setter, then its getter.
+pub fn set_wanted_script(call: &mut Native, args: &[u64]) -> Option<[u64; 4]> {
+    let (hash, slots, float) = WANTED_SET.get()?;
+    let level = *args.first()? as i32;
+    call(hash, &setter_args(&[0], level, slots, float))?;
+    match WANTED_GET.load(Relaxed) {
+        0 => Some([level as u64, 0, 0, 0]),
+        g => call(g, &[0]),
+    }
+}
+
+/// Script: the wanted level through the getter Find stats paired with the setter.
+pub fn wanted_script(call: &mut Native, _: &[u64]) -> Option<[u64; 4]> {
+    match WANTED_GET.load(Relaxed) {
+        0 => Some([NOT_FOUND, 0, 0, 0]),
+        g => call(g, &[0]),
+    }
+}
+
+pub fn show_wanted([v, ..]: [u64; 4]) -> String {
+    match v {
+        NOT_FOUND => "not found yet: run Find stats".into(),
+        v => (v as u32 as i32).to_string(),
+    }
+}
+
+fn push_level(queue: &Queue, name: &'static str, level: i64) -> bool {
+    queue.push(Call {
+        name,
+        hash: super::model::NATIVE_PLAYER_PED_ID,
+        args: vec![level as u64],
+        script: Some(set_wanted_script),
+    })
+}
+
+pub fn wanted_level_set(v: &str) {
+    if let Ok(l) = v.parse::<i64>() {
+        WANTED_LAST.store(l, Relaxed);
+        push_level(&super::QUEUE, "wanted level", l);
+    }
+}
+
+pub fn wanted_level_get() -> String {
+    match (WANTED_SET.get(), WANTED_LAST.load(Relaxed)) {
+        (None, _) => "not found yet: run Find stats".into(),
+        (Some(_), l) if l >= 0 => l.to_string(),
+        (Some((h, _, _)), _) => format!("0-5 via {h:#018x}"),
+    }
+}
+
+pub fn wanted_hold_set(v: &str) {
+    WANTED_HOLD.store(v.parse().unwrap_or(-1), Relaxed);
+}
+
+pub fn wanted_hold_get() -> String {
+    match WANTED_HOLD.load(Relaxed) {
+        l if l >= 0 => l.to_string(),
+        _ => "off".into(),
+    }
+}
+
 fn push(queue: &Queue, name: &'static str, script: super::queue::Script) -> bool {
     queue.push(Call {
         name,
@@ -360,6 +430,10 @@ fn on_off(b: &AtomicBool) -> String {
 pub fn god_get() -> String {
     on_off(&GOD)
 }
+/// Whether God mode is on (the invincible flag's hold reads it too, [`super::god::hold`]).
+pub fn god_on() -> bool {
+    GOD.load(Relaxed)
+}
 pub fn god_set(v: &str) {
     GOD.store(v == "on", Relaxed);
 }
@@ -374,7 +448,7 @@ pub fn never_wanted_set(v: &str) {
 pub const HOLD_EVERY: usize = 10;
 
 /// The holds, on the game thread every [`HOLD_EVERY`] ticks: god mode refills health when it is
-/// below the maximum, never wanted sets the wanted level to 0.
+/// below the maximum, never wanted sets the wanted level to 0, Freeze wanted sets its level.
 pub fn hold(tick: usize, queue: &Queue) {
     if tick % HOLD_EVERY != 0 {
         return;
@@ -384,6 +458,10 @@ pub fn hold(tick: usize, queue: &Queue) {
     }
     if NEVER_WANTED.load(Relaxed) && WANTED_SET.get().is_some() {
         push(queue, "never wanted", clear_wanted_script);
+    } else if let l @ 0.. = WANTED_HOLD.load(Relaxed)
+        && WANTED_SET.get().is_some()
+    {
+        push_level(queue, "freeze wanted", l);
     }
 }
 
@@ -471,7 +549,49 @@ mod tests {
             names.push(c.name);
             None
         });
+        names.retain(|n| *n != "freeze wanted");
         assert_eq!(names, vec!["god"], "every HOLD_EVERY ticks");
+    }
+
+    #[test]
+    fn wanted_level_rows_set_through_the_found_setter_and_read_its_getter() {
+        /// The wanted manager: setter 0x99f1dcca3222b48b (player, level, key) and its getter (the
+        /// values the settings file test takes too: the setters are process-wide).
+        struct Wanted(i32);
+        impl Wanted {
+            fn call(&mut self, h: u64, a: &[u64]) -> Option<[u64; 4]> {
+                match h {
+                    0x99f1_dcca_3222_b48b => {
+                        assert_eq!((a[0], a.len()), (0, 3));
+                        self.0 = a[1] as u32 as i32;
+                        Some([0; 4])
+                    }
+                    NATIVE_WANTED_BY_KEY => Some([self.0 as u32 as u64, 0, 0, 0]),
+                    _ => None,
+                }
+            }
+        }
+        let mut w = Wanted(3);
+        set_wanted_found(0x99f1_dcca_3222_b48b, 3, false, NATIVE_WANTED_BY_KEY);
+        assert_eq!(set_wanted_script(&mut |h, a| w.call(h, a), &[5]), Some([5, 0, 0, 0]));
+        assert_eq!(show_wanted(wanted_script(&mut |h, a| w.call(h, a), &[]).unwrap()), "5");
+        assert_eq!(show_wanted([NOT_FOUND, 0, 0, 0]), "not found yet: run Find stats");
+        let q = Queue::default();
+        wanted_hold_set("4");
+        assert_eq!(wanted_hold_get(), "4");
+        hold(HOLD_EVERY * 3, &q);
+        wanted_hold_set("off");
+        assert_eq!(wanted_hold_get(), "off");
+        let mut runs = Vec::new();
+        q.drain(|c| {
+            runs.push(c.name);
+            (c.script.unwrap())(&mut |h, a| w.call(h, a), &c.args)
+        });
+        runs.retain(|n| *n != "god", );
+        assert_eq!(runs, vec!["freeze wanted"], "god mode's refill may run beside it");
+        assert_eq!(w.0, 4);
+        wanted_level_set("2");
+        assert_eq!(wanted_level_get(), "2", "a level the row steps from");
     }
 
     #[test]

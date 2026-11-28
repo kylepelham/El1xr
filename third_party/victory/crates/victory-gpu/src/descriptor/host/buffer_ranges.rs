@@ -206,11 +206,37 @@ pub(super) fn write_shadow(
 }
 
 /// Ensures title slot `index`'s entry and host copy are populated before a draw reads it
-/// (used for table constant buffers lowered to read by title address).
-pub(crate) fn ensure_slot(host: &super::HostHeap, index: u32, view: Option<&View>) {
+/// (used for table constant buffers and table buffer SRVs lowered to read by title address).
+/// For buffer SRVs, resolves the exact `buffer_copy` shadow used by UAV/descriptor paths and
+/// refreshes its range on `list` so mid-frame CPU writes are never stale.
+pub(crate) fn ensure_slot(
+    list: &crate::host::HostList,
+    host: &super::HostHeap,
+    index: u32,
+    view: Option<&View>,
+) {
     let Some(table) = host.buffer_ranges() else {
         return;
     };
+    if let Some(v) = view
+        && !matches!(v, View::Constant(..))
+        && let Some((shadow, at, len)) = super::buffer_copy(v)
+    {
+        #[cfg(feature = "diagnostics")]
+        crate::trace_va::view(false, at, len);
+        crate::bake_watch::view(at, len, false);
+        shadow.refresh(list, at, len);
+        if let Some(off) = shadow.offset_in(at)
+            && shadow.left(at) >= len
+            && off.checked_add(len).is_some_and(|e| e <= u64::from(u32::MAX))
+            && let Some(copy_num) = crate::memory::register_shadow(&shadow, false)
+        {
+            let stride = super::view_stride(v).unwrap_or(0);
+            crate::memory::note_buffer_range_result(true);
+            put(table, index, direct_entry(copy_num, off as u32, len, stride));
+            return;
+        }
+    }
     put(table, index, entry_for(view, true));
 }
 
