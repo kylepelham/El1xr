@@ -59,12 +59,12 @@ fn resident(ranges: &[(usize, usize)]) -> (u64, u64) {
 }
 
 /// A committed private or mapped region of the address space.
-struct Region {
-    base: usize,
-    len: usize,
-    alloc: usize,
-    mapped: bool,
-    protect: u32,
+pub(crate) struct Region {
+    pub(crate) base: usize,
+    pub(crate) len: usize,
+    pub(crate) alloc: usize,
+    pub(crate) mapped: bool,
+    pub(crate) protect: u32,
 }
 
 /// Committed private and mapped regions of the whole address space, by address.
@@ -252,6 +252,7 @@ fn sampler() {
                 mb(victory_core::heapcount::RUST_HEAP[0].load(Relaxed)),
                 mb(victory_core::heapcount::RUST_HEAP[1].load(Relaxed)),
             );
+            crate::commit_rest::log(&regions, c.PagefileUsage as u64, by_kind[3].0);
         });
     });
 }

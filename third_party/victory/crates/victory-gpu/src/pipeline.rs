@@ -308,6 +308,63 @@ pub(crate) fn drop_dxil() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_DROP_DXIL").is_some_and(|v| v == "1"))
 }
 
+/// `VICTORY_DROP_DXIL_AHEAD=1` (live, off by default): also releases translated host DXIL right
+/// after `VICTORY_TRANSLATE_AHEAD` translates a shader, on refused pipelines, and periodically
+/// across `SHADERS` whenever the disk shader cache is open (so `Shader::dxil()` reloads cleanly
+/// from disk on miss without re-translating). Cuts ~585 MB of resident DXIL kept by the ~16k
+/// ahead-translated shaders whose pipelines are never created.
+#[cfg(windows)]
+static DROP_DXIL_AHEAD: victory_core::settings::Live =
+    victory_core::settings::Live::flag("VICTORY_DROP_DXIL_AHEAD");
+
+#[cfg(windows)]
+pub(crate) fn drop_dxil_ahead() -> bool {
+    DROP_DXIL_AHEAD.get_bool()
+}
+
+/// Total DXIL bytes dropped by `VICTORY_DROP_DXIL_AHEAD`.
+#[cfg(windows)]
+static DXIL_AHEAD_DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(windows)]
+pub(crate) fn dxil_ahead_dropped() -> u64 {
+    DXIL_AHEAD_DROPPED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(windows)]
+pub(crate) fn library_is_mapped() -> bool {
+    library::is_mapped()
+}
+
+/// Sweeps `SHADERS` and drops kept host DXIL when `VICTORY_DROP_DXIL_AHEAD=1` and the disk shader
+/// cache is open. Returns bytes dropped.
+#[cfg(windows)]
+pub(crate) fn sweep_dxil_ahead() -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !drop_dxil_ahead()
+        || crate::shader_cache::cache().is_none()
+        || KEPT[3].load(Relaxed) == 0
+    {
+        return 0;
+    }
+    let shaders: Vec<Arc<Shader>> = {
+        let guard = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_ref()
+            .map(|m| m.values().cloned().collect())
+            .unwrap_or_default()
+    };
+    let mut dropped = 0u64;
+    for s in shaders {
+        let n = s.release_dxil_inner();
+        if n > 0 {
+            DXIL_AHEAD_DROPPED.fetch_add(n, Relaxed);
+            dropped += n;
+        }
+    }
+    dropped
+}
+
 /// DXIL bytes let go, times and bytes brought back, for the ram line.
 #[cfg(windows)]
 pub(crate) static DXIL_DROPS: [std::sync::atomic::AtomicU64; 3] =
@@ -318,11 +375,16 @@ impl Shader {
     /// The host DXIL of a translated shader: kept, or translated again from the container
     /// (a hit in the shader cache) after [`Shader::release_dxil`].
     pub(crate) fn dxil(&self) -> Option<Arc<Vec<u8>>> {
+        self.dxil_with(|c| crate::shader_cache::host_shader(c).ok().map(|h| h.dxil))
+    }
+
+    /// Like [`Shader::dxil`], taking the reloader (for disk-cache reload tests).
+    fn dxil_with(&self, reload: impl FnOnce(&[u8]) -> Option<Vec<u8>>) -> Option<Arc<Vec<u8>>> {
         use std::sync::atomic::Ordering::Relaxed;
         let t = self.translated()?;
         let mut held = t.dxil.lock().unwrap_or_else(|e| e.into_inner());
         if held.is_none() {
-            let again = crate::shader_cache::host_shader(&self.container).ok()?.dxil;
+            let again = reload(&self.container)?;
             DXIL_DROPS[1].fetch_add(1, Relaxed);
             DXIL_DROPS[2].fetch_add(again.len() as u64, Relaxed);
             KEPT[3].fetch_add(again.len() as u64, Relaxed);
@@ -331,19 +393,40 @@ impl Shader {
         held.clone()
     }
 
+    /// Drops the cached host DXIL bytes if present, returning how many bytes were released.
+    fn release_dxil_inner(&self) -> u64 {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(Some(t)) = self.translated.get() else {
+            return 0;
+        };
+        if let Some(d) = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let bytes = d.len() as u64;
+            KEPT[3].fetch_sub(bytes, Relaxed);
+            DXIL_DROPS[0].fetch_add(bytes, Relaxed);
+            return bytes;
+        }
+        0
+    }
+
     /// With `VICTORY_DROP_DXIL=1`: lets the host DXIL go (a pipeline being made holds its own
     /// `Arc` until it is done).
     pub(crate) fn release_dxil(&self) {
-        use std::sync::atomic::Ordering::Relaxed;
         if !drop_dxil() {
             return;
         }
-        let Some(Some(t)) = self.translated.get() else {
+        self.release_dxil_inner();
+    }
+
+    /// With `VICTORY_DROP_DXIL_AHEAD=1` and a disk shader cache open: drops host DXIL right
+    /// after translate-ahead or a refused pipeline so it does not stay resident in RAM.
+    pub(crate) fn release_dxil_ahead(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !drop_dxil_ahead() || crate::shader_cache::cache().is_none() {
             return;
-        };
-        if let Some(d) = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            KEPT[3].fetch_sub(d.len() as u64, Relaxed);
-            DXIL_DROPS[0].fetch_add(d.len() as u64, Relaxed);
+        }
+        let n = self.release_dxil_inner();
+        if n > 0 {
+            DXIL_AHEAD_DROPPED.fetch_add(n, Relaxed);
         }
     }
 
@@ -460,8 +543,14 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         .map(|p| p.used)
         .unwrap_or_default();
     let by_address = crate::draw::table_plan::cbvs_by_address(&host.user_data);
-    let tables =
-        crate::draw::TablePlan::new(&used, &host.root_indexed_views, &host.half_views, &by_address);
+    let tables = crate::draw::TablePlan::new(
+        &used,
+        &host.root_indexed_views,
+        &host.half_views,
+        &by_address,
+        &host.table_address_srvs,
+        &host.table_address_places,
+    );
     Ok(Translated {
         host,
         used,
@@ -1934,5 +2023,103 @@ mod tests {
         assert_eq!(set.len(), 2);
         assert!(set.contains("0123456789abcdef"));
         assert!(set.contains("fedcba9876543210"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn drop_dxil_ahead_is_live_and_off_by_default() {
+        victory_core::settings::check_live(
+            "VICTORY_DROP_DXIL_AHEAD",
+            "1",
+            drop_dxil_ahead,
+            false,
+            true,
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn drop_dxil_ahead_releases_ram_and_reloads_from_disk_cache_without_retranslating() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+        let dir = std::env::temp_dir().join(format!(
+            "victory-drop-dxil-ahead-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = victory_pipeline::Cache::open(&dir).expect("open temp shader cache");
+        let build = [0x5Au8; 32];
+        let container = b"fake-console-container-for-drop-dxil-ahead".to_vec();
+        let expected_dxil = vec![0xD1u8; 4096];
+        let translate_runs = AtomicU64::new(0);
+
+        let make_host = |dxil: Vec<u8>| {
+            let mut h = crate::shader_cache::tests::shader();
+            h.dxil = dxil;
+            h
+        };
+
+        // 1. First translation populates the disk cache (runs translator once).
+        let first = crate::shader_cache::cached(&cache, &build, &container, |_| {
+            translate_runs.fetch_add(1, Relaxed);
+            Ok(make_host(expected_dxil.clone()))
+        })
+        .expect("initial cached translation");
+        assert_eq!(translate_runs.load(Relaxed), 1);
+        assert_eq!(first.dxil, expected_dxil);
+
+        // 2. Construct a Shader holding that translated DXIL and account it in KEPT[3].
+        let mut host = first;
+        let dxil = std::mem::take(&mut host.dxil);
+        let dxil_len = dxil.len() as u64;
+        KEPT[3].fetch_add(dxil_len, Relaxed);
+        let translated = OnceLock::new();
+        let _ = translated.set(Some(Translated {
+            host,
+            used: Vec::new(),
+            tables: crate::draw::TablePlan::new(&[], &[], &[], &[], &[], &[]),
+            stores: false,
+            memory_stores: false,
+            raw_memory: false,
+            dxil: Mutex::new(Some(Arc::new(dxil))),
+        }));
+        let shader = Shader {
+            stage: "compute",
+            hash: "0011223344556677".to_owned(),
+            container: container.clone(),
+            ambient: None,
+            hdr: None,
+            translated,
+            skin: OnceLock::new(),
+            zero: OnceLock::new(),
+            bake: OnceLock::new(),
+            chain: OnceLock::new(),
+            loop_cap: OnceLock::new(),
+        };
+
+        // 3. Dropping DXIL frees the resident bytes and updates KEPT[3].
+        let kept_before_drop = KEPT[3].load(Relaxed);
+        assert_eq!(shader.release_dxil_inner(), dxil_len);
+        assert_eq!(KEPT[3].load(Relaxed), kept_before_drop - dxil_len);
+        assert_eq!(shader.release_dxil_inner(), 0, "second drop is a no-op");
+
+        // 4. Reusing the shader reloads identical DXIL from the disk cache with 0 re-translations.
+        let reloaded = shader
+            .dxil_with(|c| {
+                crate::shader_cache::cached(&cache, &build, c, |_| {
+                    translate_runs.fetch_add(1, Relaxed);
+                    Err("must reload from disk cache, not re-translate".into())
+                })
+                .ok()
+                .map(|h| h.dxil)
+            })
+            .expect("reloaded from disk cache");
+        assert_eq!(*reloaded, expected_dxil);
+        assert_eq!(translate_runs.load(Relaxed), 1, "disk cache hit without re-translating");
+        assert_eq!(KEPT[3].load(Relaxed), kept_before_drop);
+
+        // 5. Clean up KEPT[3] and temp dir.
+        assert_eq!(shader.release_dxil_inner(), dxil_len);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

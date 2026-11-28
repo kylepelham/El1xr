@@ -175,6 +175,8 @@ fn masks_read_as_numbers_where_not_every_lane_runs_on_the_card() {
             root_uavs: out.root_uavs,
             root_indexed_views: res.root_indexed_views.clone(),
             half_views: out.half_views,
+            table_address_srvs: out.table_address_srvs,
+            table_address_places: out.table_address_places,
         })
     };
     let off = lower();

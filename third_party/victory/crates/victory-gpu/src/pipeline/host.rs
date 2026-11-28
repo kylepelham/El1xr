@@ -405,6 +405,9 @@ impl HostPipeline {
             // `VICTORY_DROP_DXIL=1`: the code was read to make the pipeline and is not needed again.
             shaders.iter().for_each(|s| s.release_dxil());
         }
+        if super::drop_dxil_ahead() {
+            shaders.iter().for_each(|s| s.release_dxil_ahead());
+        }
         made
     }
 
