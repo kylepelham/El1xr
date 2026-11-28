@@ -782,6 +782,49 @@ mod tests {
         }
     }
 
+    /// The plain trainer (`VICTORY_MOD_MENU_PLAYER=1`): every tab at 1080p, 1440p and 4K, the
+    /// second row selected. With `VICTORY_MENU_PNG_DIR` set, PNGs there (`trainer_*`).
+    #[test]
+    fn plain_trainer_renders_every_tab_at_1080_1440_and_4k() {
+        use crate::modmenu::model::{OPTIONS, Trainer};
+        struct Off;
+        impl Drop for Off {
+            fn drop(&mut self) {
+                let _ = victory_core::settings::set("VICTORY_MOD_MENU_PLAYER", "");
+            }
+        }
+        let _lock = super::super::model::registry_lock();
+        hook_display();
+        let _off = Off;
+        victory_core::settings::set("VICTORY_MOD_MENU_PLAYER", "1").unwrap();
+        let trainer = Trainer::new(OPTIONS, Box::leak(Box::default()));
+        let mut d = Driver::new(Box::new(super::super::trainer_view::Plain::new(Box::new(trainer))));
+        d.tick(0, &[Key::Hotkey], 0, 0);
+        d.tick(30, &[], 0, 0);
+        assert!(d.menu.open && d.menu.plain);
+        let tabs = d.menu.tabs(&*d.model);
+        assert_eq!(tabs.iter().map(|t| t.title()).collect::<Vec<_>>(), ["World", "Player", "Teleport", "Set up", "Status"]);
+        let mut first = None;
+        for (k, &tab) in tabs.iter().enumerate() {
+            d.menu.select_tab(&*d.model, tab);
+            d.menu.selected = 1;
+            for (w, h, tag) in [(1920, 1080, "1080"), (2560, 1440, "1440"), (3840, 2160, "4k")] {
+                let name = tab.title().to_ascii_lowercase().replace(' ', "_");
+                let bm = save(&format!("trainer_{}_{name}_{tag}.png", k + 1), &mut d, w, h);
+                let mid = (bm.h / 2 * bm.w + bm.w / 2) * 4 + 3;
+                assert!(bm.px[mid] > 240, "the panel is opaque");
+                if tag == "1080" {
+                    assert_eq!(*first.get_or_insert((bm.w, bm.h)), (bm.w, bm.h), "every tab the same size");
+                }
+            }
+        }
+        // Scrolled to the end of the longest tab.
+        d.menu.select_tab(&*d.model, tabs[1]);
+        d.menu.selected = d.menu.rows(&*d.model).len() - 1;
+        save("trainer_2_player_end_1080.png", &mut d, 1920, 1080);
+        assert!(d.menu.scroll > 0, "the long tab scrolls to its last row");
+    }
+
     /// Renders the filter bar (search, Changed only, Reset all confirm) and Display RT Native
     /// row at 1080p and 1440p and checks pixels land inside their bounds.
     #[test]

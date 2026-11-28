@@ -159,6 +159,8 @@ pub struct Menu {
     /// the Advanced entry opens the full menu (`advanced`), where Esc comes back.
     pub player: bool,
     pub advanced: bool,
+    /// The model draws plain (`VICTORY_MOD_MENU_PLAYER`), as last seen.
+    pub plain: bool,
 }
 
 /// The footer's hints: the menu's own hotkey and chord, for the device last used.
@@ -259,6 +261,7 @@ impl Default for Menu {
             hints: Hints::default(),
             player: false,
             advanced: false,
+            plain: false,
         }
     }
 }
@@ -595,7 +598,7 @@ impl Menu {
         true
     }
 
-    fn select_tab(&mut self, model: &dyn MenuModel, tab: Tab) {
+    pub(super) fn select_tab(&mut self, model: &dyn MenuModel, tab: Tab) {
         self.tab = tab;
         self.selected = first_selectable(&rows(model, tab, self.expert));
         self.scroll = 0;
