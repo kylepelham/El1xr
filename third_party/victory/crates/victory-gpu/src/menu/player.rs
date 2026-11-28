@@ -101,11 +101,37 @@ impl Item {
         }
     }
 
+    /// The row's one short sentence as it reads now: Upscaling's follows its choice, and
+    /// Resolution says when it applies with live resolution (`live`).
+    pub fn sentence_now(self, get: &dyn Fn(&str) -> Option<String>, live: bool) -> &'static str {
+        match self {
+            Item::Resolution if live => LIVE_RESOLUTION,
+            Item::Upscaling => {
+                let upscale = get("VICTORY_UPSCALE").unwrap_or_default().trim().to_ascii_lowercase();
+                match upscale.as_str() {
+                    "stretch" => UPSCALING[1],
+                    "dlss" => UPSCALING[2],
+                    _ => UPSCALING[0],
+                }
+            }
+            _ => self.sentence(),
+        }
+    }
+
+    /// Every sentence the row can show, for the fit and wording tests.
+    pub fn sentences(self) -> Vec<&'static str> {
+        match self {
+            Item::Resolution => vec![self.sentence(), LIVE_RESOLUTION],
+            Item::Upscaling => UPSCALING.to_vec(),
+            _ => vec![self.sentence()],
+        }
+    }
+
     /// The row's one short sentence.
     pub fn sentence(self) -> &'static str {
         match self {
             Item::Resolution => "The size of the picture. Native matches your monitor.",
-            Item::Upscaling => "Draws fewer pixels and fills in the rest, for a higher frame rate.",
+            Item::Upscaling => UPSCALING[2],
             Item::Quality => "Higher quality draws more pixels; lower runs faster.",
             Item::Sharpness => "How crisp DLSS makes edges and fine detail.",
             Item::Readout => "",
@@ -171,6 +197,30 @@ pub fn rows(tab: u8, get: &dyn Fn(&str) -> Option<String>) -> Vec<Item> {
     }
 }
 
+/// Upscaling's sentence for Off, Simple stretch and DLSS.
+const UPSCALING: [&str; 3] = [
+    "Draws every pixel: the sharpest picture, and the slowest.",
+    "Draws fewer pixels and just enlarges them: faster, but blurrier than DLSS.",
+    "Draws fewer pixels and rebuilds the fine detail, for a higher frame rate.",
+];
+
+/// Resolution's sentence with live resolution.
+const LIVE_RESOLUTION: &str = "Detail changes at once; the size on screen changes at the next start.";
+
+/// With live resolution (`VICTORY_LIVE_RESOLUTION=1` armed: Resolution's change applies now),
+/// the output the game started at, which stays until the next start.
+pub fn live_output(model: &dyn MenuModel, native: Option<(u32, u32)>) -> Option<(u32, u32)> {
+    (model.apply_of("VICTORY_RESOLUTION") == Apply::Live)
+        .then(|| super::display::render_info(|n| model.launched(n), || native).output)
+}
+
+/// The changes that wait for the next start: never one that applied now.
+pub fn waiting(model: &dyn MenuModel) -> Vec<&'static str> {
+    let mut v = model.pending_restart();
+    v.retain(|n| model.apply_of(n) != Apply::Live);
+    v
+}
+
 /// The first row that can be selected.
 pub fn first_selectable(rows: &[Item]) -> usize {
     rows.iter().position(|i| i.selectable()).unwrap_or(0)
@@ -202,7 +252,7 @@ fn choices(item: Item, native: Option<(u32, u32)>) -> Vec<(String, String)> {
             .collect(),
         Item::Upscaling => vec![
             pair("off", "Off"),
-            pair("stretch", "Basic"),
+            pair("stretch", "Simple stretch"),
             pair("dlss", "DLSS"),
         ],
         Item::Quality => render_plan::QUALITIES
@@ -373,8 +423,35 @@ pub fn step(
     }
 }
 
-/// What the picture renders at and is shown at, for the next start.
-pub fn readout(get: &dyn Fn(&str) -> Option<String>, native: Option<(u32, u32)>) -> String {
+/// What the picture renders at and is shown at: for the next start, or with live resolution
+/// (`live`: the output the game started at) what it renders now, and the size on screen after
+/// a restart when the chosen one differs.
+pub fn readout(
+    get: &dyn Fn(&str) -> Option<String>,
+    native: Option<(u32, u32)>,
+    live: Option<(u32, u32)>,
+) -> String {
+    if let Some(started) = live {
+        use victory_core::live_resolution::{Choice, render_for};
+        let resolution = render_plan::chosen_resolution(|n| get(n)).map(|(r, _)| r);
+        let choice = Choice::from_values(
+            resolution.as_deref(),
+            get("VICTORY_UPSCALE").as_deref(),
+            get("VICTORY_UPSCALE_QUALITY").as_deref(),
+            started,
+            || native,
+        );
+        let render = render_for(started, &choice);
+        let now = if render == started {
+            format!("Renders and shows at {}", size_text(started))
+        } else {
+            format!("Renders at {}, shown at {}", size_text(render), size_text(started))
+        };
+        return match choice.target {
+            t if t == started => now,
+            t => format!("{now}; {} after a restart", size_text(t)),
+        };
+    }
     let info = super::display::render_info(|n| get(n), || native);
     match info.render {
         Some(r) if r == info.output => format!("Renders and shows at {}", size_text(info.output)),
@@ -486,6 +563,45 @@ pub fn waits(model: &dyn MenuModel, item: Item) -> bool {
         .any(|n| model.apply_of(n) != Apply::Live)
 }
 
+/// The registry as a run with live resolution armed, started at 2560x1440: Resolution,
+/// Upscaling and Quality apply now (as their hooks make them in the game).
+#[cfg(test)]
+pub(crate) struct LiveModel(pub super::model::Registry);
+
+#[cfg(test)]
+impl MenuModel for LiveModel {
+    fn infos(&self) -> &[super::model::Info] {
+        self.0.infos()
+    }
+    fn get(&self, name: &str) -> Option<String> {
+        self.0.get(name)
+    }
+    fn launched(&self, name: &str) -> Option<String> {
+        match name {
+            "VICTORY_RESOLUTION" => Some("2560x1440".into()),
+            _ => self.0.launched(name),
+        }
+    }
+    fn apply_of(&self, name: &str) -> Apply {
+        match name {
+            "VICTORY_RESOLUTION" | "VICTORY_UPSCALE" | "VICTORY_UPSCALE_QUALITY" => Apply::Live,
+            _ => self.0.apply_of(name),
+        }
+    }
+    fn set(&mut self, name: &str, value: &str) -> Result<super::model::Applied, super::model::SetError> {
+        self.0.set(name, value)
+    }
+    fn pending_restart(&self) -> Vec<&'static str> {
+        self.0.pending_restart()
+    }
+    fn save(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn supports_player(&self) -> bool {
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -542,7 +658,7 @@ mod tests {
     fn rows_are_plain_language() {
         assert_eq!(TITLES.len(), 4);
         for item in ALL {
-            for text in [item.label(), item.sentence()] {
+            for text in std::iter::once(item.label()).chain(item.sentences()) {
                 assert!(!text.contains("VICTORY_") && !text.contains('_'), "{text}");
                 for tag in [
                     "LIVE",
@@ -555,12 +671,9 @@ mod tests {
                     assert!(!text.contains(tag), "{text}");
                 }
             }
-            assert!(
-                item.sentence().len() <= 74,
-                "{:?}: {}",
-                item,
-                item.sentence()
-            );
+            for text in item.sentences() {
+                assert!(text.len() <= 76, "{item:?}: {text}");
+            }
             assert!(item.label().len() <= 52, "{item:?}");
         }
     }
@@ -612,7 +725,7 @@ mod tests {
             value_text(Item::Resolution, &auto, monitor),
             "Native (2560 x 1440)"
         );
-        assert_eq!(readout(&auto, monitor), "Renders and shows at 2560 x 1440");
+        assert_eq!(readout(&auto, monitor, None), "Renders and shows at 2560 x 1440");
         let title = with(&[]);
         assert_eq!(value_text(Item::Resolution, &title, monitor), "3840 x 2160");
         let saved = with(&[
@@ -625,7 +738,7 @@ mod tests {
         assert_eq!(value_text(Item::Quality, &saved, monitor), "Quality");
         assert_eq!(value_text(Item::Sharpness, &saved, monitor), "Off");
         assert_eq!(
-            readout(&saved, monitor),
+            readout(&saved, monitor, None),
             "Renders at 2560 x 1440, shown at 3840 x 2160"
         );
         let native = with(&[
@@ -633,7 +746,7 @@ mod tests {
             ("VICTORY_UPSCALE", "dlss"),
         ]);
         assert_eq!(
-            readout(&native, monitor),
+            readout(&native, monitor, None),
             "Renders at 1706 x 960, shown at 2560 x 1440"
         );
         assert_eq!(value_text(Item::Overlay, &title, monitor), "FPS");
@@ -741,6 +854,83 @@ mod tests {
         );
         for item in [Item::Readout, Item::Warning, Item::OpenAdvanced] {
             assert!(step(item, &title, 1).is_empty() && step(item, &title, -1).is_empty());
+        }
+    }
+
+    /// "Simple stretch" is what the stretch is; each Upscaling choice has its own sentence.
+    #[test]
+    fn upscaling_choices_say_what_they_are() {
+        assert_eq!(all_values(Item::Upscaling, None), ["Off", "Simple stretch", "DLSS"]);
+        let of = |v: &'static str| Item::Upscaling.sentence_now(&with(&[("VICTORY_UPSCALE", v)]), false);
+        assert!(of("off").starts_with("Draws every pixel"));
+        assert!(of("stretch").contains("blurrier than DLSS"));
+        assert!(of("dlss").contains("rebuilds the fine detail"));
+        assert_eq!(Item::Upscaling.sentence_now(&with(&[]), false), of("off"));
+        assert_eq!(Item::Resolution.sentence_now(&with(&[]), false), Item::Resolution.sentence());
+        assert!(Item::Resolution.sentence_now(&with(&[]), true).contains("changes at the next start"));
+    }
+
+    /// Live resolution, started at 2560x1440: the readout is what renders now inside the started
+    /// output, plus the size on screen after a restart when the chosen one differs.
+    #[test]
+    fn the_live_readout_is_what_renders_now() {
+        let monitor = Some((2560, 1440));
+        let started = Some((2560, 1440));
+        let native = with(&[("VICTORY_NATIVE_DEFAULT", "1"), ("VICTORY_UPSCALE", "dlss")]);
+        assert_eq!(readout(&native, monitor, started), "Renders at 1706 x 960, shown at 2560 x 1440");
+        let perf = with(&[
+            ("VICTORY_NATIVE_DEFAULT", "1"),
+            ("VICTORY_UPSCALE", "dlss"),
+            ("VICTORY_UPSCALE_QUALITY", "performance"),
+        ]);
+        assert_eq!(readout(&perf, monitor, started), "Renders at 1280 x 720, shown at 2560 x 1440");
+        let off = with(&[("VICTORY_NATIVE_DEFAULT", "1")]);
+        assert_eq!(readout(&off, monitor, started), "Renders and shows at 2560 x 1440");
+        let four_k = with(&[("VICTORY_RESOLUTION", "3840x2160"), ("VICTORY_UPSCALE", "dlss")]);
+        assert_eq!(
+            readout(&four_k, monitor, started),
+            "Renders at 1706 x 960, shown at 2560 x 1440; 3840 x 2160 after a restart"
+        );
+        let small = with(&[("VICTORY_RESOLUTION", "1920x1080"), ("VICTORY_UPSCALE", "stretch")]);
+        assert_eq!(
+            readout(&small, monitor, started),
+            "Renders at 1280 x 720, shown at 2560 x 1440; 1920 x 1080 after a restart"
+        );
+        // Without live resolution: the next start's plan, as before.
+        assert_eq!(readout(&four_k, monitor, None), "Renders at 2560 x 1440, shown at 3840 x 2160");
+    }
+
+    /// With live resolution a quality change updates the readout at once and never waits for
+    /// a restart; without it the same change does.
+    #[test]
+    fn live_resolution_changes_apply_now_and_never_wait() {
+        use super::super::model::{Registry, registry_lock};
+        let _lock = registry_lock();
+        let mut model = LiveModel(Registry::default());
+        let monitor = Some((2560, 1440));
+        let live = live_output(&model, monitor);
+        assert_eq!(live, Some((2560, 1440)));
+        assert_eq!(live_output(&model.0, monitor), None, "no hooks: not live");
+        model.set("VICTORY_UPSCALE", "dlss").unwrap();
+        model.set("VICTORY_RESOLUTION", "3840x2160").unwrap();
+        let now = |m: &LiveModel| readout(&|n| m.get(n), monitor, live_output(m, monitor));
+        let before = now(&model);
+        assert_eq!(before, "Renders at 1706 x 960, shown at 2560 x 1440; 3840 x 2160 after a restart");
+        assert_eq!(apply(&mut model, Item::Quality, 1), Some(None));
+        assert_eq!(model.get("VICTORY_UPSCALE_QUALITY").as_deref(), Some("balanced"));
+        let after = now(&model);
+        assert_ne!(after, before, "the readout follows at once");
+        assert!(after.starts_with("Renders at 1486 x 836"), "{after}");
+        model.set("VICTORY_RESOLUTION", "2560x1440").unwrap();
+        assert!(!now(&model).contains("after a restart"), "{}", now(&model));
+        assert!(model.pending_restart().contains(&"VICTORY_UPSCALE_QUALITY"), "the registry alone would wait");
+        assert!(waiting(&model).is_empty(), "{:?}", waiting(&model));
+        assert_eq!(restart_line(&waiting(&model)), None);
+        let line = restart_line(&waiting(&model.0)).unwrap();
+        assert!(line.contains("Upscaling quality") && line.contains("Resolution"), "{line}");
+        assert!(Item::Resolution.sentence_now(&|n| model.get(n), live.is_some()).contains("next start"));
+        for name in ["VICTORY_UPSCALE", "VICTORY_UPSCALE_QUALITY", "VICTORY_RESOLUTION"] {
+            let _ = model.set(name, "");
         }
     }
 

@@ -214,8 +214,7 @@ impl<'a> Lower<'a> {
         if image.is_none()
             && !uav
             && !sized
-            && (props.0 & 0xFF) != 10
-            && super::buffer_address::table_buffers()
+            && (super::buffer_address::table_buffers() || super::typed_address::on_typed())
             && used.is_some_and(|u| u.root == super::RootType::Table && u.kind == ResourceType::Srv)
         {
             let mut words: Vec<(u32, V)> = Vec::new();
