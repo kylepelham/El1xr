@@ -1040,10 +1040,12 @@ impl Drop for BindLap {
     #[inline]
     fn drop(&mut self) {
         if let Some((part, began)) = self.0 {
-            BIND_NS[part].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            let ns = began.elapsed().as_nanos() as u64;
+            BIND_NS[part].fetch_add(ns, Ordering::Relaxed);
             if part == 0 {
                 BIND_NS[4].fetch_add(1, Ordering::Relaxed);
             }
+            crate::hitch_bind::lap(part, ns);
         }
     }
 }

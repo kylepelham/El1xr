@@ -8531,8 +8531,17 @@ impl<'a> Lower<'a> {
         next
     }
 
+    /// Whether loop `to` runs a count its code fixes, under a limit set just above that count
+    /// ([`trips::counted_limit`]): its last iteration is the one the limit falls on, so a lane
+    /// leaving it there left by its own exit.
+    pub(super) fn runs_its_count(&self, to: usize) -> bool {
+        self.trips
+            .get(&to)
+            .is_some_and(|&n| self.iteration_limit(to) == n.saturating_add(1))
+    }
+
     /// The iterations a lane makes of loop `to` before it is taken out of it.
-    fn iteration_limit(&self, to: usize) -> u32 {
+    pub(super) fn iteration_limit(&self, to: usize) -> u32 {
         // Per stage unless the switch names one: a loop that never meets its
         // exit (a count read from a buffer the host has not got yet, say)
         // runs to the limit in every lane. A million iterations a pixel

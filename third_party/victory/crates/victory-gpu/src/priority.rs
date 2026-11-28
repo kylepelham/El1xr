@@ -39,6 +39,9 @@
 
 use std::sync::{Mutex, Once, OnceLock};
 
+mod dstorage_boost;
+pub use dstorage_boost::dstorage_read;
+
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::System::Threading::{GetThreadPriority, SetThreadPriority};
 

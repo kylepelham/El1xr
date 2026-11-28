@@ -300,7 +300,7 @@ impl Driver {
         self.sync_filter();
         if self.menu.player_view() {
             let rows = self.menu.player_rows(&*self.model);
-            let pending = !self.model.pending_restart().is_empty();
+            let pending = !player::waiting(&*self.model).is_empty();
             return layout::player_layout(w, h, &mut self.menu, &rows, pending);
         }
         let tabs = self.menu.tabs(&*self.model);
