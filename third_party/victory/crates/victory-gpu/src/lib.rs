@@ -139,6 +139,7 @@ pub mod frame;
 mod frame_times;
 pub mod frametime;
 pub mod hitch;
+mod hitch_bind;
 pub mod host_facts;
 #[cfg(windows)]
 pub mod card_awake;
