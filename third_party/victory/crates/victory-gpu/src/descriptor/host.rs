@@ -2662,6 +2662,63 @@ impl HostHeap {
             .collect()
     }
 
+    /// (El1xr) Synchronously clears every slot (title or dynamic) currently holding one of the
+    /// D3D12 resources in `raws`, dropping the old `ID3D12Resource`s directly (without `retire`).
+    /// Caller must have waited for GPU idle first (used by `crate::inplace_free`).
+    pub(crate) fn evict_resources_sync(
+        &self,
+        raws: &std::collections::HashSet<usize>,
+    ) -> u64 {
+        let mut matches = Vec::new();
+        for (i, slot) in self.kept.iter().enumerate() {
+            let hit = {
+                let r = slot.lock().unwrap_or_else(|e| e.into_inner());
+                r.as_ref()
+                    .is_some_and(|res| raws.contains(&(windows::core::Interface::as_raw(res) as usize)))
+            };
+            if hit {
+                matches.push(i as u32);
+            }
+        }
+        if matches.is_empty() {
+            return 0;
+        }
+        let mut dropped = Vec::with_capacity(matches.len());
+        {
+            // Lock order: `made` before `kept`, matching `mirror`.
+            let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+            for index in matches {
+                if let Some(slot) = self.kept.get(index as usize) {
+                    let old = {
+                        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard.as_ref().is_some_and(|res| {
+                            raws.contains(&(windows::core::Interface::as_raw(res) as usize))
+                        }) {
+                            guard.take()
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(old) = old {
+                        if let Some(m) = made.get_mut(index as usize) {
+                            *m = 0;
+                        }
+                        if let Some(m) = self.made_too.get(index as usize) {
+                            m.store(0, std::sync::atomic::Ordering::Release);
+                        }
+                        if !self.sampler {
+                            null_buffer_view(self.cpu(index));
+                        }
+                        dropped.push(old);
+                    }
+                }
+            }
+        }
+        let n = dropped.len() as u64;
+        drop(dropped);
+        n
+    }
+
     /// (El1xr) [`HostHeap::slots_showing`] for `crate::resource::idle_sweep`: every slot
     /// showing one of the host textures `raws`, as (index, raw, its kind).
     pub(crate) fn slots_by_class(
@@ -7699,5 +7756,38 @@ mod dynamic_bits_tests {
         assert_eq!(d.Format, DXGI_FORMAT_R32_UINT);
         // SAFETY: plain device query.
         assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    }
+
+    #[test]
+    fn evict_resources_sync_clears_slot_and_drops_com_ref_synchronously() {
+        use super::*;
+        let Some(host) = host() else {
+            return;
+        };
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return;
+        };
+        let Some((buffer, _)) = host.upload_buffer(4096) else {
+            return;
+        };
+        let base_refs = crate::host::references(&buffer);
+        {
+            let mut made = heap.made.lock().unwrap();
+            made[2] = 0x1234_5678;
+            heap.made_too[2].store(0x1234_5678, std::sync::atomic::Ordering::Release);
+            *heap.kept[2].lock().unwrap() = Some(buffer.clone());
+        }
+        assert!(crate::host::references(&buffer) > base_refs);
+        let mut raws = std::collections::HashSet::new();
+        raws.insert(windows::core::Interface::as_raw(&buffer) as usize);
+        assert_eq!(heap.evict_resources_sync(&raws), 1);
+        assert!(heap.kept[2].lock().unwrap().is_none());
+        assert_eq!(heap.made.lock().unwrap()[2], 0);
+        assert_eq!(heap.made_too[2].load(std::sync::atomic::Ordering::Acquire), 0);
+        assert_eq!(
+            crate::host::references(&buffer),
+            base_refs,
+            "evict_resources_sync must drop the slot's COM ref synchronously"
+        );
     }
 }

@@ -1257,6 +1257,28 @@ fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
     VIEWS.write().unwrap_or_else(|e| e.into_inner())
 }
 
+/// For `commit_rest`: count of live shader-visible descriptor heaps and estimated CPU bytes
+/// held by their per-slot shadow arrays (`made`, `made_too`, `copied`, `kept`, flags, strides).
+#[cfg(windows)]
+pub(crate) fn heap_shadow_stats() -> (usize, u64) {
+    // Per-slot CPU shadow overhead in `HostHeap`: ~72 B/slot across `made` (8), `made_too` (8),
+    // `copied` (8), `kept` Mutex<Option<ID3D12Resource>> (~24), `tabled`/`slot_flags`/strides (~24).
+    const BYTES_PER_SLOT: u64 = 72;
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut bytes = 0u64;
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed on drop under `.write()`).
+        let heap = unsafe { &*(at as *const Heap) };
+        bytes += u64::from(heap.desc.count) * BYTES_PER_SLOT;
+    }
+    (heaps.len(), bytes)
+}
+
+#[cfg(windows)]
+pub(crate) fn views_count() -> u64 {
+    views_read().list.len() as u64
+}
+
 /// For the memory line: the distinct views kept ([`Views`]), those of them
 /// free for reuse, and the bytes the table and its index hold for them (an
 /// estimate: an entry of the table, and one of the index with its share of
@@ -1346,6 +1368,25 @@ fn wait_for(resource: usize, handle: u64) {
         // may have been taken by `make_waiting` before this slot was noted.
         texture_made(resource);
     }
+}
+
+/// (El1xr) Synchronously clears every descriptor slot across all shader-visible heaps holding
+/// any `ID3D12Resource` in `raws` (used by `crate::inplace_free` after waiting for GPU idle).
+#[cfg(windows)]
+pub(crate) fn evict_resources_sync(raws: &std::collections::HashSet<usize>) -> u64 {
+    if raws.is_empty() {
+        return 0;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut cleared = 0u64;
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed on drop under `.write()`).
+        let Some(Some(host)) = unsafe { &*(at as *const Heap) }.host.get() else {
+            continue;
+        };
+        cleared += host.evict_resources_sync(raws);
+    }
+    cleared
 }
 
 /// For `crate::resource::slot_evict`: of the host textures `raws` (raw
