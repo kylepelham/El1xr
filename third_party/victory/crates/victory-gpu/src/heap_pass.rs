@@ -492,6 +492,10 @@ impl<C: Clone> Picked<C> {
     }
 }
 
+/// (feedcard, #88) `VICTORY_HEAP_KEEP_BATCH`: a pass's keeps applied after its makes.
+#[path = "heap_pass_batch.rs"]
+pub(crate) mod batch;
+
 #[cfg(test)]
 mod tests {
     use super::*;
