@@ -40,6 +40,7 @@ mod rescue;
 mod head_map;
 mod scene_said;
 mod screen_wait;
+mod siblings;
 
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
@@ -67,6 +68,8 @@ pub(crate) struct Pending {
     /// (bootfast) Queued at creation by `VICTORY_PIPELINE_EAGER`
     /// ([`super::eager`]); set under [`QUEUE`]'s lock.
     eager: AtomicBool,
+    /// Queued at creation as a sibling of an early one ([`siblings`]).
+    sibling: AtomicBool,
     /// `VICTORY_PIPELINE_RESCUE` ([`rescue`]): a thread has claimed its
     /// making, that thread's handle while it makes it, and whether it was
     /// made again after that thread ended.
@@ -302,6 +305,7 @@ impl Pending {
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
             eager: AtomicBool::new(false),
+            sibling: AtomicBool::new(false),
             building: AtomicBool::new(false),
             maker: Mutex::new(0),
             rescued: AtomicBool::new(false),
@@ -501,6 +505,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if first_use {
         super::library::note_used(&p.key);
         super::eager::first_use(origin(p), p.made.get().is_some());
+        siblings::first_use(p, p.made.get().is_some());
     }
     let head_map = head_map::first(p);
     let scene_first = scene_said::first(p, first_use);
@@ -599,7 +604,11 @@ pub(crate) fn early(p: &Arc<Pending>) {
         }
         return;
     }
-    if let Some(rank) = super::library::wanted_early(&p.key) {
+    let listed = super::library::wanted_early(&p.key);
+    if siblings::cap() > 0 && p.computes() {
+        siblings::created(p, listed.is_some());
+    }
+    if let Some(rank) = listed {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, EARLY, rank);
         return;
@@ -1119,8 +1128,24 @@ static PEAK: AtomicU64 = AtomicU64::new(0);
 
 /// The workers ran out of work: logged after a batch of 10 or more, and
 /// the cache saved (at most every 20 s).
+/// `VICTORY_PIPELINE_SIBLINGS` ([`siblings`]): with the queue empty, the
+/// siblings of early pipelines queued behind anything asked for later.
+fn queue_siblings() {
+    let cap = siblings::cap();
+    if cap == 0 {
+        return;
+    }
+    for s in siblings::take(cap) {
+        if s.queue_state.load(Ordering::Relaxed) == NOT_QUEUED {
+            start(&s, EARLY, EAGER_RANK);
+            siblings::queued(&s);
+        }
+    }
+}
+
 fn drained() {
     use super::library::{EARLY, LOADED, MADE};
+    queue_siblings();
     if PEAK.swap(0, Ordering::Relaxed) >= 10 {
         tracing::info!(
             made = MADE.load(Ordering::Relaxed),
@@ -1129,6 +1154,7 @@ fn drained() {
             "host pipelines all made"
         );
         super::eager::log();
+        siblings::log();
         super::pso_canon::log();
     }
     save_library_async();

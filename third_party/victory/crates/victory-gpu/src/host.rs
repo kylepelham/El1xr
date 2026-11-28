@@ -754,6 +754,7 @@ fn card_clock_line(frames: f64, ms: f64) {
         }
     );
     crate::card_awake::line(frames, ms, idle);
+    crate::overlay_split::set_busy(ms - idle);
 }
 
 /// Of the preparing: title memory copies (microseconds, bytes) and texture
@@ -1084,7 +1085,8 @@ pub(crate) struct HostList {
     /// Incremented on every deferred title write (lock-free mirror of
     /// constant-buffer snapshot invalidations, read on every draw's table check).
     cbv_epoch: std::sync::atomic::AtomicU64,
-    /// Monotonic count of [`HostList::reset`] calls (invalidates per-State CBV slabs).
+    /// A number no other list or reset of this one had: new at each [`HostList::reset`]
+    /// (per-list caches keyed by it see a reset, or another list at the same address).
     reset_gen: std::sync::atomic::AtomicU64,
     /// True only while at least one depth twin in `twins` has `writing = true`,
     /// avoiding a `twins` mutex lock on every draw and dispatch.
@@ -3847,7 +3849,7 @@ impl Host {
                 indirect_args: Mutex::default(),
                 kept_pipeline: std::sync::atomic::AtomicUsize::new(0),
                 cbv_epoch: std::sync::atomic::AtomicU64::new(0),
-                reset_gen: std::sync::atomic::AtomicU64::new(0),
+                reset_gen: std::sync::atomic::AtomicU64::new(next_reset_gen()),
                 twins_writing: std::sync::atomic::AtomicBool::new(false),
                 card_constants: Default::default(),
                 memory_ready: Default::default(),
@@ -5390,7 +5392,7 @@ impl HostList {
             .readable = false;
         self.kept_pipeline.store(0, Ordering::Relaxed);
         self.cbv_epoch.store(0, Ordering::Relaxed);
-        self.reset_gen.fetch_add(1, Ordering::Relaxed);
+        self.reset_gen.store(next_reset_gen(), Ordering::Relaxed);
         self.twins_writing.store(false, Ordering::Relaxed);
         self.changes.fetch_add(1, Ordering::Relaxed);
         self.card_constants.clear();
@@ -6596,6 +6598,12 @@ impl HostList {
         }).collect()
     }
 
+    /// How many objects the list holds (tests).
+    #[cfg(test)]
+    pub(crate) fn kept_len(&self) -> usize {
+        self.deferred().kept.len()
+    }
+
     /// The shader-visible descriptor heaps the list keeps (tests).
     #[cfg(test)]
     pub(crate) fn kept_shader_heaps(&self) -> Vec<ID3D12DescriptorHeap> {
@@ -7543,6 +7551,12 @@ fn rearm_guard(page: usize) {
 /// Whether constant-buffer scratch snapshots are reused within a command list
 /// until a deferred title write intervenes. On by default;
 /// `VICTORY_CBV_SNAPSHOT_REUSE=0` disables reuse.
+/// A fresh [`HostList::reset_gen`].
+fn next_reset_gen() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 pub(crate) fn reuse_cbv_snapshots_on() -> bool {
     reuse_cbv_snapshots()
 }
@@ -8219,6 +8233,7 @@ impl Meter {
         // Of a frame, ms preparing submissions and ms waiting for the GPU.
         let [cpu, gpu] =
             [0, 1].map(|i| SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+        crate::overlay_split::set_prep(cpu);
         // Process CPU share of the whole machine, GPU busy share of the frame,
         // and the process's working set.
         self.cpu_pct = {
@@ -8468,6 +8483,7 @@ impl Meter {
             }
         }
         crate::draw::bind_split_line(frames);
+        crate::descriptor::host::slot_same::line(frames);
         // Passes over the heap's buffer views for shaders that pick them by index.
         let picked = crate::draw::HEAP_BUFFER_PASSES.swap(0, Ordering::Relaxed) as f64 / frames;
         let picked_ms =
@@ -8775,6 +8791,8 @@ impl Host {
             };
         }
         let p = presenter.as_mut()?;
+        // `VICTORY_PRESENT_BESIDE`: the last Present has returned before the chain is touched.
+        crate::present_beside::wait();
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);

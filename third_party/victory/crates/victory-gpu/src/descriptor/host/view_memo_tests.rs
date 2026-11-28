@@ -610,3 +610,78 @@ fn host_heap_make_memoized_release_and_forget() {
     drop(heap);
     crate::resource::test_release_texture(img2);
 }
+
+#[test]
+fn the_keep_switch_is_live_and_off_by_default() {
+    victory_core::settings::check_live("VICTORY_TABLE_VIEW_MEMO_KEEP", "1", keep_on, false, true);
+}
+
+#[test]
+fn kept_entries_hit_across_lists_and_never_outlive_their_epoch() {
+    retried(kept_entries_hit_across_lists_once);
+}
+
+fn kept_entries_hit_across_lists_once() {
+    let _guard = EPOCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (Some(host), Some(mut memo), Some((_dst_heap, dst_base, step))) =
+        (crate::host::host(), ViewMemo::new(), cpu_heap(16))
+    else {
+        return;
+    };
+    let device = &host.device;
+    let mut title = view_cache::tests::TitleBuffer::new(0x7e57_c0e1);
+    let (view, key) = title.view();
+    let mut batch = CopyBatch::new();
+    let mut resolve = |memo: &mut ViewMemo, recording: u64, dst: u32| {
+        let mut kept = None;
+        assert!(memo.resolve_slot(
+            recording,
+            key,
+            &view,
+            dst,
+            D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: dst_base + dst as usize * step
+            },
+            &mut batch,
+            true,
+            true,
+            |b, sb, ss| b.flush_raw(device, dst_base, step, sb, ss),
+            |r| kept = Some(r.as_raw() as usize),
+        ));
+        batch.flush_raw(device, dst_base, step, memo.start, memo.step);
+        kept.unwrap()
+    };
+    for keep in [false, true] {
+        memo.clear();
+        memo.set_keep(keep);
+        let made = resolve(&mut memo, 10, 0);
+        let entries = memo.entries.len();
+        // Another list on the thread: with the switch the entry is used as it is (same slot,
+        // same resource, no new slot taken); without, the memo starts empty.
+        let again = resolve(&mut memo, 11, 1);
+        assert_eq!(again, made);
+        assert_eq!(slot_bytes(dst_base, step, 1), slot_bytes(dst_base, step, 0));
+        assert_eq!(memo.entries.len(), entries, "keep={keep}");
+        assert_eq!(memo.next, 1, "keep={keep}: a hit takes no slot");
+        // The list is reset (`forget`): kept entries stay with the switch, go without.
+        let recording = memo.recording;
+        memo.forget_for_test(recording);
+        assert_eq!(memo.entries.is_empty(), !keep, "keep={keep}");
+    }
+    // A buffer released and made again at the same address between two lists: the kept entry
+    // is stale (buffer epoch) and the next list makes its view on the new copy, and the sweep at
+    // a later list lets the stale entries go.
+    memo.clear();
+    memo.set_keep(true);
+    let old_bytes = {
+        resolve(&mut memo, 20, 2);
+        slot_bytes(dst_base, step, 2)
+    };
+    title.made_again(0x7e57_c0e2);
+    resolve(&mut memo, 21, 3);
+    assert_ne!(slot_bytes(dst_base, step, 3), old_bytes, "made again on the new copy");
+    assert_eq!(slot_bytes(dst_base, step, 3), made_bytes(&view));
+    crate::shadow::bump_view_epoch_for_test();
+    memo.sweep();
+    assert!(memo.entries.is_empty(), "stale entries let go at the sweep");
+}

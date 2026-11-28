@@ -402,6 +402,7 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
 /// The runtime mapped `[at, at + len)` as a view of `section` from
 /// `offset` on. Call after [`crate::title_memory_remapped`] of the range.
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
+    let mut clock = crate::watch::remap_split::start(true);
     {
         let mut v = views();
         v.views.insert(at, (len, section, offset));
@@ -420,6 +421,7 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     // another view must look at them again, and the pages are noted written
     // there (`crate::watch`).
     crate::watch::views_mapped(section, offset, len);
+    crate::watch::remap_split::lap(crate::watch::remap_split::Part::ViewTold, &mut clock);
 }
 
 /// What `[at, at + len)` showed is gone ([`crate::title_memory_remapped`]):
