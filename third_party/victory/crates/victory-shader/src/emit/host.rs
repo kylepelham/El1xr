@@ -1431,7 +1431,6 @@ impl Host {
                         uavs.push((b, None, n, rb));
                     }
                     View::RawUav(_) | View::HalfUav(_) | View::HalfUintUav(_) => {
-                    View::RawUav(_) | View::RawUavData(_) | View::HalfUav(_) | View::HalfUintUav(_) => {
                         // (dwords, format, elements, flags)
                         let (n, format, elements, flags) = match *v {
                             View::HalfUav(e) => (
@@ -1447,10 +1446,6 @@ impl Host {
                                 D3D12_BUFFER_UAV_FLAG_NONE,
                             ),
                             View::RawUav(n) => {
-                                (n, DXGI_FORMAT_R32_TYPELESS, n, D3D12_BUFFER_UAV_FLAG_RAW)
-                            }
-                            View::RawUavData(data) => {
-                                let n = data.len() as u32;
                                 (n, DXGI_FORMAT_R32_TYPELESS, n, D3D12_BUFFER_UAV_FLAG_RAW)
                             }
                             _ => unreachable!(),
@@ -1472,16 +1467,6 @@ impl Host {
                                 },
                             },
                         };
-                        if let View::RawUavData(data) = v {
-                            let source = upload(data)?;
-                            list.CopyBufferRegion(&b, 0, &source, 0, bytes);
-                            list.ResourceBarrier(&[transition(
-                                &b,
-                                D3D12_RESOURCE_STATE_COPY_DEST,
-                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                            )]);
-                            keep.push(source);
-                        }
                         dev.CreateUnorderedAccessView(&b, None, Some(&desc), at);
                         let rb = make(
                             D3D12_HEAP_TYPE_READBACK,
