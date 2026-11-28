@@ -2411,7 +2411,11 @@ fn ask_once_quiet(ranges: &[(usize, usize)]) {
                 c[7]
             );
         }
-        if guard_hot() > 0 && frame % 512 == 0 {
+        // (racefix #57) Once a window: this block already runs every 512 frames, so `frame % 512`
+        // here almost never held and the line never printed (Part AF box 2). Under
+        // `VICTORY_GUARD_4K=1` a fault opens its 4 KiB page and the block stays in `protected`, so
+        // the checks never reach `stays_open`: expect 0 then.
+        if guard_hot() > 0 {
             tracing::info!(
                 "blocks of view memory left without their guard so far (VICTORY_GUARD_HOT={}): {}",
                 guard_hot(),
