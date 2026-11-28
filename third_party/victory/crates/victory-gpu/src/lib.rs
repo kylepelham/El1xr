@@ -82,6 +82,8 @@ mod bake_spread;
 mod bind_hash;
 #[cfg(windows)]
 mod root_memo;
+#[cfg(windows)]
+mod table_cbv_fast;
 mod table_prof;
 #[cfg(windows)]
 mod bake_watch;

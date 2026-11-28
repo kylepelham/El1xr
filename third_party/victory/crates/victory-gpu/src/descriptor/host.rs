@@ -40,6 +40,7 @@ pub(crate) mod view_ages;
 mod view_addresses;
 pub(crate) mod buffer_ranges;
 pub(crate) mod view_cache;
+pub(crate) mod fast_alloc;
 pub(crate) mod view_memo;
 pub(crate) use list_views::on as list_views;
 
@@ -1930,6 +1931,90 @@ impl HostHeap {
         Some(self.count + first as u32)
     }
 
+    /// (`VICTORY_TABLE_FAST_ALLOC`) Grabs a chunk of `want` (or `min_n` if
+    /// fragmented/low) dynamic slots under one lock with zero `Instant::now()`
+    /// calls on the fast path, optionally returning an unused tail from the
+    /// caller's previous chunk under the same lock. Falls back to
+    /// [`HostHeap::dynamic`] when no run of `min_n` is free so wait-timeout,
+    /// wrap, `too_long`, `timed_out_frame` and warnings stay identical.
+    pub(crate) fn dynamic_chunk(
+        &self,
+        min_n: u32,
+        want: u32,
+        return_tail: Option<(u32, u32)>,
+    ) -> Option<(u32, u32)> {
+        if self.sampler || min_n == 0 || min_n > self.dynamic {
+            return None;
+        }
+        let want = want.clamp(min_n, self.dynamic);
+        let (result, released_any) = {
+            let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+            let mut released_any = false;
+            if let Some((tail_first, tail_n)) = return_tail
+                && tail_n > 0
+                && let Some(at) = tail_first.checked_sub(self.count)
+                && (at as usize) < guard.1.len
+            {
+                let given = guard.1.clear_taken_with(at as usize, tail_n as usize, |slot_idx| {
+                    #[cfg(debug_assertions)]
+                    {
+                        let idx = self.count as usize + slot_idx;
+                        if let Some(slot) = self.kept.get(idx) {
+                            debug_assert!(
+                                slot.lock().unwrap_or_else(|e| e.into_inner()).is_none(),
+                                "unused dynamic chunk tail must not hold a kept resource"
+                            );
+                        }
+                    }
+                    let _ = slot_idx;
+                });
+                if given != 0 {
+                    self.free
+                        .fetch_add(given, std::sync::atomic::Ordering::Relaxed);
+                    self.too_long
+                        .store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+                    self.timed_out_frame
+                        .store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
+                    self.timed_out_min
+                        .store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+                    released_any = true;
+                }
+            }
+            let (next, taken) = &mut *guard;
+            let free = self.free.load(std::sync::atomic::Ordering::Relaxed);
+            let too_long = self.too_long.load(std::sync::atomic::Ordering::Relaxed);
+            let take = |ask: u32, next: &mut u32, taken: &mut DynamicBits| -> Option<(u32, u32)> {
+                if free < ask || ask >= too_long {
+                    return None;
+                }
+                let first = taken.find_run(*next as usize, ask as usize)?;
+                taken.set_taken(first, ask as usize);
+                let left = self
+                    .free
+                    .fetch_sub(ask, std::sync::atomic::Ordering::Relaxed)
+                    - ask;
+                heap_cap::note_free(left, self.dynamic);
+                *next = ((first + ask as usize) % self.dynamic as usize) as u32;
+                Some((self.count + first as u32, ask))
+            };
+            let found = take(want, next, taken).or_else(|| {
+                if min_n < want {
+                    take(min_n, next, taken)
+                } else {
+                    None
+                }
+            });
+            (found, released_any)
+        };
+        if released_any {
+            self.released.notify_all();
+        }
+        if result.is_some() {
+            return result;
+        }
+        self.dynamic(min_n).map(|first| (first, min_n))
+    }
+
     /// The title slots this heap has host slots for; fewer than the title's
     /// when the host caps its size.
     pub(crate) fn count(&self) -> u32 {
@@ -3351,23 +3436,56 @@ impl HostHeap {
     pub(crate) fn make_null(&self, index: u32) {
         if self.sampler {
             self.null_sampler(index);
-        } else {
+        } else if !fast_alloc::on() || !fast_alloc::copy_null_tex2d(self.cpu(index)) {
             null_view(self.cpu(index));
         }
         self.keep(index, None);
     }
 
+    /// (`VICTORY_TABLE_FAST_ALLOC`) Writes `len` consecutive null 2D views into
+    /// freshly allocated dynamic slots starting at `first` via batched
+    /// `CopyDescriptorsSimple`, skipping `self.kept` locks (released dynamic
+    /// slots are cleared to `None` in [`HostHeap::release_many`]).
+    pub(crate) fn make_null_dynamic_run(&self, first: u32, len: u32) {
+        if len == 0 {
+            return;
+        }
+        #[cfg(debug_assertions)]
+        for k in 0..len {
+            if let Some(slot) = self.kept.get((first + k) as usize) {
+                debug_assert!(
+                    slot.lock().unwrap_or_else(|e| e.into_inner()).is_none(),
+                    "fresh dynamic null slot must have empty kept slot"
+                );
+            }
+        }
+        if !self.sampler && fast_alloc::copy_null_tex2d_run(self.cpu, self.step as usize, first, len)
+        {
+            return;
+        }
+        for k in 0..len {
+            self.make_null(first + k);
+        }
+    }
+
     /// Makes slot `index` read nothing through a null view shaped like
     /// `view` (its dimension, or a buffer).
     pub(crate) fn make_null_for(&self, index: u32, view: &View) {
-        null_for(view, self.cpu(index));
+        if !fast_alloc::on()
+            || !fast_alloc::null_slot_for(view)
+                .is_some_and(|slot| fast_alloc::copy_null_slot(self.cpu(index), slot))
+        {
+            null_for(view, self.cpu(index));
+        }
         self.keep(index, None);
     }
 
     /// Makes slot `index` a null raw buffer view (reads zeros).
     pub(crate) fn make_null_buffer(&self, index: u32) {
         self.keep(index, None);
-        null_buffer_view(self.cpu(index));
+        if !fast_alloc::on() || !fast_alloc::copy_null_buffer_srv(self.cpu(index)) {
+            null_buffer_view(self.cpu(index));
+        }
     }
 
     /// Slot `index` now views `resource` (or nothing of the host's).
@@ -3396,7 +3514,7 @@ impl HostHeap {
 
     /// Slot `index` now views `resource`, avoiding a COM clone and retire when
     /// the slot already holds the exact same resource pointer.
-    fn keep_ref(&self, index: u32, resource: &ID3D12Resource) {
+    pub(crate) fn keep_ref(&self, index: u32, resource: &ID3D12Resource) {
         if let Some(slot) = self.kept.get(index as usize) {
             let old = {
                 let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -3447,7 +3565,9 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
     /// zeros.
     pub(crate) fn null_raw_at(&self, index: u32) {
-        null_buffer_view(self.cpu(index));
+        if !fast_alloc::on() || !fast_alloc::copy_null_buffer_srv(self.cpu(index)) {
+            null_buffer_view(self.cpu(index));
+        }
         self.keep(index, None);
     }
 
@@ -3487,6 +3607,9 @@ impl HostHeap {
     /// nothing: reads give zeros, writes are dropped.
     pub(crate) fn null_raw_uav_at(&self, index: u32) {
         self.keep(index, None);
+        if fast_alloc::on() && fast_alloc::copy_null_raw_buffer_uav(self.cpu(index)) {
+            return;
+        }
         let Some(host) = host() else { return };
         let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
@@ -3545,6 +3668,24 @@ impl HostHeap {
         size: u32,
     ) -> bool {
         if !constant_raw_view(buffer, gpu, size, self.cpu(index)) {
+            return false;
+        }
+        self.keep_ref(index, buffer);
+        true
+    }
+
+    /// (`VICTORY_TABLE_CBV_FAST`) Like [`HostHeap::constant_raw_at`] when the
+    /// caller already knows `offset` and `width` of `buffer`, avoiding per-CBV
+    /// `GetGPUVirtualAddress()` and `GetDesc()` COM calls.
+    pub(crate) fn constant_raw_known_at(
+        &self,
+        index: u32,
+        buffer: &ID3D12Resource,
+        offset: u64,
+        width: u64,
+        size: u32,
+    ) -> bool {
+        if !constant_raw_view_known(buffer, offset, width, size, self.cpu(index)) {
             return false;
         }
         self.keep_ref(index, buffer);
@@ -5252,18 +5393,33 @@ fn constant_raw_view(
     size: u32,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> bool {
-    let Some(host) = host() else { return false };
     // SAFETY: a live buffer.
     let (base, width) = unsafe { (buffer.GetGPUVirtualAddress(), buffer.GetDesc().Width) };
-    let Some(offset) = gpu
-        .checked_sub(base)
-        .filter(|&o| o < width && crate::port_cbv::raw_ok(o))
-    else {
+    let Some(offset) = gpu.checked_sub(base) else {
         return false;
     };
+    constant_raw_view_known(buffer, offset, width, size, at)
+}
+
+/// Makes a raw buffer view at `at` of the constant buffer of `size` bytes at
+/// known `offset` inside `buffer` of known `width` (zero `GetGPUVirtualAddress`
+/// or `GetDesc` COM calls).
+pub(crate) fn constant_raw_view_known(
+    buffer: &ID3D12Resource,
+    offset: u64,
+    width: u64,
+    size: u32,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> bool {
+    if offset >= width || !crate::port_cbv::raw_ok(offset) {
+        return false;
+    }
+    let Some(host) = host() else { return false };
     let bytes = u64::from(constant_size(size)).min(width - offset) & !3;
     if bytes == 0 {
-        null_buffer_view(at);
+        if !fast_alloc::on() || !fast_alloc::copy_null_buffer_srv(at) {
+            null_buffer_view(at);
+        }
         return true;
     }
     let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {

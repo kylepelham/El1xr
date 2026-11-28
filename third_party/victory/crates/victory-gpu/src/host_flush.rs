@@ -479,6 +479,8 @@ pub(super) fn log(frames: f64) {
     super::card_batch::line(frames);
     crate::descriptor::host::view_cache::line(frames);
     crate::descriptor::host::view_memo::line(frames);
+    crate::descriptor::host::fast_alloc::line(frames);
+    crate::table_cbv_fast::line(frames);
     crate::shadow::refresh_stamp::line(frames);
     super::scoped_flush::line(frames);
     crate::compare_apart::line(frames);
