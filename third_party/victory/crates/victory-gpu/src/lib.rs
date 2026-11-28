@@ -81,6 +81,8 @@ mod bake_reuse;
 #[cfg(windows)]
 mod bake_spread;
 #[cfg(windows)]
+mod bake_world_own;
+#[cfg(windows)]
 mod bind_hash;
 #[cfg(windows)]
 mod root_memo;
