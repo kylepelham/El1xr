@@ -4469,6 +4469,25 @@ mod merge_tests {
 static LIVE: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Live in-place shadows (`Shadow::placed`) and live small shader-written
+/// non-in-place non-window copies (`VICTORY_TABLE_CBV_FAST` fast skip of
+/// `shadow::find` when zero exist).
+static IN_PLACE_LIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SMALL_WRITTEN_LIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether at least one in-place `Shadow` is currently alive.
+#[inline]
+pub(crate) fn any_in_place() -> bool {
+    IN_PLACE_LIVE.load(Ordering::Relaxed) != 0
+}
+
+/// Whether at least one small (`<= SMALL_WRITTEN`) non-in-place, non-window
+/// host copy has ever been marked shader-written.
+#[inline]
+pub(crate) fn any_small_written() -> bool {
+    SMALL_WRITTEN_LIVE.load(Ordering::Relaxed) != 0
+}
+
 impl Drop for Shadow {
     fn drop(&mut self) {
         #[cfg(test)]
@@ -4480,8 +4499,15 @@ impl Drop for Shadow {
         }
         if self.place.is_some() {
             // Never counted with the copies (`Shadow::placed`).
+            IN_PLACE_LIVE.fetch_sub(1, Ordering::Relaxed);
             crate::inplace::gone(self.window, self.len);
             return;
+        }
+        if !self.window
+            && self.len <= crate::port_cbv::SMALL_WRITTEN
+            && *self.shaders_wrote.get_mut()
+        {
+            SMALL_WRITTEN_LIVE.fetch_sub(1, Ordering::Relaxed);
         }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         if self.rebar {
@@ -5156,6 +5182,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.place = Some((placed.heap, placed.bias));
+        IN_PLACE_LIVE.fetch_add(1, Ordering::Relaxed);
         shadow
     }
 
@@ -5302,8 +5329,13 @@ impl Shadow {
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
-        if !self.shaders_wrote.load(Ordering::Relaxed) {
-            self.shaders_wrote.store(true, Ordering::Relaxed);
+        if !self.shaders_wrote.load(Ordering::Relaxed)
+            && !self.shaders_wrote.swap(true, Ordering::Relaxed)
+            && self.place.is_none()
+            && !self.window
+            && self.len <= crate::port_cbv::SMALL_WRITTEN
+        {
+            SMALL_WRITTEN_LIVE.fetch_add(1, Ordering::Relaxed);
         }
         // (Neptune) Every declaration, before the cases below that return: the sanitizer must see
         // them all (`VICTORY_CLAMP_AFTER_WRITER`).
