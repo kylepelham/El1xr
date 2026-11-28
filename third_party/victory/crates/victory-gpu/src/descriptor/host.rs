@@ -45,6 +45,7 @@ pub(crate) mod buffer_ranges;
 pub(crate) mod view_cache;
 pub(crate) mod fast_alloc;
 pub(crate) mod keep_per_list;
+pub(crate) mod miss_diag;
 pub(crate) mod view_memo;
 pub(crate) use list_views::on as list_views;
 
