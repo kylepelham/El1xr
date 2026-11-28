@@ -14,11 +14,12 @@
 //! (`mod menu: get sweep 2 ...`). Health, armour and wanted level are read by some of them; the
 //! values (and what changes between passes) name them.
 //!
-//! Find weather (`MOD_WEATHER_FIND=run`, [`weather::WeatherFind`]) and Find vehicle
-//! (`MOD_VEHICLE_FIND=run`, [`vehicle::VehicleFind`]) run the same way. Find all
-//! (`MOD_FIND_ALL=run`) runs teleport, stats, weather and vehicle one after another and writes what
-//! they found to the settings file (`VICTORY_MOD_MENU_FOUND`, [`found`]), which later launches
-//! read at start instead of searching.
+//! Find weather (`MOD_WEATHER_FIND=run`, [`weather::WeatherFind`]), Find vehicle
+//! (`MOD_VEHICLE_FIND=run`, [`vehicle::VehicleFind`]), Find clock pause (`MOD_CLOCK_FIND=run`,
+//! [`clock::PauseFind`]) and Find invincible (`MOD_GOD_FIND=run`, [`god::GodFind`]) run the same
+//! way. Find all (`MOD_FIND_ALL=run`) runs teleport, stats, weather, vehicle, clock and god one
+//! after another and writes what they found to the settings file (`VICTORY_MOD_MENU_FOUND`,
+//! [`found`]), which later launches read at start instead of searching.
 //!
 //! Find stats (`MOD_FIND_STATS=run`): the pair finder ([`stats::PairFind`]) on the player ped, then
 //! on player 0; what it finds drives the health, armour and wanted rows.
@@ -30,6 +31,8 @@ use std::time::{Duration, Instant};
 
 use super::vehicle::{self, VehicleFind};
 use super::weather::{self, WeatherFind};
+use super::clock::{self, PauseFind};
+use super::god::{self, GodFind};
 use super::{candidates, found, stats};
 use super::teleport::{self, Native, coords, dist, move_to, player, show};
 
@@ -306,11 +309,13 @@ static GET: Mutex<Option<GetSweep>> = Mutex::new(None);
 static PAIRS: Mutex<Vec<stats::PairFind>> = Mutex::new(Vec::new());
 static WEATHER: Mutex<Option<WeatherFind>> = Mutex::new(None);
 static VEHICLE: Mutex<Option<VehicleFind>> = Mutex::new(None);
+static CLOCK: Mutex<Option<PauseFind>> = Mutex::new(None);
+static GOD: Mutex<Option<GodFind>> = Mutex::new(None);
 /// Find all's stage: the finder it started last ([`STAGES`]).
 static ALL: Mutex<Option<usize>> = Mutex::new(None);
 
 /// Find all's finders, in order.
-pub const STAGES: &[&str] = &["teleport", "stats", "weather", "vehicle"];
+pub const STAGES: &[&str] = &["teleport", "stats", "weather", "vehicle", "clock", "god"];
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -345,8 +350,13 @@ fn refresh() {
     let pairs = !lock(&PAIRS).is_empty();
     let weather = lock(&WEATHER).is_some();
     let vehicle = lock(&VEHICLE).is_some();
+    let clock = lock(&CLOCK).is_some();
+    let god = lock(&GOD).is_some();
     let all = lock(&ALL).is_some();
-    ACTIVE.store(tp || get || pairs || weather || vehicle || all, Relaxed);
+    ACTIVE.store(
+        tp || get || pairs || weather || vehicle || clock || god || all,
+        Relaxed,
+    );
 }
 
 pub fn weather_set(v: &str) {
@@ -362,10 +372,31 @@ pub fn weather_get() -> String {
 
 pub fn vehicle_set(v: &str) {
     *lock(&VEHICLE) = (v == "run").then(|| {
-        let env = std::env::var("VICTORY_MOD_MENU_VEHICLE_MODELS").ok();
-        VehicleFind::new(vehicle::models(env.as_deref()))
+        VehicleFind::from_title(std::env::var("VICTORY_MOD_MENU_VEHICLE_MODELS").ok())
     });
     refresh();
+}
+
+pub fn clock_set(v: &str) {
+    *lock(&CLOCK) = (v == "run").then(|| PauseFind::new(clock::PAUSE));
+    refresh();
+}
+
+pub fn clock_get() -> String {
+    lock(&CLOCK)
+        .as_ref()
+        .map_or_else(|| "off".into(), PauseFind::status)
+}
+
+pub fn god_set(v: &str) {
+    *lock(&GOD) = (v == "run").then(|| GodFind::new(god::CANDIDATES, teleport::native()));
+    refresh();
+}
+
+pub fn god_get() -> String {
+    lock(&GOD)
+        .as_ref()
+        .map_or_else(|| "off".into(), GodFind::status)
 }
 
 pub fn vehicle_get() -> String {
@@ -393,7 +424,9 @@ fn stage_done(i: usize) -> bool {
         0 => lock(&TP).as_ref().is_none_or(|f| f.done),
         1 => lock(&PAIRS).iter().all(|p| p.done),
         2 => lock(&WEATHER).as_ref().is_none_or(|f| f.done),
-        _ => lock(&VEHICLE).as_ref().is_none_or(|f| f.done),
+        3 => lock(&VEHICLE).as_ref().is_none_or(|f| f.done),
+        4 => lock(&CLOCK).as_ref().is_none_or(|f| f.done),
+        _ => lock(&GOD).as_ref().is_none_or(|f| f.done),
     }
 }
 
@@ -420,7 +453,9 @@ fn all_step(log: &mut dyn FnMut(String), save: fn(&str) -> Result<(), String>) {
         0 => tp_set("run"),
         1 => stats_set("run"),
         2 => weather_set("run"),
-        _ => vehicle_set("run"),
+        3 => vehicle_set("run"),
+        4 => clock_set("run"),
+        _ => god_set("run"),
     }
 }
 
@@ -504,6 +539,22 @@ pub fn tick(call: &mut Native) {
         f.tick(call, &mut log);
         if let Some(found) = f.found {
             vehicle::set_found(found);
+        }
+    }
+    if let Some(f) = lock(&CLOCK).as_mut()
+        && !f.done
+    {
+        f.tick(call, &mut log);
+        if let Some(h) = f.found {
+            clock::set_found(h);
+        }
+    }
+    if let Some(f) = lock(&GOD).as_mut()
+        && !f.done
+    {
+        f.tick(call, &mut log);
+        if let Some((h, on)) = f.found {
+            god::set_found(h, on);
         }
     }
     all_step(&mut log, found::save);
@@ -679,16 +730,24 @@ mod tests {
         let mut lines = Vec::new();
         *lock(&ALL) = Some(2);
         all_step(&mut |s| lines.push(s), saved);
-        assert_eq!(lines, vec!["find all: vehicle (4/4)"]);
-        assert_eq!(all_get(), "vehicle (4/4)");
-        assert!(vehicle_get().starts_with("model 1/"));
+        assert_eq!(lines, vec!["find all: vehicle (4/6)"]);
+        assert_eq!(all_get(), "vehicle (4/6)");
+        assert_eq!(vehicle_get(), "reading the title's vehicle registry");
         all_step(&mut |s| lines.push(s), saved);
         assert_eq!(lines.len(), 1, "waits for the vehicle finder");
         vehicle_set("off");
         all_step(&mut |s| lines.push(s), saved);
-        assert!(lines[1].starts_with("find all done: saved VICTORY_MOD_MENU_FOUND="), "{lines:?}");
+        assert_eq!(lines[1], "find all: clock (5/6)");
+        assert_eq!(clock_get(), "timing the clock");
+        clock_set("off");
+        all_step(&mut |s| lines.push(s), saved);
+        assert_eq!(lines[2], "find all: god (6/6)");
+        assert_eq!(god_get(), "test fall");
+        god_set("off");
+        all_step(&mut |s| lines.push(s), saved);
+        assert!(lines[3].starts_with("find all done: saved VICTORY_MOD_MENU_FOUND="), "{lines:?}");
         assert_eq!(all_get(), "off");
-        assert_eq!(STAGES.len(), 4);
+        assert_eq!(STAGES.len(), 6);
     }
 
     #[test]

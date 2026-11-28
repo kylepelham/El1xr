@@ -194,6 +194,8 @@ fn a_heap_descriptor_read_as_data_reads_the_hosts_address_on_the_card() {
             root_uavs: out.root_uavs,
             root_indexed_views: res.root_indexed_views.clone(),
             half_views: out.half_views,
+            table_address_srvs: out.table_address_srvs,
+            table_address_places: out.table_address_places,
         })
     };
     let off = lower();

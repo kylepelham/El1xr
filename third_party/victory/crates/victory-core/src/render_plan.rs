@@ -219,13 +219,13 @@ pub fn plan(
 ) -> Option<Plan> {
     let resolution = chosen_resolution(&get);
     let quality_name = get("VICTORY_UPSCALE_QUALITY").filter(|v| !v.trim().is_empty());
-    let upscale = upscale_of(&get);
-    let alone = matches!(upscale.as_str(), "stretch" | "dlss")
-        && get(UPSCALE_ALONE).as_deref().map(str::trim) == Some("1");
     // `VICTORY_LIVE_RESOLUTION=1`: the title starts at FidelityFX scale 1.0,
     // its targets as large as the output; the mode's size is written live.
     let live = get(crate::live_resolution::SWITCH).as_deref().map(str::trim) == Some("1");
-    if resolution.is_none() && quality_name.is_none() && !alone && !live {
+    let upscale = upscale_of(&get);
+    let alone = matches!(upscale.as_str(), "stretch" | "dlss")
+        && get(UPSCALE_ALONE).as_deref().map(str::trim) == Some("1");
+    if resolution.is_none() && quality_name.is_none() && !live && !alone {
         return None;
     }
     let defaulted = resolution.as_ref().is_some_and(|r| r.1);
@@ -237,7 +237,7 @@ pub fn plan(
         .as_ref()
         .and_then(|(r, _)| parse_resolution(r, native));
     // A defaulted resolution with no monitor size and no quality changes nothing.
-    if defaulted && output.is_none() && quality_name.is_none() && !alone && !live {
+    if defaulted && output.is_none() && quality_name.is_none() && !live && !alone {
         return None;
     }
     if let Some((w, h)) = output {
@@ -571,6 +571,38 @@ mod tests {
         assert!(d.lines()[0].starts_with("resolution plan: output 2560x1440 (this monitor's"), "{:?}", d.lines());
     }
 
+    /// `VICTORY_LIVE_RESOLUTION=1`: targets at the output (FidelityFX 1.0),
+    /// through FidelityFX even with the upscaler off, a plan with nothing set.
+    #[test]
+    fn live_starts_at_the_full_output() {
+        let p = plan(
+            env(&[
+                ("VICTORY_LIVE_RESOLUTION", "1"),
+                ("VICTORY_RESOLUTION", "2560x1440"),
+                ("VICTORY_UPSCALE", "dlss"),
+                ("VICTORY_UPSCALE_QUALITY", "performance"),
+            ]),
+            || None,
+        )
+        .unwrap();
+        assert_eq!(
+            switches(&p),
+            [
+                ("VICTORY_OUTPUT", "2560x1440"),
+                ("VICTORY_UPSCALER", "7"),
+                ("VICTORY_FFX_SCALE", "1"),
+                ("VICTORY_DLSS_QUALITY", "0"),
+            ]
+        );
+        assert_eq!(p.render, Some((1280, 720)), "the size written live");
+        let p = plan(env(&[("VICTORY_LIVE_RESOLUTION", "1")]), || None).unwrap();
+        assert_eq!(
+            switches(&p),
+            [("VICTORY_UPSCALER", "7"), ("VICTORY_FFX_SCALE", "1")]
+        );
+        assert_eq!(p.render, Some(TITLE_OUTPUT));
+    }
+
     /// Stretch or DLSS chosen alone plans Quality at the title's 4K only behind
     /// `VICTORY_UPSCALE_ALONE=1`; a chosen size or mode plans as before.
     #[test]
@@ -606,38 +638,6 @@ mod tests {
             )
         };
         assert_eq!(with("1"), with("0"));
-    }
-
-    /// `VICTORY_LIVE_RESOLUTION=1`: targets at the output (FidelityFX 1.0),
-    /// through FidelityFX even with the upscaler off, a plan with nothing set.
-    #[test]
-    fn live_starts_at_the_full_output() {
-        let p = plan(
-            env(&[
-                ("VICTORY_LIVE_RESOLUTION", "1"),
-                ("VICTORY_RESOLUTION", "2560x1440"),
-                ("VICTORY_UPSCALE", "dlss"),
-                ("VICTORY_UPSCALE_QUALITY", "performance"),
-            ]),
-            || None,
-        )
-        .unwrap();
-        assert_eq!(
-            switches(&p),
-            [
-                ("VICTORY_OUTPUT", "2560x1440"),
-                ("VICTORY_UPSCALER", "7"),
-                ("VICTORY_FFX_SCALE", "1"),
-                ("VICTORY_DLSS_QUALITY", "0"),
-            ]
-        );
-        assert_eq!(p.render, Some((1280, 720)), "the size written live");
-        let p = plan(env(&[("VICTORY_LIVE_RESOLUTION", "1")]), || None).unwrap();
-        assert_eq!(
-            switches(&p),
-            [("VICTORY_UPSCALER", "7"), ("VICTORY_FFX_SCALE", "1")]
-        );
-        assert_eq!(p.render, Some(TITLE_OUTPUT));
     }
 
     /// `derive_env` touches the process environment: names of its own.

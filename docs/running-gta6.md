@@ -6,6 +6,27 @@ This guide installs and starts the project, and lists everything you need to rep
 
 The launch goes through [VIctory](https://github.com/Marvisak/VIctory) (Marvisak, GPL-3.0 or later), copied into this repository under `third_party/victory`, where it is our own code: nothing is synced or pinned. The copy started from the branch `anyxboxx/fork-7b0-lot9-murs` of the maintainer's fork [LooperSalty/victory](https://github.com/LooperSalty/victory), then took 57 commits for Proton and AMD cards (see below). That branch assembles the fork [fxceless/victory-fork](https://github.com/fxceless/victory-fork) (GPL-3.0) at `7b0f736`, eight earlier pull requests of it, seven new ones, the port of the offline precompilation of #282 and commits of ours (`xg_xs.dll` layout answered like Microsoft's library, see below), at commit `80d58f8`. The script `tools/lancer_victory.ps1` builds it and starts it on your game folder.
 
+## Quick start (El1xr, November 2026)
+
+1. Install [Git](https://git-scm.com/), Rust through [rustup](https://rustup.rs/) (the pinned toolchain installs itself on the first build), and Visual Studio 2022 or 2026 Build Tools with the "Desktop development with C++" workload.
+2. Set the Windows page file to a fixed 64 GB on a drive with room for it. The game commits 33-35 GB; with too small a page file it stops with Windows error 1455 in `crashes.log`.
+3. Get the code:
+
+   ```powershell
+   git clone https://github.com/kylepelham/El1xr.git
+   cd El1xr
+   ```
+
+4. First launch: builds El1xr (several minutes the first time), translates the game's shaders and makes its pipelines ahead (several minutes, about 13 GB of cache), then starts the game:
+
+   ```powershell
+   .\tools\lancer_victory.ps1 -GameDir <game folder> -Precompile -Warm
+   ```
+
+5. After that, start it with `.\tools\lancer_victory.ps1 -GameDir <game folder>`. In the game, F9 opens the settings menu and F12 saves a screenshot.
+
+The game folder is your own copy of the Xbox Series 1.0.2.1 build (the folder that holds `game_scarlett_master.exe`); it is not provided and must stay outside the repository. Every setting the launcher turns on has been measured on one machine, an RTX 5090 with a Ryzen 9 9950X3D; other GPUs have not been measured with the current build. The rest of this page is the project's history and reference.
+
 ## Neptune base (25 November, evening)
 
 `third_party/victory` now holds the corresponding source of Neptune (VIctory Edit.) 2026-11-25c (GPL-3.0-or-later; it stands on `fxceless/victory-fork`, `myokex/victory-amd`, `soldsawn/victory-nvidia-8gb`, ShakiraRED-dt, `ZSlayerHQ/victory-world-runtime`, `JoshuuDev/victory-amd` and others, see [THIRD_PARTY.md](../THIRD_PARTY.md)), plus our four `xg:` commits (Microsoft's `xg_xs.dll` as an oracle, `-XgDll`) and Discord Rich Presence off unless `VICTORY_DISCORD=1`. The sections below describe the previous base `80d58f8` and its 57 Proton/AMD commits, which are not carried over.
@@ -286,8 +307,8 @@ Variable added to the table above (diagnostic, `diag` build):
 Get the code (VIctory is included):
 
 ```powershell
-git clone https://github.com/LooperSalty/AnyXboxX.git
-cd AnyXboxX
+git clone https://github.com/kylepelham/El1xr.git
+cd El1xr
 ```
 
 ## Build
@@ -413,4 +434,4 @@ py -3.12 -m venv .venv
 
 ## Where to report
 
-Open an issue on [AnyXboxX, the upstream of El1xr](https://github.com/LooperSalty/AnyXboxX/issues) or on [VIctory](https://github.com/Marvisak/VIctory/issues) (issue #264 collects the NVIDIA GPU hangs). Describe the symptom, your GPU and driver, and the relevant lines of `crashes.log`. Never attach a game file.
+Open an issue on [El1xr](https://github.com/kylepelham/El1xr/issues) or on [VIctory](https://github.com/Marvisak/VIctory/issues) (issue #264 collects the NVIDIA GPU hangs). Describe the symptom, your GPU and driver, and the relevant lines of `crashes.log`. Never attach a game file.
