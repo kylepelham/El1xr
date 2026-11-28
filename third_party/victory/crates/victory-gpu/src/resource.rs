@@ -1378,6 +1378,8 @@ pub(crate) mod console_formats;
 mod format_table_tests;
 #[cfg(windows)]
 pub(crate) mod card_kept;
+#[cfg(windows)]
+mod cast_adopt;
 mod first_mip_array;
 #[cfg(all(test, windows))]
 mod class_depth_tests;
@@ -1736,6 +1738,25 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         if !make || r.host.refused.load(Relaxed) {
             return None;
         }
+        // (`VICTORY_ALIAS_CAST=1`) A placed view's texture over a castable
+        // target is that target on the host: kept as the host's own contents.
+        if crate::texture::alias_cast::on()
+            && r.host.placed.load(Relaxed)
+            && let Some(host) = cast_adopt::source(this, r)
+        {
+            r.host
+                .host_written
+                .store(true, std::sync::atomic::Ordering::Release);
+            *made = Some((host, None));
+            r.host.used.store(crate::host::moment(), Relaxed);
+            let adopted = made.clone();
+            drop(made);
+            crate::texture::mark_adopted(this, None);
+            crate::texture::alias_cast::note_adopted();
+            crate::readable_once::bump(this as usize);
+            crate::descriptor::texture_made(this as usize);
+            return adopted;
+        }
         // (`VICTORY_BAKE_REUSE_KEEP=1`) Adopt a retained GPU-written host copy if
         // one exists at this address with matching layout and untouched title memory.
         if fills(&r.desc)
@@ -1870,7 +1891,13 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 "depth texture with unordered access"
             );
         }
-        let state = crate::host::legal_state(&texture, crate::host::texture_state(r.host.state));
+        // (`VICTORY_ALIAS_CAST`) A castable texture is made in the common
+        // layout (legacy barriers need it there): its lists start from it.
+        let state = if crate::texture::alias_cast::on() && crate::texture::alias_cast::castable(&texture) {
+            0
+        } else {
+            crate::host::legal_state(&texture, crate::host::texture_state(r.host.state))
+        };
         let mut host = match tiled {
             Some(tiled) => HostTexture::new_tiled(texture, state, tiled),
             None => HostTexture::new(texture, state),
@@ -3340,6 +3367,21 @@ fn host_texture_as(
         }
         value
     });
+    // (`VICTORY_ALIAS_CAST=1`) A target placed views read in another format:
+    // castable to it.
+    if !reserved
+        // SAFETY: the description has the host layout (as below).
+        && let Some(t) = crate::texture::alias_cast::create(
+            &host.device,
+            unsafe { &*(&raw const d).cast::<D3D12_RESOURCE_DESC>() },
+            clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
+        )
+    {
+        crate::host::name(&t, || {
+            format!("texture {}x{} f{} flags {:#x} castable", d.width, d.height, d.format, d.flags)
+        });
+        return Ok(t);
+    }
     // In a piece of a block (`VICTORY_TEXTURE_HEAPS=1`).
     if blockable
         && !reserved

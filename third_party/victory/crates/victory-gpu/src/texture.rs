@@ -23,8 +23,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use crate::host::{HostList, host};
 use crate::object::This;
 
-#[cfg(all(test, windows))]
-mod alias_cast;
+pub(crate) mod alias_cast;
 pub(crate) mod alias_skip;
 pub(crate) mod blind_hash;
 pub(crate) mod card_mips;
@@ -240,12 +239,21 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     const COPY_DEST: u32 = 0x400;
     const COPY_SOURCE: u32 = 0x800;
     crate::resource::card_kept::alias_fill(placed, source);
-    let (Some(to), Some(from)) = (
-        crate::resource::host_resource(placed),
+    // (The source first: with `VICTORY_ALIAS_CAST` the placed texture's host
+    // copy, made now, can be the source's own.)
+    let (Some(from), Some(to)) = (
         crate::resource::host_resource(source),
+        crate::resource::host_resource(placed),
     ) else {
         return false;
     };
+    if alias_cast::on() {
+        if from == to {
+            alias_cast::note_left_out();
+            return true;
+        }
+        alias_cast::note_copied();
+    }
     let Some(host) = host() else { return false };
     let inside = crate::resource::placed_inside::inside_parts(placed, source)
         .or_else(|| crate::resource::alias_compatible::copy_parts(placed, source));

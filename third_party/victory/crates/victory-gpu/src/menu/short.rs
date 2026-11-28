@@ -4,6 +4,7 @@
 /// `(name, line)`, sorted by name.
 pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_ACTIVATE_RAYS", "Runs the screen probes' ray picking even when every ray is a miss."),
+    ("VICTORY_ALIAS_CAST", "Lighting textures read in another format share one texture: no alias copy."),
     ("VICTORY_ALIAS_DIRECT", "Copies between aliased texture formats directly, not through a buffer."),
     ("VICTORY_ALIAS_PINS", "Keeps alias copy sources alive, fixing random or specked surfaces."),
     ("VICTORY_ALIAS_RUNS", "Maps a run of alias pages with one view instead of one per page."),
