@@ -94,6 +94,7 @@ mod glass_patch;
 mod shadow_patch;
 mod walk_find;
 mod walk_splice;
+mod vbuffer_near;
 mod hit_only;
 #[cfg(all(test, windows))]
 mod descriptor_tests;
@@ -166,6 +167,7 @@ pub use lower::with_uniform_strict;
 pub use rect::rect_list_gs;
 pub use glass_splice::{GLASS_TRACE, Marker, native_glass};
 pub use shadow_splice::native_shadow;
+pub use vbuffer_near::native_vbuffer_near;
 pub use walk_splice::{native_shadow_auto, native_vbuffer, shadow_auto_binding};
 pub use shadow_patch::{ShadowBinding, shadow_binding};
 pub use miss_sky::miss_sky_key;
@@ -482,7 +484,9 @@ pub fn host_form(c: &Container, native: &mut NativeProgram) -> bool {
     if walk_splice::native_shadow_auto() && walk_splice::rewrite(native) {
         return true;
     }
-    if walk_splice::native_vbuffer() && walk_splice::rewrite_vbuffer(&c.digest, native) {
+    if (walk_splice::native_vbuffer() || vbuffer_near::native_vbuffer_near())
+        && walk_splice::rewrite_vbuffer(&c.digest, native)
+    {
         return true;
     }
     lower::host_max_wave() == 32

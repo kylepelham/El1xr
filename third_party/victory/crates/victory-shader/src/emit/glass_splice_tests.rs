@@ -133,7 +133,7 @@ fn each_trap_temporary_is_its_marker() {
         assert_eq!(res.bvh.len(), 1);
         assert_eq!(
             res.bvh[0].1,
-            BvhNodes::Native(Marker { near, indices }),
+            BvhNodes::Native(Marker { near, indices, front: false }),
             "ttmp{}",
             ttmp - 108
         );

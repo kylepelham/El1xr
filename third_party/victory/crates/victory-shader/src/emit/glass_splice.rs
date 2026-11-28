@@ -47,6 +47,9 @@ pub struct Marker {
     /// The committed hit's indices (instance index, primitive, geometry,
     /// contribution) rather than the hit, distance and barycentrics.
     pub indices: bool,
+    /// The hit part's first dword is the hit's DXR hit kind (0xfe front face, 0xff back face; 0
+    /// on a miss) rather than 1 (the instruction's `slc` bit, `VICTORY_NATIVE_VBUFFER_NEAR`).
+    pub front: bool,
 }
 
 /// The marker a node test's descriptor operand `rsrc` makes, if it is one:
@@ -60,6 +63,7 @@ pub(crate) fn marker(rsrc: &Operand) -> Option<Marker> {
     (k < 16 && k % 4 == 0).then_some(Marker {
         near: k >= 8,
         indices: k % 8 == 4,
+        front: false,
     })
 }
 
@@ -75,10 +79,11 @@ mod tests {
     #[test]
     fn trap_temporaries_name_the_four_markers() {
         let at = |code| marker(&Operand::Scalar { code, dwords: 4 });
-        assert_eq!(at(108), Some(Marker { near: false, indices: false }));
-        assert_eq!(at(112), Some(Marker { near: false, indices: true }));
-        assert_eq!(at(116), Some(Marker { near: true, indices: false }));
-        assert_eq!(at(120), Some(Marker { near: true, indices: true }));
+        let m = |near, indices| Some(Marker { near, indices, front: false });
+        assert_eq!(at(108), m(false, false));
+        assert_eq!(at(112), m(false, true));
+        assert_eq!(at(116), m(true, false));
+        assert_eq!(at(120), m(true, true));
         // The title's descriptors: ordinary SGPRs, never a marker.
         assert_eq!(at(8), None);
         assert_eq!(at(104), None);
