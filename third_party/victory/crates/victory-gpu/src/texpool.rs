@@ -280,6 +280,9 @@ struct Pool<B> {
     reuse: bool,
     dirty: Vec<Piece>,
     clearing: VecDeque<(u64, Piece)>,
+    /// (entryhitch, `VICTORY_BUFFER_BLOCK_THREAD`) Rings the thread that makes this pool's
+    /// blocks ahead; with it a taker never makes a block ahead itself.
+    aside: Option<fn()>,
 }
 
 impl<B: Clone> Pool<B> {
@@ -296,6 +299,7 @@ impl<B: Clone> Pool<B> {
             reuse: false,
             dirty: Vec::new(),
             clearing: VecDeque::new(),
+            aside: None,
         }
     }
 
@@ -328,6 +332,7 @@ impl<B: Clone> Pool<B> {
             reuse: false,
             dirty: Vec::new(),
             clearing: VecDeque::new(),
+            aside: None,
         }
     }
 
@@ -842,11 +847,18 @@ fn take_from<B: Clone + 'static>(
         time(which, T_WAIT_US, us(waited));
         if let Some(taken) = p.cut(len, align, at, ripe, &mut freed) {
             let ahead = p.wants_ahead(ripe) && !p.making && !p.held_back(at);
-            p.making |= ahead;
+            let aside = p.aside;
+            // With a thread of its own the pool's blocks ahead are its (it sets `making`).
+            p.making |= ahead && aside.is_none();
             drop(p);
             let_go(which, std::mem::take(&mut freed));
             if ahead {
-                make_into(pool, which, ripe.started, &make);
+                match aside {
+                    Some(ring) => ring(),
+                    None => {
+                        make_into(pool, which, ripe.started, &make);
+                    }
+                }
             }
             break Some(taken);
         }
