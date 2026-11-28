@@ -2049,8 +2049,10 @@ mod tests {
         let _ = translated.set(Some(Translated {
             host,
             used: Vec::new(),
-            tables: crate::draw::TablePlan::new(&[], &[], &[]),
+            tables: crate::draw::TablePlan::new(&[], &[], &[], &[]),
             stores: false,
+            memory_stores: false,
+            raw_memory: false,
             dxil: Mutex::new(Some(Arc::new(dxil))),
         }));
         let shader = Shader {
