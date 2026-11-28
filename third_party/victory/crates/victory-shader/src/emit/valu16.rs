@@ -254,6 +254,8 @@ impl Lower<'_> {
                 self.half_fsrc(inst, 2)?
             };
             let r = match name {
+                // Rounded to odd in f32 so the f16 conversion rounds once (`VICTORY_F16_FMA_ONCE`).
+                "v_fma_f16" | "v_fmac_f16" if super::fma16::on() => self.fma16_once(a, b, acc),
                 // shortcut: fused f16 multiply-adds as FMad in f32 (the
                 // product is exact; the sum rounds twice).
                 "v_fma_f16" | "v_fmac_f16" | "v_mad_f16" | "v_mac_f16" => self.fmad(a, b, acc),
@@ -538,6 +540,7 @@ impl Lower<'_> {
                     "mul_f16" => self.s.m.bin(c, Bin::Mul, xs[0], xs[1]),
                     "min_f16" => self.max_min(false, xs[0], xs[1]),
                     "max_f16" => self.max_min(true, xs[0], xs[1]),
+                    _ if super::fma16::on() => self.fma16_once(xs[0], xs[1], xs[2]),
                     // shortcut: FMad in f32, as v_fma_f16.
                     _ => self.fmad(xs[0], xs[1], xs[2]),
                 };

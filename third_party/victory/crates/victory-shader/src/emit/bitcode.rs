@@ -236,6 +236,8 @@ pub(crate) struct Module {
     tags: HashMap<u32, Tag>,
     /// A block that was closed by a meet: later instructions aimed at it belong in the continuation.
     redirect: HashMap<usize, usize>,
+    /// The entry's `"fp32-denorm-mode"` (`VICTORY_FP32_DENORM`); `None` leaves it out (`any`).
+    pub fp32_denorm: Option<&'static str>,
 }
 
 impl Module {
@@ -684,7 +686,8 @@ impl Module {
         w.enter(MODULE_BLOCK, 3);
         w.record(1, &[1]); // VERSION: relative value ids
 
-        // Attribute groups 1-4 and one list per group.
+        // Attribute groups 1-4 and one list per group; with a denormal mode, group 5 for the
+        // entry: the string attribute with a value (kind 4) "fp32-denorm-mode"="<mode>".
         w.enter(PARAMATTR_GROUP_BLOCK, 3);
         for (id, kinds) in [
             (1, &[18u64, 20][..]),
@@ -698,9 +701,18 @@ impl Module {
             }
             w.record(3, &r);
         }
+        if let Some(mode) = self.fp32_denorm {
+            let mut r = vec![ENTRY_ATTR, 0xFFFF_FFFF, 4];
+            r.extend(chars("fp32-denorm-mode"));
+            r.push(0);
+            r.extend(chars(mode));
+            r.push(0);
+            w.record(3, &r);
+        }
         w.exit();
         w.enter(PARAMATTR_BLOCK, 3);
-        for id in 1..=4 {
+        let lists = if self.fp32_denorm.is_some() { ENTRY_ATTR } else { 4 };
+        for id in 1..=lists {
             w.record(2, &[id]);
         }
         w.exit();
@@ -766,7 +778,11 @@ impl Module {
         for f in &self.funcs {
             // [type, cc, isproto, linkage, paramattr, align, section,
             // visibility, gc, unnamed_addr, prologue, dllstorage, comdat, prefix]
-            let attr = f.attr.map_or(0, |a| a as u64);
+            let attr = match f.attr {
+                Some(a) => a as u64,
+                None if f.body && self.fp32_denorm.is_some() => ENTRY_ATTR,
+                None => 0,
+            };
             w.record(
                 8,
                 &[
@@ -1029,6 +1045,8 @@ impl Module {
 }
 
 const MODULE_BLOCK: u64 = 8;
+/// The entry's attribute group and list (its denormal mode), after [`Attr`]'s.
+const ENTRY_ATTR: u64 = 5;
 const PARAMATTR_BLOCK: u64 = 9;
 const PARAMATTR_GROUP_BLOCK: u64 = 10;
 const CONSTANTS_BLOCK: u64 = 11;

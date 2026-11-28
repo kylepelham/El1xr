@@ -24,27 +24,73 @@ use std::time::Instant;
 static BESIDE: victory_core::settings::Live =
     victory_core::settings::Live::flag("VICTORY_FLUSH_BESIDE");
 
-/// Whether the flush that ends this submission's preparing runs its
-/// refreshes beside the preludes: the switch, preludes to record, and
-/// refreshes that would wake the kept threads.
-pub(super) fn wanted(batch: &Batch, preludes: bool) -> bool {
-    preludes && BESIDE.get_bool() && super::wide_refresh() && batch.ops.copies.len() >= 2
+/// (feedcard, #88) `VICTORY_FLUSH_FILLS_BESIDE=1` (Live, off by default): with
+/// `VICTORY_FLUSH_BESIDE=1`, upload-memory fills (`pending_fills`, ~0.77 ms/frame
+/// across 23 flushes / 5.4 MB) run on the submitting thread right after the
+/// preludes while `victory-flush-beside` is already running host-copy refreshes,
+/// instead of running serially before `victory-flush-beside` starts.
+///
+/// Safe: upload-memory fills only read title memory into mapped D3D12 upload
+/// buffers (`Step::Fill`); neither preludes nor host-copy refreshes read those
+/// upload buffers or write title memory, and the fills run serially on the
+/// submitting thread (no `wide_chunks` wake-up, so zero worker contention) and
+/// finish before `run` returns.
+static FILLS_BESIDE: victory_core::settings::Live =
+    victory_core::settings::Live::flag("VICTORY_FLUSH_FILLS_BESIDE");
+
+#[cfg(test)]
+thread_local! {
+    static FILLS_FORCED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// Since the last line: flushes, refresh us on the beside thread, prelude us
-/// meanwhile, us waited for the refreshes after the preludes.
-static STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+pub(super) fn fills_beside() -> bool {
+    #[cfg(test)]
+    if let Some(forced) = FILLS_FORCED.with(std::cell::Cell::get) {
+        return forced;
+    }
+    FILLS_BESIDE.get_bool()
+}
+
+/// Whether the flush that ends this submission's preparing runs its
+/// refreshes beside the preludes (or beside upload fills when
+/// `VICTORY_FLUSH_FILLS_BESIDE=1`): the switch, work to overlap, and
+/// refreshes that would wake the kept threads.
+pub(super) fn wanted(batch: &Batch, preludes: bool) -> bool {
+    let overlap_work = preludes || (fills_beside() && !batch.pending_fills.is_empty());
+    overlap_work && BESIDE.get_bool() && super::wide_refresh() && batch.ops.copies.len() >= 2
+}
+
+/// Since the last line: [0] flushes, [1] refresh us on the beside thread,
+/// [2] prelude us meanwhile, [3] us waited for the refreshes after them,
+/// [4] fills us before launching beside, [5] textures us before launching beside,
+/// [6] fills us copied beside the refreshes on the submitting thread.
+static STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// The flush that ends a submission's preparing, with `preludes` recorded
-/// while its refreshes run. Fills and texture checks first, on this thread.
+/// while its refreshes run. Texture checks (and fills unless
+/// `VICTORY_FLUSH_FILLS_BESIDE=1`) run first on this thread.
 pub(super) fn run(batch: &mut Batch, preludes: impl FnOnce()) {
     let began = Instant::now();
+    let move_fills = fills_beside();
     flush::last(|| {
-        let copies = {
+        let (copies, fills, fills_before_us, tex_before_us) = {
             let _hitch = crate::hitch::span(crate::hitch::Phase::Copies);
-            batch.flush_fills();
+            let t_fills = Instant::now();
+            let fills = if move_fills {
+                batch.take_fills()
+            } else {
+                batch.flush_fills();
+                Vec::new()
+            };
+            let fills_us = if move_fills {
+                0
+            } else {
+                t_fills.elapsed().as_micros() as u64
+            };
+            let t_tex = Instant::now();
             batch.flush_textures();
-            batch.ops.take()
+            let tex_us = t_tex.elapsed().as_micros() as u64;
+            (batch.ops.take(), fills, fills_us, tex_us)
         };
         flush::add(F::Flushes, 1);
         flush::add(F::Copies, copies.len() as u64);
@@ -72,16 +118,30 @@ pub(super) fn run(batch: &mut Batch, preludes: impl FnOnce()) {
             refreshed.store(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         });
         PREP_PARTS[6].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
-        let (beside_us, wait_us) = overlap(work, preludes, || {
-            crate::hitch::span(crate::hitch::Phase::Copies)
-        });
-        PREP_PARTS[5].fetch_add(beside_us, Ordering::Relaxed);
-        PREP_PARTS[6].fetch_add(wait_us, Ordering::Relaxed);
+        let mut preludes_us = 0u64;
+        let mut fills_beside_us = 0u64;
+        let (_, wait_us) = overlap(
+            work,
+            || {
+                let t_pre = Instant::now();
+                preludes();
+                preludes_us = t_pre.elapsed().as_micros() as u64;
+                if !fills.is_empty() {
+                    fills_beside_us = Batch::flush_fills_serial(fills);
+                }
+            },
+            || crate::hitch::span(crate::hitch::Phase::Copies),
+        );
+        PREP_PARTS[5].fetch_add(preludes_us, Ordering::Relaxed);
+        PREP_PARTS[6].fetch_add(fills_beside_us + wait_us, Ordering::Relaxed);
         flush::add(F::TotalUs, began.elapsed().as_micros() as u64);
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(refresh_us.load(Ordering::Relaxed), Ordering::Relaxed);
-        STATS[2].fetch_add(beside_us, Ordering::Relaxed);
+        STATS[2].fetch_add(preludes_us, Ordering::Relaxed);
         STATS[3].fetch_add(wait_us, Ordering::Relaxed);
+        STATS[4].fetch_add(fills_before_us, Ordering::Relaxed);
+        STATS[5].fetch_add(tex_before_us, Ordering::Relaxed);
+        STATS[6].fetch_add(fills_beside_us, Ordering::Relaxed);
     });
     crate::watch::ask_once_end();
 }
@@ -171,11 +231,17 @@ pub(super) fn line(frames: f64) {
     }
     let ms = |us: u64| us as f64 / (frames * 1000.0);
     tracing::info!(
-        "flush beside the preludes per frame (VICTORY_FLUSH_BESIDE=1): {:.1} flushes, refreshes {:.2} ms on their thread, \
-         preludes {:.2} ms recorded meanwhile, {:.2} ms waited for the refreshes after them",
+        "flush beside the preludes per frame (VICTORY_FLUSH_BESIDE=1, VICTORY_FLUSH_FILLS_BESIDE={}): {:.1} flushes, \
+         before {:.2} ms (fills {:.2}, textures {:.2}), refreshes {:.2} ms on their thread, \
+         preludes {:.2} ms recorded meanwhile, fills beside {:.2} ms, {:.2} ms waited for the refreshes after them",
+        u8::from(fills_beside()),
         s[0] as f64 / frames,
+        ms(s[4] + s[5]),
+        ms(s[4]),
+        ms(s[5]),
         ms(s[1]),
         ms(s[2]),
+        ms(s[6]),
         ms(s[3]),
     );
 }
@@ -266,5 +332,78 @@ mod tests {
         victory_core::settings::set("VICTORY_FLUSH_BESIDE", "").unwrap();
         assert!(now, "a change takes effect while running");
         assert!(!BESIDE.get_bool());
+    }
+
+    #[test]
+    fn fills_beside_switch_is_live() {
+        victory_core::settings::check_live(
+            "VICTORY_FLUSH_FILLS_BESIDE",
+            "1",
+            || FILLS_BESIDE.get_bool(),
+            false,
+            true,
+        );
+    }
+
+    /// Randomized byte-identity test: `VICTORY_FLUSH_FILLS_BESIDE=1` copies the exact same
+    /// bytes into upload destinations as `=0`, after preludes and before `run` returns,
+    /// leaving `pending_fills` empty.
+    #[test]
+    fn fills_beside_copies_identical_bytes_and_empties_batch() {
+        let mut seed = 0xfeed_c0de_u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for round in 0..8 {
+            let src_len = 64 * 1024;
+            let src: Vec<u8> = (0..src_len).map(|_| (next() & 0xff) as u8).collect();
+            let mut dst_off = vec![0xAAu8; src_len];
+            let mut dst_on = vec![0xAAu8; src_len];
+            let mut ranges = Vec::new();
+            let mut at = 0usize;
+            while at < src_len {
+                let gap = ((next() as usize) % 512) & !15;
+                at = at.saturating_add(gap);
+                if at >= src_len {
+                    break;
+                }
+                let len = (16 + ((next() as usize) % 4096)).min(src_len - at);
+                ranges.push((at, len));
+                at += len;
+            }
+            for (flag, dst) in [(false, &mut dst_off), (true, &mut dst_on)] {
+                let mut batch = Batch::default();
+                for &(off, len) in &ranges {
+                    batch.pending_fills.push((
+                        dst.as_mut_ptr() as usize + off,
+                        src.as_ptr() as usize + off,
+                        len,
+                    ));
+                }
+                let prelude_saw_untouched = std::sync::atomic::AtomicBool::new(false);
+                let first_dst = dst.as_ptr() as usize + ranges[0].0;
+                FILLS_FORCED.with(|c| c.set(Some(flag)));
+                run(&mut batch, || {
+                    // When fills run beside (after preludes), dst has not been overwritten yet
+                    // during prelude recording unless fills ran beforehand.
+                    // SAFETY: `first_dst` is inside `dst` and not written until after prelude.
+                    let byte = unsafe { *(first_dst as *const u8) };
+                    prelude_saw_untouched.store(byte == 0xAA, Ordering::SeqCst);
+                });
+                FILLS_FORCED.with(|c| c.set(None));
+                assert!(batch.pending_fills.is_empty(), "round {round} flag={flag}");
+                if flag {
+                    assert!(
+                        prelude_saw_untouched.load(Ordering::SeqCst)
+                            || src[ranges[0].0] == 0xAA,
+                        "fills should run after preludes when FILLS_BESIDE=1"
+                    );
+                }
+            }
+            assert_eq!(dst_off, dst_on, "round {round}: identical upload bytes");
+        }
     }
 }
