@@ -353,6 +353,7 @@ if (-not $NoTunedSettings) {
         VICTORY_SWEEP_FAST               = '1'         # batch 5AB streaming bundle: texture sweep resumes faster (p99 137 vs 156-196 ms, worst frame 802 vs 958-2168 ms)
         VICTORY_PLACED_FIRST_MIP_ARRAY   = '1'         # batch 5AB streaming bundle: placed array textures described from their first mip
         VICTORY_POOL_FENCE_REST          = '1'         # batch 5AB streaming bundle: pool pieces rest on their fence before reuse (held 0)
+        VICTORY_BAKE_WORLD_OWN           = '1'         # batch 5AB: world bake draws make only their own textures (world bake stalls 0 vs 93-98, >250 ms frames 4 vs 7-10)
         VICTORY_MENU                     = '1'         # in-game settings menu: F9 (or View+Menu held 1 s); inert while closed
     }
     foreach ($name in $tuned.Keys) {
