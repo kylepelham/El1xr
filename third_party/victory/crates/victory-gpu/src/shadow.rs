@@ -7522,6 +7522,12 @@ pub(super) fn bump_view_epoch() {
     VIEW_EPOCH.fetch_add(1, Ordering::Release);
 }
 
+/// [`bump_view_epoch`] (tests).
+#[cfg(test)]
+pub(crate) fn bump_view_epoch_for_test() {
+    bump_view_epoch();
+}
+
 /// The windows' table, to change it.
 fn loose_write() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, u64), Arc<Shadow>>> {
     SHAPE.fetch_add(1, Ordering::Release);
