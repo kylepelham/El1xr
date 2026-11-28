@@ -13,6 +13,10 @@
   (the game peaks at 33-35 GB of private commit; a suspended build keeps all of its own): waits for
   running builds while holding the build slots that free up, then preempts (kills) the build trees
   holding the most and leaves a marker for the writer's dev.py, which waits for the run and retries.
+- `card_tests` / `clear_card_tests`: test runs (they make D3D12 devices on the card: WARP and the
+  hardware adapter) never share the card with a game run. A test run leaves a marker, then waits,
+  with no time limit, while anyone else holds the gpu lock; whoever takes the gpu lock kills the
+  test trees of live markers (`preempt`), whose dev.py retries once the run ends.
 - `wait_for_game_room`: builds, tests and gates wait while a game run holds the gpu lock and free
   commit is under `WRITER_COMMIT_GB` or free physical RAM under `writer_phys_gb()` (a trimmed game
   crawls: run b5aa 03_ff).
@@ -827,6 +831,99 @@ def wait_for_game_room(
     if said is not None:
         out(f"DEV {name}: going on after waiting {waited:.0f}s for the game run")
     return waited
+
+
+CARD_TESTS_DIR = "card_tests"
+
+
+def card_marker(locks_dir: Path, pid: int) -> Path:
+    return locks_dir / CARD_TESTS_DIR / str(pid)
+
+
+@contextlib.contextmanager
+def card_tests(
+    locks_dir: Path, gpu_lock: Path, name: str, poll_s: float | None = None,
+    sleep: Callable[[float], None] = time.sleep, out: Callable[[str], None] = print,
+    pid: int | None = None,
+) -> Iterator[float]:
+    """Test runs (they make devices on the card): leaves this process's marker, then checks the
+    gpu lock; while someone else holds it, takes the marker away and waits (no time limit), so no
+    test device meets a game run. The marker is written before the check, and a game run looks for
+    markers after taking the lock (`clear_card_tests`): one of the two always sees the other.
+    Yields the seconds waited; the marker goes when the tests end."""
+    poll_s = COMMIT_POLL_S if poll_s is None else poll_s
+    marker = card_marker(locks_dir, os.getpid() if pid is None else pid)
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    t0 = time.monotonic()
+    said = None
+    while True:
+        marker.write_text(name + "\n", encoding="utf-8")
+        if not held_by_other(gpu_lock):
+            break
+        with contextlib.suppress(OSError):
+            marker.unlink()
+        now = time.monotonic()
+        if said is None or now - said >= 60:
+            out(f"DEV {name}: waiting for the gpu lock: a game run holds the card and tests make devices "
+                f"on it ({now - t0:.0f}s)")
+            said = now
+        sleep(poll_s)
+    waited = time.monotonic() - t0
+    if said is not None:
+        out(f"DEV {name}: the gpu lock is free after {waited:.0f}s; tests start")
+    try:
+        yield waited
+    finally:
+        with contextlib.suppress(OSError):
+            marker.unlink()
+
+
+def clear_card_tests(
+    locks_dir: Path, what: str, psutil_module=None, out: Callable[[str], None] = print,
+    wait_s: float = 15.0,
+) -> int:
+    """Inside the gpu lock, before the card is used: kills the tests of every live card-test marker
+    (`card_tests`; its dev.py lives on and retries after the run, `preempt`), waits up to `wait_s`
+    for them to exit, and drops stale markers. Returns how many test trees were stopped."""
+    folder = locks_dir / CARD_TESTS_DIR
+    try:
+        markers = sorted(folder.iterdir())
+    except OSError:
+        return 0
+    psutil = psutil_module
+    if psutil is None:
+        try:
+            import psutil
+        except ImportError:
+            psutil = None
+    me = os.getpid() if psutil is None else psutil.Process().pid
+    stopped = 0
+    for marker in markers:
+        try:
+            pid = int(marker.name)
+        except ValueError:
+            continue
+        if pid == me:
+            continue
+        if psutil is None or not psutil.pid_exists(pid):
+            with contextlib.suppress(OSError):
+                marker.unlink()
+            continue
+        try:
+            owner = psutil.Process(pid)
+            procs = owner.children(recursive=True)
+            label = " ".join(owner.cmdline()[1:])[:120]
+        except Exception:
+            continue
+        out(f"DEV {what}: stopping the tests of pid {pid} ({label or marker.read_text(errors='replace').strip()}): "
+            f"they make devices on the card; its dev.py retries after the run")
+        preempt(Tree(pid, pid, procs, label=f"card tests: {label}"), locks_dir, what)
+        with contextlib.suppress(Exception):
+            psutil.wait_procs(procs, timeout=wait_s)
+        with contextlib.suppress(OSError):
+            marker.unlink()
+        stopped += 1
+    return stopped
 
 
 def preempt_marker(locks_dir: Path, pid: int) -> Path:

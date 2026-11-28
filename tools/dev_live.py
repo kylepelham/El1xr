@@ -19,6 +19,18 @@ CLUSTER_S of each other. Every frame line, pacing window and hitch line is attri
 less the first `drop_s` seconds and anything before the world settled. Per set: the median over its segments of
 fps, prep ms, p50, p99 and hitches a minute; and a noise flag for every figure whose same-set spread (A vs A,
 B vs B) exceeds the A-vs-B difference.
+
+`paired` (#273 round 6h, `bracketed`): every B segment against the mean of the A segments before and after it, in
+log fps frame-weighted over its pacing windows: the paired test `train --verdict` judges live arms by. On the fast-boot
+save, segments from world entry +80 s on lie in the static prison cell (null spread 2.8 % per launch); earlier ones in
+the diner cutscene (10 %), and `paired["diner"]` says so. Best: `start_s = 112`, `segment_s = 10`, `drop_s = 2`,
+`segments = 7` (world entry is about 28 s after launch; the cell is known static to world +150 s), `seconds` >= 190.
+
+Pacing windows are 5 s long and only those wholly inside a segment count, so a 10 s segment holds one or none: the
+paired test reads each segment's frame time from the card-clock lines instead (`the card's clock per frame`, about
+one a second: frame ms = idle ms / (1 - busy)), `card_fps` = 1000 / their mean, from CARD_MIN_SAMPLES of them. A
+segment needs CARD_MIN_KEPT_S after `drop_s`; the medians of the pacing figures still need MIN_KEPT_S. Null spread
+of 10 s segments with 2 s dropped, cell, 48 runs' worth: 2.6 % per launch (`classdepth/dev/cell_live_card.py`).
 """
 
 from __future__ import annotations
@@ -42,6 +54,11 @@ MIN_KEPT_S = 10.0
 EDGE_S = 0.25
 WORLD_DRAWS_MIN = 100.0
 LOADING_P50_MS = 100.0
+CELL_FROM_WORLD_S = 80.0
+CARD_MIN_KEPT_S = 5.0
+CARD_MIN_SAMPLES = 3
+CARD_RE = re.compile(r"the card's clock per frame: nothing of ours queued ([0-9.]+) ms \(the card about ([0-9.]+)% busy")
+WORLD_ENTRY_DRAWS = 200.0
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+Z)\s+")
@@ -93,6 +110,18 @@ def _short(name: str) -> str:
     return name.removeprefix("VICTORY_")
 
 
+# `VICTORY_LIVE_RESOLUTION=1` makes these Live in the registry (settings::apply_of) though the table says Restart.
+LIVE_RESOLUTION_ROWS = frozenset({"VICTORY_RESOLUTION", "VICTORY_UPSCALE", "VICTORY_UPSCALE_QUALITY"})
+
+
+def kind_of(kinds: dict[str, str], key: str, *values: dict[str, str]) -> str | None:
+    """`key`'s apply kind for a launch with each of `values`: Live for the resolution rows when every one has
+    `VICTORY_LIVE_RESOLUTION=1`, else the registry's."""
+    if key in LIVE_RESOLUTION_ROWS and values and all(v.get("VICTORY_LIVE_RESOLUTION", "").strip() == "1" for v in values):
+        return "Live"
+    return kinds.get(key)
+
+
 def parse_live(raw: object, sets: dict[str, dict[str, str]], kinds: dict[str, str] | None) -> dict[str, LiveArm]:
     """The plan's `[live.<name>]` arms. `kinds` (the registry's apply kind per setting, None without a registry)
     refuses scheduling a setting that is not Live."""
@@ -119,7 +148,7 @@ def parse_live(raw: object, sets: dict[str, dict[str, str]], kinds: dict[str, st
                 continue
             if key not in va or key not in vb:
                 raise LiveError(f"{where}: {key} differs but only one set gives it; give it in both (e.g. its default)")
-            if kinds is not None and kinds.get(key) != "Live":
+            if kinds is not None and kind_of(kinds, key, va, vb) != "Live":
                 kind = kinds.get(key, "not in the settings registry")
                 raise LiveError(f"{where}: {key} is {kind}, not Live: it needs its own boot (a set arm)")
             keys[key] = (va[key], vb[key])
@@ -136,8 +165,8 @@ def parse_live(raw: object, sets: dict[str, dict[str, str]], kinds: dict[str, st
             drop_s=float(table.get("drop_s", DEFAULT_DROP_S)),
             quiet=bool(table["quiet"]) if "quiet" in table else None,
         )
-        if arm.segments < 2 or arm.segment_s <= arm.drop_s + MIN_KEPT_S:
-            raise LiveError(f"{where}: at least 2 segments, each longer than drop_s + {MIN_KEPT_S:g} s")
+        if arm.segments < 2 or arm.segment_s < arm.drop_s + CARD_MIN_KEPT_S:
+            raise LiveError(f"{where}: at least 2 segments, each at least drop_s + {CARD_MIN_KEPT_S:g} s")
         arms[name] = arm
     return arms
 
@@ -159,6 +188,7 @@ class LiveLog:
     frames: list[tuple[datetime, float, float, float]] = field(default_factory=list)
     pacing: list[tuple[datetime, float, float, float, float, float, float]] = field(default_factory=list)
     hitches: list[tuple[datetime, float]] = field(default_factory=list)
+    card: list[tuple[datetime, float]] = field(default_factory=list)
     end: datetime | None = None
 
 
@@ -180,7 +210,17 @@ def parse_log(text: str) -> LiveLog:
             log.pacing.append((ts, secs, frames, p50, p99, over100, draws))
         elif h := dev_stats.parse_hitch_line(line):
             log.hitches.append((ts, h[1]))
+        elif c := CARD_RE.search(line):
+            idle, busy = float(c.group(1)), float(c.group(2))
+            if 0.0 < idle and busy < 99.5:
+                log.card.append((ts, idle / (1.0 - busy / 100.0)))
     return log
+
+
+def card_fps(log: LiveLog, lo: datetime, hi: datetime) -> float | None:
+    """1000 / the mean frame ms of the card-clock lines in (lo, hi]; None under CARD_MIN_SAMPLES."""
+    ms = [m for ts, m in log.card if lo < ts <= hi]
+    return 1000.0 / statistics.fmean(ms) if len(ms) >= CARD_MIN_SAMPLES else None
 
 
 def settled_at(log: LiveLog) -> datetime | None:
@@ -237,6 +277,7 @@ def _figures(log: LiveLog, lo: datetime, hi: datetime) -> dict[str, float] | Non
         "p99_ms": statistics.median(w[4] for w in windows) if windows else 0.0,
         "over100_min": sum(w[5] for w in windows) / secs * 60.0 if secs else 0.0,
         "over250_min": over250 / kept * 60.0 if kept else 0.0,
+        "fw_fps": sum(w[2] for w in windows) / secs if secs else 0.0,
         "frame_lines": float(len(frames)),
         "windows": float(len(windows)),
     }
@@ -264,6 +305,42 @@ def summarise(segments: list[dict[str, object]], metrics: tuple = METRICS) -> tu
     return sets, delta, spread, noisy
 
 
+def world_entry(log: LiveLog) -> datetime | None:
+    """Start of the first pacing window with WORLD_ENTRY_DRAWS draws a frame or more."""
+    first = next((w for w in log.pacing if w[6] >= WORLD_ENTRY_DRAWS), None)
+    return first[0] - timedelta(seconds=first[1]) if first else None
+
+
+def _seg_fps(s: dict[str, object]) -> float:
+    """A segment's fps for the paired test: the card-clock figure, else its pacing windows' frame-weighted fps."""
+    if s.get("card_fps"):
+        return float(s["card_fps"])
+    return float(s["figures"]["fw_fps"]) if "figures" in s else 0.0
+
+
+def bracketed(segments: list[dict[str, object]], world: datetime | None) -> dict[str, object] | None:
+    """Each B segment against the mean of the A segments next to it (one or both), in percent of log fps: mean,
+    standard error and the differences. Only brackets wholly from world + CELL_FROM_WORLD_S on are judged when two or
+    more are; else all are, and `diner` says the judged ones include the cutscene (or the world was never seen)."""
+    cell, every = [], []
+    for i, s in enumerate(segments):
+        if s["label"] != "B" or _seg_fps(s) <= 0:
+            continue
+        around = [segments[j] for j in (i - 1, i + 1)
+                  if 0 <= j < len(segments) and segments[j]["label"] == "A" and _seg_fps(segments[j]) > 0]
+        if not around:
+            continue
+        diff = 100.0 * (math.log(_seg_fps(s)) - statistics.fmean(math.log(_seg_fps(a)) for a in around))
+        every.append(diff)
+        if world is not None and all(float(x["start_s"]) >= CELL_FROM_WORLD_S for x in (s, *around)):
+            cell.append(diff)
+    diffs, diner = (cell, False) if len(cell) >= 2 else (every, True)
+    if not diffs:
+        return None
+    se = statistics.stdev(diffs) / math.sqrt(len(diffs)) if len(diffs) >= 2 else float("inf")
+    return {"n": len(diffs), "mean_pct": statistics.fmean(diffs), "se_pct": se, "diffs": diffs, "diner": diner}
+
+
 def analyse(arm: LiveArm, text: str) -> dict[str, object]:
     """Segments, per-set medians, B-A deltas, noisy figures and problems of a live arm's log."""
     log = parse_log(text)
@@ -274,6 +351,7 @@ def analyse(arm: LiveArm, text: str) -> dict[str, object]:
         problems.append("no `settings: segment` lines: the schedule was not applied (no settings registry?)")
     elif len(groups) != arm.segments:
         problems.append(f"{len(groups)} segments logged, {arm.segments} scheduled")
+    world = world_entry(log)
     segments = []
     for i, (ts, n, values) in enumerate(groups):
         end = groups[i + 1][0] if i + 1 < len(groups) else (log.end or ts)
@@ -282,9 +360,12 @@ def analyse(arm: LiveArm, text: str) -> dict[str, object]:
         if settle is not None and settle > lo:
             lo = settle
         seg: dict[str, object] = {"index": i + 1, "n": n, "label": label, "values": values,
-                                  "kept_s": max(0.0, (end - lo).total_seconds())}
+                                  "kept_s": max(0.0, (end - lo).total_seconds()),
+                                  "start_s": (lo - world).total_seconds() if world else -1.0}
         if label == "?":
             problems.append(f"segment {i + 1} (n={n}) matches neither set: {values}")
+        if settle is not None and seg["kept_s"] >= CARD_MIN_KEPT_S and (cf := card_fps(log, lo, end)):
+            seg["card_fps"] = cf
         if settle is None or seg["kept_s"] < MIN_KEPT_S:
             seg["skipped"] = "before the world settled" if settle is None or settle >= end else "too short"
         else:
@@ -300,7 +381,8 @@ def analyse(arm: LiveArm, text: str) -> dict[str, object]:
         problems.append(f"segment order {''.join(seen)}, scheduled {''.join(expected)}")
     sets, delta, spread, noisy = summarise(segments)
     return {"a": arm.a, "b": arm.b, "keys": {k: list(v) for k, v in arm.keys.items()}, "segments": segments,
-            "sets": sets, "delta": delta, "spread": spread, "noisy": noisy, "problems": problems}
+            "sets": sets, "delta": delta, "spread": spread, "noisy": noisy, "problems": problems,
+            "paired": bracketed(segments, world)}
 
 
 def report_lines(rid: str, result: dict[str, object]) -> list[str]:
@@ -327,6 +409,11 @@ def report_lines(rid: str, result: dict[str, object]) -> list[str]:
             lines.append("| same-set spread | | " + " | ".join(f"{spread[k]:{spec}}" for k, _, spec, _ in METRICS) + " |")
     if result["noisy"]:
         lines += ["", f"A-vs-A spread exceeds A-vs-B for: {', '.join(result['noisy'])} (noise, not an effect)."]
+    paired = result.get("paired")
+    if paired:
+        where = "includes diner segments (before world +80 s)" if paired["diner"] else "cell segments"
+        lines += ["", (f"Paired (B against the A segments around it): {paired['mean_pct']:+.1f}% fps, se "
+                       f"{paired['se_pct']:.1f}%, {paired['n']} B segments ({where}).")]
     skipped = [f"{s['index']}{s['label']} ({s['skipped']})" for s in result["segments"] if "skipped" in s]
     if skipped:
         lines += ["", f"Segments left out: {', '.join(skipped)}."]

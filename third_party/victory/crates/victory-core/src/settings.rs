@@ -402,10 +402,17 @@ pub fn live_var(name: &str) -> Option<String> {
 }
 
 /// When a change of `name` takes effect: live when its table entry says
-/// so or a hook ([`on_change`]) applies it.
+/// so or a hook ([`on_change`]) applies it, and the resolution, upscaler and
+/// quality rows with `VICTORY_LIVE_RESOLUTION=1` (from the start, so a
+/// `VICTORY_SETTINGS_SCHEDULE` read before the hooks takes them).
 pub fn apply_of(name: &str) -> Option<Apply> {
     let info = info(name)?;
-    if info.apply == Apply::Live || store().hooks.iter().any(|(n, _)| *n == name) {
+    let live_res =
+        crate::live_resolution::ROWS.contains(&name) && crate::live_resolution::enabled();
+    if info.apply == Apply::Live
+        || live_res
+        || store().hooks.iter().any(|(n, _)| *n == name)
+    {
         Some(Apply::Live)
     } else {
         Some(info.apply)

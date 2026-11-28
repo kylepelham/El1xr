@@ -44,6 +44,7 @@ use std::sync::{Mutex, Weak};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
+use super::miss_diag::{self, Why};
 use super::{HostHeap, View, make, placed_texture};
 use crate::resource::HostTexture;
 
@@ -117,6 +118,8 @@ struct Shard {
     /// slot to take next when every slot holds one.
     owners: Vec<Option<[u32; 3]>>,
     next: u32,
+    /// (`VICTORY_VIEW_MISS_DIAG`) Records the ring let go, to tell them from new ones.
+    let_go: std::collections::HashSet<[u32; 3]>,
 }
 
 impl Shard {
@@ -133,8 +136,33 @@ impl Shard {
         self.next = (at + 1) % PER_SHARD;
         if let Some(owner) = self.owners[at as usize].replace(key) {
             self.entries.remove(&owner);
+            if miss_diag::on() {
+                if self.let_go.len() >= 1 << 14 {
+                    self.let_go.clear();
+                }
+                self.let_go.insert(owner);
+            }
         }
         at
+    }
+
+    /// (`VICTORY_VIEW_MISS_DIAG`) Why `key` is made again, showing `shows` now.
+    fn why_made(&mut self, key: &[u32; 3], shows: &Shows) -> Why {
+        match self.entries.get(key) {
+            None if self.let_go.remove(key) => Why::RingLetGo,
+            None => Why::NewRecord,
+            Some(e) if e.shows.copies != shows.copies => {
+                if e.shows.copies[0] != shows.copies[0] {
+                    Why::NewBufferCopy
+                } else {
+                    Why::NewOwnCopy
+                }
+            }
+            Some(e) if e.shows.title != shows.title => Why::OtherTexture,
+            Some(e) if e.shows.copy != shows.copy => Why::NewHostCopy,
+            Some(e) if e.shows.first != shows.first => Why::FirstLevel,
+            Some(_) => Why::LevelsFilled,
+        }
     }
 
     /// The slot `key`'s entry has, if it was made from `shows`.
@@ -232,13 +260,20 @@ impl ViewCache {
                 placed = placed_texture(view)?;
                 &placed
             }
-            _ => return None,
+            _ => {
+                miss_diag::note(Why::OtherKind);
+                return None;
+            }
         };
         let &View::Shader(title, _) = shown else {
+            miss_diag::note(Why::OtherKind);
             return None;
         };
         let resource = title as crate::object::This;
-        let copy = crate::resource::host_copy(resource)?;
+        let Some(copy) = crate::resource::host_copy(resource) else {
+            miss_diag::note(Why::NoHostCopy);
+            return None;
+        };
         let shows = Shows {
             title,
             copy: std::sync::Arc::as_ptr(&copy),
@@ -266,12 +301,17 @@ impl ViewCache {
             COUNTS[0].fetch_add(1, Relaxed);
             return Some((copy.texture.clone(), memoizable));
         }
+        if miss_diag::on() {
+            let why = shard.why_made(&key, &shows);
+            miss_diag::note(why);
+        }
         let slot = shard.take(key);
         let made = make(shown, self.slot(base + slot)).and_then(|(kept, _)| kept);
         // A view of anything else than this host copy is not kept (its slot
         // is free again for the next record).
         let Some(texture) = made.filter(|t| t.as_raw() == copy.texture.as_raw()) else {
             shard.owners[slot as usize] = None;
+            miss_diag::note(Why::StandIn);
             return None;
         };
         shard.entries.insert(
@@ -306,7 +346,10 @@ impl ViewCache {
         to: D3D12_CPU_DESCRIPTOR_HANDLE,
     ) -> Option<ID3D12Resource> {
         let (address, len, desc, buffer_view) = super::buffer_srv_args(view)?;
-        let copies = super::buffer_srv_copies(address, len, &desc, buffer_view)?;
+        let Some(copies) = super::buffer_srv_copies(address, len, &desc, buffer_view) else {
+            miss_diag::note(Why::NoHostCopy);
+            return None;
+        };
         let shows = Shows::buffer(&copies);
         let shown = copies.1.as_ref().map_or(&copies.0, |own| &own.0).buffer.clone();
         let device = &crate::host::host()?.device;
@@ -320,6 +363,10 @@ impl ViewCache {
                 slot
             }
             None => {
+                if miss_diag::on() {
+                    let why = shard.why_made(&key, &shows);
+                    miss_diag::note(why);
+                }
                 let slot = shard.take(key);
                 let made = super::buffer_srv_on(
                     copies.0,
@@ -332,6 +379,7 @@ impl ViewCache {
                 .and_then(|(kept, _)| kept);
                 let Some(made) = made.filter(|b| b.as_raw() == shown.as_raw()) else {
                     shard.owners[slot as usize] = None;
+                    miss_diag::note(Why::StandIn);
                     return None;
                 };
                 drop(made);
@@ -373,6 +421,7 @@ impl HostHeap {
         }
         let Some(view) = super::view_at(words[1], words[2]) else {
             COUNTS[2].fetch_add(1, Relaxed);
+            miss_diag::note(Why::NoViewEntry);
             return false;
         };
         let made = cache().and_then(|c| {
