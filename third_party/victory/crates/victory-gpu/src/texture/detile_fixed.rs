@@ -5,12 +5,21 @@
 //! bytes; 2-5x the MB/s on large BC1/BC7 levels offline
 //! (`detile_fixed_runs_bench`).
 
-/// Hands the switch to the detiler; asked before each staging buffer is
+//!
+//! (portscout) `VICTORY_DETILE_RUN_CACHE=1` (live): a texture's layout keeps the
+//! runs it finds for each mip of those swizzles instead of finding them again
+//! for every slice and every refresh (`victory_formats::texture::set_run_cache`,
+//! after TaynanGT/Vice-Tay `5636d87`). The same bytes (`kept_runs_are_byte_exact`).
+
+/// Hands the switches to the detiler; asked before each staging buffer is
 /// detiled.
 pub(super) fn apply() {
     static ON: victory_core::settings::Live =
         victory_core::settings::Live::flag("VICTORY_DETILE_FIXED_RUNS");
+    static KEEP: victory_core::settings::Live =
+        victory_core::settings::Live::flag("VICTORY_DETILE_RUN_CACHE");
     victory_formats::texture::set_fixed_runs(ON.get_bool());
+    victory_formats::texture::set_run_cache(KEEP.get_bool());
 }
 
 #[cfg(test)]
@@ -23,6 +32,15 @@ mod tests {
             "VICTORY_DETILE_FIXED_RUNS",
             "1",
             || ON.get_bool(),
+            false,
+            true,
+        );
+        static KEEP: victory_core::settings::Live =
+            victory_core::settings::Live::flag("VICTORY_DETILE_RUN_CACHE");
+        victory_core::settings::check_live(
+            "VICTORY_DETILE_RUN_CACHE",
+            "1",
+            || KEEP.get_bool(),
             false,
             true,
         );
