@@ -611,6 +611,7 @@ fn work(scheduler: &'static Scheduler) {
             continue;
         };
         drop(lanes);
+        victory_gpu::priority::dstorage_read();
         timing::begin(job.seq);
         let started = std::time::Instant::now();
         let result = execute(&job.request);

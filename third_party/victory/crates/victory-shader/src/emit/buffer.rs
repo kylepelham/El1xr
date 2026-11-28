@@ -485,15 +485,42 @@ impl Lower<'_> {
             if index.is_some() {
                 return Err("a typed-format load by index");
             }
-            let h = self.handle(site, src, false, (11 | u, 0))?;
             let Some(Operand::Vector { reg, .. }) = *data else {
                 return Err("a buffer result");
             };
-            let mut xs = self.format_load(h, off, f, count)?;
+            // (`VICTORY_HEAP_TYPED_BUFFERS=1`) by title address, the same decode
+            let by_address = if uav || halves {
+                None
+            } else {
+                self.tbuffer_by_address(src, off, f, count, guard)?
+            };
+            let mut xs = match by_address {
+                Some(xs) => xs,
+                None => {
+                    let h = self.handle(site, src, false, (11 | u, 0))?;
+                    self.format_load(h, off, f, count)?
+                }
+            };
             // `VICTORY_TBUFFER_D16=1`: two 16-bit channels a VGPR.
             if name.contains("_format_d16_") && super::isa_fixes::Fix::TbufferD16.on() {
                 xs = self.d16_pack(inst, reg, f, xs)?;
             }
+            for (k, x) in xs.into_iter().enumerate() {
+                self.write(inst, Reg::V(reg + k as u8), x, guard);
+            }
+            return Ok(());
+        }
+        // (`VICTORY_HEAP_TYPED_BUFFERS=1`) A format load through a view's own format: by title
+        // address, decoded by the format code the host keeps in the range entry.
+        if typed
+            && !uav
+            && !halves
+            && !d16
+            && let Some(xs) = self.typed_by_address(src, index, off, count, guard)?
+        {
+            let Some(Operand::Vector { reg, .. }) = *data else {
+                return Err("a buffer result");
+            };
             for (k, x) in xs.into_iter().enumerate() {
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }

@@ -25,6 +25,7 @@ use crate::{HleExport, HleModule};
 #[cfg(any(windows, test))]
 mod dualsense;
 mod input_trace;
+mod pad_script;
 
 /// The documented errors.
 pub const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
@@ -609,7 +610,12 @@ impl State {
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
+        let mut pads = pads;
         let any_pad = pads.iter().any(Option::is_some);
+        let run = Duration::from_micros(now);
+        if let Some(pad) = pads.iter_mut().flatten().next() {
+            pad_script::apply(run, pad);
+        }
         for (slot, pad) in pads.into_iter().enumerate() {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
@@ -631,7 +637,9 @@ impl State {
             } else {
                 mouse()
             };
-            Value::Pad(fallback_with(&keys, m, gta))
+            let mut pad = fallback_with(&keys, m, gta);
+            pad_script::apply(run, &mut pad);
+            Value::Pad(pad)
         });
         self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
