@@ -21,6 +21,8 @@ mod capture;
 mod barrier_skip;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod card_share;
+mod card_skip_compare;
+mod card_sync_upload;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod cold_skip;
 pub mod console;
@@ -74,6 +76,8 @@ mod bake_inputs;
 mod bake_publish;
 #[cfg(windows)]
 mod bake_replay;
+#[cfg(windows)]
+mod bake_reuse;
 #[cfg(windows)]
 mod bake_spread;
 #[cfg(windows)]
@@ -156,6 +160,8 @@ mod fetch_check;
 #[cfg(windows)]
 mod relay_runs;
 #[cfg(windows)]
+pub mod report;
+#[cfg(windows)]
 mod screenshot;
 #[cfg(windows)]
 mod snap;
@@ -204,6 +210,8 @@ pub mod pipeline;
 #[cfg(windows)]
 mod primitive;
 mod heap_pass;
+/// (feedcard, #88) `VICTORY_HEAP_PASS_SPLIT`: the heap-buffers pass's slots looked at on helper threads.
+mod heap_pass_split;
 pub mod query;
 pub mod queue;
 /// (mandy 6e80eb8648) `VICTORY_ALIAS_LATER=1`: page-mapping copies mapped behind the title's call.
@@ -262,6 +270,7 @@ mod target_reuse;
 #[cfg(windows)]
 mod skin_watch;
 #[cfg(windows)]
+mod pixel_watch;
 mod tile_args_watch;
 #[cfg(windows)]
 mod material_demand;
@@ -320,6 +329,8 @@ mod tiles;
 pub mod signature;
 #[cfg(windows)]
 mod tex_check;
+#[cfg(all(windows, test))]
+pub(crate) mod test_d3d12_debug;
 mod tex_early;
 #[cfg(windows)]
 mod texback;

@@ -38,6 +38,8 @@ pub(crate) mod plan_split;
 pub(crate) mod plan_snapshot;
 #[path = "shadow_copied_shared.rs"]
 pub(crate) mod copied_shared;
+#[path = "shadow_pending_shared.rs"]
+pub(crate) mod pending_shared;
 #[path = "shadow_refresh_stamp.rs"]
 pub(crate) mod refresh_stamp;
 #[path = "shadow_merge_due.rs"]
@@ -757,7 +759,7 @@ pub(crate) struct Shadow {
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
     /// title memory there is older than the copy.
-    pending: Mutex<pending::Pending>,
+    pending: pending_shared::PendingLock,
     /// Lock-free mirror of `!pending.is_empty()` so read-only buffers and
     /// windows skip acquiring `pending` on every refresh and flight check.
     has_pending: AtomicBool,
@@ -822,6 +824,9 @@ pub(crate) struct Shadow {
     /// Highest `Host::fence` value signalled after a GPU submission that
     /// declared shader writes on this shadow (for lock-free cross-queue sync).
     last_write_fence: AtomicU64,
+    /// (`crate::memory`) Copy number in the title-memory directory (0: none; 1..=cap).
+    /// Bit 31 set once marked for per-list refresh (constant buffers / raw-address copies).
+    pub(crate) memory_copy: std::sync::atomic::AtomicU32,
     #[cfg(test)]
     lazy_opted_in: bool,
 }
@@ -4991,9 +4996,14 @@ pub(crate) fn let_go_idle() {
             })
             .map(|(key, _)| *key)
             .collect();
-        idle.into_iter()
+        let removed: Vec<Arc<Shadow>> = idle
+            .into_iter()
             .filter_map(|key| map.remove(&key))
-            .collect()
+            .collect();
+        if !removed.is_empty() {
+            bump_view_epoch();
+        }
+        removed
     };
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
@@ -5175,7 +5185,7 @@ impl Shadow {
             len,
             copied: copied_shared::CopiedLock::new(CopiedPages::with_base(pages, (start / PAGE as u64) as usize)),
             watched: AtomicU8::new(0),
-            pending: Mutex::default(),
+            pending: pending_shared::PendingLock::default(),
             has_pending: AtomicBool::new(false),
             stamp: refresh_stamp::Stamp::default(),
             flights: Mutex::default(),
@@ -5198,6 +5208,7 @@ impl Shadow {
             deferred_count: AtomicUsize::new(0),
             resync_count: AtomicUsize::new(0),
             last_write_fence: AtomicU64::new(0),
+            memory_copy: std::sync::atomic::AtomicU32::new(0),
             #[cfg(test)]
             lazy_opted_in: lazy_copyback(),
         }
@@ -5343,11 +5354,7 @@ impl Shadow {
         let need_resync = self.resync_count.load(Ordering::Acquire) > 0;
         if from < to && (need_other || need_resync) {
             let busy_raw: Vec<(usize, usize)> = if self.has_pending.load(Ordering::Acquire) {
-                self.pending
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .overlapping(from, to)
-                    .collect()
+                self.pending.look().overlapping(from, to).collect()
             } else {
                 Vec::new()
             };
@@ -5894,8 +5901,7 @@ impl Shadow {
         }
         let busy: Vec<(usize, usize)> = self
             .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .look()
             .overlapping(from, to)
             .map(|(a, e)| (a.max(from), e.min(to)))
             .collect();
@@ -5948,8 +5954,7 @@ impl Shadow {
         }
         let busy: Vec<(usize, usize)> = self
             .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .look()
             .overlapping(from, to)
             .map(|(a, e)| (a.max(from), e.min(to)))
             .collect();
@@ -6003,8 +6008,7 @@ impl Shadow {
         }
         let busy: Vec<(usize, usize)> = self
             .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .look()
             .overlapping(from, to)
             .map(|(a, e)| (a.max(from), e.min(to)))
             .collect();
@@ -6196,7 +6200,7 @@ impl Shadow {
         if crate::trace_va::on() {
             let end = address + len;
             let busy = if self.has_pending.load(Ordering::Acquire) {
-                let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                let pending = self.pending.look();
                 pending.overlapping(address, end).count() as u64
             } else {
                 0
@@ -6273,12 +6277,12 @@ impl Shadow {
             }
             return bytes;
         }
-        let mut busy: Vec<(usize, usize)> = self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .overlapping(from, to)
-            .collect();
+        let prof_p = crate::refresh_prof::start();
+        let mut busy: Vec<(usize, usize)> = self.pending.look().overlapping(from, to).collect();
+        if prof_p.is_some() {
+            crate::refresh_prof::add(crate::refresh_prof::P::PendingCalls, 1);
+            crate::refresh_prof::finish(crate::refresh_prof::P::PendingUs, prof_p);
+        }
         if !busy.is_empty() {
             // Around ranges shaders are writing: the gaps, each as below
             // (in the world most submissions have such ranges; copying the
@@ -6456,6 +6460,7 @@ impl Shadow {
         }
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
+        let prof_u = crate::refresh_prof::start();
         let bytes = if self.deferred_count.load(Ordering::Acquire) > 0 {
             self.copy_unwatched_skipping_deferred(from, to)
         } else if !in_wide() && to - from >= 1 << 20 && wide_threads() > 1 {
@@ -6473,6 +6478,10 @@ impl Shadow {
         } else {
             self.copy(from, to)
         };
+        if prof_u.is_some() {
+            crate::refresh_prof::add(crate::refresh_prof::P::UnwatchedCalls, 1);
+            crate::refresh_prof::finish(crate::refresh_prof::P::UnwatchedUs, prof_u);
+        }
         self.profiled(profiled, from, to, bytes, true);
         #[cfg(feature = "diagnostics")]
         {
@@ -7436,6 +7445,21 @@ pub(crate) fn shape() -> u64 {
     SHAPE.load(Ordering::Acquire)
 }
 
+/// (`VICTORY_TABLE_VIEW_MEMO`) Monotonic epoch bumped *after* any mutation to
+/// `BUFFERS`, `LOOSE` or `EXACT` (while holding its write lock) that could
+/// invalidate a memoized buffer view.
+static VIEW_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub(crate) fn view_epoch() -> u64 {
+    VIEW_EPOCH.load(Ordering::Acquire)
+}
+
+#[inline]
+pub(super) fn bump_view_epoch() {
+    VIEW_EPOCH.fetch_add(1, Ordering::Release);
+}
+
 /// The windows' table, to change it.
 fn loose_write() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, u64), Arc<Shadow>>> {
     SHAPE.fetch_add(1, Ordering::Release);
@@ -7492,7 +7516,8 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
 
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
-    buffers().insert(
+    let mut map = buffers();
+    map.insert(
         (start, resource),
         Entry {
             end: start + len,
@@ -7500,11 +7525,17 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
             building: None,
         },
     );
+    bump_view_epoch();
 }
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
-    let removed = buffers().remove(&(start, resource)).and_then(|e| e.shadow);
+    let removed = {
+        let mut map = buffers();
+        let removed = map.remove(&(start, resource)).and_then(|e| e.shadow);
+        bump_view_epoch();
+        removed
+    };
     if let Some(shadow) = removed
         && shadow.deferred_count.load(Ordering::Acquire) > 0
     {
@@ -7540,15 +7571,23 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
             .filter(|(key, shadow)| shadow.place.is_some() && key.0 + key.1 > at)
             .map(|(key, _)| *key)
             .collect();
+        let before = gone.len();
         gone.extend(keys.into_iter().filter_map(|key| map.remove(&key)));
+        if gone.len() > before {
+            bump_view_epoch();
+        }
     }
     {
         // As `lookup` finds a buffer: among the 256 that start below.
         let mut map = buffers();
+        let before = gone.len();
         for (_, entry) in map.range_mut(..(end, 0)).rev().take(256) {
             if entry.end > at && entry.shadow.as_ref().is_some_and(|s| s.place.is_some()) {
                 gone.extend(entry.shadow.take());
             }
+        }
+        if gone.len() > before {
+            bump_view_epoch();
         }
     }
     let n = gone.len() as u64;
@@ -7577,6 +7616,32 @@ pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
 /// (a root view: the caller reads on to the copy's end).
 pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
     lookup(address, len, false)
+}
+
+/// An already-created host copy holding `[address, address + len)` (never creates a new window
+/// or buffer copy). If a registered title buffer owns the range without a copy yet, returns
+/// `None` instead of falling through to a loose window so the view never aliases a different copy.
+pub(crate) fn find_existing(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    let end = address.checked_add(len.max(1))?;
+    {
+        let map = BUFFERS.read().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, entry)) = map
+            .range(..=(address, usize::MAX))
+            .rev()
+            .take(64)
+            .find(|(_, e)| e.end >= end)
+        {
+            return entry.shadow.clone();
+        }
+    }
+    let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+    let (cell, _) = window_of(address, end, WINDOW);
+    for (&(start, wlen), shadow) in map.range((cell, 0)..=(address, u64::MAX)).rev() {
+        if start + wlen >= end {
+            return Some(shadow.clone());
+        }
+    }
+    None
 }
 
 /// As [`find`], for an ask that is done with the copy when its list has
@@ -8025,6 +8090,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         let shadow = Arc::new(Shadow::placed(placed, start, len, true));
         note(&shadow);
         map.insert((start, len), shadow.clone());
+        bump_view_epoch();
         return Some(shadow);
     }
     let ask = (!unsized_ask).then(|| end - address);
@@ -8042,6 +8108,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     let shadow = loose_copy(start, len, ask)?;
     note(&shadow);
     map.insert((start, len), shadow.clone());
+    bump_view_epoch();
     Some(shadow)
 }
 
@@ -8257,6 +8324,9 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
                 }
                 keep
             });
+            if !gone.is_empty() {
+                bump_view_epoch();
+            }
         }
         gone
     };
@@ -8680,6 +8750,7 @@ mod card_merge_tests {
     fn warp_buffer() -> Option<ID3D12Resource> {
         // SAFETY: plain DXGI and D3D12 creation calls on the software adapter.
         unsafe {
+            crate::test_d3d12_debug::enable();
             let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
             let adapter: IDXGIAdapter = factory.EnumWarpAdapter().ok()?;
             let mut device: Option<ID3D12Device> = None;
