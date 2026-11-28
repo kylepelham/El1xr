@@ -222,15 +222,24 @@ def builds_idle(psutil_module=None) -> Iterator[int]:
                 pass
 
 
+def _scratch_root() -> str:
+    """Drift's session scratch root, lower case with backslashes and a trailing one."""
+    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser(r"~\AppData\Local")
+    return (base.rstrip("\\/") + "\\temp\\drift\\scratch\\").lower().replace("/", "\\")
+
+
 def is_worktree_tool(exe: str) -> bool:
     """Whether the program at `exe` is a writer's: anything run from a worktree (cargo test
     executables in `target/*/deps`, offline `victory translate`, copies of either), or a copy run
     from a job's folder under the coordination root (`AnyXboxX-coord/<job>/dev/victory_near.exe`:
     rtlight's renamed victory.exe for an offline compare took 26 cores in a quiet run). Matched by
     where it lives, never by name. The coordination root's Python venv is shared tooling, not a
-    writer's program."""
+    writer's program. Anything in Drift's session scratch folders too (`%LOCALAPPDATA%\\Temp\\Drift\\
+    scratch\\`): subagents share the coordinator's, and an `aud\\audit.exe` dropped there spoilt quiet
+    runs (train parts AD/AE). The run's own game is never taken: `builds_suspended` spares
+    everything this dev.py started, whatever its path."""
     exe = (exe or "").lower().replace("/", "\\")
-    if "\\anyxboxx-wt\\" in exe:
+    if "\\anyxboxx-wt\\" in exe or _scratch_root() in exe:
         return True
     root, sep, rest = exe.partition("\\anyxboxx-coord\\")
     return bool(sep) and not rest.startswith("venv\\") and "\\" in rest

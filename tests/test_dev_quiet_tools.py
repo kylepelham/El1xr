@@ -24,13 +24,19 @@ import dev_throttle  # noqa: E402
     # rtlight's renamed victory.exe for an offline compare (26 cores in a quiet run, train b5ac 03_ls)
     (r"E:\Gta6\AnyXboxX-coord\rtlight\dev\vbnear\victory_near.exe", True),
     ("e:/gta6/anyxboxx-coord/lowersplit/dev/r6/victory.exe", True),
+    # a writer's binary in the coordinator's Drift scratch folder (parts AD/AE)
+    (r"C:\Users\Kyle\AppData\Local\Temp\Drift\scratch\ses_001a2150c310c000184485a6\aud\audit.exe", True),
+    ("c:/users/kyle/appdata/local/temp/drift/scratch/ses_x/victory.exe", True),
+    (r"C:\Users\Kyle\AppData\Local\Temp\Drift\other\tool.exe", False),
+    (r"C:\Users\Kyle\AppData\Local\Temp\setup.exe", False),
     (r"E:\Gta6\AnyXboxX-coord\venv\Scripts\python.exe", False),
     (r"E:\Gta6\AnyXboxX\third_party\victory\target\release\victory.exe", False),  # Kyle's checkout
     (r"C:\Users\Kyle\.pyenv\pyenv-win\versions\3.13.3\python.exe", False),
     (r"C:\Program Files\Google\Chrome\chrome.exe", False),
     ("", False),
 ])
-def test_writer_programs_are_known_by_where_they_live(exe, writer):
+def test_writer_programs_are_known_by_where_they_live(exe, writer, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", r"C:\Users\Kyle\AppData\Local")
     assert dev_throttle.is_worktree_tool(exe) is writer
 
 
@@ -56,11 +62,14 @@ class Ps:
 
     def __init__(self, procs):
         self.procs = procs
+        self.mine = []
 
     def process_iter(self, _attrs):
         return list(self.procs)
 
     def Process(self):  # noqa: N802
+        mine = self.mine
+
         class Me:
             pid = 1
 
@@ -68,7 +77,7 @@ class Ps:
                 return []
 
             def children(self, recursive=False):
-                return []
+                return list(mine)
         return Me()
 
 
@@ -80,6 +89,18 @@ def test_quiet_suspends_a_job_folder_copy_and_resumes_it():
         assert paused == 2
         assert near.state == deps.state == "suspended" and venv.state == "running"
     assert near.state == deps.state == "running"
+
+
+def test_scratch_tools_are_suspended_but_the_runs_own_game_never_is(monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", r"C:\Users\Kyle\AppData\Local")
+    audit = Proc(601, r"C:\Users\Kyle\AppData\Local\Temp\Drift\scratch\ses_1\aud\audit.exe")
+    game = Proc(602, r"E:\Gta6\AnyXboxX-wt\train\third_party\victory\target\release\victory.exe")
+    ps = Ps([audit, game])
+    ps.mine = [game]  # dev.py started the game
+    with dev_throttle.builds_suspended(ps, rescan_s=0, builds=False) as paused:
+        assert paused == 1
+        assert audit.state == "suspended" and game.state == "running"
+    assert audit.state == "running"
 
 
 def test_the_guard_waits_for_the_owner_then_resumes(tmp_path, monkeypatch):
