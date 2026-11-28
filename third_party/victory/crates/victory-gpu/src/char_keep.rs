@@ -7,10 +7,10 @@
 //! made null at once and its slot goes to the front of the next texture pass (with
 //! `VICTORY_MATERIAL_TEXTURE_DEMAND=1`).
 //!
-//! Why: in batch 5 `view ages` logs 80-85% of the `KeptOther` slots were textures of the same
-//! description placed elsewhere (512x512 or 1024x1024 BC1/BC7, the size of a character's
-//! clothing maps), shown for up to 61-86 s while the new one waited in the queue (b5a/b5d/
-//! b5v/b5w; 4.7 s at most with `VICTORY_SWEEP_FAST=1` in b5y). The title's streamer hands a
+//! Why: in batch 5 `view ages` logs 59-93% of the `KeptOther` slots were textures of the same
+//! description placed elsewhere (most 512 wide or more, the size of a character's clothing
+//! maps), shown for up to 61-86 s while the new one waited in the queue (b5a/b5c/b5d/b5v/
+//! b5w; 4.7 s at most with `VICTORY_SWEEP_FAST=1` in b5y). The title's streamer hands a
 //! freed slot to another ped's map of the same size, so the slot drew the previous ped's
 //! jacket on Lucia: four whole different hoodies in one run (`01_jw`, `03_fen`). World
 //! slots keep the old behaviour (a building keeps a texture, never black).
