@@ -286,6 +286,7 @@ pub(super) const EXPERT: &[(&str, Apply)] = &[
     ("VICTORY_OUTPUT", Apply::Restart),
     ("VICTORY_OWNERLESS_VIEWS", Apply::Restart),
     ("VICTORY_PACE", Apply::Live),
+    ("VICTORY_PAD_SCRIPT", Apply::Restart),
     ("VICTORY_PAGE_SETTLE_REREAD", Apply::Restart),
     ("VICTORY_PAGE_WRITES", Apply::Restart),
     ("VICTORY_PAIRS", Apply::Restart),

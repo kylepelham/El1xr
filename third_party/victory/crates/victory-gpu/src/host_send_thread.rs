@@ -188,6 +188,23 @@ impl<W: Work> Sender<W> {
         self.stats[WAIT_NS].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
 
+    /// Jobs handed over so far: a ticket for [`Sender::wait_done`].
+    pub(super) fn handed(&self) -> u64 {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).handed
+    }
+
+    /// Returns once the first `ticket` jobs handed over are done, however many come after
+    /// them; at once on the sending thread.
+    pub(super) fn wait_done(&self, ticket: u64) {
+        if SENDING.with(Cell::get) {
+            return;
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while state.done < ticket {
+            state = self.idle.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
     fn worker(&'static self) {
         crate::cores::keep_on_fast_cores();
         SENDING.with(|s| s.set(true));
@@ -474,6 +491,17 @@ pub(super) fn record_here(card: &mut Option<Pending>) {
 /// anything else of ours goes to the host queue.
 pub(crate) fn wait_idle() {
     SEND.wait_idle();
+}
+
+/// (`VICTORY_PRESENT_BESIDE`) The jobs handed over so far, for [`wait_ticket`].
+pub(crate) fn ticket() -> u64 {
+    SEND.handed()
+}
+
+/// (`VICTORY_PRESENT_BESIDE`) Returns once the jobs handed over before [`ticket`] gave
+/// `ticket` are sent; later ones may still be outstanding.
+pub(crate) fn wait_ticket(ticket: u64) {
+    SEND.wait_done(ticket);
 }
 
 /// (`VICTORY_TILES_BATCH_SEND=1`) Queues `ops` onto `victory-send` in FIFO
