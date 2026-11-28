@@ -26,6 +26,7 @@ use crate::object::This;
 pub(crate) mod alias_skip;
 pub(crate) mod blind_hash;
 pub(crate) mod card_mips;
+mod detile_fixed;
 mod gpu_detile;
 mod hash_behind;
 mod inside_copy;
@@ -2252,6 +2253,7 @@ impl Staging {
             return;
         }
         let started = gpu_detile::on().then(std::time::Instant::now);
+        detile_fixed::apply();
         for (i, (footprint, &rows)) in self.footprints.iter().zip(&self.rows).enumerate() {
             let (mip, slice) = self.part(i);
             let f = footprint.Footprint;
