@@ -362,6 +362,7 @@ if (-not $NoTunedSettings) {
         VICTORY_TRIM_IDLE_RINGS          = '1'         # batch 5AC: idle upload/staging rings trimmed (private -0.99 GB)
         VICTORY_CLEAN_LOCKFREE           = '1'         # batch 5AC: clean checks read page stamps without the lock (clean 2.2 -> 0.7 ms)
         VICTORY_DETILE_FIXED_RUNS        = '1'         # batch 5AC: detiler copies fixed-size runs (detiling 7.6 -> 5.5 ms, byte-exact)
+        VICTORY_MOD_MENU                 = '1'         # Kyle 2026-11-28: El1xr ships with the F8 trainer on (finds the title's script natives at start)
         VICTORY_MENU                     = '1'         # in-game settings menu: F9 (or View+Menu held 1 s); inert while closed
     }
     foreach ($name in $tuned.Keys) {
