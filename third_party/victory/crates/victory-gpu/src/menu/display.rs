@@ -137,6 +137,129 @@ fn sized(
     ))
 }
 
+/// `VICTORY_MENU_RENDER_INFO=1` (live, default off): Resolution, Upscaler and Quality read as
+/// [`readout`], and Reset on Resolution goes back to the monitor's size ([`reset_target`]).
+pub fn render_info_on() -> bool {
+    static ON: victory_core::settings::Live =
+        victory_core::settings::Live::flag("VICTORY_MENU_RENDER_INFO");
+    ON.get_bool()
+}
+
+/// What a start with these values renders: the output, the size rendered before the upscaler
+/// (`None`: the title picks it, or an upscaler waits for a size), and the upscaler's short name.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RenderInfo {
+    pub output: (u32, u32),
+    pub render: Option<(u32, u32)>,
+    pub tag: String,
+}
+
+/// The tag of FidelityFX at the title's own scale (no render size known).
+const OWN_SCALE: &str = "FidelityFX";
+
+/// [`RenderInfo`] for these values, as the render plan derives it at start.
+pub fn render_info(get: impl Fn(&str) -> Option<String>, native: impl Fn() -> Option<(u32, u32)>) -> RenderInfo {
+    let plan = render_plan::plan(&get, &native);
+    let output = plan
+        .as_ref()
+        .and_then(|p| p.output)
+        .or_else(|| get("VICTORY_OUTPUT").as_deref().and_then(render_plan::parse_mode))
+        .unwrap_or(TITLE_OUTPUT);
+    let upscale = get("VICTORY_UPSCALE").unwrap_or_default().trim().to_ascii_lowercase();
+    let name = match upscale.as_str() {
+        "dlss" => "DLSS",
+        "stretch" => "Stretch",
+        _ => "",
+    };
+    let (render, tag) = if plan.is_some() {
+        if name.is_empty() {
+            (Some(output), "no upscaler".to_string())
+        } else {
+            let q = get("VICTORY_UPSCALE_QUALITY")
+                .as_deref()
+                .and_then(render_plan::quality)
+                .or_else(|| render_plan::quality(render_plan::DEFAULT_QUALITY))
+                .expect("the default mode");
+            (Some(render_plan::render_scale(output, q.scale).1), format!("{name} {}", q.label))
+        }
+    } else {
+        let scale = |n: &str| get(n).and_then(|s| s.trim().parse::<f32>().ok());
+        if get("VICTORY_UPSCALER").is_some_and(|u| u.trim() == "7") {
+            match scale("VICTORY_FFX_SCALE") {
+                Some(s) => (
+                    Some(render_plan::title_render_size(output, s)),
+                    if name.is_empty() { OWN_SCALE } else { name }.to_string(),
+                ),
+                None => (None, OWN_SCALE.to_string()),
+            }
+        } else if name.is_empty() {
+            let s = scale("VICTORY_RENDER_SCALE").unwrap_or(2.0 / 3.0);
+            (Some(render_plan::title_render_size(output, s)), "title's upscaler".to_string())
+        } else {
+            (None, name.to_string())
+        }
+    };
+    RenderInfo { output, render, tag }
+}
+
+/// What the next start renders, the same words on the three rows: `Render: 1706x960 ->
+/// 2560x1440 (DLSS Quality)`; `Native: 2560x1440 (no upscaler)` when the render is the output;
+/// an upscaler chosen without the switches that run it says so.
+pub fn readout(get: impl Fn(&str) -> Option<String>, native: impl Fn() -> Option<(u32, u32)>) -> String {
+    let RenderInfo { output: (w, h), render, tag } = render_info(get, native);
+    match render {
+        Some(r) if r == (w, h) => format!("Native: {w}x{h} ({tag})"),
+        Some((rw, rh)) => format!("Render: {rw}x{rh} -> {w}x{h} ({tag})"),
+        None if tag == OWN_SCALE => format!("Output {w}x{h}; FidelityFX at the title's own scale"),
+        None => format!("Output {w}x{h}; {tag} waits for a Resolution or Quality"),
+    }
+}
+
+/// The row line of Resolution, Upscaler and Quality with [`render_info_on`]: the [`readout`],
+/// after where Resolution's output comes from when it is not a chosen size.
+pub fn readout_line(
+    name: &str,
+    get: impl Fn(&str) -> Option<String>,
+    native: impl Fn() -> Option<(u32, u32)>,
+) -> Option<String> {
+    let line = match name {
+        "VICTORY_UPSCALE" | "VICTORY_UPSCALE_QUALITY" => readout(&get, &native),
+        "VICTORY_RESOLUTION" => {
+            let chosen = get(name).unwrap_or_default();
+            let chosen = chosen.trim();
+            let monitor = chosen.eq_ignore_ascii_case("native")
+                || (chosen.is_empty()
+                    && render_plan::chosen_resolution(&get).is_some_and(|(_, defaulted)| defaulted)
+                    && native().is_some());
+            let from = if monitor {
+                "Monitor's size. "
+            } else if chosen.is_empty() {
+                "Title's size. "
+            } else {
+                ""
+            };
+            format!("{from}{}", readout(&get, &native))
+        }
+        _ => return None,
+    };
+    Some(line)
+}
+
+/// With [`render_info_on`] and `VICTORY_NATIVE_DEFAULT=1`: what Reset on Resolution sets when its
+/// launch value is a chosen size (a saved one; clearing would go back to it): `native`, the
+/// monitor's size the default stands for. `None`: the usual reset.
+pub fn reset_target(
+    name: &str,
+    get: impl Fn(&str) -> Option<String>,
+    launched: Option<String>,
+) -> Option<&'static str> {
+    let is_native = |v: &str| v.trim().eq_ignore_ascii_case("native");
+    (name == "VICTORY_RESOLUTION"
+        && get(render_plan::NATIVE_DEFAULT).as_deref().map(str::trim) == Some("1")
+        && launched.as_deref().is_some_and(|v| !v.trim().is_empty() && !is_native(v)))
+    .then_some("native")
+}
+
 /// Ray tracing's line for its mode, native opt-in and on-disk cache status.
 pub(super) fn ray_tracing_line_for(
     mode: victory_core::settings::ray_tracing::Mode,
@@ -300,6 +423,68 @@ mod tests {
         assert!(ray_tracing_line_for(Mode::Native, true, crate::rt_cache::Status::Warm).ends_with("(cache warm)"));
         assert!(ray_tracing_line_for(Mode::Native, true, crate::rt_cache::Status::Cold).ends_with("(not prewarmed)"));
         assert!(!format!("{off}{on}{nat_off}{nat_on}").contains("VICTORY_"));
+    }
+
+    /// Kyle's 2560x1440 monitor: the three rows read as the render size, the output and the
+    /// upscaler, for the monitor default, a saved 4K choice, Native and the title's own.
+    #[test]
+    fn the_readout_says_render_output_and_upscaler() {
+        let line = |name: &str, v: &dyn Fn(&str) -> Option<String>| readout_line(name, v, MONITOR).unwrap();
+        let auto = with(&[("VICTORY_NATIVE_DEFAULT", "1")]);
+        assert_eq!(line("VICTORY_RESOLUTION", &auto), "Monitor's size. Native: 2560x1440 (no upscaler)");
+        assert_eq!(line("VICTORY_UPSCALE", &auto), "Native: 2560x1440 (no upscaler)");
+        let saved = with(&[
+            ("VICTORY_NATIVE_DEFAULT", "1"),
+            ("VICTORY_RESOLUTION", "3840x2160"),
+            ("VICTORY_UPSCALE", "dlss"),
+            ("VICTORY_UPSCALE_QUALITY", "quality"),
+        ]);
+        for name in ["VICTORY_UPSCALE", "VICTORY_UPSCALE_QUALITY", "VICTORY_RESOLUTION"] {
+            assert_eq!(line(name, &saved), "Render: 2560x1440 -> 3840x2160 (DLSS Quality)", "{name}");
+        }
+        let native = with(&[("VICTORY_RESOLUTION", "native"), ("VICTORY_UPSCALE", "dlss")]);
+        assert_eq!(line("VICTORY_RESOLUTION", &native), "Monitor's size. Render: 1706x960 -> 2560x1440 (DLSS Quality)");
+        let dlaa = with(&[("VICTORY_RESOLUTION", "1920x1080"), ("VICTORY_UPSCALE", "stretch"), ("VICTORY_UPSCALE_QUALITY", "dlaa")]);
+        assert_eq!(line("VICTORY_UPSCALE_QUALITY", &dlaa), "Native: 1920x1080 (Stretch DLAA)");
+        // No plan: the title's own upscale, an explicit FidelityFX scale, an upscaler alone.
+        assert_eq!(line("VICTORY_RESOLUTION", &with(&[])), "Title's size. Render: 2560x1440 -> 3840x2160 (title's upscaler)");
+        let ffx = with(&[("VICTORY_UPSCALER", "7"), ("VICTORY_FFX_SCALE", "0.5"), ("VICTORY_UPSCALE", "dlss")]);
+        assert_eq!(line("VICTORY_UPSCALE", &ffx), "Render: 1920x1080 -> 3840x2160 (DLSS)");
+        let alone = with(&[("VICTORY_UPSCALE", "dlss")]);
+        assert_eq!(line("VICTORY_UPSCALE", &alone), "Output 3840x2160; DLSS waits for a Resolution or Quality");
+        let alone_on = with(&[("VICTORY_UPSCALE", "dlss"), ("VICTORY_UPSCALE_ALONE", "1")]);
+        assert_eq!(line("VICTORY_UPSCALE", &alone_on), "Render: 2560x1440 -> 3840x2160 (DLSS Quality)");
+        assert_eq!(readout_line("VICTORY_FFX_SCALE", &saved, MONITOR), None);
+        // Every quality at every output: the exact render sizes of the plan.
+        for r in render_plan::RESOLUTIONS.iter().filter(|r| **r != "native") {
+            for q in render_plan::QUALITIES {
+                let v = |n: &str| match n {
+                    "VICTORY_RESOLUTION" => Some(r.to_string()),
+                    "VICTORY_UPSCALE" => Some("dlss".into()),
+                    "VICTORY_UPSCALE_QUALITY" => Some(q.to_string()),
+                    _ => None,
+                };
+                let p = render_plan::plan(v, MONITOR).unwrap();
+                let ((w, h), (rw, rh)) = (p.output.unwrap(), p.render.unwrap());
+                let got = readout(v, MONITOR);
+                assert!(got.contains(&format!("{w}x{h}")) && got.contains(&format!("{rw}x{rh}")), "{got}");
+            }
+        }
+    }
+
+    /// Reset on Resolution after a restart with a saved size (its launch value) goes to Native,
+    /// the monitor default; a size chosen in this run (no launch value) uses the usual clear.
+    #[test]
+    fn resolution_reset_goes_back_to_the_monitor() {
+        let saved = with(&[("VICTORY_NATIVE_DEFAULT", "1"), ("VICTORY_RESOLUTION", "3840x2160")]);
+        assert_eq!(reset_target("VICTORY_RESOLUTION", &saved, Some("3840x2160".into())), Some("native"));
+        assert_eq!(reset_target("VICTORY_RESOLUTION", &saved, None), None, "chosen in this run");
+        assert_eq!(reset_target("VICTORY_UPSCALE", &saved, Some("dlss".into())), None);
+        let off = with(&[("VICTORY_RESOLUTION", "3840x2160")]);
+        assert_eq!(reset_target("VICTORY_RESOLUTION", &off, Some("3840x2160".into())), None, "no monitor default");
+        let native = with(&[("VICTORY_NATIVE_DEFAULT", "1"), ("VICTORY_RESOLUTION", "native")]);
+        assert_eq!(reset_target("VICTORY_RESOLUTION", &native, Some("3840x2160".into())), Some("native"), "again: stays");
+        assert_eq!(reset_target("VICTORY_RESOLUTION", &native, Some("Native".into())), None, "launched native");
     }
 
     #[cfg(windows)]

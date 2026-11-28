@@ -260,6 +260,8 @@ mod tests {
             root_uavs: l.root_uavs,
             root_indexed_views: Vec::new(),
             half_views: l.half_views,
+            table_address_srvs: l.table_address_srvs,
+            table_address_places: l.table_address_places,
         };
         (shader, barriers)
     }

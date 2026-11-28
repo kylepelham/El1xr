@@ -769,6 +769,7 @@ impl State {
         self.fresh_tables.clear();
         self.recording = 0;
         crate::readable_once::forget();
+        crate::resource::host_side_fast::forget();
         self.ready_tables.clear();
         self.seen_tables.clear();
         self.root_srv_slots.clear();
@@ -931,6 +932,7 @@ pub(crate) fn forget_heap_ranges(id: u64) {
         .as_mut()
         .and_then(|heaps| heaps.remove(&id));
     drop(ranges);
+    crate::descriptor::host::slot_same::forget_heap(id);
 }
 
 /// What the heap-buffers pass does with a slot showing buffer view `view`:
@@ -940,20 +942,35 @@ fn heap_buffer_look(
     view: &crate::descriptor::View,
     resolved: Option<crate::descriptor::host::BufferCopy>,
 ) -> crate::heap_pass_split::Look<(std::sync::Arc<crate::shadow::Shadow>, u32)> {
+    heap_buffer_look_own(view, resolved).0
+}
+
+/// [`heap_buffer_look`], and whether the copy is of the view's own bytes.
+fn heap_buffer_look_own(
+    view: &crate::descriptor::View,
+    resolved: Option<crate::descriptor::host::BufferCopy>,
+) -> (crate::heap_pass_split::Look<(std::sync::Arc<crate::shadow::Shadow>, u32)>, bool) {
     use crate::heap_pass_split::Look;
     let made = resolved.is_some();
     let stride = crate::descriptor::host::view_stride(view).unwrap_or(0);
-    match resolved.or_else(|| crate::descriptor::host::buffer_copy(view)) {
-        Some((copy, address, len)) => Look::Keep {
-            copy: (copy, stride),
-            from: address,
-            to: address + len,
-            made,
-        },
+    let found = match resolved {
+        Some(copy) => Some((copy, false)),
+        None => crate::descriptor::host::buffer_copy_own(view),
+    };
+    match found {
+        Some(((copy, address, len), own)) => (
+            Look::Keep {
+                copy: (copy, stride),
+                from: address,
+                to: address + len,
+                made,
+            },
+            own,
+        ),
         None if crate::descriptor::host::buffer_range(view).is_some_and(|(_, len)| len > 0) => {
-            Look::Orphan
+            (Look::Orphan, false)
         }
-        None => Look::Forget,
+        None => (Look::Forget, false),
     }
 }
 
@@ -1434,6 +1451,7 @@ impl State {
         cbv_slab.clear();
         *recording = 0;
         crate::readable_once::forget();
+        crate::resource::host_side_fast::forget();
         ready_tables.clear();
         if ready_tables.capacity() > 4096 {
             ready_tables.shrink_to(1024);
@@ -2053,26 +2071,33 @@ impl State {
         crate::memory::ready_buffers(list, heap)
     }
 
-    /// (`VICTORY_HEAP_BUFFER_ADDRESS=1`) Ensures `SLOT_BUFFER_RANGES` entries and host copies are
-    /// ready for every table constant buffer read by title address before the draw runs.
-    fn ensure_cbv_address_slots(&self, compute: bool, slots: &[(u8, u32)]) {
+    /// (`VICTORY_HEAP_BUFFER_ADDRESS=1`, `VICTORY_HEAP_TABLE_BUFFERS=1`) Ensures
+    /// `SLOT_BUFFER_RANGES` entries and host copies are ready for every table constant buffer
+    /// and table buffer SRV read by title address before the draw runs.
+    fn ensure_address_slots(
+        &self,
+        list: &HostList,
+        compute: bool,
+        slots: &[(u8, u32)],
+        indexed: &[victory_shader::resource::RootIndexedView],
+    ) {
         let roots = self.roots_ref(compute);
         let mut last: Option<(u8, u64, &'static crate::descriptor::Heap, &crate::descriptor::host::HostHeap)> = None;
-        for &(root_slot, desc) in slots {
+        let mut ensure = |root_slot: u8, desc: u32| {
             let (table, heap, host) = match last {
                 Some((s, t, hp, hh)) if s == root_slot => (t, hp, hh),
                 _ => {
                     let Some(&Root::Table(table)) = roots.get(usize::from(root_slot)) else {
-                        continue;
+                        return;
                     };
                     let Some(heap) = self.heap_of(table) else {
-                        continue;
+                        return;
                     };
                     if heap.samplers() || (table - heap.start) % 32 != 0 {
-                        continue;
+                        return;
                     }
                     let Some(host) = heap.host() else {
-                        continue;
+                        return;
                     };
                     last = Some((root_slot, table, heap, host));
                     (table, heap, host)
@@ -2080,7 +2105,20 @@ impl State {
             };
             let title_slot = ((table - heap.start) / 32) as u32 + desc;
             let view = crate::descriptor::view(table + u64::from(desc) * 32);
-            crate::descriptor::host::buffer_ranges::ensure_slot(host, title_slot, view.as_ref());
+            crate::descriptor::host::buffer_ranges::ensure_slot(list, host, title_slot, view.as_ref());
+        };
+        for &(root_slot, desc) in slots {
+            ensure(root_slot, desc);
+        }
+        for idx in indexed {
+            let constant = self.user_value(
+                compute,
+                idx.constant_slot,
+                RootType::Constants,
+                idx.constant_dword,
+            );
+            let desc = idx.byte_offset.wrapping_add(constant << idx.shift) / 32;
+            ensure(idx.table_slot, desc);
         }
     }
 
@@ -2355,10 +2393,16 @@ impl State {
             // copied back into title memory afterwards.
             let writes = (t.stores || !write_skip())
                 && !crate::pipeline::builder_quarantined(self.pipeline as This);
-            // (`VICTORY_HEAP_BUFFER_ADDRESS=1`) Populate table constant buffer ranges and
-            // copies before `memory_ready` so per-draw tables never flash zeros on frame 1.
-            if !t.tables.cbv_address_slots.is_empty() {
-                self.ensure_cbv_address_slots(compute, &t.tables.cbv_address_slots);
+            // (`VICTORY_HEAP_BUFFER_ADDRESS=1`, `VICTORY_HEAP_TABLE_BUFFERS=1`) Populate table
+            // CBV and buffer SRV ranges and copies before `memory_ready` so per-draw tables never
+            // flash zeros on frame 1.
+            if !t.tables.address_slots.is_empty() || !t.tables.address_indexed.is_empty() {
+                self.ensure_address_slots(
+                    list,
+                    compute,
+                    &t.tables.address_slots,
+                    &t.tables.address_indexed,
+                );
             }
             // Title memory by address: what the shader finds it by.
             let memory = if t
@@ -2926,6 +2970,9 @@ impl State {
             return Some(gpu);
         }
         let started = std::time::Instant::now();
+        // `VICTORY_HEAP_SLOT_SAME`: the copy tables as this pass begins, before any lookup of it.
+        let same_mode = crate::descriptor::host::slot_same::mode();
+        let epoch = crate::shadow::view_epoch();
         // Per host heap: the host copy and range each slot's buffer view
         // reads, kept from pass to pass. Only the slots written since the
         // last pass are looked at again (83,000 slots a pass otherwise, 0.1 s
@@ -3037,6 +3084,13 @@ impl State {
         // (or when a look beside is found still shown), so that a write
         // racing the pass leaves the slot's record changed for the next one.
         let seen = std::cell::Cell::new(None);
+        let mut same_heaps = (same_mode > 0).then(crate::descriptor::host::slot_same::lock);
+        let mut same = same_heaps
+            .as_mut()
+            .map(|h| h.get_or_insert_with(Default::default).entry(host.id()).or_default());
+        if same.is_some() {
+            crate::descriptor::host::slot_same::pass(slots.len(), epoch);
+        }
         let counts = crate::heap_pass_split::run(
             &slots,
             pre,
@@ -3045,18 +3099,42 @@ impl State {
                 seen.get().is_some()
             },
             |index| {
+                use crate::descriptor::host::slot_same;
                 let Some(handle) = heap.handle(index) else {
                     seen.set(None);
+                    if let Some(s) = same.as_mut() {
+                        s.clear(index);
+                    }
                     return Look::Forget;
                 };
-                seen.set(Some(crate::descriptor::record_at(handle)));
+                let record = crate::descriptor::record_at(handle);
+                seen.set(Some(record));
+                if let Some(s) = same.as_deref()
+                    && let Some(look) =
+                        slot_same::reuse(s, host, index, handle, record, epoch, same_mode)
+                {
+                    return look;
+                }
                 let Some((view, resolved)) = host.mirror_heap_buffer(index, handle) else {
+                    if let Some(s) = same.as_mut() {
+                        s.clear(index);
+                    }
                     return Look::Forget;
                 };
                 // The copy the slot shows (`buffer_copy`), not the one the
                 // view's range alone would find: the one making the view just
                 // resolved, when it did, and only otherwise looked up again.
-                heap_buffer_look(&view, resolved)
+                match same.as_mut() {
+                    None => heap_buffer_look(&view, resolved),
+                    Some(s) => {
+                        let (look, own) = heap_buffer_look_own(&view, resolved);
+                        // Only placed views: their range is in the view; others read the
+                        // resource table, which `view_epoch` does not cover.
+                        let placed = matches!(view, crate::descriptor::View::Placed(..));
+                        slot_same::note(s, index, record, epoch, &look, own || !placed);
+                        look
+                    }
+                }
             },
             |n, index, look| {
                 // Every 64 views while the device lives (a cheap query).
@@ -3107,6 +3185,11 @@ impl State {
             },
         );
         times.keep = keeping.elapsed().as_micros() as u64;
+        if same.is_some() {
+            crate::descriptor::host::slot_same::taken(counts[1]);
+        }
+        drop(same);
+        drop(same_heaps);
         let views = ranges.views() as u32;
         // Memory that is not write-watched is copied whole by every refresh.
         // It was once refreshed only every 120 frames (unmapped pages read
@@ -3253,7 +3336,7 @@ impl State {
         let bake_ms = if p.is_bake
             && !compute
             && crate::bake_world_own::keeps(
-                crate::bake_world_own::on(),
+                crate::bake_world_own::mode(),
                 crate::load_rate::in_world(),
                 bake_pass::PINNED.with_borrow(|mine| !mine.is_empty()),
             ) {
@@ -5070,6 +5153,10 @@ impl State {
                     // (Another table than the same slots made with their constant buffers.)
                     (hash.rotate_left(5) ^ u64::from(group.cbv_by_address)).wrapping_mul(K)
                 };
+                // (Another table than the same slots made with their buffer SRVs read by address.)
+                let hash = group.address_srvs.iter().fold(hash, |h, &d| {
+                    (h.rotate_left(5) ^ u64::from(d)).wrapping_mul(0x517c_c1b7_2722_0a95)
+                });
                 // (Neptune) By contents alone (`tables_by_content`): the title writes every
                 // draw's table at a place of its own, and two thirds of a frame's tables
                 // (9,600 of 15,200, 73,000 slots) were made afresh although others with the
@@ -5249,6 +5336,7 @@ impl State {
             let mut cbv_copied_unshadowed = 0u64;
             let mut null_run_start = 0u32;
             let mut null_run_len = 0u32;
+            let _keep_scope = crate::descriptor::host::keep_per_list::Scope::new(list);
             let mut plain = ready_tables_on() && !group.has_uav;
             let mut deferred = false;
             textures.clear();
@@ -5271,7 +5359,11 @@ impl State {
                 crate::table_prof::part(crate::table_prof::P::Lookup, looked);
                 match view {
                     // (`VICTORY_HEAP_BUFFER_ADDRESS=1`) Read by title address: nothing to copy.
-                    Some(View::Constant(..)) if group.cbv_by_address => {
+                    // (`VICTORY_HEAP_TABLE_BUFFERS=1`) Buffer SRVs read by title address too.
+                    Some(ref v)
+                        if group.has_address_srv(k * 8)
+                            || (group.cbv_by_address && matches!(v, View::Constant(..))) =>
+                    {
                         if fast_alloc_on {
                             if null_run_len == 0 {
                                 null_run_start = index;
@@ -6821,39 +6913,43 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             // One lookup of the host copy (and twin) for the upload, the
             // twin and the state: each lookup takes the texture's lock, and
             // the copy's flags are kept, not asked of the driver.
-            let Some((copy, twin)) = crate::resource::host_side(*resource as This) else {
-                return;
-            };
-            if !aliased && copy.title_written() {
-                // Of a texture the title placed, the mips the view shows.
-                let first = match (&placed, view) {
-                    (Some(_), View::Shader(_, Some(desc))) => crate::resource::first_mip(desc),
-                    _ => 0,
+            // One lookup of the host copy and twin, lent (`VICTORY_HOST_SIDE_FAST`: without the
+            // texture's lock when unchanged since this thread last read them).
+            let lent = crate::resource::with_host_side(*resource as This, |copy, twin| {
+                if !aliased && copy.title_written() {
+                    // Of a texture the title placed, the mips the view shows.
+                    let first = match (&placed, view) {
+                        (Some(_), View::Shader(_, Some(desc))) => crate::resource::first_mip(desc),
+                        _ => 0,
+                    };
+                    crate::texture::upload_from(list, *resource as This, &copy.texture, first);
+                }
+                // A depth texture shaders also write: what they wrote, first.
+                if let Some(twin) = twin {
+                    list.twin_use_held(copy, twin, false, false);
+                }
+                // The depth target the draw only tests is read in both ways at
+                // once: both read states, which its preparation asks for too.
+                let (tested, _) = TESTED_DEPTH.get();
+                let state = if tested != 0 && tested == *resource {
+                    TESTED_DEPTH.set((tested, true));
+                    DEPTH_READ | SHADER_RESOURCE
+                } else {
+                    SHADER_RESOURCE
                 };
-                crate::texture::upload_from(list, *resource as This, &copy.texture, first);
-            }
-            // A depth texture shaders also write: what they wrote, first.
-            if let Some(twin) = &twin {
-                list.twin_use_held(&copy, twin, false, false);
-            }
-            // The depth target the draw only tests is read in both ways at
-            // once: both read states, which its preparation asks for too.
-            let (tested, _) = TESTED_DEPTH.get();
-            let state = if tested != 0 && tested == *resource {
-                TESTED_DEPTH.set((tested, true));
-                DEPTH_READ | SHADER_RESOURCE
-            } else {
-                SHADER_RESOURCE
-            };
-            crate::list::ensure_held_state(list, &copy, state);
-            if let Some(marks) = marks
-                && placed.is_none()
-                && !aliased
-                && twin.is_none()
-                && state == SHADER_RESOURCE
-                && (!copy.title_written() || crate::resource::staged_first(*resource as This) == 0)
-            {
-                crate::readable_once::made_ready(list, *resource, marks);
+                crate::list::ensure_held_state(list, copy, state);
+                if let Some(marks) = marks
+                    && placed.is_none()
+                    && !aliased
+                    && twin.is_none()
+                    && state == SHADER_RESOURCE
+                    && (!copy.title_written() || crate::resource::staged_first(*resource as This) == 0)
+                {
+                    crate::readable_once::made_ready(list, *resource, marks);
+                }
+            });
+            if lent.is_none() {
+                return;
             }
             #[cfg(feature = "diagnostics")]
             if let Some(t) = crate::resource::host_resource(*resource as This) {
