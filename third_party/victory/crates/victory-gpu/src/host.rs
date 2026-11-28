@@ -8464,12 +8464,15 @@ impl Meter {
                     back,
                 ] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
                     .map(|i: usize| crate::descriptor::host::SWEPT[i].load(Ordering::Relaxed));
+                let [stale_nulled, packed_kept, packed_unblocked] =
+                    crate::descriptor::host::stale_packed::stats();
                 tracing::info!(
                     "placed texture views in the heap at the last look: {views}, of them {shown} shown, {waiting} in the queue, \
                      {tables} read through tables, {gone} without memory; with memory and nothing to bring them up to date: \
                      {own} of their own memory, {free} of memory no other view describes, {start} of memory another texture \
                      begins at, {other} of another's memory ({shows} of all these show another view); {back} put back into the \
-                     queue since the start"
+                     queue since the start; {stale_nulled} stale-nulled since the start, {packed_kept} packed neighbours kept, \
+                     {packed_unblocked} sweep lockouts avoided (VICTORY_STALE_PACKED=1)"
                 );
             }
             {
