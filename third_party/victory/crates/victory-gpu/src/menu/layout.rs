@@ -74,6 +74,8 @@ pub struct Layout {
     pub footer: Rect,
     /// How many rows fit.
     pub visible: usize,
+    /// A row's value control, in 1080-line pixels.
+    pub value_size: (f32, f32),
 }
 
 /// The menu's scale for a picture `frame_h` lines tall.
@@ -275,6 +277,95 @@ pub fn layout(
         rows,
         footer,
         visible,
+        value_size: (VALUE_W, 36.0),
+    }
+}
+
+/// The player view's sizes, in 1080-line pixels: everything about 1.6 times the full menu's.
+pub mod player_size {
+    pub const PANEL_W: f32 = 1240.0;
+    /// Fixed, so switching tabs never resizes the window: the tallest tab fits.
+    pub const PANEL_H: f32 = 820.0;
+    pub const PAD: f32 = 40.0;
+    pub const HEADER_H: f32 = 92.0;
+    pub const TABS_H: f32 = 64.0;
+    /// A tab's width per average letter of its 26 px title, plus padding.
+    pub const TAB_LETTER_W: f32 = 14.0;
+    pub const TAB_PAD_W: f32 = 44.0;
+    pub const ROW_H: f32 = 106.0;
+    /// The render readout's row: one line of text.
+    pub const TEXT_ROW_H: f32 = 66.0;
+    pub const RESTART_H: f32 = 52.0;
+    pub const FOOTER_H: f32 = 66.0;
+    pub const VALUE_W: f32 = 350.0;
+    pub const VALUE_H: f32 = 52.0;
+}
+
+/// Lays the player view out for a `frame_w` x `frame_h` picture with `rows` on its current tab:
+/// the tabs at the left with the Advanced entry at the right end, every row on one screen, and
+/// the restart line (in `banner`) over the footer when a change waits for the next start.
+pub fn player_layout(
+    frame_w: i32,
+    frame_h: i32,
+    menu: &mut Menu,
+    rows: &[super::player::Item],
+    pending: bool,
+) -> Layout {
+    use player_size as p;
+    let s = scale(frame_h);
+    let px = |v: f32| (v * s).round() as i32;
+    let shadow = px(SHADOW);
+    let w = px(p::PANEL_W).min(frame_w - 2 * shadow).max(px(480.0));
+    let h = px(p::PANEL_H).min(frame_h - 2 * shadow).max(px(320.0));
+    let window = Rect { x: 0, y: 0, w: w + 2 * shadow, h: h + 2 * shadow };
+    let panel = Rect { x: shadow, y: shadow, w, h };
+    let pad = px(p::PAD);
+    let header = Rect { x: panel.x, y: panel.y, w, h: px(p::HEADER_H) };
+    let button = px(48.0);
+    let close = Rect { x: panel.right() - pad - button, y: header.y + (header.h - button) / 2, w: button, h: button };
+    let tabs_y = header.bottom() + px(8.0);
+    let tab_w = |t: Tab| px(letters(t.title()) * p::TAB_LETTER_W + p::TAB_PAD_W);
+    let mut x = panel.x + pad;
+    let mut tabs: Vec<(Tab, Rect)> = Vec::new();
+    for t in super::player::tabs() {
+        let tw = tab_w(t);
+        let at = if t == Tab::Player(super::player::ADVANCED) { panel.right() - pad - tw } else { x };
+        tabs.push((t, Rect { x: at, y: tabs_y, w: tw, h: px(p::TABS_H) }));
+        x += tw + px(8.0);
+    }
+    let footer = Rect { x: panel.x, y: panel.bottom() - px(p::FOOTER_H), w, h: px(p::FOOTER_H) };
+    let banner = pending.then(|| Rect { x: panel.x + pad, y: footer.y - px(p::RESTART_H), w: w - 2 * pad, h: px(p::RESTART_H) });
+    let list_y = tabs_y + px(p::TABS_H) + px(18.0);
+    let list_bottom = banner.map_or(footer.y, |b| b.y) - px(8.0);
+    let list = Rect { x: panel.x + pad, y: list_y, w: w - 2 * pad, h: (list_bottom - list_y).max(0) };
+    menu.scroll = 0;
+    let mut top = list.y;
+    let rows: Vec<(usize, Rect)> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, item)| {
+            let rh = if *item == super::player::Item::Readout { px(p::TEXT_ROW_H) } else { px(p::ROW_H) };
+            let r = Rect { x: list.x, y: top, w: list.w, h: rh };
+            top += rh;
+            (i, r)
+        })
+        .collect();
+    Layout {
+        s,
+        window,
+        panel,
+        header,
+        close,
+        expert: Rect::default(),
+        tabs,
+        filter: None,
+        banner,
+        list,
+        about: Rect::default(),
+        visible: rows.len(),
+        rows,
+        footer,
+        value_size: (p::VALUE_W, p::VALUE_H),
     }
 }
 
@@ -285,7 +376,7 @@ impl Layout {
 
     /// A row's value control, at its right end.
     pub fn value(&self, row: Rect) -> Rect {
-        let (w, h) = (self.px(VALUE_W), self.px(36.0));
+        let (w, h) = (self.px(self.value_size.0), self.px(self.value_size.1));
         Rect {
             x: row.right() - self.px(12.0) - w,
             y: row.y + (row.h - h) / 2,

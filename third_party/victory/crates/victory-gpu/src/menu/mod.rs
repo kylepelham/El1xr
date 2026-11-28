@@ -20,12 +20,15 @@ pub mod display;
 pub mod input;
 pub mod layout;
 pub mod model;
+pub mod player;
 pub mod selftest;
 pub mod short;
 pub mod state;
 
 #[cfg(windows)]
 mod draw;
+#[cfg(windows)]
+mod player_draw;
 #[cfg(windows)]
 mod window;
 
@@ -250,6 +253,7 @@ impl Driver {
             draining: false,
         };
         d.sync_filter();
+        d.sync_player();
         d
     }
 
@@ -267,7 +271,16 @@ impl Driver {
         d
     }
 
+    /// Follows `VICTORY_MENU_PLAYER`; whether an open menu changed.
+    fn sync_player(&mut self) -> bool {
+        let on = self.model.supports_player() && player::enabled();
+        let changed = self.menu.player != on;
+        self.menu.set_player(&*self.model, on);
+        changed && self.menu.open
+    }
+
     fn sync_filter(&mut self) -> bool {
+        let player = self.sync_player();
         let on = self.model.supports_filter() && filter_enabled();
         let changed = self.menu.filter_on != on;
         self.menu.filter_on = on;
@@ -279,12 +292,17 @@ impl Driver {
         }
         self.menu.hints.filter = on;
         self.menu.hints.searching = self.menu.search_active;
-        changed && self.menu.open
+        player || (changed && self.menu.open)
     }
 
     /// Lays the menu out for a `w` x `h` game picture.
     pub fn layout(&mut self, w: i32, h: i32) -> layout::Layout {
         self.sync_filter();
+        if self.menu.player_view() {
+            let rows = self.menu.player_rows(&*self.model);
+            let pending = !self.model.pending_restart().is_empty();
+            return layout::player_layout(w, h, &mut self.menu, &rows, pending);
+        }
         let tabs = self.menu.tabs(&*self.model);
         let rows = self.menu.rows(&*self.model);
         let pending = !self.model.pending_restart().is_empty();
@@ -334,6 +352,21 @@ impl Driver {
     pub fn click(&mut self, hit: Option<Hit>) -> bool {
         self.sync_filter();
         let Some(hit) = hit else { return false };
+        if self.menu.player_view() {
+            let open_advanced = |i: usize, d: &Self| d.menu.player_rows(&*d.model).get(i) == Some(&player::Item::OpenAdvanced);
+            let actions: Vec<Action> = match hit {
+                Hit::Close => vec![Action::Close],
+                Hit::Tab(t) => vec![Action::SelectTab(t)],
+                Hit::Row(i) if open_advanced(i, self) => vec![Action::SelectRow(i), Action::Activate],
+                Hit::Row(i) => vec![Action::SelectRow(i)],
+                Hit::ValueLeft(i) | Hit::ValueRight(i) if open_advanced(i, self) => vec![Action::SelectRow(i), Action::Activate],
+                Hit::ValueLeft(i) => vec![Action::SelectRow(i), Action::Left],
+                Hit::ValueRight(i) => vec![Action::SelectRow(i), Action::Right],
+                _ => Vec::new(),
+            };
+            let changed = actions.into_iter().fold(false, |c, a| self.act(a) | c);
+            return changed | self.sync_filter();
+        }
         let actions: Vec<Action> = match hit {
             Hit::Close => vec![Action::Close],
             Hit::Expert => vec![Action::ToggleExpert],
