@@ -32,11 +32,27 @@ pub enum Hit {
     Close,
     Expert,
     Tab(Tab),
+    Search,
+    ClearFilter,
+    ChangedOnly,
+    ResetRow,
+    ResetAll,
     /// A row (index into the tab's rows) outside its value control.
     Row(usize),
     /// The left or right half of a row's value control.
     ValueLeft(usize),
     ValueRight(usize),
+}
+
+/// The flat search / changed-only / reset bar (`VICTORY_MENU_FILTER=1`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FilterBar {
+    pub bar: Rect,
+    pub search: Rect,
+    pub clear: Rect,
+    pub changed: Rect,
+    pub reset_row: Rect,
+    pub reset_all: Rect,
 }
 
 pub struct Layout {
@@ -48,6 +64,7 @@ pub struct Layout {
     pub close: Rect,
     pub expert: Rect,
     pub tabs: Vec<(Tab, Rect)>,
+    pub filter: Option<FilterBar>,
     pub banner: Option<Rect>,
     pub list: Rect,
     /// Under the list: the selected row's whole description, over [`ABOUT_LINES`] lines at most.
@@ -74,6 +91,7 @@ const TABS_H: f32 = 46.0;
 const TAB_LETTER_W: f32 = 8.6;
 const TAB_PAD_W: f32 = 26.0;
 const TAB_GAP: f32 = 4.0;
+const FILTER_H: f32 = 38.0;
 const BANNER_H: f32 = 40.0;
 const FOOTER_H: f32 = 46.0;
 /// The description under the list: a hairline, then up to this many lines of help text.
@@ -175,6 +193,27 @@ pub fn layout(
         })
         .collect();
     y += px(TABS_H) + px(10.0);
+    let filter = menu.filter_on.then(|| {
+        let bar = Rect {
+            x: panel.x + pad,
+            y,
+            w: w - 2 * pad,
+            h: px(FILTER_H),
+        };
+        let gap = px(12.0);
+        let reset_all_w = px(142.0);
+        let reset_row_w = px(68.0);
+        let changed_w = px(136.0);
+        let clear_w = px(56.0);
+        let reset_all = Rect { x: bar.right() - px(10.0) - reset_all_w, y: bar.y, w: reset_all_w, h: bar.h };
+        let reset_row = Rect { x: reset_all.x - gap - reset_row_w, y: bar.y, w: reset_row_w, h: bar.h };
+        let changed = Rect { x: reset_row.x - gap - changed_w, y: bar.y, w: changed_w, h: bar.h };
+        let search_right = (changed.x - gap).max(bar.x + px(80.0));
+        let clear = Rect { x: (search_right - clear_w).max(bar.x), y: bar.y, w: clear_w.min(search_right - bar.x), h: bar.h };
+        let search = Rect { x: bar.x, y: bar.y, w: (search_right - bar.x).max(0), h: bar.h };
+        y += bar.h + px(8.0);
+        FilterBar { bar, search, clear, changed, reset_row, reset_all }
+    });
     let banner = pending.then(|| {
         let r = Rect {
             x: panel.x + pad,
@@ -229,6 +268,7 @@ pub fn layout(
         close,
         expert,
         tabs,
+        filter,
         banner,
         list,
         about,
@@ -275,6 +315,23 @@ impl Layout {
         }
         if let Some(&(t, _)) = self.tabs.iter().find(|(_, r)| r.contains(x, y)) {
             return Some(Hit::Tab(t));
+        }
+        if let Some(f) = self.filter {
+            if f.reset_all.contains(x, y) {
+                return Some(Hit::ResetAll);
+            }
+            if f.reset_row.contains(x, y) {
+                return Some(Hit::ResetRow);
+            }
+            if f.changed.contains(x, y) {
+                return Some(Hit::ChangedOnly);
+            }
+            if f.clear.contains(x, y) {
+                return Some(Hit::ClearFilter);
+            }
+            if f.search.contains(x, y) {
+                return Some(Hit::Search);
+            }
         }
         let &(i, row) = self.rows.iter().find(|(_, r)| r.contains(x, y))?;
         let v = self.value(row);
@@ -375,5 +432,31 @@ mod tests {
         assert_eq!(l.hit(0, 0), None, "the shadow hits nothing");
         let below = l.rows.last().unwrap().1.bottom() + 2;
         assert_eq!(l.hit(row.x + 5, below), None);
+    }
+
+    #[test]
+    fn filter_bar_bounds_and_hits_fit_at_all_sizes() {
+        for (fw, fh) in [(1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)] {
+            for pending in [false, true] {
+                let mut m = Menu { filter_on: true, ..open() };
+                let l = layout(fw, fh, &mut m, &tabs(), 20, &|_| false, pending);
+                let f = l.filter.expect("filter bar present");
+                assert!(f.bar.x >= l.panel.x && f.bar.right() <= l.panel.right(), "{fw}x{fh}");
+                assert!(f.bar.y >= l.tabs[0].1.bottom(), "{fw}x{fh}");
+                assert!(f.bar.bottom() <= l.list.y, "{fw}x{fh}");
+                assert!(f.search.right() <= f.changed.x, "{fw}x{fh}: search overlaps changed");
+                assert!(f.changed.right() <= f.reset_row.x, "{fw}x{fh}: changed overlaps reset");
+                assert!(f.reset_row.right() <= f.reset_all.x, "{fw}x{fh}: reset overlaps reset_all");
+                assert!(f.reset_all.right() <= f.bar.right(), "{fw}x{fh}: reset_all past bar");
+                assert!(l.visible >= 5, "{fw}x{fh}: visible={}", l.visible);
+                assert!(l.about.bottom() <= l.footer.y, "{fw}x{fh}");
+                let centre = |r: Rect| (r.x + r.w / 2, r.y + r.h / 2);
+                assert_eq!(l.hit(f.search.x + 4, f.search.y + f.search.h / 2), Some(Hit::Search));
+                assert_eq!(l.hit(centre(f.clear).0, centre(f.clear).1), Some(Hit::ClearFilter));
+                assert_eq!(l.hit(centre(f.changed).0, centre(f.changed).1), Some(Hit::ChangedOnly));
+                assert_eq!(l.hit(centre(f.reset_row).0, centre(f.reset_row).1), Some(Hit::ResetRow));
+                assert_eq!(l.hit(centre(f.reset_all).0, centre(f.reset_all).1), Some(Hit::ResetAll));
+            }
+        }
     }
 }

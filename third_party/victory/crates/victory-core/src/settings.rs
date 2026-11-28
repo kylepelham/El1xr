@@ -242,12 +242,15 @@ impl Loaded {
 pub fn init() -> Loaded {
     let mut loaded = read_file();
     let value = std::env::var(ray_tracing::NAME).ok();
-    let added = ray_tracing::expansion(value.as_deref(), |name| std::env::var_os(name).is_some());
+    let native_allowed = ray_tracing::native_on();
+    let added = ray_tracing::expansion_with_native(value.as_deref(), native_allowed, |name| {
+        std::env::var_os(name).is_some()
+    });
     for (name, v) in &added {
         // SAFETY: as in `read_file`: first in `main`, before any other thread.
         unsafe { std::env::set_var(name, v) };
     }
-    loaded.ray_tracing = ray_tracing::line(value.as_deref(), &added);
+    loaded.ray_tracing = ray_tracing::line_with_native(value.as_deref(), native_allowed, &added);
     loaded
 }
 

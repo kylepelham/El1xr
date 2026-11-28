@@ -486,20 +486,27 @@ if ($Precompile) {
     if ($LASTEXITCODE -ne 0) { throw "victory warm failed (exit code $LASTEXITCODE)." }
     if ($PrecompileRayTracing) {
         # VIctory adds the ray tracing switches itself at start (settings/ray_tracing.rs): flipping the one setting
-        # makes the other cache variant.
+        # makes the other cache variant(s).
         $rayTracing = $env:VICTORY_RAY_TRACING
-        $other = if ($rayTracing -eq 'on') { 'off' } else { 'on' }
-        Write-Host "Precompiling the ray tracing $other variant too..."
-        $prevErrorAction = $ErrorActionPreference
-        try {
-            $ErrorActionPreference = 'Continue'
-            $env:VICTORY_RAY_TRACING = $other
-            & $exe warm @warmArgs $shaders $gameExe @dlls
-        } finally {
-            $ErrorActionPreference = $prevErrorAction
-            if ($null -eq $rayTracing) { Remove-Item -Path Env:VICTORY_RAY_TRACING -ErrorAction SilentlyContinue } else { $env:VICTORY_RAY_TRACING = $rayTracing }
+        $currentRt = if ($rayTracing -eq 'on' -or $rayTracing -eq 'native') { $rayTracing } else { 'off' }
+        $others = if ($env:VICTORY_RAY_TRACING_NATIVE -eq '1') {
+            @('off', 'on', 'native') | Where-Object { $_ -ne $currentRt }
+        } else {
+            @(if ($currentRt -eq 'on') { 'off' } else { 'on' })
         }
-        if ($LASTEXITCODE -ne 0) { throw "victory warm failed for the ray tracing $other variant (exit code $LASTEXITCODE)." }
+        foreach ($other in $others) {
+            Write-Host "Precompiling the ray tracing $other variant too..."
+            $prevErrorAction = $ErrorActionPreference
+            try {
+                $ErrorActionPreference = 'Continue'
+                $env:VICTORY_RAY_TRACING = $other
+                & $exe warm @warmArgs $shaders $gameExe @dlls
+            } finally {
+                $ErrorActionPreference = $prevErrorAction
+                if ($null -eq $rayTracing) { Remove-Item -Path Env:VICTORY_RAY_TRACING -ErrorAction SilentlyContinue } else { $env:VICTORY_RAY_TRACING = $rayTracing }
+            }
+            if ($LASTEXITCODE -ne 0) { throw "victory warm failed for the ray tracing $other variant (exit code $LASTEXITCODE)." }
+        }
     }
 }
 
