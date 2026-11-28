@@ -32,18 +32,28 @@ static TARGET_USES: std::sync::Mutex<Option<std::collections::HashMap<usize, (u6
 /// Targets [`TARGET_USES`] keeps before it starts over.
 const MOST_TARGETS: usize = 4096;
 
-/// (`VICTORY_CARD_KEPT_WATCH`) Placed texture `placed` is about to be filled by a card copy
-/// from target `source`; asked before the copy takes the target (which marks it used).
-pub(crate) fn alias_fill(placed: This, source: This) {
-    if !own_copy::watch() {
-        return;
+/// (`VICTORY_CARD_KEPT_WATCH`, `VICTORY_ALIAS_STALE_SKIP`) Placed texture `placed` is about to
+/// be filled by a card copy from target `source`; asked before the copy takes the target (which
+/// marks it used). The target's last use by anything else when that was long ago (stale).
+pub(crate) fn alias_fill(placed: This, source: This) -> Option<u64> {
+    let watch = own_copy::watch();
+    if !watch && !super::alias_stale::on() {
+        return None;
     }
-    ALIAS[0].fetch_add(1, Relaxed);
     let used = resource(source).host.used.load(Relaxed);
     let used = other_use(source as usize, used, crate::host::moment());
-    if used == 0 || !crate::host::long_ago(used, STALE_MS, STALE_FRAMES) {
-        return;
+    let stale = used != 0 && crate::host::long_ago(used, STALE_MS, STALE_FRAMES);
+    if watch {
+        ALIAS[0].fetch_add(1, Relaxed);
+        if stale {
+            alias_stale_seen(placed, source, used);
+        }
     }
+    stale.then_some(used)
+}
+
+/// Counts a stale alias fill and names the first ones.
+fn alias_stale_seen(placed: This, source: This, used: u64) {
     ALIAS[1].fetch_add(1, Relaxed);
     if ALIAS[2].load(Relaxed) < ALIAS_EXAMPLES && ALIAS[2].fetch_add(1, Relaxed) < ALIAS_EXAMPLES {
         let idle_frames = (crate::host::moment() >> 32).saturating_sub(used >> 32);
@@ -56,6 +66,16 @@ pub(crate) fn alias_fill(placed: This, source: This) {
             frame = crate::frame::current(),
             "card kept watch: alias (a placed texture filled from a render target at its memory that nothing else used for 2 s and 60 frames: title memory may hold texels the view never shows)"
         );
+    }
+}
+
+/// (`VICTORY_ALIAS_STALE_SKIP`) The fill [`alias_fill`] was told of did not take `source` (made
+/// from another texture, or left out): its last use stays the one it had, so it stays stale.
+pub(crate) fn alias_not_taken(source: This) {
+    let used = resource(source).host.used.load(Relaxed);
+    let mut map = TARGET_USES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = map.as_mut().and_then(|m| m.get_mut(&(source as usize))) {
+        entry.1 = used;
     }
 }
 

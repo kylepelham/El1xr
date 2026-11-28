@@ -153,7 +153,7 @@ pub fn want() {
 }
 
 /// Whether `len` bytes at `at` are committed and readable.
-fn readable(at: usize, len: usize) -> bool {
+pub(super) fn readable(at: usize, len: usize) -> bool {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
     };

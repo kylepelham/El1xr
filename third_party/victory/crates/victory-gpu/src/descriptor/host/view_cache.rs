@@ -424,3 +424,6 @@ pub(super) mod tests;
 #[cfg(test)]
 #[path = "view_cache_bench.rs"]
 mod bench;
+#[cfg(test)]
+#[path = "contention_bench.rs"]
+mod contention_bench;
