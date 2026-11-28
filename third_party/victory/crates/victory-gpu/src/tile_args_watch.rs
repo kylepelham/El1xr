@@ -251,6 +251,33 @@ pub(crate) fn words_of(bytes: &[u8], title: bool, count: bool) -> Words {
     }
 }
 
+/// The tiled lighting class (`crate::skin_watch::family`) of each indirect record a lighting
+/// draw read, by its title address: the resolve draws read the same per-class records
+/// (#273/#322, part AB 03_ck0: three blocks 0x1e0 apart, one record per class: SSS at +0x00,
+/// EYE at +0x20, SKIN at +0xa0).
+static CLASSES: Mutex<Option<HashMap<u64, String>>> = Mutex::new(None);
+/// Records named at most.
+const MAX_CLASSES: usize = 4096;
+
+/// A tiled lighting draw of class `class` reads its record at `at`.
+pub(crate) fn record_class(at: u64, class: &str) {
+    let mut all = CLASSES.lock().unwrap_or_else(|e| e.into_inner());
+    let all = all.get_or_insert_with(HashMap::new);
+    if all.get(&at).is_some_and(|c| c == class) || (all.len() >= MAX_CLASSES && !all.contains_key(&at)) {
+        return;
+    }
+    all.insert(at, class.to_owned());
+}
+
+/// The class of the record at `at`, if a lighting draw read it.
+pub(crate) fn class_at(at: u64) -> Option<String> {
+    CLASSES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|all| all.get(&at).cloned())
+}
+
 /// What is known of a draw when it is recorded.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Draw {
@@ -259,6 +286,8 @@ pub(crate) struct Draw {
     pub(crate) index: u32,
     pub(crate) pixel: String,
     pub(crate) path: &'static str,
+    /// The tiled lighting class of its record (`SKIN`), empty when unknown.
+    pub(crate) class: String,
     pub(crate) kind: u32,
     pub(crate) max: u32,
     pub(crate) at: u64,
@@ -300,8 +329,9 @@ pub(crate) fn line(d: &Draw, w: &Words) -> String {
         .count
         .map_or_else(|| "-".to_owned(), |c| format!("{c}/{}", d.max));
     format!(
-        "ps={} path={} kind={} at={:#x} read=[{}] title={title} cpu=[{}] count={count} verdict={} {}",
+        "ps={} class={} path={} kind={} at={:#x} read=[{}] title={title} cpu=[{}] count={count} verdict={} {}",
         d.pixel,
+        if d.class.is_empty() { "-" } else { &d.class },
         d.path,
         if d.kind == 1 { "indexed" } else { "draw" },
         d.at,
@@ -340,7 +370,12 @@ fn tally(frame: u64, pixel: &str, verdict: &'static str) -> Option<String> {
 /// A draw's read-back landed (the list has run).
 pub(crate) fn landed(d: &Draw, w: &Words) {
     let v = verdict(w);
-    if let Some(counts) = tally(d.frame, &d.pixel, v) {
+    let key = if d.class.is_empty() {
+        d.pixel.clone()
+    } else {
+        format!("{}[{}]", d.pixel, d.class)
+    };
+    if let Some(counts) = tally(d.frame, &key, v) {
         tracing::info!(counts = %counts, "tile args watch: verdicts");
     }
     if LINES.fetch_add(1, Relaxed) < MAX_LINES {
@@ -504,6 +539,7 @@ mod tests {
             index: 0,
             pixel: "677ea27c".to_owned(),
             path: "ahead",
+            class: String::new(),
             kind: 0,
             max: 1,
             at: 0x1000,
@@ -517,8 +553,32 @@ mod tests {
         };
         assert_eq!(
             line(&d, &w),
-            "ps=677ea27c path=ahead kind=draw at=0x1000 read=[0 0 0 0] title=[3 12 0 0] cpu=[0 0 0 0] count=- verdict=zeroed_by_us plane=here/f-0"
+            "ps=677ea27c class=- path=ahead kind=draw at=0x1000 read=[0 0 0 0] title=[3 12 0 0] cpu=[0 0 0 0] count=- verdict=zeroed_by_us plane=here/f-0"
         );
+    }
+
+    /// Part AB 03_ck0: the resolve draw reading the skin class's record (+0xa0 of the first block)
+    /// is named SKIN, the one reading the SSS class's (+0x00) SHEEN_ANISOTROPY_SSS.
+    #[test]
+    fn resolve_records_are_named_by_the_lighting_draw_that_read_them() {
+        record_class(0x7_d694_3d460, "SKIN");
+        record_class(0x7_d694_3d3c0, "SHEEN_ANISOTROPY_SSS");
+        assert_eq!(class_at(0x7_d694_3d460).as_deref(), Some("SKIN"));
+        assert_eq!(class_at(0x7_d694_3d3c0).as_deref(), Some("SHEEN_ANISOTROPY_SSS"));
+        assert_eq!(class_at(0x7_d694_3d3e0), None);
+        record_class(0x7_d694_3d460, "SKIN_WETNESS");
+        assert_eq!(class_at(0x7_d694_3d460).as_deref(), Some("SKIN_WETNESS"));
+        let d = Draw {
+            frame: 1207,
+            pixel: "e070816c".to_owned(),
+            path: "ahead",
+            class: "SKIN".to_owned(),
+            at: 0x7_d694_3d460,
+            ..Draw::default()
+        };
+        let w = Words { read: [720, 1, 0, 0, 0], title: None, count: None };
+        assert!(line(&d, &w).starts_with("ps=e070816c class=SKIN path=ahead kind=draw at=0x7d6943d460 read=[720 1 0 0]"));
+        assert!(line(&d, &w).contains("verdict=ok"));
     }
 
     #[test]
