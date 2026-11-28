@@ -78,6 +78,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_FENCE_TIMELINE", "Logs where each stretch of card idle time comes from."),
     ("VICTORY_FETCH_CHECK", "Relay fetches are hashed and fetched again if torn (black skin)."),
     ("VICTORY_FIXED_TRIPS", "Loops with a count fixed in code run to their end, not a stage cap."),
+    ("VICTORY_FIXED_TRIPS_CHAIN", "Unrolled constant-count loops (EnvBRDF LUT bakes) run past the stage cap."),
     ("VICTORY_FLICKER_CATCH_REGION", "Also catches a small screen region going dark for one frame."),
     ("VICTORY_FLUSH_BESIDE", "Runs end-of-submission refreshes while preludes are recorded."),
     ("VICTORY_FLUSH_FILLS_BESIDE", "Runs upload fills beside wide-flush refreshes after preludes finish."),
@@ -131,6 +132,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_MEET_PRUNE", "Shader translator proves more loops uniform, avoiding slow fallbacks."),
     ("VICTORY_MEMORY_DIR_VRAM", "Keeps the raw-address page directory in card memory, not system RAM."),
     ("VICTORY_MEMORY_FAULT_ON_MISS", "Raw-address accesses write their fault note only on a page miss."),
+    ("VICTORY_MENU_FILTER", "Adds search, Changed only filter, and Reset actions to the F9 menu."),
     ("VICTORY_MERGE_SUBMISSIONS", "Sends consecutive game submissions as one host submission."),
     ("VICTORY_MESH_LAUNCH", "Launches single indirect mesh records through an amplification shader."),
     ("VICTORY_MESH_LINK", "Mesh programs over 32 KiB of outputs keep only what the pixel reads."),
@@ -201,6 +203,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_STALE_ASIDE", "Checks title writes under flights' shader writes beside the walk."),
     ("VICTORY_STALE_BATCH", "Notes a refresh's changes once, not with two locks per run."),
     ("VICTORY_STALE_DIFF_WIDE", "Compares stale card copy bytes 128 at a time with prefetch."),
+    ("VICTORY_STALE_PACKED", "Stops mip-0 placed views from evicting or blocking packed neighbours."),
     ("VICTORY_STALE_RUN_LEAN", "Joins touching stale copy runs and prefetches the next one."),
     ("VICTORY_STREAM_AHEAD", "Prepares a streamed texture as soon as its data arrives from disk."),
     ("VICTORY_SWEEP_ASIDE", "Runs the periodic cleanup sweep on its own thread."),
@@ -223,6 +226,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_TILE_ARGS_WATCH", "Logs the indirect records skin lighting draws ran with, per draw."),
     ("VICTORY_TITLE_BOOST", "Keeps the priority boost on when the title asks to turn it off."),
     ("VICTORY_TITLE_WAITS", "Logs title-thread write faults and which die title and our threads ran."),
+    ("VICTORY_TYPELESS_VIEW_DESC", "Fixes typeless RTV/DSV dimensions and Format=0 views on typeless copies."),
     ("VICTORY_TYPELESS_WHOLE_VIEW", "Views with no description of typeless copies show it, not null."),
     ("VICTORY_U32_CLAMP", "Clamped unsigned adds saturate as on the console, instead of a refusal."),
     ("VICTORY_UNMAP_LATER", "Calls that only unmap title pages leave the unmapping to a thread."),
@@ -248,6 +252,11 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_WREXEC_SCC", "Waterfall loops leave SCC false after them, instead of a refusal."),
     ("VICTORY_ZERO_OUT", "Listed shader programs clear their outputs instead of running."),
 ];
+
+/// Looks up `name`'s short developer-tab line, if it has one.
+pub fn line(name: &str) -> Option<&'static str> {
+    SHORT.binary_search_by_key(&name, |&(n, _)| n).ok().map(|i| SHORT[i].1)
+}
 
 #[cfg(test)]
 mod tests {
