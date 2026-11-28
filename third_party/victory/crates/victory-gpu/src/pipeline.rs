@@ -771,9 +771,11 @@ fn ray_kind_skipped(kind: RayOnly, alpha_rays: bool, on: impl Fn(&str) -> bool) 
         RayOnly::Resolve => off("VICTORY_RT_RESOLVE"),
         RayOnly::Activate => off("VICTORY_ACTIVATE_RAYS"),
         RayOnly::Trace => off("VICTORY_RT_TRACE"),
-        // Only where the translation answers every node test no hit.
+        // Only where the translation answers every node test no hit (the title's walk; with
+        // VICTORY_NATIVE_VBUFFER its spliced walks take native ray queries).
         RayOnly::ProbeTrace => {
-            off("VICTORY_RT_TRACE") && !(on("VICTORY_PROBE_TRACE") && on("VICTORY_BVH_NO_HIT"))
+            let vbuffer = on("VICTORY_NATIVE_VBUFFER") && on("VICTORY_NATIVE_BVH");
+            off("VICTORY_RT_TRACE") && !((on("VICTORY_PROBE_TRACE") || vbuffer) && on("VICTORY_BVH_NO_HIT"))
         }
         RayOnly::VBuffer => {
             off("VICTORY_RT_TRACE") && (!alpha_rays || on("VICTORY_SKIP_RT_VBUFFER"))
@@ -843,6 +845,15 @@ fn activate_rays_and_probe_traces_run_on_their_own_switches() {
             RayOnly::ProbeTrace,
             alpha,
             with(&["VICTORY_BVH_NO_HIT", "VICTORY_BVH_BUILDER"])
+        ));
+        // The native VBuffer splice runs the screen probes' trace (its far walk spliced).
+        let vbuffer = with(&["VICTORY_BVH_NO_HIT", "VICTORY_NATIVE_VBUFFER", "VICTORY_NATIVE_BVH"]);
+        assert!(!ray_kind_skipped(RayOnly::ProbeTrace, alpha, vbuffer));
+        assert!(ray_kind_skipped(RayOnly::Trace, alpha, vbuffer));
+        assert!(ray_kind_skipped(
+            RayOnly::ProbeTrace,
+            alpha,
+            with(&["VICTORY_BVH_NO_HIT", "VICTORY_NATIVE_VBUFFER"])
         ));
     }
 }
