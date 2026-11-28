@@ -84,6 +84,8 @@ mod bake_spread;
 mod bind_hash;
 #[cfg(windows)]
 mod root_memo;
+#[cfg(windows)]
+mod table_cbv_fast;
 mod table_prof;
 #[cfg(windows)]
 mod bake_watch;
@@ -252,6 +254,7 @@ pub mod camera_mv;
 mod sampler;
 #[cfg(windows)]
 pub mod shader_cache;
+pub mod rt_cache;
 #[cfg(windows)]
 mod shader_pack;
 #[cfg(windows)]

@@ -17,7 +17,7 @@ use std::collections::VecDeque;
 
 use super::Driver;
 use super::input::{
-    CHORD, CHORD_MS, Device, Key, PAD_A, PAD_B, PAD_DOWN, PAD_LB, PAD_LT, PAD_RB, PAD_RT, PAD_UP, PAD_Y,
+    CHORD, CHORD_MS, Device, Key, PAD_A, PAD_B, PAD_DOWN, PAD_LB, PAD_LS, PAD_LT, PAD_RB, PAD_RT, PAD_UP, PAD_X, PAD_Y,
 };
 use super::model::{Apply, Kind};
 use super::state::{Row, Tab};
@@ -93,6 +93,10 @@ pub fn pad_for(key: Key) -> (u32, u64) {
         Key::PrevTab => (PAD_LB, 0),
         Key::NextTab => (PAD_RB, 0),
         Key::Expert => (PAD_Y, 0),
+        Key::Search => (PAD_Y, 0),
+        Key::ChangedOnly => (PAD_LS, 0),
+        Key::ResetRow => (PAD_X, 0),
+        Key::ResetAll | Key::Backspace | Key::Char(_) => (0, 0),
     }
 }
 
@@ -121,6 +125,18 @@ enum Step {
     Restored {
         name: &'static str,
         from: String,
+    },
+    FilterSearch {
+        query: &'static str,
+    },
+    FilterCleared,
+    FilterChanged {
+        name: &'static str,
+    },
+    FilterReset {
+        name: &'static str,
+        from: String,
+        before_changed: usize,
     },
     Closed,
     InputBack,
@@ -340,6 +356,45 @@ impl Selftest {
                     let _ = d.model.set(name, &from);
                 }
             }
+            Step::FilterSearch { query } => {
+                let rows = d.menu.rows(&*d.model);
+                let infos = d.model.infos();
+                let matched = rows.iter().filter(|r| matches!(r, Row::Setting(_))).count();
+                let has_rt = rows.iter().any(|r| matches!(r, Row::Setting(i) if infos[*i].name == "VICTORY_RAY_TRACING"));
+                if d.menu.search == query && matched > 0 && has_rt {
+                    log(t, format!("filter search {query:?} matched {matched} rows (ray_tracing={has_rt})"));
+                } else {
+                    warn(t, format!("filter search {query:?} failed (search={:?} matched={matched} ray_tracing={has_rt})", d.menu.search));
+                }
+            }
+            Step::FilterCleared => {
+                if d.menu.open && !d.menu.is_filtering() && !d.menu.search_active {
+                    log(t, "filter cleared".into());
+                } else {
+                    warn(t, format!("filter not cleared (open={} filtering={} active={})", d.menu.open, d.menu.is_filtering(), d.menu.search_active));
+                }
+            }
+            Step::FilterChanged { name } => {
+                let rows = d.menu.rows(&*d.model);
+                let infos = d.model.infos();
+                let count = super::state::changed_count(&*d.model, d.menu.expert);
+                let has = rows.iter().any(|r| matches!(r, Row::Setting(i) if infos[*i].name == name));
+                if d.menu.changed_only && count >= 1 && has {
+                    log(t, format!("filter changed_only matched {count} rows (has {name}=true)"));
+                } else {
+                    warn(t, format!("filter changed_only failed (on={} count={count} has={has})", d.menu.changed_only));
+                }
+            }
+            Step::FilterReset { name, from, before_changed } => {
+                let now_v = d.model.get(name).unwrap_or_default();
+                let count = super::state::changed_count(&*d.model, d.menu.expert);
+                if now_v == from && count == before_changed {
+                    log(t, format!("filter reset {name} -> {from:?} (changed={count})"));
+                } else {
+                    warn(t, format!("filter reset failed: {name}={now_v:?} want={from:?} changed={count} before={before_changed}"));
+                    let _ = d.model.set(name, &from);
+                }
+            }
             Step::Note(why) => warn(t, why),
             Step::Closed => {
                 if d.menu.open {
@@ -411,8 +466,33 @@ impl Selftest {
                     file_part(name)
                 )));
                 steps.push(Step::Press(Key::Left));
-                steps.push(Step::Restored { name, from });
-                steps.extend((0..downs).map(|_| Step::Press(Key::Up)));
+                steps.push(Step::Restored { name, from: from.clone() });
+                if d.menu.filter_on {
+                    let before_changed = super::state::changed_count(model, d.menu.expert);
+                    if !self.pad {
+                        steps.push(Step::Press(Key::Search));
+                        for ch in ["r", "a", "y"].into_iter().flat_map(|s| s.chars()) {
+                            steps.push(Step::Press(Key::Char(ch)));
+                        }
+                        steps.push(Step::FilterSearch { query: "ray" });
+                        steps.push(Step::Settle);
+                        steps.push(Step::Grab(format!("menu-{at}s-filter-search.png")));
+                        steps.push(Step::Press(Key::Esc));
+                        steps.push(Step::FilterCleared);
+                        steps.extend((0..downs).map(|_| Step::Press(Key::Down)));
+                    }
+                    steps.push(Step::Press(Key::Right));
+                    steps.push(Step::Press(Key::ChangedOnly));
+                    steps.push(Step::FilterChanged { name });
+                    steps.push(Step::Settle);
+                    steps.push(Step::Grab(format!("menu-{at}s-filter-changed.png")));
+                    steps.push(Step::Press(Key::ResetRow));
+                    steps.push(Step::FilterReset { name, from, before_changed });
+                    steps.push(Step::Press(Key::Esc));
+                    steps.push(Step::FilterCleared);
+                } else {
+                    steps.extend((0..downs).map(|_| Step::Press(Key::Up)));
+                }
             }
             Err(why) => steps.push(Step::Note(why)),
         }
@@ -493,7 +573,8 @@ fn picture(d: &Driver) -> Result<String, String> {
         return Err(format!("display rows missing from the Display tab: {}", missing.join(", ")));
     }
     let render = model.detail("VICTORY_UPSCALE").unwrap_or_else(|| "the title's".into());
-    Ok(format!("display {}; render: {render}", parts.join(" ")))
+    let rt = model.detail("VICTORY_RAY_TRACING").unwrap_or_default();
+    Ok(format!("display {}; render: {render}; rt: {rt}", parts.join(" ")))
 }
 
 #[cfg(test)]
@@ -639,5 +720,43 @@ mod tests {
         assert!(out.iter().any(|o| matches!(o, Out::Warn(w) if w.contains("VICTORY_MENU is not on the Display tab"))));
         assert!(out.iter().any(|o| matches!(o, Out::Log(l) if l.contains("input returned to title"))));
         assert!(!d.blocked());
+    }
+
+    #[test]
+    fn selftest_with_filter_exercises_search_changed_only_and_reset_on_keys_and_pad() {
+        struct Clear(&'static [&'static str]);
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                for &n in self.0 {
+                    let _ = victory_core::settings::set(n, "");
+                }
+            }
+        }
+        let _lock = registry_lock();
+        let _clear = Clear(&[PREFERRED, "VICTORY_MENU_FILTER"]);
+        victory_core::settings::set("VICTORY_MENU_FILTER", "1").unwrap();
+        let mut d = Driver::new(Box::new(Registry::default()));
+        let before = d.model.get(PREFERRED);
+        let mut test = Selftest::new(parse("1,40").unwrap());
+        let out = run(&mut test, &mut d, 90_000);
+        let warns: Vec<&Out> = out.iter().filter(|o| matches!(o, Out::Warn(_))).collect();
+        assert!(warns.is_empty(), "{warns:?}");
+        let logs: Vec<&str> = out.iter().filter_map(|o| match o { Out::Log(s) => Some(s.as_str()), _ => None }).collect();
+        let grabs: Vec<&str> = out.iter().filter_map(|o| match o { Out::Grab(s) => Some(s.as_str()), _ => None }).collect();
+        for needle in [
+            "; rt: Off: ",
+            "filter search \"ray\" matched",
+            "filter cleared",
+            "filter changed_only matched 2 rows (has VICTORY_OVERLAY=true)",
+            "filter reset VICTORY_OVERLAY -> \"1\" (changed=1)",
+            "pass at 40s done",
+        ] {
+            assert!(logs.iter().any(|l| l.contains(needle)), "{needle}: {logs:#?}");
+        }
+        assert!(grabs.contains(&"menu-1s-filter-search.png"), "{grabs:?}");
+        assert!(grabs.contains(&"menu-1s-filter-changed.png"), "{grabs:?}");
+        assert!(grabs.contains(&"menu-40s-filter-changed.png"), "{grabs:?}");
+        assert!(!d.menu.open && !d.blocked());
+        assert_eq!(d.model.get(PREFERRED), before);
     }
 }

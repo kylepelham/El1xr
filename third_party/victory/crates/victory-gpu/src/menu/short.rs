@@ -130,6 +130,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_MASK_MOVES", "Wave64 lane masks copied a word at a time keep their lanes."),
     ("VICTORY_MATERIAL_TEXTURE_DEMAND", "Loads character material textures first in the next texture pass."),
     ("VICTORY_MEET_PRUNE", "Shader translator proves more loops uniform, avoiding slow fallbacks."),
+    ("VICTORY_MENU_FILTER", "Adds search, Changed only filter, and Reset actions to the F9 menu."),
     ("VICTORY_MERGE_SUBMISSIONS", "Sends consecutive game submissions as one host submission."),
     ("VICTORY_MESH_LAUNCH", "Launches single indirect mesh records through an amplification shader."),
     ("VICTORY_MESH_LINK", "Mesh programs over 32 KiB of outputs keep only what the pixel reads."),
@@ -201,10 +202,13 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_STALE_ASIDE", "Checks title writes under flights' shader writes beside the walk."),
     ("VICTORY_STALE_BATCH", "Notes a refresh's changes once, not with two locks per run."),
     ("VICTORY_STALE_DIFF_WIDE", "Compares stale card copy bytes 128 at a time with prefetch."),
+    ("VICTORY_STALE_PACKED", "Stops mip-0 placed views from evicting or blocking packed neighbours."),
     ("VICTORY_STALE_RUN_LEAN", "Joins touching stale copy runs and prefetches the next one."),
     ("VICTORY_STREAM_AHEAD", "Prepares a streamed texture as soon as its data arrives from disk."),
     ("VICTORY_SWEEP_ASIDE", "Runs the periodic cleanup sweep on its own thread."),
     ("VICTORY_SWEEP_FAST", "Rescues up to 2048 orphaned textures per sweep step and resumes mid-chunk."),
+    ("VICTORY_TABLE_CBV_FAST", "Caches table CBVs per list on staging slabs and skips empty shadow finds."),
+    ("VICTORY_TABLE_FAST_ALLOC", "Uses pre-made null copies, chunked dynamic slots and fast table hashing."),
     ("VICTORY_TABLE_NULL_ONCE", "Leaves a texture slot empty while loading only the first time it is met."),
     ("VICTORY_TABLE_PROF", "Logs a split of descriptor table time each second."),
     ("VICTORY_TABLE_VIEWS_ONCE", "A table looks up all its slots' views under one hold of the lock."),
@@ -219,11 +223,14 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_TEXTURE_HEAPS", "Places host copies of streamed textures in shared memory blocks."),
     ("VICTORY_TEX_EARLY", "Starts texture checks as soon as they are reached, on helper threads."),
     ("VICTORY_TILES_AHEAD", "Gives streamed textures card memory ahead, off the submitting thread."),
+    ("VICTORY_TILES_BATCH_SEND", "Queues tile mapping calls onto victory-send without waiting per texture."),
+    ("VICTORY_TILES_JOIN", "Joins consecutive mip regions and heap ranges in tile mapping calls."),
     ("VICTORY_TILES_SERIAL", "Makes tile mapping calls one at a time instead of side by side."),
     ("VICTORY_TILE_ARGS_WATCH", "Logs the indirect records skin lighting draws ran with, per draw."),
     ("VICTORY_TILE_ARGS_WATCH_RESOLVE", "Adds the skin scattering resolve draws to the tile args watch."),
     ("VICTORY_TITLE_BOOST", "Keeps the priority boost on when the title asks to turn it off."),
     ("VICTORY_TITLE_WAITS", "Logs title-thread write faults and which die title and our threads ran."),
+    ("VICTORY_TYPELESS_VIEW_DESC", "Fixes typeless RTV/DSV dimensions and Format=0 views on typeless copies."),
     ("VICTORY_TYPELESS_WHOLE_VIEW", "Views with no description of typeless copies show it, not null."),
     ("VICTORY_U32_CLAMP", "Clamped unsigned adds saturate as on the console, instead of a refusal."),
     ("VICTORY_UNMAP_LATER", "Calls that only unmap title pages leave the unmapping to a thread."),
@@ -249,6 +256,11 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_WREXEC_SCC", "Waterfall loops leave SCC false after them, instead of a refusal."),
     ("VICTORY_ZERO_OUT", "Listed shader programs clear their outputs instead of running."),
 ];
+
+/// Looks up `name`'s short developer-tab line, if it has one.
+pub fn line(name: &str) -> Option<&'static str> {
+    SHORT.binary_search_by_key(&name, |&(n, _)| n).ok().map(|i| SHORT[i].1)
+}
 
 #[cfg(test)]
 mod tests {
