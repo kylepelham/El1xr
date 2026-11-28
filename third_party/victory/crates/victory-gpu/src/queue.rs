@@ -878,6 +878,8 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     }
     #[cfg(windows)]
     crate::timeline::title_submit();
+    #[cfg(windows)]
+    crate::title_path::submit();
     let _hitch = crate::hitch::span(crate::hitch::Phase::Submit);
     #[cfg(windows)]
     if let Some(host) = crate::host::host() {

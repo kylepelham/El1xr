@@ -152,6 +152,8 @@ fn bank() -> usize {
 pub fn title_presents() {
     TITLE.store(thread_id(), Ordering::Relaxed);
     #[cfg(windows)]
+    crate::title_path::present();
+    #[cfg(windows)]
     stacks::title_presents(thread_id());
     #[cfg(windows)]
     if every_frame() {
@@ -184,6 +186,8 @@ fn every_frame() -> bool {
 }
 
 fn credit(phase: Phase, micros: u64, call: bool) {
+    #[cfg(windows)]
+    crate::title_path::credit(phase, micros);
     let bank = bank();
     MICROS[bank][phase as usize].fetch_add(micros, Ordering::Relaxed);
     crate::boot_prof::phase(phase as usize, micros);
