@@ -75,6 +75,8 @@ mod bake_publish;
 #[cfg(windows)]
 mod bake_replay;
 #[cfg(windows)]
+mod bake_reuse;
+#[cfg(windows)]
 mod bake_spread;
 #[cfg(windows)]
 mod bind_hash;
@@ -155,6 +157,8 @@ mod pixels;
 mod fetch_check;
 #[cfg(windows)]
 mod relay_runs;
+#[cfg(windows)]
+pub mod report;
 #[cfg(windows)]
 mod screenshot;
 #[cfg(windows)]
@@ -264,6 +268,7 @@ mod target_reuse;
 #[cfg(windows)]
 mod skin_watch;
 #[cfg(windows)]
+mod pixel_watch;
 mod tile_args_watch;
 #[cfg(windows)]
 mod material_demand;
@@ -322,6 +327,8 @@ mod tiles;
 pub mod signature;
 #[cfg(windows)]
 mod tex_check;
+#[cfg(all(windows, test))]
+pub(crate) mod test_d3d12_debug;
 mod tex_early;
 #[cfg(windows)]
 mod texback;
