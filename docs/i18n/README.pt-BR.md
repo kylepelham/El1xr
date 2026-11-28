@@ -2,13 +2,6 @@
 
 ![El1xr: Grand Theft Auto VI para Xbox Series rodando em um PC com Windows. 21,6-26,0 fps em 4K em uma RTX 5090, 1 pipeline recusado, 24,6 s da inicialização ao mundo, jogável em 28 de novembro de 2026](../images/hero.svg)
 
-![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-9b5cff?style=flat-square&labelColor=170f2b)
-![Platform: Windows 10 and 11](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-2de2e6?style=flat-square&labelColor=170f2b)
-![Built with Rust](https://img.shields.io/badge/built%20with-Rust-ff8a3d?style=flat-square&labelColor=170f2b&logo=rust&logoColor=white)
-![Status: playable](https://img.shields.io/badge/status-playable-ff3d8b?style=flat-square&labelColor=170f2b)
-![21.6-26.0 fps at 4K on RTX 5090](https://img.shields.io/badge/4K%20on%20RTX%205090-21.6--26.0%20fps-ffd36e?style=flat-square&labelColor=170f2b)
-![Discord: bonemeld](https://img.shields.io/badge/Discord-bonemeld-5865F2?style=flat-square&labelColor=170f2b&logo=discord&logoColor=white)
-
 [English](../../README.md) · [Français](README.fr.md) · [Español](README.es.md) · [Deutsch](README.de.md) · [Italiano](README.it.md) · **Português** · [日本語](README.ja.md) · [中文](README.zh-CN.md) · [Русский](README.ru.md)
 
 </div>
@@ -49,7 +42,7 @@ O El1xr roda a versão de Xbox Series de Grand Theft Auto VI (build 1.0.2.1) em 
 | Escurecimentos de um quadro na lanchonete | 0 (eram 12-19 por execução) | nenhum |
 | Memória de buffers de GPU após 180 s | 2,9 GB (eram 4,5 GB) | |
 
-Esses números vêm do lote 5 (concluído em 28 de novembro de 2026), com os switches que o inicializador agora liga. Todas as execuções foram feitas com a máquina sem outra carga: o resto do trabalho da máquina ficou pausado ou contido, o jogo fez uma inicialização rápida a partir de um checkpoint fixo, e os números foram lidos do próprio log de quadros do emulador (taxa de quadros e tempo de CPU são medianas sobre a segunda metade dos quadros de cada execução no mundo). Os números de 110 segundos vêm de dois pares de execuções de carregamento feitas em sequência, o de 180 segundos do par de `CARD_BLOCK_REUSE`, e o de 460 segundos de uma inicialização de teste de CPU. A taxa de quadros depende da cena e da duração da execução, então compare números apenas dentro de um mesmo par. Parte dos logs de diagnóstico estava ligada em todas as execuções.
+Esses números vêm do lote 5 (concluído em 28 de novembro de 2026), com os switches que o inicializador ligava na época; as mudanças mantidas depois no lote 5 (abaixo) vieram mais tarde. Todas as execuções foram feitas com a máquina sem outra carga: o resto do trabalho da máquina ficou pausado ou contido, o jogo fez uma inicialização rápida a partir de um checkpoint fixo, e os números foram lidos do próprio log de quadros do emulador (taxa de quadros e tempo de CPU são medianas sobre a segunda metade dos quadros de cada execução no mundo). Os números de 110 segundos vêm de dois pares de execuções de carregamento feitas em sequência, o de 180 segundos do par de `CARD_BLOCK_REUSE`, e o de 460 segundos de uma inicialização de teste de CPU. A taxa de quadros depende da cena e da duração da execução, então compare números apenas dentro de um mesmo par. Parte dos logs de diagnóstico estava ligada em todas as execuções.
 
 ![Para onde vai um quadro: passes do jogo 22,8 ms, trabalho de GPU do El1xr 7,0 ms, não medido 3,8 ms, GPU ociosa 6,2 ms, contra a linha de 33,3 ms dos 30 fps](../images/frame-budget.svg)
 
@@ -69,6 +62,14 @@ O lote 5 manteve estas mudanças, agora ligadas por padrão no inicializador. Os
   - `VICTORY_FLUSH_BESIDE=1`, `VICTORY_RESET_ASIDE=1`, `VICTORY_COPIED_SHARED=1`, `VICTORY_TEXTURE_HASH_BEHIND=1`, `VICTORY_RESULT_RING=1`, e `VICTORY_WIDE_WAKE_ONE=1` com `VICTORY_WAIT_SPIN=50`: cortes menores, de 0,5-1,8 ms de tempo de CPU por quadro cada, ou de até 1,4 fps, medidos ligando e desligando cada um dentro de uma única execução.
 - **Entrada mais rápida no mundo** (`VICTORY_HEAP_WARM=1`): as cópias no host dos heaps de views do jogo são feitas na tela de carregamento, então o primeiro quadro do mundo levou 614 ms em vez de 1048 ms (segundo par; no primeiro par, de 781 para 702 ms).
 - **Menos quadros lentos** (`VICTORY_AMBIENT_ONCE=1`): o substituto da iluminação ambiente do jogo conta um único rebote. O tempo de quadro no percentil 99 ficou 11 ms menor em um teste dentro da mesma execução.
+
+Nas últimas partes do lote 5 (28 de novembro), estas mudanças também foram mantidas e estão ligadas no inicializador:
+
+- **Peitoril da janela da prisão corrigido** (`VICTORY_VIEW_REPOINT=1` com `VICTORY_STALE_PACKED=1`): as views de textura que uma view sobreposta tinha deixado de fora são refeitas assim que a memória sob elas é mapeada ou escrita, em vez de esperar que a varredura de texturas as encontre. O peitoril ficou certo desde o primeiro quadro da prisão em 2 de 2 execuções; sem o par, ficava errado nos primeiros 2-5 s da tomada em 3 de 5 execuções recentes. O peitoril mais escuro depois, na mesma tomada, é a iluminação do próprio jogo.
+- **Streaming mais estável** (`VICTORY_SWEEP_FAST=1`, `VICTORY_PLACED_FIRST_MIP_ARRAY=1`, `VICTORY_POOL_FENCE_REST=1`, com `VICTORY_STALE_PACKED=1`): texturas perdidas são encontradas mais cedo, pequenos arrays de texturas não expulsam mais as vizinhas e a memória dos pools espera o trabalho da GPU que a usava. Contra duas execuções de base: a mesma taxa de quadros (20,2 contra 19,8-19,9 fps), um quadro no percentil 99 de 137 ms contra 156-196 ms e um pior quadro de 802 ms contra 958-2168 ms.
+- **Tabelas de descritores mais rápidas** (`VICTORY_TABLE_FAST_ALLOC=1`, `VICTORY_TABLE_CBV_FAST=1`): os slots das tabelas e as views de constant buffers são preenchidos em lotes, com menos locks. 23,4 contra 21,6 fps e um quadro no percentil 99 de 99 ms contra 153 ms, com as mesmas imagens.
+- **Menos tempo de GPU** (`VICTORY_BUDGET_ON_CARD=1`): os orçamentos dos draws indiretos ficam na memória da placa e não na do PC, então a GPU não vai mais buscá-los pelo PCIe. A GPU ficou ocupada 24,2 ms por quadro em vez de 34,4 ms, com imagens limpas.
+- **Shaders** (`VICTORY_MESH_LINK=1`, `VICTORY_WIDE_LOCK=1`): pipelines mesh com saídas muito grandes são feitos a partir de um par de programas traduzidos juntos, então nenhum é recusado (15,8 contra 12,7 fps na execução que testou); shaders que trabalham com waves inteiras são traduzidos sob um lock, então dois traduzidos ao mesmo tempo não podem pegar a forma errada (nenhum travamento; um quadro no percentil 99 de 216 ms contra 320 ms). Esses dois e `BUDGET_ON_CARD` foram medidos com outro trabalho na máquina e alguns diagnósticos ligados: compare cada número só com o próprio par.
 
 O upscaling em 4K não trava mais o jogo: três inicializações com upscaling rodaram sem divisão por zero (0xc0000094). O upscaling DLSS fica nítido, mas não aumenta a taxa de quadros, porque o quadro espera pela CPU. A geração de quadros do DLSS (`-FrameGen`, ou Frame generation = dlss no menu F9) apresenta cerca de 44-47 fps a partir de 22-24 quadros reais; ela fica desligada por padrão até que os quadros gerados sejam verificados a olho. O lote 5 também descartou switches que quebravam algo ou custavam velocidade, entre eles `PIPELINE_PIECES` (tela preta), `BAKE_SPREAD=12` (1,2-2,2 fps mais lento) e `GUARD_PUBLISH_TRY` (uma queda). O construtor de ray tracing do jogo funciona quando ligado, mas roda a 0,6-1,1 fps, então continua desligado.
 
@@ -103,8 +104,11 @@ Todos os números atuais vêm desta máquina. Os números mais antigos deste REA
 Você precisa da sua própria cópia do jogo, Windows 10 ou 11, uma GPU com Shader Model 6.6 e mesh shaders, e Rust.
 
 ```powershell
-tools\lancer_victory.ps1 -GameDir <pasta do jogo>
+tools\lancer_victory.ps1 -GameDir <pasta do jogo> -Precompile -Warm   # primeira inicialização
+tools\lancer_victory.ps1 -GameDir <pasta do jogo>                     # depois
 ```
+
+A primeira inicialização compila o El1xr e traduz os shaders do jogo antes de abrir o jogo. O [início rápido](../running-gta6.md#quick-start-el1xr-november-2026) (em inglês) lista todos os passos, incluindo o arquivo de paginação de 64 GB.
 
 O guia completo (instalação, configurações, solução de problemas) está em [docs/running-gta6.md](../running-gta6.md).
 
@@ -125,11 +129,11 @@ python tools/dev.py gate       # todos os testes, falha com qualquer aviso
 
 ## Problemas conhecidos
 
-- **O peitoril da janela da prisão escurece depois do prólogo.** Na tomada da cela depois do título PROLOGUE, o peitoril iluminado pelo sol fica escuro e perde os detalhes de um quadro para o outro, com a mesma câmera. Reproduzido duas vezes no lote 5; a causa está sendo investigada.
-- **A pele pode ficar preta.** Em algumas execuções, a pele de um personagem, na maioria das vezes na lanchonete, fica totalmente preta por alguns segundos e depois volta ao normal ([#35](https://github.com/kylepelham/El1xr/issues/35)). A camisa da garçonete também muda de cor de uma execução para outra.
+- **A pele pode ficar preta.** Em algumas execuções, a pele de um personagem, na maioria das vezes na lanchonete, fica totalmente preta por alguns segundos e depois volta ao normal ([#35](https://github.com/kylepelham/El1xr/issues/35)).
 - **Quadrados escuros sobre uma janela.** Na cutscene de abertura, por volta dos 44 s, quadrados escuros em degraus cobrem a janela atrás de Jason. O lote 5 descartou duas causas suspeitas; a busca continua.
 - **Limite do heap de descritores.** O jogo endereça até 1.245.184 slots de descritores, mas o heap do host na RTX 5090 comporta cerca de 1.000.000. Nas execuções do lote 5, 313.000-504.000 das views ativas do jogo ficaram além da parte que o heap do host consegue comportar. Nenhuma forma de acomodá-las foi mantida até agora.
-- **A tela do celular fica preta** na tomada da mesa da lanchonete.
+- **A tela do celular não mostra imagem** na tomada da mesa da lanchonete: o vidro rachado é desenhado, mas a tela por baixo continua escura ([#115](https://github.com/kylepelham/El1xr/issues/115)).
+- **A inspeção da foto fica preta.** Na cela da prisão, olhar a foto de perto (LT para dar zoom) mostra uma tela preta ([#337](https://github.com/kylepelham/El1xr/issues/337)). Em investigação.
 - **Alto uso de memória.** O processo do jogo chega a picos de 33-35 GB. Com um arquivo de paginação pequeno demais, ele cai quando o Windows fica sem memória de commit. O PC de teste roda com um arquivo de paginação de 64 GB.
 - **Streaming lento.** Depois de entrar no mundo, leva cerca de 72 s para todos os assets chegarem, com pop-in enquanto isso.
 - **O quadro espera pela CPU.** Preparar e enviar um quadro leva 15,7-21,2 ms de tempo de CPU, e é por isso que o upscaling não aumenta a taxa de quadros.
@@ -141,7 +145,7 @@ python tools/dev.py gate       # todos os testes, falha com qualquer aviso
 A meta é 30 fps estáveis em 4K na RTX 5090 e, depois, nenhum engasgo e nenhuma falha visual. Cada nova mudança fica desligada por padrão até que execuções de teste com a máquina sem outra carga a comprovem.
 
 - **Menos tempo de CPU por quadro**: o quadro é limitado pela CPU, então os próximos lotes continuam tirando o trabalho de envio e de verificação de texturas da thread do quadro.
-- **O peitoril e os quadrados da janela**, e **a pele que fica preta** ([#35](https://github.com/kylepelham/El1xr/issues/35)).
+- **Os quadrados da janela**, **a pele que fica preta** ([#35](https://github.com/kylepelham/El1xr/issues/35)) e **a inspeção da foto preta** ([#337](https://github.com/kylepelham/El1xr/issues/337)).
 - **O heap de descritores**: acomodar os 1.245.184 slots do jogo no heap do host.
 - **Ray tracing por hardware nos RT cores**, o que traria de volta a iluminação com ray tracing.
 - **Geração de quadros do DLSS por padrão**, depois que seus quadros gerados forem verificados a olho.

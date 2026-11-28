@@ -2,13 +2,6 @@
 
 ![El1xr: Grand Theft Auto VI for Xbox Series, running on a Windows PC. 21.6-26.0 fps at 4K on an RTX 5090, 1 refused pipeline, 24.6 s from launch to the world, playable as of 28 November 2026](docs/images/hero.svg)
 
-![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-9b5cff?style=flat-square&labelColor=170f2b)
-![Platform: Windows 10 and 11](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-2de2e6?style=flat-square&labelColor=170f2b)
-![Built with Rust](https://img.shields.io/badge/built%20with-Rust-ff8a3d?style=flat-square&labelColor=170f2b&logo=rust&logoColor=white)
-![Status: playable](https://img.shields.io/badge/status-playable-ff3d8b?style=flat-square&labelColor=170f2b)
-![21.6-26.0 fps at 4K on RTX 5090](https://img.shields.io/badge/4K%20on%20RTX%205090-21.6--26.0%20fps-ffd36e?style=flat-square&labelColor=170f2b)
-![Discord: bonemeld](https://img.shields.io/badge/Discord-bonemeld-5865F2?style=flat-square&labelColor=170f2b&logo=discord&logoColor=white)
-
 **English** · [Français](docs/i18n/README.fr.md) · [Español](docs/i18n/README.es.md) · [Deutsch](docs/i18n/README.de.md) · [Italiano](docs/i18n/README.it.md) · [Português](docs/i18n/README.pt-BR.md) · [日本語](docs/i18n/README.ja.md) · [中文](docs/i18n/README.zh-CN.md) · [Русский](docs/i18n/README.ru.md)
 
 </div>
@@ -49,7 +42,7 @@ El1xr runs the Xbox Series version of Grand Theft Auto VI (build 1.0.2.1) on a W
 | One-frame dark flashes in the diner | 0 (was 12-19 per run) | none |
 | GPU buffer memory after 180 s | 2.9 GB (was 4.5 GB) | |
 
-These figures come from batch 5 (finished 28 November 2026), with the switches the launcher now turns on. Every run was quiet: other work on the machine was paused or held back, the game fast-booted from a fixed checkpoint, and the numbers were read from the emulator's own frame log (frame rate and CPU time are medians over the second half of a run's frames in the world). The 110-second figures come from two back-to-back loading pairs, the 180-second figure from the `CARD_BLOCK_REUSE` pair, and the 460-second figure from a CPU test launch. Frame rate depends on the scene and on the length of the run, so compare figures only within a pair. Some diagnostic logging was on in every run.
+These figures come from batch 5 (finished 28 November 2026), with the switches the launcher turned on at the time; the changes kept later in batch 5 (below) came after them. Every run was quiet: other work on the machine was paused or held back, the game fast-booted from a fixed checkpoint, and the numbers were read from the emulator's own frame log (frame rate and CPU time are medians over the second half of a run's frames in the world). The 110-second figures come from two back-to-back loading pairs, the 180-second figure from the `CARD_BLOCK_REUSE` pair, and the 460-second figure from a CPU test launch. Frame rate depends on the scene and on the length of the run, so compare figures only within a pair. Some diagnostic logging was on in every run.
 
 ![Where a frame goes: game passes 22.8 ms, El1xr GPU work 7.0 ms, untimed 3.8 ms, GPU idle 6.2 ms, against the 33.3 ms line for 30 fps](docs/images/frame-budget.svg)
 
@@ -69,6 +62,14 @@ Batch 5 kept these changes, now on by default in the launcher. The switches of b
   - `VICTORY_FLUSH_BESIDE=1`, `VICTORY_RESET_ASIDE=1`, `VICTORY_COPIED_SHARED=1`, `VICTORY_TEXTURE_HASH_BEHIND=1`, `VICTORY_RESULT_RING=1`, and `VICTORY_WIDE_WAKE_ONE=1` with `VICTORY_WAIT_SPIN=50`: smaller cuts of 0.5-1.8 ms of CPU time per frame each, or up to 1.4 fps, measured by turning each one on and off within a single run.
 - **Faster world entry** (`VICTORY_HEAP_WARM=1`): the host copies of the game's view heaps are made on the loading screen, so the first world frame took 614 ms instead of 1048 ms (second pair; first pair 781 to 702 ms).
 - **Fewer slow frames** (`VICTORY_AMBIENT_ONCE=1`): the stand-in for the game's ambient lighting counts one bounce. The 99th-percentile frame time was 11 ms lower in a same-run test.
+
+In the last parts of batch 5 (28 November) these changes were kept as well and are on in the launcher:
+
+- **Prison window sill fixed** (`VICTORY_VIEW_REPOINT=1` with `VICTORY_STALE_PACKED=1`): texture views that an overlapping view had left out are made again as soon as the memory under them is mapped or written, instead of waiting for the texture sweep to find them. The sill was right from the first prison frame in 2 of 2 runs; without the pair it was wrong for the first 2-5 s of the shot in 3 of 5 recent runs. The darker sill later in the shot is the game's own lighting.
+- **Steadier streaming** (`VICTORY_SWEEP_FAST=1`, `VICTORY_PLACED_FIRST_MIP_ARRAY=1`, `VICTORY_POOL_FENCE_REST=1`, with `VICTORY_STALE_PACKED=1`): lost textures are found sooner, small texture arrays no longer push out their neighbours, and pooled memory waits for the GPU work that used it. Against two base runs: the same frame rate (20.2 against 19.8-19.9 fps), a 99th-percentile frame of 137 ms against 156-196 ms, and a worst frame of 802 ms against 958-2168 ms.
+- **Faster descriptor tables** (`VICTORY_TABLE_FAST_ALLOC=1`, `VICTORY_TABLE_CBV_FAST=1`): table slots and constant buffer views are filled in batches with fewer locks. 23.4 against 21.6 fps and a 99th-percentile frame of 99 ms against 153 ms, with the same pictures.
+- **Less GPU time** (`VICTORY_BUDGET_ON_CARD=1`): the budgets of indirect draws live in the card's memory instead of the PC's, so the GPU no longer reaches over PCIe for them. The GPU was busy 24.2 ms a frame instead of 34.4 ms, with clean pictures.
+- **Shaders** (`VICTORY_MESH_LINK=1`, `VICTORY_WIDE_LOCK=1`): mesh pipelines with very large outputs are made from a pair of programs translated together, so none is refused (15.8 against 12.7 fps in its run); shaders that work on whole waves are translated under a lock, so two translated at once cannot take the wrong form (no hang; a 99th-percentile frame of 216 ms against 320 ms). These two and `BUDGET_ON_CARD` were measured with other work on the machine and some diagnostics on: compare each figure only with its own pair.
 
 Upscaling at 4K no longer crashes: three upscaling launches ran with no divide by zero (0xc0000094). DLSS upscaling looks sharp but adds no frame rate, because the frame waits on the CPU. DLSS frame generation (`-FrameGen`, or Frame generation = dlss in the F9 menu) presents about 44-47 fps from 22-24 real frames; it stays off by default until generated frames have been checked by eye. Batch 5 also dropped switches that broke something or cost speed, among them `PIPELINE_PIECES` (black screen), `BAKE_SPREAD=12` (1.2-2.2 fps slower) and `GUARD_PUBLISH_TRY` (a crash). The game's ray-tracing builder works when turned on but runs at 0.6-1.1 fps, so it stays off.
 
@@ -103,8 +104,11 @@ All current figures come from this machine. Older figures in this README were me
 You need your own copy of the game, Windows 10 or 11, a GPU with Shader Model 6.6 and mesh shaders, and Rust.
 
 ```powershell
-tools\lancer_victory.ps1 -GameDir <game folder>
+tools\lancer_victory.ps1 -GameDir <game folder> -Precompile -Warm   # first launch
+tools\lancer_victory.ps1 -GameDir <game folder>                     # after that
 ```
+
+The first launch builds El1xr and translates the game's shaders before the game starts. The [quick start](docs/running-gta6.md#quick-start-el1xr-november-2026) lists every step, the 64 GB page file included.
 
 The full guide (install, settings, troubleshooting) is in [docs/running-gta6.md](docs/running-gta6.md).
 
@@ -125,11 +129,11 @@ python tools/dev.py gate       # every test, fails on any warning
 
 ## Known issues
 
-- **The prison window sill goes dark after the prologue.** In the cell shot after the PROLOGUE title, the sunlit sill turns dark and loses its detail from one frame to the next, with the same camera. Reproduced twice in batch 5; the cause is under investigation.
-- **Skin can turn black.** In some runs a character's skin, most often in the diner, turns solid black for a few seconds and then comes back ([#35](https://github.com/kylepelham/El1xr/issues/35)). The waitress's shirt also changes colour from run to run.
+- **Skin can turn black.** In some runs a character's skin, most often in the diner, turns solid black for a few seconds and then comes back ([#35](https://github.com/kylepelham/El1xr/issues/35)).
 - **Dark squares over a window.** In the opening cutscene, about 44 s in, stair-stepped dark squares cover the window behind Jason. Batch 5 ruled out two suspected causes; the search goes on.
 - **Descriptor heap limit.** The game addresses up to 1,245,184 descriptor slots, but the host heap on the RTX 5090 holds about 1,000,000. In batch 5 runs, 313,000-504,000 of the game's live views sat past the part the host heap can hold. No way of fitting them has been kept yet.
-- **The phone screen is black** in the diner's table shot.
+- **The phone screen shows no picture** in the diner's table shot: the cracked glass is drawn, but the screen under it stays dark ([#115](https://github.com/kylepelham/El1xr/issues/115)).
+- **Photo inspect is black.** In the prison cell, looking at the photo up close (LT to zoom) shows a black screen ([#337](https://github.com/kylepelham/El1xr/issues/337)). Under investigation.
 - **High memory use.** The game process peaks at 33-35 GB. With too small a page file, it crashes when Windows runs out of memory commit. The test PC runs with a 64 GB page file.
 - **Slow streaming.** After entering the world it takes about 72 s for every asset to arrive, with pop-in meanwhile.
 - **The frame waits on the CPU.** Preparing and sending a frame takes 15.7-21.2 ms of CPU time, and upscaling gives no frame rate for that reason.
@@ -141,7 +145,7 @@ python tools/dev.py gate       # every test, fails on any warning
 The target is a steady 30 fps at 4K on the RTX 5090, then no hitches and no visual faults. Each new change is off by default until quiet test runs prove it.
 
 - **Less CPU time per frame**: the frame is CPU-bound, so the next batches keep moving submission and texture-check work off the frame thread.
-- **The window sill and the window squares**, and **skin that turns black** ([#35](https://github.com/kylepelham/El1xr/issues/35)).
+- **The window squares**, **skin that turns black** ([#35](https://github.com/kylepelham/El1xr/issues/35)) and **the black photo inspect** ([#337](https://github.com/kylepelham/El1xr/issues/337)).
 - **The descriptor heap**: fitting the game's 1,245,184 slots into the host heap.
 - **Hardware ray tracing on the RT cores**, which would bring back ray-traced lighting.
 - **DLSS frame generation by default**, once its generated frames have been checked by eye.

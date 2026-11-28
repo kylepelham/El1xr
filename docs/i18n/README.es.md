@@ -2,13 +2,6 @@
 
 ![El1xr: Grand Theft Auto VI para Xbox Series, funcionando en un PC con Windows. 21,6-26,0 fps en 4K en una RTX 5090, 1 pipeline rechazado, 24,6 s desde el arranque hasta el mundo, jugable a 28 de noviembre de 2026](../images/hero.svg)
 
-![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-9b5cff?style=flat-square&labelColor=170f2b)
-![Platform: Windows 10 and 11](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-2de2e6?style=flat-square&labelColor=170f2b)
-![Built with Rust](https://img.shields.io/badge/built%20with-Rust-ff8a3d?style=flat-square&labelColor=170f2b&logo=rust&logoColor=white)
-![Status: playable](https://img.shields.io/badge/status-playable-ff3d8b?style=flat-square&labelColor=170f2b)
-![21.6-26.0 fps at 4K on RTX 5090](https://img.shields.io/badge/4K%20on%20RTX%205090-21.6--26.0%20fps-ffd36e?style=flat-square&labelColor=170f2b)
-![Discord: bonemeld](https://img.shields.io/badge/Discord-bonemeld-5865F2?style=flat-square&labelColor=170f2b&logo=discord&logoColor=white)
-
 [English](../../README.md) · [Français](README.fr.md) · **Español** · [Deutsch](README.de.md) · [Italiano](README.it.md) · [Português](README.pt-BR.md) · [日本語](README.ja.md) · [中文](README.zh-CN.md) · [Русский](README.ru.md)
 
 </div>
@@ -49,7 +42,7 @@ El1xr ejecuta la versión de Xbox Series de Grand Theft Auto VI (build 1.0.2.1) 
 | Destellos oscuros de un fotograma en el diner | 0 (antes 12-19 por prueba) | ninguno |
 | Memoria de búferes de GPU tras 180 s | 2,9 GB (antes 4,5 GB) | |
 
-Estas cifras proceden del lote 5 (terminado el 28 de noviembre de 2026), con los switches que el lanzador activa ahora. Todas las pruebas se hicieron con el equipo en reposo: el resto del trabajo de la máquina quedaba en pausa o retenido, el juego hacía un arranque rápido desde un punto de control fijo, y las cifras se leyeron del propio registro de fotogramas del emulador (la tasa de fotogramas y el tiempo de CPU son medianas sobre la segunda mitad de los fotogramas de cada prueba en el mundo). Las cifras de 110 segundos proceden de dos pares consecutivos de pruebas de carga, la de 180 segundos del par de `CARD_BLOCK_REUSE`, y la de 460 segundos de un arranque de prueba de CPU. La tasa de fotogramas depende de la escena y de la duración de la prueba, así que solo deben compararse cifras dentro de un mismo par. En todas las pruebas había parte del registro de diagnóstico activado.
+Estas cifras proceden del lote 5 (terminado el 28 de noviembre de 2026), con los switches que el lanzador activaba entonces; los cambios conservados después en el lote 5 (más abajo) llegaron más tarde. Todas las pruebas se hicieron con el equipo en reposo: el resto del trabajo de la máquina quedaba en pausa o retenido, el juego hacía un arranque rápido desde un punto de control fijo, y las cifras se leyeron del propio registro de fotogramas del emulador (la tasa de fotogramas y el tiempo de CPU son medianas sobre la segunda mitad de los fotogramas de cada prueba en el mundo). Las cifras de 110 segundos proceden de dos pares consecutivos de pruebas de carga, la de 180 segundos del par de `CARD_BLOCK_REUSE`, y la de 460 segundos de un arranque de prueba de CPU. La tasa de fotogramas depende de la escena y de la duración de la prueba, así que solo deben compararse cifras dentro de un mismo par. En todas las pruebas había parte del registro de diagnóstico activado.
 
 ![En qué se va un fotograma: pasadas del juego 22,8 ms, trabajo de GPU de El1xr 7,0 ms, sin medir 3,8 ms, GPU inactiva 6,2 ms, frente a la línea de 33,3 ms de los 30 fps](../images/frame-budget.svg)
 
@@ -69,6 +62,14 @@ El lote 5 conservó estos cambios, ahora activados por defecto en el lanzador. L
   - `VICTORY_FLUSH_BESIDE=1`, `VICTORY_RESET_ASIDE=1`, `VICTORY_COPIED_SHARED=1`, `VICTORY_TEXTURE_HASH_BEHIND=1`, `VICTORY_RESULT_RING=1`, y `VICTORY_WIDE_WAKE_ONE=1` con `VICTORY_WAIT_SPIN=50`: recortes menores, de 0,5-1,8 ms de tiempo de CPU por fotograma cada uno, o de hasta 1,4 fps, medidos activando y desactivando cada uno dentro de una misma prueba.
 - **Entrada en el mundo más rápida** (`VICTORY_HEAP_WARM=1`): las copias del sistema anfitrión de los heaps de vistas del juego se crean en la pantalla de carga, así que el primer fotograma del mundo tardó 614 ms en lugar de 1048 ms (segundo par; primer par de 781 a 702 ms).
 - **Menos fotogramas lentos** (`VICTORY_AMBIENT_ONCE=1`): el sustituto de la iluminación ambiental del juego cuenta un solo rebote. El tiempo de fotograma del percentil 99 bajó 11 ms en una comparación dentro de una misma prueba.
+
+En las últimas partes del lote 5 (28 de noviembre) también se conservaron estos cambios, activados en el lanzador:
+
+- **Alféizar de la ventana de la prisión corregido** (`VICTORY_VIEW_REPOINT=1` con `VICTORY_STALE_PACKED=1`): las vistas de textura que una vista solapada había dejado fuera se vuelven a crear en cuanto la memoria que tienen debajo se mapea o se escribe, en lugar de esperar a que el barrido de texturas las encuentre. El alféizar estuvo bien desde el primer fotograma de la prisión en 2 de 2 pruebas; sin la pareja estaba mal durante los primeros 2-5 s del plano en 3 de 5 pruebas recientes. El alféizar más oscuro que se ve después en el plano es la iluminación propia del juego.
+- **Un streaming más estable** (`VICTORY_SWEEP_FAST=1`, `VICTORY_PLACED_FIRST_MIP_ARRAY=1`, `VICTORY_POOL_FENCE_REST=1`, con `VICTORY_STALE_PACKED=1`): las texturas perdidas se encuentran antes, los arrays de texturas pequeños ya no desplazan a sus vecinas y la memoria de los pools espera al trabajo de GPU que la usaba. Frente a dos pruebas base: la misma tasa de fotogramas (20,2 frente a 19,8-19,9 fps), un fotograma en el percentil 99 de 137 ms frente a 156-196 ms y un peor fotograma de 802 ms frente a 958-2168 ms.
+- **Tablas de descriptores más rápidas** (`VICTORY_TABLE_FAST_ALLOC=1`, `VICTORY_TABLE_CBV_FAST=1`): las ranuras de las tablas y las vistas de constant buffers se rellenan por lotes y con menos bloqueos. 23,4 frente a 21,6 fps y un fotograma en el percentil 99 de 99 ms frente a 153 ms, con las mismas imágenes.
+- **Menos tiempo de GPU** (`VICTORY_BUDGET_ON_CARD=1`): los presupuestos de los draws indirectos están en la memoria de la tarjeta y no en la del PC, así que la GPU ya no va a buscarlos por PCIe. La GPU estuvo ocupada 24,2 ms por fotograma en lugar de 34,4 ms, con imágenes limpias.
+- **Shaders** (`VICTORY_MESH_LINK=1`, `VICTORY_WIDE_LOCK=1`): los pipelines mesh con salidas muy grandes se crean a partir de una pareja de programas traducidos juntos, así que ninguno se rechaza (15,8 frente a 12,7 fps en su prueba); los shaders que trabajan con oleadas enteras se traducen bajo un bloqueo, así que dos traducidos a la vez no pueden tomar la forma equivocada (ningún cuelgue; un fotograma en el percentil 99 de 216 ms frente a 320 ms). Estos dos y `BUDGET_ON_CARD` se midieron con otro trabajo en la máquina y algunos diagnósticos activados: compara cada cifra solo con su propia pareja.
 
 El escalado en 4K ya no cierra el juego: tres arranques con escalado funcionaron sin división por cero (0xc0000094). El escalado DLSS se ve nítido pero no aporta tasa de fotogramas, porque el fotograma espera a la CPU. La generación de fotogramas DLSS (`-FrameGen`, o Frame generation = dlss en el menú F9) presenta unos 44-47 fps a partir de 22-24 fotogramas reales; sigue desactivada por defecto hasta que se revisen a ojo los fotogramas generados. El lote 5 también descartó switches que rompían algo o restaban velocidad, entre ellos `PIPELINE_PIECES` (pantalla negra), `BAKE_SPREAD=12` (1,2-2,2 fps más lento) y `GUARD_PUBLISH_TRY` (un cierre). El constructor de ray tracing del juego funciona al activarlo, pero va a 0,6-1,1 fps, así que sigue desactivado.
 
@@ -103,8 +104,11 @@ Todas las cifras actuales proceden de este equipo. Las cifras más antiguas de e
 Necesitas tu propia copia del juego, Windows 10 u 11, una GPU con Shader Model 6.6 y mesh shaders, y Rust.
 
 ```powershell
-tools\lancer_victory.ps1 -GameDir <carpeta del juego>
+tools\lancer_victory.ps1 -GameDir <carpeta del juego> -Precompile -Warm   # primer arranque
+tools\lancer_victory.ps1 -GameDir <carpeta del juego>                     # después
 ```
+
+El primer arranque compila El1xr y traduce los shaders del juego antes de iniciar el juego. El [inicio rápido](../running-gta6.md#quick-start-el1xr-november-2026) (en inglés) recoge todos los pasos, incluido el archivo de paginación de 64 GB.
 
 La guía completa (instalación, ajustes, solución de problemas) está en [docs/running-gta6.md](../running-gta6.md).
 
@@ -125,11 +129,11 @@ python tools/dev.py gate       # todos los tests, falla ante cualquier aviso
 
 ## Problemas conocidos
 
-- **El alféizar de la ventana de la prisión se oscurece después del prólogo.** En el plano de la celda que sigue al título PROLOGUE, el alféizar iluminado por el sol se vuelve oscuro y pierde detalle de un fotograma a otro, con la misma cámara. Se reprodujo dos veces en el lote 5; la causa se está investigando.
-- **La piel puede volverse negra.** En algunas pruebas, la piel de un personaje, casi siempre en el diner, se vuelve negra por completo durante unos segundos y después vuelve a la normalidad ([#35](https://github.com/kylepelham/El1xr/issues/35)). La camisa de la camarera también cambia de color de una prueba a otra.
+- **La piel puede volverse negra.** En algunas pruebas, la piel de un personaje, casi siempre en el diner, se vuelve negra por completo durante unos segundos y después vuelve a la normalidad ([#35](https://github.com/kylepelham/El1xr/issues/35)).
 - **Cuadrados oscuros sobre una ventana.** En la cinemática inicial, hacia el segundo 44, unos cuadrados oscuros escalonados cubren la ventana detrás de Jason. El lote 5 descartó dos causas sospechosas; la búsqueda continúa.
 - **Límite del heap de descriptores.** El juego direcciona hasta 1.245.184 ranuras de descriptores, pero el heap del sistema anfitrión en la RTX 5090 admite aproximadamente 1.000.000. En las pruebas del lote 5, entre 313.000 y 504.000 de las vistas activas del juego quedaban más allá de la parte que cabe en el heap del sistema anfitrión. Todavía no se ha conservado ninguna forma de hacerlas caber.
-- **La pantalla del teléfono se ve negra** en el plano de la mesa del diner.
+- **La pantalla del teléfono no muestra imagen** en el plano de la mesa del diner: el cristal roto se dibuja, pero la pantalla de debajo sigue oscura ([#115](https://github.com/kylepelham/El1xr/issues/115)).
+- **La inspección de la foto sale negra.** En la celda de la prisión, mirar la foto de cerca (LT para ampliar) muestra una pantalla negra ([#337](https://github.com/kylepelham/El1xr/issues/337)). En investigación.
 - **Uso de memoria elevado.** El proceso del juego llega a 33-35 GB. Con un archivo de paginación demasiado pequeño, se cierra cuando Windows se queda sin memoria confirmada. El PC de prueba funciona con un archivo de paginación de 64 GB.
 - **Streaming lento.** Tras entrar en el mundo, todos los recursos tardan unos 72 s en llegar, con elementos que aparecen de golpe mientras tanto.
 - **El fotograma espera a la CPU.** Preparar y enviar un fotograma cuesta 15,7-21,2 ms de tiempo de CPU, y por eso el escalado no aporta tasa de fotogramas.
@@ -141,7 +145,7 @@ python tools/dev.py gate       # todos los tests, falla ante cualquier aviso
 El objetivo son 30 fps estables en 4K en la RTX 5090, y después eliminar los tirones y los fallos visuales. Cada cambio nuevo permanece desactivado por defecto hasta que pruebas con el equipo en reposo lo validen.
 
 - **Menos tiempo de CPU por fotograma**: el fotograma está limitado por la CPU, así que los próximos lotes seguirán sacando del hilo del fotograma el trabajo de envío y de comprobación de texturas.
-- **El alféizar y los cuadrados de la ventana**, y **la piel que se vuelve negra** ([#35](https://github.com/kylepelham/El1xr/issues/35)).
+- **Los cuadrados de la ventana**, **la piel que se vuelve negra** ([#35](https://github.com/kylepelham/El1xr/issues/35)) y **la inspección de la foto en negro** ([#337](https://github.com/kylepelham/El1xr/issues/337)).
 - **El heap de descriptores**: hacer caber las 1.245.184 ranuras del juego en el heap del sistema anfitrión.
 - **Ray tracing por hardware en los núcleos RT**, que permitiría recuperar la iluminación con ray tracing.
 - **Generación de fotogramas DLSS por defecto**, cuando se hayan revisado a ojo sus fotogramas generados.

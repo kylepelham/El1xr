@@ -2,13 +2,6 @@
 
 ![El1xr：在 Windows PC 上运行 Xbox Series 版 Grand Theft Auto VI。RTX 5090 上 4K 21.6-26.0 fps，1 个被拒绝的管线，从启动到进入世界 24.6 秒，截至 2026 年 11 月 28 日已可游玩](../images/hero.svg)
 
-![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-9b5cff?style=flat-square&labelColor=170f2b)
-![Platform: Windows 10 and 11](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-2de2e6?style=flat-square&labelColor=170f2b)
-![Built with Rust](https://img.shields.io/badge/built%20with-Rust-ff8a3d?style=flat-square&labelColor=170f2b&logo=rust&logoColor=white)
-![Status: playable](https://img.shields.io/badge/status-playable-ff3d8b?style=flat-square&labelColor=170f2b)
-![21.6-26.0 fps at 4K on RTX 5090](https://img.shields.io/badge/4K%20on%20RTX%205090-21.6--26.0%20fps-ffd36e?style=flat-square&labelColor=170f2b)
-![Discord: bonemeld](https://img.shields.io/badge/Discord-bonemeld-5865F2?style=flat-square&labelColor=170f2b&logo=discord&logoColor=white)
-
 [English](../../README.md) · [Français](README.fr.md) · [Español](README.es.md) · [Deutsch](README.de.md) · [Italiano](README.it.md) · [Português](README.pt-BR.md) · [日本語](README.ja.md) · **中文** · [Русский](README.ru.md)
 
 </div>
@@ -49,7 +42,7 @@ El1xr 让 Xbox Series 版 Grand Theft Auto VI（版本 1.0.2.1）在 Windows PC 
 | 餐馆中的单帧变暗闪烁 | 0（此前每次运行 12-19 次） | 无 |
 | 180 秒后的 GPU 缓冲区内存 | 2.9 GB（此前为 4.5 GB） | |
 
-这些数据来自第 5 批（2026 年 11 月 28 日完成），使用启动器现在默认开启的开关。每次运行都在无其他负载的条件下进行：机器上的其他工作被暂停或压低，游戏从固定的存档点快速启动，数据读取自模拟器自身的帧日志（帧率和 CPU 时间取一次运行中世界内后半段帧的中位数）。110 秒的数据来自两组连续进行的加载对比运行，180 秒的数据来自 `CARD_BLOCK_REUSE` 的对比运行，460 秒的数据来自一次 CPU 测试启动。帧率取决于场景和运行时长，因此只应在同一组对比运行内比较数据。每次运行都开启了部分诊断日志。
+这些数据来自第 5 批（2026 年 11 月 28 日完成），使用启动器当时开启的开关；第 5 批后期保留的改动（见下文）是之后才加入的。每次运行都在无其他负载的条件下进行：机器上的其他工作被暂停或压低，游戏从固定的存档点快速启动，数据读取自模拟器自身的帧日志（帧率和 CPU 时间取一次运行中世界内后半段帧的中位数）。110 秒的数据来自两组连续进行的加载对比运行，180 秒的数据来自 `CARD_BLOCK_REUSE` 的对比运行，460 秒的数据来自一次 CPU 测试启动。帧率取决于场景和运行时长，因此只应在同一组对比运行内比较数据。每次运行都开启了部分诊断日志。
 
 ![一帧的时间去向：游戏渲染通道 22.8 ms，El1xr 的 GPU 工作 7.0 ms，未计时 3.8 ms，GPU 空闲 6.2 ms，对照 30 fps 对应的 33.3 ms 线](../images/frame-budget.svg)
 
@@ -69,6 +62,14 @@ El1xr 让 Xbox Series 版 Grand Theft Auto VI（版本 1.0.2.1）在 Windows PC 
   - `VICTORY_FLUSH_BESIDE=1`、`VICTORY_RESET_ASIDE=1`、`VICTORY_COPIED_SHARED=1`、`VICTORY_TEXTURE_HASH_BEHIND=1`、`VICTORY_RESULT_RING=1`，以及 `VICTORY_WIDE_WAKE_ONE=1` 搭配 `VICTORY_WAIT_SPIN=50`：每项带来较小的改善，每帧 CPU 时间减少 0.5-1.8 ms，或帧率最多提高 1.4 fps，均通过在同一次运行中开关各项来测量。
 - **更快进入世界**（`VICTORY_HEAP_WARM=1`）：游戏视图堆的宿主机副本在加载画面期间创建，因此世界第一帧耗时 614 ms，而不是 1048 ms（第二组对比运行；第一组由 781 ms 降至 702 ms）。
 - **更少的慢帧**（`VICTORY_AMBIENT_ONCE=1`）：游戏环境光照的替代实现只计算一次反弹。在同一次运行内的测试中，第 99 百分位帧时间降低了 11 ms。
+
+在第 5 批的最后几部分（11 月 28 日），以下改动也被保留，并已在启动器中开启：
+
+- **修复了监狱窗台**（`VICTORY_VIEW_REPOINT=1` 配合 `VICTORY_STALE_PACKED=1`）：被重叠视图遗漏的纹理视图，会在其下方内存被映射或写入时立即重建，而不必等纹理扫描找到它们。在 2 次运行中，窗台 2 次都从监狱的第一帧起就正确；没有这对开关时，最近 5 次运行中有 3 次在镜头的前 2-5 秒出错。镜头后段窗台变暗是游戏本身的光照。
+- **更稳定的流式加载**（`VICTORY_SWEEP_FAST=1`、`VICTORY_PLACED_FIRST_MIP_ARRAY=1`、`VICTORY_POOL_FENCE_REST=1`，配合 `VICTORY_STALE_PACKED=1`）：丢失的纹理被更早找到，小型纹理数组不再挤掉相邻纹理，池内存会等待使用它的 GPU 工作完成。与两次基准运行相比：帧率相同（20.2 对 19.8-19.9 fps），第 99 百分位帧 137 ms 对 156-196 ms，最差帧 802 ms 对 958-2168 ms。
+- **更快的描述符表**（`VICTORY_TABLE_FAST_ALLOC=1`、`VICTORY_TABLE_CBV_FAST=1`）：表槽位和常量缓冲区视图分批填充，锁更少。23.4 对 21.6 fps，第 99 百分位帧 99 ms 对 153 ms，画面相同。
+- **更少的 GPU 时间**（`VICTORY_BUDGET_ON_CARD=1`）：间接绘制的预算放在显卡内存而不是 PC 内存中，GPU 不再通过 PCIe 去读取。GPU 每帧忙碌时间从 34.4 ms 降到 24.2 ms，画面正常。
+- **着色器**（`VICTORY_MESH_LINK=1`、`VICTORY_WIDE_LOCK=1`）：输出很大的网格管线由一起转换的一对程序生成，因此不会被拒绝（在其测试运行中 15.8 对 12.7 fps）；按整个波工作的着色器在锁内转换，因此同时转换的两个不会取错形式（无卡死；第 99 百分位帧 216 ms 对 320 ms）。这两项和 `BUDGET_ON_CARD` 是在机器上有其他工作、并开启部分诊断时测得的：每个数字只应与其自身的对比运行比较。
 
 在 4K 下开启超分辨率不再崩溃：三次开启超分辨率的启动都没有出现除以零（0xc0000094）。DLSS 超分辨率画面清晰，但不会提高帧率，因为帧在等待 CPU。DLSS 帧生成（`-FrameGen`，或在 F9 菜单中设置 Frame generation = dlss）可以从 22-24 个真实帧呈现约 44-47 fps；在人工目视检查生成的帧之前，它默认保持关闭。第 5 批还弃用了一些造成问题或拖慢速度的开关，其中包括 `PIPELINE_PIECES`（黑屏）、`BAKE_SPREAD=12`（慢 1.2-2.2 fps）和 `GUARD_PUBLISH_TRY`（崩溃）。游戏的光线追踪构建器开启后可以工作，但只有 0.6-1.1 fps，因此保持关闭。
 
@@ -103,8 +104,11 @@ El1xr 让 Xbox Series 版 Grand Theft Auto VI（版本 1.0.2.1）在 Windows PC 
 你需要自己的游戏副本、Windows 10 或 11、支持 Shader Model 6.6 和网格着色器的 GPU，以及 Rust。
 
 ```powershell
-tools\lancer_victory.ps1 -GameDir <游戏文件夹>
+tools\lancer_victory.ps1 -GameDir <游戏文件夹> -Precompile -Warm   # 首次启动
+tools\lancer_victory.ps1 -GameDir <游戏文件夹>                     # 之后
 ```
+
+首次启动会在游戏开始前构建 El1xr 并转换游戏的着色器。包括 64 GB 页面文件在内的所有步骤见[快速开始](../running-gta6.md#quick-start-el1xr-november-2026)（英文）。
 
 完整指南（安装、设置、故障排除）见 [docs/running-gta6.md](../running-gta6.md)。
 
@@ -125,11 +129,11 @@ python tools/dev.py gate       # 全部测试，出现任何警告即失败
 
 ## 已知问题
 
-- **序章之后监狱窗台变暗**：在 PROLOGUE 标题之后的牢房镜头中，镜头不变，被阳光照亮的窗台却在相邻两帧之间变暗并失去细节。第 5 批中复现了两次；原因正在调查。
-- **皮肤可能变黑**：在某些运行中，角色的皮肤（最常见于餐馆）会变成纯黑几秒，然后恢复（[#35](https://github.com/kylepelham/El1xr/issues/35)）。女服务员衬衫的颜色也会因每次运行而异。
+- **皮肤可能变黑**：在某些运行中，角色的皮肤（最常见于餐馆）会变成纯黑几秒，然后恢复（[#35](https://github.com/kylepelham/El1xr/issues/35)）。
 - **窗户上的暗色方块**：在开场过场动画约 44 秒处，阶梯状的暗色方块覆盖了 Jason 身后的窗户。第 5 批排除了两个疑似原因，排查仍在继续。
 - **描述符堆上限**：游戏最多寻址 1,245,184 个描述符槽位，但 RTX 5090 上的宿主机堆只能容纳约 1,000,000 个。在第 5 批的运行中，游戏有 313,000-504,000 个活动视图位于宿主机堆能容纳的范围之外。目前还没有保留下来的容纳方案。
-- **手机屏幕是黑的**：出现在餐馆的餐桌镜头中。
+- **手机屏幕没有画面**：在餐馆的餐桌镜头中，碎裂的玻璃能画出来，但下面的屏幕一直是暗的（[#115](https://github.com/kylepelham/El1xr/issues/115)）。
+- **查看照片时黑屏**：在监狱牢房中近看照片（按 LT 放大）会显示黑屏（[#337](https://github.com/kylepelham/El1xr/issues/337)）。正在调查。
 - **内存占用高**：游戏进程峰值为 33-35 GB。页面文件太小时，游戏会在 Windows 内存提交耗尽时崩溃。测试 PC 使用 64 GB 的页面文件。
 - **流式加载缓慢**：进入世界后，所有资源到齐大约需要 72 秒，在此期间会出现物体突然弹出的现象。
 - **帧在等待 CPU**：准备和提交一帧需要 15.7-21.2 ms 的 CPU 时间，因此超分辨率无法提高帧率。
@@ -141,7 +145,7 @@ python tools/dev.py gate       # 全部测试，出现任何警告即失败
 目标是在 RTX 5090 上以 4K 稳定运行在 30 fps，然后消除卡顿和画面错误。每项新改动在无负载测试运行证明其效果之前都默认关闭。
 
 - **减少每帧的 CPU 时间**：帧受 CPU 限制，因此接下来的几批会继续把提交工作和纹理检查工作移出帧线程。
-- **窗台和窗户方块问题**，以及**变黑的皮肤**（[#35](https://github.com/kylepelham/El1xr/issues/35)）。
+- **窗户方块问题**、**变黑的皮肤**（[#35](https://github.com/kylepelham/El1xr/issues/35)）以及**查看照片时的黑屏**（[#337](https://github.com/kylepelham/El1xr/issues/337)）。
 - **描述符堆**：把游戏的 1,245,184 个槽位放进宿主机堆。
 - **在 RT 核心上进行硬件光线追踪**，这将恢复光线追踪光照。
 - **默认开启 DLSS 帧生成**：在人工目视检查其生成的帧之后。
