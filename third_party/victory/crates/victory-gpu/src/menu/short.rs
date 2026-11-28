@@ -181,6 +181,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_STALE_ASIDE", "Checks title writes under flights' shader writes beside the walk."),
     ("VICTORY_STALE_BATCH", "Notes a refresh's changes once, not with two locks per run."),
     ("VICTORY_STALE_DIFF_WIDE", "Compares stale card copy bytes 128 at a time with prefetch."),
+    ("VICTORY_STALE_PACKED", "Stops mip-0 placed views from evicting or blocking packed neighbours."),
     ("VICTORY_STALE_RUN_LEAN", "Joins touching stale copy runs and prefetches the next one."),
     ("VICTORY_STREAM_AHEAD", "Prepares a streamed texture as soon as its data arrives from disk."),
     ("VICTORY_SWEEP_ASIDE", "Runs the periodic cleanup sweep on its own thread."),
