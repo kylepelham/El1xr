@@ -163,11 +163,17 @@ fn run_daemon_until(stop: &AtomicBool) {
         } else {
             Duration::from_millis(100)
         };
+        #[cfg(test)]
+        PARKS.fetch_add(1, Ordering::AcqRel);
         std::thread::park_timeout(interval);
     }
     // Drop `enumerator` explicitly before `_com` runs `CoUninitialize`.
     drop(enumerator);
 }
+
+/// Times the daemon reached its park, for a test to know its first poll is done.
+#[cfg(all(windows, test))]
+static PARKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(windows)]
 fn mute_process_sessions(
@@ -273,9 +279,16 @@ mod tests {
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
+        let parks = super::PARKS.load(Ordering::Acquire);
         let handle = std::thread::spawn(move || super::run_daemon_until(&stop_flag));
-        // Give the daemon time to complete its first poll and park.
-        std::thread::sleep(Duration::from_millis(50));
+        // Wait for the daemon to finish its first poll (COM start, the enumerator, one scan: over
+        // a second on a loaded machine) and reach its park; only the wake on stop is timed.
+        let polled = Instant::now() + Duration::from_secs(60);
+        while super::PARKS.load(Ordering::Acquire) == parks {
+            assert!(!handle.is_finished(), "mute daemon exited before its first park");
+            assert!(Instant::now() < polled, "mute daemon never finished its first poll");
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let start = Instant::now();
         stop.store(true, Ordering::Release);
         handle.thread().unpark();
