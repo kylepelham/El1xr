@@ -298,6 +298,51 @@ fn table_contention() {
         )
     });
 
+    // 7b. The same read with `VICTORY_HOST_SIDE_FAST` (each thread's cache).
+    line("resource::host_side shared texture, HOST_SIDE_FAST", TABLES * 2.0, |t| {
+        run(
+            t,
+            100_000,
+            |_| (),
+            |_, _| {
+                std::hint::black_box(crate::resource::test_host_side_fast(image_at as crate::object::This));
+            },
+            |_| crate::resource::host_side_fast::forget(),
+        )
+    });
+
+    // 4b. A fresh table's slots keeping one shared resource: per slot (lock, AddRef, and the
+    //     Release when the slots go back) against `VICTORY_KEEP_PER_LIST` (once per list).
+    for per_list in [false, true] {
+        let name = if per_list { "keep_ref fresh slots, KEEP_PER_LIST" } else { "keep_ref fresh slots + release (as before)" };
+        line(name, 50_000.0, |t| {
+            run(
+                t,
+                20_000,
+                |_| (h.new_list().unwrap(), heap.dynamic(8).unwrap(), title_buf_resource(&buf_view)),
+                |(list, first, res), i| {
+                    let slot = *first + (i & 7);
+                    if per_list {
+                        let _scope = super::super::keep_per_list::Scope::new_forced(list);
+                        heap.keep_ref(slot, res);
+                    } else {
+                        heap.keep_ref(slot, res);
+                        heap.keep(slot, None);
+                    }
+                    if i % 4096 == 4095 {
+                        list.close();
+                        list.reset();
+                    }
+                },
+                |(list, first, _)| {
+                    heap.release_many(heap.id(), &[(*first, 8)]);
+                    list.close();
+                    list.reset();
+                },
+            )
+        });
+    }
+
     // 8. The view memo (each thread its own).
     line("view memo hit (thread's own)", 50_000.0, |t| {
         run(

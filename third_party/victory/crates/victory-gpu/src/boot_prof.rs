@@ -114,6 +114,10 @@ pub(crate) fn tick() {
             frame = crate::frame::current(),
             "boot prof: first frame wait (VICTORY_BOOT_PROF)"
         );
+        #[cfg(windows)]
+        if crate::boot_cpu::on() {
+            let _ = crate::boot_cpu::take();
+        }
         return;
     }
     if !due(now, last, WORLD_AT.load(Relaxed))
@@ -139,8 +143,17 @@ pub(crate) fn tick() {
             phases.push_str(&format!(", {name} {v:.0}"));
         }
     }
+    // `VICTORY_BOOT_CPU=1`: the threads' CPU in the second.
+    #[cfg(windows)]
+    let cpu = if crate::boot_cpu::on() {
+        crate::boot_cpu::suffix(&crate::boot_cpu::take())
+    } else {
+        String::new()
+    };
+    #[cfg(not(windows))]
+    let cpu = String::new();
     tracing::info!(
-        "boot prof: second {now} (frame {frame}, {frames} frames, world {}): the title slept in frame waits {:.0} ms origin, {:.0} ms other; presents held by smoothing {held:.0} ms; phases on all threads (ms){phases}",
+        "boot prof: second {now} (frame {frame}, {frames} frames, world {}): the title slept in frame waits {:.0} ms origin, {:.0} ms other; presents held by smoothing {held:.0} ms; phases on all threads (ms){phases}{cpu}",
         WORLD_AT.load(Relaxed) != 0,
         paced[0],
         paced[1],
