@@ -131,6 +131,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_MATERIAL_TEXTURE_DEMAND", "Loads character material textures first in the next texture pass."),
     ("VICTORY_MEET_PRUNE", "Shader translator proves more loops uniform, avoiding slow fallbacks."),
     ("VICTORY_MENU_FILTER", "Adds search, Changed only filter, and Reset actions to the F9 menu."),
+    ("VICTORY_MENU_PLAYER", "F9 opens a short player menu; everything else moves behind Advanced."),
     ("VICTORY_MENU_RENDER_INFO", "Resolution and upscaler rows show the render size; Reset goes native."),
     ("VICTORY_MERGE_SUBMISSIONS", "Sends consecutive game submissions as one host submission."),
     ("VICTORY_MESH_LAUNCH", "Launches single indirect mesh records through an amplification shader."),

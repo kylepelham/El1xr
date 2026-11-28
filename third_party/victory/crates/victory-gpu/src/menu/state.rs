@@ -8,6 +8,9 @@ use super::model::{Applied, Apply, Info, Kind, MenuModel, OTHER, first_pick, nam
 pub enum Tab {
     Group(&'static str),
     Presets,
+    /// A tab of the player view (`VICTORY_MENU_PLAYER=1`), [`super::player::ADVANCED`] its
+    /// Advanced entry.
+    Player(u8),
 }
 
 impl Tab {
@@ -17,6 +20,7 @@ impl Tab {
         match self {
             Tab::Group(g) => g,
             Tab::Presets => "Presets",
+            Tab::Player(i) => super::player::TITLES[usize::from(i).min(super::player::TITLES.len() - 1)],
         }
     }
 }
@@ -151,6 +155,10 @@ pub struct Menu {
     pub unsaved: bool,
     /// What the footer's hints name.
     pub hints: Hints,
+    /// `VICTORY_MENU_PLAYER=1`: F9 opens the player view; `tab` and `selected` are its own until
+    /// the Advanced entry opens the full menu (`advanced`), where Esc comes back.
+    pub player: bool,
+    pub advanced: bool,
 }
 
 /// The footer's hints: the menu's own hotkey and chord, for the device last used.
@@ -249,6 +257,8 @@ impl Default for Menu {
             status: None,
             unsaved: false,
             hints: Hints::default(),
+            player: false,
+            advanced: false,
         }
     }
 }
@@ -267,7 +277,107 @@ impl Menu {
     }
 
     pub fn tabs(&self, model: &dyn MenuModel) -> Vec<Tab> {
+        if self.player_view() {
+            return super::player::tabs();
+        }
         tabs(model, self.expert)
+    }
+
+    /// Whether the player view shows (not the full menu behind its Advanced entry).
+    pub fn player_view(&self) -> bool {
+        self.player && !self.advanced
+    }
+
+    /// The player view's rows on its current tab.
+    pub fn player_rows(&self, model: &dyn MenuModel) -> Vec<super::player::Item> {
+        let tab = match self.tab {
+            Tab::Player(i) => i,
+            _ => 0,
+        };
+        super::player::rows(tab, &|n| model.get(n))
+    }
+
+    /// Turns the player view on or off (`VICTORY_MENU_PLAYER`); while open the full menu stays
+    /// where it is, as the Advanced entry's.
+    pub fn set_player(&mut self, model: &dyn MenuModel, on: bool) {
+        if self.player == on {
+            return;
+        }
+        self.player = on;
+        self.advanced = on && self.open;
+        if on && !self.open {
+            self.tab = Tab::Player(0);
+            self.selected = 0;
+            self.scroll = 0;
+        } else if !on && matches!(self.tab, Tab::Player(_)) {
+            let first = tabs(model, self.expert).first().copied().unwrap_or(Tab::DISPLAY);
+            self.select_tab(model, first);
+        }
+    }
+
+    /// One action in the player view.
+    fn player_act(&mut self, model: &mut dyn MenuModel, action: Action) -> bool {
+        use super::player::{Item, first_selectable};
+        let rows = self.player_rows(model);
+        let at = match self.tab {
+            Tab::Player(i) => i,
+            _ => 0,
+        };
+        let n = super::player::TITLES.len() as u8;
+        let go = |m: &mut Menu, model: &dyn MenuModel, tab: u8| {
+            m.tab = Tab::Player(tab);
+            m.selected = first_selectable(&m.player_rows(model));
+            m.scroll = 0;
+        };
+        match action {
+            Action::Toggle | Action::Close => self.open = false,
+            Action::Up => match (0..self.selected).rev().find(|&r| rows[r].selectable()) {
+                Some(r) => self.selected = r,
+                None => return false,
+            },
+            Action::Down => match (self.selected + 1..rows.len()).find(|&r| rows[r].selectable()) {
+                Some(r) => self.selected = r,
+                None => return false,
+            },
+            Action::NextTab => go(self, model, (at + 1) % n),
+            Action::PrevTab => go(self, model, (at + n - 1) % n),
+            Action::SelectTab(Tab::Player(t)) if t != at && t < n => go(self, model, t),
+            Action::SelectRow(r) if r != self.selected && rows.get(r).is_some_and(|i| i.selectable()) => {
+                self.selected = r;
+            }
+            Action::Activate if rows.get(self.selected) == Some(&Item::OpenAdvanced) => {
+                self.advanced = true;
+                self.status = None;
+                let first = tabs(model, self.expert).first().copied().unwrap_or(Tab::DISPLAY);
+                self.select_tab(model, first);
+            }
+            Action::Left | Action::Right | Action::Activate => {
+                let Some(&item) = rows.get(self.selected) else { return false };
+                let dir = if action == Action::Left { -1 } else { 1 };
+                let status = match super::player::apply(model, item, dir) {
+                    Some(status) => status,
+                    // Enter on the last choice goes back to the first.
+                    None if action == Action::Activate => {
+                        let mut status = None;
+                        while let Some(s) = super::player::apply(model, item, -1) {
+                            status = s;
+                        }
+                        status
+                    }
+                    None => return false,
+                };
+                self.unsaved = status.is_some();
+                self.status = status;
+                // A row that came or went above the selection (Quality, Sharpness) keeps it on
+                // the same row.
+                let now = self.player_rows(model);
+                if let Some(r) = now.iter().position(|&i| i == item) {
+                    self.selected = r;
+                }
+            }
+            _ => return false,
+        }
+        true
     }
 
     /// Whether the list is currently showing cross-tab filtered rows.
@@ -294,6 +404,19 @@ impl Menu {
             if action == Action::Toggle {
                 self.open = true;
                 self.status = None;
+                if self.player {
+                    // The player view opens on its Display tab.
+                    if self.advanced || self.tab != Tab::Player(0) {
+                        self.advanced = false;
+                        self.tab = Tab::Player(0);
+                        self.selected = 0;
+                    }
+                    let rows = self.player_rows(model);
+                    if rows.get(self.selected).is_none_or(|r| !r.selectable()) {
+                        self.selected = super::player::first_selectable(&rows);
+                    }
+                    return true;
+                }
                 let rows = self.rows(model);
                 if rows.get(self.selected).is_none_or(|r| !selectable(r)) {
                     self.selected = first_selectable(&rows);
@@ -301,6 +424,9 @@ impl Menu {
                 return true;
             }
             return false;
+        }
+        if self.player_view() {
+            return self.player_act(model, action);
         }
         if !matches!(action, Action::ResetAll | Action::Close) {
             self.reset_confirm = false;
@@ -322,6 +448,14 @@ impl Menu {
                     self.changed_only = false;
                     self.reset_selection(model);
                     self.status = Some("Filter cleared".into());
+                } else if self.player {
+                    // Back from Advanced to its entry in the player view.
+                    self.advanced = false;
+                    self.search_active = false;
+                    self.status = None;
+                    self.tab = Tab::Player(super::player::ADVANCED);
+                    self.selected = super::player::first_selectable(&self.player_rows(model));
+                    self.scroll = 0;
                 } else {
                     self.open = false;
                 }
@@ -734,6 +868,7 @@ pub fn rows(model: &dyn MenuModel, tab: Tab, expert: bool) -> Vec<Row> {
             let presets = (0..model.presets().len()).map(Row::Preset);
             return presets.chain([Row::Save, Row::Undo]).collect();
         }
+        Tab::Player(_) => return Vec::new(),
         Tab::Group(g) => g,
     };
     let infos = model.infos();
@@ -1345,6 +1480,73 @@ mod tests {
         // Without the readout switch (the registry's own reset_target) the old reset stands.
         assert_eq!(Registry::default().reset_target("VICTORY_RESOLUTION"), None);
         let _ = model.set("VICTORY_RESOLUTION", "");
+    }
+
+    /// The player view: F9 opens it on Display, tabs cycle through the Advanced entry, a change
+    /// writes the registry and saves, Enter on Advanced opens the full menu, Esc comes back to
+    /// the entry, and F9 closes from either.
+    #[test]
+    fn player_view_navigates_saves_and_opens_advanced() {
+        use super::super::player::{ADVANCED, Item};
+        static SAVES: AtomicUsize = AtomicUsize::new(0);
+        let _lock = registry_lock();
+        let mut model = Registry::with_save(|| {
+            SAVES.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        });
+        let mut m = Menu::for_model(&model);
+        m.set_player(&model, true);
+        assert!(m.act(&mut model, Action::Toggle));
+        assert!(m.open && m.player_view() && m.tab == Tab::Player(0));
+        assert_eq!(m.tabs(&model).len(), 4);
+        assert_eq!(m.player_rows(&model)[m.selected], Item::Resolution);
+        // Upscaling to Basic: Quality comes in under it, the selection stays on Upscaling.
+        assert!(m.act(&mut model, Action::Down));
+        let saves = SAVES.load(Ordering::Relaxed);
+        assert!(m.act(&mut model, Action::Right));
+        assert_eq!(model.get("VICTORY_UPSCALE").as_deref(), Some("stretch"));
+        assert!(SAVES.load(Ordering::Relaxed) > saves, "every player change is saved");
+        assert_eq!(m.player_rows(&model)[m.selected], Item::Upscaling);
+        assert!(m.player_rows(&model).contains(&Item::Quality));
+        assert!(!m.act(&mut model, Action::Up) || m.selected == 0);
+        // Down never lands on the readout.
+        for _ in 0..6 {
+            m.act(&mut model, Action::Down);
+        }
+        assert_eq!(m.player_rows(&model)[m.selected], Item::Quality);
+        // Tabs wrap through the Advanced entry; its warning is never selected.
+        m.act(&mut model, Action::PrevTab);
+        assert_eq!(m.tab, Tab::Player(ADVANCED));
+        assert_eq!(m.player_rows(&model)[m.selected], Item::OpenAdvanced);
+        assert!(!m.act(&mut model, Action::Up));
+        assert!(!m.act(&mut model, Action::ToggleExpert), "no expert toggle in the player view");
+        assert!(!m.act(&mut model, Action::FocusSearch));
+        assert!(m.act(&mut model, Action::Activate));
+        assert!(m.advanced && !m.player_view() && matches!(m.tab, Tab::Group(_)));
+        assert!(m.tabs(&model).len() > 4, "every registry tab behind Advanced");
+        assert!(m.act(&mut model, Action::NextTab));
+        assert!(m.act(&mut model, Action::Close));
+        assert!(m.open && m.player_view() && m.tab == Tab::Player(ADVANCED));
+        assert_eq!(m.player_rows(&model)[m.selected], Item::OpenAdvanced);
+        assert!(m.act(&mut model, Action::Activate));
+        assert!(m.act(&mut model, Action::Toggle));
+        assert!(!m.open);
+        // Reopening starts on the player view's Display tab.
+        assert!(m.act(&mut model, Action::Toggle));
+        assert!(m.player_view() && m.tab == Tab::Player(0));
+        // Restart changes wait; the player view's live ones do not.
+        assert!(model.pending_restart().contains(&"VICTORY_UPSCALE"));
+        m.act(&mut model, Action::SelectTab(Tab::Player(2)));
+        assert!(m.act(&mut model, Action::Right));
+        assert_eq!(model.get("VICTORY_PRESENT_CAP").as_deref(), Some("30"));
+        assert!(!model.pending_restart().contains(&"VICTORY_PRESENT_CAP"));
+        // Off again: back to the full menu's first tab.
+        m.set_player(&model, false);
+        assert!(!m.player_view() && matches!(m.tab, Tab::Group(_)));
+        assert_eq!(model.get("VICTORY_UPSCALE_QUALITY").as_deref(), Some("quality"), "the upscaler really runs");
+        for name in ["VICTORY_UPSCALE", "VICTORY_UPSCALE_QUALITY", "VICTORY_PRESENT_CAP"] {
+            let _ = model.set(name, "");
+        }
     }
 
     #[test]

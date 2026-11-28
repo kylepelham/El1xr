@@ -57,6 +57,10 @@ pub trait MenuModel: Send {
     fn supports_filter(&self) -> bool {
         false
     }
+    /// Whether the player view (`VICTORY_MENU_PLAYER`) applies to this menu.
+    fn supports_player(&self) -> bool {
+        false
+    }
 }
 
 /// The live registry. `save` is the registry's; in tests it never writes (the menu saves restart
@@ -136,6 +140,10 @@ impl MenuModel for Registry {
     }
 
     fn supports_filter(&self) -> bool {
+        true
+    }
+
+    fn supports_player(&self) -> bool {
         true
     }
 }

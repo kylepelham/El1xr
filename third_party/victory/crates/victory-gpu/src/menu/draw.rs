@@ -34,8 +34,14 @@ const HELP: usize = 3;
 const VALUE: usize = 4;
 const CAPS: usize = 5;
 const SMALL: usize = 6;
+/// The player view's slots (`super::player_draw`): about 1.6 times the full menu's sizes.
+pub(super) const P_TITLE: usize = 7;
+pub(super) const P_TAB: usize = 8;
+pub(super) const P_LABEL: usize = 9;
+pub(super) const P_BODY: usize = 10;
+pub(super) const P_VALUE: usize = 11;
 /// Face, size at 1080 lines, weight.
-const FONTS: [(&str, f32, i32); 7] = [
+pub(super) const FONTS: [(&str, f32, i32); 12] = [
     ("Segoe UI", 26.0, 600),
     ("Segoe UI", 15.5, 600),
     ("Segoe UI", 16.5, 600),
@@ -43,6 +49,11 @@ const FONTS: [(&str, f32, i32); 7] = [
     ("Segoe UI", 15.5, 400),
     ("Segoe UI", 11.5, 600),
     ("Segoe UI", 13.0, 400),
+    ("Segoe UI", 34.0, 600),
+    ("Segoe UI", 26.0, 600),
+    ("Segoe UI", 26.0, 600),
+    ("Segoe UI", 22.0, 400),
+    ("Segoe UI", 25.0, 600),
 ];
 
 /// Signed distance from (x, y) to a `w` x `h` rectangle with corner radius `r` at the origin.
@@ -55,7 +66,7 @@ fn sdf(x: f32, y: f32, w: f32, h: f32, r: f32) -> f32 {
 }
 
 /// A filled rectangle with corner radius `radius`, opacity `a`.
-fn fill(bm: &mut Bitmap, r: Rect, radius: f32, a: u32, rgb: [u8; 3]) {
+pub(super) fn fill(bm: &mut Bitmap, r: Rect, radius: f32, a: u32, rgb: [u8; 3]) {
     let radius = radius.min(r.w as f32 / 2.0).min(r.h as f32 / 2.0);
     for y in 0..r.h.max(0) {
         for x in 0..r.w.max(0) {
@@ -80,7 +91,7 @@ fn fill(bm: &mut Bitmap, r: Rect, radius: f32, a: u32, rgb: [u8; 3]) {
 }
 
 /// A horizontal hairline.
-fn rule(bm: &mut Bitmap, l: &Layout, x: i32, y: i32, w: i32, rgb: [u8; 3]) {
+pub(super) fn rule(bm: &mut Bitmap, l: &Layout, x: i32, y: i32, w: i32, rgb: [u8; 3]) {
     let h = l.s.round().max(1.0) as i32;
     fill(bm, Rect { x, y, w, h }, 0.0, 255, rgb);
 }
@@ -102,7 +113,7 @@ fn base(l: &Layout) -> Bitmap {
         }
     }
     fill(&mut bm, p, radius, 255, PANEL);
-    let pad = l.px(28.0);
+    let pad = l.list.x - p.x;
     rule(&mut bm, l, p.x + pad, l.header.bottom() - l.px(1.0), p.w - 2 * pad, RULE);
     bm
 }
@@ -112,7 +123,7 @@ fn base(l: &Layout) -> Bitmap {
 pub(super) struct Text {
     dc: HDC,
     fonts: Vec<HFONT>,
-    ascent: Vec<i32>,
+    pub(super) ascent: Vec<i32>,
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -167,7 +178,7 @@ impl Text {
         Some(t)
     }
 
-    fn measure(&self, font: usize, text: &str) -> (i32, i32) {
+    pub(super) fn measure(&self, font: usize, text: &str) -> (i32, i32) {
         let t: Vec<u16> = text.encode_utf16().collect();
         let mut size = SIZE { cx: 0, cy: 0 };
         // SAFETY: live DC and font, a slice and its length.
@@ -179,7 +190,7 @@ impl Text {
     }
 
     /// `text` in lines of whole words no wider than `width` (a longer word keeps a line of its own).
-    fn wrap(&self, font: usize, text: &str, width: i32) -> Vec<String> {
+    pub(super) fn wrap(&self, font: usize, text: &str, width: i32) -> Vec<String> {
         let mut lines: Vec<String> = Vec::new();
         let mut line = String::new();
         for word in text.split_whitespace() {
@@ -213,7 +224,7 @@ impl Text {
     }
 
     /// Draws `text` with its top-left at (x, y).
-    fn draw(&self, bm: &mut Bitmap, font: usize, text: &str, x: i32, y: i32, rgb: [u8; 3]) {
+    pub(super) fn draw(&self, bm: &mut Bitmap, font: usize, text: &str, x: i32, y: i32, rgb: [u8; 3]) {
         self.draw_with(bm, font, text, x, y, |_| rgb);
     }
 
@@ -292,13 +303,13 @@ impl Text {
     }
 
     /// Draws `text` centred vertically in `r`, at `x`.
-    fn mid(&self, bm: &mut Bitmap, font: usize, text: &str, x: i32, r: Rect, rgb: [u8; 3]) {
+    pub(super) fn mid(&self, bm: &mut Bitmap, font: usize, text: &str, x: i32, r: Rect, rgb: [u8; 3]) {
         let h = self.measure(font, text).1;
         self.draw(bm, font, text, x, r.y + (r.h - h) / 2, rgb);
     }
 
     /// Draws `text` centred in `r`.
-    fn centre(&self, bm: &mut Bitmap, font: usize, text: &str, r: Rect, rgb: [u8; 3]) {
+    pub(super) fn centre(&self, bm: &mut Bitmap, font: usize, text: &str, r: Rect, rgb: [u8; 3]) {
         let w = self.measure(font, text).0;
         self.mid(bm, font, text, r.x + (r.w - w) / 2, r, rgb);
     }
@@ -367,14 +378,14 @@ pub(super) fn about(row: Row, model: &dyn MenuModel, expert: bool) -> String {
 
 /// Fonts and the panel background for one picture size, kept between redraws.
 pub(super) struct Painter {
-    key: (i32, f32),
-    text: Text,
-    base: Bitmap,
+    key: (i32, f32, i32),
+    pub(super) text: Text,
+    pub(super) base: Bitmap,
 }
 
 impl Painter {
     pub(super) fn for_layout(cached: Option<Painter>, l: &Layout) -> Option<Painter> {
-        let key = (l.window.w, l.s);
+        let key = (l.window.w, l.s, l.px(l.value_size.0));
         match cached {
             Some(p) if p.key == key && p.base.h == l.window.h as usize => Some(p),
             _ => Some(Painter {
@@ -395,6 +406,9 @@ impl Painter {
     ) -> Option<Bitmap> {
         if !menu.open {
             return None;
+        }
+        if menu.player_view() {
+            return Some(self.paint_player(l, menu, model, hover));
         }
         let mut bm = Bitmap {
             w: self.base.w,
@@ -929,9 +943,125 @@ mod tests {
         cut
     }
 
+    /// The player view at `w` x `h`: every tab in one screen with no scrolling, and every label,
+    /// sentence, value, readout, tab title, the restart line and the hints within their room.
+    fn player_cut(w: i32, h: i32) -> Vec<String> {
+        use super::super::player::{self, Item};
+        use super::super::player_draw::{ARROW_ROOM, INSET, hints_width, text_room, value_room};
+        let mut cut = Vec::new();
+        let mut menu = Menu { open: true, player: true, ..Menu::default() };
+        let get_of = |upscale: &'static str| move |n: &str| (n == "VICTORY_UPSCALE").then(|| upscale.to_string());
+        let mut text: Option<Text> = None;
+        let natives = [Some((1920, 1080)), Some((2560, 1440)), Some((3840, 2160)), None];
+        for tab in 0..player::TITLES.len() as u8 {
+            for upscale in ["off", "stretch", "dlss"] {
+                let get = get_of(upscale);
+                let rows = player::rows(tab, &get);
+                let l = super::super::layout::player_layout(w, h, &mut menu, &rows, true);
+                let t = text.get_or_insert_with(|| Text::new(l.s).expect("fonts"));
+                let size = |font: usize| (FONTS[font].1 * l.s).round() as i32;
+                if size(P_BODY) < (22.0 * h as f32 / 1080.0).floor() as i32 {
+                    cut.push(format!("{w}x{h} player body text {} px", size(P_BODY)));
+                }
+                if l.window.w > w || l.window.h > h {
+                    cut.push(format!("{w}x{h} player window {}x{}", l.window.w, l.window.h));
+                }
+                if let Some(&(_, last)) = l.rows.last()
+                    && last.bottom() > l.list.bottom()
+                {
+                    cut.push(format!("{w}x{h} player tab {tab} ({upscale}) scrolls by {}px", last.bottom() - l.list.bottom()));
+                }
+                for &(i, r) in &l.rows {
+                    let item = rows[i];
+                    let room = text_room(&l, r, item);
+                    let texts: Vec<String> = if item == Item::Readout {
+                        let mut v = Vec::new();
+                        for native in natives {
+                            for &res in std::iter::once(&"").chain(victory_core::render_plan::RESOLUTIONS) {
+                                for &q in std::iter::once(&"").chain(victory_core::render_plan::QUALITIES) {
+                                    for nd in ["0", "1"] {
+                                        let get = |n: &str| match n {
+                                            "VICTORY_UPSCALE" => Some(upscale.to_string()),
+                                            "VICTORY_RESOLUTION" => Some(res.to_string()),
+                                            "VICTORY_UPSCALE_QUALITY" => Some(q.to_string()),
+                                            "VICTORY_NATIVE_DEFAULT" => Some(nd.to_string()),
+                                            _ => None,
+                                        };
+                                        v.push(player::readout(&get, native));
+                                    }
+                                }
+                            }
+                        }
+                        v
+                    } else {
+                        vec![item.label().to_string(), item.sentence().to_string()]
+                    };
+                    for (k, s) in texts.iter().enumerate() {
+                        let font = if item != Item::Readout && k == 0 { P_LABEL } else { P_BODY };
+                        let px = t.measure(font, s).0;
+                        if px > room {
+                            cut.push(format!("{w}x{h} player {item:?} +{}px: {s}", px - room));
+                        }
+                    }
+                    if r.h < t.measure(P_LABEL, "Ag").1 + t.measure(P_BODY, "Ag").1 + l.px(8.0) && item != Item::Readout {
+                        cut.push(format!("{w}x{h} player {item:?} row too short"));
+                    }
+                    let vroom = value_room(&l, r);
+                    for native in natives {
+                        for v in player::all_values(item, native) {
+                            let px = t.measure(P_VALUE, &v).0;
+                            if px > vroom {
+                                cut.push(format!("{w}x{h} player {item:?} value +{}px: {v}", px - vroom));
+                            }
+                        }
+                    }
+                    if t.measure(P_VALUE, "\u{203a}").0 > l.px(ARROW_ROOM) {
+                        cut.push(format!("{w}x{h} player arrows wider than their room"));
+                    }
+                }
+                for pair in l.tabs.windows(2) {
+                    if pair[0].1.right() > pair[1].1.x {
+                        cut.push(format!("{w}x{h} player tabs {} and {} overlap", pair[0].0.title(), pair[1].0.title()));
+                    }
+                }
+                for &(tab, r) in &l.tabs {
+                    if t.measure(P_TAB, tab.title()).0 > r.w - l.px(8.0) {
+                        cut.push(format!("{w}x{h} player tab {}", tab.title()));
+                    }
+                }
+                let all: Vec<&str> = [Item::Resolution, Item::Upscaling, Item::Quality, Item::Sharpness, Item::RayTracing, Item::FrameGen, Item::Overlay, Item::ReportKey]
+                    .iter()
+                    .flat_map(|i| i.names().iter().copied())
+                    .chain(["VICTORY_CACHE_DIR"])
+                    .collect();
+                let line = player::restart_line(&all).unwrap();
+                let b = l.banner.expect("restart line laid out");
+                let px = t.measure(P_BODY, &line).0;
+                if px > b.w - 2 * l.px(INSET) {
+                    cut.push(format!("{w}x{h} player restart line +{}px: {line}", px - (b.w - 2 * l.px(INSET))));
+                }
+                for device in [super::super::input::Device::Keys, super::super::input::Device::Pad] {
+                    let pairs = player::hints(device, "F9");
+                    let room = l.footer.w - 2 * (l.list.x - l.panel.x) - 2 * l.px(INSET);
+                    if hints_width(t, &l, &pairs) > room {
+                        cut.push(format!("{w}x{h} player hints {device:?} +{}px", hints_width(t, &l, &pairs) - room));
+                    }
+                }
+                let header = t.measure(P_TITLE, "El1xr").0 + l.px(16.0) + t.measure(P_TAB, "Settings").0;
+                if l.panel.x + (l.list.x - l.panel.x) + header > l.close.x {
+                    cut.push(format!("{w}x{h} player header"));
+                }
+            }
+        }
+        cut
+    }
+
     #[test]
     fn nothing_is_cut_at_1080_or_1440() {
         let _lock = registry_lock();
+        let player: Vec<String> =
+            [(1920, 1080), (2560, 1440), (3840, 2160)].iter().flat_map(|&(w, h)| player_cut(w, h)).collect();
+        assert!(player.is_empty(), "{} cut in the player view:\n{}", player.len(), player.join("\n"));
         let cut: Vec<String> = [(1920, 1080), (2560, 1440)].iter().flat_map(|&(w, h)| cut(w, h)).collect();
         assert!(
             cut.is_empty(),
