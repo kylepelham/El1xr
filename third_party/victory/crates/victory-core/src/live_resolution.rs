@@ -7,10 +7,18 @@
 //! (+0x7e92f0, FidelityFX's +0x28ef680) and sizes its targets from it. Its
 //! passes read that size again every frame (FidelityFX's own dispatch sizes
 //! its groups from it, +0x28efd34). So with the switch the title starts at
-//! FidelityFX scale 1.0, its targets as large as the output (DLAA's size, the
+//! [`START_QUALITY`]'s scale whatever the mode (its targets at that size: the
 //! allocation), and the size a mode asks for is written into the render size
 //! between frames: the title then draws a sub-rectangle of its targets, and
-//! the upscale (DLSS or the stretch) reads that sub-rectangle.
+//! the upscale (DLSS or the stretch) reads that sub-rectangle. A mode larger
+//! than the allocation (DLAA, Off) renders at the allocation.
+//!
+//! Not scale 1.0: with the FidelityFX upscaler at a 3840x2160 output the
+//! title's heap runs out at boot (title+0x2219620, its out-of-memory `int3`,
+//! on a 0x1fe0000-byte 3840x2176 target made by +0x1ebc1e0; train_b5ab
+//! 05_lr). The FSR 4 "maxUpscaleSize must be 1920x1080" line before it is
+//! the title's FSR refusing any output but 1080p, in the restart path too;
+//! the upscale is ours either way.
 //!
 //! The output size is not changed live: +0xd8c3a0, what the title calls when
 //! the height changes, only posts an event with the screen size (hash
@@ -25,6 +33,35 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 /// The switch.
 pub const SWITCH: &str = "VICTORY_LIVE_RESOLUTION";
+
+/// The rows that are live with the switch.
+pub const ROWS: [&str; 3] = [
+    "VICTORY_RESOLUTION",
+    "VICTORY_UPSCALE",
+    "VICTORY_UPSCALE_QUALITY",
+];
+
+/// The quality whose scale the title starts at: the largest the restart
+/// path has run with (its targets fit the title's memory at 4K).
+pub const START_QUALITY: &str = "quality";
+
+/// The FidelityFX scale the title starts at for `output`, and the size its
+/// targets are then made at (the allocation), as the title computes it.
+pub fn start_scale(output: (u32, u32)) -> (f32, (u32, u32)) {
+    let q = render_plan::quality(START_QUALITY).unwrap();
+    let (scale, _) = render_plan::render_scale(output, q.scale);
+    (scale, render_plan::title_render_size(output, scale))
+}
+
+/// The NGX mode for `q` at `render` of `target`: DLAA's needs the whole
+/// target; below it (the allocation caps it), Quality's.
+pub fn ngx_for(q: &Quality, render: (u32, u32), target: (u32, u32)) -> u32 {
+    if q.scale >= 1.0 && render != target {
+        render_plan::quality(START_QUALITY).unwrap().ngx
+    } else {
+        q.ngx
+    }
+}
 
 /// `VICTORY_LIVE_RESOLUTION=1`.
 pub fn enabled() -> bool {
@@ -114,8 +151,14 @@ pub fn line(
     frame: u64,
     stall_ms: f64,
 ) -> String {
+    let wanted = render_for(choice.target, choice);
+    let capped = if wanted == render {
+        String::new()
+    } else {
+        format!(" capped_from={}x{}", wanted.0, wanted.1)
+    };
     format!(
-        "live resolution: output={}x{} render={}x{} upscaler={} quality={} applied_frame={frame} stall_ms={stall_ms:.2}",
+        "live resolution: output={}x{} render={}x{} upscaler={} quality={} applied_frame={frame} stall_ms={stall_ms:.2}{capped}",
         output.0,
         output.1,
         render.0,
@@ -191,6 +234,31 @@ pub fn request(choice: Choice) -> Option<(u32, u32)> {
     Some(render)
 }
 
+/// Whether a change asked for is still waiting for an upscale to write it
+/// (none came: the title is not dispatching its upscale).
+pub fn waiting() -> bool {
+    armed() && state().pending.is_some()
+}
+
+/// The line under the Resolution row while changes are live: the chosen
+/// size is what the render size is planned from now; the output the title
+/// started at stays until the next start. `None` when not armed.
+pub fn resolution_line(chosen: (u32, u32)) -> Option<String> {
+    if !armed() {
+        return None;
+    }
+    let out = state().output;
+    Some(resolution_line_for(chosen, out))
+}
+
+fn resolution_line_for((w, h): (u32, u32), (ow, oh): (u32, u32)) -> String {
+    if (w, h) == (ow, oh) {
+        format!("Live: renders for {w}x{h}, the screen output")
+    } else {
+        format!("Live: renders for {w}x{h} now; screen stays {ow}x{oh} until restart")
+    }
+}
+
 /// What one upscale reads: the size its frame was drawn at, whether it is
 /// the first at a new size (history reset), and the line to log after it.
 #[derive(Clone, Debug, PartialEq)]
@@ -209,6 +277,16 @@ pub struct Applied {
 }
 
 impl Applied {
+    /// DLSS upscales (else the stretch: Off and Stretch).
+    pub fn dlss(&self) -> bool {
+        self.choice.upscaler == Upscaler::Dlss
+    }
+
+    /// The NGX mode for the size drawn ([`ngx_for`]).
+    pub fn ngx(&self) -> u32 {
+        ngx_for(&self.choice.quality, self.render, self.choice.target)
+    }
+
     pub fn line(&self, stall_ms: f64) -> String {
         line(self.output, self.render, &self.choice, self.frame, stall_ms)
     }
@@ -264,6 +342,20 @@ pub fn on_upscale() -> Frame {
 
 fn step(slot: &dyn Slot, s: &mut State, dirty: bool) -> Frame {
     s.frame += 1;
+    if s.frame == 1 && slot.read() != s.alloc {
+        // The title's targets are not the size planned: nothing is written.
+        tracing::warn!(
+            title = ?slot.read(),
+            planned = ?s.alloc,
+            "live resolution: off, the title's render size at its first upscale is not the allocation planned"
+        );
+        ARMED.store(false, Ordering::Release);
+        s.pending = None;
+        return Frame {
+            render: None,
+            first_at_new: None,
+        };
+    }
     let mut first_at_new = None;
     if let Some((choice, render)) = s.next.take() {
         s.current = Some(render);
@@ -291,6 +383,58 @@ fn step(slot: &dyn Slot, s: &mut State, dirty: bool) -> Frame {
         render,
         first_at_new,
     }
+}
+
+/// The variable of a timeline of menu changes for one launch (seconds since
+/// the process started): `quality=performance@60;quality=dlaa@70;upscale=off@80`.
+/// Keys: `resolution`, `upscale`, `quality` (or the settings' full names).
+pub const PROBE: &str = "VICTORY_LIVE_RES_PROBE";
+
+/// One change of [`PROBE`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProbeStep {
+    pub at_s: f64,
+    pub name: &'static str,
+    pub value: String,
+}
+
+/// [`PROBE`]'s changes in time order, or what is wrong with it.
+pub fn parse_probe(spec: &str) -> Result<Vec<ProbeStep>, String> {
+    let mut steps = Vec::new();
+    for part in spec.split(';').map(str::trim).filter(|p| !p.is_empty()) {
+        let (set, at) = part
+            .rsplit_once('@')
+            .ok_or_else(|| format!("{part}: expected key=value@seconds"))?;
+        let (key, value) = set
+            .split_once('=')
+            .ok_or_else(|| format!("{part}: expected key=value@seconds"))?;
+        let key = key.trim().to_ascii_lowercase();
+        let name = match key.as_str() {
+            "resolution" => ROWS[0],
+            "upscale" | "upscaler" => ROWS[1],
+            "quality" => ROWS[2],
+            _ => ROWS
+                .iter()
+                .copied()
+                .find(|r| r.eq_ignore_ascii_case(&key))
+                .ok_or_else(|| format!("{part}: the key is resolution, upscale or quality"))?,
+        };
+        let at_s: f64 = at
+            .trim()
+            .trim_end_matches('s')
+            .parse()
+            .ok()
+            .filter(|t: &f64| t.is_finite() && *t >= 0.0)
+            .ok_or_else(|| format!("{part}: the time is seconds since the start"))?;
+        let value = value.trim().to_string();
+        let info = crate::settings::info(name).ok_or_else(|| format!("{name}: not a setting"))?;
+        if !crate::settings::valid(info.kind, &value) {
+            return Err(format!("{part}: {name} does not take {value:?}"));
+        }
+        steps.push(ProbeStep { at_s, name, value });
+    }
+    steps.sort_by(|a, b| a.at_s.total_cmp(&b.at_s));
+    Ok(steps)
 }
 
 #[cfg(test)]
@@ -330,6 +474,82 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The size the title's FSR 4 check wants is 1920x1080 (its shipping
+    /// tables); it refuses every other output, the restart path's too, and
+    /// the upscale is ours. What crashed at boot was the allocation at the
+    /// whole 4K output: the live start is never larger than the restart
+    /// path's at Quality, and below the output for every output above 1080p.
+    #[test]
+    fn the_live_start_is_the_restart_quality_allocation() {
+        const FSR_SHIPPING: (u32, u32) = (1920, 1080);
+        let q = quality("quality").unwrap();
+        for output in MODES {
+            let (scale, alloc) = start_scale(output);
+            let (_, restart) = render_plan::render_scale(output, q.scale);
+            let title = render_plan::title_render_size(output, scale);
+            assert_eq!(alloc, title, "{output:?}");
+            assert!(alloc.0 <= restart.0 + 1 && alloc.1 == restart.1, "{output:?}: {alloc:?}");
+            assert!(scale < 1.0);
+            if output.0 > FSR_SHIPPING.0 {
+                assert!(alloc.0 < output.0 && alloc.1 < output.1, "{output:?}");
+            }
+        }
+        assert_eq!(start_scale((3840, 2160)).1.1, 1440);
+    }
+
+    #[test]
+    fn dlaa_below_the_target_is_dlss_quality() {
+        let dlaa = quality("dlaa").unwrap();
+        assert_eq!(ngx_for(&dlaa, (2560, 1440), (3840, 2160)), quality("quality").unwrap().ngx);
+        assert_eq!(ngx_for(&dlaa, (2560, 1440), (2560, 1440)), dlaa.ngx);
+        let perf = quality("performance").unwrap();
+        assert_eq!(ngx_for(&perf, (1920, 1080), (3840, 2160)), perf.ngx);
+        let alloc = start_scale((3840, 2160)).1;
+        let c = choice((3840, 2160), Upscaler::Dlss, "dlaa");
+        let r = render_for(alloc, &c);
+        assert_eq!(r, (2560, 1440));
+        assert!(line((3840, 2160), r, &c, 5, 0.0).ends_with(" capped_from=3840x2160"));
+        let off = choice((3840, 2160), Upscaler::Off, "quality");
+        assert_eq!(render_for(alloc, &off), (2560, 1440));
+    }
+
+    #[test]
+    fn a_probe_parses_into_settings_changes() {
+        let steps = parse_probe("quality=performance@60;quality=dlaa@70; upscale=off@80 ;resolution=2560x1440@75s").unwrap();
+        let got: Vec<_> = steps.iter().map(|s| (s.at_s, s.name, s.value.as_str())).collect();
+        assert_eq!(
+            got,
+            [
+                (60.0, "VICTORY_UPSCALE_QUALITY", "performance"),
+                (70.0, "VICTORY_UPSCALE_QUALITY", "dlaa"),
+                (75.0, "VICTORY_RESOLUTION", "2560x1440"),
+                (80.0, "VICTORY_UPSCALE", "off"),
+            ]
+        );
+        assert!(parse_probe("quality=fast@60").is_err());
+        assert!(parse_probe("fps=30@60").is_err());
+        assert!(parse_probe("quality=dlaa").is_err());
+        assert!(parse_probe("quality=dlaa@-1").is_err());
+        assert_eq!(parse_probe(""), Ok(Vec::new()));
+    }
+
+    /// The title's size at its first upscale is not the planned allocation:
+    /// nothing is written, ever.
+    #[test]
+    fn a_wrong_allocation_disarms() {
+        let slot = Fake(Cell::new((3840, 2160)), Cell::new(0));
+        let mut s = State {
+            output: (3840, 2160),
+            alloc: (2560, 1440),
+            ..State::default()
+        };
+        let c = choice((3840, 2160), Upscaler::Dlss, "performance");
+        s.pending = Some((c, render_for(s.alloc, &c)));
+        assert_eq!(step(&slot, &mut s, true).render, None);
+        assert_eq!(slot.1.get(), 0);
+        assert!(s.pending.is_none());
     }
 
     #[test]
@@ -384,11 +604,11 @@ mod tests {
             line(
                 (3840, 2160),
                 (1920, 1080),
-                &choice((3840, 2160), Upscaler::Dlss, "ultra_performance"),
+                &choice((3840, 2160), Upscaler::Dlss, "performance"),
                 42,
                 3.456
             ),
-            "live resolution: output=3840x2160 render=1920x1080 upscaler=dlss quality=ultra_performance applied_frame=42 stall_ms=3.46"
+            "live resolution: output=3840x2160 render=1920x1080 upscaler=dlss quality=performance applied_frame=42 stall_ms=3.46"
         );
     }
 
@@ -426,6 +646,8 @@ mod tests {
         assert_eq!(f.render, Some((1920, 1080)));
         let a = f.first_at_new.unwrap();
         assert_eq!((a.render, a.frame), ((1920, 1080), 3));
+        assert!(a.dlss());
+        assert_eq!(a.ngx(), quality("performance").unwrap().ngx);
         let f = step(&slot, &mut s, false);
         assert_eq!((f.render, f.first_at_new), (Some((1920, 1080)), None));
         assert_eq!(slot.1.get(), 1, "one write a change");
@@ -443,8 +665,18 @@ mod tests {
     }
 
     #[test]
+    fn the_resolution_line_names_the_render_target_and_the_output() {
+        let l = resolution_line_for((2560, 1440), (3840, 2160));
+        assert_eq!(l, "Live: renders for 2560x1440 now; screen stays 3840x2160 until restart");
+        assert!(l.len() <= 74);
+        assert_eq!(resolution_line_for((3840, 2160), (3840, 2160)), "Live: renders for 3840x2160, the screen output");
+    }
+
+    #[test]
     fn nothing_happens_unarmed() {
         assert!(!armed());
+        assert!(!waiting());
+        assert_eq!(resolution_line((2560, 1440)), None);
         assert_eq!(
             request(choice((3840, 2160), Upscaler::Dlss, "quality")),
             None

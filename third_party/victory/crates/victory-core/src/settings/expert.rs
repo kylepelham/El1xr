@@ -244,6 +244,7 @@ pub(super) const EXPERT: &[(&str, Apply)] = &[
     ("VICTORY_LIST_POOL_IDLE_S", Apply::Restart),
     ("VICTORY_LIST_REAP", Apply::Restart),
     ("VICTORY_LIST_SLOTS", Apply::Restart),
+    ("VICTORY_LIVE_RES_PROBE", Apply::Restart),
     ("VICTORY_LIVE_TEXTURES", Apply::Restart),
     ("VICTORY_LIVE_TEXTURES_DIAG", Apply::Live),
     ("VICTORY_LIVE_TEXTURES_SKIP_GPU_WRITTEN", Apply::Live),
