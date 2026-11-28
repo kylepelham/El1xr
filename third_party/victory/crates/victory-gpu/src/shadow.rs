@@ -7885,7 +7885,8 @@ fn copied_buffer(key: (u64, usize), len: u64, size: u64) -> Option<Arc<Shadow>> 
             crate::host::name(&on_card, || {
                 format!("title buffer {:#x}+{len:#x} on the card", key.0)
             });
-            tracing::info!(
+            // About 30 a second in the world on the submission thread (RipcuBAN 963be18).
+            tracing::debug!(
                 start = format_args!("{:#x}", key.0),
                 len,
                 "a buffer's host copy is in the card's memory"

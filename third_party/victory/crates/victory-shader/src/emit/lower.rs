@@ -1179,6 +1179,18 @@ impl<'a> Lower<'a> {
                 && super::lds_private::on()
                 && super::lds_private::is_lane_private(p, x.st, x.native);
             let shared_lds = s.lds_dwords > 0 && !lds_private;
+            if wave == 64
+                && host_max_wave() == 32
+                && s.lds_dwords > 0
+                && group > 32
+                && super::lds_private::why()
+            {
+                // `VICTORY_LDS_PRIVATE_WHY=1`: why the LDS is not proven lane-private.
+                let why = super::lds_private::why_not_private(p, x.st, x.native)
+                    .err()
+                    .unwrap_or_else(|| "proven".into());
+                eprintln!("LDS-PRIVATE-WHY group={group} [{why}]");
+            }
             // A host whose waves are at most 32 lanes (NVIDIA) refuses `WaveSize(64)`. A console
             // wave64 program whose cross-lane code stays inside 32-lane halves – DPP rows,
             // `ds_swizzle`, `v_permlane16` / `v_permlanex16`, `ds_bpermute`, which the ISA
