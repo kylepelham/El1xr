@@ -2978,6 +2978,9 @@ struct Deferred {
     texture_backs: Vec<crate::texback::Back>,
     /// Whether a step zeroes the indirect-work budget.
     budget_zeroed: bool,
+    /// (`VICTORY_BUDGET_END_NO_WAIT`) A pass of the run wrote the budget words
+    /// with no wait for its writes after it (`crate::launch`).
+    budget_open: bool,
     /// (Neptune) Single indirect records clamped in the list's prelude
     /// ([`HostList::clamp_ahead`]), in the order of their slots.
     ahead: Vec<crate::indirect::Ahead>,
@@ -5343,9 +5346,12 @@ impl HostList {
         self.twins_to_depth();
         self.textures_back();
         self.indirect_args_back();
-        let used = self.deferred().budget_zeroed;
+        let (used, open) = {
+            let deferred = self.deferred();
+            (deferred.budget_zeroed, deferred.budget_open)
+        };
         if let Some(Some((_, _, gpu))) = self.budget.get().filter(|_| used) {
-            crate::indirect::card_budget::end_run(&self.list, *gpu);
+            crate::indirect::card_budget::end_run(&self.list, *gpu, open);
         }
         crate::gpucost::end(&self.list);
         #[cfg(feature = "diagnostics")]
@@ -6424,6 +6430,11 @@ impl HostList {
 
     /// The host address of the list's indirect-work budget, zeroed at each
     /// submission of the list from the first use after a reset on.
+    /// A pass that writes the budget words with no wait after it was recorded.
+    pub(crate) fn budget_written_open(&self) {
+        self.deferred().budget_open = true;
+    }
+
     pub(crate) fn budget(&self) -> Option<u64> {
         let (_, data, gpu) = self
             .budget
