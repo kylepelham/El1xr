@@ -211,6 +211,7 @@ pub(super) fn change_many(
                 unshow(physical, &slice, k, at + k * PAGE);
             }
             victory_gpu::titlemem::title_range_free(at);
+            super::tell_joined::flush();
             victory_gpu::title_memory_remapped(at, size);
             ops.push(Op::Unmap(at, size));
         }

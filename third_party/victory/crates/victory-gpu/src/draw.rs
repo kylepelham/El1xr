@@ -952,7 +952,7 @@ fn heap_buffer_look_own(
 ) -> (crate::heap_pass_split::Look<(std::sync::Arc<crate::shadow::Shadow>, u32)>, bool) {
     use crate::heap_pass_split::Look;
     let made = resolved.is_some();
-    let stride = crate::descriptor::host::view_stride(view).unwrap_or(0);
+    let stride = crate::descriptor::host::buffer_ranges::range_stride(view);
     let found = match resolved {
         Some(copy) => Some((copy, false)),
         None => crate::descriptor::host::buffer_copy_own(view),
@@ -1040,10 +1040,12 @@ impl Drop for BindLap {
     #[inline]
     fn drop(&mut self) {
         if let Some((part, began)) = self.0 {
-            BIND_NS[part].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            let ns = began.elapsed().as_nanos() as u64;
+            BIND_NS[part].fetch_add(ns, Ordering::Relaxed);
             if part == 0 {
                 BIND_NS[4].fetch_add(1, Ordering::Relaxed);
             }
+            crate::hitch_bind::lap(part, ns);
         }
     }
 }

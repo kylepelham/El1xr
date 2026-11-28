@@ -1077,6 +1077,8 @@ mod tests {
             remaining_shaders: BTreeMap<&'static str, usize>,
             heap_ops: BTreeMap<&'static str, usize>,
             heap_shaders: BTreeMap<&'static str, usize>,
+            typed_dropped: usize,
+            typed_ops: BTreeMap<String, usize>,
         }
         let add = |a: &mut BTreeMap<&'static str, usize>, b: BTreeMap<&'static str, usize>| {
             for (k, v) in b {
@@ -1177,7 +1179,24 @@ mod tests {
                             let mut uses: HashMap<(u8, u32), BTreeSet<&'static str>> = HashMap::new();
                             let mut heap_seen = BTreeSet::new();
                             for d in r.descriptors.iter().filter(|d| d.role == Role::Resource) {
-                                let name = program.blocks[d.site.0].insts[d.site.1].name();
+                                let inst = &program.blocks[d.site.0].insts[d.site.1];
+                                let name = inst.name();
+                                if name.contains("format") {
+                                    let fmt = match &inst.fields {
+                                        victory_shader::gfx10::Fields::Buffer { format: Some(f), .. } => format!(" fmt{f}"),
+                                        _ => String::new(),
+                                    };
+                                    let root = d.source.leaves().iter().find_map(|l| match **l {
+                                        Src::Loaded { load, .. } => scalar.get(&load).and_then(|a| p.layout.get(a.param)).map(|rp| rp.root),
+                                        _ => None,
+                                    });
+                                    let at = match root {
+                                        Some(RootType::ResourceHeap) => "heap",
+                                        Some(RootType::Table) => "table",
+                                        _ => "other",
+                                    };
+                                    *st.typed_ops.entry(format!("{at} {name}{fmt}")).or_default() += 1;
+                                }
                                 let typed = name.contains("format") || name.starts_with("tbuffer");
                                 let narrow = ["byte", "short", "d16"].iter().any(|n| name.contains(n));
                                 let op: &'static str = if name.starts_with("image_bvh") {
@@ -1219,6 +1238,14 @@ mod tests {
                                     }
                                 }
                             }
+                            st.typed_dropped += hba
+                                .iter()
+                                .filter(|u| {
+                                    u.kind == ResourceType::Srv
+                                        && host.table_address_srvs.contains(&(u.slot, u.table_offset_dwords))
+                                        && uses.get(&(u.slot, u.table_offset_dwords)).is_some_and(|s| s.contains("buf_typed_load"))
+                                })
+                                .count();
                             for op in heap_seen {
                                 *st.heap_shaders.entry(op).or_default() += 1;
                             }
@@ -1269,6 +1296,10 @@ mod tests {
                     add(&mut t.remaining_shaders, st.remaining_shaders);
                     add(&mut t.heap_ops, st.heap_ops);
                     add(&mut t.heap_shaders, st.heap_shaders);
+                    t.typed_dropped += st.typed_dropped;
+                    for (k, v) in st.typed_ops {
+                        *t.typed_ops.entry(k).or_default() += v;
+                    }
                 });
             }
         });
@@ -1293,6 +1324,10 @@ mod tests {
         println!("REMAINING shaders {:?}", s.remaining_shaders);
         println!("HEAP ops {:?}", s.heap_ops);
         println!("HEAP shaders {:?}", s.heap_shaders);
+        println!("TYPED typed={} dropped_typed_entries={}", emit::heap_typed_buffers(), s.typed_dropped);
+        for (k, v) in &s.typed_ops {
+            println!("TYPED op {k}: {v}");
+        }
     }
 }
 

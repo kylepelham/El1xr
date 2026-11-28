@@ -41,18 +41,20 @@ impl State {
         if !matches!(kind, DRAW | INDEXED) {
             return;
         }
-        let pass = if p.stages.iter().any(|s| s.shader.skin()) {
-            Some(crate::skin_watch::LIGHTING)
-        } else if crate::tile_args_watch::RESOLVE.get_bool() {
-            self.skin_watch_kind(false)
-        } else {
-            None
-        };
-        if !crate::tile_args_watch::watched(pass) {
-            return;
-        }
         let frame = crate::frame::current();
         if !crate::tile_args_watch::this_frame(frame) {
+            return;
+        }
+        // Every tiled lighting draw names the class its record is of (the resolve draws read
+        // the same records).
+        let family = p.stages.iter().find(|s| s.shader.stage == "pixel").and_then(|s| {
+            crate::skin_watch::family_of(&s.shader.hash, || s.shader.camera_name())
+        });
+        if let Some(f) = &family {
+            crate::tile_args_watch::record_class(arguments, f);
+        }
+        let pass = self.skin_watch_kind(false);
+        if !crate::tile_args_watch::watched(pass) {
             return;
         }
         let Some(host) = crate::host::host() else {
@@ -124,6 +126,9 @@ impl State {
                 .find(|s| s.shader.stage == "pixel")
                 .map_or_else(String::new, |s| s.shader.hash.clone()),
             path: read.path,
+            class: family
+                .or_else(|| crate::tile_args_watch::class_at(arguments))
+                .unwrap_or_default(),
             kind,
             max,
             at: arguments,

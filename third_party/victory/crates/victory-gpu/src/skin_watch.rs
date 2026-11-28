@@ -42,17 +42,52 @@ pub(crate) fn on() -> bool {
 /// read-backs read their target `N` instead of the first. #96: target 0 of all six skin lighting
 /// draws was `lit_nothing` in every frame of batch 5 runs 04_fc, 05_ff and 06_fn, lit faces and
 /// dark alike (they bind two targets): the watch did not see what they light. The resolve draws
-/// keep reading their first target.
+/// keep reading their first target. #273/#322: those draws were the SSS class, which has no tiles
+/// in the diner (see [`LIGHTING`]); the tiled lighting writes its light to SV_Target0 (float4,
+/// f10) and a class value to SV_Target1 (uint, f42), so target 1 never shows light. `auto`:
+/// [`auto_target`] of the draw's bound targets.
 pub(crate) static TARGET: victory_core::settings::Live =
-    victory_core::settings::Live::new("VICTORY_SKIN_WATCH_TARGET", parse);
+    victory_core::settings::Live::new("VICTORY_SKIN_WATCH_TARGET", parse_target);
 
-/// The index of the target the output read-backs of pass `kind` read.
-pub(crate) fn target_of(kind: &str) -> usize {
-    if kind == LIGHTING {
-        usize::try_from(TARGET.get()).unwrap_or(0)
-    } else {
-        0
+/// `VICTORY_SKIN_WATCH_TARGET=auto` reads as this: the target is picked per draw from its bound
+/// render targets ([`auto_target`]).
+pub(crate) const AUTO: u64 = u64::MAX;
+
+fn parse_target(v: Option<&str>) -> u64 {
+    match v.map(str::trim) {
+        Some(t) if t.eq_ignore_ascii_case("auto") => AUTO,
+        other => parse(other),
     }
+}
+
+/// Which target the output read-backs of a pass read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Target {
+    Index(usize),
+    /// [`auto_target`] of the draw's bound targets.
+    Auto,
+}
+
+/// The target the output read-backs of pass `kind` read.
+pub(crate) fn target_of(kind: &str) -> Target {
+    match (kind == LIGHTING, TARGET.get()) {
+        (true, AUTO) => Target::Auto,
+        (true, n) => Target::Index(usize::try_from(n).unwrap_or(0)),
+        _ => Target::Index(0),
+    }
+}
+
+/// DXGI integer colour formats (`*_UINT`, `*_SINT`): a target the lighting writes a class or
+/// index into, never its light (the tiled lighting's second target is R32_UINT, f42).
+const INTEGER_FORMATS: [u32; 21] = [3, 4, 7, 8, 12, 14, 17, 18, 25, 30, 32, 36, 38, 42, 43, 50, 52, 57, 59, 62, 64];
+
+/// `auto`: the first bound target (by host format) the light can be read from: not an
+/// integer format. The tiled lighting pixel stages (`TL_PS_PBR_MATERIAL_*`) write SV_Target0
+/// float4 (the light, f10 R16G16B16A16_FLOAT) and SV_Target1 uint (f42): target 0.
+pub(crate) fn auto_target(formats: &[Option<u32>]) -> Option<usize> {
+    formats
+        .iter()
+        .position(|f| f.is_some_and(|f| f != 0 && !INTEGER_FORMATS.contains(&f)))
 }
 
 /// Whether this frame's read-backs are taken (every frame for `1`, every Nth for `N`).
@@ -61,13 +96,20 @@ pub(crate) fn reads_this_frame(frame: u64) -> bool {
     every > 0 && frame.is_multiple_of(every)
 }
 
-/// The skin lighting draws (a pixel stage `crate::skin_fill::skin_program` names).
+/// The skin lighting draws: a pixel stage `crate::skin_fill::skin_program` names
+/// (`TL_PS_PBR_MATERIAL_SHEEN_ANISOTROPY_SSS*`), or a `TL_PS_PBR_MATERIAL_SKIN*` program.
+/// #273/#322 (part AB 03_ck0): the tiled lighting reads one indirect record per material class
+/// in each of three blocks 0x1e0 apart. The SSS class's (block +0x00, `677ea27c...`) held no tile
+/// in any frame of the diner, lit or dark (`zero_written` is right for it); the resolve draws
+/// found work only at +0x20 (EYE) and +0xa0 (SKIN: `TL_PS_PBR_MATERIAL_SKIN`, `01999631eaafe981`,
+/// and its wetness and underwater variants), so faces are lit by the SKIN class.
 pub(crate) const LIGHTING: &str = "skin_light";
 /// The screen-space resolve draws.
 pub(crate) const RESOLVE: &str = "sss_resolve";
 
 /// Program names (as their containers spell them) of the passes watched, and their short name.
-const PASSES: [(&str, &str); 10] = [
+const PASSES: [(&str, &str); 11] = [
+    ("TL_PS_PBR_MATERIAL_SKIN", LIGHTING),
     ("CS_GenerateMaterialMasks", "material_masks"),
     ("CS_MaterialTilesInitial", "material_tiles"),
     ("CS_SetMaterialTileIndirectArgs", "tile_args"),
@@ -86,6 +128,30 @@ pub(crate) fn pass_of(name: &str) -> Option<&'static str> {
         .iter()
         .find(|(p, _)| name.contains(p))
         .map(|&(_, short)| short)
+}
+
+/// The tiled lighting material class of program `name` (`TL_PS_PBR_MATERIAL_SKIN_WETNESS_42ad1e50_Wrapped`:
+/// `SKIN_WETNESS`), if it is one.
+pub(crate) fn family(name: &str) -> Option<String> {
+    let rest = name.split("TL_PS_PBR_MATERIAL_").nth(1)?;
+    let rest = rest.strip_suffix("_Wrapped").unwrap_or(rest);
+    let rest = match rest.rsplit_once('_') {
+        Some((head, tail)) if tail.len() == 8 && tail.bytes().all(|b| b.is_ascii_hexdigit()) => head,
+        _ => rest,
+    };
+    (!rest.is_empty()).then(|| rest.to_owned())
+}
+
+/// Classes by pixel shader hash, each program looked up once.
+static FAMILIES: Mutex<Option<HashMap<String, Option<String>>>> = Mutex::new(None);
+
+/// [`family`] of pixel shader `hash`, `name` giving its program name when first asked.
+pub(crate) fn family_of(hash: &str, name: impl FnOnce() -> String) -> Option<String> {
+    let mut all = FAMILIES.lock().unwrap_or_else(|e| e.into_inner());
+    all.get_or_insert_with(HashMap::new)
+        .entry(hash.to_owned())
+        .or_insert_with(|| family(&name()))
+        .clone()
 }
 
 /// Short names by shader hash, each program looked up once.
@@ -137,7 +203,7 @@ static TAKEN: Mutex<(u64, Vec<&'static str>)> = Mutex::new((u64::MAX, Vec::new()
 /// Output read-backs a frame at most: every skin lighting draw (6 a frame in the diner: the
 /// plain, no-sun, wetness and glints variants each light other tiles), the first resolve draws.
 fn outputs_a_frame(kind: &str) -> usize {
-    if kind == LIGHTING { 8 } else { 4 }
+    if kind == LIGHTING { 16 } else { 4 }
 }
 /// Rows read of a target, spread over its height, each its whole width (at most
 /// [`ROW_TEXELS`]): batch 5 part R2 read 8 rows of the middle 256 texels and saw skin in 63
@@ -656,18 +722,53 @@ mod tests {
         assert_eq!(zeros(&[1, 2], 0), (0, 0));
     }
 
-    /// Read-backs: at most 8 skin lighting and 4 resolve outputs a frame, each with its index;
-    /// none on frames `N` skips.
     #[test]
     fn the_lighting_draws_read_the_target_asked_for() {
         victory_core::settings::check_live(
             "VICTORY_SKIN_WATCH_TARGET",
             "1",
             || (target_of(LIGHTING), target_of(RESOLVE)),
-            (0, 0),
-            (1, 0),
+            (Target::Index(0), Target::Index(0)),
+            (Target::Index(1), Target::Index(0)),
+        );
+        victory_core::settings::check_live(
+            "VICTORY_SKIN_WATCH_TARGET",
+            "auto",
+            || (target_of(LIGHTING), target_of(RESOLVE)),
+            (Target::Index(0), Target::Index(0)),
+            (Target::Auto, Target::Index(0)),
         );
     }
+
+    /// The tiled lighting binds f10 (light) and f42 (R32_UINT): `auto` reads f10 wherever it is.
+    #[test]
+    fn auto_picks_the_first_target_the_light_is_in() {
+        assert_eq!(auto_target(&[Some(10), Some(42)]), Some(0));
+        assert_eq!(auto_target(&[Some(42), Some(10)]), Some(1));
+        assert_eq!(auto_target(&[None, Some(57), Some(28)]), Some(2));
+        assert_eq!(auto_target(&[Some(42), Some(62)]), None);
+        assert_eq!(auto_target(&[]), None);
+    }
+
+    #[test]
+    fn the_skin_class_programs_are_skin_lighting_too() {
+        assert_eq!(pass_of("TL_PS_PBR_MATERIAL_SKIN_42ad1e50_Wrapped"), Some(LIGHTING));
+        assert_eq!(pass_of("TL_PS_PBR_MATERIAL_SKIN_WETNESS_42ad1e50_Wrapped"), Some(LIGHTING));
+        assert_eq!(pass_of("TL_PS_PBR_MATERIAL_EYE_42ad1e50_Wrapped"), None);
+        assert_eq!(pass_of("PS_SSSResolve_44ece319_Wrapped"), Some(RESOLVE));
+        assert_eq!(family("TL_PS_PBR_MATERIAL_SKIN_42ad1e50_Wrapped").as_deref(), Some("SKIN"));
+        assert_eq!(
+            family("TL_PS_PBR_MATERIAL_SHEEN_ANISOTROPY_SSS_WETNESS_42ad1e50_Wrapped").as_deref(),
+            Some("SHEEN_ANISOTROPY_SSS_WETNESS")
+        );
+        assert_eq!(family("TL_PS_PBR_MATERIAL_EYE").as_deref(), Some("EYE"));
+        assert_eq!(family("PS_SSSResolve_44ece319_Wrapped"), None);
+        assert_eq!(family_of("00000000000000aa", || "TL_PS_PBR_MATERIAL_SKIN_42ad1e50_Wrapped".into()).as_deref(), Some("SKIN"));
+        assert_eq!(family_of("00000000000000aa", || unreachable!()).as_deref(), Some("SKIN"));
+    }
+
+    /// Read-backs: at most 16 skin lighting and 4 resolve outputs a frame, each with its index;
+    /// none on frames `N` skips.
 
     #[test]
     fn read_backs_are_capped_a_frame() {
@@ -676,12 +777,12 @@ mod tests {
             "VICTORY_SKIN_WATCH",
             "1",
             || {
-                let lit: Vec<_> = (0..9).map(|_| take_output(7_000_001, LIGHTING)).collect();
+                let lit: Vec<_> = (0..17).map(|_| take_output(7_000_001, LIGHTING)).collect();
                 let resolve: Vec<_> = (0..5).map(|_| take_output(7_000_001, RESOLVE)).collect();
-                (lit[0], lit[7], lit[8], resolve[3], resolve[4])
+                (lit[0], lit[15], lit[16], resolve[3], resolve[4])
             },
             (None, None, None, None, None),
-            (Some(0), Some(7), None, Some(3), None),
+            (Some(0), Some(15), None, Some(3), None),
         );
         victory_core::settings::check_live(
             "VICTORY_SKIN_WATCH",

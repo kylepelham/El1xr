@@ -81,16 +81,20 @@ impl Lower<'_> {
     fn cap_exits(&mut self, b: usize, taken: usize, not_taken: usize) -> [Option<V>; 2] {
         let c = self.cur;
         let mut hits = [None, None];
-        let limit = self.loop_cap();
+        // Each loop's own limit ([`Self::iteration_limit`]), and none for a loop
+        // `VICTORY_FIXED_TRIPS(_CHAIN)` lets run its whole count ([`Self::runs_its_count`]): it
+        // leaves by its own exit on the iteration its limit falls on, which is no limit hit
+        // (#96: the three EnvBRDF table bakes, 256 and 512 iterations, were counted as kept at
+        // the stage's 128 with the switch on).
         // A loop closed by this branch: the side that leaves it, when the count reached it.
         for (back, side) in [(taken, 1), (not_taken, 0)] {
-            if !self.back_to(b, back) {
+            if !self.back_to(b, back) || self.runs_its_count(back) {
                 continue;
             }
             let Some(&(next, _)) = self.counters[&back].1.last() else {
                 continue;
             };
-            let limit = self.s.m.i32(limit);
+            let limit = self.s.m.i32(self.iteration_limit(back));
             hits[side] = Some(self.s.m.cmp(c, pred::IUGE, next, limit));
             break;
         }
@@ -106,10 +110,12 @@ impl Lower<'_> {
                     _ => None,
                 })
                 .collect();
-            let last = limit.saturating_sub(1);
             for (h, side) in left {
+                if self.runs_its_count(h) {
+                    continue;
+                }
                 let phi = self.counters[&h].0;
-                let last = self.s.m.i32(last);
+                let last = self.s.m.i32(self.iteration_limit(h).saturating_sub(1));
                 let hit = self.s.m.cmp(c, pred::IUGE, phi, last);
                 hits[side] = Some(match hits[side] {
                     Some(was) => self.s.m.bin(c, Bin::Or, was, hit),
