@@ -198,11 +198,13 @@ thread_local! {
     static PROBE_WEIGHT: Cell<Option<(usize, f32)>> = const { Cell::new(None) };
 }
 
-/// Runs the translation `f` of `container` with its miss store / probe weight known.
-pub(super) fn with_container<R>(container: &[u8], f: impl FnOnce() -> R) -> R {
+/// Runs the emission `f` of the program in `c` with its miss store / probe weight known (the
+/// name is in one of the container's parts). In [`super::emit`], so `victory translate` and a
+/// run translate alike.
+pub(super) fn with_container<R>(c: &crate::dxbc::Container, f: impl FnOnce() -> R) -> R {
     let sc = scales();
-    let store = store_in(container, sc);
-    let probe = probe_weight_in(container, sc);
+    let store = c.parts.iter().find_map(|part| store_in(part.data, sc));
+    let probe = c.parts.iter().find_map(|part| probe_weight_in(part.data, sc));
     if store.is_none() && probe.is_none() {
         return f();
     }

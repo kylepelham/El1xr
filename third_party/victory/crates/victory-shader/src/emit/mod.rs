@@ -434,12 +434,12 @@ pub struct UserData {
 /// the sake of 9 that did not translate.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     store_hold::with_container(container, || {
-        miss_sky::with_container(container, || match translate_retried(container) {
+        match translate_retried(container) {
             Err(ShaderError::Unsupported { what, .. }) if what == lower::CONSTANT_MASK => {
                 structure::without_live_quads(|| translate_retried(container))
             }
             other => other,
-        })
+        }
     })
 }
 
@@ -538,7 +538,9 @@ pub fn emit(
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
     sync_full::with_container(c, || {
-        shadow_raster::with_container(c, || emit_listed(c, native, p, st, io, res))
+        shadow_raster::with_container(c, || {
+            miss_sky::with_container(c, || emit_listed(c, native, p, st, io, res))
+        })
     })
 }
 
