@@ -26,6 +26,7 @@ pub(crate) mod host_textures;
 mod keep_shown;
 mod levels_wait;
 mod list_views;
+mod next_start_fix;
 pub(crate) mod mirror_known;
 pub(crate) mod live_watch;
 pub(crate) mod queue_marks;
@@ -36,6 +37,7 @@ mod slot_wait;
 mod srgb_cast;
 pub(crate) mod stale_packed;
 pub(crate) mod swap_watch;
+mod repoint;
 mod sweep_fast;
 pub(crate) mod view_ages;
 mod view_addresses;
@@ -307,17 +309,17 @@ static PLACED_SPANS: Mutex<Vec<std::sync::Weak<Mutex<Spans>>>> = Mutex::new(Vec:
 /// texture at `start` ends there, whatever its full size. `None`: no view
 /// in a slot shaders pick by index describes memory in that range.
 pub(crate) fn next_start(start: u64, end: u64) -> Option<u64> {
-    let heaps = PLACED_SPANS.lock().unwrap_or_else(|e| e.into_inner());
-    heaps
-        .iter()
-        .filter_map(std::sync::Weak::upgrade)
-        .filter_map(|spans| {
-            spans
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .next_start(start, end)
-        })
-        .min()
+    let at = {
+        let heaps = PLACED_SPANS.lock().unwrap_or_else(|e| e.into_inner());
+        let heaps: Vec<_> = heaps.iter().filter_map(std::sync::Weak::upgrade).collect();
+        next_start_fix::next_start_in(
+            heaps.iter().map(|spans| spans.lock().unwrap_or_else(|e| e.into_inner())),
+            start,
+            end,
+        )
+    };
+    next_start_fix::answered(start, at);
+    at
 }
 
 /// The lowest level that a view of the placed texture at `start` shows,
@@ -503,6 +505,10 @@ pub(crate) struct Spans {
     /// mip: worked out once for each (a title writes the views of a few
     /// thousand descriptions, thousands of times a frame).
     sizes: std::collections::HashMap<([u32; 14], u32), Option<u64>>,
+    /// (El1xr) `VICTORY_VIEW_REPOINT`: slots left out, by span ([`repoint`]).
+    orphans: repoint::Orphans,
+    /// When each span was made (`VICTORY_NEXT_START_AGE`, [`next_start_fix`]).
+    born: std::collections::HashMap<(u64, u64), u64>,
 }
 
 /// The first bytes of a texture's memory hold its smallest levels: a texture that starts
@@ -625,7 +631,11 @@ impl Spans {
         desc: &[u32; 14],
         newer: bool,
     ) -> Vec<u32> {
+        let fresh = next_start_fix::age_ms() != 0 && !self.spans.contains_key(&(start, end));
         let (stale, kept) = self.note_with(index, start, end, desc, newer, stale_packed::on());
+        if fresh && self.spans.contains_key(&(start, end)) {
+            self.span_born((start, end), crate::host::now_ms());
+        }
         if kept > 0 {
             stale_packed::note_kept(kept);
         }
@@ -645,18 +655,23 @@ impl Spans {
             return (Vec::new(), 0);
         }
         self.forget(index);
+        self.orphans.forget(index);
         if end <= start {
             return (Vec::new(), 0);
         }
+        let now = crate::host::now_ms();
         let mut stale = Vec::new();
         for span in self.against_with(start, end, desc, packed) {
             if !newer {
+                self.orphans.left_out(index, start, end, now);
                 return (stale, 0);
             }
             if let Some((_, slots)) = self.spans.remove(&span) {
+                self.span_gone(span);
                 for slot in slots {
                     self.by_slot.remove(&slot);
                     self.first.remove(&slot);
+                    self.orphans.left_out(slot, span.0, span.1, now);
                     stale.push(slot);
                 }
             }
@@ -719,6 +734,8 @@ impl Spans {
             span.1.remove(&index);
             if span.1.is_empty() {
                 self.spans.remove(&at);
+                self.orphans.touched(at.0, at.1, repoint::Why::Freed, crate::host::now_ms());
+                self.span_gone(at);
             }
         }
     }
@@ -2376,6 +2393,7 @@ impl HostHeap {
     pub(crate) fn texture_slots_remapped(&self, frame: u64) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
         self.texture_slots_page_written(frame);
+        self.next_start_requeued(frame);
         let mut ranges = if heap_notices::subscribed(self.id) {
             heap_notices::take(self.id, heap_notices::Kind::Remapped)
         } else {
@@ -2383,6 +2401,7 @@ impl HostHeap {
         };
         join_ranges(&mut ranges, 0);
         heap_remap::memory_changed(&ranges);
+        self.repoint(&ranges, frame, 1);
         if ranges.is_empty() {
             return 0;
         }
@@ -2435,6 +2454,7 @@ impl HostHeap {
         if crate::texture::settle_reread::on() {
             crate::texture::settle_reread::page_written(&ranges, crate::host::now_ms());
         }
+        self.repoint(&ranges, frame, PAGE_WRITE_AFTER);
         if ranges.is_empty() {
             return 0;
         }
@@ -4161,7 +4181,8 @@ impl HostHeap {
                     && self
                         .kept
                         .get(index as usize)
-                        .is_some_and(|k| k.lock().unwrap_or_else(|e| e.into_inner()).is_some());
+                        .is_some_and(|k| k.lock().unwrap_or_else(|e| e.into_inner()).is_some())
+                    && !keep_shown::char_refuses(index, &old, &view);
                 if same || other {
                     if same { &KEPT_VIEWS } else { &KEPT_OTHER_VIEWS }
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);

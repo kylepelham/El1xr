@@ -138,7 +138,11 @@ pub fn run(
     // `VICTORY_UPSCALER=7`): `ffxDispatch` and `ffxQuery` are intercepted by
     // `victory_hle::modules::ffx`; the rest of the DLL stays the title's.
     // Unset (default): untouched, preserving default native 4K Series X.
-    let upscale_mode = victory_hle::modules::ffx::asked_mode();
+    // VICTORY_LIVE_RESOLUTION=1: the dispatch is ours with the upscaler off
+    // too (off is a stretch at the full size), so it can change live.
+    let upscale_mode = victory_hle::modules::ffx::asked_mode().or_else(|| {
+        victory_core::live_resolution::enabled().then_some(victory_hle::modules::ffx::Mode::Stretch)
+    });
     let series_s = victory_hle::console::current() == victory_hle::console::Console::SeriesS;
     let take = victory_hle::modules::ffx::should_take_dispatch(
         series_s,
@@ -180,8 +184,13 @@ pub fn run(
         // VICTORY_NO_WATCHDOG=1 (off without it): the title's 30 s watchdog disarmed.
         // SAFETY: as above.
         unsafe { victory_loader::no_watchdog::apply_asked(image.base(), size) };
+        // VICTORY_LIVE_RESOLUTION=1 (off without it): the render size found.
+        // SAFETY: as above.
+        let live_res = unsafe {
+            victory_loader::live_render::arm(image.base(), size, take && upscale_mode.is_some())
+        };
         // The settings that can then change live (the in-game menu's).
-        crate::live_hooks::register(take && upscale_mode.is_some());
+        crate::live_hooks::register(take && upscale_mode.is_some(), live_res);
         // VICTORY_UPSCALE_LIVE_TEST (off without it): live upscale changes on a timer.
         victory_gpu::upscale_live::spawn_test_schedule(|s| {
             if let Err(why) = victory_loader::resolution::request_ffx_scale(s) {

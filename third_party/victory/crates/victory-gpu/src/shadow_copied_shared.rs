@@ -15,7 +15,8 @@
 //! is the same: only looks run beside looks. Not in the cache key: no shader or pipeline output.
 
 use std::ops::Deref;
-use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use super::CopiedPages;
 
@@ -27,8 +28,12 @@ pub(crate) fn on() -> bool {
     ON.get_bool()
 }
 
-/// A copy's page stamps behind a reader-writer lock.
-pub(super) struct CopiedLock(RwLock<CopiedPages>);
+/// A copy's page stamps behind a reader-writer lock, paired with an atomic
+/// mirror of `CopiedPages::at` for lock-free `VICTORY_CLEAN_LOCKFREE=1` checks.
+pub(super) struct CopiedLock {
+    inner: RwLock<CopiedPages>,
+    atomic_at: Arc<[AtomicU64]>,
+}
 
 /// A look's hold on the stamps: shared with the switch, exclusive without it.
 pub(super) enum Looked<'a> {
@@ -47,26 +52,37 @@ impl Deref for Looked<'_> {
 }
 
 impl CopiedLock {
-    pub(super) fn new(pages: CopiedPages) -> Self {
-        Self(RwLock::new(pages))
+    pub(super) fn new(mut pages: CopiedPages) -> Self {
+        let atomic_at: Arc<[AtomicU64]> = pages.at.iter().map(|&v| AtomicU64::new(v)).collect();
+        pages.atomic_at = Some(Arc::clone(&atomic_at));
+        Self {
+            inner: RwLock::new(pages),
+            atomic_at,
+        }
+    }
+
+    /// Lock-free atomic mirror of `CopiedPages::at` (`VICTORY_CLEAN_LOCKFREE=1`).
+    #[inline]
+    pub(super) fn atomic_at(&self) -> &[AtomicU64] {
+        &self.atomic_at
     }
 
     /// The stamps to change: exclusive, as the plain lock was.
     pub(super) fn lock(&self) -> std::sync::LockResult<RwLockWriteGuard<'_, CopiedPages>> {
-        self.0.write()
+        self.inner.write()
     }
 
     /// The stamps to read only, shared whatever the switch (`VICTORY_PLAN_SNAPSHOT`'s snapshot).
     pub(super) fn read(&self) -> RwLockReadGuard<'_, CopiedPages> {
-        self.0.read().unwrap_or_else(|e| e.into_inner())
+        self.inner.read().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The stamps to read only.
     pub(super) fn look(&self) -> Looked<'_> {
         if on() {
-            Looked::Shared(self.0.read().unwrap_or_else(|e| e.into_inner()))
+            Looked::Shared(self.inner.read().unwrap_or_else(|e| e.into_inner()))
         } else {
-            Looked::Alone(self.0.write().unwrap_or_else(|e| e.into_inner()))
+            Looked::Alone(self.inner.write().unwrap_or_else(|e| e.into_inner()))
         }
     }
 }
@@ -101,11 +117,11 @@ mod tests {
         drop(off);
         // Two looks at once: shared, both see the stamp; a writer would have to wait.
         let (a, b) = (
-            Looked::Shared(c.0.read().unwrap()),
-            Looked::Shared(c.0.read().unwrap()),
+            Looked::Shared(c.inner.read().unwrap()),
+            Looked::Shared(c.inner.read().unwrap()),
         );
         assert_eq!((a.get(3), b.get(3)), (Some(7), Some(7)));
-        assert!(c.0.try_write().is_err(), "no writer beside the looks");
+        assert!(c.inner.try_write().is_err(), "no writer beside the looks");
     }
 
     /// (#88) Sizes the switch: 16 threads ask `nothing_new`-sized questions of 1 MiB pieces of
@@ -137,9 +153,9 @@ mod tests {
                                 let at = std::time::Instant::now();
                                 let new = {
                                     let g = if shared {
-                                        Looked::Shared(c.0.read().unwrap())
+                                        Looked::Shared(c.inner.read().unwrap())
                                     } else {
-                                        Looked::Alone(c.0.write().unwrap())
+                                        Looked::Alone(c.inner.write().unwrap())
                                     };
                                     (i * 16..i * 16 + 16)
                                         .any(|p| journal[p].load(Relaxed) > g.at[p])

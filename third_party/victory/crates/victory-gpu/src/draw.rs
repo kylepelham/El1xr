@@ -3207,8 +3207,16 @@ impl State {
             }
         }
         // `VICTORY_MATERIAL_TEXTURE_DEMAND=1`: a character draw's textures go first next pass.
-        if !compute && crate::material_demand::on() {
+        if !compute && (crate::material_demand::on() || crate::char_keep::on()) {
             self.material_textures(p);
+        }
+        // `VICTORY_CHAR_KEEP_STRICT=1`: a bake draw's input slots are a character's too.
+        if p.is_bake
+            && !compute
+            && crate::char_keep::on()
+            && let Some(slots) = self.bake_input_slots(p)
+        {
+            crate::char_keep::note(&slots);
         }
         // `VICTORY_FACE_WATCH`: a watched character draw's record slots as they stand.
         if !compute && crate::face_watch::on() {
@@ -3240,6 +3248,20 @@ impl State {
         let bake_ms = cfg.bake_ms.unwrap_or_else(|| {
             if heap_passes > 60 { 250 } else { 10_000 }
         });
+        // `VICTORY_BAKE_WORLD_OWN=1`: in the world, a bake draw whose own textures were read
+        // takes nothing of the general queue; they are served alone after this (`bake_pass`).
+        let bake_ms = if p.is_bake
+            && !compute
+            && crate::bake_world_own::keeps(
+                crate::bake_world_own::on(),
+                crate::load_rate::in_world(),
+                bake_pass::PINNED.with_borrow(|mine| !mine.is_empty()),
+            ) {
+            crate::bake_inputs::add(crate::bake_inputs::C::WorldOwn, 1);
+            0
+        } else {
+            bake_ms
+        };
         if compute || (cfg.early_ms == 0 && bake_ms == 0 && !cfg.loading_drain) {
             return;
         }

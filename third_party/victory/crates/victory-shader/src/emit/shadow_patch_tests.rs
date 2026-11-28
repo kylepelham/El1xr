@@ -936,3 +936,82 @@ fn a_no_skip_branch_walk_uses_exec_tmin_mask_and_fallback_on_the_card() {
         assert_eq!(got[1], [7, f(100.0), 0, 0], "inactive lane: got {:x?}", got[1]);
     }
 }
+
+/// The VBuffer traces' far walk (`VICTORY_NATIVE_VBUFFER`) as `walk_splice` derives it, spliced
+/// and run on the card: a no-skip per-wave walk with results distance `v15`, hit `v17` (1) and
+/// exhaustion flag `v42` (0 on every walking lane, so the title's "ran out" test never fires).
+/// A hit gives the nearest opaque hit's distance on the picked top level; a miss leaves `v17` and
+/// `v15`; the title's path (selector clear) and a lane outside the walk leave all three.
+#[test]
+fn a_vbuffer_far_walk_hands_over_hit_distance_and_flag_on_the_card() {
+    use super::super::shader::{USER_GLASS_NATIVE, USER_SHADOW_BASE_FIRST, USER_SHADOW_BASE_SECOND};
+    let Some(host) = card() else { return };
+    let _one = super::super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let model = &CHECKERBOARD.walks[0];
+    let mut w = prologue(model, &[17, 42]);
+    w.push(v_mov(50, ZERO));
+    w.push(s_mov(30, 0)); // s30 = s0 (root constant 0: picked TLAS base)
+    w.push(and_saveexec(28, model.lanes));
+    let skip = 4 * w.len();
+    let head = skip + 4;
+    let body = head + 4;
+    let resume = body + 4;
+    let walk = Walk {
+        cmp: 0,
+        skip,
+        past: 0,
+        head,
+        resume,
+        lanes: 0,
+        body: Some(body),
+        structure: 0,
+        choose: Some(30),
+        origin: model.origin,
+        direction: model.direction,
+        extent: model.extent,
+        tmin: None,
+        mask: 0xff,
+        outs: &[Out::HitT(15), Out::Hit(17, ONE), Out::Always(42, ZERO)],
+    };
+    w.push(sopp(S_BRANCH, skip, body));
+    w.push(sop2(S_AND, EXEC_LO, EXEC_LO, model.lanes));
+    w.push(v_mov(50, ONE)); // the title's walk
+    assert_eq!(4 * w.len(), resume);
+    w.push(s_mov(EXEC_LO, 28));
+    let mut native = program(w, [v(17), v(15), v(42), v(50)]);
+    native.vgprs = 80;
+    let trace = Trace {
+        walks: Box::leak(Box::new([walk])),
+        per_wave: true,
+        ..CHECKERBOARD
+    };
+    apply(&trace, &mut native);
+    let lane = |walks, dz| Lane {
+        walks,
+        origin: [-0.5, -0.5, 0.0],
+        dz,
+        extent: 100.0,
+    };
+    let lanes = [lane(true, 1.0), lane(false, 1.0), lane(true, -1.0)];
+    let (a, b) = (0x00ab_cd01, 0x00ab_cd02);
+    let scene = |z| Some(triangles(&[([1000.0, 0.0, 0.0], 0xff, 0), ([0.0, 0.0, z], 0x01, 0)], 1));
+    let f = f32::to_bits;
+    for (picked, selector, hit, miss) in [
+        (a, 1, [1, f(5.0), 0, 0], [7, f(100.0), 0, 0]),
+        (b, 1, [1, f(8.0), 0, 0], [7, f(100.0), 0, 0]),
+        (a, 0, [7, f(100.0), 7, 1], [7, f(100.0), 7, 1]),
+    ] {
+        let words = [
+            (RootType::Constants, 0, picked),
+            (RootType::Other(USER_GLASS_NATIVE), 0, selector),
+            (RootType::Other(USER_SHADOW_BASE_FIRST), 0, a),
+            (RootType::Other(USER_SHADOW_BASE_SECOND), 0, b),
+        ];
+        let got = run_on_card(&host, &native, [scene(0.0), scene(3.0)], &lanes, &words);
+        assert_eq!(got[0], hit, "picked {picked:#x}, selector {selector}, hit lane: got {:x?}", got[0]);
+        assert_eq!(got[1], [7, f(100.0), 7, 0], "outside the walk: got {:x?}", got[1]);
+        assert_eq!(got[2], miss, "picked {picked:#x}, selector {selector}, miss lane: got {:x?}", got[2]);
+    }
+}

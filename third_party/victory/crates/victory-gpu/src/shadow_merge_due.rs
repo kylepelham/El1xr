@@ -96,9 +96,16 @@ impl Shadow {
         if watched != 1 {
             return true;
         }
-        let copied = self.copied.look();
-        !busy
-            .iter()
-            .all(|&(a, e)| crate::watch::nothing_new(a, e, base, &copied.at))
+        if super::clean_lockfree::on() {
+            let at = self.copied.atomic_at();
+            !busy
+                .iter()
+                .all(|&(a, e)| crate::watch::nothing_new_atomic(a, e, base, at))
+        } else {
+            let copied = self.copied.look();
+            !busy
+                .iter()
+                .all(|&(a, e)| crate::watch::nothing_new(a, e, base, &copied.at))
+        }
     }
 }

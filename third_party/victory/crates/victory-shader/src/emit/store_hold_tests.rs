@@ -83,21 +83,30 @@ fn off_by_default() {
 /// 64 threads in x; each stores its thread number's bits in all four channels of texel (0, 0)
 /// of the 2D UAV at table slot 0 (`image_store v[4:7], v[2:3], s[4:11] dmask:0xf`).
 fn program() -> NativeProgram {
-    let words = [
+    program_with(&[
+        0x7E08_0300, // v_mov_b32 v4, v0
+        0x7E0A_0300, // v_mov_b32 v5, v0
+        0x7E0C_0300, // v_mov_b32 v6, v0
+        0x7E0E_0300, // v_mov_b32 v7, v0
+    ])
+}
+
+/// [`program`] with `values` setting v[4:7] before the store.
+fn program_with(values: &[u32]) -> NativeProgram {
+    let mut words = vec![
         0xBE82_0300, // s_mov_b32 s2, s0
         0xBE83_0380, // s_mov_b32 s3, 0
         0xF40C_0101,
         0xFA00_0000, // s_load_dwordx8 s[4:11], s[2:3], null
         0x7E04_0280, // v_mov_b32 v2, 0
         0x7E06_0280, // v_mov_b32 v3, 0
-        0x7E08_0300, // v_mov_b32 v4, v0
-        0x7E0A_0300, // v_mov_b32 v5, v0
-        0x7E0C_0300, // v_mov_b32 v6, v0
-        0x7E0E_0300, // v_mov_b32 v7, v0
+    ];
+    words.extend_from_slice(values);
+    words.extend_from_slice(&[
         0xF020_3F08,
         0x0001_0402, // image_store v[4:7], v[2:3], s[4:11] dmask:0xf 2D unorm glc
         0xBF81_0000, // s_endpgm
-    ];
+    ]);
     NativeProgram {
         stage: HwStage::Cs,
         wave64: false,
@@ -129,7 +138,10 @@ fn program() -> NativeProgram {
 }
 
 fn lowered(hold: Option<Hold>) -> Lowered {
-    let native = program();
+    lowered_from(program(), hold)
+}
+
+fn lowered_from(native: NativeProgram, hold: Option<Hold>) -> Lowered {
     let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
     let st = structure::structure(&p).unwrap();
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
@@ -173,4 +185,32 @@ fn a_compute_image_store_is_held_when_listed() {
     assert_eq!(here(), None, "the hold ends with the translation");
     validate(&clamp);
     validate(&keep);
+}
+
+/// `VICTORY_SCRUB_KEEP_INT=1`: a store of integer bits (`v0 << 18`, as packed R9G9B9E5
+/// and bit masks are built) skips the NaN scrub, which would zero a word whose bits 23..30
+/// are all set; a store of a plain register value keeps its scrub.
+#[test]
+fn integer_bits_skip_the_nan_scrub_only_with_the_switch() {
+    use crate::emit::lower::halves::TEST_SCRUB_KEEP_INT;
+    let shifted = || {
+        program_with(&[
+            0x3408_0092, // v_lshlrev_b32 v4, 18, v0
+            0x7E0A_0304, // v_mov_b32 v5, v4
+            0x7E0C_0304, // v_mov_b32 v6, v4
+            0x7E0E_0304, // v_mov_b32 v7, v4
+        ])
+    };
+    let run = |keep: bool, native: NativeProgram| {
+        let before = TEST_SCRUB_KEEP_INT.replace(Some(keep));
+        let l = lowered_from(native, None);
+        TEST_SCRUB_KEEP_INT.set(before);
+        l
+    };
+    let off = run(false, shifted());
+    let on = run(true, shifted());
+    assert_ne!(off.dxil, on.dxil, "the integer store kept its scrub");
+    assert!(on.dxil.len() < off.dxil.len(), "the scrub is left out, not added to");
+    assert_eq!(run(true, program()).dxil, run(false, program()).dxil, "a plain value is scrubbed as before");
+    validate(&on);
 }
