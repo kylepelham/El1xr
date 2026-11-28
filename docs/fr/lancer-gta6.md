@@ -1,4 +1,6 @@
 > English: [running-gta6.md](../running-gta6.md)
+>
+> Ce guide n'est plus à jour ; le guide anglais l'est. Pour installer et lancer El1xr aujourd'hui, suivez son [démarrage rapide](../running-gta6.md#quick-start-el1xr-november-2026).
 
 # Lancer GTA VI (build Xbox Series 1.0.2.1) avec El1xr
 
