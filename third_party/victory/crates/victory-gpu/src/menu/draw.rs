@@ -875,7 +875,7 @@ mod tests {
         }
         // Check every filter bar label fits its rect at this size.
         let mut fm = Menu { filter_on: true, ..Menu::default() };
-        let fl = super::super::layout::layout(w, h, &mut fm, &tabs(&model, true), 6, &|_| false, true);
+        let fl = super::super::layout::layout(w, h, &mut fm, &tabs(model, true), 6, &|_| false, true);
         let f = fl.filter.expect("filter bar");
         for (what, font, label, rect) in [
             ("changed", CAPS, "CHANGED (999)", f.changed),
