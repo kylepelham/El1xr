@@ -10,6 +10,14 @@ running). A set's median beyond the floor in its good direction counts as better
 
 Live arms are judged B against A with their own floor: the same-set spread across their segments.
 These are suggestions; the operator still looks at the PNGs and the logs.
+
+Window pairs (#273 noise census, ready.md round 6e): when runs carry the window figures (`tools/dev_window.py`,
+`fw_fps` over world entry +20..80 s), each run of a set is paired with the nearest run of the baseline in the order
+(ABBA: on1-off2, on4-off3), and the set's verdict is the pairs' fw fps difference: KEEP / DROP when every pair
+agrees in sign and the mean is at least FW_MIN_DIFF, INCONCLUSIVE otherwise (one pair, pairs disagree, or under
+FW_MIN_DIFF). The steady p99 difference is printed beside it. Runs whose `machine load:` lines show other programs
+over NOISY_OTHERS_CORES cores, or a CPU clock more than NOISY_CLOCK_DROP under the plan's median, are `noisy` and
+left out. The median rule's verdict is kept in the row as `median rule`.
 """
 
 from __future__ import annotations
@@ -29,6 +37,94 @@ DEFAULT_FLOOR = {"fps": 4.0, "prep_ms": 8.0, "steady_p99_ms": 25.0, "world_over2
 MIN_FLOOR = {"fps": 0.5, "prep_ms": 1.0, "steady_p99_ms": 5.0, "world_over250": 3.0, "boot_s": 3.0, "stream_s": 5.0}
 LIVE_DEFAULT_FLOOR = {"fps": 2.0, "prep_ms": 4.0, "p50_ms": 4.0, "p99_ms": 15.0, "over100_min": 3.0, "over250_min": 1.0}
 LIVE_MIN_FLOOR = {"fps": 0.3, "prep_ms": 0.5, "p50_ms": 0.5, "p99_ms": 3.0, "over100_min": 0.5, "over250_min": 0.2}
+FW_MIN_DIFF = 2.0
+NOISY_OTHERS_CORES = 1.0
+NOISY_CLOCK_DROP = 0.10
+GPU_COST = "VICTORY_GPU_COST"
+
+
+def gpu_cost_warning(sets: dict[str, dict[str, str]], order: list[str]) -> list[str]:
+    """Loud lines when some arm of the plan runs `VICTORY_GPU_COST` and another does not (it costs about 2 ms a
+    frame on the submitting thread: 18.8-20.4 fps against 24.5 in the census); none otherwise."""
+    arms = [n for n in dict.fromkeys(order) if n in sets]
+    on = [n for n in arms if sets[n].get(GPU_COST, "0") not in ("0", "")]
+    off = [n for n in arms if n not in on]
+    if not on or not off:
+        return []
+    bar = "!" * 100
+    return [bar, f"!!! WARNING: {GPU_COST} differs between arms: on in {', '.join(on)}; off in {', '.join(off)}.",
+            "!!! It costs ~2 ms/frame of preparing (census: 18.8-20.4 fps with it, 24.5 without): fps verdicts",
+            "!!! between these arms measure the diagnostic, not the switch. Use the same diagnostics in every arm.",
+            bar]
+
+
+def _f(stats: dict[str, object], key: str, default: float = -1.0) -> float:
+    try:
+        return float(stats.get(key, default))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+
+
+def noisy_runs(done: dict[int, dict[str, object]]) -> dict[int, str]:
+    """Steps whose run was noisy by its `machine load:` lines, with the reason."""
+    recs = {s: r for s, r in done.items() if r.get("kind", "set") == "set" and r.get("ok")}
+    clocks = [c for r in recs.values() if (c := _f(r["stats"], "load_clock_pct")) >= 0]
+    median = statistics.median(clocks) if clocks else None
+    out = {}
+    for step, rec in recs.items():
+        why = []
+        others = _f(rec["stats"], "load_others_cores")
+        if others > NOISY_OTHERS_CORES:
+            why.append(f"other programs {others:.2f} cores (over {NOISY_OTHERS_CORES:.1f})")
+        clock = _f(rec["stats"], "load_clock_pct")
+        if median and clock >= 0 and clock < median * (1 - NOISY_CLOCK_DROP):
+            why.append(f"CPU clock {clock:.0f}% under the plan median {median:.0f}% by over {NOISY_CLOCK_DROP:.0%}")
+        if why:
+            out[step] = "; ".join(why)
+    return out
+
+
+def window_pairs(done: dict[int, dict[str, object]], name: str, baseline: str, skip: set[int]) -> list[tuple[int, int]]:
+    """(set step, baseline step) pairs: each passed run of the set with the nearest unpaired baseline run."""
+
+    def usable(step: int, which: str) -> bool:
+        rec = done[step]
+        return rec["set"] == which and bool(rec.get("ok")) and step not in skip and bool(rec["stats"].get("fw_window"))
+
+    mine = [s for s in sorted(done) if usable(s, name)]
+    base = [s for s in sorted(done) if usable(s, baseline)]
+    out: list[tuple[int, int]] = []
+    for s in mine:
+        free = [b for b in base if b not in {p[1] for p in out}]
+        if not free:
+            break
+        out.append((s, min(free, key=lambda b: (abs(b - s), b))))
+    return out
+
+
+def window_verdict(
+    done: dict[int, dict[str, object]], pairs: list[tuple[int, int]]
+) -> tuple[str, list[str], dict[str, float]]:
+    """KEEP / DROP / INCONCLUSIVE from the pairs' fw fps differences, the reasons, and the figures."""
+    fig = lambda step, key: _f(done[step]["stats"], key, 0.0)
+    d_fps = [fig(s, "fw_fps") - fig(b, "fw_fps") for s, b in pairs]
+    d_p99 = [fig(s, "steady_p99_ms") - fig(b, "steady_p99_ms") for s, b in pairs
+             if fig(s, "steady_p99_ms") > 0 and fig(b, "steady_p99_ms") > 0]
+    mean = statistics.fmean(d_fps)
+    spread = max(d_fps) - min(d_fps)
+    figures = {"fw_fps": mean, "fw_fps_spread": spread}
+    text = (f"fw_fps {mean:+.1f} (spread {spread:.1f} over {len(pairs)} pair{'s' if len(pairs) != 1 else ''}: "
+            + " ".join(f"{s:02d}-{b:02d} {d:+.1f}" for (s, b), d in zip(pairs, d_fps)) + ")")
+    if d_p99:
+        figures["steady_p99_ms"] = statistics.fmean(d_p99)
+        text += f"; steady_p99 {figures['steady_p99_ms']:+.1f} ms"
+    if len(pairs) < 2:
+        return "INCONCLUSIVE", [text, "1 pair (ABBA needs 2)"], figures
+    if not (all(d > 0 for d in d_fps) or all(d < 0 for d in d_fps)):
+        return "INCONCLUSIVE", [text, "pairs disagree"], figures
+    if abs(mean) < FW_MIN_DIFF:
+        return "INCONCLUSIVE", [text, f"under {FW_MIN_DIFF:.0f} fps"], figures
+    return ("KEEP" if mean > 0 else "DROP"), [text], figures
 
 
 def floors(done: dict[int, dict[str, object]]) -> tuple[dict[str, float], list[str]]:
@@ -81,9 +177,11 @@ def judge(deltas: dict[str, float], floor: dict[str, float], metrics) -> tuple[s
 
 
 def set_verdicts(
-    sets: dict[str, dict[str, str]], baseline: str, done: dict[int, dict[str, object]], flagged: dict[str, list[str]]
+    sets: dict[str, dict[str, str]], baseline: str, done: dict[int, dict[str, object]], flagged: dict[str, list[str]],
+    noisy: dict[int, str] | None = None,
 ) -> tuple[list[dict[str, object]], dict[str, float], list[str]]:
     floor, sources = floors(done)
+    noisy = noisy or {}
     by_set: dict[str, list[dict[str, object]]] = {}
     for step in sorted(done):
         rec = done[step]
@@ -114,6 +212,14 @@ def set_verdicts(
             row["verdict"], row["why"] = judge(deltas, floor, METRICS)
             if len(good) == 1:
                 row["why"].append("1 run")
+            pairs = window_pairs(done, name, baseline, set(noisy))
+            if pairs:
+                median_rule = f"median rule: {row['verdict']} ({'; '.join(row['why'])})"
+                row["verdict"], why, row["window"] = window_verdict(done, pairs)
+                row["why"] = [*why, median_rule]
+            left_out = [f"{s:02d} noisy: {noisy[s]}" for s in sorted(noisy) if done[s]["set"] in (name, baseline)]
+            if left_out:
+                row["why"].append("left out " + ", ".join(left_out))
         rows.append(row)
     return rows, floor, sources
 
@@ -137,10 +243,12 @@ def live_verdict(result: dict[str, object]) -> dict[str, object]:
 
 
 def verdict_lines(
-    rows: list[dict[str, object]], floor: dict[str, float], sources: list[str], plan_name: str, baseline: str
+    rows: list[dict[str, object]], floor: dict[str, float], sources: list[str], plan_name: str, baseline: str,
+    notes: list[str] | None = None,
 ) -> list[str]:
     src = f"same-set repeats of {', '.join(sources)}" if sources else "defaults (no set ran twice)"
-    lines = [f"# train {plan_name}: verdicts against {baseline} (suggestions)", "",
+    lines = [f"# train {plan_name}: verdicts against {baseline} (suggestions)", "", *(notes or []),
+             *([""] if notes else []),
              "Noise floors (" + src + "): " + ", ".join(f"{k} {v:.1f}" for k, v in floor.items()), "",
              "| set | switches | runs | verdict | why |", "|---|---|---|---|---|"]
     for row in rows:

@@ -1382,6 +1382,8 @@ pub(crate) mod console_formats;
 mod format_table_tests;
 #[cfg(windows)]
 pub(crate) mod card_kept;
+#[cfg(windows)]
+pub(crate) mod alias_stale;
 mod first_mip_array;
 #[cfg(all(test, windows))]
 mod class_depth_tests;
@@ -1573,18 +1575,23 @@ fn target_at(
     one: impl Fn(&ResourceDesc) -> bool,
 ) -> Option<This> {
     let other = *targets.get(&(r.data() as u64))? as This;
-    let o = resource(other);
+    same_shape(&resource(other).desc, &r.desc, one).then_some(other)
+}
+
+/// Whether target description `o` can be alias copied into placed view
+/// texture description `r` as [`target_at`] takes it.
+#[cfg(windows)]
+fn same_shape(o: &ResourceDesc, r: &ResourceDesc, one: impl Fn(&ResourceDesc) -> bool) -> bool {
     const DEPTH: u32 = 0x2;
-    let same = one(&o.desc)
-        && o.desc.dimension == r.desc.dimension
-        && o.desc.width == r.desc.width
-        && o.desc.height == r.desc.height
-        && o.desc.mip_levels == r.desc.mip_levels
-        && o.desc.depth_or_array_size == r.desc.depth_or_array_size
-        && o.desc.flags & DEPTH == 0
-        && target_format(o.desc.format) == o.desc.format
-        && element(o.desc.format).is_some_and(|e| e.1 == 1 && Some(e) == element(r.desc.format));
-    same.then_some(other)
+    one(o)
+        && o.dimension == r.dimension
+        && o.width == r.width
+        && o.height == r.height
+        && o.mip_levels == r.mip_levels
+        && o.depth_or_array_size == r.depth_or_array_size
+        && o.flags & DEPTH == 0
+        && target_format(o.format) == o.format
+        && element(o.format).is_some_and(|e| e.1 == 1 && Some(e) == element(r.format))
 }
 
 /// Whether host copies are made on first use. On by default;
