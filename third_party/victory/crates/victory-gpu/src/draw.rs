@@ -3089,6 +3089,8 @@ impl State {
         if same.is_some() {
             crate::descriptor::host::slot_same::pass(slots.len(), epoch);
         }
+        // `VICTORY_HEAP_KEEP_BATCH`: what each slot's look found, applied after the makes.
+        let mut ops = crate::heap_pass::batch::Ops::new(crate::heap_pass::batch::on(), slots.len());
         let counts = crate::heap_pass_split::run(
             &slots,
             pre,
@@ -3156,14 +3158,15 @@ impl State {
                     );
                     crate::host::log_removal_context();
                 }
+                use crate::heap_pass::batch::Op;
                 let Some(record) = seen.take() else {
-                    ranges.forget(index);
+                    ops.note(Op::Forget(index), ranges);
                     return;
                 };
                 let entry = crate::descriptor::record_entry(record);
                 match look {
-                    Look::Forget => ranges.forget(index),
-                    Look::Orphan => ranges.orphan(index, record, entry),
+                    Look::Forget => ops.note(Op::Forget(index), ranges),
+                    Look::Orphan => ops.note(Op::Orphan(index, record, entry), ranges),
                     Look::Keep { copy: (copy, stride), from, to, made } => {
                         // Whether making the view just resolved the copy the
                         // slot reads: the slot then shows that copy.
@@ -3177,11 +3180,13 @@ impl State {
                             host.write_buffer_range_shadow(index, &copy, from, to - from, stride);
                         }
                         let key = std::sync::Arc::as_ptr(&copy) as usize;
-                        ranges.keep(index, key, &copy, [from, to], record, entry);
+                        let range = [from, to];
+                        ops.note(Op::Keep { slot: index, key, copy, range, record, entry }, ranges);
                     }
                 }
             },
         );
+        ops.finish(ranges);
         times.keep = keeping.elapsed().as_micros() as u64;
         if same.is_some() {
             crate::descriptor::host::slot_same::taken(counts[1]);

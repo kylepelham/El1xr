@@ -30,6 +30,9 @@ mod next_start_fix;
 pub(crate) mod mirror_known;
 /// (feedcard, #88) `VICTORY_HEAP_SLOT_SAME`: heap-buffers pass slots found as they were.
 pub(crate) mod slot_same;
+#[cfg(test)]
+#[path = "host/slot_steps_bench.rs"]
+mod slot_steps_bench;
 pub(crate) mod live_watch;
 pub(crate) mod queue_marks;
 mod recheck_tail;
