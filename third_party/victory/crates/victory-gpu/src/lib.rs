@@ -33,6 +33,8 @@ mod commit_rest;
 #[cfg(windows)]
 mod idle_rings;
 #[cfg(windows)]
+mod heap_trim;
+#[cfg(windows)]
 mod inplace_free;
 #[cfg(windows)]
 mod poolslack;
