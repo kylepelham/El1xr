@@ -21,6 +21,8 @@ mod capture;
 mod barrier_skip;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod card_share;
+mod card_skip_compare;
+mod card_sync_upload;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod cold_skip;
 pub mod console;
@@ -82,6 +84,8 @@ mod bake_spread;
 mod bind_hash;
 #[cfg(windows)]
 mod root_memo;
+#[cfg(windows)]
+mod table_cbv_fast;
 mod table_prof;
 #[cfg(windows)]
 mod bake_watch;
@@ -250,6 +254,7 @@ pub mod camera_mv;
 mod sampler;
 #[cfg(windows)]
 pub mod shader_cache;
+pub mod rt_cache;
 #[cfg(windows)]
 mod shader_pack;
 #[cfg(windows)]
@@ -268,6 +273,7 @@ mod target_reuse;
 #[cfg(windows)]
 mod skin_watch;
 #[cfg(windows)]
+mod pixel_watch;
 mod tile_args_watch;
 #[cfg(windows)]
 mod material_demand;
@@ -326,6 +332,8 @@ mod tiles;
 pub mod signature;
 #[cfg(windows)]
 mod tex_check;
+#[cfg(all(windows, test))]
+pub(crate) mod test_d3d12_debug;
 mod tex_early;
 #[cfg(windows)]
 mod texback;

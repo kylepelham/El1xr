@@ -584,3 +584,73 @@ def test_every_release_profile_is_a_cargo_profile():
         assert name == "release" or f"[profile.{name}]\ninherits = \"release\"" in cargo, name
     lto = cargo.split("[profile.release-lto]", 1)[1].split("\n[", 1)[0]
     assert 'lto = "fat"' in lto and "codegen-units = 1" in lto and "panic" not in lto
+
+
+def test_should_skip_build_always_skips_in_quiet_and_when_exe_exists(tmp_path, monkeypatch):
+    import argparse
+
+    dev = load_dev()
+    monkeypatch.setenv("CARGO_TARGET_DIR", str(tmp_path / "target"))
+
+    # Missing exe: loud defaults to building, quiet ALWAYS skips build (prevents cargo deadlock).
+    assert not dev.should_skip_build(argparse.Namespace(quiet=False, build=None), diag=False)
+    assert dev.should_skip_build(argparse.Namespace(quiet=True, build=None), diag=False)
+    assert dev.should_skip_build(argparse.Namespace(quiet=False, build=False), diag=False)
+    with pytest.raises(ValueError, match="cannot be combined with --quiet"):
+        dev.should_skip_build(argparse.Namespace(quiet=True, build=True), diag=False)
+
+    # Built exe present: skips build by default, --build forces cargo when loud.
+    (tmp_path / "target" / "release").mkdir(parents=True)
+    (tmp_path / "target" / "release" / "victory.exe").write_bytes(b"exe")
+    assert dev.should_skip_build(argparse.Namespace(quiet=False, build=None), diag=False)
+    assert not dev.should_skip_build(argparse.Namespace(quiet=False, build=True), diag=False)
+    assert not dev.should_skip_build(argparse.Namespace(quiet=False, build=None), diag=True)
+
+    (tmp_path / "target" / "diag").mkdir(parents=True)
+    (tmp_path / "target" / "diag" / "victory.exe").write_bytes(b"exe")
+    assert dev.should_skip_build(argparse.Namespace(quiet=False, build=None), diag=True)
+
+    cmd_skip = dev.build_launcher_command(game_dir=Path("G:/jeu"), diag=False, overrides={}, skip_build=True)[-1]
+    cmd_build = dev.build_launcher_command(game_dir=Path("G:/jeu"), diag=False, overrides={}, skip_build=False)[-1]
+    assert "-SkipBuild" in cmd_skip and "-SkipBuild" not in cmd_build
+
+
+def test_quiet_train_passes_skip_build_to_launcher_command(tmp_path, monkeypatch):
+    import contextlib
+
+    dev = load_dev()
+    monkeypatch.setattr(dev, "DEV_DIR", tmp_path / "dev")
+    monkeypatch.setenv("CARGO_TARGET_DIR", str(tmp_path / "empty_target"))
+    game = tmp_path / "game"
+    game.mkdir()
+    captured_kw = []
+
+    def fake_cmd(**kw):
+        captured_kw.append(kw)
+        return ["victory"]
+
+    no_game(dev, monkeypatch)
+    monkeypatch.setattr(dev, "_quiet", lambda args, what: contextlib.nullcontext())
+    monkeypatch.setattr(dev, "acquire_gpu_lock", lambda tag, timeout_s=0.0: contextlib.nullcontext())
+    monkeypatch.setattr(dev, "run_timed_victory", lambda cmd, log_path, seconds, monitor=None: (log_path.write_text("", encoding="utf-8"), dev.RunEnd(True, 0))[1])
+    monkeypatch.setattr(dev, "resolve_game_dir", lambda explicit: game)
+    monkeypatch.setattr(dev, "build_launcher_command", fake_cmd)
+    monkeypatch.setattr(dev, "resolve_save_dir", lambda *a, **kw: tmp_path)
+    monkeypatch.setattr(dev, "isolated_save_data_dir", lambda save, what: contextlib.nullcontext(tmp_path))
+    monkeypatch.setattr(dev.dev_driver, "resets_since_boot", lambda: 0)
+    dev.main(["train", "--plan", str(plan_file(tmp_path))])
+    assert len(captured_kw) == 1 and captured_kw[0]["skip_build"] is True
+
+
+def test_prewarm_skips_build_when_victory_exe_already_exists(tmp_path, monkeypatch):
+    dev = load_dev()
+    monkeypatch.setenv("CARGO_TARGET_DIR", str(tmp_path / "target"))
+    (tmp_path / "target" / "release").mkdir(parents=True)
+    (tmp_path / "target" / "release" / "victory.exe").write_bytes(b"exe")
+    cmds = []
+    monkeypatch.setattr(
+        dev, "run_logged_steps",
+        lambda steps, log: (cmds.append(steps[0][1][-1]), (True, {"prewarm": "warm 10 translated, 0 refused; 0 compute pipelines, 0 refused; 1 s\nwarm cache 10 from the cache, 0 translated now\n"}))[1],
+    )
+    ok, _ = dev.run_prewarm(tmp_path, {}, True, False, 0, tmp_path / "prewarm.log")
+    assert ok and "-SkipBuild" in cmds[0]

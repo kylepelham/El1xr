@@ -25,7 +25,7 @@ const PAGE_WRITECOMBINE: u32 = 0x400;
 pub(crate) const DEFAULT_KEEP_BYTES: usize = 1 << 20;
 
 /// A reservation of `XMemVirtualAlloc`, as the title asked for it.
-struct Reservation {
+pub(crate) struct Reservation {
     len: usize,
     protect: u32,
 }
@@ -137,6 +137,27 @@ fn should_skip_in(
         return false;
     }
     all_wc_in(reservations, &[declared])
+}
+
+/// Runs `f` with the write-combining reservation map locked once.
+pub(crate) fn with_reservations<R>(f: impl FnOnce(&BTreeMap<usize, Reservation>) -> R) -> R {
+    let reservations = RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner());
+    f(&reservations)
+}
+
+/// Whether `declared` lies wholly inside a single write-combining reservation.
+pub(crate) fn is_wc(reservations: &BTreeMap<usize, Reservation>, declared: (usize, usize)) -> bool {
+    all_wc_in(reservations, &[declared])
+}
+
+#[cfg(test)]
+pub(crate) fn insert_for_test(
+    reservations: &mut BTreeMap<usize, Reservation>,
+    at: usize,
+    len: usize,
+    protect: u32,
+) {
+    insert_reservation(reservations, at, len, protect);
 }
 
 /// Whether a flagged card-copy piece of `bytes` belonging to declared title
