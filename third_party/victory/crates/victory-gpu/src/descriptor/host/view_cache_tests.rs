@@ -170,6 +170,10 @@ impl TitleBuffer {
 
     /// A raw shader view of all of it, placed in memory (no resource
     /// object), and a record naming it.
+    pub(crate) fn address(&self) -> u64 {
+        self.base as u64
+    }
+
     pub(crate) fn view(&self) -> (View, [u32; 3]) {
         let len = TITLE_LEN as u64;
         let address = self.base as u64;

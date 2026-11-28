@@ -223,6 +223,14 @@ pub(crate) fn copied(aligned: bool) {
     STATS[if aligned { 2 } else { 3 }].fetch_add(1, Relaxed);
 }
 
+/// Batched version of [`copied`] for `aligned = true` (one atomic add per table).
+#[inline]
+pub(crate) fn copied_many(n: u64) {
+    if n > 0 {
+        STATS[2].fetch_add(n, Relaxed);
+    }
+}
+
 /// A title slot's constant buffer view was made as a raw view.
 pub(crate) fn twinned() {
     STATS[4].fetch_add(1, Relaxed);
