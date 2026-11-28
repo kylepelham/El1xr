@@ -155,6 +155,22 @@ def test_registry_live_settings_are_accepted():
     assert "awake_live" in plan.live
 
 
+def test_resolution_rows_are_live_with_live_resolution_in_both_sets():
+    text = LIVE_PLAN.split("[live.awake_live]")[0] + (
+        '[sets.q]\nVICTORY_LIVE_RESOLUTION = 1\nVICTORY_UPSCALE_QUALITY = "quality"\n'
+        '[sets.p]\nVICTORY_LIVE_RESOLUTION = 1\nVICTORY_UPSCALE_QUALITY = "performance"\n'
+        '[live.qp]\na = "q"\nb = "p"\n'
+    )
+    kinds = {"VICTORY_UPSCALE_QUALITY": "Restart", "VICTORY_LIVE_RESOLUTION": "Restart"}
+    plan = dev_train.parse_plan("p", __import__("tomllib").loads(text.replace('order = [', 'order = ["qp", ', 1)), kinds)
+    assert plan.live["qp"].keys == {"VICTORY_UPSCALE_QUALITY": ("quality", "performance")}
+    off = text.replace("VICTORY_LIVE_RESOLUTION = 1", "VICTORY_LIVE_RESOLUTION = 0")
+    with pytest.raises(dev_train.PlanError, match="VICTORY_UPSCALE_QUALITY is Restart, not Live"):
+        dev_train.parse_plan("p", __import__("tomllib").loads(off.replace('order = [', 'order = ["qp", ', 1)), kinds)
+    assert dev_live.kind_of(kinds, "VICTORY_UPSCALE_QUALITY", {"VICTORY_LIVE_RESOLUTION": "1"}) == "Live"
+    assert dev_live.kind_of(kinds, "VICTORY_UPSCALE_QUALITY") == "Restart"
+
+
 def arm_of(**kw):
     plan = dev_train.parse_plan("p", __import__("tomllib").loads(LIVE_PLAN))
     arm = plan.live["awake_live"]

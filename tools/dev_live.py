@@ -110,6 +110,18 @@ def _short(name: str) -> str:
     return name.removeprefix("VICTORY_")
 
 
+# `VICTORY_LIVE_RESOLUTION=1` makes these Live in the registry (settings::apply_of) though the table says Restart.
+LIVE_RESOLUTION_ROWS = frozenset({"VICTORY_RESOLUTION", "VICTORY_UPSCALE", "VICTORY_UPSCALE_QUALITY"})
+
+
+def kind_of(kinds: dict[str, str], key: str, *values: dict[str, str]) -> str | None:
+    """`key`'s apply kind for a launch with each of `values`: Live for the resolution rows when every one has
+    `VICTORY_LIVE_RESOLUTION=1`, else the registry's."""
+    if key in LIVE_RESOLUTION_ROWS and values and all(v.get("VICTORY_LIVE_RESOLUTION", "").strip() == "1" for v in values):
+        return "Live"
+    return kinds.get(key)
+
+
 def parse_live(raw: object, sets: dict[str, dict[str, str]], kinds: dict[str, str] | None) -> dict[str, LiveArm]:
     """The plan's `[live.<name>]` arms. `kinds` (the registry's apply kind per setting, None without a registry)
     refuses scheduling a setting that is not Live."""
@@ -136,7 +148,7 @@ def parse_live(raw: object, sets: dict[str, dict[str, str]], kinds: dict[str, st
                 continue
             if key not in va or key not in vb:
                 raise LiveError(f"{where}: {key} differs but only one set gives it; give it in both (e.g. its default)")
-            if kinds is not None and kinds.get(key) != "Live":
+            if kinds is not None and kind_of(kinds, key, va, vb) != "Live":
                 kind = kinds.get(key, "not in the settings registry")
                 raise LiveError(f"{where}: {key} is {kind}, not Live: it needs its own boot (a set arm)")
             keys[key] = (va[key], vb[key])
