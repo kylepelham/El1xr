@@ -206,6 +206,8 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_STREAM_AHEAD", "Prepares a streamed texture as soon as its data arrives from disk."),
     ("VICTORY_SWEEP_ASIDE", "Runs the periodic cleanup sweep on its own thread."),
     ("VICTORY_SWEEP_FAST", "Rescues up to 2048 orphaned textures per sweep step and resumes mid-chunk."),
+    ("VICTORY_TABLE_CBV_FAST", "Caches table CBVs per list on staging slabs and skips empty shadow finds."),
+    ("VICTORY_TABLE_FAST_ALLOC", "Uses pre-made null copies, chunked dynamic slots and fast table hashing."),
     ("VICTORY_TABLE_NULL_ONCE", "Leaves a texture slot empty while loading only the first time it is met."),
     ("VICTORY_TABLE_PROF", "Logs a split of descriptor table time each second."),
     ("VICTORY_TABLE_VIEWS_ONCE", "A table looks up all its slots' views under one hold of the lock."),
