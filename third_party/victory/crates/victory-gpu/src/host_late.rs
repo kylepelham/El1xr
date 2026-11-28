@@ -261,6 +261,45 @@ pub(crate) fn settle_now(why: usize) {
     host.settle(&mut submitted, why);
 }
 
+/// `VICTORY_LAND_BEFORE_REMAP=1` (off): [`land_before_remap`]. Read at start.
+fn lands_before_remap() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_BEFORE_REMAP").is_some_and(|v| v == "1"))
+}
+
+/// Since the last frame-rate line: the title's page remaps that waited for flights whose
+/// shaders may write the remapped memory ([`land_before_remap`]).
+static REMAP_LANDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether a remap of `[from, to)` must wait for the flights: one is being landed, or the
+/// flights in the air may write there.
+fn remap_waits(line: &Line, from: usize, to: usize) -> bool {
+    line.settling || touches(&line.written, from, to)
+}
+
+/// Title memory `[address, address + len)` is about to show other physical pages (the
+/// title's `CopyPageMappingsBatchX`, which the console runs behind the work sent before it).
+/// With `VICTORY_LAND_BEFORE_REMAP=1`, flights in the air whose shaders may write that memory
+/// land first, so what they write goes to the pages it was written for; landed after the
+/// remap it goes to the pages mapped in their place (another resource's). From whoalin1/
+/// victory-altracing `00f81b507` (after trustno1-coder PR #631 and Steenax6/VIctory-NVID
+/// `20315a5`). From a title thread that holds none of our locks.
+pub(crate) fn land_before_remap(address: u64, len: u64) {
+    if len == 0 || !late() || !lands_before_remap() {
+        return;
+    }
+    let (from, to) = (address as usize, address.saturating_add(len) as usize);
+    if !remap_waits(&line(), from, to) {
+        return;
+    }
+    REMAP_LANDS.fetch_add(1, Ordering::Relaxed);
+    if relay() {
+        relay_wait_inner(WHY_SYNC, false, |line| !remap_waits(line, from, to));
+    } else {
+        settle_now(WHY_SYNC);
+    }
+}
+
 /// [`settle_now`] at a present, and for a fence the title blocks on.
 pub(crate) fn settle_for_present() {
     settle_now(WHY_SYNC);
@@ -299,6 +338,39 @@ unsafe fn wait_host_fence(fence: &ID3D12Fence, target: u64, event: HANDLE, conte
     let completed = unsafe { fence.GetCompletedValue() };
     if !fence_reached(completed, target) {
         fail(format_args!("{context}: fence {completed} did not reach {target}"));
+    }
+}
+
+/// A remap waits only for flights that may write what it remaps, or while a landing is in
+/// hand; the switch is off unless set.
+#[cfg(test)]
+#[test]
+fn a_remap_waits_only_for_flights_writing_its_pages() {
+    let line = |written: Vec<(usize, usize)>, settling: bool| Line {
+        line: Vec::new(),
+        written,
+        lists: 0,
+        target: 0,
+        settling,
+        poke: false,
+        landed: Vec::new(),
+        in_hand: Vec::new(),
+        pushed: 0,
+        landed_seq: 0,
+    };
+    let page = 64 << 10;
+    let flights = line(vec![(0x10_0000, 0x10_0000 + page), (0x40_0000, 0x40_0100)], false);
+    assert!(remap_waits(&flights, 0x10_0000, 0x10_0000 + 4 * page));
+    assert!(remap_waits(&flights, 0x3f_0000, 0x3f_0000 + page + 1));
+    assert!(!remap_waits(&flights, 0x10_0000 + page, 0x10_0000 + 2 * page), "the next page");
+    assert!(!remap_waits(&flights, 0x20_0000, 0x30_0000));
+    assert!(!remap_waits(&flights, 0x10_0000, 0x10_0000), "nothing remapped");
+    assert!(remap_waits(&line(Vec::new(), true), 0x20_0000, 0x30_0000), "a landing in hand");
+    assert!(!remap_waits(&line(Vec::new(), false), 0, usize::MAX));
+    if std::env::var_os("VICTORY_LAND_BEFORE_REMAP").is_none() {
+        assert!(!lands_before_remap());
+        // Off: returns at once whatever the line holds.
+        land_before_remap(0x10_0000, page as u64);
     }
 }
 
@@ -692,6 +764,13 @@ pub(super) fn late_line(frames: f64) {
         s[13],
         s[14],
     );
+    let remaps = REMAP_LANDS.swap(0, Ordering::Relaxed);
+    if lands_before_remap() {
+        tracing::info!(
+            "page remaps that waited for flights writing their pages (VICTORY_LAND_BEFORE_REMAP): {:.2} per frame",
+            remaps as f64 / frames
+        );
+    }
     {
         let w: Vec<f64> = LATE_WAITED
             .iter()

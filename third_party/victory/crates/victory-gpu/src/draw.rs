@@ -952,7 +952,7 @@ fn heap_buffer_look_own(
 ) -> (crate::heap_pass_split::Look<(std::sync::Arc<crate::shadow::Shadow>, u32)>, bool) {
     use crate::heap_pass_split::Look;
     let made = resolved.is_some();
-    let stride = crate::descriptor::host::view_stride(view).unwrap_or(0);
+    let stride = crate::descriptor::host::buffer_ranges::range_stride(view);
     let found = match resolved {
         Some(copy) => Some((copy, false)),
         None => crate::descriptor::host::buffer_copy_own(view),
@@ -1040,10 +1040,12 @@ impl Drop for BindLap {
     #[inline]
     fn drop(&mut self) {
         if let Some((part, began)) = self.0 {
-            BIND_NS[part].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            let ns = began.elapsed().as_nanos() as u64;
+            BIND_NS[part].fetch_add(ns, Ordering::Relaxed);
             if part == 0 {
                 BIND_NS[4].fetch_add(1, Ordering::Relaxed);
             }
+            crate::hitch_bind::lap(part, ns);
         }
     }
 }
@@ -2157,6 +2159,13 @@ impl State {
             // Its geometry stage would turn each triangle into a rectangle.
             once!("a rectangle pipeline drawn with another topology");
         }
+        if crate::exposure_reset_skip::on()
+            && crate::exposure_reset_skip::skips(p.stages.iter().map(|s| s.shader.hash.as_str()))
+        {
+            crate::exposure_reset_skip::skipped();
+            crate::drop_why::set("exposure reset skipped (VICTORY_EXPOSURE_RESET_SKIP, a hack)");
+            return false;
+        }
         // `VICTORY_SKIN_FILL=1`: skin's probe inputs before its first draw of a frame.
         if crate::skin_fill::on() {
             self.skin_fill(list, p);
@@ -2992,6 +3001,8 @@ impl State {
             .or_insert_with(|| PickedRanges::new(crate::heap_pass::full_pass()));
         // `VICTORY_HEAP_NET_IN_PLACE`: a look at every slot keeps what is known.
         ranges.set_net_in_place(crate::heap_pass_split::net_in_place());
+        // `VICTORY_HEAP_NET_SPREAD`: that look spread over the passes after it.
+        ranges.set_net_spread(crate::heap_pass::net_spread());
         let changed = host.buffer_changes();
         let record = |index: u32| heap.handle(index).map(crate::descriptor::record_at);
         // Always take dirty pages (including on pass 0) so `buffer_written`
@@ -3046,6 +3057,7 @@ impl State {
             ..Default::default()
         };
         let all = ranges.last_all();
+        let net = ranges.net_part();
         use crate::heap_pass_split::Look;
         // `VICTORY_HEAP_PASS_SPLIT`: the slots that show their view already are
         // looked at on helper threads first (`heap_pass_split`), and taken in
@@ -3240,7 +3252,7 @@ impl State {
         }
         drop(kept);
         times.spans = spanning.elapsed().as_micros() as u64;
-        crate::heap_pass_split::line(slots.len(), all, threads, counts, copies, times);
+        crate::heap_pass_split::line(slots.len(), all, net, threads, counts, copies, times);
         let textures_began = std::time::Instant::now();
         {
             let _hitch = crate::hitch::span(crate::hitch::Phase::HeapTextures);

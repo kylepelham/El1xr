@@ -219,8 +219,9 @@ pub fn plan(
 ) -> Option<Plan> {
     let resolution = chosen_resolution(&get);
     let quality_name = get("VICTORY_UPSCALE_QUALITY").filter(|v| !v.trim().is_empty());
-    // `VICTORY_LIVE_RESOLUTION=1`: the title starts at FidelityFX scale 1.0,
-    // its targets as large as the output; the mode's size is written live.
+    // `VICTORY_LIVE_RESOLUTION=1`: the title starts at the largest scale
+    // known to fit its memory (`live_resolution::START_QUALITY`), whatever
+    // the mode; the mode's size is written live inside those targets.
     let live = get(crate::live_resolution::SWITCH).as_deref().map(str::trim) == Some("1");
     let upscale = upscale_of(&get);
     let alone = matches!(upscale.as_str(), "stretch" | "dlss")
@@ -252,20 +253,28 @@ pub fn plan(
                 .and_then(quality)
                 .unwrap_or_else(|| quality(DEFAULT_QUALITY).unwrap());
             let (scale, render) = render_scale(target, q.scale);
-            let scale = if live { 1.0 } else { scale };
+            let (scale, render, ngx) = if live {
+                let (start, alloc) = crate::live_resolution::start_scale(target);
+                let render = render.min_each(alloc);
+                (start, render, crate::live_resolution::ngx_for(&q, render, target))
+            } else {
+                (scale, render, q.ngx)
+            };
             plan.switches.push(("VICTORY_UPSCALER", "7".into()));
             plan.switches
                 .push(("VICTORY_FFX_SCALE", format!("{scale}")));
             if upscale == "dlss" {
                 plan.switches
-                    .push(("VICTORY_DLSS_QUALITY", q.ngx.to_string()));
+                    .push(("VICTORY_DLSS_QUALITY", ngx.to_string()));
             }
             plan.render = Some(render);
         }
         _ if live => {
+            // Off live: the stretch at the whole allocation.
+            let (start, alloc) = crate::live_resolution::start_scale(target);
             plan.switches.push(("VICTORY_UPSCALER", "7".into()));
-            plan.switches.push(("VICTORY_FFX_SCALE", "1".into()));
-            plan.render = Some(target);
+            plan.switches.push(("VICTORY_FFX_SCALE", format!("{start}")));
+            plan.render = Some(alloc);
         }
         _ => {
             plan.switches.push(("VICTORY_RENDER_SCALE", "1".into()));
@@ -273,6 +282,17 @@ pub fn plan(
         }
     }
     Some(plan)
+}
+
+/// Each of two sizes' sides, the smaller.
+trait MinEach {
+    fn min_each(self, other: Self) -> Self;
+}
+
+impl MinEach for (u32, u32) {
+    fn min_each(self, other: Self) -> Self {
+        (self.0.min(other.0), self.1.min(other.1))
+    }
 }
 
 /// What [`derive_env`] did, for the log.
@@ -571,10 +591,12 @@ mod tests {
         assert!(d.lines()[0].starts_with("resolution plan: output 2560x1440 (this monitor's"), "{:?}", d.lines());
     }
 
-    /// `VICTORY_LIVE_RESOLUTION=1`: targets at the output (FidelityFX 1.0),
-    /// through FidelityFX even with the upscaler off, a plan with nothing set.
+    /// `VICTORY_LIVE_RESOLUTION=1`: the title starts at Quality's scale (the
+    /// restart path's at Quality, which fits its memory), never 1.0: the run
+    /// that started at 1.0 with a 4K output ran the title's heap out
+    /// (title+0x2219620 on a 0x1fe0000-byte 3840x2176 target, 05_lr).
     #[test]
-    fn live_starts_at_the_full_output() {
+    fn live_starts_at_the_quality_allocation() {
         let p = plan(
             env(&[
                 ("VICTORY_LIVE_RESOLUTION", "1"),
@@ -585,22 +607,36 @@ mod tests {
             || None,
         )
         .unwrap();
+        let (q, _) = render_scale((2560, 1440), quality("quality").unwrap().scale);
         assert_eq!(
             switches(&p),
             [
                 ("VICTORY_OUTPUT", "2560x1440"),
                 ("VICTORY_UPSCALER", "7"),
-                ("VICTORY_FFX_SCALE", "1"),
+                ("VICTORY_FFX_SCALE", q.to_string().as_str()),
                 ("VICTORY_DLSS_QUALITY", "0"),
             ]
         );
         assert_eq!(p.render, Some((1280, 720)), "the size written live");
+        // DLAA at the start: the allocation, in DLSS's Quality mode.
+        let p = plan(
+            env(&[
+                ("VICTORY_LIVE_RESOLUTION", "1"),
+                ("VICTORY_UPSCALE", "dlss"),
+                ("VICTORY_UPSCALE_QUALITY", "dlaa"),
+            ]),
+            || None,
+        )
+        .unwrap();
+        assert_eq!(p.render, Some((2560, 1440)));
+        assert!(switches(&p).contains(&("VICTORY_DLSS_QUALITY", "2")));
         let p = plan(env(&[("VICTORY_LIVE_RESOLUTION", "1")]), || None).unwrap();
+        let (q4k, _) = render_scale(TITLE_OUTPUT, quality("quality").unwrap().scale);
         assert_eq!(
             switches(&p),
-            [("VICTORY_UPSCALER", "7"), ("VICTORY_FFX_SCALE", "1")]
+            [("VICTORY_UPSCALER", "7"), ("VICTORY_FFX_SCALE", q4k.to_string().as_str())]
         );
-        assert_eq!(p.render, Some(TITLE_OUTPUT));
+        assert_eq!(p.render, Some((2560, 1440)));
     }
 
     /// Stretch or DLSS chosen alone plans Quality at the title's 4K only behind
