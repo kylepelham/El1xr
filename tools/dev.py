@@ -41,6 +41,7 @@ import dev_stats
 import dev_throttle
 import dev_train
 import dev_verdict
+import dev_window
 import dev_visual
 import dev_warm
 
@@ -593,6 +594,7 @@ def parse_victory_log(text: str) -> dict[str, object]:
     last_ts: datetime | None = None
     frame_lines = 0
     hang_stall_s = 0.0
+    window = dev_window.Window()
 
     for raw_line in text.splitlines():
         line = ANSI_RE.sub("", raw_line)
@@ -603,6 +605,7 @@ def parse_victory_log(text: str) -> dict[str, object]:
             if first_ts is None:
                 first_ts = line_ts
             last_ts = line_ts
+            window.feed(line_ts, line)
         stood = dev_early.stall_seconds(line)
         if stood is not None:
             hang_stall_s = max(hang_stall_s, stood)
@@ -677,6 +680,7 @@ def parse_victory_log(text: str) -> dict[str, object]:
         "hang_stall_s": hang_stall_s,
         **summarize_pacing(pacing_windows),
         **dev_stats.world_phase(timed_windows, hitches),
+        **window.stats(),
     }
 
 
@@ -981,7 +985,7 @@ def cmd_bench(args: argparse.Namespace) -> int:
     menu = menu_pngs_field(user_overrides, snap_dir)
     snapped = f" snaps={snaps}{menu} snap_dir={snap_dir}" if args.snap_every > 0 or menu else ""
     reports = reports_field(user_overrides, snap_dir)
-    print(f"{_dev_line('bench', ok, {})}{bench_fields(stats)} driver_resets={_count(resets_after)}{snapped}{reports}{died_field(stats)}")
+    print(f"{_dev_line('bench', ok, {})}{bench_fields(stats)}{dev_window.fields(stats)} driver_resets={_count(resets_after)}{snapped}{reports}{died_field(stats)}")
     _print_driver_warning(resets_before, resets_after)
     _print_hang_lines(log_path)
     if args.longrun:
@@ -1285,6 +1289,17 @@ def train_lives(plan: dev_train.Plan, done: dict[int, dict[str, object]], train_
     return out
 
 
+def window_from_logs(done: dict[int, dict[str, object]], train_dir: Path) -> None:
+    """Runs recorded before the window figures existed get them from their logs (in memory only)."""
+    for step, rec in done.items():
+        stats = rec.get("stats")
+        if not isinstance(stats, dict) or "fw_window" in stats:
+            continue
+        log = train_dir / f"{dev_train.run_id(step, str(rec['set']))}.log"
+        if log.exists():
+            stats.update(dev_window.from_text(read_log_text(log)))
+
+
 def write_verdict(
     plan: dev_train.Plan, done: dict[int, dict[str, object]], train_dir: Path
 ) -> tuple[str, list[dict[str, object]], list[str]]:
@@ -1297,10 +1312,14 @@ def write_verdict(
         if found:
             rid = dev_train.run_id(s, str(done[s]["set"]))
             flagged.setdefault(str(done[s]["set"]), []).append(f"{rid}: " + "; ".join(f.split(':')[0] for f in found))
-    rows, floor, sources = dev_verdict.set_verdicts(plan.sets, plan.baseline, done, flagged)
+    window_from_logs(done, train_dir)
+    noisy = dev_verdict.noisy_runs(done)
+    rows, floor, sources = dev_verdict.set_verdicts(plan.sets, plan.baseline, done, flagged, noisy)
     rows += [dev_verdict.live_verdict(r) for _, r in sorted(train_lives(plan, done, train_dir).items())]
     rows += dev_mlrun.verdict_rows(dev_mlrun.analyses(plan, done, train_dir, read_log_text))
-    text = "\n".join(dev_verdict.verdict_lines(rows, floor, sources, plan.name, plan.baseline)) + "\n"
+    notes = dev_verdict.gpu_cost_warning(plan.sets, plan.order)
+    notes += [f"Left out as noisy: {dev_train.run_id(s, str(done[s]['set']))}: {why}" for s, why in sorted(noisy.items())]
+    text = "\n".join(dev_verdict.verdict_lines(rows, floor, sources, plan.name, plan.baseline, notes)) + "\n"
     train_dir.mkdir(parents=True, exist_ok=True)
     (train_dir / "verdict.md").write_text(text, encoding="utf-8")
     (train_dir / "verdict.json").write_text(json.dumps({"floor": floor, "rows": rows}, indent=2), encoding="utf-8")
@@ -1427,6 +1446,8 @@ def cmd_train(args: argparse.Namespace) -> int:
         return 1
     train_dir = DEV_DIR / f"train_{plan.name}"
     done = dev_train.load_results(train_dir)
+    for warning in dev_verdict.gpu_cost_warning(plan.sets, plan.order):
+        print(warning)
     if args.list:
         print(dev_train.listing(plan, done), end="")
         print(dev_train.totals(plan, done))
@@ -1482,7 +1503,7 @@ def cmd_train(args: argparse.Namespace) -> int:
     ahead_info = record["ahead"]
     ahead_field = f"{ahead_info['set']}:{ahead_info['translated'] if ahead_info['ok'] else 'failed'}" if ahead_info else "none"
     print(
-        f"{_dev_line('train', ok, {'run': rid})} {bench_fields(stats)} driver_resets={_count(after)} "
+        f"{_dev_line('train', ok, {'run': rid})} {bench_fields(stats)}{dev_window.fields(stats)} driver_resets={_count(after)} "
         f"snaps={record['snaps']} next={nxt_id}{ttl} prewarm={record['prewarm']} ahead={ahead_field} "
         f"ended={record['ended']['how']}:{record['ended'].get('at_s', record['seconds'])}s"
         f"{' reason=' + str(record['ended']['why']) if record['ended']['how'] == 'died' else ''} log={record['log']}"
