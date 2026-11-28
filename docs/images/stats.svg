@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="900" height="250" viewBox="0 0 900 250" role="img" aria-labelledby="title desc">
-  <title id="title">El1xr performance at a glance, RTX 5090, 4K, batch 5, 28 November 2026</title>
+  <title id="title">El1xr performance at a glance, RTX 5090, 3840x2160 output, batch 5, 28 November 2026</title>
   <desc id="desc">Four tiles. Frame rate 15.5 to 17.0 fps in the diner scene, frame-weighted over a minute in two quiet runs (the goal is 30). 24.6 seconds from launch to the first world frame with the loading bundle on, was 26.7 seconds without it, back to back. 0 one-frame dark flashes of the diner background per run with TABLE_NULL_ONCE on, against 12 to 19 per run without it. 2.9 GB of GPU buffer memory after 180 seconds with CARD_BLOCK_REUSE on, against 4.5 GB without it.</desc>
   <style>
     .d{font-family:"Bahnschrift SemiBold Condensed","Bahnschrift Condensed","DIN Condensed","Roboto Condensed","Arial Narrow",Impact,sans-serif;font-weight:600}
@@ -53,5 +53,5 @@
     <text class="s up" x="686" y="180" font-size="12" font-weight="700" fill="#f6eefe">GPU buffer memory</text>
     <text class="s" x="686" y="203" font-size="13" fill="#a99bc6">after 180 s; was 4.5 GB</text>
   </g>
-  <text class="s" x="864" y="78" font-size="13" text-anchor="end" fill="#a99bc6">RTX 5090, 4K, batch 5 runs</text>
+  <text class="s" x="864" y="78" font-size="13" text-anchor="end" fill="#a99bc6">RTX 5090, 3840x2160 output, batch 5 runs</text>
 </svg>

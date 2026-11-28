@@ -1,6 +1,6 @@
 <div align="center">
 
-![El1xr: Grand Theft Auto VI for Xbox Series, running on a Windows PC. About 16 fps in the diner scene at 3840x2160 on an RTX 5090 (frame-weighted, two runs), 1 refused pipeline, 24.6 s from launch to the world, playable as of 28 November 2026](docs/images/hero.svg)
+![El1xr: Grand Theft Auto VI for Xbox Series, running on a Windows PC. About 16 fps in the diner scene at 3840x2160 output (rendered at 2560x1440 by the game's own upscaler) on an RTX 5090 (frame-weighted, two runs), 1 refused pipeline, 24.6 s from launch to the world, playable as of 28 November 2026](docs/images/hero.svg)
 
 **English** · [Français](docs/i18n/README.fr.md) · [Español](docs/i18n/README.es.md) · [Deutsch](docs/i18n/README.de.md) · [Italiano](docs/i18n/README.it.md) · [Português](docs/i18n/README.pt-BR.md) · [日本語](docs/i18n/README.ja.md) · [中文](docs/i18n/README.zh-CN.md) · [Русский](docs/i18n/README.ru.md)
 
@@ -11,7 +11,7 @@ El1xr runs the Xbox Series version of Grand Theft Auto VI (build 1.0.2.1) on a W
 ## Status
 
 > [!NOTE]
-> **As of 28 November 2026, GTA VI (Xbox Series, build 1.0.2.1) boots, reaches the menus and is playable in the open world on Windows.** In the latest quiet pair of test runs (batch 5, RTX 5090, 3840x2160 output) the diner scene runs at about 16 fps: 15.5 and 17.0 fps, frame-weighted over the minute from 20 to 80 s after the world appears. That is about half of the next goal, a steady 30 fps. After that come no hitches and no visual faults. Earlier figures of 21.6-26.0 fps came from an older measure that reads higher (see Performance).
+> **As of 28 November 2026, GTA VI (Xbox Series, build 1.0.2.1) boots, reaches the menus and is playable in the open world on Windows.** In the latest quiet pair of test runs (batch 5, RTX 5090, 3840x2160 output, rendered at 2560x1440 by the game's own upscaler) the diner scene runs at about 16 fps: 15.5 and 17.0 fps, frame-weighted over the minute from 20 to 80 s after the world appears. That is about half of the next goal, a steady 30 fps. After that come no hitches and no visual faults. Earlier figures of 21.6-26.0 fps came from an older measure that reads higher (see Performance).
 
 ![Milestones: boots, main menu and in-game by 24 November 2026; playable on 27 November 2026, now about 16 fps in the diner scene; 30 fps next; stable in progress](docs/images/milestones.svg)
 
@@ -21,16 +21,16 @@ El1xr runs the Xbox Series version of Grand Theft Auto VI (build 1.0.2.1) on a W
 | First frame | Done | The startup animation and legal screens render without flicker. | by 24 Nov 2026 |
 | Main menu | Done | Profile screen, first-run settings, legal screens, loading screen and pause menu all work. Menus run at 30 fps (RTX 4070 SUPER). | by 24 Nov 2026 |
 | In-game | Done | The game reaches the open world and the character moves under player control. A 13-minute session in the prison ran at about 4 fps (RTX 4070 SUPER). | by 24 Nov 2026 |
-| Playable | Done, below target speed | The game plays at about 16 fps in the diner scene at 3840x2160 (RTX 5090; two quiet batch 5 runs, frame-weighted). An older measure that reads higher gave 21.6-26.0 fps in runs of 110 to 460 seconds. | 28 Nov 2026 |
+| Playable | Done, below target speed | The game plays at about 16 fps in the diner scene at 3840x2160 output, rendered at 2560x1440 by the game's own upscaler (RTX 5090; two quiet batch 5 runs, frame-weighted). An older measure that reads higher gave 21.6-26.0 fps in runs of 110 to 460 seconds. | 28 Nov 2026 |
 | Story progress | First two missions completed | A contributor completed the first two missions in a 45-minute session at about 2 fps (RTX 4070 SUPER; reported, not measured from logs). All cutscenes play in full. On Linux (Proton, RX 9070 XT), a 23-minute run got past the prologue into chapter 1. | 25 Nov 2026 |
-| 30 fps | Not yet | About 16 fps, or about 62 ms a frame, against the 33.3 ms target (RTX 5090, 3840x2160, diner scene). | 28 Nov 2026 |
+| 30 fps | Not yet | About 16 fps, or about 62 ms a frame, against the 33.3 ms target (RTX 5090, 3840x2160 output rendered at 2560x1440, diner scene). | 28 Nov 2026 |
 | Stable | In progress | With the default settings, batch 5's test runs had no GPU driver reset and no device loss. The 8-9 s stall when entering the world, seen in 5 of 5 runs early in batch 5, did not come back in the 47 launches checked after raw indirect records began to be checked. The game can still crash when Windows runs out of memory commit, and visual faults still vary from run to run (see Known issues). | 28 Nov 2026 |
 
 ## Performance
 
 ![At a glance: about 16 fps in the diner scene (15.5-17.0, frame-weighted, two runs), 24.6 s from launch to the first world frame (was 26.7 s), 0 one-frame dark flashes in the diner (was 12-19 per run), 2.9 GB of GPU buffer memory after 180 s (was 4.5 GB)](docs/images/stats.svg)
 
-| Measure (RTX 5090, 4K) | Now | Goal |
+| Measure (RTX 5090, 3840x2160 output rendered at 2560x1440) | Now | Goal |
 |---|---|---|
 | Frame rate, diner scene, 20-80 s after the world appears (frame-weighted, two runs) | **15.5-17.0 fps** | 30+ fps |
 | 99th-percentile frame in that minute (median of 5-second windows) | 174-190 ms | |
@@ -47,7 +47,7 @@ The first two rows come from the latest quiet base pair of batch 5 (Part AC, run
 
 ![Where a frame goes: game passes 22.8 ms, El1xr GPU work 7.0 ms, untimed 3.8 ms, GPU idle 6.2 ms, against the 33.3 ms line for 30 fps](docs/images/frame-budget.svg)
 
-The last GPU timing profile, taken before batch 3, put a settled frame at about 40 ms, of which the game's own rendering passes need 22.8 ms. Batch 5 showed that the frame is now limited by the CPU work that prepares and sends it, not by the GPU: with DLSS rendering at two thirds of 4K, the real frame rate stayed at 21.8-22.0 fps, the same as at native 4K (20.1-22.2 fps). Most of batch 5's kept changes therefore cut CPU time per frame. These frame rates use the older measure, which reads higher.
+The last GPU timing profile, taken before batch 3, put a settled frame at about 40 ms, of which the game's own rendering passes need 22.8 ms. In batch 5, DLSS upscaling a 2561x1440 render to 3840x2160 ran at 21.8-22.0 fps, the same as the game's own upscaler, which renders 2560x1440 (20.1-22.2 fps). Both render about the same number of pixels, so this comparison does not show whether the CPU or the GPU limits the frame, and rendering the full 3840x2160 does not run today (see Known issues). Most of batch 5's kept changes cut CPU time per frame. These frame rates use the older measure, which reads higher.
 
 ![Batch 5: with the loading bundle, launch to the first world frame went from 26.2-26.7 s to 23.1-24.6 s; with TABLE_NULL_ONCE, one-frame dark flashes in the diner went from 12-19 per run to 0; with HEAP_WARM, the first world frame took 614-702 ms instead of 781-1048 ms](docs/images/load-times.svg)
 
@@ -72,7 +72,26 @@ In the last parts of batch 5 (28 November) these changes were kept as well and a
 - **Less memory** (`VICTORY_HEAP_POOL_TRIM=1`, `VICTORY_DROP_DXIL_AHEAD=1`, `VICTORY_TRIM_IDLE_RINGS=1`), each turned on in turn in one diner launch: empty heap pool blocks are given back (832 MB released, process memory 0.72 GB lower), translated shader code is dropped from memory after translate-ahead too (585 MB to 0), and idle upload and staging rings are trimmed (process memory 0.99 GB lower). No new slow frames.
 - **Also on, with no measured effect on frame rate:** the streaming set (`VICTORY_SWEEP_FAST=1`, `VICTORY_PLACED_FIRST_MIP_ARRAY=1`, `VICTORY_POOL_FENCE_REST=1`), faster descriptor tables (`VICTORY_TABLE_FAST_ALLOC=1`, `VICTORY_TABLE_CBV_FAST=1`), indirect draw budgets in the card's memory (`VICTORY_BUDGET_ON_CARD=1`), mesh pipelines made from programs translated together (`VICTORY_MESH_LINK=1`), wave shaders translated under a lock (`VICTORY_WIDE_LOCK=1`), clean checks without a lock (`VICTORY_CLEAN_LOCKFREE=1`) and fixed-size detiling copies (`VICTORY_DETILE_FIXED_RUNS=1`).
 
-Upscaling at 4K no longer crashes: three upscaling launches ran with no divide by zero (0xc0000094). DLSS upscaling looks sharp but adds no frame rate, because the frame waits on the CPU. DLSS frame generation (`-FrameGen`, or Frame generation = dlss in the F9 menu) presents about two frames for each real one; it stays off by default until generated frames have been checked by eye. Batch 5 also dropped switches that broke something, among them `PIPELINE_PIECES` (black screen) and `GUARD_PUBLISH_TRY` (a crash). The game's ray-tracing builder works when turned on but runs at 0.6-1.1 fps, so it stays off.
+Upscaling to 3840x2160 output no longer crashes: three upscaling launches ran with no divide by zero (0xc0000094). DLSS upscaling looks sharp but adds no frame rate over the game's own upscaler, which renders the same 2560x1440. DLSS frame generation (`-FrameGen`, or Frame generation = dlss in the F9 menu) presents about two frames for each real one; it stays off by default until generated frames have been checked by eye. Batch 5 also dropped switches that broke something, among them `PIPELINE_PIECES` (black screen) and `GUARD_PUBLISH_TRY` (a crash). The game's ray-tracing builder works when turned on but runs at 0.6-1.1 fps, so it stays off.
+
+### Long run
+
+Measured: 15 min 00 s on RTX 5090 + Ryzen 9 9950X3D, 3840x2160 output, the title's own upscale, launcher defaults with overrides, build ee99ef6f.
+
+| Average | 1% low | 0.1% low | Median frame | 99th percentile frame |
+| --- | --- | --- | --- | --- |
+| 20.1 fps | 5.8 fps | 1.9 fps | 46.5 ms | 106.5 ms |
+
+| Frames over | 50 ms | 100 ms | 250 ms |
+| --- | --- | --- | --- |
+| Per minute | 450.66 | 14.53 | 0.73 |
+| In the run | 6760 | 218 | 11 |
+
+Boot to the first world frame took 37.1 s. Refused pipelines: 1. Driver resets during the run: 0.
+
+Computed by `tools/dev.py report` from the run's log (18068 frames from the first world frame on, loading included). The 1% and 0.1% lows are the average frame rate of the slowest 1% and 0.1% of frames.
+
+This is one 15-minute run, and it measures stability and memory more than frame rate in play: it started in the diner and, with no input, stood at the prison window from the second minute on. For its first 9 minutes another program's test used about 11 CPU cores; minutes 10 to 15, without it, ran at 20.6-25.0 fps with a 99th-percentile frame of 64-81 ms. The game's memory grew by 6.9 GB in the first 5 minutes and then stayed flat (91 MB more over the last 10). The diner figures above remain the frame-rate headline until a clean long run in play replaces them.
 
 ### Test machine
 
@@ -136,14 +155,15 @@ python tools/dev.py gate       # every test, fails on any warning
 - **The phone screen shows no picture** in the diner's table shot: the cracked glass is drawn, but the screen under it stays dark ([#115](https://github.com/kylepelham/El1xr/issues/115)).
 - **Photo inspect is black.** In the prison cell, looking at the photo up close (LT to zoom) shows a black screen ([#337](https://github.com/kylepelham/El1xr/issues/337)). Under investigation.
 - **High memory use.** The game process peaks at 33-35 GB. With too small a page file, it crashes when Windows runs out of memory commit. The test PC runs with a 64 GB page file.
+- **Native 4K rendering runs out of memory.** Rendering the full 3840x2160 (scale 1.0), instead of the game's own upscale from 2560x1440, runs out of the game's memory today. It is being worked on ([#317](https://github.com/kylepelham/El1xr/issues/317)).
 - **Slow streaming.** After entering the world it takes about 72 s for every asset to arrive, with pop-in meanwhile.
-- **The frame waits on the CPU.** Preparing and sending a frame takes 15.7-21.2 ms of CPU time, and upscaling gives no frame rate for that reason.
+- **The frame waits on the CPU.** Preparing and sending a frame takes 15.7-21.2 ms of CPU time.
 - **Ray-traced lighting is off.** The game builds its ray-tracing structures in software; that builder works but runs at 0.6-1.1 fps, so it stays off.
 - **One reference machine.** Current figures are from the RTX 5090 above. Other GPUs have not been measured with the current build.
 
 ## What's next
 
-The target is a steady 30 fps at 4K on the RTX 5090, then no hitches and no visual faults. Each new change is off by default until quiet test runs prove it.
+The target is a steady 30 fps at 3840x2160 output (rendered at 2560x1440 by the game's own upscaler) on the RTX 5090, then no hitches and no visual faults. Each new change is off by default until quiet test runs prove it.
 
 - **Less CPU time per frame**: the frame is CPU-bound, so the next batches keep moving submission and texture-check work off the frame thread.
 - **The window squares**, **skin that turns black** ([#35](https://github.com/kylepelham/El1xr/issues/35)) and **the black photo inspect** ([#337](https://github.com/kylepelham/El1xr/issues/337)).

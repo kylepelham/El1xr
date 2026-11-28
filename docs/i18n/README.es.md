@@ -1,6 +1,6 @@
 <div align="center">
 
-![El1xr: Grand Theft Auto VI para Xbox Series, en un PC con Windows. Unos 16 fps en la escena del diner a 3840x2160 en una RTX 5090 (ponderado por fotogramas, dos pruebas), 1 pipeline rechazado, 24,6 s desde el arranque hasta el mundo, jugable a 28 de noviembre de 2026](../images/hero.svg)
+![El1xr: Grand Theft Auto VI para Xbox Series, en un PC con Windows. Unos 16 fps en la escena del diner con salida a 3840x2160 (renderizada a 2560x1440 por el escalador del propio juego) en una RTX 5090 (ponderado por fotogramas, dos pruebas), 1 pipeline rechazado, 24,6 s desde el arranque hasta el mundo, jugable a 28 de noviembre de 2026](../images/hero.svg)
 
 [English](../../README.md) · [Français](README.fr.md) · **Español** · [Deutsch](README.de.md) · [Italiano](README.it.md) · [Português](README.pt-BR.md) · [日本語](README.ja.md) · [中文](README.zh-CN.md) · [Русский](README.ru.md)
 
@@ -11,7 +11,7 @@ El1xr ejecuta la versión de Xbox Series de Grand Theft Auto VI (build 1.0.2.1) 
 ## Estado
 
 > [!NOTE]
-> **A 28 de noviembre de 2026, GTA VI (Xbox Series, build 1.0.2.1) arranca, llega a los menús y es jugable en el mundo abierto en Windows.** En la última pareja de pruebas sin carga (lote 5, RTX 5090, salida a 3840x2160) la escena del diner va a unos 16 fps: 15,5 y 17,0 fps, ponderados por fotogramas durante el minuto que va de 20 a 80 s después de que aparece el mundo. Es más o menos la mitad del siguiente objetivo, 30 fps estables. Después vendrán la ausencia de tirones y de fallos visuales. Las cifras anteriores de 21,6-26,0 fps salían de una medida antigua que da más (ver Rendimiento).
+> **A 28 de noviembre de 2026, GTA VI (Xbox Series, build 1.0.2.1) arranca, llega a los menús y es jugable en el mundo abierto en Windows.** En la última pareja de pruebas sin carga (lote 5, RTX 5090, salida a 3840x2160, renderizada a 2560x1440 por el escalador del propio juego) la escena del diner va a unos 16 fps: 15,5 y 17,0 fps, ponderados por fotogramas durante el minuto que va de 20 a 80 s después de que aparece el mundo. Es más o menos la mitad del siguiente objetivo, 30 fps estables. Después vendrán la ausencia de tirones y de fallos visuales. Las cifras anteriores de 21,6-26,0 fps salían de una medida antigua que da más (ver Rendimiento).
 
 ![Hitos: arranque, menú principal y partida a 24 de noviembre de 2026; jugable el 27 de noviembre de 2026, ahora unos 16 fps en la escena del diner; después 30 fps; estabilidad en curso](../images/milestones.svg)
 
@@ -21,16 +21,16 @@ El1xr ejecuta la versión de Xbox Series de Grand Theft Auto VI (build 1.0.2.1) 
 | Primer fotograma | Hecho | La animación de inicio y las pantallas legales se muestran sin parpadeos. | a más tardar el 24 nov. 2026 |
 | Menú principal | Hecho | La pantalla de perfil, los ajustes del primer arranque, las pantallas legales, la pantalla de carga y el menú de pausa funcionan. Los menús van a 30 fps (RTX 4070 SUPER). | a más tardar el 24 nov. 2026 |
 | En partida | Hecho | El juego llega al mundo abierto y el personaje se mueve bajo el control del jugador. Una sesión de 13 minutos en la prisión funcionó a unos 4 fps (RTX 4070 SUPER). | a más tardar el 24 nov. 2026 |
-| Jugable | Hecho, por debajo de la velocidad objetivo | El juego va a unos 16 fps en la escena del diner a 3840x2160 (RTX 5090; dos pruebas sin carga del lote 5, ponderadas por fotogramas). Una medida antigua que da más indicaba 21,6-26,0 fps en pruebas de 110 a 460 segundos. | 28 nov. 2026 |
+| Jugable | Hecho, por debajo de la velocidad objetivo | El juego va a unos 16 fps en la escena del diner con salida a 3840x2160, renderizada a 2560x1440 por el escalador del propio juego (RTX 5090; dos pruebas sin carga del lote 5, ponderadas por fotogramas). Una medida antigua que da más indicaba 21,6-26,0 fps en pruebas de 110 a 460 segundos. | 28 nov. 2026 |
 | Avance en la historia | Dos primeras misiones completadas | Un colaborador completó las dos primeras misiones en una sesión de 45 minutos a unos 2 fps (RTX 4070 SUPER; según su informe, no medido a partir de los registros). Todas las cinemáticas se reproducen completas. En Linux (Proton, RX 9070 XT), una prueba de 23 minutos superó el prólogo y llegó al capítulo 1. | 25 nov. 2026 |
-| 30 fps | Todavía no | Unos 16 fps, o unos 62 ms por fotograma, frente al objetivo de 33,3 ms (RTX 5090, 3840x2160, escena del diner). | 28 nov. 2026 |
+| 30 fps | Todavía no | Unos 16 fps, o unos 62 ms por fotograma, frente al objetivo de 33,3 ms (RTX 5090, salida a 3840x2160 renderizada a 2560x1440, escena del diner). | 28 nov. 2026 |
 | Estable | En curso | Con los ajustes por defecto, las pruebas del lote 5 no tuvieron ningún reinicio del controlador de la GPU ni pérdida del dispositivo. El parón de 8-9 s al entrar en el mundo, visto en 5 de 5 pruebas al principio del lote 5, no ha vuelto en los 47 arranques revisados desde que se comprueban los registros indirectos en bruto. El juego todavía puede cerrarse cuando Windows se queda sin memoria confirmada (commit), y los fallos visuales todavía varían de una prueba a otra (ver Problemas conocidos). | 28 nov. 2026 |
 
 ## Rendimiento
 
 ![De un vistazo: unos 16 fps en la escena del diner (15,5-17,0, ponderados por fotogramas, dos pruebas), 24,6 s desde el arranque hasta el primer fotograma del mundo (antes 26,7 s), 0 oscurecimientos de un fotograma en el diner (antes 12-19 por prueba), 2,9 GB de memoria de búferes de GPU tras 180 s (antes 4,5 GB)](../images/stats.svg)
 
-| Medida (RTX 5090, 4K) | Ahora | Objetivo |
+| Medida (RTX 5090, salida a 3840x2160 renderizada a 2560x1440) | Ahora | Objetivo |
 |---|---|---|
 | Tasa de fotogramas, escena del diner, de 20 a 80 s después de que aparece el mundo (ponderada por fotogramas, dos pruebas) | **15,5-17,0 fps** | 30+ fps |
 | Fotograma en el percentil 99 en ese minuto (mediana de ventanas de 5 segundos) | 174-190 ms | |
@@ -47,7 +47,7 @@ Las dos primeras filas proceden de la última pareja base sin carga del lote 5 (
 
 ![En qué se va un fotograma: pasadas del juego 22,8 ms, trabajo de GPU de El1xr 7,0 ms, sin medir 3,8 ms, GPU inactiva 6,2 ms, frente a la línea de 33,3 ms de los 30 fps](../images/frame-budget.svg)
 
-El último perfil de tiempos de GPU, tomado antes del lote 3, situaba un fotograma estabilizado en unos 40 ms, de los que las pasadas de renderizado del propio juego necesitan 22,8 ms. El lote 5 mostró que ahora el fotograma está limitado por el trabajo de CPU que lo prepara y lo envía, no por la GPU: con DLSS renderizando a dos tercios de 4K, la tasa de fotogramas real se mantuvo en 21,8-22,0 fps, la misma que en 4K nativo (20,1-22,2 fps). Por eso la mayoría de los cambios que conservó el lote 5 recortan el tiempo de CPU por fotograma. Estas tasas de fotogramas usan la medida antigua, que da más.
+El último perfil de tiempos de GPU, tomado antes del lote 3, situaba un fotograma estabilizado en unos 40 ms, de los que las pasadas de renderizado del propio juego necesitan 22,8 ms. En el lote 5, el escalado DLSS de un renderizado a 2561x1440 hasta 3840x2160 fue a 21,8-22,0 fps, lo mismo que el escalador del propio juego, que renderiza a 2560x1440 (20,1-22,2 fps). Ambos renderizan más o menos el mismo número de píxeles, así que esta comparación no muestra si el fotograma lo limita la CPU o la GPU, y renderizar los 3840x2160 completos no funciona hoy (ver Problemas conocidos). La mayoría de los cambios que conservó el lote 5 recortan el tiempo de CPU por fotograma. Estas tasas de fotogramas usan la medida antigua, que da más.
 
 ![Lote 5: con el paquete de carga, del arranque al primer fotograma del mundo pasó de 26,2-26,7 s a 23,1-24,6 s; con TABLE_NULL_ONCE, los destellos oscuros de un fotograma en el diner bajaron de 12-19 por prueba a 0; con HEAP_WARM, el primer fotograma del mundo tardó 614-702 ms en lugar de 781-1048 ms](../images/load-times.svg)
 
@@ -72,7 +72,26 @@ En las últimas partes del lote 5 (28 de noviembre) también se conservaron esto
 - **Menos memoria** (`VICTORY_HEAP_POOL_TRIM=1`, `VICTORY_DROP_DXIL_AHEAD=1`, `VICTORY_TRIM_IDLE_RINGS=1`), activados uno tras otro en un mismo arranque en el diner: los bloques vacíos de los pools de heap se devuelven (832 MB liberados, 0,72 GB menos de memoria del proceso), el código de shader traducido también se libera de la memoria tras la traducción anticipada (de 585 MB a 0) y se recortan los anillos de subida y de staging inactivos (0,99 GB menos de memoria del proceso). Ningún fotograma lento nuevo.
 - **También activados, sin efecto medido en la tasa de fotogramas:** el conjunto de streaming (`VICTORY_SWEEP_FAST=1`, `VICTORY_PLACED_FIRST_MIP_ARRAY=1`, `VICTORY_POOL_FENCE_REST=1`), tablas de descriptores más rápidas (`VICTORY_TABLE_FAST_ALLOC=1`, `VICTORY_TABLE_CBV_FAST=1`), presupuestos de draws indirectos en la memoria de la tarjeta (`VICTORY_BUDGET_ON_CARD=1`), pipelines mesh creados a partir de programas traducidos juntos (`VICTORY_MESH_LINK=1`), shaders de oleadas traducidos bajo un bloqueo (`VICTORY_WIDE_LOCK=1`), comprobaciones de limpieza sin bloqueo (`VICTORY_CLEAN_LOCKFREE=1`) y copias de destilado de tamaño fijo (`VICTORY_DETILE_FIXED_RUNS=1`).
 
-El escalado a 4K ya no provoca cierres: tres arranques con escalado se completaron sin división por cero (0xc0000094). El escalado DLSS se ve nítido, pero no aumenta la tasa de fotogramas, porque el fotograma espera a la CPU. La generación de fotogramas DLSS (`-FrameGen`, o Frame generation = dlss en el menú F9) muestra unos dos fotogramas por cada fotograma real; sigue desactivada por defecto hasta que los fotogramas generados se hayan revisado a simple vista. El lote 5 también descartó switches que rompían algo, entre ellos `PIPELINE_PIECES` (pantalla negra) y `GUARD_PUBLISH_TRY` (un cierre inesperado). El constructor de trazado de rayos del juego funciona si se activa, pero va a 0,6-1,1 fps, así que sigue desactivado.
+El escalado a una salida de 3840x2160 ya no provoca cierres: tres arranques con escalado se completaron sin división por cero (0xc0000094). El escalado DLSS se ve nítido, pero no aumenta la tasa de fotogramas respecto al escalador del propio juego, que renderiza los mismos 2560x1440. La generación de fotogramas DLSS (`-FrameGen`, o Frame generation = dlss en el menú F9) muestra unos dos fotogramas por cada fotograma real; sigue desactivada por defecto hasta que los fotogramas generados se hayan revisado a simple vista. El lote 5 también descartó switches que rompían algo, entre ellos `PIPELINE_PIECES` (pantalla negra) y `GUARD_PUBLISH_TRY` (un cierre inesperado). El constructor de trazado de rayos del juego funciona si se activa, pero va a 0,6-1,1 fps, así que sigue desactivado.
+
+### Prueba larga
+
+Medido: 15 min 00 s en RTX 5090 + Ryzen 9 9950X3D, salida a 3840x2160, escalado del propio juego, valores por defecto del lanzador con ajustes, build ee99ef6f.
+
+| Media | 1 % bajo | 0,1 % bajo | Fotograma mediano | Fotograma en el percentil 99 |
+| --- | --- | --- | --- | --- |
+| 20,1 fps | 5,8 fps | 1,9 fps | 46,5 ms | 106,5 ms |
+
+| Fotogramas de más de | 50 ms | 100 ms | 250 ms |
+| --- | --- | --- | --- |
+| Por minuto | 450,66 | 14,53 | 0,73 |
+| En la prueba | 6760 | 218 | 11 |
+
+El arranque hasta el primer fotograma del mundo tardó 37,1 s. Pipelines rechazados: 1. Reinicios del controlador durante la prueba: 0.
+
+Calculado por `tools/dev.py report` a partir del registro de la prueba (18068 fotogramas desde el primer fotograma del mundo, carga incluida). Los mínimos del 1 % y del 0,1 % son la tasa de fotogramas media del 1 % y del 0,1 % de fotogramas más lentos.
+
+Es una sola prueba de 15 minutos, y mide la estabilidad y la memoria más que la tasa de fotogramas jugando: empezó en el diner y, sin ninguna entrada, se quedó en la ventana de la prisión desde el segundo minuto. Durante sus 9 primeros minutos la prueba de otro programa usaba unos 11 núcleos de la CPU; los minutos 10 a 15, sin ella, fueron a 20,6-25,0 fps con un fotograma en el percentil 99 de 64-81 ms. La memoria del juego creció 6,9 GB en los 5 primeros minutos y luego se mantuvo estable (91 MB más en los 10 últimos). Las cifras del diner de arriba siguen siendo la referencia de tasa de fotogramas hasta que una prueba larga limpia, jugando, las sustituya.
 
 ### Equipo de prueba
 
@@ -136,14 +155,15 @@ python tools/dev.py gate       # todos los tests, falla ante cualquier aviso
 - **La pantalla del teléfono no muestra imagen** en el plano de la mesa del diner: el cristal roto se dibuja, pero la pantalla de debajo sigue oscura ([#115](https://github.com/kylepelham/El1xr/issues/115)).
 - **La inspección de la foto sale negra.** En la celda de la prisión, mirar la foto de cerca (LT para ampliar) muestra una pantalla negra ([#337](https://github.com/kylepelham/El1xr/issues/337)). En investigación.
 - **Uso de memoria elevado.** El proceso del juego llega a 33-35 GB. Con un archivo de paginación demasiado pequeño, se cierra cuando Windows se queda sin memoria confirmada. El PC de prueba funciona con un archivo de paginación de 64 GB.
+- **El renderizado a 4K nativo se queda sin memoria.** Renderizar los 3840x2160 completos (escala 1.0), en lugar del escalado del propio juego desde 2560x1440, agota hoy la memoria del juego. Se está trabajando en ello ([#317](https://github.com/kylepelham/El1xr/issues/317)).
 - **Streaming lento.** Tras entrar en el mundo, todos los recursos tardan unos 72 s en llegar, con elementos que aparecen de golpe mientras tanto.
-- **El fotograma espera a la CPU.** Preparar y enviar un fotograma cuesta 15,7-21,2 ms de tiempo de CPU, y por eso el escalado no aporta tasa de fotogramas.
+- **El fotograma espera a la CPU.** Preparar y enviar un fotograma cuesta 15,7-21,2 ms de tiempo de CPU.
 - **La iluminación con ray tracing está desactivada.** El juego construye sus estructuras de ray tracing por software; ese constructor funciona, pero va a 0,6-1,1 fps, así que sigue desactivado.
 - **Un único equipo de referencia.** Las cifras actuales proceden de la RTX 5090 indicada arriba. Las demás GPU no se han medido con la build actual.
 
 ## Próximos pasos
 
-El objetivo son 30 fps estables en 4K en la RTX 5090, y después eliminar los tirones y los fallos visuales. Cada cambio nuevo permanece desactivado por defecto hasta que pruebas con el equipo en reposo lo validen.
+El objetivo son 30 fps estables con salida a 3840x2160 (renderizada a 2560x1440 por el escalador del propio juego) en la RTX 5090, y después eliminar los tirones y los fallos visuales. Cada cambio nuevo permanece desactivado por defecto hasta que pruebas con el equipo en reposo lo validen.
 
 - **Menos tiempo de CPU por fotograma**: el fotograma está limitado por la CPU, así que los próximos lotes seguirán sacando del hilo del fotograma el trabajo de envío y de comprobación de texturas.
 - **Los cuadrados de la ventana**, **la piel que se vuelve negra** ([#35](https://github.com/kylepelham/El1xr/issues/35)) y **la inspección de la foto en negro** ([#337](https://github.com/kylepelham/El1xr/issues/337)).
