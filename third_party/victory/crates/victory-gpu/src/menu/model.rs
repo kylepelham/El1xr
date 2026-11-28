@@ -44,6 +44,10 @@ pub trait MenuModel: Send {
     fn title(&self) -> &'static str {
         "Settings"
     }
+    /// Whether the search/filter bar (`VICTORY_MENU_FILTER`) applies to this menu.
+    fn supports_filter(&self) -> bool {
+        false
+    }
 }
 
 /// The live registry. `save` is the registry's; in tests it never writes (the menu saves restart
@@ -108,6 +112,10 @@ impl MenuModel for Registry {
 
     fn effective(&self, name: &str) -> Option<String> {
         super::display::effective(name, settings::get, super::display::primary_display_size)
+    }
+
+    fn supports_filter(&self) -> bool {
+        true
     }
 }
 
@@ -185,6 +193,7 @@ pub const SECTIONS: &[(&str, Sections)] = &[(
             "Overrides",
             &[
                 "VICTORY_NATIVE_DEFAULT",
+                "VICTORY_RAY_TRACING_NATIVE",
                 "VICTORY_DLSS_QUALITY",
                 "VICTORY_FFX_SCALE",
                 "VICTORY_UPSCALER",
@@ -205,6 +214,14 @@ pub fn sections(group: &str) -> Option<Sections> {
 
 /// Values that read better by name, in the order the menu steps through them.
 const NAMED: &[(&str, &[(&str, &str)])] = &[
+    (
+        "VICTORY_RAY_TRACING",
+        &[
+            ("off", "Off"),
+            ("on", "On"),
+            ("native", "Native DXR"),
+        ],
+    ),
     (
         "VICTORY_UPSCALE",
         &[

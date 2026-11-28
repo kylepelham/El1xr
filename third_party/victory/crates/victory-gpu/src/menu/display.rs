@@ -39,6 +39,7 @@ const PLAIN: &[(&str, &str)] = &[
     ("VICTORY_HOLD_LAST_FRAME", "A black frame shows the last good one instead (hides one-frame flashes)"),
     ("VICTORY_AMBIENT_ONCE", "The ambient light counts one bounce, so it does not feed on itself"),
     ("VICTORY_NATIVE_DEFAULT", "With no Resolution chosen, use this monitor's instead of 3840x2160"),
+    ("VICTORY_RAY_TRACING_NATIVE", "Lets Ray tracing = Native DXR expand the host DXR switch set at launch"),
     ("VICTORY_DLSS_QUALITY", "The DLSS mode on its own; Quality above sets it for you"),
     ("VICTORY_FFX_SCALE", "FidelityFX render scale, 0.5 to 1.0; Quality above sets it for you"),
     ("VICTORY_UPSCALER", "The title's upscaler: its own, or FidelityFX (needed for DLSS)"),
@@ -67,7 +68,10 @@ fn sized(
     native: impl Fn() -> Option<(u32, u32)>,
 ) -> Option<String> {
     if name == victory_core::settings::ray_tracing::NAME {
-        return Some(ray_tracing_line(get(name).as_deref()).to_string());
+        let mode = victory_core::settings::ray_tracing::mode(get(name).as_deref());
+        let native_ok = victory_core::settings::ray_tracing::native_enabled(&get);
+        let cache = crate::rt_cache::status(mode);
+        return Some(ray_tracing_line_for(mode, native_ok, cache));
     }
     if !matches!(
         name,
@@ -132,12 +136,25 @@ fn sized(
     ))
 }
 
-/// Ray tracing's line for its value.
-fn ray_tracing_line(value: Option<&str>) -> &'static str {
-    if victory_core::settings::ray_tracing::is_on(value) {
-        "On: glass, puddles and car paint reflect the scene through ray tracing; costs frame rate"
-    } else {
-        "Off: reflections come from the ambient stand-in; On traces glass, puddles and car paint"
+/// Ray tracing's line for its mode, native opt-in and on-disk cache status.
+pub(super) fn ray_tracing_line_for(
+    mode: victory_core::settings::ray_tracing::Mode,
+    native_ok: bool,
+    cache: crate::rt_cache::Status,
+) -> String {
+    use victory_core::settings::ray_tracing::Mode;
+    let suffix = match cache {
+        crate::rt_cache::Status::Warm => " (cache warm)",
+        crate::rt_cache::Status::Cold => " (not prewarmed)",
+        crate::rt_cache::Status::Unknown => "",
+    };
+    match mode {
+        Mode::Off => format!("Off: ambient stand-in reflections{suffix}"),
+        Mode::Console => format!("On: console ray-traced glass, puddles and car paint{suffix}"),
+        Mode::Native if native_ok => {
+            format!("Native DXR: hardware reflections and shadows{suffix}")
+        }
+        Mode::Native => "Native DXR: enable Ray tracing native mode under Overrides".into(),
     }
 }
 
@@ -265,11 +282,23 @@ mod tests {
 
     #[test]
     fn ray_tracing_reads_in_plain_words() {
+        use victory_core::settings::ray_tracing::Mode;
         let off = detail("VICTORY_RAY_TRACING", with(&[]), MONITOR).unwrap();
         assert!(off.starts_with("Off: "), "{off}");
         let on = detail("VICTORY_RAY_TRACING", with(&[("VICTORY_RAY_TRACING", "on")]), MONITOR).unwrap();
         assert!(on.starts_with("On: "), "{on}");
-        assert!(!format!("{off}{on}").contains("VICTORY_"));
+        let nat_off = detail("VICTORY_RAY_TRACING", with(&[("VICTORY_RAY_TRACING", "native")]), MONITOR).unwrap();
+        assert!(nat_off.contains("Overrides"), "{nat_off}");
+        let nat_on = detail(
+            "VICTORY_RAY_TRACING",
+            with(&[("VICTORY_RAY_TRACING", "native"), ("VICTORY_RAY_TRACING_NATIVE", "1")]),
+            MONITOR,
+        )
+        .unwrap();
+        assert!(nat_on.starts_with("Native DXR: hardware"), "{nat_on}");
+        assert!(ray_tracing_line_for(Mode::Native, true, crate::rt_cache::Status::Warm).ends_with("(cache warm)"));
+        assert!(ray_tracing_line_for(Mode::Native, true, crate::rt_cache::Status::Cold).ends_with("(not prewarmed)"));
+        assert!(!format!("{off}{on}{nat_off}{nat_on}").contains("VICTORY_"));
     }
 
     #[cfg(windows)]

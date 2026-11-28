@@ -39,6 +39,7 @@ impl<'a> Lower<'a> {
         guard: Option<V>,
         marker: Marker,
         mask: V,
+        tmin: V,
         origin: [V; 3],
         direction: [V; 3],
         extent: V,
@@ -53,7 +54,6 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let rq = self.s.ray_query(c, CULL_NON_OPAQUE);
         let flags = self.s.m.i32(0);
-        let tmin = self.s.m.f32(0);
         self.s
             .trace_ray_inline(c, rq, slot, flags, mask, origin, tmin, direction, extent);
         let _ = self.s.ray_query_proceed(c, rq);

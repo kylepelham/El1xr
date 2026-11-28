@@ -2650,6 +2650,9 @@ struct CardPlan {
     /// slabs free for reuse) when `Host::card_done` lets the plan go, which is after the
     /// submission has run on the card.
     _uploads: Vec<crate::windowup::Chunk>,
+    /// (`VICTORY_CARD_SYNC_UPLOAD`) Upload-heap chunks staged during `SyncRec::record`,
+    /// kept alive until `Host::card_done` after the submission fence completes.
+    _staged: Option<std::sync::Arc<std::sync::Mutex<Vec<crate::windowup::Chunk>>>>,
     /// The lists of ours the plan recorded (whether the compare, the
     /// list), given back by `Host::card_done`.
     lists: Vec<(bool, Prelude)>,
@@ -6724,7 +6727,12 @@ impl ShadowBatch<std::sync::Arc<crate::shadow::Shadow>> {
                 ShadowStep::Write(address, len) => {
                     #[cfg(feature = "diagnostics")]
                     let snapshot = std::time::Instant::now();
+                    let prof_w = crate::refresh_prof::start();
                     self.shadow.writing(address, len);
+                    if prof_w.is_some() {
+                        crate::refresh_prof::add(crate::refresh_prof::P::WritingCalls, 1);
+                        crate::refresh_prof::finish(crate::refresh_prof::P::WritingUs, prof_w);
+                    }
                     #[cfg(feature = "diagnostics")]
                     crate::copystat::add(
                         crate::copystat::C::SnapshotUs,
@@ -6752,7 +6760,12 @@ impl ShadowBatch<std::sync::Arc<crate::shadow::Shadow>> {
                 ShadowStep::Write(address, len) => {
                     #[cfg(feature = "diagnostics")]
                     let snapshot = std::time::Instant::now();
+                    let prof_w = crate::refresh_prof::start();
                     self.shadow.writing(address, len);
+                    if prof_w.is_some() {
+                        crate::refresh_prof::add(crate::refresh_prof::P::WritingCalls, 1);
+                        crate::refresh_prof::finish(crate::refresh_prof::P::WritingUs, prof_w);
+                    }
                     #[cfg(feature = "diagnostics")]
                     crate::copystat::add(
                         crate::copystat::C::SnapshotUs,
@@ -6924,6 +6937,51 @@ impl Batch {
             .insert(std::sync::Arc::as_ptr(staging) as *const () as usize)
     }
 
+    /// Batch-level lazy access guard when no lazy pages are armed, letting
+    /// upload-memory fills bypass per-fill `lazy_hold_access` + `lazy_read_bypass`.
+    fn fills_lazy_hold() -> Option<crate::shadow::LazyAccessHold> {
+        if !crate::shadow::lazy_copyback() {
+            (crate::shadow::LAZY_ARMED_COUNT.load(Ordering::Acquire) == 0)
+                .then(|| crate::shadow::lazy_hold_access(0, 0))
+        } else if crate::shadow::LAZY_ARMED_COUNT.load(Ordering::Acquire) == 0 {
+            let hold = crate::shadow::lazy_hold_access(0, 9 * crate::watch::PAGE);
+            (crate::shadow::LAZY_ARMED_COUNT.load(Ordering::SeqCst) == 0).then_some(hold)
+        } else {
+            None
+        }
+    }
+
+    /// Takes any queued upload-memory fills so [`beside`] can run them on the
+    /// submitting thread beside host-copy refreshes (`VICTORY_FLUSH_FILLS_BESIDE`).
+    pub(super) fn take_fills(&mut self) -> Vec<(usize, usize, usize)> {
+        std::mem::take(&mut self.pending_fills)
+    }
+
+    /// Copies `fills` into upload memory on the calling thread alone (no
+    /// `wide_chunks` wake-up, so it does not contend with concurrent refreshes).
+    pub(super) fn flush_fills_serial(fills: Vec<(usize, usize, usize)>) -> u64 {
+        if fills.is_empty() {
+            return 0;
+        }
+        let started = std::time::Instant::now();
+        let total_bytes: usize = fills.iter().map(|&(_, _, len)| len).sum();
+        let _lazy_hold = Self::fills_lazy_hold();
+        let no_lazy = _lazy_hold.is_some();
+        for (dst, src, len) in fills {
+            if no_lazy {
+                copy_mapped_direct(dst as *mut u8, src as *const u8, len);
+            } else {
+                copy_mapped(dst as *mut u8, src as *const u8, len, false);
+            }
+        }
+        let us = started.elapsed().as_micros() as u64;
+        crate::copy_profile::fill(total_bytes, us);
+        PREPARING[0].fetch_add(us, Ordering::Relaxed);
+        PREPARING[1].fetch_add(total_bytes as u64, Ordering::Relaxed);
+        flush::fills(us, total_bytes);
+        us
+    }
+
     /// Copies queued upload-memory fills, in parallel when large enough and
     /// `VICTORY_WIDE_REFRESH=1`.
     fn flush_fills(&mut self) {
@@ -6932,18 +6990,7 @@ impl Batch {
         }
         let started = std::time::Instant::now();
         let total_bytes: usize = self.pending_fills.iter().map(|&(_, _, len)| len).sum();
-        // When no lazy pages are armed, hold one batch-level access guard so
-        // concurrent relay threads cannot arm a page mid-batch, and bypass
-        // per-fill `lazy_hold_access` + `lazy_read_bypass`.
-        let _lazy_hold = if !crate::shadow::lazy_copyback() {
-            (crate::shadow::LAZY_ARMED_COUNT.load(Ordering::Acquire) == 0)
-                .then(|| crate::shadow::lazy_hold_access(0, 0))
-        } else if crate::shadow::LAZY_ARMED_COUNT.load(Ordering::Acquire) == 0 {
-            let hold = crate::shadow::lazy_hold_access(0, 9 * crate::watch::PAGE);
-            (crate::shadow::LAZY_ARMED_COUNT.load(Ordering::SeqCst) == 0).then_some(hold)
-        } else {
-            None
-        };
+        let _lazy_hold = Self::fills_lazy_hold();
         let no_lazy = _lazy_hold.is_some();
         let cut = crate::wide_copy::on() && crate::wide_copy::split_fills(&mut self.pending_fills);
         if wide_refresh() && total_bytes >= 32 * 1024 && (self.pending_fills.len() >= 8 || cut) {
@@ -8417,12 +8464,15 @@ impl Meter {
                     back,
                 ] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
                     .map(|i: usize| crate::descriptor::host::SWEPT[i].load(Ordering::Relaxed));
+                let [stale_nulled, packed_kept, packed_unblocked] =
+                    crate::descriptor::host::stale_packed::stats();
                 tracing::info!(
                     "placed texture views in the heap at the last look: {views}, of them {shown} shown, {waiting} in the queue, \
                      {tables} read through tables, {gone} without memory; with memory and nothing to bring them up to date: \
                      {own} of their own memory, {free} of memory no other view describes, {start} of memory another texture \
                      begins at, {other} of another's memory ({shows} of all these show another view); {back} put back into the \
-                     queue since the start"
+                     queue since the start; {stale_nulled} stale-nulled since the start, {packed_kept} packed neighbours kept, \
+                     {packed_unblocked} sweep lockouts avoided (VICTORY_STALE_PACKED=1)"
                 );
             }
             {
@@ -9451,3 +9501,7 @@ use step_reads::blocked_by;
 #[cfg(test)]
 #[path = "host_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "host_card_bench.rs"]
+mod card_bench;

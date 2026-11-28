@@ -39,3 +39,10 @@ pub fn shader_cache_counts() -> (u64, u64) {
 pub fn shader_pack_sync() {
     crate::shader_pack::sync();
 }
+
+/// Records the active `VICTORY_RAY_TRACING` variant as warmed in the open
+/// shader cache (called at the end of `victory warm`).
+#[cfg(windows)]
+pub fn mark_rt_warm() {
+    crate::rt_cache::mark_active_warm();
+}
