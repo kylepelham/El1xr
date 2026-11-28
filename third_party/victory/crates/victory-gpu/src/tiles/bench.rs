@@ -592,3 +592,516 @@ fn tile_mapping_costs() {
         p.line(&c.label());
     }
 }
+
+/// Mode for the Part X (`05_ta`) contention benchmark: 4 worker threads mapping
+/// 480 textures beside a live `send_thread` (executing command lists on the
+/// direct queue) and `TEXTURE_BLOCK_THREAD` (`CreateHeap` + `MakeResident`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AheadMode {
+    /// Part X `05_ta`: 4 workers call `wait_idle()` + `UpdateTileMappings` (PerLevel) directly.
+    AheadOnly,
+    /// `TILES_AHEAD + TILES_SERIAL`: 4 workers call `wait_idle()` + locked `UpdateTileMappings` (PerLevel).
+    AheadSerial,
+    /// `TILES_AHEAD + TILES_SERIAL + TILES_BATCH_SEND`: 4 workers enqueue PerLevel ops onto `send_thread` (0 `wait_idle()`).
+    BatchSend,
+    /// `TILES_AHEAD + TILES_SERIAL + TILES_BATCH_SEND + TILES_JOIN`: 4 workers enqueue Joined (std+packed) ops onto `send_thread`.
+    BatchSendJoin,
+    /// Dedicated COPY queue worker + fence (`direct_queue.Wait`), Joined ops, SERIAL lock.
+    CopyQueueJoin,
+}
+
+impl AheadMode {
+    fn label(self) -> &'static str {
+        match self {
+            AheadMode::AheadOnly => "TILES_AHEAD (05_ta)",
+            AheadMode::AheadSerial => "TILES_AHEAD + SERIAL",
+            AheadMode::BatchSend => "TILES_AHEAD + SERIAL + BATCH_SEND",
+            AheadMode::BatchSendJoin => "TILES_AHEAD + SERIAL + BATCH_SEND + JOIN",
+            AheadMode::CopyQueueJoin => "TILES_AHEAD + SERIAL + COPY_QUEUE + JOIN",
+        }
+    }
+}
+
+struct BenchTileOp {
+    texture: ID3D12Resource,
+    heap: ID3D12Heap,
+    coords: Vec<D3D12_TILED_RESOURCE_COORDINATE>,
+    sizes: Vec<D3D12_TILE_REGION_SIZE>,
+    flags: Vec<D3D12_TILE_RANGE_FLAGS>,
+    starts: Vec<u32>,
+    counts: Vec<u32>,
+}
+
+// SAFETY: free-threaded D3D12 COM objects and plain Vecs.
+unsafe impl Send for BenchTileOp {}
+
+impl BenchTileOp {
+    fn build(
+        texture: &ID3D12Resource,
+        heap: &ID3D12Heap,
+        standard: &[u32],
+        packed: u32,
+        tile: u32,
+        joined: bool,
+    ) -> Self {
+        let mut coords = Vec::new();
+        let mut sizes = Vec::new();
+        let (mut starts, mut counts) = (Vec::new(), Vec::new());
+        if joined {
+            let std_tiles: u32 = standard[1..].iter().sum();
+            coords.push(D3D12_TILED_RESOURCE_COORDINATE {
+                Subresource: 1,
+                ..Default::default()
+            });
+            sizes.push(D3D12_TILE_REGION_SIZE {
+                NumTiles: std_tiles,
+                ..Default::default()
+            });
+            if packed > 0 {
+                coords.push(D3D12_TILED_RESOURCE_COORDINATE {
+                    Subresource: standard.len() as u32,
+                    ..Default::default()
+                });
+                sizes.push(D3D12_TILE_REGION_SIZE {
+                    NumTiles: packed,
+                    ..Default::default()
+                });
+            }
+            starts.push(tile);
+            counts.push(std_tiles + packed);
+        } else {
+            let mut at = tile;
+            for (level, &n) in standard.iter().enumerate().skip(1) {
+                coords.push(D3D12_TILED_RESOURCE_COORDINATE {
+                    Subresource: level as u32,
+                    ..Default::default()
+                });
+                sizes.push(D3D12_TILE_REGION_SIZE {
+                    NumTiles: n,
+                    ..Default::default()
+                });
+                starts.push(at);
+                counts.push(n);
+                at += n;
+            }
+            if packed > 0 {
+                coords.push(D3D12_TILED_RESOURCE_COORDINATE {
+                    Subresource: standard.len() as u32,
+                    ..Default::default()
+                });
+                sizes.push(D3D12_TILE_REGION_SIZE {
+                    NumTiles: packed,
+                    ..Default::default()
+                });
+                starts.push(at);
+                counts.push(packed);
+            }
+        }
+        let flags = vec![D3D12_TILE_RANGE_FLAG_NONE; starts.len()];
+        BenchTileOp {
+            texture: texture.clone(),
+            heap: heap.clone(),
+            coords,
+            sizes,
+            flags,
+            starts,
+            counts,
+        }
+    }
+
+    fn run(&self, queue: &ID3D12CommandQueue, serial: bool) -> u64 {
+        let held = serial.then(|| SERIAL.lock().unwrap_or_else(|e| e.into_inner()));
+        let began = Instant::now();
+        // SAFETY: live reserved texture, heap and matching slice lengths.
+        unsafe {
+            queue.UpdateTileMappings(
+                &self.texture,
+                self.coords.len() as u32,
+                Some(self.coords.as_ptr()),
+                Some(self.sizes.as_ptr()),
+                &self.heap,
+                self.starts.len() as u32,
+                Some(self.flags.as_ptr()),
+                Some(self.starts.as_ptr()),
+                Some(self.counts.as_ptr()),
+                D3D12_TILE_MAPPING_FLAG_NONE,
+            );
+        }
+        let us = began.elapsed().as_micros() as u64;
+        drop(held);
+        us
+    }
+}
+
+#[derive(Default)]
+struct AheadResult {
+    worker_wall_ms: f64,
+    drain_wall_ms: f64,
+    worker_wait_ms: f64,
+    worker_map_ms: f64,
+    map_us: Vec<u64>,
+    exec_us: Vec<u64>,
+    waits: u64,
+}
+
+fn run_ahead_rep(card: &Arc<Card>, sets: &Arc<Vec<Set>>, mode: AheadMode, out: &mut AheadResult) {
+    use std::collections::VecDeque;
+    use std::sync::Condvar;
+
+    enum SendMsg {
+        Submit(u64),
+        Tiles(Vec<BenchTileOp>),
+        Stop,
+    }
+    struct SimSendState {
+        q: VecDeque<SendMsg>,
+        handed: u64,
+        done: u64,
+        waiters: usize,
+    }
+    struct SimSend {
+        st: Mutex<SimSendState>,
+        work: Condvar,
+        idle: Condvar,
+    }
+    impl SimSend {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                st: Mutex::new(SimSendState {
+                    q: VecDeque::new(),
+                    handed: 0,
+                    done: 0,
+                    waiters: 0,
+                }),
+                work: Condvar::new(),
+                idle: Condvar::new(),
+            })
+        }
+        fn push_submit(&self, v: u64) {
+            let mut s = self.st.lock().unwrap();
+            s.q.push_back(SendMsg::Submit(v));
+            s.handed += 1;
+            drop(s);
+            self.work.notify_one();
+        }
+        fn push_tiles(&self, op: BenchTileOp) {
+            let mut s = self.st.lock().unwrap();
+            if s.waiters == 0
+                && let Some(SendMsg::Tiles(back)) = s.q.back_mut()
+                && back.len() < 32
+            {
+                back.push(op);
+                return;
+            }
+            s.q.push_back(SendMsg::Tiles(vec![op]));
+            s.handed += 1;
+            drop(s);
+            self.work.notify_one();
+        }
+        fn wait_idle(&self) -> u64 {
+            let began = Instant::now();
+            let mut s = self.st.lock().unwrap();
+            let target = s.handed;
+            if s.done >= target {
+                return began.elapsed().as_micros() as u64;
+            }
+            s.waiters += 1;
+            while s.done < target {
+                s = self.idle.wait(s).unwrap();
+            }
+            s.waiters -= 1;
+            began.elapsed().as_micros() as u64
+        }
+        fn stop(&self) {
+            let mut s = self.st.lock().unwrap();
+            s.q.push_back(SendMsg::Stop);
+            drop(s);
+            self.work.notify_one();
+        }
+    }
+
+    let serial = mode != AheadMode::AheadOnly;
+    let joined = matches!(mode, AheadMode::BatchSendJoin | AheadMode::CopyQueueJoin);
+    let gate = if serial { Gate::Lock } else { Gate::Free };
+
+    let stop_blocks = Arc::new(AtomicBool::new(false));
+    let side = beside(card.clone(), Beside::Blocks, gate, stop_blocks.clone());
+
+    let (cmd_list, _keep_cmd) = copy_list(&card.device, D3D12_COMMAND_LIST_TYPE_DIRECT, 4096);
+    // SAFETY: plain fence creation.
+    let sub_fence: ID3D12Fence = unsafe {
+        card.device
+            .CreateFence(0, D3D12_FENCE_FLAG_NONE)
+            .unwrap()
+    };
+
+    // Optional dedicated COPY queue + fence for CopyQueueJoin comparison.
+    let copy_ctx = (mode == AheadMode::CopyQueueJoin).then(|| {
+        // SAFETY: plain queue and fence creation.
+        let (cq, cf): (ID3D12CommandQueue, ID3D12Fence) = unsafe {
+            (
+                card.device
+                    .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                        Type: D3D12_COMMAND_LIST_TYPE_COPY,
+                        ..Default::default()
+                    })
+                    .unwrap(),
+                card.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap(),
+            )
+        };
+        let q_state = Arc::new((Mutex::new((VecDeque::<BenchTileOp>::new(), false, 0u64, 0u64)), Condvar::new()));
+        let q_state_t = q_state.clone();
+        let cq_t = cq.clone();
+        let cf_t = cf.clone();
+        let map_times = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let map_times_t = map_times.clone();
+        let handle = std::thread::spawn(move || {
+            let mut local = Vec::new();
+            let mut times = Vec::new();
+            let mut seq = 0u64;
+            loop {
+                {
+                    let (lk, cv) = &*q_state_t;
+                    let mut g = lk.lock().unwrap();
+                    while g.0.is_empty() && !g.1 {
+                        g = cv.wait(g).unwrap();
+                    }
+                    if g.0.is_empty() && g.1 {
+                        break;
+                    }
+                    while let Some(op) = g.0.pop_front() {
+                        local.push(op);
+                    }
+                }
+                for op in local.drain(..) {
+                    times.push(op.run(&cq_t, true));
+                }
+                seq += 1;
+                // SAFETY: our copy queue and fence.
+                unsafe { cq_t.Signal(&cf_t, seq).unwrap() };
+                let (lk, cv) = &*q_state_t;
+                let mut g = lk.lock().unwrap();
+                g.3 = seq;
+                cv.notify_all();
+            }
+            *map_times_t.lock().unwrap() = times;
+        });
+        (q_state, cf, handle, map_times)
+    });
+
+    let sim = SimSend::new();
+    let sim_t = sim.clone();
+    let card_t = card.clone();
+    let cmd_t = cmd_list.clone();
+    let fence_t = sub_fence.clone();
+    let copy_fence_for_send = copy_ctx.as_ref().map(|c| (c.0.clone(), c.1.clone()));
+    let send_exec_times = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let send_map_times = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let send_exec_t = send_exec_times.clone();
+    let send_map_t = send_map_times.clone();
+    let send_handle = std::thread::spawn(move || {
+        let mut execs = Vec::new();
+        let mut maps = Vec::new();
+        let mut waited_copy = 0u64;
+        loop {
+            let msg = {
+                let mut s = sim_t.st.lock().unwrap();
+                loop {
+                    if let Some(m) = s.q.pop_front() {
+                        break m;
+                    }
+                    s = sim_t.work.wait(s).unwrap();
+                }
+            };
+            match msg {
+                SendMsg::Submit(v) => {
+                    if let Some((ref qs, ref cf)) = copy_fence_for_send {
+                        let latest = qs.0.lock().unwrap().3;
+                        if latest > waited_copy {
+                            // SAFETY: cross-queue fence wait on direct queue.
+                            unsafe { card_t.queue.Wait(cf, latest).unwrap() };
+                            waited_copy = latest;
+                        }
+                    }
+                    let b = Instant::now();
+                    // SAFETY: closed list and our fence.
+                    unsafe {
+                        card_t.queue.ExecuteCommandLists(&[Some(cmd_t.clone())]);
+                        card_t.queue.Signal(&fence_t, v).unwrap();
+                    }
+                    execs.push(b.elapsed().as_micros() as u64);
+                    sim_t.st.lock().unwrap().done += 1;
+                    sim_t.idle.notify_all();
+                }
+                SendMsg::Tiles(ops) => {
+                    for op in ops {
+                        maps.push(op.run(&card_t.queue, serial));
+                    }
+                    sim_t.st.lock().unwrap().done += 1;
+                    sim_t.idle.notify_all();
+                }
+                SendMsg::Stop => break,
+            }
+        }
+        *send_exec_t.lock().unwrap() = execs;
+        *send_map_t.lock().unwrap() = maps;
+    });
+
+    // Submitting thread feeder: pushes a submission every ~500 us while workers run.
+    let stop_feed = Arc::new(AtomicBool::new(false));
+    let stop_feed_t = stop_feed.clone();
+    let sim_feed = sim.clone();
+    let feed_handle = std::thread::spawn(move || {
+        let mut v = 0u64;
+        while !stop_feed_t.load(Ordering::Relaxed) {
+            v += 1;
+            sim_feed.push_submit(v);
+            std::thread::sleep(Duration::from_micros(500));
+        }
+    });
+
+    std::thread::sleep(Duration::from_millis(10));
+    let began = Instant::now();
+    let worker_wait_us = Arc::new(AtomicU64::new(0));
+    let worker_map_us = Arc::new(AtomicU64::new(0));
+    let worker_waits = Arc::new(AtomicU64::new(0));
+    let copy_q_ref = copy_ctx.as_ref().map(|c| c.0.clone());
+
+    let workers: Vec<_> = (0..4)
+        .map(|m| {
+            let (card, sets, sim) = (card.clone(), sets.clone(), sim.clone());
+            let (w_wait, w_map, w_n) = (worker_wait_us.clone(), worker_map_us.clone(), worker_waits.clone());
+            let cq = copy_q_ref.clone();
+            std::thread::spawn(move || {
+                let mut local_times = Vec::new();
+                let (mut heap_at, mut tile) = (0usize, 0u32);
+                for (texture, standard, packed) in &sets[m].textures {
+                    let tiles: u32 = standard[1..].iter().sum::<u32>() + packed;
+                    if tile + tiles > HEAP_TILES {
+                        heap_at += 1;
+                        tile = 0;
+                    }
+                    let heap = &sets[m].heaps[heap_at % sets[m].heaps.len()];
+                    let op = BenchTileOp::build(texture, heap, standard, *packed, tile, joined);
+                    match mode {
+                        AheadMode::AheadOnly | AheadMode::AheadSerial => {
+                            let w = sim.wait_idle();
+                            w_wait.fetch_add(w, Ordering::Relaxed);
+                            w_n.fetch_add(1, Ordering::Relaxed);
+                            let u = op.run(&card.queue, serial);
+                            w_map.fetch_add(u, Ordering::Relaxed);
+                            local_times.push(u);
+                        }
+                        AheadMode::BatchSend | AheadMode::BatchSendJoin => {
+                            sim.push_tiles(op);
+                        }
+                        AheadMode::CopyQueueJoin => {
+                            let (lk, cv) = &**cq.as_ref().unwrap();
+                            let mut g = lk.lock().unwrap();
+                            g.0.push_back(op);
+                            g.2 += 1;
+                            drop(g);
+                            cv.notify_one();
+                        }
+                    }
+                    tile += tiles;
+                }
+                local_times
+            })
+        })
+        .collect();
+
+    for h in workers {
+        out.map_us.extend(h.join().unwrap());
+    }
+    out.worker_wall_ms += began.elapsed().as_secs_f64() * 1000.0;
+
+    // Drain queued mappings so drain_wall_ms reflects full completion on the queue.
+    if let Some((q_state, cf, handle, map_times)) = copy_ctx {
+        {
+            let (lk, cv) = &*q_state;
+            lk.lock().unwrap().1 = true;
+            cv.notify_one();
+        }
+        handle.join().unwrap();
+        let seq = q_state.0.lock().unwrap().3;
+        if seq > 0 {
+            // SAFETY: ensure direct queue waits for final copy-queue mappings.
+            unsafe { card.queue.Wait(&cf, seq).unwrap() };
+        }
+        out.map_us.extend(map_times.lock().unwrap().drain(..));
+    }
+    sim.wait_idle();
+    out.drain_wall_ms += began.elapsed().as_secs_f64() * 1000.0;
+
+    stop_feed.store(true, Ordering::Relaxed);
+    feed_handle.join().unwrap();
+    sim.stop();
+    send_handle.join().unwrap();
+    stop_blocks.store(true, Ordering::Relaxed);
+    for h in side {
+        let _ = h.join();
+    }
+
+    out.worker_wait_ms += worker_wait_us.load(Ordering::Relaxed) as f64 / 1000.0;
+    out.worker_map_ms += worker_map_us.load(Ordering::Relaxed) as f64 / 1000.0;
+    out.waits += worker_waits.load(Ordering::Relaxed);
+    out.map_us.extend(send_map_times.lock().unwrap().drain(..));
+    out.exec_us.extend(send_exec_times.lock().unwrap().drain(..));
+
+    for set in &sets[..4] {
+        unmap(&card.queue, set);
+    }
+    Fenced::new(&card.device).drain(&card.queue);
+}
+
+#[test]
+#[ignore = "on the card, under the gpu lock: run it by name with --ignored --nocapture"]
+fn tiles_ahead_vs_batch_send() {
+    let Some(card) = card() else {
+        return;
+    };
+    let sets = Arc::new(set(&card.device, 4));
+    let reps = 5usize;
+    let modes = [
+        AheadMode::AheadOnly,
+        AheadMode::AheadSerial,
+        AheadMode::BatchSend,
+        AheadMode::BatchSendJoin,
+        AheadMode::CopyQueueJoin,
+    ];
+    let mut results: Vec<AheadResult> = modes.iter().map(|_| AheadResult::default()).collect();
+    // Warm up once.
+    run_ahead_rep(&card, &sets, AheadMode::BatchSendJoin, &mut AheadResult::default());
+    for _ in 0..reps {
+        for (&m, r) in modes.iter().zip(results.iter_mut()) {
+            run_ahead_rep(&card, &sets, m, r);
+        }
+    }
+    eprintln!("=== Part X (05_ta) simulation: 4 workers x 120 textures (480/rep x {reps} reps) beside send_thread + Blocks ===");
+    for (&m, r) in modes.iter().zip(results.iter_mut()) {
+        r.map_us.sort_unstable();
+        r.exec_us.sort_unstable();
+        let n = r.map_us.len().max(1);
+        let en = r.exec_us.len().max(1);
+        let map_mean = r.map_us.iter().sum::<u64>() as f64 / n as f64;
+        let map_p99 = r.map_us[((n as f64 - 1.0) * 0.99) as usize];
+        let map_max = *r.map_us.last().unwrap_or(&0);
+        let exec_mean = r.exec_us.iter().sum::<u64>() as f64 / en as f64;
+        let exec_max = *r.exec_us.last().unwrap_or(&0);
+        eprintln!(
+            "AHEAD {:<42} | worker_wall {:>6.1} ms | drain_wall {:>6.1} ms | worker_wait {:>7.1} ms ({:>4} waits) | worker_map {:>7.1} ms | call mean {:>6.1} p99 {:>6} max {:>6} us | send_exec mean {:>5.1} max {:>6} us",
+            m.label(),
+            r.worker_wall_ms / reps as f64,
+            r.drain_wall_ms / reps as f64,
+            r.worker_wait_ms / reps as f64,
+            r.waits / reps as u64,
+            r.worker_map_ms / reps as f64,
+            map_mean,
+            map_p99,
+            map_max,
+            exec_mean,
+            exec_max,
+        );
+    }
+}

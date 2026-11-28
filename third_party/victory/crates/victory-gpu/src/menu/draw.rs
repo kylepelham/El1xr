@@ -987,14 +987,17 @@ mod tests {
                                             "VICTORY_NATIVE_DEFAULT" => Some(nd.to_string()),
                                             _ => None,
                                         };
-                                        v.push(player::readout(&get, native));
+                                        v.push(player::readout(&get, native, None));
+                                        for started in natives.into_iter().flatten() {
+                                            v.push(player::readout(&get, native, Some(started)));
+                                        }
                                     }
                                 }
                             }
                         }
                         v
                     } else {
-                        vec![item.label().to_string(), item.sentence().to_string()]
+                        std::iter::once(item.label()).chain(item.sentences()).map(str::to_string).collect()
                     };
                     for (k, s) in texts.iter().enumerate() {
                         let font = if item != Item::Readout && k == 0 { P_LABEL } else { P_BODY };

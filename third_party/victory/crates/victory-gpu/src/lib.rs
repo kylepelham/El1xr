@@ -81,9 +81,13 @@ mod bake_reuse;
 #[cfg(windows)]
 mod bake_spread;
 #[cfg(windows)]
+mod bake_world_own;
+#[cfg(windows)]
 mod bind_hash;
 #[cfg(windows)]
 mod root_memo;
+#[cfg(windows)]
+mod table_cbv_fast;
 mod table_prof;
 #[cfg(windows)]
 mod bake_watch;
@@ -151,6 +155,8 @@ mod menu_shot;
 pub mod modmenu;
 #[cfg(windows)]
 mod overlay;
+#[cfg(windows)]
+mod overlay_split;
 #[cfg(windows)]
 mod pacing;
 #[cfg(windows)]
@@ -275,6 +281,8 @@ mod pixel_watch;
 mod tile_args_watch;
 #[cfg(windows)]
 mod material_demand;
+#[cfg(windows)]
+mod char_keep;
 #[cfg(windows)]
 mod memory;
 #[cfg(windows)]

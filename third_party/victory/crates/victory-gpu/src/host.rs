@@ -714,6 +714,7 @@ fn card_clock_line(frames: f64, ms: f64) {
         }
     );
     crate::card_awake::line(frames, ms, idle);
+    crate::overlay_split::set_busy(ms - idle);
 }
 
 /// Of the preparing: title memory copies (microseconds, bytes) and texture
@@ -1044,6 +1045,8 @@ pub(crate) struct HostList {
     /// Incremented on every deferred title write (lock-free mirror of
     /// constant-buffer snapshot invalidations, read on every draw's table check).
     cbv_epoch: std::sync::atomic::AtomicU64,
+    /// Monotonic count of [`HostList::reset`] calls (invalidates per-State CBV slabs).
+    reset_gen: std::sync::atomic::AtomicU64,
     /// True only while at least one depth twin in `twins` has `writing = true`,
     /// avoiding a `twins` mutex lock on every draw and dispatch.
     twins_writing: std::sync::atomic::AtomicBool,
@@ -3780,6 +3783,7 @@ impl Host {
                 indirect_args: Mutex::default(),
                 kept_pipeline: std::sync::atomic::AtomicUsize::new(0),
                 cbv_epoch: std::sync::atomic::AtomicU64::new(0),
+                reset_gen: std::sync::atomic::AtomicU64::new(0),
                 twins_writing: std::sync::atomic::AtomicBool::new(false),
                 card_constants: Default::default(),
                 memory_ready: Default::default(),
@@ -5322,6 +5326,7 @@ impl HostList {
             .readable = false;
         self.kept_pipeline.store(0, Ordering::Relaxed);
         self.cbv_epoch.store(0, Ordering::Relaxed);
+        self.reset_gen.fetch_add(1, Ordering::Relaxed);
         self.twins_writing.store(false, Ordering::Relaxed);
         self.changes.fetch_add(1, Ordering::Relaxed);
         self.card_constants.clear();
@@ -5923,6 +5928,12 @@ impl HostList {
         self.cbv_epoch.load(Ordering::Relaxed)
     }
 
+    /// Monotonic reset counter for this host list.
+    #[inline]
+    pub(crate) fn reset_gen(&self) -> u64 {
+        self.reset_gen.load(Ordering::Relaxed)
+    }
+
     /// Scratch-memory snapshot of `size` bytes of title constant data at
     /// `address`, reusing the list's earlier snapshot for `(address, size)`
     /// when no deferred title write has intervened.
@@ -6019,6 +6030,21 @@ impl HostList {
         let wait = *WAIT
             .get_or_init(|| std::env::var_os("VICTORY_CONSTANTS_WAIT").is_some_and(|v| v == "1"));
         self.deferred().push_step(Step::Fill(dst as usize, src as usize, len, !wait));
+    }
+
+    /// (`VICTORY_TABLE_CBV_FAST`) Batched [`HostList::defer_constants`] taking
+    /// `self.deferred` once per table instead of once per constant buffer.
+    pub(crate) fn defer_constants_batch(&self, fills: &[(usize, usize, usize)]) {
+        if fills.is_empty() {
+            return;
+        }
+        static WAIT: OnceLock<bool> = OnceLock::new();
+        let wait = *WAIT
+            .get_or_init(|| std::env::var_os("VICTORY_CONSTANTS_WAIT").is_some_and(|v| v == "1"));
+        let mut deferred = self.deferred();
+        for &(dst, src, len) in fills {
+            deferred.push_step(Step::Fill(dst, src, len, !wait));
+        }
     }
 
     /// Records a submission-time fill for a misaligned root CBV. Copies and
@@ -6278,6 +6304,50 @@ impl HostList {
         let at = s.used;
         s.used += len;
         Some((held, gpu + at, (data + at as usize) as *mut u8))
+    }
+
+    /// (`VICTORY_TABLE_CBV_FAST`) Sub-allocates a 256-byte aligned staging slab
+    /// of `[min_len, want_len]` bytes from `self.scratch` under one lock,
+    /// returning `(buffer, buf_gpu, buf_width, offset_in_buf, data_ptr, slice_len)`.
+    pub(crate) fn scratch_slab(
+        &self,
+        min_len: u64,
+        want_len: u64,
+    ) -> Option<(ID3D12Resource, u64, u64, u64, *mut u8, u64)> {
+        let host = host()?;
+        let min_len = min_len.max(1).next_multiple_of(256);
+        let want_len = want_len.max(min_len).next_multiple_of(256);
+        let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        if min_len > SCRATCH_CHUNK {
+            let (buffer, data) = host.upload_buffer(min_len)?;
+            name(&buffer, || format!("list scratch {min_len:#x}"));
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            let held = buffer.clone();
+            self.deferred().hold_upload(buffer, min_len);
+            return Some((held, gpu, min_len, 0, data, min_len));
+        }
+        while s.current < s.chunks.len() && s.used + min_len > s.chunks[s.current].1 {
+            (s.current, s.used) = (s.current + 1, 0);
+        }
+        if s.current == s.chunks.len() {
+            let size = if scratch_pool() && s.chunks.is_empty() && min_len <= SCRATCH_FIRST {
+                SCRATCH_FIRST
+            } else {
+                SCRATCH_CHUNK
+            };
+            let (chunk, size) = take_chunk(host, size)?;
+            s.chunks.push((chunk, size));
+            s.used = 0;
+        }
+        let chunk_size = s.chunks[s.current].1;
+        let left = chunk_size - s.used;
+        let take = left.min(want_len);
+        let chunk = &s.chunks[s.current].0;
+        let (held, data, gpu) = (chunk.buffer.clone(), chunk.data, chunk.gpu);
+        let at = s.used;
+        s.used += take;
+        Some((held, gpu, chunk_size, at, (data + at as usize) as *mut u8, take))
     }
 
     /// The bytes of scratch chunks the list holds now (after a reset:
@@ -7409,6 +7479,10 @@ fn rearm_guard(page: usize) {
 /// Whether constant-buffer scratch snapshots are reused within a command list
 /// until a deferred title write intervenes. On by default;
 /// `VICTORY_CBV_SNAPSHOT_REUSE=0` disables reuse.
+pub(crate) fn reuse_cbv_snapshots_on() -> bool {
+    reuse_cbv_snapshots()
+}
+
 fn reuse_cbv_snapshots() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_CBV_SNAPSHOT_REUSE").is_none_or(|v| v != "0"))
@@ -8081,6 +8155,7 @@ impl Meter {
         // Of a frame, ms preparing submissions and ms waiting for the GPU.
         let [cpu, gpu] =
             [0, 1].map(|i| SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+        crate::overlay_split::set_prep(cpu);
         // Process CPU share of the whole machine, GPU busy share of the frame,
         // and the process's working set.
         self.cpu_pct = {
