@@ -156,6 +156,25 @@ impl Lower<'_> {
             }
             return Ok(());
         }
+        // (`VICTORY_HEAP_TABLE_BUFFERS=1`) A raw or structured buffer SRV in a descriptor table,
+        // read whole dwords at a time with no format: by its title address, no host descriptor.
+        if !typed
+            && !store
+            && atomic.is_none()
+            && narrow.is_none()
+            && format.is_none()
+            && !d16
+            && used.is_none_or(|u| u.kind == ResourceType::Srv)
+            && let Some(xs) = self.table_buffer_load(&src, index, off, count, guard)?
+        {
+            let Some(Operand::Vector { reg, .. }) = *data else {
+                return Err("a buffer result");
+            };
+            for (k, x) in xs.into_iter().enumerate() {
+                self.write(inst, Reg::V(reg + k as u8), x, guard);
+            }
+            return Ok(());
+        }
         // A buffer the program picks from the view heap by an index it
         // computes: no used-resource entry gives its stride, the host's
         // table by heap slot does; the access becomes a raw one at the

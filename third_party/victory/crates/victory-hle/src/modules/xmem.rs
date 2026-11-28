@@ -361,7 +361,9 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
             victory_gpu::titlemem::title_range_free(address as usize);
-            VirtualFree(address, 0, MEM_RELEASE);
+            victory_gpu::free_with_eviction(address as usize, 0, MEM_RELEASE, || {
+                VirtualFree(address, 0, MEM_RELEASE)
+            });
             return;
         }
         let user = address.cast::<u8>();

@@ -21,7 +21,11 @@
 //! [`stats::HOLD_EVERY`] ticks once Find stats has named their setters.
 //!
 //! Weather ([`weather`]) and vehicle spawn ([`vehicle`]) have finders too; Find all runs every
-//! finder and keeps what they found in the settings file ([`found`], read here at start).
+//! finder and keeps what they found in the settings file ([`found`], read here at start). The
+//! vehicle models are the title's own, read here from its vehicle registry while asked for.
+//!
+//! Freeze clock and Find clock pause ([`clock`]), and God mode's invincible flag with Find
+//! invincible ([`god`]), run here on the game thread as well.
 //!
 //! Teleport ([`teleport`]) needs a set-coords native that offline analysis did not pin: Find
 //! teleport ([`finder`]) names it in game, or `VICTORY_MOD_MENU_TP_NATIVE=<hash>:<slots>` does at
@@ -29,8 +33,10 @@
 
 pub mod candidates;
 pub mod census;
+pub mod clock;
 pub mod finder;
 pub mod found;
+pub mod god;
 pub mod guard;
 pub mod model;
 pub mod natives;
@@ -211,6 +217,11 @@ pub fn game_tick() {
         // SAFETY: the mapped image the scan ran over; every read is checked readable first.
         weather::refresh(|| unsafe { weather::read_table(table.base) });
     }
+    if vehicle::real_wanted() && TICKS.load(Relaxed) % vehicle::refresh_every() == 0 {
+        vehicle::refresh_real(|| vehicle::real_models(&vehicle::live_read, table.base));
+    }
+    clock::tick(&mut native);
+    god::hold(TICKS.load(Relaxed), stats::god_on(), &mut native);
     vehicle::spawn_tick(&mut native);
     finder::tick(&mut native);
     if QUEUE.idle() {

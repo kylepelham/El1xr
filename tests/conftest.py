@@ -31,6 +31,10 @@ os.environ.setdefault("ANYXBOXX_SYSTEM_RUNTIME", "0")
 # Un test qui passe par dev.py run_bench ne tue jamais les builds de la machine pour faire de la place
 # en mémoire engagée (dev_throttle.make_room) : il n'en demande aucune.
 os.environ["ANYXBOXX_GAME_COMMIT_GB"] = "0"
+# Ni attente ni refus pour la RAM libre de la machine (dev_throttle.writer_phys_gb / game_phys_gb) :
+# les tests qui les vérifient fixent leur seuil eux-mêmes.
+os.environ["ANYXBOXX_WRITER_PHYS_GB"] = "0"
+os.environ["ANYXBOXX_GAME_PHYS_GB"] = "0"
 # Cache de shaders propre à la session de tests : jamais celui de l'utilisateur.
 _dossier_de_test("ANYXBOXX_SHADER_CACHE", "anyxboxx-shader-cache-")
 # Sans DLL de TomBox dans les tests du runtime : ils vérifient nos DLL. Le dossier par défaut
