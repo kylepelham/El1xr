@@ -392,6 +392,20 @@ mod tests {
         ID.load(Ordering::SeqCst)
     }
 
+    /// Whether `ticks` moves within 30 s: a live thread on a loaded machine may wait well past
+    /// 50 ms for a core, so a short window cannot tell it from a stopped one.
+    fn moves(ticks: &AtomicU64) -> bool {
+        let at = ticks.load(Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+            if ticks.load(Ordering::SeqCst) != at {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Whether `ticks` stays the same for a short time.
     fn stopped(ticks: &AtomicU64) -> bool {
         let at = ticks.load(Ordering::SeqCst);
@@ -413,7 +427,7 @@ mod tests {
         let kept = busy(&KEPT);
         super::end_other_threads(&[kept]);
         let ended = stopped(&ENDS);
-        let still_running = !stopped(&KEPT);
+        let still_running = moves(&KEPT);
         // The test harness's threads are gone too: leave at once.
         println!(
             "{} {}",
