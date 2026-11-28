@@ -308,17 +308,20 @@ def gate(
     victory_dir: Path, repo_root: Path, coord_dir: Path, log_path: Path, crate: str | None,
     build_slot: Callable[[], ContextManager[object]] = contextlib.nullcontext,
     wait_room: Callable[[], object] = lambda: None,
+    card_guard: Callable[[], ContextManager[object]] = contextlib.nullcontext,
 ) -> tuple[bool, Build, dict[str, str]]:
     """Builds inside `build_slot()`, then outside it runs every check at once and logs them;
     whether all passed, the build, and the DEV line's fields. `wait_room()` runs before the checks
-    (they hold tens of GB of commit: `dev.py` waits there while a game run is short of it)."""
+    (they hold tens of GB of commit: `dev.py` waits there while a game run is short of it); the
+    checks run inside `card_guard()` (they make devices on the card: `dev_throttle.card_tests`)."""
     t0 = time.monotonic()
     with build_slot():
         b = build(victory_dir / "Cargo.toml", crate)
     steps: list[Step] = []
     if b.ok:
         wait_room()
-        steps = run_all(plan(b, victory_dir, repo_root, python_for_tests(repo_root, coord_dir)))
+        with card_guard():
+            steps = run_all(plan(b, victory_dir, repo_root, python_for_tests(repo_root, coord_dir)))
     write_log(log_path, b, steps)
     ok = b.ok and all(s.ok for s in steps)
     return ok, b, summary(b, steps, time.monotonic() - t0)

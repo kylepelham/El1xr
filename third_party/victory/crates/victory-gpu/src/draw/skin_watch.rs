@@ -234,8 +234,24 @@ impl State {
         let kind = self.skin_watch_kind(false)?;
         let frame = crate::frame::current();
         let mut before = None;
-        let rt = crate::skin_watch::target_of(kind);
+        let rt = match crate::skin_watch::target_of(kind) {
+            crate::skin_watch::Target::Index(i) => Some(i),
+            crate::skin_watch::Target::Auto => {
+                let formats: Vec<Option<u32>> = self
+                    .targets
+                    .iter()
+                    .map(|&t| {
+                        crate::resource::host_copy(t as This).map(|c| {
+                            // SAFETY: a live texture.
+                            unsafe { c.texture.GetDesc() }.Format.0 as u32
+                        })
+                    })
+                    .collect();
+                crate::skin_watch::auto_target(&formats)
+            }
+        };
         if (kind == LIGHTING || kind == RESOLVE)
+            && let Some(rt) = rt
             && let Some(&target) = self.targets.get(rt)
             && let Some(copy) = crate::resource::host_copy(target as This)
             && let Some(index) = crate::skin_watch::take_output(frame, kind)

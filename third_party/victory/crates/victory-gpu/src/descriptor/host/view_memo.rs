@@ -37,6 +37,19 @@
 //!   memoized so `flicker::made_view` keeps reporting them and level uploads show
 //!   at once.
 //! - Cleared when the list resets (`forget`) or the thread starts a new recording.
+//!
+//! (entryhitch, #16) `VICTORY_TABLE_VIEW_MEMO_KEEP=1` (Live, off by default):
+//! entries outlive the recording. Nothing in the safety above depends on the
+//! recording: an entry is used only while its kind's epoch is the one it was
+//! made at, and it holds the resource its descriptor shows (`kept`). Part Z
+//! (b5z 04_cc): 9,600-21,600 memo misses a frame against 13,000-35,000 hits,
+//! of them only 98-862 stale: nearly every miss was a record the thread had
+//! resolved in an earlier list, sent again through the global cache's lookups
+//! (`resource::host_copy`, `shadow::find`, `shadow::exact`, a shard lock) that
+//! are most of the per-slot cost (TABLE_PROF `view making`, 42.7-45 ms a frame
+//! in Part Y over 42,000 slots). With the switch a thread's entries go only
+//! when stale: swept at its next recording once an epoch moved (letting
+//! evicted copies go), and wholesale when its heap wraps.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -68,6 +81,21 @@ const STAT_FLUSH: u64 = 64;
 
 /// Memo hits, misses, stale rebuilds, batched copy calls, slots copied in batches.
 static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+static KEEP: victory_core::settings::Live =
+    victory_core::settings::Live::flag("VICTORY_TABLE_VIEW_MEMO_KEEP");
+
+/// Whether entries outlive the recording (`VICTORY_TABLE_VIEW_MEMO_KEEP`).
+pub(crate) fn keep_on() -> bool {
+    KEEP.get_bool()
+}
+
+/// Hits on entries an earlier list made (`VICTORY_TABLE_VIEW_MEMO_KEEP`); misses (with
+/// `VICTORY_VIEW_MISS_DIAG`) on a record new to the thread, on one an earlier list made that
+/// was still valid (a hit with the keep switch), on one stale.
+static KEPT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// The epochs at the last line (bumps per frame).
+static EPOCHS_SEEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Single-instruction multiply-rotate hasher for 64-bit record keys `(idx | gen << 32)`.
 #[derive(Default, Clone)]
@@ -319,6 +347,8 @@ impl CopyBatch {
 }
 
 struct MemoEntry {
+    /// The recording that made or last used it.
+    recording: u64,
     slot: u32,
     kind: Kind,
     epoch: u64,
@@ -335,6 +365,10 @@ pub(super) struct ViewMemo {
     next: u32,
     local_hits: u64,
     entries: HashMap<u64, MemoEntry, FastU64State>,
+    /// The epochs at the last sweep of stale entries.
+    swept: (u64, u64),
+    /// Overrides the keep switch (tests, benches).
+    force_keep: Option<bool>,
 }
 
 impl ViewMemo {
@@ -363,6 +397,8 @@ impl ViewMemo {
                 next: 0,
                 local_hits: 0,
                 entries: HashMap::with_capacity_and_hasher(256, FastU64State),
+                swept: (0, 0),
+                force_keep: None,
             })
         }
     }
@@ -381,6 +417,42 @@ impl ViewMemo {
             COUNTS[0].fetch_add(self.local_hits, Relaxed);
             self.local_hits = 0;
         }
+    }
+
+    fn keeps(&self) -> bool {
+        self.force_keep.unwrap_or_else(keep_on)
+    }
+
+    /// Entries stay across recordings (forced on or off; tests and benches).
+    #[cfg(test)]
+    pub(super) fn set_keep(&mut self, keep: bool) {
+        self.force_keep = Some(keep);
+    }
+
+    /// As [`forget`] for this memo (tests).
+    #[cfg(test)]
+    fn forget_for_test(&mut self, recording: u64) {
+        if self.recording != recording {
+            return;
+        }
+        if self.keeps() {
+            self.flush_local_hits();
+            self.recording = 0;
+            self.sweep();
+        } else {
+            self.clear();
+        }
+    }
+
+    /// Lets stale entries go (and the resources they hold), once an epoch moved since the last
+    /// sweep. Their slots come back when the heap wraps.
+    fn sweep(&mut self) {
+        let now = (Kind::Texture.epoch(), Kind::Buffer.epoch());
+        if now == self.swept {
+            return;
+        }
+        self.swept = now;
+        self.entries.retain(|_, e| e.epoch == e.kind.epoch());
     }
 
     pub(super) fn clear(&mut self) {
@@ -409,20 +481,50 @@ impl ViewMemo {
         mut flush: impl FnMut(&mut CopyBatch, usize, usize),
         keep: impl FnOnce(&ID3D12Resource),
     ) -> bool {
+        let keeps = self.keeps();
+        let diag = super::miss_diag::on();
         if self.recording != recording {
             if !batch.is_empty() {
                 flush(batch, self.start, self.step);
             }
             self.flush_local_hits();
             self.recording = recording;
-            self.next = 0;
-            self.entries.clear();
+            if keeps || diag {
+                self.sweep();
+            } else {
+                self.next = 0;
+                self.entries.clear();
+            }
         }
         let key = record_key(words);
         // Fast path: memo hit with matching resource/shadow epoch (zero locks, zero atomic RMW).
-        if let Some(entry) = self.entries.get(&key)
-            && entry.epoch == entry.kind.epoch()
-        {
+        let hit = match self.entries.get_mut(&key) {
+            Some(e) if e.epoch == e.kind.epoch() => {
+                if e.recording == recording {
+                    true
+                } else if keeps {
+                    e.recording = recording;
+                    KEPT[0].fetch_add(1, Relaxed);
+                    true
+                } else {
+                    KEPT[2].fetch_add(1, Relaxed);
+                    false
+                }
+            }
+            Some(_) => {
+                if diag {
+                    KEPT[3].fetch_add(1, Relaxed);
+                }
+                false
+            }
+            None => {
+                if diag {
+                    KEPT[1].fetch_add(1, Relaxed);
+                }
+                false
+            }
+        };
+        if hit && let Some(entry) = self.entries.get(&key) {
             if !batch.push_raw(dst_index, entry.slot) {
                 flush(batch, self.start, self.step);
                 let pushed = batch.push_raw(dst_index, entry.slot);
@@ -466,13 +568,15 @@ impl ViewMemo {
         keep: impl FnOnce(&ID3D12Resource),
     ) -> bool {
         let old = self.entries.remove(&key);
-        if old.is_some() {
+        if let Some(o) = &old {
             // Flush before overwriting the reused slot so no earlier slot in
             // this table can read the new descriptor with the old `kept` resource.
             if !batch.is_empty() {
                 flush(batch, self.start, self.step);
             }
-            COUNTS[2].fetch_add(1, Relaxed);
+            if o.epoch != o.kind.epoch() {
+                COUNTS[2].fetch_add(1, Relaxed);
+            }
         }
         let Some(kind) = kind_of(view) else {
             return false;
@@ -524,6 +628,7 @@ impl ViewMemo {
         self.entries.insert(
             key,
             MemoEntry {
+                recording: self.recording,
                 slot: local_slot,
                 kind,
                 epoch: epoch_before,
@@ -562,6 +667,7 @@ fn fill_slot(
             if use_cache_tex && matches!(view, View::Shader(..) | View::Placed(false, ..)) {
                 return view_cache::cache()?.copy_texture_memo(view, words, dst);
             }
+            super::miss_diag::note(super::miss_diag::Why::OtherKind);
             let kept = make(view, dst).and_then(|(k, _)| k)?;
             Some((kept, !is_empty_tiled(view)))
         }
@@ -570,6 +676,7 @@ fn fill_slot(
                 let kept = view_cache::cache()?.copy_buffer(view, words, dst)?;
                 return Some((kept, true));
             }
+            super::miss_diag::note(super::miss_diag::Why::OtherKind);
             let kept = make(view, dst).and_then(|(k, _)| k)?;
             Some((kept, true))
         }
@@ -592,7 +699,14 @@ pub(crate) fn forget(recording: u64) {
             && let Some(m) = memo.as_mut()
             && m.recording == recording
         {
-            m.clear();
+            if m.keeps() {
+                // The thread's entries stay; only the list is gone.
+                m.flush_local_hits();
+                m.recording = 0;
+                m.sweep();
+            } else {
+                m.clear();
+            }
         }
     });
 }
@@ -643,8 +757,25 @@ impl HostHeap {
 /// One line a second, once the memo was asked.
 pub(crate) fn line(frames: f64) {
     let c = COUNTS.each_ref().map(|a| a.swap(0, Relaxed));
+    let k = KEPT.each_ref().map(|a| a.swap(0, Relaxed));
+    let now = [Kind::Texture.epoch(), Kind::Buffer.epoch()];
+    let bumps = [0, 1].map(|i| now[i].saturating_sub(EPOCHS_SEEN[i].swap(now[i], Relaxed)));
     if frames <= 0.0 || c.iter().all(|&n| n == 0) {
         return;
+    }
+    if keep_on() || k.iter().any(|&n| n > 0) {
+        tracing::info!(
+            "table view memo across lists per frame (VICTORY_TABLE_VIEW_MEMO_KEEP={}): {:.0} hits on an earlier list's entries; \
+             misses (VICTORY_VIEW_MISS_DIAG): {:.0} records new to the thread, {:.0} valid from an earlier list, {:.0} stale; \
+             epoch bumps {:.1} texture, {:.1} buffer",
+            u8::from(keep_on()),
+            k[0] as f64 / frames,
+            k[1] as f64 / frames,
+            k[2] as f64 / frames,
+            k[3] as f64 / frames,
+            bumps[0] as f64 / frames,
+            bumps[1] as f64 / frames,
+        );
     }
     let avg = if c[3] > 0 {
         c[4] as f64 / c[3] as f64

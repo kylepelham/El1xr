@@ -139,6 +139,7 @@ pub mod frame;
 mod frame_times;
 pub mod frametime;
 pub mod hitch;
+mod hitch_bind;
 pub mod host_facts;
 #[cfg(windows)]
 pub mod card_awake;
@@ -168,6 +169,8 @@ mod menu_shot;
 pub mod modmenu;
 #[cfg(windows)]
 mod overlay;
+#[cfg(windows)]
+mod overlay_split;
 #[cfg(windows)]
 mod pacing;
 #[cfg(windows)]
@@ -305,6 +308,8 @@ mod skin_fill;
 #[cfg(windows)]
 mod ramline;
 #[cfg(windows)]
+mod present_beside;
+#[cfg(windows)]
 mod working_set_floor;
 #[cfg(windows)]
 mod shadow;
@@ -392,6 +397,7 @@ pub use wc_skip::title_memory_reserved;
 #[cfg(windows)]
 pub use shadow::LazyAccessHold;
 #[cfg(windows)]
+pub use watch::remap_split::line as remap_split_line;
 pub use watch::{
     Remapping, notify_view_writes, title_memory_reading, title_memory_reading_range, title_memory_remapped,
     title_pages_committed,

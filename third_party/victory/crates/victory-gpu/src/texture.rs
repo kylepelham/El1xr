@@ -23,8 +23,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use crate::host::{HostList, host};
 use crate::object::This;
 
-#[cfg(all(test, windows))]
-mod alias_cast;
+pub(crate) mod alias_cast;
 pub(crate) mod alias_skip;
 pub(crate) mod blind_hash;
 pub(crate) mod card_mips;
@@ -240,11 +239,26 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     const COPY_DEST: u32 = 0x400;
     const COPY_SOURCE: u32 = 0x800;
     let stale = crate::resource::card_kept::alias_fill(placed, source);
+    // (The source first: with `VICTORY_ALIAS_CAST` the placed texture's host
+    // copy, made now, can be the source's own.)
+    let shared = crate::resource::host_resource(source);
     let Some(to) = crate::resource::host_resource(placed) else {
         return false;
     };
-    // `VICTORY_ALIAS_STALE_SKIP`: a stale target's fill from a newer writer, or left out.
     let to_raw = windows::core::Interface::as_raw(to) as usize;
+    // (`VICTORY_ALIAS_CAST`) One texture: nothing to copy, and nothing may be
+    // copied in (that would write the target). A stale target with a newer
+    // writer (`VICTORY_ALIAS_STALE_SKIP` would fill from it) is counted: the
+    // view reads the stale target.
+    if alias_cast::on() && shared == Some(to) {
+        let (choice, _) = crate::resource::alias_stale::decide(placed, source, to_raw, stale);
+        if matches!(choice, crate::resource::alias_stale::Choice::From(_)) {
+            alias_cast::note_stale_shared();
+        }
+        alias_cast::note_left_out();
+        return true;
+    }
+    // `VICTORY_ALIAS_STALE_SKIP`: a stale target's fill from a newer writer, or left out.
     let (choice, newer) = crate::resource::alias_stale::decide(placed, source, to_raw, stale);
     let source = match (choice, &newer) {
         (crate::resource::alias_stale::Choice::Skip, _) => {
@@ -260,6 +274,9 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     let Some(from) = crate::resource::host_resource(source) else {
         return false;
     };
+    if alias_cast::on() {
+        alias_cast::note_copied();
+    }
     let Some(host) = host() else { return false };
     let inside = crate::resource::placed_inside::inside_parts(placed, source)
         .or_else(|| crate::resource::alias_compatible::copy_parts(placed, source));
