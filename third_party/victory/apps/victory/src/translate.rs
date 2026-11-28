@@ -1155,7 +1155,7 @@ mod tests {
                                 .iter()
                                 .copied()
                                 .filter(|u| {
-                                    !(u.kind == ResourceType::Srv
+                                    !(matches!(u.kind, ResourceType::Srv | ResourceType::Uav)
                                         && host.table_address_srvs.contains(&(u.slot, u.table_offset_dwords)))
                                 })
                                 .collect();
