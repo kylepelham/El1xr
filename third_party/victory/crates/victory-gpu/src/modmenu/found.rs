@@ -1,10 +1,11 @@
 //! (El1xr) What the finders found, kept in the settings file as `VICTORY_MOD_MENU_FOUND` so later
 //! launches use it without searching: `tp=<hash>:<slots>;health=<hash>:<slots>:<float>;
 //! armour=<hash>:<slots>:<float>:<getter>;wanted=<hash>:<slots>:<float>:<getter>;
-//! weather=<hash>;vehicle=<create>:<slots>:<model>:<request>:<loaded>` (hashes in hex, float 0 or
-//! 1, absent parts not found). Read at start ([`apply`]); written by Find all ([`save`]).
+//! weather=<hash>;vehicle=<create>:<slots>:<model>:<request>:<loaded>;pause=<hash>;god=<hash>:<on>`
+//! (hashes in hex, float and on 0 or 1, absent parts not found). Read at start ([`apply`]); written
+//! by Find all ([`save`]).
 
-use super::{stats, teleport, vehicle, weather};
+use super::{clock, god, stats, teleport, vehicle, weather};
 
 pub const SETTING: &str = "VICTORY_MOD_MENU_FOUND";
 
@@ -51,6 +52,12 @@ pub fn format() -> String {
             v.create, v.slots, v.model, v.request, v.loaded
         ));
     }
+    if let Some(h) = clock::found() {
+        parts.push(format!("pause={h:x}"));
+    }
+    if let Some((h, on)) = god::found() {
+        parts.push(format!("god={h:x}:{on}"));
+    }
     parts.join(";")
 }
 
@@ -89,6 +96,11 @@ pub fn apply(v: &str) -> Vec<String> {
                     loaded: hex(l)?,
                 });
                 Some(())
+            })(),
+            ("pause", [h]) => hex(h).filter(|&h| clock::set_found(h)).map(|_| ()),
+            ("god", [h, on]) => (|| {
+                let on = u8::from(flag(on)?);
+                god::set_found(hex(h)?, on).then_some(())
             })(),
             _ => None,
         };

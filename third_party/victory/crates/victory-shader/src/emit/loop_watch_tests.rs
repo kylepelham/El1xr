@@ -171,6 +171,8 @@ fn position_vs() -> HostShader {
         root_uavs: Vec::new(),
         root_indexed_views: Vec::new(),
         half_views: Vec::new(),
+        table_address_srvs: Vec::new(),
+        table_address_places: Vec::new(),
     }
 }
 

@@ -957,7 +957,7 @@ struct Views {
 /// table is looked up here, on several recording threads at once in the
 /// world. Readers share it; only a view not seen before (a new table entry
 /// or shape) and a released resource take it alone.
-static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
+static VIEWS: crate::brlock::BrLock<Views> = crate::brlock::BrLock::new(Views {
     list: Vec::new(),
     #[cfg(all(windows, feature = "diagnostics"))]
     address_entries: [0, 0],
@@ -1262,12 +1262,34 @@ fn words_for(view: View) -> [u32; 2] {
     views_write().entry(view)
 }
 
-fn views_read() -> std::sync::RwLockReadGuard<'static, Views> {
-    crate::table_prof::timed_read(|| VIEWS.read().unwrap_or_else(|e| e.into_inner()))
+fn views_read() -> crate::brlock::ReadGuard<'static, Views> {
+    crate::table_prof::timed_read(|| VIEWS.read())
 }
 
-fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
-    VIEWS.write().unwrap_or_else(|e| e.into_inner())
+fn views_write() -> crate::brlock::WriteGuard<'static, Views> {
+    VIEWS.write()
+}
+
+/// For `commit_rest`: count of live shader-visible descriptor heaps and estimated CPU bytes
+/// held by their per-slot shadow arrays (`made`, `made_too`, `copied`, `kept`, flags, strides).
+#[cfg(windows)]
+pub(crate) fn heap_shadow_stats() -> (usize, u64) {
+    // Per-slot CPU shadow overhead in `HostHeap`: ~72 B/slot across `made` (8), `made_too` (8),
+    // `copied` (8), `kept` Mutex<Option<ID3D12Resource>> (~24), `tabled`/`slot_flags`/strides (~24).
+    const BYTES_PER_SLOT: u64 = 72;
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut bytes = 0u64;
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed on drop under `.write()`).
+        let heap = unsafe { &*(at as *const Heap) };
+        bytes += u64::from(heap.desc.count) * BYTES_PER_SLOT;
+    }
+    (heaps.len(), bytes)
+}
+
+#[cfg(windows)]
+pub(crate) fn views_count() -> u64 {
+    views_read().list.len() as u64
 }
 
 /// For the memory line: the distinct views kept ([`Views`]), those of them
@@ -1359,6 +1381,25 @@ fn wait_for(resource: usize, handle: u64) {
         // may have been taken by `make_waiting` before this slot was noted.
         texture_made(resource);
     }
+}
+
+/// (El1xr) Synchronously clears every descriptor slot across all shader-visible heaps holding
+/// any `ID3D12Resource` in `raws` (used by `crate::inplace_free` after waiting for GPU idle).
+#[cfg(windows)]
+pub(crate) fn evict_resources_sync(raws: &std::collections::HashSet<usize>) -> u64 {
+    if raws.is_empty() {
+        return 0;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut cleared = 0u64;
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed on drop under `.write()`).
+        let Some(Some(host)) = unsafe { &*(at as *const Heap) }.host.get() else {
+            continue;
+        };
+        cleared += host.evict_resources_sync(raws);
+    }
+    cleared
 }
 
 /// For `crate::resource::slot_evict`: of the host textures `raws` (raw
@@ -1641,7 +1682,7 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
 fn view_with(
     i: u32,
     generation: u32,
-    held: &mut Option<std::sync::RwLockReadGuard<'static, Views>>,
+    held: &mut Option<crate::brlock::ReadGuard<'static, Views>>,
 ) -> Option<View> {
     match generation >> KIND_SHIFT {
         0 => {
@@ -2541,7 +2582,6 @@ mod tests {
         let entries = || {
             VIEWS
                 .read()
-                .unwrap()
                 .list
                 .iter()
                 .filter(|(v, _)| mine(v))
@@ -2550,7 +2590,6 @@ mod tests {
         let shapes = || {
             VIEWS
                 .read()
-                .unwrap()
                 .shapes
                 .iter()
                 .filter(|s| s.1 == resource)
