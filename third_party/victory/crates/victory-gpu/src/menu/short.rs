@@ -76,6 +76,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_DSTORAGE_HOLD_BARRIER", "Auto-submits keep reads behind a held DirectStorage status in order."),
     ("VICTORY_DSTORAGE_POLL_WAIT", "The game's disk-read poll returns as reads finish, not a timer tick later."),
     ("VICTORY_DSTORAGE_STAGING_MB", "More DirectStorage reads in flight at once, for faster loading."),
+    ("VICTORY_DSTORAGE_WORLD_BOOST", "Disk reads run at normal priority for a while after world entry."),
     ("VICTORY_EARLY_TEXTURES_MS", "Time budget per frame for early placed textures, in ms."),
     ("VICTORY_EXPOSURE_EARLY", "Makes the auto-exposure pipelines early, so the world is not black."),
     ("VICTORY_EXPOSURE_WATCH", "Logs the exposure passes' targets and the constants they read."),
