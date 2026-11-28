@@ -1987,6 +1987,8 @@ impl HostHeap {
         // table waits for them, up to `VICTORY_DYNAMIC_WAIT_MS` (30; 0: refused at once, as
         // before), before it is given up.
         let wait = DYNAMIC_WAIT_MS.get();
+        #[cfg(test)]
+        let wait = DYNAMIC_WAIT_TEST.with_borrow(|t| t.as_ref().map_or(wait, |t| t.0));
         let began = std::time::Instant::now();
         let deadline = std::time::Duration::from_millis(wait);
         let mut waited = false;
@@ -2035,6 +2037,12 @@ impl HostHeap {
                     .fetch_min(n, std::sync::atomic::Ordering::Relaxed);
             }
             waited = true;
+            #[cfg(test)]
+            DYNAMIC_WAIT_TEST.with_borrow(|t| {
+                if let Some((_, blocked)) = t {
+                    let _ = blocked.send(());
+                }
+            });
             let remaining = deadline.saturating_sub(elapsed);
             guard = self
                 .released
@@ -6066,6 +6074,14 @@ static DYNAMIC_WAIT_MS: victory_core::settings::Live = victory_core::settings::L
     v.and_then(|v| v.trim().parse().ok()).unwrap_or(30)
 });
 
+#[cfg(test)]
+thread_local! {
+    /// This thread's [`HostHeap::dynamic`] wait in ms in place of `VICTORY_DYNAMIC_WAIT_MS`,
+    /// and a channel told each time it is about to wait.
+    static DYNAMIC_WAIT_TEST: std::cell::RefCell<Option<(u64, std::sync::mpsc::Sender<()>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 static TEXTURE_RECHECK_MS: victory_core::settings::Live = victory_core::settings::Live::new("VICTORY_TEXTURE_RECHECK_MS", |v| {
     v.and_then(|v| v.parse::<u64>().ok()).map(|ms| ms.max(1)).unwrap_or(4)
 });
@@ -7947,11 +7963,22 @@ mod dynamic_bits_tests {
         let fill_a = heap.dynamic(heap.dynamic - 17).unwrap();
         let fill_b = heap.dynamic(16).unwrap();
         let waiter_heap = std::sync::Arc::clone(&heap);
-        let handle = std::thread::spawn(move || waiter_heap.dynamic(16));
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        // The waiter's own wait (60 s, not the default 30 ms, which a loaded machine overran
+        // before the release came), and word when it blocks: the release comes only then.
+        let (blocked, waiting) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            super::DYNAMIC_WAIT_TEST.set(Some((60_000, blocked)));
+            waiter_heap.dynamic(16)
+        });
+        waiting.recv().expect("the waiter did not block on the full ring");
+        let released = std::time::Instant::now();
         heap.release(heap.id(), fill_b, 16);
         let got = handle.join().unwrap();
         assert_eq!(got, Some(fill_b));
+        assert!(
+            released.elapsed() < std::time::Duration::from_secs(30),
+            "the release did not wake the waiter: it waited out its time"
+        );
         heap.release(heap.id(), fill_a, heap.dynamic - 17);
         heap.release(heap.id(), fill_b, 16);
     }
