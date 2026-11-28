@@ -51,6 +51,10 @@
   Optional. The release-family cargo profile to build and run (default release; release-lto: fat LTO and one codegen
   unit, in target\release-lto). -Diag wins over it.
 
+.PARAMETER SkipBuild
+  Optional. Skips `cargo build` and runs the already-built victory.exe directly (fails clearly if missing).
+  Required under `dev.py --quiet` where other worktrees' cargo processes are suspended.
+
 .PARAMETER SkipPipelines
   Optional. Passed unchanged to VICTORY_SKIP_PIPELINES when given.
 
@@ -138,6 +142,7 @@ param(
     [switch]$FrametimeDump,
     [switch]$Diag,
     [ValidateSet('release', 'release-lto')][string]$CargoProfile = 'release',
+    [switch]$SkipBuild,
     [string]$SkipPipelines,
     [switch]$NoTunedSettings,
     [switch]$Dred,
@@ -184,20 +189,27 @@ if ($useDiag) {
     $exe = Join-Path $target 'release\victory.exe'
 }
 
-# Always ask cargo: it does nothing when victory.exe is current, and rebuilds it after a pull that changes
-# third_party/victory (an old victory.exe would ignore the settings the new tree reads).
+# Always ask cargo unless -SkipBuild is passed: cargo does nothing when victory.exe is current, and rebuilds it after
+# a pull that changes third_party/victory (an old victory.exe would ignore the settings the new tree reads).
 Write-Host 'El1xr by Bone/Nevaa, running on VIctory (Marvisak and contributors).'
-Write-Host "Building VIctory ($(if ($useDiag) { 'diag profile, diagnostics feature' } else { $CargoProfile }))..."
-# Windows PowerShell 5.1 wraps redirected native stderr (`2>`) in NativeCommandError, which
-# $ErrorActionPreference = 'Stop' turns into a terminating error on benign warnings; rely on $LASTEXITCODE.
-$prevErrorAction = $ErrorActionPreference
-try {
-    $ErrorActionPreference = 'Continue'
-    & cargo build @profileArgs --manifest-path $manifest
-} finally {
-    $ErrorActionPreference = $prevErrorAction
+if ($SkipBuild) {
+    if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
+        throw "-SkipBuild requested but '$exe' does not exist (build it first with dev.py build or cargo build)."
+    }
+    Write-Host "Skipping cargo build; using existing $exe"
+} else {
+    Write-Host "Building VIctory ($(if ($useDiag) { 'diag profile, diagnostics feature' } else { $CargoProfile }))..."
+    # Windows PowerShell 5.1 wraps redirected native stderr (`2>`) in NativeCommandError, which
+    # $ErrorActionPreference = 'Stop' turns into a terminating error on benign warnings; rely on $LASTEXITCODE.
+    $prevErrorAction = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        & cargo build @profileArgs --manifest-path $manifest
+    } finally {
+        $ErrorActionPreference = $prevErrorAction
+    }
+    if ($LASTEXITCODE -ne 0) { throw "cargo build failed (exit code $LASTEXITCODE)." }
 }
-if ($LASTEXITCODE -ne 0) { throw "cargo build failed (exit code $LASTEXITCODE)." }
 
 # No victory.toml is needed: VIctory reads the game folder from VICTORY_GAME_DIR.
 $env:VICTORY_GAME_DIR = $GameDir
