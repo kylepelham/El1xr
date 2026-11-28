@@ -1,0 +1,185 @@
+"""Test runs (they make D3D12 devices on the card) never share the card with a game run:
+`dev_throttle.card_tests` / `clear_card_tests`, and their wiring in dev.py and dev_gate."""
+
+import contextlib
+import importlib.util
+import json
+import os
+import sys
+import threading
+import time
+from pathlib import Path
+
+TOOLS = Path(__file__).resolve().parents[1] / "tools"
+if str(TOOLS) not in sys.path:
+    sys.path.insert(0, str(TOOLS))
+
+import dev_throttle  # noqa: E402
+
+
+def load_dev():
+    spec = importlib.util.spec_from_file_location("dev", TOOLS / "dev.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_tests_wait_without_a_time_limit_while_a_game_run_holds_the_gpu_lock(tmp_path, monkeypatch):
+    marker = dev_throttle.card_marker(tmp_path, 4242)
+    held = iter([True] * 50 + [False])
+    seen_marker_at_check = []
+
+    def fake_held(_path):
+        seen_marker_at_check.append(marker.exists())
+        return next(held)
+
+    monkeypatch.setattr(dev_throttle, "held_by_other", fake_held)
+    slept = []
+    lines = []
+    with dev_throttle.card_tests(tmp_path, tmp_path / "gpu.lock", "gate", poll_s=600.0,
+                                 sleep=slept.append, out=lines.append, pid=4242) as waited:
+        assert marker.exists()
+        assert waited >= 0
+    # 50 checks under a held lock, each followed by a wait; the marker was there at every check
+    # (written before it), and is gone after the tests.
+    assert len(slept) == 50 and all(s == 600.0 for s in slept)
+    assert all(seen_marker_at_check)
+    assert not marker.exists()
+    assert any("waiting for the gpu lock" in line for line in lines)
+    assert not any("going on" in line for line in lines)
+
+
+def test_no_marker_is_left_while_waiting(tmp_path, monkeypatch):
+    marker = dev_throttle.card_marker(tmp_path, 7)
+    states = iter([True, True, False])
+    monkeypatch.setattr(dev_throttle, "held_by_other", lambda _p: next(states))
+    during_wait = []
+    with dev_throttle.card_tests(tmp_path, tmp_path / "gpu.lock", "test",
+                                 sleep=lambda _s: during_wait.append(marker.exists()), out=lambda _l: None, pid=7):
+        pass
+    assert during_wait == [False, False]
+
+
+def test_a_real_held_gpu_lock_blocks_tests_until_released(tmp_path):
+    gpu = tmp_path / "gpu.lock"
+    released = threading.Event()
+    started = []
+
+    def run_tests():
+        with dev_throttle.card_tests(tmp_path, gpu, "gate", poll_s=0.05, out=lambda _l: None):
+            started.append(released.is_set())
+
+    with dev_throttle.hold_first_free([gpu], "bench", 5.0):
+        t = threading.Thread(target=run_tests)
+        t.start()
+        time.sleep(0.5)
+        assert started == []
+        released.set()
+    t.join(10)
+    assert started == [True]
+
+
+class Proc:
+    def __init__(self, pid, kids=(), cmd=("python", "dev.py", "gate")):
+        self.pid, self.kids, self.cmd, self.killed = pid, list(kids), list(cmd), False
+
+    def children(self, recursive=False):
+        return list(self.kids)
+
+    def cmdline(self):
+        return self.cmd
+
+    def kill(self):
+        self.killed = True
+
+
+class Ps:
+    def __init__(self, me, procs):
+        self.me, self.procs, self.waited = me, procs, []
+
+    def Process(self, pid=None):  # noqa: N802 (psutil's name)
+        return self.procs[self.me if pid is None else pid]
+
+    def pid_exists(self, pid):
+        return pid in self.procs
+
+    def wait_procs(self, procs, timeout=None):
+        self.waited.extend(procs)
+        return procs, []
+
+
+def test_taking_the_gpu_lock_stops_live_test_runs_and_drops_stale_markers(tmp_path):
+    test_exe = Proc(11, cmd=("victory_shader-123.exe",))
+    gate = Proc(10, kids=[test_exe])
+    me = Proc(1)
+    ps = Ps(1, {1: me, 10: gate, 11: test_exe})
+    folder = tmp_path / dev_throttle.CARD_TESTS_DIR
+    folder.mkdir()
+    for pid in (10, 99, 1):  # live gate, a dead process's, this process's own
+        (folder / str(pid)).write_text("gate\n", encoding="utf-8")
+    lines = []
+    stopped = dev_throttle.clear_card_tests(tmp_path, "bench", psutil_module=ps, out=lines.append)
+    assert stopped == 1
+    assert test_exe.killed and not gate.killed
+    assert ps.waited == [test_exe]
+    assert sorted(p.name for p in folder.iterdir()) == ["1"]
+    entry = json.loads(dev_throttle.preempt_marker(tmp_path, 10).read_text(encoding="utf-8"))
+    assert entry["owner"] == 10 and entry["by"] == "bench"
+    assert any("stopping the tests of pid 10" in line for line in lines)
+
+
+def test_no_markers_folder_is_nothing_to_do(tmp_path):
+    assert dev_throttle.clear_card_tests(tmp_path, "bench", psutil_module=Ps(1, {1: Proc(1)})) == 0
+
+
+def test_the_gate_runs_its_checks_inside_the_card_guard(tmp_path, monkeypatch):
+    import dev_gate
+
+    order = []
+
+    @contextlib.contextmanager
+    def guard():
+        order.append("guard in")
+        yield
+        order.append("guard out")
+
+    def fake_run_all(steps):
+        order.append("checks")
+        for s in steps:
+            s.ok = True
+        return steps
+
+    monkeypatch.setattr(dev_gate, "build", lambda _m, _c: dev_gate.Build(True, 0.0, [("victory_formats", "f.exe")]))
+    monkeypatch.setattr(dev_gate, "run_all", fake_run_all)
+    ok, _b, _f = dev_gate.gate(tmp_path, tmp_path, tmp_path, tmp_path / "gate.log", None,
+                               wait_room=lambda: order.append("room"), card_guard=guard)
+    assert ok
+    assert order == ["room", "guard in", "checks", "guard out"]
+
+
+def test_dev_gate_and_test_pass_the_card_guard_and_the_gpu_lock_clears_tests(tmp_path, monkeypatch):
+    dev = load_dev()
+    monkeypatch.setattr(dev, "LOCKS_DIR", tmp_path)
+    monkeypatch.setattr(dev, "ensure_coord_dirs", lambda: None)
+    monkeypatch.setattr(dev.dev_throttle, "disk_free_gb", lambda _path: 500.0)
+    monkeypatch.setattr(dev.dev_throttle, "below_normal_priority", lambda: None)
+    monkeypatch.setattr(dev.dev_throttle, "resume_stale_builds", lambda *_a, **_k: None)
+    monkeypatch.setattr(dev, "DEV_DIR", tmp_path)
+    guards = []
+
+    def fake_gate(*args, **kwargs):
+        card_guard = args[7] if len(args) > 7 else kwargs["card_guard"]
+        with card_guard():
+            guards.append(dev_throttle.card_marker(tmp_path, os.getpid()).exists())
+        return True, dev.dev_gate.Build(True, 0.0, []), {"wall_s": "0"}
+
+    monkeypatch.setattr(dev.dev_gate, "gate", fake_gate)
+    args = type("A", (), {"runs": 1, "crate": None})()
+    assert dev.cmd_gate(args) == 0
+    assert dev.cmd_test(args) == 0
+    assert guards == [True, True]
+
+    cleared = []
+    monkeypatch.setattr(dev.dev_throttle, "clear_card_tests", lambda d, tag, out=None: cleared.append((d, tag)))
+    with dev.acquire_gpu_lock("bench:x", timeout_s=1.0):
+        assert cleared == [(tmp_path, "bench:x")]

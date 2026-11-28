@@ -98,7 +98,11 @@ mod hit_only;
 #[cfg(all(test, windows))]
 mod descriptor_tests;
 #[cfg(all(test, windows))]
+mod typed_address_tests;
+#[cfg(all(test, windows))]
 mod diff_tests;
+#[cfg(all(test, windows))]
+mod envbrdf_tests;
 #[cfg(all(test, windows))]
 mod intersect_tests;
 #[cfg(all(test, windows))]
@@ -181,6 +185,7 @@ pub use lower::thread_limit::on as dispatchx_mask;
 pub use lower::heap_address::on as heap_view_address;
 pub use lower::buffer_address::on as heap_buffer_address;
 pub use lower::buffer_address::table_buffers as heap_table_buffers;
+pub use lower::typed_address::{code as heap_typed_buffer_code, on_typed as heap_typed_buffers, STRIDE_MASK as HEAP_TYPED_STRIDE_MASK};
 pub use lower::mask_elsewhere::on as mask_elsewhere;
 pub use lower::halves::{HalfViewsOff, half_views_off};
 pub use lower::f16_round::on as f16_round_mode;
