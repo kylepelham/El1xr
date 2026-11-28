@@ -150,6 +150,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_LAND_BEFORE_REMAP", "Flights writing texture pages land before the title remaps them."),
     ("VICTORY_LDS_PRIVATE", "Wave64 compute with per-lane LDS runs in waves of 32, no barriers."),
     ("VICTORY_LDS_UNIFORM_STRICT", "Stricter check before treating a shared-memory read as wave-uniform."),
+    ("VICTORY_LIBRARY_BESIDE", "Opens the pipeline library early; boot draws do not wait for it."),
     ("VICTORY_LIMIT_EXITS", "Plain-jump compute loops test their limit at their exits."),
     ("VICTORY_LIVE_RESOLUTION", "Resolution, upscaler and quality change in game, without a restart."),
     ("VICTORY_LOG", "Log filter, such as info or debug."),

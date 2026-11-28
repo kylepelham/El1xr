@@ -511,6 +511,10 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let scene_first = scene_said::first(p, first_use);
     if p.made.get().is_none() {
         start(p, REQUESTED, 0);
+        // `VICTORY_LIBRARY_BESIDE`: while the library opens, made here.
+        if super::library_beside::on() && super::library::opening() {
+            super::library_beside::needed(true, || p.make());
+        }
         screen_wait::front(p);
         if p.scene_input {
             wait_scene_input(p, crate::frame::current());
@@ -969,8 +973,11 @@ impl Queue {
         }
     }
 
-    fn pop(&mut self) -> Option<Arc<Pending>> {
-        let p = self.requested.pop_front().or_else(|| {
+    /// The next to make, and whether a draw asked for it.
+    fn pop(&mut self) -> Option<(Arc<Pending>, bool)> {
+        let asked = self.requested.pop_front();
+        let needed = asked.is_some();
+        let p = asked.or_else(|| {
             // An early entry can have been promoted and claimed already.
             std::iter::from_fn(|| self.early.pop().map(|e| e.p))
                 .find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY)
@@ -980,7 +987,7 @@ impl Queue {
         if p.eager.load(Ordering::Relaxed) {
             self.eager -= 1;
         }
-        Some(p)
+        Some((p, needed))
     }
 }
 
@@ -1020,7 +1027,7 @@ fn start(p: &Arc<Pending>, priority: u8, rank: u32) {
     }
 }
 
-fn next() -> Arc<Pending> {
+fn next() -> (Arc<Pending>, bool) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         if let Some(p) = queue.pop() {
@@ -1063,7 +1070,8 @@ fn workers() -> bool {
                         let _ = SetThreadPriority(GetCurrentThread(), worker_priority());
                     }
                     loop {
-                        next().make();
+                        let (p, needed) = next();
+                        super::library_beside::needed(needed, || p.make());
                         if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
                             drained();
                         } else {
@@ -1528,10 +1536,10 @@ mod tests {
         assert_eq!(queue.push(&promoted, REQUESTED, 0), Some(false));
         assert_eq!(queue.push(&promoted, REQUESTED, 0), None);
 
-        assert!(Arc::ptr_eq(&queue.pop().unwrap(), &requested));
-        assert!(Arc::ptr_eq(&queue.pop().unwrap(), &promoted));
+        assert!(Arc::ptr_eq(&queue.pop().unwrap().0, &requested));
+        assert!(Arc::ptr_eq(&queue.pop().unwrap().0, &promoted));
         assert_eq!(queue.push(&promoted, REQUESTED, 0), None);
-        assert!(Arc::ptr_eq(&queue.pop().unwrap(), &earlier));
+        assert!(Arc::ptr_eq(&queue.pop().unwrap().0, &earlier));
         assert!(queue.pop().is_none());
     }
 
@@ -1545,7 +1553,7 @@ mod tests {
         assert_eq!(queue.push(&first, EARLY, 3), Some(true));
         assert_eq!(queue.push(&requested, REQUESTED, 0), Some(true));
         for expected in [&requested, &first, &second, &late] {
-            assert!(Arc::ptr_eq(&queue.pop().unwrap(), expected));
+            assert!(Arc::ptr_eq(&queue.pop().unwrap().0, expected));
         }
         assert!(queue.pop().is_none());
     }
@@ -1568,12 +1576,12 @@ mod tests {
         assert_eq!(queue.push(&asked, REQUESTED, 0), Some(true));
         assert_eq!(queue.push(&b, REQUESTED, 0), Some(false));
         for expected in [&asked, &b, &listed] {
-            assert!(Arc::ptr_eq(&queue.pop().unwrap(), expected));
+            assert!(Arc::ptr_eq(&queue.pop().unwrap().0, expected));
         }
         assert_eq!(queue.eager, 1);
         assert!(queue.push_eager(&c, 2));
         for expected in [&a, &c] {
-            assert!(Arc::ptr_eq(&queue.pop().unwrap(), expected));
+            assert!(Arc::ptr_eq(&queue.pop().unwrap().0, expected));
         }
         assert!(queue.pop().is_none());
         assert_eq!(queue.eager, 0);
