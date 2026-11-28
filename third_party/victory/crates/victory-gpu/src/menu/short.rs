@@ -271,6 +271,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_WIDE_LOCK", "Listed shaders keep their wave-wide form when translated at once."),
     ("VICTORY_WIDE_REFRESH", "Spreads a flush's host copy refreshes over helper threads."),
     ("VICTORY_WIDE_WAKE_ONE", "Wakes only as many helper threads as there are jobs."),
+    ("VICTORY_WORKING_SET_FLOOR", "Keeps a floor of game RAM Windows cannot trim when the PC runs short."),
     ("VICTORY_WREXEC_SCC", "Waterfall loops leave SCC false after them, instead of a refusal."),
     ("VICTORY_ZERO_OUT", "Listed shader programs clear their outputs instead of running."),
 ];

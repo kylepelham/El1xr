@@ -271,6 +271,7 @@ pub(crate) fn log() {
     m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: a sized structure.
     unsafe { GlobalMemoryStatusEx(&mut m) };
+    crate::working_set_floor::tick(c.WorkingSetSize as u64, m.ullTotalPhys);
     let copies = crate::shadow::memory();
     let staged = crate::texture::memory();
     let alive: Vec<u64> = crate::host::ALIVE.iter().map(|a| a.load(Relaxed)).collect();
@@ -318,7 +319,7 @@ pub(crate) fn log() {
          card copies {} MB (before twins {} MB); card (VRAM) {} MB in use of {} MB budget, shared {} MB in use; \
          host texture VRAM by kind: filled {} MB, filled placed {} MB, targets {} MB, depth {} MB, uav {} MB, twins {} MB, \
          filled idle but held {} MB, filled duplicates at one address {} MB; evicted under pressure {} {} MB; \
-         evicted with slots (VICTORY_SLOT_EVICT) {} textures {} MB, {} slots reset, {} came back ({} within 2 s, away {} ms in all), {} given up{}{}",
+         evicted with slots (VICTORY_SLOT_EVICT) {} textures {} MB, {} slots reset, {} came back ({} within 2 s, away {} ms in all), {} given up{}{}{}",
         mb(c.WorkingSetSize as u64),
         mb(c.PagefileUsage as u64),
         mb(m.ullAvailPhys),
@@ -375,6 +376,7 @@ pub(crate) fn log() {
         sev[6],
         upload_line(),
         rebar_line(),
+        crate::working_set_floor::line(),
     );
     crate::commitline::log(card, c.PagefileUsage as u64, c.PeakPagefileUsage as u64);
 }
