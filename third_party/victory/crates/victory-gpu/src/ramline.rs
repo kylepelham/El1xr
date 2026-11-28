@@ -59,12 +59,12 @@ fn resident(ranges: &[(usize, usize)]) -> (u64, u64) {
 }
 
 /// A committed private or mapped region of the address space.
-struct Region {
-    base: usize,
-    len: usize,
-    alloc: usize,
-    mapped: bool,
-    protect: u32,
+pub(crate) struct Region {
+    pub(crate) base: usize,
+    pub(crate) len: usize,
+    pub(crate) alloc: usize,
+    pub(crate) mapped: bool,
+    pub(crate) protect: u32,
 }
 
 /// Committed private and mapped regions of the whole address space, by address.
@@ -252,6 +252,7 @@ fn sampler() {
                 mb(victory_core::heapcount::RUST_HEAP[0].load(Relaxed)),
                 mb(victory_core::heapcount::RUST_HEAP[1].load(Relaxed)),
             );
+            crate::commit_rest::log(&regions, c.PagefileUsage as u64, by_kind[3].0);
         });
     });
 }
@@ -271,6 +272,7 @@ pub(crate) fn log() {
     m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: a sized structure.
     unsafe { GlobalMemoryStatusEx(&mut m) };
+    crate::working_set_floor::tick(c.WorkingSetSize as u64, m.ullTotalPhys);
     let copies = crate::shadow::memory();
     let staged = crate::texture::memory();
     let alive: Vec<u64> = crate::host::ALIVE.iter().map(|a| a.load(Relaxed)).collect();
@@ -318,7 +320,7 @@ pub(crate) fn log() {
          card copies {} MB (before twins {} MB); card (VRAM) {} MB in use of {} MB budget, shared {} MB in use; \
          host texture VRAM by kind: filled {} MB, filled placed {} MB, targets {} MB, depth {} MB, uav {} MB, twins {} MB, \
          filled idle but held {} MB, filled duplicates at one address {} MB; evicted under pressure {} {} MB; \
-         evicted with slots (VICTORY_SLOT_EVICT) {} textures {} MB, {} slots reset, {} came back ({} within 2 s, away {} ms in all), {} given up{}{}",
+         evicted with slots (VICTORY_SLOT_EVICT) {} textures {} MB, {} slots reset, {} came back ({} within 2 s, away {} ms in all), {} given up{}{}{}",
         mb(c.WorkingSetSize as u64),
         mb(c.PagefileUsage as u64),
         mb(m.ullAvailPhys),
@@ -375,8 +377,10 @@ pub(crate) fn log() {
         sev[6],
         upload_line(),
         rebar_line(),
+        crate::working_set_floor::line(),
     );
     crate::commitline::log(card, c.PagefileUsage as u64, c.PeakPagefileUsage as u64);
+    crate::machine_load::log();
 }
 
 /// (Neptune) The rebar window part of the ram line (`VICTORY_WINDOW_REBAR=1`), else nothing.

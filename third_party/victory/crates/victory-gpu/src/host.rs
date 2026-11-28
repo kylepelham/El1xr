@@ -351,6 +351,41 @@ fn bury(finished: u64) {
     reap(ready);
 }
 
+/// Synchronously drops all retired objects up to the current submission count and any objects
+/// queued for the reaper thread, directly on the calling thread. Caller must have already waited
+/// for in-flight GPU work to finish (used by `crate::inplace_free` before `VirtualFree`).
+pub(crate) fn drain_retired_and_reaper_sync() {
+    let upto = STARTED.load(Ordering::Acquire);
+    let mut ready = Vec::new();
+    for list in &RETIRED {
+        let taken = {
+            let mut retired = list.lock().unwrap_or_else(|e| e.into_inner());
+            if retired.is_empty() {
+                continue;
+            }
+            std::mem::take(&mut *retired)
+        };
+        let (done, keep): (Vec<(u64, Retired)>, Vec<(u64, Retired)>) =
+            taken.into_iter().partition(|(at, _)| *at <= upto);
+        if !keep.is_empty() {
+            list.lock().unwrap_or_else(|e| e.into_inner()).extend(keep);
+        }
+        ready.extend(done.into_iter().map(|(_, object)| object));
+    }
+    {
+        let mut waiting = REAP.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !waiting.is_empty() {
+            ready.extend(std::mem::take(&mut *waiting));
+        }
+    }
+    drop(ready);
+    // A batch the reaper took before us is still being dropped there: wait for it (bounded).
+    let until = std::time::Instant::now() + std::time::Duration::from_millis(50);
+    while REAPING.load(Ordering::Acquire) > 0 && std::time::Instant::now() < until {
+        std::thread::yield_now();
+    }
+}
+
 /// Whether host objects that are let go are dropped by a thread of their
 /// own (`VICTORY_REAPER=0`: off; `alt`: twenty seconds with, twenty without,
 /// in turn, each change said in the log). On by default.
@@ -407,6 +442,9 @@ fn reaper_on() -> bool {
 static REAP: (Mutex<Vec<Retired>>, std::sync::Condvar) =
     (Mutex::new(Vec::new()), std::sync::Condvar::new());
 
+/// Batches [`reaper`] has taken out of [`REAP`] and not finished dropping.
+static REAPING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Objects [`reaper`] dropped since the start, and the microseconds that took.
 static REAPED: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
@@ -449,11 +487,13 @@ fn reaper() {
             while waiting.is_empty() {
                 waiting = REAP.1.wait(waiting).unwrap_or_else(|e| e.into_inner());
             }
+            REAPING.fetch_add(1, Ordering::AcqRel);
             std::mem::take(&mut *waiting)
         };
         let began = std::time::Instant::now();
         let count = objects.len() as u64;
         drop(objects);
+        REAPING.fetch_sub(1, Ordering::AcqRel);
         let us = began.elapsed().as_micros() as u64;
         let before = REAPED[0].fetch_add(count, Ordering::Relaxed);
         let spent = REAPED[1].fetch_add(us, Ordering::Relaxed) + us;
@@ -1891,6 +1931,31 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     }
     // Freed outside the lock.
     drop(freed);
+}
+
+/// Drops spare scratch chunks until at most `keep_bytes` remain in [`SPARE`],
+/// returning `(chunks_dropped, bytes_dropped)`.
+pub(crate) fn trim_scratch_spares(keep_bytes: u64) -> (u64, u64) {
+    let mut freed = Vec::new();
+    let mut bytes = 0u64;
+    {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        while spare.bytes > keep_bytes {
+            let Some((chunk, size)) = spare.kept.pop() else {
+                break;
+            };
+            spare.bytes -= size;
+            ALIVE[3].fetch_sub(1, Ordering::Relaxed);
+            ALIVE[4].fetch_sub(size, Ordering::Relaxed);
+            ALIVE[1].fetch_sub(1, Ordering::Relaxed);
+            ALIVE[2].fetch_sub(size, Ordering::Relaxed);
+            bytes += size;
+            freed.push(chunk);
+        }
+    }
+    let n = freed.len() as u64;
+    drop(freed);
+    (n, bytes)
 }
 
 /// [`give_chunks`] for a held list whose submission landed, before its reset

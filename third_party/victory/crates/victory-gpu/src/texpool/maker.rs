@@ -87,7 +87,7 @@ pub(super) fn take(len: u64, align: u64, ripe: Ripe) -> Option<(Piece, ID3D12Hea
 /// How many empty blocks the thread keeps: [`ahead`] (at least [`LEAST`]),
 /// never more than the pool keeps empty now (fewer as the card fills).
 fn wanted<B: Clone>(pool: &Pool<B>) -> usize {
-    want_of(ahead(), pool.spares())
+    crate::heap_trim::cap(0, want_of(ahead(), pool.spares()))
 }
 
 fn want_of(ahead: usize, spares: usize) -> usize {
