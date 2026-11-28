@@ -1201,6 +1201,25 @@ fn attach(texture: &ID3D12Resource, key: &GUID, piece: Piece, give: fn(Piece)) {
     }
 }
 
+/// (El1xr) Calls `crate::inplace_free::heap_gone(tag)` when the last reference to `heap` goes
+/// (the runtime releases its private data as it destroys the heap, after every resource placed
+/// in it). False when the heap would not take it.
+pub(crate) fn when_heap_gone(heap: &ID3D12Heap, tag: u64) -> bool {
+    const KEY: GUID = GUID::from_u128(0x3b8e_61d2_7c4f_4a0e_9d15_c2a7_f04e_b913);
+    let made = Box::into_raw(Box::new(Reclaim {
+        methods: &RECLAIM.0,
+        references: AtomicU32::new(1),
+        piece: Piece { block: 0, start: tag, len: 0 },
+        give: |piece| crate::inplace_free::heap_gone(piece.start),
+    }));
+    // SAFETY: a COM object of ours with one reference, which `object` drops at the end; the
+    // heap takes its own.
+    unsafe {
+        let object = IUnknown::from_raw(made.cast());
+        heap.SetPrivateDataInterface(&KEY, &object).is_ok()
+    }
+}
+
 /// A block of texture memory, resident and mapped by the card when it is
 /// returned ([`wait_resident`]).
 fn texture_block(device: &ID3D12Device) -> Option<ID3D12Heap> {
