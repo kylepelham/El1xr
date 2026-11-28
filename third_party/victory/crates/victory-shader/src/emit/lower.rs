@@ -2337,8 +2337,8 @@ impl<'a> Lower<'a> {
                 self.s.m.new_block()
             });
         }
-        if isa_fixes::Fix::FixedTrips.on() {
-            self.trips = trips::trips(p, &self.rpo);
+        if isa_fixes::Fix::FixedTrips.on() || isa_fixes::Fix::FixedTripsChain.on() {
+            self.trips = trips::trips_with(p, &self.rpo, isa_fixes::Fix::FixedTripsChain.on());
         }
         // Loop headers count iterations (`LOOP_LIMIT`).
         for &b in &order {
