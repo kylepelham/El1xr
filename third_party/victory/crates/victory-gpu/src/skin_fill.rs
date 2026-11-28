@@ -39,7 +39,7 @@ pub(crate) static ON: victory_core::settings::Live =
     victory_core::settings::Live::new("VICTORY_SKIN_FILL", |v| u64::from(v == Some("1")));
 
 pub(crate) fn on() -> bool {
-    ON.get_bool()
+    ON.get_bool() && !crate::ambient::probe_diffuse_live()
 }
 
 /// What the layers take: `Some(first_only)`, or `None` (left as they are).

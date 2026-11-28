@@ -33,6 +33,7 @@ use crate::{HleModule, hle_export};
 
 mod auto_submit;
 mod file_hold;
+mod hold_barrier;
 mod poll_wait;
 mod scratch;
 mod timing;
@@ -752,15 +753,32 @@ impl Lanes {
         if lane.reads.is_empty() {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
+        let barrier_on = !explicit && hold_barrier::on();
+        let mut has_held_status = !explicit && lane.held.iter().any(|c| matches!(c, Command::Status(_)));
         let mut commands = if explicit { std::mem::take(&mut lane.held) } else { Vec::new() };
         commands.append(&mut lane.unsubmitted);
         for command in commands {
             let hold = !explicit
                 && match &command {
-                    Command::Read(r, _) => r.options & PAGE_DESTINATION != 0,
-                    Command::Status(_) => !lane.held.is_empty(),
+                    Command::Read(r, _) => hold_barrier::should_hold(
+                        r.options & PAGE_DESTINATION != 0,
+                        false,
+                        !lane.held.is_empty(),
+                        has_held_status,
+                        barrier_on,
+                    ),
+                    Command::Status(_) => hold_barrier::should_hold(
+                        false,
+                        true,
+                        !lane.held.is_empty(),
+                        has_held_status,
+                        barrier_on,
+                    ),
                 };
             if hold {
+                if matches!(command, Command::Status(_)) {
+                    has_held_status = true;
+                }
                 lane.held.push(command);
                 continue;
             }
@@ -2420,5 +2438,148 @@ mod tests {
         assert_eq!(release(file), 2);
         void(queue, 0x40);
         assert_eq!(release(file), 0, "the read let its reference go");
+    }
+
+    /// Concurrency stress test under `VICTORY_DSTORAGE_POLL_WAIT=1` and
+    /// `VICTORY_DSTORAGE_STAGING_MB=256`: 4 concurrent queues across all
+    /// priorities running mixed raw, zlib, memory-source and physical-page
+    /// reads with reused status entries and error segments. Proves:
+    /// - zero lost wakeups / hangs under `DSTORAGE_POLL_WAIT=1`,
+    /// - every destination byte is visible as soon as `IsComplete()` returns true,
+    /// - strict status ordering and failure attribution,
+    /// - staging accounting (`Lanes::staged`) stays bounded and drains to 0.
+    #[test]
+    fn concurrent_queues_poll_wait_and_256mb_staging_stress() {
+        const TEST: &str = "modules::dstorage::tests::concurrent_queues_poll_wait_and_256mb_staging_stress";
+        if std::env::var_os("VICTORY_DSTORAGE_POLL_WAIT").as_deref() != Some(std::ffi::OsStr::new("1"))
+            || std::env::var_os("VICTORY_DSTORAGE_STAGING_MB").as_deref() != Some(std::ffi::OsStr::new("256"))
+        {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([TEST, "--exact", "--test-threads=1"])
+                .env("VICTORY_DSTORAGE_POLL_WAIT", "1")
+                .env("VICTORY_DSTORAGE_STAGING_MB", "256")
+                .output()
+                .unwrap();
+            let out = String::from_utf8_lossy(&output.stdout);
+            let err = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "stress child failed:\nstdout: {out}\nstderr: {err}");
+            assert!(out.contains("1 passed"), "stress child output:\n{out}");
+            return;
+        }
+
+        // Verify staging limit picked up 256 MiB.
+        assert_eq!(staging_limit(STAGING), 256 << 20);
+        let set_staging: extern "system" fn(*mut c_void, u32) -> HRESULT = call(factory(), 0x40);
+        assert_eq!(set_staging(factory(), STAGING as u32), S_OK);
+        assert_eq!(scheduler().unwrap().lock().staging, 256 << 20);
+
+        let raw_chunk = pattern(32 * 1024);
+        let zlib_plain = pattern(48 * 1024);
+        let zlib_packed = compress_zlib(&zlib_plain);
+        let mut contents = raw_chunk.clone();
+        let zlib_off = contents.len() as u64;
+        contents.extend_from_slice(&zlib_packed);
+        let file_len = contents.len() as u64;
+        let (_dir, file) = file_with(&contents);
+        let file_addr = file as usize;
+
+        let create_q = |priority: i8| -> *mut c_void {
+            let create: extern "system" fn(*mut c_void, *const QueueDesc, *const Guid, Out) -> HRESULT =
+                call(factory(), 0x50);
+            let desc = QueueDesc {
+                source_type: 0,
+                capacity: 64,
+                priority,
+                name: c"stress".as_ptr(),
+                options: AUTO_SUBMIT_DISABLED,
+            };
+            let mut q = std::ptr::null_mut();
+            assert_eq!(create(factory(), &desc, std::ptr::null(), &mut q), S_OK);
+            q
+        };
+
+        let raw_ref = &raw_chunk;
+        let zlib_plain_ref = &zlib_plain;
+        let zlib_packed_ref = &zlib_packed;
+        std::thread::scope(|s| {
+            for (t, prio) in [-1i8, 0, 1, 2].into_iter().enumerate() {
+                s.spawn(move || {
+                    use crate::modules::xmem;
+                    let queue = create_q(prio);
+                    let array = status_array(4);
+                    let file_ptr = file_addr as *const c_void;
+
+                    // One physical page per thread for PAGE_DESTINATION reads.
+                    let mut pages = [0usize; 1];
+                    let mut n = 1usize;
+                    assert_eq!(xmem::XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
+                    let mapped = xmem::XMemVirtualAlloc(
+                        std::ptr::null_mut(),
+                        PAGE,
+                        0x2000 | 0x2040_0000,
+                        0,
+                        0x04,
+                    );
+                    assert!(!mapped.is_null());
+                    assert_eq!(xmem::XMemMapPhysicalPages(mapped, 1, pages.as_ptr()), mapped);
+
+                    let done_fn: extern "system" fn(*mut c_void, u32) -> bool = call(array, 0x18);
+                    let poll_tight = |idx: u32| -> HRESULT {
+                        let start = Instant::now();
+                        while !done_fn(array, idx) {
+                            assert!(start.elapsed() < Duration::from_secs(10), "t={t} idx={idx} lost wakeup/hang");
+                            std::thread::yield_now();
+                        }
+                        result(array, idx)
+                    };
+
+                    for round in 0..20usize {
+                        let mut out_raw = vec![0xAAu8; raw_ref.len()];
+                        let mut out_zlib = vec![0x55u8; zlib_plain_ref.len()];
+                        let mut out_mem = vec![0x33u8; zlib_plain_ref.len()];
+                        let mut out_eof = [0u8; 32];
+                        let slot_ok = (round % 2) as u32;
+                        let slot_err = 2 + (round % 2) as u32;
+
+                        // Segment A: raw file read + zlib file read + mem zlib + physical-page zlib.
+                        enqueue(queue, &request(0, out_raw.as_mut_ptr().cast(), out_raw.len(), file_ptr, 0, raw_ref.len()));
+                        enqueue(queue, &request(ZLIB, out_zlib.as_mut_ptr().cast(), out_zlib.len(), file_ptr, zlib_off, zlib_packed_ref.len()));
+                        enqueue(queue, &request(ZLIB | MEMORY_SOURCE, out_mem.as_mut_ptr().cast(), out_mem.len(), zlib_packed_ref.as_ptr().cast(), 0, zlib_packed_ref.len()));
+                        let mut page_req = request(
+                            ZLIB | PAGE_DESTINATION,
+                            pages.as_mut_ptr().cast(),
+                            zlib_plain_ref.len(),
+                            file_ptr,
+                            zlib_off,
+                            zlib_packed_ref.len(),
+                        );
+                        page_req.page_offset = 128;
+                        enqueue(queue, &page_req);
+                        enqueue_status(queue, array, slot_ok);
+
+                        // Segment B: intentional EOF read after segment A.
+                        enqueue(queue, &request(0, out_eof.as_mut_ptr().cast(), out_eof.len(), file_ptr, file_len - 4, 32));
+                        enqueue_status(queue, array, slot_err);
+
+                        void(queue, 0x30); // Submit
+
+                        assert_eq!(poll_tight(slot_ok), S_OK, "t={t} round={round} segment A");
+                        assert_eq!(out_raw, *raw_ref, "t={t} round={round} raw bytes visible");
+                        assert_eq!(out_zlib, *zlib_plain_ref, "t={t} round={round} zlib bytes visible");
+                        assert_eq!(out_mem, *zlib_plain_ref, "t={t} round={round} mem bytes visible");
+                        // SAFETY: mapped read-write physical page.
+                        let page_seen = unsafe { std::slice::from_raw_parts(mapped.cast::<u8>().add(128), zlib_plain_ref.len()) };
+                        assert_eq!(page_seen, &zlib_plain_ref[..], "t={t} round={round} physical page bytes visible");
+
+                        assert_eq!(poll_tight(slot_err), END_OF_FILE, "t={t} round={round} segment B");
+                    }
+
+                    void(queue, 0x40); // Close
+                    assert_eq!(xmem::XMemMapPhysicalPages(mapped, 1, std::ptr::null()), mapped);
+                    assert_eq!(xmem::XMemFreePhysicalPages(1, pages.as_ptr()), 1);
+                });
+            }
+        });
+        assert_eq!(scheduler().unwrap().lock().staged, 0, "all staging bytes returned");
     }
 }

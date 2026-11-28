@@ -82,6 +82,8 @@ mod reservation;
 pub(crate) use reservation::line as reservation_line;
 /// (critpath #88) `VICTORY_PAGE_ASK=1`: a write fault asks about its one page.
 mod page_ask;
+/// (feedcard, #88) `VICTORY_SUBPAGES_SKIP=1`: skips dead `SUB_PAGES` lock/table when `VICTORY_WATCH_4K=1`.
+pub(crate) mod subpages_skip;
 
 struct Journal {
     /// Room for the kernel's answer.
@@ -966,6 +968,17 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64])
     if taken.contains(&0) {
         return false;
     }
+    nothing_new_after_nonzero(start, end, first, last, taken)
+}
+
+/// Shared tail of [`nothing_new`] and [`nothing_new_atomic`] once `taken` has no zero pages.
+fn nothing_new_after_nonzero(
+    start: usize,
+    end: usize,
+    first: usize,
+    last: usize,
+    taken: &[u64],
+) -> bool {
     let (fb, lb) = (start / BLOCK, end.div_ceil(BLOCK));
     if !published_all(fb, lb) {
         let ahead = {
@@ -983,6 +996,92 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64])
             for p in page..end_p {
                 let stamp = part.0[p % PART].load(std::sync::atomic::Ordering::Acquire);
                 if stamp > taken[p - first] {
+                    return false;
+                }
+            }
+        }
+        page = end_p;
+    }
+    true
+}
+
+/// Test hook: sets [`PUBLISHED`] for blocks `[first, last)` to `epoch` (0 clears).
+#[cfg(test)]
+pub(crate) fn publish_for_test(first: usize, last: usize, epoch: u64) {
+    for b in first..last {
+        published_set(b, epoch);
+    }
+}
+
+/// Test hook: a fresh asking.
+#[cfg(test)]
+pub(crate) fn asking_for_test() -> u64 {
+    next_asking()
+}
+
+/// Test hook: notes `page` written whole at a fresh asking.
+#[cfg(test)]
+pub(crate) fn written_for_test(page: usize) -> u64 {
+    let now = next_asking();
+    written_set(page, now);
+    now
+}
+
+/// (feedcard, #88) Lock-free [`nothing_new`] reading a host copy's atomic page-stamp mirror
+/// (`VICTORY_CLEAN_LOCKFREE=1`) with `Acquire` loads and zero lock acquisitions.
+pub(crate) fn nothing_new_atomic(
+    start: usize,
+    end: usize,
+    base: usize,
+    copied: &[std::sync::atomic::AtomicU64],
+) -> bool {
+    use std::sync::atomic::Ordering::Acquire;
+    if !light() || start >= end {
+        return false;
+    }
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let Some(off) = first.checked_sub(base) else {
+        return false;
+    };
+    let len = last - first;
+    let Some(taken) = copied.get(off..off + len) else {
+        return false;
+    };
+    if len <= 64 {
+        let mut buf = [0u64; 64];
+        for (dst, src) in buf[..len].iter_mut().zip(taken) {
+            let v = src.load(Acquire);
+            if v == 0 {
+                return false;
+            }
+            *dst = v;
+        }
+        return nothing_new_after_nonzero(start, end, first, last, &buf[..len]);
+    }
+    if taken.iter().any(|a| a.load(Acquire) == 0) {
+        return false;
+    }
+    let (fb, lb) = (start / BLOCK, end.div_ceil(BLOCK));
+    if !published_all(fb, lb) {
+        let ahead = {
+            let j = JOURNAL.read().unwrap_or_else(|e| e.into_inner());
+            reservation::covered(&j, first, last)
+        };
+        if !ahead {
+            return false;
+        }
+    }
+    let mut page = first;
+    while page < last {
+        let end_p = last.min((page / PART + 1) * PART);
+        if let Some(part) = part_of(&PARTS, page, false) {
+            for p in page..end_p {
+                let a = taken[p - first].load(Acquire);
+                if a == 0 {
+                    return false;
+                }
+                let stamp = part.0[p % PART].load(Acquire);
+                if stamp > a {
                     return false;
                 }
             }
@@ -1317,10 +1416,23 @@ fn part_of(
     Some(unsafe { &*at })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test override for [`watch_4k`]: 0 = off, 1 = on, `u8::MAX` = env.
+    pub(crate) static WATCH_4K_IN_TEST: std::cell::Cell<u8> = const { std::cell::Cell::new(u8::MAX) };
+}
+
 /// (Neptune) Whether written-ness is also kept per 4 KiB (`VICTORY_WATCH_4K=1`; off by
 /// default): where the kernel says which 4 KiB pages were written, [`stale_mask`] tells a
 /// refresh which sub-pages of a stale 64 KiB page it need copy.
 pub(crate) fn watch_4k() -> bool {
+    #[cfg(test)]
+    {
+        let m = WATCH_4K_IN_TEST.get();
+        if m != u8::MAX {
+            return m != 0;
+        }
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_WATCH_4K").is_some_and(|v| v == "1"))
 }
@@ -1409,7 +1521,7 @@ fn dirty4k_mode() -> u8 {
 /// switch on, and in both phases of `alt` (the phase without counts what it
 /// would have saved).
 pub(crate) fn dirty4k_kept() -> bool {
-    dirty4k_mode() != 0
+    dirty4k_mode() != 0 && !subpages_skip::active()
 }
 
 /// With [`dirty4k_kept`]: the entries of [`SUB_PAGES`] for the pages of

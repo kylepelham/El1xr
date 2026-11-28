@@ -40,6 +40,8 @@ pub(crate) mod plan_snapshot;
 pub(crate) mod copied_shared;
 #[path = "shadow_pending_shared.rs"]
 pub(crate) mod pending_shared;
+#[path = "shadow_clean_lockfree.rs"]
+pub(crate) mod clean_lockfree;
 #[path = "shadow_refresh_stamp.rs"]
 pub(crate) mod refresh_stamp;
 #[path = "shadow_merge_due.rs"]
@@ -190,6 +192,9 @@ struct CopiedPages {
     /// walk last left every page of it fresh (`crate::cold_skip::Chunks`);
     /// empty until the first cold-skip walk.
     verified: Vec<u64>,
+    /// Optional lock-free mirror of `at` attached by `CopiedLock::new`
+    /// (`VICTORY_CLEAN_LOCKFREE=1`). Updated on every `set` with `Release`.
+    atomic_at: Option<Arc<[AtomicU64]>>,
 }
 
 impl CopiedPages {
@@ -212,6 +217,7 @@ impl CopiedPages {
             partial: std::collections::HashMap::new(),
             base,
             verified: Vec::new(),
+            atomic_at: None,
         }
     }
 
@@ -236,6 +242,9 @@ impl CopiedPages {
                 self.uncopied_bits[index / 64] |= 1u64 << (index % 64);
             }
             *slot = now;
+            if let Some(mirror) = &self.atomic_at {
+                mirror[index].store(now, Ordering::Release);
+            }
             self.partial.remove(&index);
             if !self.verified.is_empty() && (now == 0 || now < old) {
                 crate::cold_skip::forget(&mut self.verified, self.base, self.base + index);
@@ -4469,6 +4478,25 @@ mod merge_tests {
 static LIVE: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Live in-place shadows (`Shadow::placed`) and live small shader-written
+/// non-in-place non-window copies (`VICTORY_TABLE_CBV_FAST` fast skip of
+/// `shadow::find` when zero exist).
+static IN_PLACE_LIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SMALL_WRITTEN_LIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether at least one in-place `Shadow` is currently alive.
+#[inline]
+pub(crate) fn any_in_place() -> bool {
+    IN_PLACE_LIVE.load(Ordering::Relaxed) != 0
+}
+
+/// Whether at least one small (`<= SMALL_WRITTEN`) non-in-place, non-window
+/// host copy has ever been marked shader-written.
+#[inline]
+pub(crate) fn any_small_written() -> bool {
+    SMALL_WRITTEN_LIVE.load(Ordering::Relaxed) != 0
+}
+
 impl Drop for Shadow {
     fn drop(&mut self) {
         #[cfg(test)]
@@ -4480,8 +4508,15 @@ impl Drop for Shadow {
         }
         if self.place.is_some() {
             // Never counted with the copies (`Shadow::placed`).
+            IN_PLACE_LIVE.fetch_sub(1, Ordering::Relaxed);
             crate::inplace::gone(self.window, self.len);
             return;
+        }
+        if !self.window
+            && self.len <= crate::port_cbv::SMALL_WRITTEN
+            && *self.shaders_wrote.get_mut()
+        {
+            SMALL_WRITTEN_LIVE.fetch_sub(1, Ordering::Relaxed);
         }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         if self.rebar {
@@ -5156,6 +5191,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.place = Some((placed.heap, placed.bias));
+        IN_PLACE_LIVE.fetch_add(1, Ordering::Relaxed);
         shadow
     }
 
@@ -5302,8 +5338,13 @@ impl Shadow {
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
-        if !self.shaders_wrote.load(Ordering::Relaxed) {
-            self.shaders_wrote.store(true, Ordering::Relaxed);
+        if !self.shaders_wrote.load(Ordering::Relaxed)
+            && !self.shaders_wrote.swap(true, Ordering::Relaxed)
+            && self.place.is_none()
+            && !self.window
+            && self.len <= crate::port_cbv::SMALL_WRITTEN
+        {
+            SMALL_WRITTEN_LIVE.fetch_add(1, Ordering::Relaxed);
         }
         // (Neptune) Every declaration, before the cases below that return: the sanitizer must see
         // them all (`VICTORY_CLAMP_AFTER_WRITER`).
@@ -6040,9 +6081,12 @@ impl Shadow {
         let mut page_buf = MergePage::take();
         for (a, e) in busy {
             if watched == 1 {
-                let copied = self.copied.look();
-                let clean = crate::watch::nothing_new(a, e, base, &copied.at);
-                drop(copied);
+                let clean = if clean_lockfree::on() {
+                    crate::watch::nothing_new_atomic(a, e, base, self.copied.atomic_at())
+                } else {
+                    let copied = self.copied.look();
+                    crate::watch::nothing_new(a, e, base, &copied.at)
+                };
                 if clean {
                     continue;
                 }
@@ -6388,19 +6432,27 @@ impl Shadow {
             let skip = crate::cold_skip::on();
             let asking = crate::refresh_prof::start();
             if w == 1 {
-                let copied = self.copied.look();
-                let clean = if skip {
-                    crate::watch::nothing_new_cold(
+                let clean = if !skip && clean_lockfree::on() {
+                    crate::watch::nothing_new_atomic(
                         from,
                         to,
                         self.start as usize / PAGE,
-                        &copied.at,
-                        &copied.verified,
+                        self.copied.atomic_at(),
                     )
                 } else {
-                    crate::watch::nothing_new(from, to, self.start as usize / PAGE, &copied.at)
+                    let copied = self.copied.look();
+                    if skip {
+                        crate::watch::nothing_new_cold(
+                            from,
+                            to,
+                            self.start as usize / PAGE,
+                            &copied.at,
+                            &copied.verified,
+                        )
+                    } else {
+                        crate::watch::nothing_new(from, to, self.start as usize / PAGE, &copied.at)
+                    }
                 };
-                drop(copied);
                 if clean {
                     crate::refresh_prof::add(crate::refresh_prof::P::CleanCalls, 1);
                     crate::refresh_prof::finish(crate::refresh_prof::P::CleanUs, asking);
@@ -6426,7 +6478,12 @@ impl Shadow {
                 self.watched.store(1, Ordering::Relaxed);
                 let stale = crate::refresh_prof::start();
                 // With `VICTORY_DIRTY_4K`: the 4 KiB pages the kernel found, read before the copy's lock.
+                let prof_sub = crate::refresh_prof::start();
                 let subs = crate::watch::subpages(from, to);
+                if prof_sub.is_some() {
+                    crate::refresh_prof::add(crate::refresh_prof::P::SubpagesCalls, 1);
+                    crate::refresh_prof::finish(crate::refresh_prof::P::SubpagesUs, prof_sub);
+                }
                 let copied = if skip {
                     self.copy_stale_cold(from, to, now, &written, &subs, &marks)
                 } else {
