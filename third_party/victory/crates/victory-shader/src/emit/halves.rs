@@ -217,6 +217,24 @@ pub(crate) fn nan_scrub() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_NAN_SCRUB").is_none_or(|v| v != "0"))
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_SCRUB_KEEP_INT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_SCRUB_KEEP_INT=1` (off by default): `image_store` does not run
+/// `scrub_nan` / `nan_guard` on channels whose emitted value is demonstrably
+/// integer or bit-packed (`R9G9B9E5` radiance, 32-bit Z-slice / material
+/// bitmasks), preventing valid words with bits 23..30 == 0xFF from being zeroed.
+pub fn scrub_keep_int() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_SCRUB_KEEP_INT.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_SCRUB_KEEP_INT").is_ok_and(|v| v.trim() == "1"))
+}
+
 impl<'a> Lower<'a> {
     /// `VICTORY_NAN_GUARD` (on unless `0`): a float a pixel program exports to a colour
     /// target, or a store writes to a typed image or buffer, with NaN made 0 and an infinity

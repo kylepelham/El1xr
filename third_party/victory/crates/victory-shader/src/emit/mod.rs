@@ -186,6 +186,7 @@ pub use lower::f16_round::on as f16_round_mode;
 pub use lower::fma16::on as f16_fma_once;
 pub use div_zero::on as div_inf_zero;
 pub use denorm::mode as fp32_denorm;
+pub use lower::scrub_keep_int;
 pub(crate) use lower::isa_fixes;
 
 /// The loop limit without an override: 2^20.

@@ -108,6 +108,7 @@ pub(super) mod halves_lane;
 #[path = "wide_auto.rs"]
 pub(super) mod wide_auto;
 pub(crate) use halves::nan_scrub;
+pub use halves::scrub_keep_int;
 use halves::{all_lane_blocks, lane_constant_masks, lane_scalars, lds_meetings, whole_masks};
 pub(super) use halves::{branches_around, lane_uniform};
 
