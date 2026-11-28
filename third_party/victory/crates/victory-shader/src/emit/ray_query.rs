@@ -138,6 +138,19 @@ impl Shader {
         )
     }
 
+    /// `RayQuery_CommittedTriangleFrontFace`.
+    pub fn ray_query_committed_front_face(&mut self, block: usize, rq: V) -> V {
+        let i1 = self.t.i1;
+        self.op(
+            block,
+            "rayQuery_StateScalar.i1",
+            Attr::ReadOnly,
+            i1,
+            192,
+            &[rq],
+        )
+    }
+
     /// One of the committed hit's indices ([`Committed`]).
     pub fn ray_query_committed(&mut self, block: usize, rq: V, what: Committed) -> V {
         let i32t = self.t.i32;

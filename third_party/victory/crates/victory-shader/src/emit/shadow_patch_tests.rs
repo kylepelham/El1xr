@@ -1015,3 +1015,75 @@ fn a_vbuffer_far_walk_hands_over_hit_distance_and_flag_on_the_card() {
         assert_eq!(got[2], miss, "picked {picked:#x}, selector {selector}, miss lane: got {:x?}", got[2]);
     }
 }
+
+/// The near-walk record (`VICTORY_NATIVE_VBUFFER_NEAR`) from the card: a scene whose hit is
+/// instance 2 (contribution 40), geometry 1, primitive 2, hit at barycentrics (0.375, 0.25);
+/// the arm hands over the instance index, primitive, geometry and material (geometry plus
+/// contribution), the DXR hit kind and front-face flag (the two sides of the triangle give
+/// 0xfe and 0xff, and the flag follows the kind) and the barycentrics; a miss and a lane
+/// outside the walk keep their values (7).
+#[test]
+fn the_near_record_hands_over_indices_kind_and_barycentrics_on_the_card() {
+    use super::super::host_tlas::{Instance, Scene};
+    let Some(host) = card() else { return };
+    let _one = super::super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let scene = || {
+        let triangle = [[-1.0, -1.0, 5.0], [1.0, -1.0, 5.0], [-1.0, 1.0, 5.0]];
+        let far = [[-1.0, -1.0, 500.0], [1.0, -1.0, 500.0], [-1.0, 1.0, 500.0]];
+        let instance = |k: u32, offset, contribution| Instance {
+            offset,
+            id: 100 + k,
+            contribution,
+            mask: 0xff,
+        };
+        Scene {
+            geometries: vec![(vec![far], true), (vec![far, far, triangle], true)],
+            instances: vec![
+                instance(0, [1000.0, 0.0, 0.0], 30),
+                instance(1, [2000.0, 0.0, 0.0], 31),
+                instance(2, [0.0; 3], 40),
+            ],
+        }
+    };
+    let lane = |walks, z, dz| Lane {
+        walks,
+        origin: [-0.25, -0.5, z],
+        dz,
+        extent: 100.0,
+    };
+    // From below, outside the walk, a miss, from above.
+    let lanes = [
+        lane(true, 0.0, 1.0),
+        lane(false, 0.0, 1.0),
+        lane(true, 0.0, -1.0),
+        lane(true, 10.0, -1.0),
+    ];
+    let base = CHECKERBOARD.walks[0];
+    let r = [40u8, 41, 42, 43];
+    for k in base.origin.iter().chain(&base.direction).chain([&base.extent]) {
+        assert!(!r.contains(k));
+    }
+    let indices = [Out::Index(40, 0), Out::Index(41, 1), Out::Index(42, 2), Out::Material(43)];
+    let walk = Walk { outs: &indices, ..base };
+    let native = arm_program(&walk, &r, r.map(v));
+    let got = run_on_card(&host, &native, [Some(scene()), None], &lanes, &[]);
+    for (t, want) in [[2, 2, 1, 41], [7; 4], [7; 4], [2, 2, 1, 41]].iter().enumerate() {
+        assert_eq!(&got[t], want, "indices, thread {t}: got {:x?}", got[t]);
+    }
+    let kinds = [Out::HitKind(40), Out::Front(41), Out::Barycentric(42, 0), Out::Barycentric(43, 1)];
+    let walk = Walk { outs: &kinds, ..base };
+    let native = arm_program(&walk, &r, r.map(v));
+    let got = run_on_card(&host, &native, [Some(scene()), None], &lanes, &[]);
+    for t in [0, 3] {
+        let [kind, front, b0, b1] = got[t];
+        assert!(kind == 0xfe || kind == 0xff, "thread {t}: kind {kind:#x}");
+        assert_eq!(front, u32::from(kind == 0xfe), "thread {t}: front");
+        let (b0, b1) = (f32::from_bits(b0), f32::from_bits(b1));
+        assert!((b0 - 0.375).abs() < 1e-5 && (b1 - 0.25).abs() < 1e-5, "thread {t}: barycentrics {b0}, {b1}");
+    }
+    assert_ne!(got[0][0], got[3][0], "the two sides");
+    assert_eq!(got[1], [7; 4], "outside the walk");
+    assert_eq!(got[2], [7; 4], "a miss");
+}
