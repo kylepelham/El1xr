@@ -124,6 +124,7 @@ pub mod fence;
 #[cfg(windows)]
 mod flight_settle;
 pub mod frame;
+mod frame_times;
 pub mod frametime;
 pub mod hitch;
 pub mod host_facts;
