@@ -30,6 +30,8 @@ pub const PAD_RT: u32 = 0x2_0000;
 pub const CHORD: u32 = PAD_VIEW | PAD_MENU;
 /// The trainer's chord: both stick clicks.
 pub const TRAINER_CHORD: u32 = PAD_LS | PAD_RS;
+/// The report key's chord (`VICTORY_REPORT_KEY`): View + RS.
+pub const REPORT_CHORD: u32 = PAD_VIEW | PAD_RS;
 /// Bits [`Inputs::update`] reads.
 const PAD_BITS: u32 = 18;
 
@@ -51,6 +53,12 @@ pub enum Key {
     PrevTab,
     NextTab,
     Expert,
+    Search,
+    ChangedOnly,
+    ResetRow,
+    ResetAll,
+    Backspace,
+    Char(char),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,12 +72,12 @@ impl Input {
     fn repeats(self) -> bool {
         matches!(
             self,
-            Input::Key(Key::Up | Key::Down | Key::Left | Key::Right)
+            Input::Key(Key::Up | Key::Down | Key::Left | Key::Right | Key::Backspace | Key::Char(_))
                 | Input::Pad(PAD_UP | PAD_DOWN | PAD_LEFT | PAD_RIGHT | PAD_LT | PAD_RT)
         )
     }
 
-    fn action(self) -> Option<Action> {
+    fn action(self, filter_on: bool) -> Option<Action> {
         Some(match self {
             Input::Key(Key::Hotkey) | Input::Chord => Action::Toggle,
             Input::Key(Key::Esc) | Input::Pad(PAD_B) => Action::Close,
@@ -80,8 +88,19 @@ impl Input {
             Input::Key(Key::Enter) | Input::Pad(PAD_A) => Action::Activate,
             Input::Key(Key::PrevTab) | Input::Pad(PAD_LB) => Action::PrevTab,
             Input::Key(Key::NextTab) | Input::Pad(PAD_RB) => Action::NextTab,
-            Input::Key(Key::Expert) | Input::Pad(PAD_Y) => Action::ToggleExpert,
-            Input::Pad(_) => return None,
+            Input::Key(Key::Expert) => Action::ToggleExpert,
+            Input::Pad(PAD_Y) if filter_on => Action::FocusSearch,
+            Input::Pad(PAD_Y) => Action::ToggleExpert,
+            Input::Pad(PAD_X) if filter_on => Action::ResetRow,
+            Input::Pad(PAD_LS) if filter_on => Action::ToggleChangedOnly,
+            Input::Pad(PAD_RS) if filter_on => Action::ToggleExpert,
+            Input::Key(Key::Search) if filter_on => Action::FocusSearch,
+            Input::Key(Key::ChangedOnly) if filter_on => Action::ToggleChangedOnly,
+            Input::Key(Key::ResetRow) if filter_on => Action::ResetRow,
+            Input::Key(Key::ResetAll) if filter_on => Action::ResetAll,
+            Input::Key(Key::Backspace) if filter_on => Action::SearchBackspace,
+            Input::Key(Key::Char(c)) if filter_on => Action::SearchChar(c),
+            Input::Key(_) | Input::Pad(_) => return None,
         })
     }
 }
@@ -144,6 +163,11 @@ impl Inputs {
 
     /// The actions for what is held at `now` (ms): `keys` and pad bits `pad`.
     pub fn update(&mut self, now: u64, keys: &[Key], pad: u32) -> Vec<Action> {
+        self.update_with(now, keys, pad, false)
+    }
+
+    /// Like [`update`], with `VICTORY_MENU_FILTER` key/pad mappings enabled when `filter_on`.
+    pub fn update_with(&mut self, now: u64, keys: &[Key], pad: u32, filter_on: bool) -> Vec<Action> {
         let mut down: Vec<Input> = keys.iter().map(|&k| Input::Key(k)).collect();
         let chord = self.chord;
         if pad & chord == chord {
@@ -179,7 +203,7 @@ impl Inputs {
             };
             if fire {
                 *last = Some(now);
-                if let Some(action) = input.action() {
+                if let Some(action) = input.action(filter_on) {
                     fired.push(action);
                     self.last = match input {
                         Input::Key(_) => Device::Keys,
@@ -258,6 +282,22 @@ mod tests {
         assert!(t.update(1200, &[], TRAINER_CHORD).is_empty());
         assert_eq!(t.update(2200, &[], TRAINER_CHORD), vec![Action::Toggle]);
         assert_eq!(t.update(2260, &[], TRAINER_CHORD | PAD_B), vec![Action::Close]);
+    }
+
+    #[test]
+    fn filter_keys_and_pad_buttons_map_only_when_filter_is_on() {
+        let mut i = Inputs::default();
+        assert_eq!(i.update_with(0, &[], PAD_Y, false), vec![Action::ToggleExpert]);
+        assert!(i.update_with(30, &[Key::Search, Key::ChangedOnly, Key::ResetRow], PAD_X | PAD_LS, false).is_empty());
+        i.update_with(60, &[], 0, false);
+        assert_eq!(i.update_with(90, &[], PAD_Y, true), vec![Action::FocusSearch]);
+        assert_eq!(i.update_with(120, &[], PAD_X, true), vec![Action::ResetRow]);
+        assert_eq!(i.update_with(150, &[], PAD_LS, true), vec![Action::ToggleChangedOnly]);
+        assert_eq!(i.update_with(180, &[], PAD_RS, true), vec![Action::ToggleExpert]);
+        assert_eq!(i.update_with(210, &[Key::Search], 0, true), vec![Action::FocusSearch]);
+        assert_eq!(i.update_with(240, &[Key::Char('r')], 0, true), vec![Action::SearchChar('r')]);
+        assert_eq!(i.update_with(270, &[Key::Backspace], 0, true), vec![Action::SearchBackspace]);
+        assert_eq!(i.update_with(630, &[Key::Backspace], 0, true), vec![Action::SearchBackspace], "backspace repeats");
     }
 
     #[test]

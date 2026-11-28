@@ -40,12 +40,14 @@ fn a_walk_of_the_shape_is_found_with_its_ray_at_the_skip() {
     assert_eq!(
         found,
         vec![Found {
-            cmp: 0xbf06_8016,
+            entry: Entry::Skip {
+                cmp: 0xbf06_8016,
+                past: 4 * 12,
+                lanes: 22,
+            },
             skip: 4,
-            past: 4 * 12,
             head: 4 * 6,
             end: 4 * 11,
-            lanes: 22,
             tests: vec![4 * 6],
             wide: false,
             origin: [11, 14, 13],
@@ -113,8 +115,13 @@ fn the_hand_found_shadow_walks_are_found() {
                 )
             });
             assert_eq!(
-                (f.cmp, f.past, f.lanes, f.origin, f.direction, f.extent),
-                (w.cmp, w.past, w.lanes, w.origin, w.direction, w.extent),
+                (f.entry, f.origin, f.direction, f.extent),
+                (
+                    Entry::Skip { cmp: w.cmp, past: w.past, lanes: w.lanes },
+                    w.origin,
+                    w.direction,
+                    w.extent
+                ),
                 "{} walk at {:#x}",
                 trace.hash,
                 w.skip
@@ -139,8 +146,87 @@ fn the_hand_found_shadow_walks_are_found() {
             if spliced { " (spliced by hand)" } else { "" },
             found
                 .iter()
-                .map(|f| (f.skip, f.head, f.past, f.tests.len()))
+                .map(|f| (f.skip, f.head, f.entry, f.tests.len()))
                 .collect::<Vec<_>>()
         );
     }
+}
+
+/// A 64-bit (`image_bvh64_intersect_ray`) walk with no skip test, shaped like
+/// `CS_RaytraceShadows_Mixed`: straight set-up, `s_branch body`, `head: s_and_b32 exec_lo, ...`,
+/// `body:`, `image_bvh64_intersect_ray` (NSA: addr v28 v29, extent v18, origin v21 v22 v23,
+/// dir v24 v25 v26, inv v20 v19 v17), backward branch to `head`, `s_endpgm`.
+fn branch_walk_words() -> Vec<u32> {
+    let mut w = vec![
+        0x7e2a_0304, // 0: v_mov_b32 v21, v4 (origin x)
+        0x7e2c_0305, // 1: v_mov_b32 v22, v5 (origin y)
+        0x7e2e_0306, // 2: v_mov_b32 v23, v6 (origin z)
+        0x7e30_0309, // 3: v_mov_b32 v24, v9 (dir x)
+        0x7e32_030a, // 4: v_mov_b32 v25, v10 (dir y)
+        0x7e34_030b, // 5: v_mov_b32 v26, v11 (dir z)
+        0xbf82_0001, // 6: s_branch body (word 8)
+        0x877e_1600, // 7 (head): s_and_b32 exec_lo, s0, s22
+    ];
+    // 8 (body): image_bvh64_intersect_ray v[31:34], [v28, v29, v18, v21..v26, v20, v19, v17], s[12:15]
+    w.extend([
+        0xf19c_bf07,
+        0x0003_1f1c,
+        0x1615_121d,
+        0x1a19_1817,
+        0x0011_1314,
+    ]);
+    // 13: s_cbranch_scc0 head (7 - 13 - 1 = -7)
+    w.push(0xbf84_0000 | ((-7i32) as u32 & 0xffff));
+    w.push(0xbf81_0000); // 14: s_endpgm
+    w
+}
+
+#[test]
+fn a_branch_walk_without_skip_test_is_found() {
+    let words = branch_walk_words();
+    let found = walks(&bytes(&words));
+    assert_eq!(
+        found,
+        vec![Found {
+            entry: Entry::Branch {
+                body: 4 * 8,
+                setup_start: 0,
+            },
+            skip: 4 * 6,
+            head: 4 * 7,
+            end: 4 * 13,
+            tests: vec![4 * 8],
+            wide: true,
+            origin: [4, 5, 6],
+            direction: [9, 10, 11],
+            extent: 18,
+        }]
+    );
+}
+
+#[test]
+fn a_branch_walk_with_fallthrough_into_head_is_not_found() {
+    let mut words = branch_walk_words();
+    // Replace `s_branch body` with `s_nop 0` so execution falls through into `head`.
+    words[6] = 0xbf80_0000;
+    assert!(walks(&bytes(&words)).is_empty());
+}
+
+#[test]
+fn a_skip_walk_with_waitcnt_and_vop1_between_cmp_and_branch_is_found() {
+    let mut words = walk_words();
+    // Insert `s_waitcnt vmcnt(0)` and `v_cvt_f32_f16 v4, v4` between cmp (word 0) and skip (word 1).
+    words.insert(1, 0xbf8c_3f70);
+    words.insert(2, 0x7e08_1704);
+    let found = walks(&bytes(&words));
+    assert_eq!(found.len(), 1, "{found:#x?}");
+    assert_eq!(found[0].skip, 4 * 3);
+    assert_eq!(
+        found[0].entry,
+        Entry::Skip {
+            cmp: 0xbf06_8016,
+            past: 4 * 14,
+            lanes: 22,
+        }
+    );
 }

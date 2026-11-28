@@ -107,6 +107,14 @@ pub fn enabled() -> bool {
     *ON
 }
 
+/// `VICTORY_MENU_FILTER=1` (live, default off): search bar, Changed only toggle, and
+/// Reset / Reset all actions in the settings menu.
+pub fn filter_enabled() -> bool {
+    static ON: victory_core::settings::Live =
+        victory_core::settings::Live::flag("VICTORY_MENU_FILTER");
+    ON.get_bool()
+}
+
 /// Whether the title's input is blocked now.
 pub fn blocked() -> bool {
     BLOCKED.load(Relaxed) || TRAINER_BLOCKED.load(Relaxed)
@@ -115,7 +123,7 @@ pub fn blocked() -> bool {
 /// Called by the HLE at each input poll with the first pad's buttons (GameInput bits), left
 /// stick and triggers; returns whether the title's input is blocked.
 pub fn feed_pad(buttons: u32, stick_x: f32, stick_y: f32, left_trigger: f32, right_trigger: f32) -> bool {
-    if !enabled() && !crate::modmenu::enabled() {
+    if !enabled() && !crate::modmenu::enabled() && !report_chord_on() {
         return false;
     }
     let bits = buttons | input::stick_bits(stick_x, stick_y) | input::trigger_bits(left_trigger, right_trigger);
@@ -126,13 +134,26 @@ pub fn feed_pad(buttons: u32, stick_x: f32, stick_y: f32, left_trigger: f32, rig
 }
 
 /// The buttons the title sees: with the menu on, View and Menu held together are the menu's
-/// chord; with the trainer on, both stick clicks are its own.
+/// chord; with the trainer on, both stick clicks are its own; with the report key on
+/// (`VICTORY_REPORT_KEY`), View + RS.
 pub fn chord_mask(buttons: u32) -> u32 {
-    mask_chords(buttons, enabled(), crate::modmenu::enabled())
+    mask_chords(buttons, enabled(), crate::modmenu::enabled(), report_chord_on())
 }
 
-fn mask_chords(mut buttons: u32, settings: bool, trainer: bool) -> u32 {
-    for (on, chord) in [(settings, CHORD), (trainer, TRAINER_CHORD)] {
+/// The first pad's buttons as last fed (for the report key's chord).
+pub(crate) fn pad_held() -> u32 {
+    PAD_DOWN.load(Relaxed)
+}
+
+fn report_chord_on() -> bool {
+    #[cfg(windows)]
+    return crate::report::keyed();
+    #[cfg(not(windows))]
+    false
+}
+
+fn mask_chords(mut buttons: u32, settings: bool, trainer: bool, report: bool) -> u32 {
+    for (on, chord) in [(settings, CHORD), (trainer, TRAINER_CHORD), (report, input::REPORT_CHORD)] {
         if on && buttons & chord == chord {
             buttons &= !chord;
         }
@@ -222,24 +243,48 @@ pub struct Driver {
 
 impl Driver {
     pub fn new(model: Box<dyn MenuModel>) -> Self {
-        Driver {
+        let mut d = Driver {
             menu: Menu::for_model(&*model),
             model,
             inputs: Inputs::default(),
             draining: false,
-        }
+        };
+        d.sync_filter();
+        d
     }
 
     /// A driver toggled by `chord` and `hotkey`, which its hints name.
     pub fn with_controls(model: Box<dyn MenuModel>, chord: u32, chord_name: &'static str, hotkey: String) -> Self {
         let mut d = Driver::new(model);
         d.inputs = Inputs::with_chord(chord);
-        d.menu.hints = state::Hints { hotkey, chord: chord_name, device: input::Device::Keys };
+        d.menu.hints = state::Hints {
+            hotkey,
+            chord: chord_name,
+            device: input::Device::Keys,
+            filter: d.menu.filter_on,
+            searching: d.menu.search_active,
+        };
         d
+    }
+
+    fn sync_filter(&mut self) -> bool {
+        let on = self.model.supports_filter() && filter_enabled();
+        let changed = self.menu.filter_on != on;
+        self.menu.filter_on = on;
+        if !on {
+            self.menu.search.clear();
+            self.menu.search_active = false;
+            self.menu.changed_only = false;
+            self.menu.reset_confirm = false;
+        }
+        self.menu.hints.filter = on;
+        self.menu.hints.searching = self.menu.search_active;
+        changed && self.menu.open
     }
 
     /// Lays the menu out for a `w` x `h` game picture.
     pub fn layout(&mut self, w: i32, h: i32) -> layout::Layout {
+        self.sync_filter();
         let tabs = self.menu.tabs(&*self.model);
         let rows = self.menu.rows(&*self.model);
         let pending = !self.model.pending_restart().is_empty();
@@ -264,10 +309,11 @@ impl Driver {
     /// One poll at `now` (ms): the keys held, the pad bits held (or pressed since the last poll),
     /// and wheel movement. Returns whether the menu's picture changed.
     pub fn tick(&mut self, now: u64, keys: &[Key], pad: u32, wheel: i32) -> bool {
-        let mut changed = false;
-        for action in self.inputs.update(now, keys, pad) {
+        let mut changed = self.sync_filter();
+        for action in self.inputs.update_with(now, keys, pad, self.menu.filter_on) {
             changed |= self.act(action);
         }
+        changed |= self.sync_filter();
         if self.menu.hints.device != self.inputs.last {
             self.menu.hints.device = self.inputs.last;
             changed |= self.menu.open;
@@ -286,11 +332,23 @@ impl Driver {
 
     /// A left click on `hit`.
     pub fn click(&mut self, hit: Option<Hit>) -> bool {
+        self.sync_filter();
         let Some(hit) = hit else { return false };
         let actions: Vec<Action> = match hit {
             Hit::Close => vec![Action::Close],
             Hit::Expert => vec![Action::ToggleExpert],
             Hit::Tab(t) => vec![Action::SelectTab(t)],
+            Hit::Search => vec![Action::FocusSearch],
+            Hit::ClearFilter => {
+                if !self.menu.search.is_empty() || self.menu.changed_only || self.menu.search_active {
+                    vec![Action::ClearFilter]
+                } else {
+                    vec![Action::FocusSearch]
+                }
+            }
+            Hit::ChangedOnly => vec![Action::ToggleChangedOnly],
+            Hit::ResetRow => vec![Action::ResetRow],
+            Hit::ResetAll => vec![Action::ResetAll],
             Hit::Row(i) => vec![Action::SelectRow(i)],
             Hit::ValueLeft(i) | Hit::ValueRight(i) => {
                 let setting = matches!(self.menu.rows(&*self.model).get(i), Some(Row::Setting(_)));
@@ -302,7 +360,8 @@ impl Driver {
                 vec![Action::SelectRow(i), change]
             }
         };
-        actions.into_iter().fold(false, |c, a| self.act(a) | c)
+        let changed = actions.into_iter().fold(false, |c, a| self.act(a) | c);
+        changed | self.sync_filter()
     }
 }
 
@@ -329,6 +388,7 @@ mod tests {
 
     #[test]
     fn input_is_blocked_while_open_and_until_closing_keys_are_let_go() {
+        let _lock = registry_lock();
         let mut d = driver();
         assert!(!d.blocked());
         assert!(
@@ -358,12 +418,17 @@ mod tests {
     /// nothing while the other has the input; the trainer opens on its own chord only.
     #[test]
     fn chords_are_masked_per_menu_and_one_menu_never_opens_over_the_other() {
+        let _lock = registry_lock();
         use super::input::{PAD_LS, PAD_RS};
-        assert_eq!(mask_chords(CHORD | PAD_A, true, false), PAD_A);
-        assert_eq!(mask_chords(CHORD | PAD_A, false, true), CHORD | PAD_A);
-        assert_eq!(mask_chords(TRAINER_CHORD, true, false), TRAINER_CHORD);
-        assert_eq!(mask_chords(TRAINER_CHORD | CHORD, true, true), 0);
-        assert_eq!(mask_chords(PAD_LS, true, true), PAD_LS, "one stick click is the title's");
+        use super::input::{PAD_VIEW, REPORT_CHORD};
+        assert_eq!(mask_chords(CHORD | PAD_A, true, false, false), PAD_A);
+        assert_eq!(mask_chords(CHORD | PAD_A, false, true, false), CHORD | PAD_A);
+        assert_eq!(mask_chords(TRAINER_CHORD, true, false, false), TRAINER_CHORD);
+        assert_eq!(mask_chords(TRAINER_CHORD | CHORD, true, true, false), 0);
+        assert_eq!(mask_chords(PAD_LS, true, true, true), PAD_LS, "one stick click is the title's");
+        assert_eq!(mask_chords(REPORT_CHORD | PAD_A, false, false, true), PAD_A, "View + RS is the report key's");
+        assert_eq!(mask_chords(REPORT_CHORD, true, true, false), REPORT_CHORD);
+        assert_eq!(mask_chords(PAD_VIEW, true, true, true), PAD_VIEW);
         let (mut keys, mut pad) = (vec![Key::Hotkey], CHORD | PAD_RS);
         while_other_open(true, &mut keys, &mut pad);
         assert!(keys.is_empty() && pad == 0);

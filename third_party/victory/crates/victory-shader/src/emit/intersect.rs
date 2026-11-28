@@ -158,18 +158,31 @@ impl<'a> Lower<'a> {
             .ok_or("an untracked ray-tracing structure")?;
         if let BvhNodes::Native(marker) = nodes {
             // A splice's ray query: the ray's origin, direction and extent,
-            // and the instance mask where the node pointer goes; the inverse
-            // direction is not read.
+            // and the instance mask and minimum distance where the node
+            // pointer goes; the inverse direction is not read.
             let guard = self.guard(b, i)?;
             let mask = inst.read(Reg::V(regs[0])).ok_or("an unread operand")?;
             let mask = self.i32_of(mask)?;
+            let tmin = inst.read(Reg::V(regs[1])).ok_or("an unread operand")?;
+            let tmin = self.i32_of(tmin)?;
+            let tmin = self.as_float(tmin);
             let mut x = Vec::with_capacity(7);
             for &r in &regs[1 + usize::from(wide)..8 + usize::from(wide)] {
                 let v = inst.read(Reg::V(r)).ok_or("an unread operand")?;
                 let v = self.i32_of(v)?;
                 x.push(self.as_float(v));
             }
-            self.glass_query(inst, dst, guard, marker, mask, [x[1], x[2], x[3]], [x[4], x[5], x[6]], x[0]);
+            self.glass_query(
+                inst,
+                dst,
+                guard,
+                marker,
+                mask,
+                tmin,
+                [x[1], x[2], x[3]],
+                [x[4], x[5], x[6]],
+                x[0],
+            );
             return Ok(());
         }
         let (sort, barycentrics) = match nodes {

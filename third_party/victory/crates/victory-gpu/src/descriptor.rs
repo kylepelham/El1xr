@@ -21,6 +21,8 @@ mod sync_in_place;
 #[cfg(windows)]
 mod tabled_all;
 #[cfg(windows)]
+pub(crate) mod typeless_views;
+#[cfg(windows)]
 pub(crate) mod views_once;
 
 const HEAP_IIDS: [Iid; 4] = [
@@ -240,6 +242,9 @@ pub(crate) fn sync_heaps() {
         if let (Some(Some(host)), Some(step)) = (heap.host.get(), increment(heap.desc.kind)) {
             let null = victory_shader::emit::view_heap_limit();
             host::heap_cap::watch(start, u64::from(step), host, heap.desc.count, null);
+            if heap.written.is_none() {
+                host::buffer_ranges::refresh(start, u64::from(step), host, heap.desc.count);
+            }
         }
         let (Some(Some(host)), Some(written), Some(step)) =
             (heap.host.get(), &heap.written, increment(heap.desc.kind))
@@ -264,6 +269,8 @@ pub(crate) fn sync_heaps() {
             retries.include_due(crate::frame::current(), start as usize, end as usize, &mut ranges);
         }
         host::heap_cap::note_writes(&ranges, start, step, host.count(), heap.desc.count);
+        host::buffer_ranges::note_writes(host, &ranges, start, step, heap.desc.count);
+        host::buffer_ranges::refresh(start, step, host, heap.desc.count);
         for (range_from, range_end) in ranges {
             let mut page = range_from & !(crate::watch::PAGE - 1);
             while page < range_end {
@@ -777,6 +784,9 @@ impl RtvRecord {
     pub(crate) fn desc(
         &self,
     ) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_RENDER_TARGET_VIEW_DESC> {
+        if typeless_views::on() {
+            return typeless_views::rtv_desc(self.resource, self.described, self.desc);
+        }
         const TEXTURE_2D: u32 = 4;
         self.host_desc(TEXTURE_2D)
     }
@@ -786,6 +796,9 @@ impl RtvRecord {
     pub(crate) fn depth_desc(
         &self,
     ) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_DEPTH_STENCIL_VIEW_DESC> {
+        if typeless_views::on() {
+            return typeless_views::dsv_desc(self.resource, self.described, self.desc);
+        }
         const TEXTURE_2D: u32 = 3;
         self.host_desc(TEXTURE_2D)
     }

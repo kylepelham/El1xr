@@ -5,7 +5,6 @@
 use super::Apply;
 
 pub(super) const EXPERT: &[(&str, Apply)] = &[
-    ("VICTORY_ACTIVATE_RAYS", Apply::Restart),
     ("VICTORY_AGILITY_SDK", Apply::Restart),
     ("VICTORY_ALIAS_COMPATIBLE", Apply::Restart),
     ("VICTORY_ALIAS_COPY", Apply::Restart),
@@ -310,7 +309,6 @@ pub(super) const EXPERT: &[(&str, Apply)] = &[
     ("VICTORY_PLACED_INSIDE", Apply::Restart),
     ("VICTORY_PLACED_INSIDE_DIAG", Apply::Live),
     ("VICTORY_PLACED_LOOSE_KEY", Apply::Restart),
-    ("VICTORY_PLACEHOLDER_SKIP", Apply::Restart),
     ("VICTORY_PORT_CBV_PLACE", Apply::Restart),
     ("VICTORY_PREPARE_FLUSH", Apply::Restart),
     ("VICTORY_PREPARE_STACK_COMMIT", Apply::Restart),
