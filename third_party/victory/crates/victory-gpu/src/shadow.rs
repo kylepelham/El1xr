@@ -5080,7 +5080,7 @@ pub(crate) fn cpu_ranges() -> [Vec<(usize, usize)>; 2] {
         .values()
         .cloned()
         .collect();
-    let kept: Vec<_> = build::walk(&BUFFERS, build::read_locks_on(), buffers)
+    let kept: Vec<_> = build::walk_br(&BUFFERS, build::read_locks_on(), buffers)
         .values()
         .filter_map(|e| e.shadow.clone())
         .collect();
@@ -7490,12 +7490,12 @@ struct Entry {
 // (Neptune) Read by many at once: the title's recording threads look a copy up for every
 // buffer view a draw names, and stood in line at one lock for it (a tenth of their working
 // time in a sample).
-static BUFFERS: std::sync::RwLock<BTreeMap<(u64, usize), Entry>> =
-    std::sync::RwLock::new(BTreeMap::new());
+static BUFFERS: crate::brlock::BrLock<BTreeMap<(u64, usize), Entry>> =
+    crate::brlock::BrLock::new(BTreeMap::new());
 
-fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entry>> {
+fn buffers() -> crate::brlock::WriteGuard<'static, BTreeMap<(u64, usize), Entry>> {
     SHAPE.fetch_add(1, Ordering::Release);
-    BUFFERS.write().unwrap_or_else(|e| e.into_inner())
+    BUFFERS.write()
 }
 
 /// (Neptune) Counts the takings of the two tables' locks to write (title buffers, windows):
@@ -7678,7 +7678,7 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
 /// bytes, true).
 pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
     let read = build::read_locks_on();
-    let mut spans: Vec<(u64, u64, bool)> = build::walk(&BUFFERS, read, buffers)
+    let mut spans: Vec<(u64, u64, bool)> = build::walk_br(&BUFFERS, read, buffers)
         .iter()
         .map(|(key, entry)| (key.0, entry.end - key.0, false))
         .collect();
@@ -7700,7 +7700,7 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
 pub(crate) fn find_existing(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
     {
-        let map = BUFFERS.read().unwrap_or_else(|e| e.into_inner());
+        let map = BUFFERS.read();
         if let Some((_, entry)) = map
             .range(..=(address, usize::MAX))
             .rev()
@@ -7751,7 +7751,7 @@ fn lookup_tables(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     {
         // (Neptune) The buffer's copy is there already, the usual case: found beside the
         // other readers.
-        let map = BUFFERS.read().unwrap_or_else(|e| e.into_inner());
+        let map = BUFFERS.read();
         match map
             .range(..=(address, usize::MAX))
             .rev()
@@ -8967,7 +8967,7 @@ mod card_merge_tests {
 /// starts closest below host GPU address `va`, and where `va` is in it.
 pub(crate) fn near(va: u64) -> String {
     let read = build::read_locks_on();
-    let mut all: Vec<(u64, u64, u64)> = build::walk(&BUFFERS, read, buffers)
+    let mut all: Vec<(u64, u64, u64)> = build::walk_br(&BUFFERS, read, buffers)
         .values()
         .filter_map(|e| e.shadow.as_deref().map(|s| (s.gpu, s.start, s.len)))
         .collect();

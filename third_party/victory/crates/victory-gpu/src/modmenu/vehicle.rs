@@ -4,9 +4,15 @@
 //! Offline (1.0.2.1) the candidates are the natives that reach the title's model lookup by name
 //! hash (`+0x4f1f810`, a hash map of 16-byte entries): [`REQUEST`] take a hash and return nothing
 //! (`REQUEST_MODEL`-like), [`LOADED`] take a hash and return one slot (`HAS_MODEL_LOADED`-like),
-//! [`CREATE`] take a hash and a position and return an entity handle. No vehicle model names are
-//! in the title, so the models tried are guesses ([`MODELS`], GTA V names) plus any named by
-//! `VICTORY_MOD_MENU_VEHICLE_MODELS=<name or hash hex>,...`, which come first.
+//! [`CREATE`] take a hash and a position and return an entity handle.
+//!
+//! The models are the title's own: its vehicle registry ([`REGISTRY_RVA`], read live on the game
+//! thread like the weather table, [`read_registry`]) holds every vehicle model's name hash, sorted;
+//! the two create natives that take a vehicle model binary-search it (`+0x17896e0`). Each hash is
+//! also looked up in the title's model map ([`in_map`]); the ones it holds come first. No model
+//! names are in the title, so a hash shows as a name only when it is the hash of a GTA V name in
+//! [`MODELS`] or [`NAMES`], else as `0x...`. `VICTORY_MOD_MENU_VEHICLE_MODELS=<name or hash
+//! hex>,...` comes before them all; the GTA V guesses come last.
 //!
 //! Per model: each request candidate is called and the loaded candidates are read for up to
 //! [`LOAD_TICKS`]; the first that flips one from 0 to 1 names both. Then each create candidate is
@@ -15,10 +21,314 @@
 //! that loads through no request is still tried with the create candidates (it may be resident).
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
 
 use super::teleport::{Native, coords, dist, pack, player, show};
 use super::weather::joaat;
+
+/// The vehicle registry on 1.0.2.1: a pointer to an array of entry pointers at `+0x856e208`, its
+/// u16 count at `+0x856e210` (`+0x333b250` appends and sorts it); each entry holds its model's
+/// name hash at [`ENTRY_HASH`].
+pub const REGISTRY_RVA: usize = 0x856_e208;
+pub const REGISTRY_COUNT_RVA: usize = 0x856_e210;
+pub const ENTRY_HASH: usize = 8;
+pub const MAX_REGISTRY: usize = 8192;
+/// The model map (`+0x4f1f810`): its capacity (a power of two) at `+0xab5d228`, a pointer to
+/// 16-byte entries (hash, then the model's pointer at +8) at `+0xab5d230`, open addressing from a
+/// murmur3 finaliser of the hash ([`map_slot`]).
+pub const MAP_CAP_RVA: usize = 0xab5_d228;
+pub const MAP_RVA: usize = 0xab5_d230;
+pub const MAX_MAP: u32 = 1 << 22;
+/// How many registry models Find vehicle tries (spread over the registry).
+pub const REAL_TRY: usize = 24;
+/// Game ticks Find vehicle waits for the registry before it goes on with the guesses.
+pub const REAL_WAIT: u32 = 90;
+
+/// Reads `len` bytes at an address, or `None` when they are not readable.
+pub type Read<'a> = &'a dyn Fn(usize, usize) -> Option<Vec<u8>>;
+
+fn le(read: Read, at: usize, n: usize) -> Option<u64> {
+    let b = read(at, n)?;
+    (b.len() == n).then(|| b.iter().rev().fold(0u64, |v, &x| v << 8 | u64::from(x)))
+}
+
+/// The registry's model hashes, checked: a count in range, no null entry, sorted (what the
+/// title's binary search needs; anything else is not the registry).
+pub fn read_registry(read: Read, base: usize) -> Result<Vec<u32>, String> {
+    let count = le(read, base + REGISTRY_COUNT_RVA, 2).ok_or("count not readable")? as usize;
+    if count == 0 {
+        return Err("empty (not loaded yet)".into());
+    }
+    if count > MAX_REGISTRY {
+        return Err(format!("count {count} out of range"));
+    }
+    let data = le(read, base + REGISTRY_RVA, 8).ok_or("array not readable")? as usize;
+    let ptrs = read(data, count * 8).ok_or("entries not readable")?;
+    let mut out = Vec::with_capacity(count);
+    for p in ptrs.chunks_exact(8) {
+        let p = u64::from_le_bytes(p.try_into().expect("8 bytes")) as usize;
+        if p == 0 {
+            return Err("null entry".into());
+        }
+        let h = le(read, p + ENTRY_HASH, 4).ok_or("entry not readable")? as u32;
+        out.push(h);
+    }
+    if out.contains(&0) || out.windows(2).any(|w| w[0] > w[1]) {
+        return Err("not sorted by hash: not the registry".into());
+    }
+    out.dedup();
+    Ok(out)
+}
+
+/// The model map's first slot for `hash` (the title's own mix, `+0x4f1f828`).
+pub const fn map_slot(hash: u32, mask: u32) -> u32 {
+    let mut e = (hash ^ (hash >> 16)).wrapping_mul(0x85eb_ca6b);
+    e = (e ^ (e >> 13)).wrapping_mul(0xc2b2_ae35);
+    (e ^ (e >> 16)) & mask
+}
+
+/// Whether the model map holds `hash` with a model behind it (`None`: the map is not readable).
+pub fn in_map(read: Read, base: usize, hash: u32) -> Option<bool> {
+    let cap = le(read, base + MAP_CAP_RVA, 4)? as u32;
+    if cap == 0 || cap > MAX_MAP || !cap.is_power_of_two() {
+        return None;
+    }
+    let entries = le(read, base + MAP_RVA, 8)? as usize;
+    let mask = cap - 1;
+    let mut i = map_slot(hash, mask);
+    for _ in 0..cap {
+        let at = entries + i as usize * 16;
+        match le(read, at, 4)? as u32 {
+            0 => return Some(false),
+            h if h == hash => return Some(le(read, at + 8, 8)? != 0),
+            _ => i = (i + 1) & mask,
+        }
+    }
+    Some(false)
+}
+
+/// The registry's models, those in the model map first; a line saying what was read.
+pub fn real_models(read: Read, base: usize) -> Result<(Vec<u32>, String), String> {
+    let all = read_registry(read, base)?;
+    let (mut mapped, rest): (Vec<u32>, Vec<u32>) = all
+        .iter()
+        .partition(|&&h| in_map(read, base, h) == Some(true));
+    let n = mapped.len();
+    mapped.extend(rest);
+    let named = mapped.iter().filter(|&&h| known(h).is_some()).count();
+    let first: Vec<String> = mapped.iter().take(8).map(|&h| label(h)).collect();
+    let line = format!(
+        "vehicle models {} from the title's registry ({n} in the model map, {named} named): {} ...",
+        mapped.len(),
+        first.join(" ")
+    );
+    Ok((mapped, line))
+}
+
+/// GTA V vehicle names besides [`MODELS`], for labels only.
+pub const NAMES: &[&str] = &[
+    "akuma",
+    "alpha",
+    "baller",
+    "bati",
+    "bison",
+    "bobcatxl",
+    "buccaneer",
+    "burrito",
+    "bus",
+    "carbonizzare",
+    "cavalcade",
+    "cheetah",
+    "coach",
+    "comet2",
+    "coquette",
+    "dilettante",
+    "double",
+    "dubsta",
+    "elegy2",
+    "entityxf",
+    "exemplar",
+    "felon",
+    "feltzer2",
+    "fq2",
+    "fugitive",
+    "futo",
+    "granger",
+    "gresley",
+    "habanero",
+    "hexer",
+    "hotknife",
+    "huntley",
+    "intruder",
+    "jackal",
+    "kuruma",
+    "landstalker",
+    "manana",
+    "mesa",
+    "minivan",
+    "monroe",
+    "ninef",
+    "oracle",
+    "patriot",
+    "pcj",
+    "penumbra",
+    "peyote",
+    "phoenix",
+    "picador",
+    "police2",
+    "police3",
+    "policeb",
+    "premier",
+    "primo",
+    "radi",
+    "rancherxl",
+    "rapidgt",
+    "regina",
+    "rocoto",
+    "ruiner",
+    "sabregt",
+    "sadler",
+    "sandking",
+    "schafter2",
+    "schwarzer",
+    "seminole",
+    "sentinel",
+    "serrano",
+    "stanier",
+    "stinger",
+    "stratum",
+    "sultanrs",
+    "superd",
+    "surano",
+    "surge",
+    "tailgater",
+    "turismor",
+    "vacca",
+    "vader",
+    "vigero",
+    "voltic",
+    "voodoo2",
+    "zentorno",
+    "zion",
+];
+
+/// The GTA V name whose hash is `hash`, if any.
+pub fn known(hash: u32) -> Option<&'static str> {
+    MODELS
+        .iter()
+        .chain(NAMES)
+        .find(|n| joaat(n) == hash)
+        .copied()
+}
+
+/// A model as the menu shows it: its name when known, else its hash.
+pub fn label(hash: u32) -> String {
+    known(hash).map_or_else(|| format!("{hash:#010x}"), str::to_string)
+}
+
+static REAL: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+static REAL_WANTED: AtomicBool = AtomicBool::new(false);
+/// The model the Spawn row uses (0: the one Find vehicle found).
+static PICK: AtomicU32 = AtomicU32::new(0);
+static PICK_AT: AtomicUsize = AtomicUsize::new(0);
+
+pub fn real() -> Vec<u32> {
+    lock(&REAL).clone()
+}
+
+/// Whether anything asked for the registry (the game thread reads it only then).
+pub fn real_wanted() -> bool {
+    REAL_WANTED.load(Relaxed)
+}
+
+pub fn want_real() {
+    REAL_WANTED.store(true, Relaxed);
+}
+
+/// Game ticks between registry reads: soon while it is empty, then once a minute (a read costs
+/// a page query per entry).
+pub fn refresh_every() -> usize {
+    if lock(&REAL).is_empty() { 30 } else { 1800 }
+}
+
+/// Takes a registry read (the game thread, while [`real_wanted`]); logs when it changes.
+pub fn refresh_real(read: impl FnOnce() -> Result<(Vec<u32>, String), String>) {
+    static LAST_ERR: Mutex<String> = Mutex::new(String::new());
+    match read() {
+        Ok((models, line)) => {
+            let mut real = lock(&REAL);
+            if *real != models {
+                tracing::info!("mod menu: {line}");
+                *real = models;
+            }
+        }
+        Err(e) => {
+            let mut last = lock(&LAST_ERR);
+            if *last != e {
+                tracing::info!("mod menu: vehicle registry not read: {e}");
+                *last = e;
+            }
+        }
+    }
+}
+
+/// Reads `len` bytes of this process at `at` when they are committed and readable.
+pub fn live_read(at: usize, len: usize) -> Option<Vec<u8>> {
+    if at == 0 || !super::weather::readable(at, len) {
+        return None;
+    }
+    let mut v = vec![0u8; len];
+    // SAFETY: checked committed and readable just above; the title only appends to these.
+    unsafe { std::ptr::copy_nonoverlapping(at as *const u8, v.as_mut_ptr(), len) };
+    Some(v)
+}
+
+/// The Vehicle model row's steps. `prev` twice: a choice steps from the first entry when the
+/// value shown (the model) is not a choice, so right gives `next` and left `prev`.
+pub const PICK_CHOICES: &[&str] = &["prev", "next", "prev"];
+
+pub fn pick_set(v: &str) {
+    want_real();
+    let real = real();
+    if real.is_empty() {
+        return;
+    }
+    let at = step_pick(PICK_AT.load(Relaxed), real.len(), PICK.load(Relaxed) != 0, v);
+    PICK_AT.store(at, Relaxed);
+    PICK.store(real[at], Relaxed);
+}
+
+/// The registry index a press of the Vehicle model row picks: the first on the first press.
+pub fn step_pick(at: usize, n: usize, picked: bool, v: &str) -> usize {
+    match (picked, v) {
+        (false, _) => 0,
+        (true, "next") => (at + 1) % n,
+        _ => (at + n - 1) % n,
+    }
+}
+
+pub fn pick_get() -> String {
+    want_real();
+    let real = lock(&REAL);
+    match PICK.load(Relaxed) {
+        0 if real.is_empty() => "registry not read yet".into(),
+        0 => format!("{} models: press to pick (else the found one)", real.len()),
+        m => format!(
+            "{} ({}/{})",
+            label(m),
+            PICK_AT.load(Relaxed) + 1,
+            real.len()
+        ),
+    }
+}
+
+/// The model the Spawn row spawns: the picked one, else the one Find vehicle found.
+fn spawn_model(f: &Found) -> u32 {
+    match PICK.load(Relaxed) {
+        0 => f.model,
+        m => m,
+    }
+}
 
 pub const REQUEST: &[(u64, u8)] = &[
     (0xddea_d184_3b42_ba2c, 2),
@@ -84,15 +394,24 @@ pub fn model_hash(v: &str) -> Option<u32> {
     }
 }
 
-/// The models to try: `VICTORY_MOD_MENU_VEHICLE_MODELS` first, then [`MODELS`].
-pub fn models(env: Option<&str>) -> Vec<u32> {
+/// The models to try: `VICTORY_MOD_MENU_VEHICLE_MODELS` first, then up to [`REAL_TRY`] of the
+/// title's registry models (`real`, spread over it, those in the model map first), then
+/// [`MODELS`].
+pub fn models(env: Option<&str>, real: &[u32]) -> Vec<u32> {
     let mut out: Vec<u32> = env
         .unwrap_or("")
         .split(',')
         .filter_map(model_hash)
         .collect();
-    for m in MODELS {
-        let h = joaat(m);
+    let step = real.len().div_ceil(REAL_TRY).max(1);
+    let guesses = MODELS.iter().map(|m| joaat(m));
+    for h in real
+        .iter()
+        .step_by(step)
+        .take(REAL_TRY)
+        .copied()
+        .chain(guesses)
+    {
         if !out.contains(&h) {
             out.push(h);
         }
@@ -187,6 +506,8 @@ enum Phase {
 /// Find vehicle's state, one step per game tick.
 pub struct VehicleFind {
     models: Vec<u32>,
+    /// Waiting for the registry: the setting's models, and ticks waited.
+    pending: Option<(Option<String>, u32)>,
     m: usize,
     phase: Phase,
     request: u64,
@@ -199,6 +520,7 @@ impl VehicleFind {
     pub fn new(models: Vec<u32>) -> Self {
         Self {
             models,
+            pending: None,
             m: 0,
             phase: Phase::Request {
                 r: 0,
@@ -212,9 +534,22 @@ impl VehicleFind {
         }
     }
 
+    /// Find vehicle over the title's registry models: waits up to [`REAL_WAIT`] ticks for the
+    /// game thread to read the registry, then builds the list ([`models`]).
+    pub fn from_title(env: Option<String>) -> Self {
+        want_real();
+        Self {
+            pending: Some((env, 0)),
+            ..Self::new(Vec::new())
+        }
+    }
+
     pub fn status(&self) -> String {
+        if self.pending.is_some() {
+            return "reading the title's vehicle registry".into();
+        }
         match (self.found, self.done) {
-            (Some(f), _) => format!("found {:#018x} with model {:#010x}", f.create, f.model),
+            (Some(f), _) => format!("found {:#018x} with {}", f.create, label(f.model)),
             (None, true) => format!("none of {} models spawned", self.models.len()),
             (None, false) => format!("model {}/{}", self.m + 1, self.models.len()),
         }
@@ -234,6 +569,21 @@ impl VehicleFind {
     pub fn tick(&mut self, call: &mut Native, log: &mut dyn FnMut(String)) {
         if self.done {
             return;
+        }
+        if let Some((env, waited)) = self.pending.as_mut() {
+            let real = real();
+            if real.is_empty() && *waited < REAL_WAIT {
+                *waited += 1;
+                return;
+            }
+            self.models = models(env.as_deref(), &real);
+            log(format!(
+                "vehicle find: {} models ({} in the title's registry, {} of them tried first after the setting's)",
+                self.models.len(),
+                real.len(),
+                real.len().min(REAL_TRY)
+            ));
+            self.pending = None;
         }
         let Some(&model) = self.models.get(self.m) else {
             log(format!(
@@ -354,7 +704,7 @@ pub fn spawn_get() -> String {
         return last.clone();
     }
     match found() {
-        Some(f) => format!("model {:#010x} via {:#018x}", f.model, f.create),
+        Some(f) => format!("{} via {:#018x}", label(spawn_model(&f)), f.create),
         None => "not found yet: run Find vehicle".into(),
     }
 }
@@ -369,7 +719,8 @@ pub fn spawn_tick(call: &mut Native) {
         SPAWNING.store(false, Relaxed);
         return;
     };
-    let model = u64::from(f.model);
+    let pick = spawn_model(&f);
+    let model = u64::from(pick);
     if s.wait == 0 && f.request != 0 {
         call(f.request, &[model, 0]);
     }
@@ -379,9 +730,10 @@ pub fn spawn_tick(call: &mut Native) {
         return;
     }
     let line = match player(call).and_then(|p| coords(call, p)).map(ahead) {
-        Some(at) => match try_create(call, f.create, f.slots, f.model, at) {
+        Some(at) => match try_create(call, f.create, f.slots, pick, at) {
             Ok((h, pos)) => format!(
-                "vehicle spawned {:016x}{:016x} at {} ({:.1} m from the spot)",
+                "vehicle spawned {} {:016x}{:016x} at {} ({:.1} m from the spot)",
+                label(pick),
                 h[1],
                 h[0],
                 show(pos),
@@ -518,11 +870,131 @@ mod tests {
 
     #[test]
     fn models_come_from_the_setting_first() {
-        let m = models(Some("0xDEAD_BEEF, sultan ,"));
+        let m = models(Some("0xDEAD_BEEF, sultan ,"), &[]);
         assert_eq!(m[0], 0xdead_beef);
         assert_eq!(m[1], joaat("sultan"));
         assert_eq!(m.iter().filter(|&&h| h == joaat("sultan")).count(), 1);
-        assert_eq!(models(None).len(), MODELS.len());
+        assert_eq!(models(None, &[]).len(), MODELS.len());
         assert_eq!(model_hash("0xzz"), None);
+        // The registry's models come after the setting's and before the guesses, spread over it.
+        let real: Vec<u32> = (1..=100).map(|i| 0x1000_0000 + i).collect();
+        let m = models(Some("0xdead_beef"), &real);
+        assert_eq!(m[0], 0xdead_beef);
+        assert_eq!(&m[1..4], &[0x1000_0001, 0x1000_0006, 0x1000_000b]);
+        assert_eq!(m.len(), 1 + 20 + MODELS.len(), "every 5th of 100: 20, at most REAL_TRY");
+        assert_eq!(m[21], joaat(MODELS[0]));
+        let many: Vec<u32> = (1..=1000).collect();
+        assert_eq!(models(None, &many).len(), REAL_TRY + MODELS.len());
+    }
+
+    /// Memory as the title lays it out: (address, bytes) regions.
+    struct Mem(Vec<(usize, Vec<u8>)>);
+
+    impl Mem {
+        fn read(&self, at: usize, len: usize) -> Option<Vec<u8>> {
+            self.0.iter().find_map(|(a, b)| {
+                let off = at.checked_sub(*a)?;
+                b.get(off..off + len).map(<[u8]>::to_vec)
+            })
+        }
+        fn put(&mut self, at: usize, bytes: &[u8]) {
+            self.0.push((at, bytes.to_vec()));
+        }
+    }
+
+    const BASE: usize = 0x1_0000_0000;
+
+    /// A registry of `hashes` (in that order) and a model map of capacity 8 holding `mapped`.
+    fn title(hashes: &[u32], mapped: &[u32]) -> Mem {
+        let mut m = Mem(Vec::new());
+        m.put(BASE + REGISTRY_COUNT_RVA, &(hashes.len() as u16).to_le_bytes());
+        m.put(BASE + REGISTRY_RVA, &0x2000u64.to_le_bytes());
+        let mut ptrs = Vec::new();
+        for (i, &h) in hashes.iter().enumerate() {
+            let at = 0x3000 + i * 0x100;
+            ptrs.extend((at as u64).to_le_bytes());
+            let mut e = vec![0u8; 0x10];
+            e[ENTRY_HASH..ENTRY_HASH + 4].copy_from_slice(&h.to_le_bytes());
+            m.put(at, &e);
+        }
+        m.put(0x2000, &ptrs);
+        m.put(BASE + MAP_CAP_RVA, &8u32.to_le_bytes());
+        m.put(BASE + MAP_RVA, &0x4000u64.to_le_bytes());
+        let mut map = vec![0u8; 8 * 16];
+        for &h in mapped {
+            let mut i = map_slot(h, 7) as usize;
+            while map[i * 16..i * 16 + 4] != [0; 4] {
+                i = (i + 1) & 7;
+            }
+            map[i * 16..i * 16 + 4].copy_from_slice(&h.to_le_bytes());
+            map[i * 16 + 8..i * 16 + 16].copy_from_slice(&0x7777u64.to_le_bytes());
+        }
+        m.put(0x4000, &map);
+        m
+    }
+
+    #[test]
+    fn the_registry_is_read_checked_and_the_mapped_models_come_first() {
+        assert_eq!(map_slot(0x1234_5678, u32::MAX), 0xe37c_d1bc, "murmur3's finaliser");
+        let police = joaat("police");
+        assert_eq!(police, 0x79fb_b0c5);
+        let hashes = [0x0000_0010, 0x0000_0020, police, 0xf000_0000];
+        let mem = title(&hashes, &[police, 0xf000_0000, 0x0000_0099]);
+        let read = |at, len| mem.read(at, len);
+        assert_eq!(read_registry(&read, BASE), Ok(hashes.to_vec()));
+        assert_eq!(in_map(&read, BASE, police), Some(true));
+        assert_eq!(in_map(&read, BASE, 0x0000_0099), Some(true), "past a collision too");
+        assert_eq!(in_map(&read, BASE, 0x20), Some(false));
+        let (models, line) = real_models(&read, BASE).unwrap();
+        assert_eq!(models, vec![police, 0xf000_0000, 0x10, 0x20]);
+        assert!(
+            line.starts_with(
+                "vehicle models 4 from the title's registry (2 in the model map, 1 named): police 0xf0000000"
+            ),
+            "{line}"
+        );
+        assert_eq!(label(0x10), "0x00000010");
+        assert_eq!(known(joaat("adder")), Some("adder"));
+        // Anything but a sorted, non-null, readable registry is refused.
+        let unsorted = title(&[0x20, 0x10], &[]);
+        assert_eq!(
+            read_registry(&|a, l| unsorted.read(a, l), BASE),
+            Err("not sorted by hash: not the registry".into())
+        );
+        let empty = title(&[], &[]);
+        assert_eq!(
+            read_registry(&|a, l| empty.read(a, l), BASE),
+            Err("empty (not loaded yet)".into())
+        );
+        assert!(read_registry(&|_, _| None, BASE).is_err());
+        assert_eq!(in_map(&|_, _| None, BASE, police), None);
+        let mut zero = title(&[0x10], &[]);
+        zero.0[0].1 = 9000u16.to_le_bytes().to_vec();
+        assert!(read_registry(&|a, l| zero.read(a, l), BASE).unwrap_err().contains("out of range"));
+    }
+
+    #[test]
+    fn the_model_row_steps_through_the_registry() {
+        assert_eq!(step_pick(5, 10, false, "prev"), 0, "the first press picks the first");
+        assert_eq!(step_pick(0, 10, true, "next"), 1);
+        assert_eq!(step_pick(0, 10, true, "prev"), 9);
+        assert_eq!(step_pick(9, 10, true, "next"), 0);
+        use crate::menu::state::step_value;
+        let kind = crate::menu::model::Kind::Choice(PICK_CHOICES);
+        assert_eq!(step_value("MOD_VEHICLE_MODEL", kind, "police (3/9)", 1).as_deref(), Some("next"));
+        assert_eq!(step_value("MOD_VEHICLE_MODEL", kind, "police (3/9)", -1).as_deref(), Some("prev"));
+    }
+
+    #[test]
+    fn find_vehicle_over_the_title_waits_for_the_registry_then_tries_it_first() {
+        let mut f = VehicleFind::from_title(Some("0xdead_beef".into()));
+        assert_eq!(f.status(), "reading the title's vehicle registry");
+        let mut lines = Vec::new();
+        for _ in 0..=REAL_WAIT {
+            f.tick(&mut |_, _| None, &mut |s| lines.push(s));
+        }
+        assert!(lines[0].starts_with("vehicle find: "), "{lines:?}");
+        assert_eq!(f.models[0], 0xdead_beef);
+        assert!(f.models.contains(&joaat("sultan")), "the guesses still come last");
     }
 }

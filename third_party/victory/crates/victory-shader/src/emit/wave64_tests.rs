@@ -145,6 +145,8 @@ pub(super) fn lowered_on(
         root_uavs: lowered.root_uavs,
         root_indexed_views: res.root_indexed_views,
         half_views: lowered.half_views,
+        table_address_srvs: lowered.table_address_srvs,
+        table_address_places: lowered.table_address_places,
     })
 }
 
@@ -1658,14 +1660,20 @@ fn the_untiled_volumetrics_take_the_wave_wide_form_before_an_approximate_one() {
     let io = io::raise(&p, &native).expect("io::raise");
     let mut untiled = crate::dxbc::build(&[]);
     untiled[4..20].copy_from_slice(&super::underwater::UNTILED);
+    let mut submerged = crate::dxbc::build(&[]);
+    submerged[4..20].copy_from_slice(&super::underwater::DIGESTS[0]);
+    let mut portals = crate::dxbc::build(&[]);
+    portals[4..20].copy_from_slice(&super::underwater::DIGESTS[1]);
     let other = crate::dxbc::build(&[]);
-    let form = |bytes: &[u8], on: bool| {
+    let form = |bytes: &[u8], level: u8| {
         let c = super::Container::parse(bytes).expect("container");
         let was = lower::TEST_HOST_WAVE.replace(Some(32));
         let pairs = super::TEST_PAIRS.replace(Some(false));
-        let switch = super::underwater::TEST_VOLUMETRICS_WIDE.replace(Some(on));
+        let under = super::underwater::TEST_UNDERWATER_WIDE.replace(Some(false));
+        let switch = super::underwater::TEST_VOLUMETRICS_WIDE.replace(Some(level));
         let r = super::emit_forms(&c, &native, &p, &st, &io, &res);
         super::underwater::TEST_VOLUMETRICS_WIDE.set(switch);
+        super::underwater::TEST_UNDERWATER_WIDE.set(under);
         super::TEST_PAIRS.set(pairs);
         lower::TEST_HOST_WAVE.set(was);
         r.expect("emit_forms")
@@ -1678,13 +1686,17 @@ fn the_untiled_volumetrics_take_the_wave_wide_form_before_an_approximate_one() {
         r.expect("the wave-wide form")
     };
     assert_eq!(wide.1, Some(32));
-    let (on, off, elsewhere) = (form(&untiled, true), form(&untiled, false), form(&other, true));
-    assert_eq!(on.1, Some(32));
-    assert!(on.0.dxil == wide.0.dxil, "on: the wave-wide form");
+    let (on1, off, elsewhere) = (form(&untiled, 1), form(&untiled, 0), form(&other, 2));
+    assert_eq!(on1.1, Some(32));
+    assert!(on1.0.dxil == wide.0.dxil, "level 1 untiled: the wave-wide form");
     assert!(off.0.dxil != wide.0.dxil, "off: the wave-wide form anyway");
-    assert!(elsewhere.0.dxil == off.0.dxil, "another program: as off");
+    assert!(elsewhere.0.dxil == off.0.dxil, "another program at level 2: as off");
+    assert!(form(&submerged, 1).0.dxil == off.0.dxil, "level 1 submerged: as off");
+    assert!(form(&submerged, 2).0.dxil == wide.0.dxil, "level 2 submerged: the wave-wide form");
+    assert!(form(&portals, 1).0.dxil == off.0.dxil, "level 1 portals: as off");
+    assert!(form(&portals, 2).0.dxil == wide.0.dxil, "level 2 portals: the wave-wide form");
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-        let mut copy = on.0.dxil.clone();
+        let mut copy = on1.0.dxil.clone();
         v.validate(&mut copy).expect("DXIL validation failed");
     }
 }

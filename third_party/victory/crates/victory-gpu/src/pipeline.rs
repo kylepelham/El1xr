@@ -543,8 +543,14 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         .map(|p| p.used)
         .unwrap_or_default();
     let by_address = crate::draw::table_plan::cbvs_by_address(&host.user_data);
-    let tables =
-        crate::draw::TablePlan::new(&used, &host.root_indexed_views, &host.half_views, &by_address);
+    let tables = crate::draw::TablePlan::new(
+        &used,
+        &host.root_indexed_views,
+        &host.half_views,
+        &by_address,
+        &host.table_address_srvs,
+        &host.table_address_places,
+    );
     Ok(Translated {
         host,
         used,
@@ -2071,7 +2077,7 @@ mod tests {
         let _ = translated.set(Some(Translated {
             host,
             used: Vec::new(),
-            tables: crate::draw::TablePlan::new(&[], &[], &[], &[]),
+            tables: crate::draw::TablePlan::new(&[], &[], &[], &[], &[], &[]),
             stores: false,
             memory_stores: false,
             raw_memory: false,

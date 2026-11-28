@@ -180,14 +180,13 @@ def wait_for_game_room(name: str) -> float:
 
 @contextlib.contextmanager
 def _slot_with_room(name: str) -> Iterator[None]:
-    """One build slot, taken only while no game run is short of commit (rechecked once it is held:
+    """One build slot, taken only while no game run is short of commit or RAM (rechecked once it is held:
     a writer queued for a slot may get it while a game run starts)."""
     tag = f"{JOB or 'main'}:{name}"
     while True:
         wait_for_game_room(name)
         with dev_throttle.build_slot(LOCKS_DIR, tag):
-            free = dev_throttle.commit_free_gb()
-            if free is None or free >= dev_throttle.WRITER_COMMIT_GB or not dev_throttle.held_by_other(LOCKS_DIR / GPU_LOCK.name):
+            if dev_throttle.room_short(LOCKS_DIR / GPU_LOCK.name) is None:
                 yield
                 return
         time.sleep(dev_throttle.COMMIT_POLL_S)
@@ -503,14 +502,27 @@ def died_field(stats: dict[str, object]) -> str:
     return f" ended=died:{float(stats['died_s']):.0f}s reason={stats['died_why']}"
 
 
+class RoomRefused(ValueError):
+    """A game launch refused for want of free physical RAM."""
+
+
 @contextlib.contextmanager
 def _room(what: str) -> Iterator[None]:
-    """Commit headroom for a game launch (`dev_throttle.make_room`), inside the gpu lock."""
+    """Commit headroom for a game launch (`dev_throttle.make_room`), inside the gpu lock; refuses
+    (`RoomRefused`) with under `game_phys_gb()` of physical RAM free (`ANYXBOXX_GAME_PHYS_GB=0` forces)."""
     room = dev_throttle.make_room(LOCKS_DIR, what, out=lambda line: print(line, flush=True))
     if room.free_gb is not None:
         short = f" SHORT of {room.need_gb:g} GB" if room.free_gb < room.need_gb else ""
         print(f"DEV {what}: commit free {room.free_gb:.1f} GB before launch (waited {room.waited_s:.0f}s, "
               f"preempted {room.preempted} builds){short}", flush=True)
+    phys, need = dev_throttle.phys_free_gb(), dev_throttle.game_phys_gb()
+    if phys is not None:
+        print(f"DEV {what}: ram line: PC free {phys:.1f} GB before launch (need {need:g} GB)", flush=True)
+        if phys < need:
+            raise RoomRefused(
+                f"{what} refused: PC free RAM {phys:.1f} GB is under {need:g} GB (other programs hold it; "
+                f"the game would be trimmed and crawl). Free RAM, or set ANYXBOXX_GAME_PHYS_GB=0 to force"
+            )
     yield
 
 
@@ -964,11 +976,15 @@ def _quiet(args: argparse.Namespace, what: str) -> Iterator[None]:
                   f"{paused} build/tool processes suspended for the run", flush=True)
             yield
         return
+    # Worktree test programs are suspended for loud runs too: about 29 victory_shader tests beside a
+    # launch failed its D3D12 device (0x8007000E). Builds go on at idle priority.
     with dev_throttle.free_build_slots(LOCKS_DIR, tag) as held, dev_throttle.builds_idle() as idled, \
-            dev_throttle.builds_aside() as aside:
+            dev_throttle.builds_aside() as aside, \
+            dev_throttle.builds_suspended(builds=False, state_file=LOCKS_DIR / dev_throttle.SUSPENDED_STATE) as paused:
         print(
             f"DEV {what}: holding {len(held)} of {dev_throttle.build_slots()} build slots for the run; "
-            f"{idled} build processes at idle priority, {aside} builds/tests moved to CPUs 16-31",
+            f"{idled} build processes at idle priority, {aside} builds/tests moved to CPUs 16-31, "
+            f"{paused} worktree test/tool processes suspended for the run",
             flush=True,
         )
         yield
@@ -1025,10 +1041,16 @@ def cmd_capture(args: argparse.Namespace) -> int:
             title_args=title_args,
             skip_build=skip_build,
         )
-        with acquire_gpu_lock(f"capture:{safe_tag}"), _room("capture"), _quiet(args, "capture"):
-            resets_before = dev_driver.resets_since_boot()
-            end = run_timed_victory(cmd, log_path, args.seconds)
-            resets_after = dev_driver.resets_since_boot()
+        try:
+            with acquire_gpu_lock(f"capture:{safe_tag}"), _room("capture"), _quiet(args, "capture"):
+                resets_before = dev_driver.resets_since_boot()
+                end = run_timed_victory(cmd, log_path, args.seconds)
+                resets_after = dev_driver.resets_since_boot()
+        except RoomRefused as exc:
+            log_path.write_text(f"error: {exc}\n", encoding="utf-8")
+            print(f"error: {exc}")
+            print(f"DEV capture FAIL boot_s=0.0 settled_s=0.0 frames=0 refused=0 dir={cap_dir} reason=ram_short")
+            return 1
 
     text = read_log_text(log_path)
     stats = apply_death(parse_victory_log(text), end, text)
