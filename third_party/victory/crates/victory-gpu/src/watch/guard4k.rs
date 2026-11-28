@@ -128,15 +128,17 @@ pub(super) fn fault(g: &Guards, block: usize, at: usize) -> Option<(usize, bool)
         // left it so): opened again below; it stays noted, so the next check takes it.
         return Some((0, true));
     }
+    // (racefix #57) `VICTORY_FAULT_PREDICT`: the block's stable pages, noted open with this one.
+    let ahead = if keep_for() == 0 { super::fault_predict::ahead(block, bit) } else { 0 };
     let was_clean = g.clean.contains(block);
     if was_clean {
         g.clean.remove(block);
         // Takes `ONLY` away, put back just below.
         clean_set(block, false);
         super::published_set(block, 0);
-        cell.fetch_or(bit | ONLY, AcqRel);
+        cell.fetch_or(bit | ahead | ONLY, AcqRel);
     } else {
-        cell.fetch_or(bit, AcqRel);
+        cell.fetch_or(bit | ahead, AcqRel);
     }
     if !protect_page(
         at / KERNEL_PAGE * KERNEL_PAGE,
@@ -144,6 +146,14 @@ pub(super) fn fault(g: &Guards, block: usize, at: usize) -> Option<(usize, bool)
     ) {
         // Left noted open: the block's check protects and notes it, harmless.
         return None;
+    }
+    // Noted open above; a run left read-only faults and is opened as any noted page.
+    for (first, end) in super::fault_predict::runs(ahead) {
+        let _ = protect_run(
+            block * BLOCK + first * KERNEL_PAGE,
+            (end - first) * KERNEL_PAGE,
+            windows_sys::Win32::System::Memory::PAGE_READWRITE,
+        );
     }
     super::port6_count(super::P6_FAULTS, 1);
     count(0, 1);
@@ -203,6 +213,7 @@ pub(super) fn close(block: usize, now: &mut dyn FnMut() -> u64) -> Closed {
             super::found_set(base + k * KERNEL_PAGE, asked);
         }
     }
+    super::fault_predict::closed(block, pages);
     let only = taken & ONLY != 0;
     count(if only { 1 } else { 2 }, 1);
     Closed::Pages { only }
