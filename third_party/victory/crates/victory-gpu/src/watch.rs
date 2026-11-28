@@ -5749,10 +5749,12 @@ fn install() {
     };
     unsafe extern "system" fn on_write(info: *mut EXCEPTION_POINTERS) -> i32 {
         let began = crate::title_waits::fault_start();
+        let path = crate::title_path::fault_start();
         // SAFETY: as for `on_write_untimed`.
         let answer = unsafe { on_write_untimed(info) };
         if answer == EXCEPTION_CONTINUE_EXECUTION {
             crate::title_waits::fault_end(began);
+            crate::title_path::fault_end(path);
         }
         answer
     }
