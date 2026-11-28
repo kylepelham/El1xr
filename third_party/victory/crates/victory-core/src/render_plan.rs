@@ -92,6 +92,20 @@ pub fn chosen_resolution(get: impl Fn(&str) -> Option<String>) -> Option<(String
 /// The mode used when an upscaler is on and none is chosen.
 pub const DEFAULT_QUALITY: &str = "quality";
 
+/// With it at `1`, Stretch or DLSS chosen with neither a resolution nor a
+/// quality (and no [`NATIVE_DEFAULT`] size) still plans the render: Quality
+/// at the title's 3840x2160. Without it that choice sets nothing, so the
+/// title keeps its own upscaler and DLSS never takes the dispatch.
+pub const UPSCALE_ALONE: &str = "VICTORY_UPSCALE_ALONE";
+
+/// `VICTORY_UPSCALE` as the plan reads it: trimmed, lower case.
+fn upscale_of(get: &impl Fn(&str) -> Option<String>) -> String {
+    get("VICTORY_UPSCALE")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+}
+
 /// `<w>x<h>` if it is one of [`MODES`].
 pub fn parse_mode(spec: &str) -> Option<(u32, u32)> {
     let (w, h) = spec.trim().split_once(['x', 'X'])?;
@@ -205,7 +219,10 @@ pub fn plan(
 ) -> Option<Plan> {
     let resolution = chosen_resolution(&get);
     let quality_name = get("VICTORY_UPSCALE_QUALITY").filter(|v| !v.trim().is_empty());
-    if resolution.is_none() && quality_name.is_none() {
+    let upscale = upscale_of(&get);
+    let alone = matches!(upscale.as_str(), "stretch" | "dlss")
+        && get(UPSCALE_ALONE).as_deref().map(str::trim) == Some("1");
+    if resolution.is_none() && quality_name.is_none() && !alone {
         return None;
     }
     let defaulted = resolution.as_ref().is_some_and(|r| r.1);
@@ -217,7 +234,7 @@ pub fn plan(
         .as_ref()
         .and_then(|(r, _)| parse_resolution(r, native));
     // A defaulted resolution with no monitor size and no quality changes nothing.
-    if defaulted && output.is_none() && quality_name.is_none() {
+    if defaulted && output.is_none() && quality_name.is_none() && !alone {
         return None;
     }
     if let Some((w, h)) = output {
@@ -225,10 +242,6 @@ pub fn plan(
     }
     plan.output = output;
     let target = output.unwrap_or(TITLE_OUTPUT);
-    let upscale = get("VICTORY_UPSCALE")
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
     match upscale.as_str() {
         "stretch" | "dlss" => {
             let q = quality_name
@@ -547,6 +560,43 @@ mod tests {
             ..Derived::default()
         };
         assert!(d.lines()[0].starts_with("resolution plan: output 2560x1440 (this monitor's"), "{:?}", d.lines());
+    }
+
+    /// Stretch or DLSS chosen alone plans Quality at the title's 4K only behind
+    /// `VICTORY_UPSCALE_ALONE=1`; a chosen size or mode plans as before.
+    #[test]
+    fn an_upscaler_alone_plans_only_with_its_switch() {
+        assert_eq!(plan(env(&[("VICTORY_UPSCALE", "dlss")]), || None), None);
+        assert_eq!(
+            plan(env(&[("VICTORY_UPSCALE", "off"), (UPSCALE_ALONE, "1")]), || None),
+            None,
+            "off is not an upscaler"
+        );
+        let p = plan(env(&[("VICTORY_UPSCALE", "DLSS"), (UPSCALE_ALONE, "1")]), || None).unwrap();
+        assert_eq!(
+            switches(&p),
+            [
+                ("VICTORY_UPSCALER", "7"),
+                ("VICTORY_FFX_SCALE", "0.6666667"),
+                ("VICTORY_DLSS_QUALITY", "2"),
+            ]
+        );
+        assert_eq!((p.output, p.render), (None, Some((2560, 1440))));
+        // Native default with no monitor size: the switch still plans the render.
+        let p = plan(
+            env(&[("VICTORY_NATIVE_DEFAULT", "1"), ("VICTORY_UPSCALE", "stretch"), (UPSCALE_ALONE, "1")]),
+            || None,
+        )
+        .unwrap();
+        assert_eq!(switches(&p), [("VICTORY_UPSCALER", "7"), ("VICTORY_FFX_SCALE", "0.6666667")]);
+        // With a size known the switch changes nothing.
+        let with = |alone: &'static str| {
+            plan(
+                env(&[("VICTORY_NATIVE_DEFAULT", "1"), ("VICTORY_UPSCALE", "dlss"), (UPSCALE_ALONE, alone)]),
+                || Some((2560, 1440)),
+            )
+        };
+        assert_eq!(with("1"), with("0"));
     }
 
     /// `derive_env` touches the process environment: names of its own.

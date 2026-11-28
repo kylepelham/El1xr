@@ -40,6 +40,15 @@ pub trait MenuModel: Send {
     fn effective(&self, _name: &str) -> Option<String> {
         None
     }
+    /// The render readout under `name`'s row and atop its description, while
+    /// `VICTORY_MENU_RENDER_INFO=1` (Resolution, Upscaler, Quality).
+    fn readout(&self, _name: &str) -> Option<String> {
+        None
+    }
+    /// The value Reset sets for `name` instead of clearing it back to its launch value.
+    fn reset_target(&self, _name: &str) -> Option<&'static str> {
+        None
+    }
     /// What the menu is, after the name in its header.
     fn title(&self) -> &'static str {
         "Settings"
@@ -112,6 +121,18 @@ impl MenuModel for Registry {
 
     fn effective(&self, name: &str) -> Option<String> {
         super::display::effective(name, settings::get, super::display::primary_display_size)
+    }
+
+    fn readout(&self, name: &str) -> Option<String> {
+        super::display::render_info_on()
+            .then(|| super::display::readout_line(name, settings::get, super::display::primary_display_size))
+            .flatten()
+    }
+
+    fn reset_target(&self, name: &str) -> Option<&'static str> {
+        super::display::render_info_on()
+            .then(|| super::display::reset_target(name, settings::get, settings::launched(name)))
+            .flatten()
     }
 
     fn supports_filter(&self) -> bool {

@@ -555,11 +555,12 @@ impl Menu {
     /// Resets one setting back to its launch/default value.
     fn reset_row(&mut self, model: &mut dyn MenuModel, i: usize) {
         let info = model.infos()[i];
-        if !is_changed(model, &info) {
+        let target = model.reset_target(info.name);
+        if target.is_none() && !is_changed(model, &info) {
             self.status = Some(format!("{} is already at its launch value", info.label));
             return;
         }
-        let _ = model.set(info.name, "");
+        let _ = model.set(info.name, target.unwrap_or(""));
         let kept = if Self::any_restart(model, &[info.name]) {
             self.keep(model)
         } else {
@@ -864,7 +865,7 @@ mod tests {
     use std::sync::Once;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use super::super::model::{Registry, registry_lock};
+    use super::super::model::{Registry, SetError, registry_lock};
     use super::*;
     use victory_core::settings;
 
@@ -1289,6 +1290,61 @@ mod tests {
         assert!(m.rows(&model).is_empty(), "Changed only is now empty");
         let _ = model.set("VICTORY_OVERLAY", "");
         let _ = model.set("VICTORY_RAY_TRACING", "");
+    }
+
+    /// The registry as a play launch after Kyle saved 3840x2160: Resolution's launch value is the
+    /// saved size, `VICTORY_NATIVE_DEFAULT=1`, `VICTORY_MENU_RENDER_INFO=1`.
+    struct SavedFourK(Registry);
+
+    impl MenuModel for SavedFourK {
+        fn infos(&self) -> &[Info] {
+            self.0.infos()
+        }
+        fn get(&self, name: &str) -> Option<String> {
+            match name {
+                "VICTORY_NATIVE_DEFAULT" => Some("1".into()),
+                "VICTORY_RESOLUTION" => self.0.get(name).filter(|v| !v.is_empty()).or_else(|| self.launched(name)),
+                _ => self.0.get(name),
+            }
+        }
+        fn launched(&self, name: &str) -> Option<String> {
+            match name {
+                "VICTORY_RESOLUTION" => Some("3840x2160".into()),
+                _ => self.0.launched(name),
+            }
+        }
+        fn apply_of(&self, name: &str) -> Apply {
+            self.0.apply_of(name)
+        }
+        fn set(&mut self, name: &str, value: &str) -> Result<Applied, SetError> {
+            self.0.set(name, value)
+        }
+        fn pending_restart(&self) -> Vec<&'static str> {
+            self.0.pending_restart()
+        }
+        fn save(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn reset_target(&self, name: &str) -> Option<&'static str> {
+            super::super::display::reset_target(name, |n| self.get(n), self.launched(name))
+        }
+    }
+
+    #[test]
+    fn resolution_reset_after_a_saved_size_goes_to_the_monitor() {
+        let _lock = registry_lock();
+        let mut model = SavedFourK(Registry::with_save(|| Ok(())));
+        let mut m = Menu { open: true, filter_on: true, ..Menu::default() };
+        let i = model.infos().iter().position(|i| i.name == "VICTORY_RESOLUTION").unwrap();
+        assert!(!is_changed(&model, &model.infos()[i]), "the saved size is its launch value");
+        m.reset_row(&mut model, i);
+        assert_eq!(model.get("VICTORY_RESOLUTION").as_deref(), Some("native"));
+        assert!(m.status.as_deref().is_some_and(|s| s.contains(": reset to ")), "{:?}", m.status);
+        m.reset_row(&mut model, i);
+        assert_eq!(model.get("VICTORY_RESOLUTION").as_deref(), Some("native"), "a second reset stays");
+        // Without the readout switch (the registry's own reset_target) the old reset stands.
+        assert_eq!(Registry::default().reset_target("VICTORY_RESOLUTION"), None);
+        let _ = model.set("VICTORY_RESOLUTION", "");
     }
 
     #[test]

@@ -347,6 +347,62 @@ fn a_saved_resolution_is_remembered_over_the_monitor_default() {
     assert_eq!((plan.output, plan.defaulted), (Some((2560, 1440)), true));
 }
 
+/// Kyle's whole path on a 2560x1440 monitor: a play launch (the launcher's
+/// `VICTORY_NATIVE_DEFAULT=1`, no file) outputs the monitor's size; Resolution 3840x2160 with DLSS
+/// Quality chosen in the menu is saved; the next play launch (the launcher copies the file into
+/// the environment, `VICTORY_NATIVE_DEFAULT=1` still set) outputs 3840x2160 rendered at 2560x1440,
+/// never snapped back to the monitor; Resolution put back (cleared in the same run, or Native
+/// after a restart) returns to the monitor's size.
+#[test]
+fn a_menu_choice_survives_the_next_play_launch_and_resets_to_the_monitor() {
+    let monitor = || Some((2560, 1440));
+    let launcher = map(&[("VICTORY_NATIVE_DEFAULT", "1")]);
+    // Launch 1: nothing chosen.
+    let plan = crate::render_plan::plan(|n| launcher.get(n).cloned(), monitor).unwrap();
+    assert_eq!((plan.output, plan.render, plan.defaulted), (Some((2560, 1440)), Some((2560, 1440)), true));
+    // The menu's changes, saved.
+    let changed = map(&[
+        ("VICTORY_RESOLUTION", "3840x2160"),
+        ("VICTORY_UPSCALE", "dlss"),
+        ("VICTORY_UPSCALE_QUALITY", "quality"),
+    ]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.toml");
+    write_file(&path, &merged(&BTreeMap::new(), &BTreeMap::new(), &changed)).unwrap();
+    let (file, problems) = parse_file(&std::fs::read_to_string(&path).unwrap());
+    assert!(problems.is_empty(), "{problems:?}");
+    // Launch 2: the launcher's environment with the file copied in.
+    let mut env = launcher.clone();
+    env.extend(file.clone());
+    let from_file = file_values_in_env(&file, |n| env.get(n).cloned());
+    assert_eq!(from_file.len(), 3, "{from_file:?}");
+    let plan = crate::render_plan::plan(|n| env.get(n).cloned(), monitor).unwrap();
+    assert_eq!((plan.output, plan.render, plan.defaulted), (Some((3840, 2160)), Some((2560, 1440)), false));
+    let set: Vec<(&str, &str)> = plan.switches.iter().map(|(n, v)| (*n, v.as_str())).collect();
+    assert_eq!(
+        set,
+        [
+            ("VICTORY_OUTPUT", "3840x2160"),
+            ("VICTORY_UPSCALER", "7"),
+            ("VICTORY_FFX_SCALE", "0.6666667"),
+            ("VICTORY_DLSS_QUALITY", "2"),
+        ]
+    );
+    // Nothing the plan sets is in the environment from elsewhere, so `derive_env` keeps none.
+    assert!(plan.switches.iter().all(|(n, _)| !env.contains_key(*n) || from_file.contains(*n)));
+    // Native chosen in launch 2 (the Resolution row's reset with VICTORY_MENU_RENDER_INFO=1).
+    let after = merged(&file, &file, &map(&[("VICTORY_RESOLUTION", "native")]));
+    let mut env3 = launcher.clone();
+    env3.extend(after);
+    let plan = crate::render_plan::plan(|n| env3.get(n).cloned(), monitor).unwrap();
+    assert_eq!((plan.output, plan.render), (Some((2560, 1440)), Some((1706, 960))));
+    // Changed then cleared in launch 1: the file never gets it, the monitor default stays.
+    let cleared = merged(&BTreeMap::new(), &BTreeMap::new(), &map(&[("VICTORY_RESOLUTION", "")]));
+    assert!(cleared.is_empty());
+    let plan = crate::render_plan::plan(|n| launcher.get(n).cloned(), monitor).unwrap();
+    assert!(plan.defaulted);
+}
+
 #[test]
 fn values_are_checked_against_their_kind() {
     assert!(

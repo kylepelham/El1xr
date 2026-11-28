@@ -323,7 +323,7 @@ impl Drop for Text {
 /// The line under a setting's label: what it gives (`detail`), its short line ([`short`]) or its
 /// help, then the switch's name for experts only (players read the label and the line).
 pub(super) fn setting_line(info: &Info, model: &dyn MenuModel, expert: bool) -> String {
-    let detail = model.detail(info.name);
+    let detail = model.readout(info.name).or_else(|| model.detail(info.name));
     let line = detail.as_deref().or_else(|| short(info.name)).unwrap_or(info.help);
     match (line, info.label == info.name) {
         (help, true) => help.to_string(),
@@ -347,6 +347,10 @@ pub(super) fn about(row: Row, model: &dyn MenuModel, expert: bool) -> String {
             let help = match info.help {
                 "" => model.detail(info.name).unwrap_or_default(),
                 help => help.to_string(),
+            };
+            let help = match model.readout(info.name) {
+                Some(readout) => format!("{readout}. {help}"),
+                None => help,
             };
             match (help.is_empty(), expert && info.label != info.name) {
                 (_, false) => help,
@@ -866,6 +870,40 @@ mod tests {
                     let px = text.measure(HELP, &line).0;
                     if px > room {
                         cut.push(format!("{w}x{h} Display VICTORY_RAY_TRACING ({mode:?},{native_ok},{status:?}) +{}px: {line}", px - room));
+                    }
+                }
+            }
+        }
+        // Check every render readout (VICTORY_MENU_RENDER_INFO=1) fits its row, and the band with
+        // the row's help after it.
+        let resolutions = std::iter::once("").chain(victory_core::render_plan::RESOLUTIONS.iter().copied());
+        for resolution in resolutions {
+            for upscale in ["", "off", "stretch", "dlss"] {
+                for quality in std::iter::once("").chain(victory_core::render_plan::QUALITIES.iter().copied()) {
+                    for native_default in ["0", "1"] {
+                        let get = |n: &str| {
+                            match n {
+                                "VICTORY_RESOLUTION" => resolution,
+                                "VICTORY_UPSCALE" => upscale,
+                                "VICTORY_UPSCALE_QUALITY" => quality,
+                                "VICTORY_NATIVE_DEFAULT" => native_default,
+                                _ => "",
+                            }
+                            .to_string()
+                            .into()
+                        };
+                        for name in ["VICTORY_RESOLUTION", "VICTORY_UPSCALE", "VICTORY_UPSCALE_QUALITY"] {
+                            let line = super::super::display::readout_line(name, get, || Some((2560, 1440))).unwrap();
+                            let px = text.measure(HELP, &line).0;
+                            if px > room {
+                                cut.push(format!("{w}x{h} Display {name} readout +{}px: {line}", px - room));
+                            }
+                            let help = victory_core::settings::info(name).unwrap().help;
+                            let band = text.wrap(HELP, &format!("{line}. {help}   {name}"), l.about.w);
+                            if band.len() > ABOUT_LINES {
+                                cut.push(format!("{w}x{h} Display {name} readout about: {} lines", band.len()));
+                            }
+                        }
                     }
                 }
             }
