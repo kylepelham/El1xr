@@ -245,6 +245,8 @@ fn traced(
         root_uavs: out.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
         half_views: out.half_views,
+        table_address_srvs: out.table_address_srvs,
+        table_address_places: out.table_address_places,
     };
     let (root, pso) = host.compute_pipeline(&shader).expect("compute_pipeline");
     let mut user = vec![0u32; shader.user_data_dwords() as usize];

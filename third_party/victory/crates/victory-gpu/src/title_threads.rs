@@ -186,10 +186,26 @@ pub fn set_thread_priority(thread: *mut core::ffi::c_void, priority: i32) -> i32
     let ok = unsafe { SetThreadPriority(thread, priority) };
     // SAFETY: the title's handle; 0 if it is not a thread's.
     let id = unsafe { GetThreadId(thread) };
+    if crate::boot_cpu::on() && id != 0 {
+        let mut placed = PRIORITIZED.lock().unwrap_or_else(|e| e.into_inner());
+        if !placed.contains(&id) {
+            placed.push(id);
+        }
+    }
     note(format_args!(
         "SetThreadPriority thread={id} priority={priority} ok={ok}"
     ));
     ok
+}
+
+/// Threads the title set a priority of (`VICTORY_BOOT_CPU` only).
+static PRIORITIZED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// Every thread the title placed: set a priority or an affinity of (`crate::boot_cpu`).
+pub(crate) fn placed_ids() -> Vec<u32> {
+    let mut ids = PRIORITIZED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    ids.extend(PINNED.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|p| p.0));
+    ids
 }
 
 /// Each thread of the title's last affinity mask (group 0), by thread id.
