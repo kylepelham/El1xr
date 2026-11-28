@@ -139,6 +139,8 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_MASK_MOVES", "Wave64 lane masks copied a word at a time keep their lanes."),
     ("VICTORY_MATERIAL_TEXTURE_DEMAND", "Loads character material textures first in the next texture pass."),
     ("VICTORY_MEET_PRUNE", "Shader translator proves more loops uniform, avoiding slow fallbacks."),
+    ("VICTORY_MEMORY_DIR_VRAM", "Keeps the raw-address page directory in card memory, not system RAM."),
+    ("VICTORY_MEMORY_FAULT_ON_MISS", "Raw-address accesses write their fault note only on a page miss."),
     ("VICTORY_MENU_FILTER", "Adds search, Changed only filter, and Reset actions to the F9 menu."),
     ("VICTORY_MERGE_SUBMISSIONS", "Sends consecutive game submissions as one host submission."),
     ("VICTORY_MESH_LAUNCH", "Launches single indirect mesh records through an amplification shader."),

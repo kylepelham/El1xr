@@ -49,6 +49,8 @@ mod descriptor_data;
 pub(super) mod heap_address;
 #[path = "buffer_address.rs"]
 pub(super) mod buffer_address;
+#[path = "fault_on_miss.rs"]
+pub(super) mod fault_on_miss;
 #[path = "mask_elsewhere.rs"]
 pub(super) mod mask_elsewhere;
 
@@ -3195,18 +3197,23 @@ impl<'a> Lower<'a> {
         let place = self.s.m.bin(c, Bin::Add, place, one);
         let k2 = k(self, 2);
         let place = self.s.m.bin(c, Bin::Shl, place, k2);
-        let place = self.s.m.select(c, missing, place, zero);
-        let faults = self.s.root_uav_handle(SLOT_FAULTS);
-        let void = self.s.t.void;
-        let mask = self.s.m.i8(1);
-        self.s.op(
-            c,
-            "rawBufferStore.i32",
-            Attr::NoUnwind,
-            void,
-            140,
-            &[faults, place, iu, page, iu, iu, iu, mask, align],
-        );
+        if fault_on_miss::on() {
+            self.fault_store_on_miss(missing, place, page);
+        } else {
+            let place = self.s.m.select(c, missing, place, zero);
+            let faults = self.s.root_uav_handle(SLOT_FAULTS);
+            let void = self.s.t.void;
+            let mask = self.s.m.i8(1);
+            self.s.op(
+                c,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                void,
+                140,
+                &[faults, place, iu, page, iu, iu, iu, mask, align],
+            );
+        }
+        let c = self.cur;
         let k64k = k(self, 0xFFFF);
         let within = self.s.m.bin(c, Bin::And, lo, k64k);
         let byte = self.s.m.bin(c, Bin::Add, start, within);
