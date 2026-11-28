@@ -40,6 +40,10 @@ thread_local! {
     /// The tests' way to translate as with `VICTORY_BVH_NO_HIT=1`
     /// ([`no_hit`]).
     pub(in crate::emit) static TEST_NO_HIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The tests' override for `VICTORY_BVH_RESIDENT_BOXES=1`
+    /// ([`resident_boxes`]).
+    pub(in crate::emit) static TEST_RESIDENT_BOXES: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Whether a node test answers "no hit" and reads nothing
@@ -66,6 +70,22 @@ pub(in crate::emit) fn no_hit() -> bool {
         && std::env::var_os("VICTORY_BVH_BUILDER").is_none_or(|v| v != "1")
 }
 
+/// Whether raw-address BVH box tests require the title-memory pages holding
+/// each child's pointer and bounds to be resident (`VICTORY_BVH_RESIDENT_BOXES=1`,
+/// kelvaroq 0056 after XCL 0fb82c6): a missing directory entry reads as zeros,
+/// which a ray through the origin would otherwise accept as a zero-sized box
+/// pointing at child 0.
+pub(in crate::emit) fn resident_boxes() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_RESIDENT_BOXES.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_BVH_RESIDENT_BOXES").is_some_and(|v| v == "1")
+    })
+}
+
 /// Where the instruction's node is.
 #[derive(Clone, Copy)]
 enum NodeAt {
@@ -74,7 +94,13 @@ enum NodeAt {
     /// In title memory: the raw view of the host copy holding the node's
     /// first 64 bytes and the node's byte in it ([`Lower::bvh_memory`]),
     /// and the node's address, for the second half of a 128-byte node.
-    Memory { handle: V, byte: V, low: V, high: V },
+    Memory {
+        handle: V,
+        byte: V,
+        low: V,
+        high: V,
+        copy: V,
+    },
 }
 
 /// The ray operands, as floats.
@@ -132,18 +158,31 @@ impl<'a> Lower<'a> {
             .ok_or("an untracked ray-tracing structure")?;
         if let BvhNodes::Native(marker) = nodes {
             // A splice's ray query: the ray's origin, direction and extent,
-            // and the instance mask where the node pointer goes; the inverse
-            // direction is not read.
+            // and the instance mask and minimum distance where the node
+            // pointer goes; the inverse direction is not read.
             let guard = self.guard(b, i)?;
             let mask = inst.read(Reg::V(regs[0])).ok_or("an unread operand")?;
             let mask = self.i32_of(mask)?;
+            let tmin = inst.read(Reg::V(regs[1])).ok_or("an unread operand")?;
+            let tmin = self.i32_of(tmin)?;
+            let tmin = self.as_float(tmin);
             let mut x = Vec::with_capacity(7);
             for &r in &regs[1 + usize::from(wide)..8 + usize::from(wide)] {
                 let v = inst.read(Reg::V(r)).ok_or("an unread operand")?;
                 let v = self.i32_of(v)?;
                 x.push(self.as_float(v));
             }
-            self.glass_query(inst, dst, guard, marker, mask, [x[1], x[2], x[3]], [x[4], x[5], x[6]], x[0]);
+            self.glass_query(
+                inst,
+                dst,
+                guard,
+                marker,
+                mask,
+                tmin,
+                [x[1], x[2], x[3]],
+                [x[4], x[5], x[6]],
+                x[0],
+            );
             return Ok(());
         }
         let (sort, barycentrics) = match nodes {
@@ -224,12 +263,13 @@ impl<'a> Lower<'a> {
                 // One look for the node's copy, before the branches: a
                 // node is 64 bytes on 64, so its first half lies in one
                 // 64 KiB page whatever its kind.
-                let (handle, byte) = self.bvh_memory(low, high, guard);
+                let (handle, byte, copy) = self.bvh_memory(low, high, guard);
                 NodeAt::Memory {
                     handle,
                     byte,
                     low,
                     high,
+                    copy,
                 }
             }
         };
@@ -286,7 +326,7 @@ impl<'a> Lower<'a> {
     /// host copy holding the address and the byte in that view
     /// ([`Lower::memory`]: a page the host has no copy of reads zeros and
     /// is left for the host to fetch, for lanes that run).
-    fn bvh_memory(&mut self, low: V, high: V, guard: Option<V>) -> (V, V) {
+    fn bvh_memory(&mut self, low: V, high: V, guard: Option<V>) -> (V, V, V) {
         #[cfg(test)]
         if let Some((slot, base)) = TEST_MEMORY.get() {
             // The buffer at heap slot `slot` holds the bytes from title
@@ -303,15 +343,30 @@ impl<'a> Lower<'a> {
             let inside = self.s.m.bin(c, Bin::And, in_low, in_high);
             let outside = self.s.m.i32(0xffff_ff00);
             let at = self.s.m.select(c, inside, at, outside);
-            return (handle, at);
+            let (one, zero) = (self.s.m.i32(1), self.s.m.i32(0));
+            let copy = self.s.m.select(c, inside, one, zero);
+            return (handle, at, copy);
         }
-        self.memory(low, high, guard)
+        self.memory_entry(low, high, guard)
     }
 
     /// `count` dwords of the node from its byte `base` + `offset` (`base`
     /// computed, `offset` fixed; none of the node's bytes past 127), read
     /// four at a time.
     fn bvh_node_words(&mut self, at: NodeAt, base: Option<V>, offset: u32, count: u32) -> Vec<V> {
+        self.bvh_words_and_tail(at, base, offset, count).0
+    }
+
+    /// Also returns the directory's copy number when the read crosses
+    /// byte 64 of a node in title memory. Box32 keeps its last two child
+    /// bounds there. The first two bounds end exactly at byte 64.
+    fn bvh_words_and_tail(
+        &mut self,
+        at: NodeAt,
+        base: Option<V>,
+        offset: u32,
+        count: u32,
+    ) -> (Vec<V>, Option<V>) {
         let c = self.cur;
         let (undef, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
         // The second half of a 128-byte node may lie in the next 64 KiB
@@ -324,13 +379,16 @@ impl<'a> Lower<'a> {
             let (handle, mut byte) = match at {
                 NodeAt::Buffer { handle, byte } => (handle, byte),
                 NodeAt::Memory { handle, byte, .. } if node_byte < 64 => (handle, byte),
-                NodeAt::Memory { low, high, .. } => *second.get_or_insert_with(|| {
-                    let (low, high) = self.address_plus(low, high, 64);
-                    // Every lane in this block runs the instruction.
-                    let (handle, byte) = self.bvh_memory(low, high, None);
-                    let k64 = self.s.m.i32(64);
-                    (handle, self.s.m.bin(c, Bin::Sub, byte, k64))
-                }),
+                NodeAt::Memory { low, high, .. } => {
+                    let (handle, byte, _) = *second.get_or_insert_with(|| {
+                        let (low, high) = self.address_plus(low, high, 64);
+                        // Every lane in this block runs the instruction.
+                        let (handle, byte, copy) = self.bvh_memory(low, high, None);
+                        let k64 = self.s.m.i32(64);
+                        (handle, self.s.m.bin(c, Bin::Sub, byte, k64), copy)
+                    });
+                    (handle, byte)
+                }
             };
             if let Some(b) = base {
                 byte = self.s.m.bin(c, Bin::Add, byte, b);
@@ -351,7 +409,7 @@ impl<'a> Lower<'a> {
                 out.push(self.as_int(f));
             }
         }
-        out
+        (out, second.map(|(_, _, copy)| copy))
     }
 
     /// The node's title address, [`bvh::node_address`]: the descriptor's
@@ -389,7 +447,7 @@ impl<'a> Lower<'a> {
         // 32-bit floats: 24 dwords from byte 16.
         self.cur = wide_block;
         let k16 = self.s.m.i32(16);
-        let words = self.bvh_node_words(at, None, 16, 24);
+        let (words, tail_copy) = self.bvh_words_and_tail(at, None, 16, 24);
         let floats: Vec<V> = words.iter().map(|&w| self.as_float(w)).collect();
         self.s.m.terminate(wide_block, Term::Br(join));
         // 16-bit floats: 24 halves in 12 dwords from byte 16, the low half
@@ -415,6 +473,22 @@ impl<'a> Lower<'a> {
         }
         self.s.m.terminate(half_block, Term::Br(join));
         self.cur = join;
+        // All pointers are in the head. Box16 keeps every bound there too.
+        // Box32 can still visit children 0 and 1 if only its tail is missing.
+        let resident = match (at, tail_copy) {
+            (NodeAt::Memory { copy, .. }, Some(tail)) if resident_boxes() => {
+                let bounds = self.s.m.phi(join, self.s.t.i32);
+                self.s
+                    .m
+                    .set_phi(bounds, vec![(tail, wide_block), (copy, half_block)]);
+                let zero = self.s.m.i32(0);
+                let head = self.s.m.cmp(join, pred::NE, copy, zero);
+                let bounds = self.s.m.cmp(join, pred::NE, bounds, zero);
+                let both = self.s.m.bin(join, Bin::And, head, bounds);
+                Some([head, head, both, both])
+            }
+            _ => None,
+        };
         let mut coords = Vec::with_capacity(24);
         for n in 0..24 {
             let phi = self.s.m.phi(join, f32t);
@@ -464,6 +538,10 @@ impl<'a> Lower<'a> {
             let on = self.s.m.bin(c, Bin::Xor, off, on);
             let hit = self.s.m.bin(c, Bin::And, through, before);
             let hit = self.s.m.bin(c, Bin::And, hit, on);
+            let hit = match resident {
+                Some(available) => self.s.m.bin(c, Bin::And, hit, available[n]),
+                None => hit,
+            };
             ids[n] = self.s.m.select(c, hit, children[n], none);
             distances[n] = self.s.m.select(c, hit, enter, infinity);
         }

@@ -69,16 +69,21 @@ fn a_walk_gets_its_resume_results_and_base() {
     let got = derive(&native(&words));
     assert_eq!(got.len(), 1, "{got:#x?}");
     let d = got[0].as_ref().expect("derived");
-    assert_eq!(d.resume, d.found.past);
+    let Entry::Skip { past, .. } = d.found.entry else {
+        panic!("expected Skip entry: {:?}", d.found.entry);
+    };
+    assert_eq!(d.resume, past);
     assert_eq!(
         d.outs,
         vec![Out::HitT(15), Out::Hit(17, ONE), Out::Always(24, ZERO)]
     );
     assert_eq!(d.choose, Some(40));
+    assert_eq!(d.mask, 0xff);
+    assert_eq!(d.tmin, None);
     let w = d.walk();
     assert_eq!(
-        (w.skip, w.head, w.resume, w.structure, w.mask),
-        (4, 4 * 7, d.found.past, 0, 0xff)
+        (w.skip, w.head, w.resume, w.structure, w.mask, w.body, w.tmin),
+        (4, 4 * 7, past, 0, 0xff, None, None)
     );
 }
 
@@ -242,10 +247,12 @@ fn the_title_walks_are_derived_as_the_hand_found_rows() {
             .iter()
             .map(|d| match d {
                 Ok(d) => format!(
-                    "{:#x}->{:#x} {} {:?}",
+                    "{:#x}->{:#x} {} mask={:#x} tmin={:?} {:?}",
                     d.found.skip,
                     d.resume,
                     d.choose.map_or("fixed".into(), |s| format!("s{s}")),
+                    d.mask,
+                    d.tmin,
                     d.outs
                 ),
                 Err((skip, r)) => format!("{skip:#x} refused {r:x?}"),
@@ -254,4 +261,203 @@ fn the_title_walks_are_derived_as_the_hand_found_rows() {
         eprintln!("walk_splice: {name}: {listed:?}");
     }
     eprintln!("walk_splice: {spliced} programs without a row spliced");
+}
+
+/// A 64-bit no-skip-test walk shaped like `CS_RaytraceShadows_Mixed`:
+/// base `s8` -> `v38`, shifted left 5 into `v[28:29]`, added into `v28`, instance mask `0x80`
+/// (`v_lshrrev_b32 v36, 31, v27`), non-zero `tmin = v7` (`v_cmp_lt_f32 vcc_lo, v7, v36`),
+/// live-out hit leaf `v15` tested against 0 after the loop.
+fn branch_walk_words(dynamic_mask: bool) -> Vec<u32> {
+    let mut w = vec![
+        0x7e4c_0208, // 0: v_mov_b32 v38, s8 (TLAS base VA >> 8)
+        0x7e4e_0280, // 1: v_mov_b32 v39, 0
+        0x7e2a_0304, // 2: v_mov_b32 v21, v4
+        0x7e2c_0305, // 3: v_mov_b32 v22, v5
+        0x7e2e_0306, // 4: v_mov_b32 v23, v6
+        0x7e30_0309, // 5: v_mov_b32 v24, v9
+        0x7e32_030a, // 6: v_mov_b32 v25, v10
+        0x7e34_030b, // 7: v_mov_b32 v26, v11
+        0xbf82_0001, // 8: s_branch body (word 10)
+        0x877e_1600, // 9 (head): s_and_b32 exec_lo, s0, s22
+    ];
+    // 10 (body): shift base v[38:39] << 5 -> v[28:29], add node v27 -> v28
+    w.extend([
+        0xd6ff_001c, // v_lshlrev_b64 v[28:29], 5, v[38:39]
+        0x0002_4c85,
+        0xd70f_6a1c, // v_add_co_u32 v28, vcc_lo, v28, v27
+        0x0002_371c,
+    ]);
+    // image_bvh64_intersect_ray v[31:34], [v28, v29, v18, v21..v26, v20, v19, v17], s[12:15]
+    w.extend([
+        0xf19c_bf07,
+        0x0003_1f1c,
+        0x1615_121d,
+        0x1a19_1817,
+        0x0011_1314,
+    ]);
+    // Instance node check (type == 6) and mask test
+    w.push(0x7da4_4686); // v_cmpx_eq_u32 exec_lo, 6, v35
+    if dynamic_mask {
+        w.push(0x3648_360a); // v_and_b32 v36, s10, v27 (dynamic SGPR mask)
+    } else {
+        w.push(0x2c48_369f); // v_lshrrev_b32 v36, 31, v27 (mask 0x80)
+    }
+    // Triangle hit_t = v31 * rcp(v32) compared against tmin = v7 and extent = v18
+    w.extend([
+        0x7e4c_5520, // v_rcp_f32 v38, v32
+        0x0e48_4d1f, // v_mul_legacy_f32 v36, v31, v38
+        0x7c02_4907, // v_cmp_lt_f32 vcc_lo, v7, v36 (tmin < hit_t)
+        0x7c02_2524, // v_cmp_lt_f32 vcc_lo, v36, v18 (hit_t < extent)
+        0x7e1e_031f, // v_mov_b32 v15, v31 (hit leaf)
+    ]);
+    let back = w.len();
+    let rel = 9i32 - back as i32 - 1;
+    w.push(0xbf84_0000 | (rel as u32 & 0xffff)); // s_cbranch_scc0 head
+    // Resume: leaf v15 tested against 0
+    w.extend([
+        0x7d8a_1e80, // v_cmp_ne_u32 vcc_lo, 0, v15
+        0xbf81_0000, // s_endpgm
+    ]);
+    w
+}
+
+#[test]
+fn a_branch_walk_derives_base_mask_tmin_and_splices() {
+    let words = branch_walk_words(false);
+    let mut n = native(&words);
+    let got = derive(&n);
+    assert_eq!(got.len(), 1, "{got:#x?}");
+    let d = got[0].as_ref().expect("derived");
+    assert_eq!(d.choose, Some(8));
+    assert_eq!(d.mask, 0x80);
+    assert_eq!(d.tmin, Some(7));
+    assert_eq!(d.outs, vec![Out::Hit(15, ONE)]);
+    let w = d.walk();
+    assert_eq!(w.body, Some(4 * 10));
+    assert_eq!(w.skip, 4 * 8);
+    assert!(rewrite(&mut n));
+    let skip = u32::from_le_bytes(n.code[4 * 8..4 * 9].try_into().unwrap());
+    assert_eq!(skip >> 16, 0xbf82, "s_branch to the spliced region");
+}
+
+#[test]
+fn a_dynamic_mask_refuses_the_walk() {
+    let words = branch_walk_words(true);
+    let got = derive(&native(&words));
+    assert_eq!(got, vec![Err((4 * 8, Refused::Mask))]);
+}
+
+/// [`branch_walk_words`] shaped like the VBuffer traces' far walks: the loop also keeps the
+/// nearest non-opaque candidate `v41` (`v_min_f32 v40, v41, v36`, `v_cndmask_b32 v41, v41, v40`)
+/// and sets the exhaustion flag `v42` (`v_cndmask_b32 v42, 0, -1, s0`); after the walk `v42` is
+/// compared with -1 and `v41` with the extent.
+fn far_walk_words() -> Vec<u32> {
+    use super::super::glass_patch::{V_CMP_GT_F32, cndmask, v, vop2, vopc};
+    let mut w = branch_walk_words(false);
+    let back = w.len() - 3;
+    let mut add = vec![vop2(0x0f, 40, v(41), 36), vop2(1, 41, v(41), 40)];
+    add.extend(cndmask(42, 0x80, 0xc1, 0));
+    let rel = 9i32 - (back + add.len()) as i32 - 1;
+    w[back] = 0xbf84_0000 | (rel as u32 & 0xffff);
+    w.splice(back..back, add);
+    let resume = w.len() - 2;
+    w.splice(resume..resume, [vopc(0xc2, 0xc1, 42), vopc(V_CMP_GT_F32, v(41), 18)]);
+    w
+}
+
+#[test]
+fn a_far_walk_splices_only_with_the_vbuffer_results() {
+    let words = far_walk_words();
+    let mut n = native(&words);
+    assert_eq!(derive(&n), vec![Err((4 * 8, Refused::Output(41)))]);
+    let got = derive_with(&n, true);
+    let d = got[0].as_ref().expect("derived");
+    assert_eq!(d.outs, vec![Out::Hit(15, ONE), Out::Always(42, ZERO)]);
+    assert_eq!((d.choose, d.mask, d.tmin), (Some(8), 0x80, Some(7)));
+    assert!(!rewrite(&mut n.clone()), "the shadow splice leaves it");
+    assert!(!rewrite_vbuffer(&super::super::glass_patch::CONTAINER, &mut n.clone()), "not the glass trace");
+    let vgprs = n.vgprs;
+    assert!(rewrite_vbuffer(&[0; 16], &mut n));
+    assert_eq!(n.vgprs, vgprs + shadow_patch::ARM_VGPRS);
+    let skip = u32::from_le_bytes(n.code[4 * 8..4 * 9].try_into().unwrap());
+    assert_eq!(skip >> 16, 0xbf82, "s_branch to the spliced region");
+}
+
+#[test]
+fn the_vbuffer_splice_leaves_what_the_shadow_splice_takes() {
+    let mut n = native(&branch_walk_words(false));
+    assert!(!rewrite_vbuffer(&[0; 16], &mut n));
+    assert!(!native_vbuffer());
+}
+
+#[test]
+fn a_flag_read_otherwise_or_a_candidate_set_otherwise_refuses_the_walk() {
+    use super::super::glass_patch::{v, vopc};
+    // The flag compared (unsigned greater) with -1 instead of for equality.
+    let mut words = far_walk_words();
+    let at = words.len() - 4;
+    words[at] = vopc(0xc4, 0xc1, 42);
+    assert!(matches!(derive_with(&native(&words), true)[0], Err((_, Refused::Output(42)))));
+    // The candidate taken from the hit distance without the minimum.
+    let mut words = far_walk_words();
+    let min = words.iter().position(|&w| w == super::super::glass_patch::vop2(0x0f, 40, v(41), 36)).unwrap();
+    words[min] = super::super::glass_patch::vop2(3, 40, v(41), 36);
+    assert!(matches!(derive_with(&native(&words), true)[0], Err((_, Refused::Output(41)))));
+}
+
+/// The title's own programs (`SHADOW_TRACE_DIR`, as above): every program the VBuffer splice
+/// changes translates and its DXIL validates, and the host binds it; each is listed.
+#[test]
+fn the_title_vbuffer_walks_splice_translate_and_validate() {
+    let Some(dir) = std::env::var_os("SHADOW_TRACE_DIR") else {
+        eprintln!("SHADOW_TRACE_DIR not set: skipped");
+        return;
+    };
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .expect("the folder")
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "cdxil"))
+        .collect();
+    files.sort();
+    let mut spliced = 0;
+    for path in &files {
+        let bytes = std::fs::read(path).expect("the container");
+        let c = crate::dxbc::Container::parse(&bytes).expect("a container");
+        let Some(part) = super::super::program_part(&c) else {
+            continue;
+        };
+        let Some(mut native) = crate::native_programs(part.data)
+            .ok()
+            .and_then(|n| n.into_iter().find(|p| p.stage == HwStage::Cs))
+        else {
+            continue;
+        };
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let walks: Vec<String> = vbuffer_derived(&c.digest, &native)
+            .iter()
+            .map(|d| format!("{:#x}->{:#x} {:?} mask={:#x} {:?}", d.found.skip, d.resume, d.choose, d.mask, d.outs))
+            .collect();
+        if !rewrite_vbuffer(&c.digest, &mut native) {
+            continue;
+        }
+        let shader = (|| {
+            let p = crate::spill::build(&native)?;
+            let st = crate::structure::structure(&p)?;
+            let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st))?;
+            let io = crate::io::raise(&p, &native)?;
+            super::super::emit(&c, &native, &p, &st, &io, &res)
+        })();
+        let shader = shader.unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        if let Ok(mut v) = super::super::validator::Validator::load(
+            super::super::validator::Validator::default_path().as_deref(),
+        ) {
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        }
+        assert!(vbuffer_binding_of(&bytes).is_some(), "{name}");
+        spliced += 1;
+        eprintln!("walk_splice vbuffer: {name}: {walks:?}");
+    }
+    eprintln!("walk_splice vbuffer: {spliced} programs spliced");
 }

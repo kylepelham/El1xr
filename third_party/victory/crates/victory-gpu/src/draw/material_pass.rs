@@ -1,5 +1,6 @@
 //! `VICTORY_MATERIAL_TEXTURE_DEMAND=1` (`crate::material_demand`): a deferred character draw's
-//! material textures, read from its record at bind time, for the front of the next pass.
+//! material textures, read from its record at bind time, for the front of the next pass
+//! (and with `VICTORY_CHAR_KEEP_STRICT=1`, `crate::char_keep`, noted as a character's).
 
 use super::*;
 use crate::material_demand::{
@@ -19,7 +20,13 @@ impl State {
         match self.material_slots(stage, fields) {
             Some(slots) => {
                 add(C::Slots, slots.len() as u64);
-                want(&slots);
+                // `VICTORY_CHAR_KEEP_STRICT=1`: these slots show no other texture.
+                if crate::char_keep::on() {
+                    crate::char_keep::note(&slots);
+                }
+                if crate::material_demand::on() {
+                    want(&slots);
+                }
             }
             None => add(C::Unread, 1),
         }

@@ -111,6 +111,9 @@ mod idiom;
 mod link;
 mod null_view_size;
 mod loops_wave;
+mod lds_private;
+#[cfg(all(test, windows))]
+mod lds_private_tests;
 mod lower;
 pub mod meet;
 mod mesh_launch;
@@ -159,7 +162,7 @@ pub use lower::with_uniform_strict;
 pub use rect::rect_list_gs;
 pub use glass_splice::{GLASS_TRACE, Marker, native_glass};
 pub use shadow_splice::native_shadow;
-pub use walk_splice::{native_shadow_auto, shadow_auto_binding};
+pub use walk_splice::{native_shadow_auto, native_vbuffer, shadow_auto_binding};
 pub use shadow_patch::{ShadowBinding, shadow_binding};
 pub use miss_sky::miss_sky_key;
 pub use shadow_raster::shadow_raster_key;
@@ -184,6 +187,7 @@ pub use lower::fma16::on as f16_fma_once;
 pub use bitcode::opt::arms::on as select_arms;
 pub use div_zero::on as div_inf_zero;
 pub use denorm::mode as fp32_denorm;
+pub use lower::scrub_keep_int;
 pub(crate) use lower::isa_fixes;
 
 /// The loop limit without an override: 2^20.
@@ -462,6 +466,9 @@ pub fn host_form(c: &Container, native: &mut NativeProgram) -> bool {
         return true;
     }
     if walk_splice::native_shadow_auto() && walk_splice::rewrite(native) {
+        return true;
+    }
+    if walk_splice::native_vbuffer() && walk_splice::rewrite_vbuffer(&c.digest, native) {
         return true;
     }
     lower::host_max_wave() == 32

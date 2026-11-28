@@ -241,6 +241,68 @@ pub(crate) struct Module {
 }
 
 impl Module {
+    /// Whether `v` is demonstrably an integer or bit-packed value (such as
+    /// `R9G9B9E5` packed with `or`/`shl`, or a 32-bit bitmask accumulated in
+    /// LDS with `atomicrmw or`) rather than an IEEE-754 float.
+    pub(crate) fn is_integer_bits(&self, v: V) -> bool {
+        self.is_integer_bits_depth(v, 0)
+    }
+
+    fn is_integer_bits_depth(&self, v: V, depth: u8) -> bool {
+        if depth > 4 {
+            return false;
+        }
+        let V::Inst(id) = v else {
+            return false;
+        };
+        let inst = &self.insts[id as usize];
+        let is_i32 = matches!(self.types[inst.ty.0 as usize], TypeDef::Int(32));
+        match &inst.op {
+            Op::Cast(Cast::Bitcast, inner) => self.is_integer_bits_depth(*inner, depth + 1),
+            Op::Select(_, a, b) if is_i32 => {
+                self.is_integer_bits_depth(*a, depth + 1)
+                    || self.is_integer_bits_depth(*b, depth + 1)
+            }
+            Op::Bin(Bin::Or, a, b) if is_i32 => {
+                // Exclude float sign-bit set `or(x, 0x8000_0000)`.
+                let is_sign_bit = |x: V| {
+                    matches!(x, V::Const(c) if matches!(self.consts[c as usize].1, Const::Int(k) if (k as u32) == 0x8000_0000))
+                };
+                !is_sign_bit(*a) && !is_sign_bit(*b)
+            }
+            Op::Bin(Bin::Shl | Bin::LShr | Bin::AShr | Bin::Add | Bin::Sub | Bin::Mul, ..)
+                if is_i32 =>
+            {
+                true
+            }
+            Op::Cast(Cast::FpToUi | Cast::FpToSi | Cast::ZExt | Cast::SExt, _) if is_i32 => true,
+            Op::Load(ptr) | Op::VolatileLoad(ptr) if is_i32 => {
+                let slot = self.lds_gep_slot(*ptr);
+                self.insts.iter().any(|other| match other.op {
+                    Op::AtomicRmw(
+                        Rmw::Or | Rmw::And | Rmw::Xor | Rmw::Add | Rmw::Sub,
+                        p2,
+                        _,
+                    ) => p2 == *ptr || (slot.is_some() && self.lds_gep_slot(p2) == slot),
+                    _ => false,
+                })
+            }
+            _ => false,
+        }
+    }
+
+    fn lds_gep_slot(&self, ptr: V) -> Option<V> {
+        let V::Inst(id) = ptr else {
+            return None;
+        };
+        match &self.insts[id as usize].op {
+            Op::Gep(_, base, idxs) if matches!(base, V::Global(_)) && idxs.len() == 2 => {
+                Some(idxs[1])
+            }
+            _ => None,
+        }
+    }
+
     /// Barrier flags emitted before cleanup, for translation regression tests.
     #[cfg(test)]
     pub(crate) fn barrier_modes(&self) -> Vec<u32> {
@@ -1323,5 +1385,50 @@ mod tests {
                 fnv(&bytes)
             );
         }
+    }
+
+    #[test]
+    fn is_integer_bits_distinguishes_packed_ints_from_floats() {
+        let mut m = Module::default();
+        let i32t = m.ty(TypeDef::Int(32));
+        let f32t = m.ty(TypeDef::Float);
+        let b = m.new_block();
+        let c1 = m.i32(0x1e6);
+        let c18 = m.i32(18);
+        let c_exp = m.i32(15 << 27);
+        let sh = m.bin(b, Bin::Shl, c1, c18);
+        let packed = m.bin(b, Bin::Or, sh, c_exp);
+        let packed_f = m.cast(b, Cast::Bitcast, packed, f32t);
+        assert!(m.is_integer_bits(packed_f), "R9G9B9E5 packed or/shl must be integer bits");
+
+        let f1 = m.f32(1.0f32.to_bits());
+        let f2 = m.f32(2.0f32.to_bits());
+        let fsum = m.bin(b, Bin::Add, f1, f2);
+        assert!(!m.is_integer_bits(fsum), "float add must not be integer bits");
+
+        let fbits = m.cast(b, Cast::Bitcast, fsum, i32t);
+        let sign = m.i32(0x8000_0000);
+        let neg_bits = m.bin(b, Bin::Or, fbits, sign);
+        let neg_f = m.cast(b, Cast::Bitcast, neg_bits, f32t);
+        assert!(!m.is_integer_bits(neg_f), "float sign-bit set must not be integer bits");
+
+        let arr = m.ty(TypeDef::Array(4, i32t));
+        let lds = m.global("lds", arr, 3);
+        let z = m.i32(0);
+        let one = m.i32(1);
+        let p0 = m.element(b, lds, z);
+        let p1 = m.element(b, lds, one);
+        m.atomic(b, Rmw::Or, p0, one);
+        m.atomic(b, Rmw::UMax, p1, one);
+        let ld_mask = m.load(b, p0);
+        let ld_depth = m.load(b, p1);
+        let cond = m.cmp(b, pred::EQ, z, z);
+        let bounded = m.select(b, cond, ld_mask, z);
+        let guarded = m.select(b, cond, bounded, fbits);
+        m.tag(guarded, Tag::Guard);
+        let guarded_f = m.cast(b, Cast::Bitcast, guarded, f32t);
+        let depth_f = m.cast(b, Cast::Bitcast, ld_depth, f32t);
+        assert!(m.is_integer_bits(guarded_f), "LDS atomicrmw-or read through guard must be integer bits");
+        assert!(!m.is_integer_bits(depth_f), "LDS atomicrmw-umax depth read must stay float-scrubbable");
     }
 }

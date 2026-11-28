@@ -127,7 +127,10 @@ fn build(wave_wide: bool, wave_pairs: bool, wave_pairs_vt: bool, strict: bool) -
         h.update(b"VICTORY_NATIVE_SHADOW=1");
     }
     if victory_shader::emit::native_shadow_auto() {
-        h.update(b"VICTORY_NATIVE_SHADOW_AUTO=1");
+        h.update(b"VICTORY_NATIVE_SHADOW_AUTO=2");
+    }
+    if victory_shader::emit::native_vbuffer() {
+        h.update(b"VICTORY_NATIVE_VBUFFER=1");
     }
     if victory_shader::emit::heap_view_address() {
         h.update(b"VICTORY_HEAP_VIEW_ADDRESS=1");
@@ -170,6 +173,9 @@ fn build(wave_wide: bool, wave_pairs: bool, wave_pairs_vt: bool, strict: bool) -
     }
     if victory_shader::emit::dispatchx_mask() {
         h.update(b"VICTORY_DISPATCHX_MASK=1");
+    }
+    if victory_shader::emit::scrub_keep_int() {
+        h.update(b"VICTORY_SCRUB_KEEP_INT=1");
     }
     h.update(include_bytes!("shader_cache.rs"));
     *h.finalize().as_bytes()

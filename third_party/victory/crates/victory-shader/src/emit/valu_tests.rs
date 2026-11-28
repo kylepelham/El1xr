@@ -3086,6 +3086,37 @@ fn a_counted_loop_past_the_stage_limit_runs_to_its_end() {
     }
 }
 
+/// `VICTORY_FIXED_TRIPS_CHAIN=1`: a 4x-unrolled loop stepping its counter through a chain of four
+/// `+1` adds (including a scratch SGPR, like `PS_IntegrateEnvBRDF*`'s 1024-sample loops) runs past
+/// the compute stage's 4,096-iteration cap (`20,000 / 4 = 5,000` iterations). Off (or with only
+/// `VICTORY_FIXED_TRIPS=1`), the loop is cut at 4,096.
+#[test]
+fn an_unrolled_chained_loop_past_the_stage_limit_runs_to_its_end() {
+    use lower::isa_fixes::Fix;
+    const TARGET: u32 = 20_000; // 5,000 iterations of +4 (past compute's 4,096 cap)
+    let body = [
+        vop1(0x001, 0, 128), // v_mov_b32 v0, 0
+        0xBE86_0380,         // s_mov_b32 s6, 0
+        0x4A00_0081,         // loop: v_add_nc_u32 v0, 1, v0
+        0x8107_8106,         // s_add_i32 s7, s6, 1
+        0x8107_8107,         // s_add_i32 s7, s7, 1
+        0x8107_8107,         // s_add_i32 s7, s7, 1
+        0x8106_8107,         // s_add_i32 s6, s7, 1
+        0xB186_4E20,         // s_cmpk_eq_i32 s6, 20000
+        0xBF84_FFF9,         // s_cbranch_scc0 loop (-7 dwords)
+    ];
+    for chained in [true, false] {
+        let shader = build_cs_with(Fix::FixedTripsChain, chained, &body, 1);
+        run_cases(&shader, &[[0; 4]], |backend, _, _, got| {
+            if chained {
+                assert_eq!(got, TARGET / 4, "{backend}: chained 4x unroll ran all 5000 trips");
+            } else {
+                assert_ne!(got, TARGET / 4, "{backend}: off, cut at the 4096 stage cap");
+            }
+        });
+    }
+}
+
 /// `VICTORY_WREXEC_SCC=1`: the console compiler's waterfall loop (run the lanes holding the
 /// first lane's value, drop them, repeat) is left once `s_andn2_wrexec` leaves no lane, so the
 /// SCC it wrote is 0 after the loop and an `s_cselect` there picks its second source. Off, the
