@@ -224,6 +224,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_REFRESH_STAMP", "Skips refreshing a range already refreshed whole in the submission."),
     ("VICTORY_REMAP_GPU_SPLIT", "Logs where the GPU-side time of game memory remaps goes."),
     ("VICTORY_REMAP_TELL_JOINED", "Tells the GPU side once per run of remapped views, not per view."),
+    ("VICTORY_REMAP_LOCK_RUNS", "Takes the remap lock per run of pages, not for a whole title call."),
     ("VICTORY_RESET_ASIDE", "Resets finished lists on a separate thread, not the submitting one."),
     ("VICTORY_RESULT_RING", "Returns card compare result space as soon as it is read."),
     ("VICTORY_ROOT_VIEW_MEMO", "Reuses a root view a list already bound and refreshed."),
