@@ -189,7 +189,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_NATIVE_SHADOW", "Shadow traces use native ray queries instead of the software walk."),
     ("VICTORY_NATIVE_SHADOW_AUTO", "Finds shadow walks by their shape and gives them native ray queries."),
     ("VICTORY_NATIVE_VBUFFER", "GI and reflection far walks use native ray queries (screen probes)."),
-    ("VICTORY_NATIVE_VBUFFER_NEAR", "Reflection and GI near walks use native ray queries (closest-hit record)."),
+    ("VICTORY_NATIVE_VBUFFER_NEAR", "Reflection/GI near walks use ray queries; 1 first walk, 2 every match."),
     ("VICTORY_NEXT_START_AGE", "Old views in a reused pool stop capping a newer texture's levels."),
     ("VICTORY_NEXT_START_REQUEUE", "Uploads a capped texture again once the view inside it goes."),
     ("VICTORY_NORM_NEAREST", "Normalized buffer values load as the nearest float, as on the console."),
