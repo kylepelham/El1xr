@@ -310,7 +310,9 @@ fn console_only(format: u32, flags: u32) {
         return;
     };
     SEEN[i].call_once(|| {
-        tracing::warn!(format, flags, "console format: a texture in a format the host does not have as the console does");
+        // (El1xr) `stand_in` = `format`: the host refuses it (`VICTORY_CONSOLE_FORMATS`).
+        let stand_in = if flags & 5 != 0 { target_format(format) } else { format };
+        tracing::warn!(format, flags, stand_in, "console format: a texture in a format the host does not have as the console does");
     });
 }
 
@@ -341,9 +343,9 @@ pub(crate) fn target_format(format: u32) -> u32 {
     #[cfg(windows)]
     {
         use windows::Win32::Graphics::Direct3D12::*;
-        static REFUSED: std::sync::OnceLock<[bool; 3]> = std::sync::OnceLock::new();
+        static REFUSED: std::sync::OnceLock<Vec<bool>> = std::sync::OnceLock::new();
         let refused = REFUSED.get_or_init(|| {
-            stand_ins().map(|(f, _)| {
+            stand_ins().iter().map(|&(f, _)| {
                 let Some(host) = crate::host::host() else {
                     return false;
                 };
@@ -369,7 +371,7 @@ pub(crate) fn target_format(format: u32) -> u32 {
                     );
                 }
                 refused
-            })
+            }).collect()
         });
         if refused[i] {
             return stand_ins()[i].1;
@@ -379,8 +381,15 @@ pub(crate) fn target_format(format: u32) -> u32 {
 }
 
 /// The title's format and the stand-in it gets where the host refuses it (see [`target_format`]).
-fn stand_ins() -> [(u32, u32); 3] {
-    [(86, 28), (115, 28), (67, hdr_stand_in())]
+/// (El1xr) With `VICTORY_CONSOLE_FORMATS=1` also the console's own colour formats
+/// ([`console_formats`]).
+fn stand_ins() -> &'static [(u32, u32)] {
+    static ALL: std::sync::OnceLock<Vec<(u32, u32)>> = std::sync::OnceLock::new();
+    ALL.get_or_init(|| {
+        let mut all = vec![(86, 28), (115, 28), (67, hdr_stand_in())];
+        all.extend_from_slice(console_formats::stand_ins());
+        all
+    })
 }
 
 /// The stand-in of R9G9B9E5 (67): R11G11B10_FLOAT (26) by default, which keeps 6 bits of
@@ -1364,14 +1373,37 @@ pub(crate) mod alias_compatible;
 pub(crate) mod find_facts;
 #[cfg(windows)]
 pub(crate) mod idle_sweep;
+pub(crate) mod console_formats;
+#[cfg(test)]
+mod format_table_tests;
 #[cfg(windows)]
 pub(crate) mod card_kept;
+mod first_mip_array;
 #[cfg(all(test, windows))]
 mod class_depth_tests;
 
 #[cfg(windows)]
 static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// (`VICTORY_TABLE_VIEW_MEMO`) Monotonic epoch bumped after any change that
+/// can invalidate a memoized texture view (host copy evicted/dropped, texture
+/// released, placed texture removed, `TARGETS_AT` insert, `first_shown` or
+/// `prefilled` changed).
+#[cfg(windows)]
+static VIEW_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(windows)]
+#[inline]
+pub(crate) fn view_epoch() -> u64 {
+    VIEW_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[cfg(windows)]
+#[inline]
+pub(crate) fn bump_view_epoch() {
+    VIEW_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
 
 /// Change counts of [`TARGETS_AT`], by bucket of the memory's 64 KiB
 /// block: bumped under its lock each time a texture enters it there. A
@@ -1675,7 +1707,9 @@ pub(crate) fn test_let_go_host_copy(this: This) {
     let gone = {
         let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
         crate::texture::unstage(this);
-        made.take()
+        let gone = made.take();
+        bump_view_epoch();
+        gone
     };
     if gone.is_some() {
         r.host.gone.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -2660,7 +2694,9 @@ pub(crate) fn let_go_idle() {
                 // state of the texture let go (it says "uploaded").
                 crate::table_null::unstaged(at, crate::table_null::Why::HostIdle);
                 crate::texture::unstage(at as This);
-                made.take()
+                let gone = made.take();
+                bump_view_epoch();
+                gone
             } else {
                 None
             }
@@ -2830,7 +2866,9 @@ fn slot_evict_with(all: &std::collections::BTreeSet<usize>, need: u64, idle_ms: 
                 r.host
                     .slot_evicted
                     .store(crate::host::moment().max(1), Relaxed);
-                made.take()
+                let gone = made.take();
+                bump_view_epoch();
+                gone
             } else {
                 None
             }
@@ -3578,6 +3616,7 @@ fn hand_out_resource(
             targets.insert(resource.data() as u64, at);
             target_changes(resource.data() as u64)
                 .fetch_add(1, std::sync::atomic::Ordering::Release);
+            bump_view_epoch();
             placed_inside::cover(resource.data() as u64, &desc);
         }
         if !lazy() {
@@ -3666,6 +3705,9 @@ impl Drop for Resource {
         }
         crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
         crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
+        if self.desc.dimension != BUFFER {
+            bump_view_epoch();
+        }
         if self.desc.dimension == BUFFER {
             crate::shadow::unregister(
                 std::ptr::from_ref::<Resource>(self) as usize,
@@ -3915,14 +3957,11 @@ pub(crate) fn placed_bytes_from(desc: &[u32; 14], first: u32) -> Option<u64> {
 }
 
 /// The first mip a placed texture's view shows: of views of one 2D texture
-/// (the others show whole textures).
+/// (and with `VICTORY_PLACED_FIRST_MIP_ARRAY=1`, 1-slice `TEXTURE2DARRAY`
+/// views; the others show whole textures).
 #[cfg(windows)]
 pub(crate) fn first_mip(view: &[u32]) -> u32 {
-    const TEXTURE_2D_VIEW: u32 = 4;
-    match *view {
-        [_, TEXTURE_2D_VIEW, _, _, first, ..] => first.min(15),
-        _ => 0,
-    }
+    first_mip_array::first_mip(view)
 }
 
 /// `VICTORY_PLACED_LOOSE_KEY=1`: what keys a placed texture ([`texture_at`])
@@ -4174,6 +4213,7 @@ pub(crate) fn uav_texture_at(address: u64, desc: &[u32; 14], view_format: u32) -
         if let std::collections::btree_map::Entry::Vacant(slot) = targets.entry(address) {
             slot.insert(existing);
             target_changes(address).fetch_add(1, std::sync::atomic::Ordering::Release);
+            bump_view_epoch();
         }
         return Some(existing as This);
     }
@@ -4208,6 +4248,7 @@ pub(crate) fn release_test_placed_texture(address: u64, desc: [u32; 14]) {
         .unwrap()
         .remove(&(address, loose_key(desc)));
     PLACED_OUT.fetch_add(1, std::sync::atomic::Ordering::Release);
+    bump_view_epoch();
     if let Some(resource) = resource {
         resource_release(resource as This);
     }
@@ -4835,6 +4876,7 @@ mod tests {
         // As `hosted` leaves a texture the card had no room for just now:
         // not asked again yet, but still waited for (not refused).
         *r.host.made.lock().unwrap() = None;
+        bump_view_epoch();
         r.host.no_room.store(crate::host::moment().max(1), Relaxed);
         assert!(
             hosted(image, true).is_none(),
@@ -4850,6 +4892,7 @@ mod tests {
         assert_eq!(r.host.no_room.load(Relaxed), 0);
         // Refused: never again.
         *r.host.made.lock().unwrap() = None;
+        bump_view_epoch();
         r.host.no_room.store(0, Relaxed);
         r.host.refused.store(true, Relaxed);
         assert!(hosted(image, true).is_none());

@@ -830,9 +830,17 @@ fn create() -> windows::core::Result<Host> {
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
         // The debug layer only in builds with diagnostics.
-        let debug =
-            cfg!(feature = "diagnostics") && std::env::var_os("VICTORY_D3D12_DEBUG").is_some();
-        if debug {
+        #[cfg(test)]
+        let test_debug = crate::test_d3d12_debug::wanted();
+        #[cfg(not(test))]
+        let test_debug = false;
+        let debug = test_debug
+            || (cfg!(feature = "diagnostics") && std::env::var_os("VICTORY_D3D12_DEBUG").is_some());
+        #[cfg(test)]
+        if test_debug {
+            crate::test_d3d12_debug::enable();
+        }
+        if debug && !test_debug {
             let mut layer: Option<ID3D12Debug> = None;
             match D3D12GetDebugInterface(&mut layer) {
                 Ok(()) => layer.iter().for_each(|l| l.EnableDebugLayer()),
@@ -943,6 +951,10 @@ fn create() -> windows::core::Result<Host> {
 /// Whether the host device is the software adapter (WARP): diagnostics
 /// builds with `VICTORY_D3D12_WARP`.
 pub(crate) fn on_warp() -> bool {
+    #[cfg(test)]
+    if crate::test_d3d12_debug::wanted() {
+        return true;
+    }
     cfg!(feature = "diagnostics") && std::env::var_os("VICTORY_D3D12_WARP").is_some()
 }
 
@@ -987,6 +999,7 @@ pub(crate) struct HostList {
     /// nothing again (`crate::draw`, the tables made afresh).
     pub(crate) changes: std::sync::atomic::AtomicU64,
     pub(crate) card_constants: crate::card_constants::PerList,
+    pub(crate) memory_ready: crate::memory::ListReady,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Upload memory for data the list's draws make (expanded vertices),
@@ -3561,10 +3574,12 @@ impl Host {
     fn new_warp() -> Option<Host> {
         // SAFETY: plain WARP D3D12 object creation for unit tests.
         unsafe {
+            crate::test_d3d12_debug::enable();
             let adapter = warp_adapter().ok()?;
             let mut device: Option<ID3D12Device> = None;
             D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
             let device = device?;
+            let messages = crate::test_d3d12_debug::messages(&device);
             let queue: ID3D12CommandQueue = device
                 .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
                     Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -3580,7 +3595,7 @@ impl Host {
                 submitted: Mutex::new(0),
                 submitted_fence: std::sync::atomic::AtomicU64::new(0),
                 event,
-                messages: None,
+                messages,
                 presenter: Mutex::new(None),
                 adapter: None,
             })
@@ -3764,6 +3779,7 @@ impl Host {
                 cbv_epoch: std::sync::atomic::AtomicU64::new(0),
                 twins_writing: std::sync::atomic::AtomicBool::new(false),
                 card_constants: Default::default(),
+                memory_ready: Default::default(),
                 ahead_chunks: Mutex::default(),
                 left_open: crate::fresh_open::mark(),
                 prelude_open: std::sync::atomic::AtomicBool::new(false),
@@ -5135,6 +5151,10 @@ impl Host {
                     let text = String::from_utf8_lossy(text);
                     let text = text.trim_end_matches('\0');
                     tracing::warn!(id = m.ID.0, severity = m.Severity.0, "D3D12: {text}");
+                    #[cfg(test)]
+                    if crate::test_d3d12_debug::wanted() && m.Severity.0 <= D3D12_MESSAGE_SEVERITY_WARNING.0 {
+                        eprintln!("d3d12 debug layer (host): severity {} id {}: {text}", m.Severity.0, m.ID.0);
+                    }
                     if m.Severity.0 <= D3D12_MESSAGE_SEVERITY_ERROR.0 && first_error.is_none() {
                         first_error = Some(text.to_owned());
                     }
@@ -5251,6 +5271,10 @@ impl HostList {
         self.twins_to_depth();
         self.textures_back();
         self.indirect_args_back();
+        let used = self.deferred().budget_zeroed;
+        if let Some(Some((_, _, gpu))) = self.budget.get().filter(|_| used) {
+            crate::indirect::card_budget::end_run(&self.list, *gpu);
+        }
         crate::gpucost::end(&self.list);
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
@@ -5298,6 +5322,7 @@ impl HostList {
         self.twins_writing.store(false, Ordering::Relaxed);
         self.changes.fetch_add(1, Ordering::Relaxed);
         self.card_constants.clear();
+        self.memory_ready.reset();
         crate::read_back_pool::give(&mut self.deferred().backs, |b| b.0);
         *self.deferred() = Deferred::default();
         use crate::list_reap::{alone, let_go};
@@ -6274,6 +6299,7 @@ impl HostList {
         let mut deferred = self.deferred();
         if !deferred.budget_zeroed {
             deferred.budget_zeroed = true;
+            crate::indirect::card_budget::begin_run(*gpu);
             let at = *data;
             // SAFETY: the list's own mapped words, written before it runs.
             // The words after the budget hold what the clamp noted about the
@@ -6303,7 +6329,7 @@ impl HostList {
                 }
             }), true));
         }
-        Some(*gpu)
+        Some(crate::indirect::card_budget::card(*gpu).unwrap_or(*gpu))
     }
 
     /// A device-local unordered-access buffer of at least `size` bytes for
@@ -8153,6 +8179,7 @@ impl Meter {
                 "indirect records per frame: {ahead:.0} clamped ahead in their lists' preludes, {in_place:.0} clamped in place (VICTORY_CLAMP_AHEAD=0: all in place), {raw:.0} drawn as the title wrote them (VICTORY_INDIRECT_RAW=2), of which {split_raw:.0} dispatches in one piece (VICTORY_SPLIT_RAW=1)"
             );
             crate::indirect::split_ahead::line(frames);
+            crate::indirect::card_budget::line(frames);
             let [passes, covered, empty, raw, fell] = [0, 1, 2, 3, 4]
                 .map(|i| crate::indirect::SAN[i].swap(0, Ordering::Relaxed) as f64 / frames);
             if passes + raw + fell > 0.0 {
@@ -8648,6 +8675,7 @@ impl Host {
                 .then(|| crate::screenshot::read_back(&self.device, list, texture))
                 .flatten();
             let snap = crate::snap::record(&self.device, list, texture, frame);
+            let report = crate::report::record(&self.device, list, texture, frame);
             #[cfg(feature = "diagnostics")]
             let capture = crate::capture::wanted(frame)
                 .then(|| crate::capture::read_back(&self.device, list, texture))
@@ -8661,6 +8689,7 @@ impl Host {
             let watched = crate::popwatch::take(&self.device, list, texture);
             let audited = crate::present_audit::take(&self.device, list, texture, index, frame);
             let caught = crate::flicker_catch::pass::take(&self.device, list, texture, frame);
+            let pixel_watched = crate::pixel_watch::gpu::present_take(&self.device, list, texture, frame);
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
             // A second plane over the first (the title's UI over its game plane).
@@ -8710,7 +8739,11 @@ impl Host {
             if let Some(caught) = caught {
                 crate::flicker_catch::pass::sent(caught, flown);
             }
+            if let Some(taken) = pixel_watched {
+                crate::pixel_watch::gpu::present_sent(taken, flown);
+            }
             crate::snap::finish(snap, slot.map_or(0, |i| p.ahead[i].1));
+            crate::report::sent(report, slot.map_or(0, |i| p.ahead[i].1));
             if let Some(shot) = shot {
                 crate::screenshot::finish(shot);
             }

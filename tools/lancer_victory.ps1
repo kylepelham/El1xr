@@ -240,7 +240,7 @@ if (-not $NoTunedSettings) {
         VICTORY_WIDE_THREADS             = '16'
         VICTORY_UNDER_WRITES_MASKS_LEAST = '1'         # small changes go up in one pass per buffer
         VICTORY_INDIRECT_RAW             = '2'         # indirect draws use the game's own arguments
-        VICTORY_TEXTURE_HASH_EVERY       = '8'         # re-hash unguarded textures at default cadence instead of every 32 frames
+        VICTORY_TEXTURE_HASH_EVERY       = '8'         # guarded textures no write was seen to are read and hashed every 8 frames (the code default)
         VICTORY_LEVELS_ON_DEMAND         = '1'         # card memory only for the mip levels the game holds
         VICTORY_VIEWS_REMADE_QUIET       = '0'         # apply mip/LOD view promotions immediately instead of deferring while submissions are in flight
         VICTORY_BVH_NO_HIT               = '1'         # ray tests return clean miss when BVH builder is off: fixes oily skin, lit corners, and GPU cost
@@ -331,6 +331,7 @@ if (-not $NoTunedSettings) {
         VICTORY_DSTORAGE_STAGING_MB      = '256'       # batch 5T/U: 256 MiB of DirectStorage source in flight, not 32 (loading bundle)
         VICTORY_DSTORAGE_POLL_WAIT       = '1'         # batch 5T/U: the title's disk-read poll returns as reads finish (loading bundle)
         VICTORY_BAKE_STAGE_ALL           = '1'         # batch 5T/U: bake passes staged together while loading (loading bundle)
+        VICTORY_WIDE_LOCK                = '1'         # batch 5W/X: lock around wave-wide/paired shader translation overrides (fixes race caching wrong form)
         VICTORY_MENU                     = '1'         # in-game settings menu: F9 (or View+Menu held 1 s); inert while closed
     }
     foreach ($name in $tuned.Keys) {
