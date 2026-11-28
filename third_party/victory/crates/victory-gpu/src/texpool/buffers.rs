@@ -87,6 +87,33 @@ pub(super) fn trim_slack(at: u64, finished: u64, keep: usize) -> [u64; 3] {
     })
 }
 
+/// (El1xr) `VICTORY_HEAP_POOL_TRIM`: card, shared, upload ([`Pool::idle_trim`]).
+pub(super) fn heap_pool_trim(
+    at: u64,
+    finished: u64,
+    idle_ms: u64,
+    reserve: [usize; 3],
+    drain: bool,
+) -> [super::Trimmed; 3] {
+    let kinds = [Kind::Card, Kind::Shared, Kind::Upload];
+    let mut done = [super::Trimmed::default(); 3];
+    for (i, kind) in kinds.into_iter().enumerate() {
+        let (freed, d) = {
+            let mut p = lock(kind.pool());
+            let spares = p.spares();
+            p.idle_trim(at, finished, spares, idle_ms, reserve[i], drain)
+        };
+        done[i] = d;
+        super::let_go(kind.which(), freed);
+    }
+    done
+}
+
+/// (El1xr) How full the card, shared and upload blocks are.
+pub(super) fn frag() -> [super::Frag; 3] {
+    [&CARD, &SHARED, &UPLOAD].map(|pool| lock(pool).frag())
+}
+
 /// (El1xr) The shared and upload pools' rested pieces freed and every empty
 /// block let go (`VICTORY_UPLOAD_CAP_MB`): the blocks let go.
 pub(super) fn trim(at: u64, finished: u64) -> u64 {
@@ -373,11 +400,14 @@ fn placed(device: &ID3D12Device, kind: Kind, size: u64) -> Option<(ID3D12Resourc
         kind.which(),
         len,
         u64::from(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT),
-        Ripe::ahead(if kind != Kind::Card && crate::commitline::upload_over_cap() {
-            1
-        } else {
-            crate::poolslack::spares(KEPT)
-        }),
+        Ripe::ahead(crate::heap_trim::cap(
+            kind.which() as usize,
+            if kind != Kind::Card && crate::commitline::upload_over_cap() {
+                1
+            } else {
+                crate::poolslack::spares(KEPT)
+            },
+        )),
         || block(device, kind),
     );
     let Some((piece, mem, again)) = taken else {

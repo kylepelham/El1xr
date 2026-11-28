@@ -3279,7 +3279,7 @@ impl State {
         let bake_ms = if p.is_bake
             && !compute
             && crate::bake_world_own::keeps(
-                crate::bake_world_own::on(),
+                crate::bake_world_own::mode(),
                 crate::load_rate::in_world(),
                 bake_pass::PINNED.with_borrow(|mine| !mine.is_empty()),
             ) {
