@@ -148,6 +148,7 @@ def throttled(name: str, whole: bool = True):
                 )
                 return 1
             ensure_coord_dirs()
+            dev_throttle.resume_stale_builds(LOCKS_DIR, out=lambda line: print(line, flush=True))
             dev_throttle.below_normal_priority()
             dev_throttle.take_preempted(LOCKS_DIR)  # an earlier process's with this pid
             for attempt in range(PREEMPT_RETRIES + 1):
@@ -306,6 +307,26 @@ def apply_mute_default(overrides: dict[str, str], unmute: bool) -> tuple[dict[st
     return merged, mute
 
 
+def should_skip_build(args: argparse.Namespace, diag: bool, profile: str = "release") -> bool:
+    """Whether the launcher should skip `cargo build` (`-SkipBuild`).
+
+    Quiet runs suspend every other cargo/rustc on the machine, so invoking `cargo build` inside
+    `--quiet` deadlocks on `~/.cargo/.package-cache`; quiet runs therefore always skip the build.
+    Otherwise `--no-build` skips, `--build` forces cargo, and the default skips cargo once the
+    target `victory.exe` already exists (the operator builds first with `dev.py build`)."""
+    quiet = bool(getattr(args, "quiet", False))
+    build = getattr(args, "build", None)
+    if quiet:
+        if build is True:
+            raise ValueError("--build cannot be combined with --quiet (builds are suspended; run `dev.py build` first)")
+        return True
+    if build is False:
+        return True
+    if build is True:
+        return False
+    return dev_warm.victory_exe(REPO_ROOT, diag=diag, profile=profile).is_file()
+
+
 def build_launcher_command(
     game_dir: Path,
     diag: bool,
@@ -316,6 +337,7 @@ def build_launcher_command(
     title_args: list[str] | None = None,
     extra: list[str] | None = None,
     profile: str = "release",
+    skip_build: bool = False,
 ) -> list[str]:
     parts = [
         # The user's settings file (the in-game menu's) stays out of runs: they stay reproducible.
@@ -333,6 +355,8 @@ def build_launcher_command(
         parts.append("-Diag")
     elif profile != "release":
         parts.extend(["-CargoProfile", profile])
+    if skip_build:
+        parts.append("-SkipBuild")
     if mute:
         parts.append("-Mute")
     if skip_intro:
@@ -766,6 +790,35 @@ def apply_snaps(overrides: dict[str, str], every_s: float, snap_dir: Path) -> di
     return {**out, **overrides}
 
 
+REPORT_SWITCHES = ("VICTORY_REPORT_KEY", "VICTORY_REPORT_SELFTEST")
+
+
+def wants_reports(overrides: dict[str, str]) -> bool:
+    """The report key (victory-gpu `report/`) is on: `VICTORY_REPORT_KEY` set and not 0, or its selftest."""
+    return any(overrides.get(k, "0").strip() not in ("", "0") for k in REPORT_SWITCHES)
+
+
+def apply_reports(overrides: dict[str, str], snap_dir: Path) -> dict[str, str]:
+    """With the report key on, its bundles go to `<snap_dir>/reports` (the run's data folder is
+    deleted after the run), emptied of an earlier run's `report-*` folders first."""
+    if not wants_reports(overrides) or "VICTORY_REPORT_DIR" in overrides:
+        return overrides
+    report_dir = snap_dir / "reports"
+    report_dir.mkdir(parents=True, exist_ok=True)
+    for old in report_dir.glob("report-*"):
+        if old.is_dir():
+            shutil.rmtree(old, ignore_errors=True)
+    return {"VICTORY_REPORT_DIR": str(report_dir), **overrides}
+
+
+def reports_field(overrides: dict[str, str], snap_dir: Path) -> str:
+    """` reports=N report_dir=...` for a run with the report key on, else nothing."""
+    if not wants_reports(overrides):
+        return ""
+    report_dir = Path(overrides.get("VICTORY_REPORT_DIR") or snap_dir / "reports")
+    return f" reports={sum(1 for p in report_dir.glob('report-*') if p.is_dir())} report_dir={report_dir}"
+
+
 def menu_pngs_field(overrides: dict[str, str], snap_dir: Path) -> str:
     """` menu_pngs=N` for a run with the menu's selftest, else nothing."""
     if MENU_SELFTEST not in overrides:
@@ -780,11 +833,14 @@ def run_bench(
     and after, snaps written).
     Raises FileNotFoundError or ValueError (before anything runs) for a bad game folder or save."""
     game_dir = resolve_game_dir(args.game_dir)
+    profile = getattr(args, "profile", None) or "release"
+    skip_build = should_skip_build(args, diag=args.diag, profile=profile)
     overrides = apply_fast_boot(args, overrides)
     title_args = parse_title_args(args.title_args)
     if args.save:
         resolve_save_dir(args.save)
     overrides = apply_snaps(overrides, args.snap_every, snap_dir)
+    overrides = apply_reports(overrides, snap_dir)
     overrides, mute = apply_mute_default(overrides, args.unmute)
     with isolated_save_data_dir(args.save, "bench") as data_dir:
         cmd = build_launcher_command(
@@ -795,7 +851,8 @@ def run_bench(
             skip_intro=args.skip_intro,
             data_dir=data_dir,
             title_args=title_args,
-            profile=getattr(args, "profile", None) or "release",
+            profile=profile,
+            skip_build=skip_build,
         )
         monitor = getattr(args, "monitor", None)
         with acquire_gpu_lock(what), _room(what), _quiet(args, what):
@@ -829,7 +886,8 @@ def cmd_bench(args: argparse.Namespace) -> int:
     ok = bench_ok(stats)
     menu = menu_pngs_field(user_overrides, snap_dir)
     snapped = f" snaps={snaps}{menu} snap_dir={snap_dir}" if args.snap_every > 0 or menu else ""
-    print(f"{_dev_line('bench', ok, {})}{bench_fields(stats)} driver_resets={_count(resets_after)}{snapped}{died_field(stats)}")
+    reports = reports_field(user_overrides, snap_dir)
+    print(f"{_dev_line('bench', ok, {})}{bench_fields(stats)} driver_resets={_count(resets_after)}{snapped}{reports}{died_field(stats)}")
     _print_driver_warning(resets_before, resets_after)
     _print_hang_lines(log_path)
     return 0 if ok else 1
@@ -896,11 +954,12 @@ def _quiet(args: argparse.Namespace, what: str) -> Iterator[None]:
     the builds already going at idle priority, until the run ends."""
     quiet = getattr(args, "quiet", False)
     tag = f"{JOB or 'main'}:{'quiet' if quiet else 'run'}-{what}"
+    dev_throttle.resume_stale_builds(LOCKS_DIR, check_gpu_lock=False, out=lambda line: print(line, flush=True))
     if quiet:
         # Take the free slots at once (none left to writers) and suspend running builds and worktree
         # tools for the run: no wait for the machine's builds to finish, none competing with the game.
         with dev_throttle.free_build_slots(LOCKS_DIR, tag, leave=0) as held, \
-                dev_throttle.builds_suspended() as paused:
+                dev_throttle.builds_suspended(state_file=LOCKS_DIR / dev_throttle.SUSPENDED_STATE) as paused:
             print(f"DEV {what}: quiet: holding {len(held)} of {dev_throttle.build_slots()} build slots, "
                   f"{paused} build/tool processes suspended for the run", flush=True)
             yield
@@ -935,6 +994,7 @@ def cmd_capture(args: argparse.Namespace) -> int:
     cap_dir.mkdir(parents=True, exist_ok=True)
     try:
         game_dir = resolve_game_dir(args.game_dir)
+        skip_build = should_skip_build(args, diag=True, profile="release")
         user_overrides = apply_fast_boot(args, parse_overrides(args.override))
         title_args = parse_title_args(args.title_args)
         if args.save:
@@ -951,6 +1011,7 @@ def cmd_capture(args: argparse.Namespace) -> int:
     menu_dir = cap_dir / "menu"
     if MENU_SELFTEST in user_overrides:
         overrides = apply_snaps({**overrides, **user_overrides}, 0.0, menu_dir)
+    overrides = apply_reports({**overrides, **user_overrides}, cap_dir)
     overrides.update(user_overrides)
     overrides, mute = apply_mute_default(overrides, args.unmute)
     with isolated_save_data_dir(args.save, f"capture_{safe_tag}") as data_dir:
@@ -962,6 +1023,7 @@ def cmd_capture(args: argparse.Namespace) -> int:
             skip_intro=args.skip_intro,
             data_dir=data_dir,
             title_args=title_args,
+            skip_build=skip_build,
         )
         with acquire_gpu_lock(f"capture:{safe_tag}"), _room("capture"), _quiet(args, "capture"):
             resets_before = dev_driver.resets_since_boot()
@@ -977,7 +1039,7 @@ def cmd_capture(args: argparse.Namespace) -> int:
     print(
         f"DEV capture {status} boot_s={float(stats['boot_s']):.1f} "
         f"settled_s={float(stats['settled_s']):.1f} frames={frames} refused={int(stats['refused'])} refused_ahead={int(stats['refused_ahead'])} "
-        f"driver_resets={_count(resets_after)}{menu_pngs_field(user_overrides, menu_dir)} dir={cap_dir}{died_field(stats)}"
+        f"driver_resets={_count(resets_after)}{menu_pngs_field(user_overrides, menu_dir)}{reports_field(user_overrides, cap_dir)} dir={cap_dir}{died_field(stats)}"
     )
     _print_driver_warning(resets_before, resets_after)
     _print_hang_lines(log_path)
@@ -1123,7 +1185,8 @@ def run_prewarm(
     profile: str = "release",
 ) -> tuple[bool, dict[str, int]]:
     """One prewarm in this process (no build slot: it runs inside a train call's gpu lock window)."""
-    cmd = prewarm_command(game_dir, overrides, mute, False, pipelines, jobs, profile=profile)
+    skip_build = dev_warm.victory_exe(REPO_ROOT, diag=False, profile=profile).is_file()
+    cmd = prewarm_command(game_dir, overrides, mute, False, pipelines, jobs, profile=profile, skip_build=skip_build)
     with acquire_gpu_lock("prewarm") if pipelines else contextlib.nullcontext():
         ok, outputs = run_logged_steps([("prewarm", cmd, REPO_ROOT)], log_path)
     text = outputs.get("prewarm", "")
@@ -1161,7 +1224,8 @@ def start_ahead(plan: dev_train.Plan, name: str, game_dir: Path, train_dir: Path
     profile = dev_train.step_profile(plan, name)
     if is_warm(overrides, False, profile=profile):
         return None
-    cmd = prewarm_command(game_dir, overrides, mute, False, False, plan.ahead_jobs, profile=profile)
+    skip_build = dev_warm.victory_exe(REPO_ROOT, diag=False, profile=profile).is_file()
+    cmd = prewarm_command(game_dir, overrides, mute, False, False, plan.ahead_jobs, profile=profile, skip_build=skip_build)
     log = train_dir / f"ahead_{name}.log"
     flags = subprocess.IDLE_PRIORITY_CLASS | subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     with log.open("wb") as out:
@@ -1351,7 +1415,7 @@ def train_arm(
     bench_args = argparse.Namespace(
         game_dir=args.game_dir, fast_boot=plan.fast_boot, save=plan.save, skip_intro=False, title_args=[],
         unmute=plan.unmute, diag=False, seconds=seconds, quiet=quiet, snap_every=plan.snap_every, monitor=monitor,
-        profile=dev_train.step_profile(plan, name),
+        profile=dev_train.step_profile(plan, name), build=getattr(args, "build", None),
     )
     ahead = None
     t0 = time.monotonic()
@@ -1518,7 +1582,7 @@ def is_warm(overrides: dict[str, str], pipelines: bool, diag: bool = False, prof
 def prewarm_command(
     game_dir: Path, overrides: dict[str, str], mute: bool, diag: bool, pipelines: bool, jobs: int,
     host_wave: int = dev_prewarm.DEFAULT_HOST_WAVE, view_limit: int = dev_prewarm.DEFAULT_VIEW_LIMIT,
-    profile: str = "release", ray_tracing_both: bool = False,
+    profile: str = "release", ray_tracing_both: bool = False, skip_build: bool = False,
 ) -> list[str]:
     # As `bench` (release) or `capture` (--diag) launch it, so the key is theirs: the same launcher set, the arm's
     # overrides, mute and skip-intro (not in the key, but kept identical).
@@ -1530,6 +1594,7 @@ def prewarm_command(
         skip_intro=True,
         extra=dev_prewarm.launcher_extra(pipelines, jobs, ray_tracing_both),
         profile=profile,
+        skip_build=skip_build,
     )
 
 
@@ -1559,6 +1624,7 @@ def prewarm_work(args: argparse.Namespace) -> int:
     log_path = DEV_DIR / f"prewarm_{profile}.log"
     try:
         game_dir = resolve_game_dir(args.game_dir)
+        skip_build = should_skip_build(args, diag=args.diag, profile="release")
         missing = [str(p) for p in dev_prewarm.needed_files(game_dir) if not p.is_file()]
         if missing:
             raise FileNotFoundError(f"prewarm needs {', '.join(missing)}")
@@ -1569,7 +1635,7 @@ def prewarm_work(args: argparse.Namespace) -> int:
         return 1
     overrides, mute = apply_mute_default(overrides, args.unmute)
     cmd = prewarm_command(game_dir, overrides, mute, args.diag, args.pipelines, args.jobs, args.host_wave, args.view_limit,
-                          ray_tracing_both=args.ray_tracing_both)
+                          ray_tracing_both=args.ray_tracing_both, skip_build=skip_build)
     gpu = acquire_gpu_lock("prewarm") if args.pipelines else contextlib.nullcontext()
     t0 = time.monotonic()
     with gpu:
@@ -1602,6 +1668,19 @@ def prewarm_work(args: argparse.Namespace) -> int:
         fields["log"] = fields.pop("log")
     print(_dev_line("prewarm", ok, fields))
     return 0 if ok else 1
+
+
+def cmd_resume_builds(args: argparse.Namespace) -> int:
+    """Resume any cargo/rustc/worktree-tool processes left suspended by an interrupted --quiet run."""
+    ensure_coord_dirs()
+    if not args.force and dev_throttle.held_by_other(LOCKS_DIR / GPU_LOCK.name):
+        print("DEV resume-builds FAIL reason=gpu_lock_held (pass --force to resume anyway)")
+        return 1
+    state_file = LOCKS_DIR / dev_throttle.SUSPENDED_STATE
+    resumed = dev_throttle.resume_suspended_builds(state_file=state_file, force=args.force)
+    extra = f" pids={','.join(str(p) for p in resumed)}" if resumed else ""
+    print(f"DEV resume-builds PASS resumed={len(resumed)}{extra}")
+    return 0
 
 
 def cmd_scout(args: argparse.Namespace) -> int:
@@ -1640,7 +1719,14 @@ def add_bench_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--unmute", action="store_true", help="Do not mute game audio (default sets VICTORY_MUTE=1 and -Mute).")
     p.add_argument(
         "--quiet", action="store_true",
-        help="Hold every build slot during the run (waits for running builds) for numbers not skewed by builds.",
+        help="Hold free build slots and suspend running builds during the run (always passes -SkipBuild).",
+    )
+    p.add_argument(
+        "--build",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Force (--build) or skip (--no-build) `cargo build` in the launcher. Default: skip when victory.exe "
+        "is already built (and always skip under --quiet).",
     )
     p.add_argument(
         "--snap-every", type=float, default=0.0, metavar="N",
@@ -1723,6 +1809,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-fast-boot boots through the intro on the live save.",
     )
     p_cap.add_argument("--unmute", action="store_true", help="Do not mute game audio (default sets VICTORY_MUTE=1 and -Mute).")
+    p_cap.add_argument(
+        "--build",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Force (--build) or skip (--no-build) `cargo build` in the launcher (default: skip when diag victory.exe exists).",
+    )
     p_cap.set_defaults(func=cmd_capture)
 
     p_train = sub.add_parser(
@@ -1778,6 +1870,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--quiet", action=argparse.BooleanOptionalAction, default=None,
         help="This run only: hold every build slot (--quiet) or not (--no-quiet), whatever the plan says.",
     )
+    p_train.add_argument(
+        "--build",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Force (--build) or skip (--no-build) `cargo build` in the launcher (default: skip when victory.exe exists, and always skip under --quiet).",
+    )
     p_train.add_argument("--at", nargs="+", type=float, metavar="T", help="Seconds for --region.")
     p_train.add_argument(
         "--max-minutes", type=float, default=0.0, metavar="N",
@@ -1820,7 +1918,23 @@ def build_parser() -> argparse.ArgumentParser:
         "--view-limit", type=int, default=dev_prewarm.DEFAULT_VIEW_LIMIT,
         help="The host view heap's null slot: its views minus one (default: 999999, this RTX 5090).",
     )
+    p_pre.add_argument(
+        "--build",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Force (--build) or skip (--no-build) `cargo build` in the launcher (default: skip when victory.exe exists).",
+    )
     p_pre.set_defaults(func=cmd_prewarm)
+
+    p_resume = sub.add_parser(
+        "resume-builds",
+        help="Resume any cargo/rustc/worktree-tool processes left suspended by an interrupted --quiet run.",
+    )
+    p_resume.add_argument(
+        "--force", action="store_true",
+        help="Resume even if gpu.lock is currently held or an owner PID looks alive.",
+    )
+    p_resume.set_defaults(func=cmd_resume_builds)
 
     p_scout = sub.add_parser("scout", help="Run tools/scout_ecosystem.py.")
     p_scout.add_argument("scout_args", nargs=argparse.REMAINDER, help="Extra arguments forwarded to scout.")

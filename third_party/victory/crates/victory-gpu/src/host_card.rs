@@ -171,7 +171,10 @@ impl Host {
         use windows::Win32::Graphics::Direct3D::ID3DBlob;
         let made = (|| -> windows::core::Result<(ID3D12RootSignature, ID3D12PipelineState)> {
             let mut code: Option<ID3DBlob> = None;
-            let source = crate::send_own::patch_source(CARD_PATCH, crate::send_own::on());
+            let source = crate::send_own::patch_source(
+                CARD_PATCH,
+                crate::send_own::on() || crate::card_sync_upload::launched_on(),
+            );
             // SAFETY: the source and names live through the call; the out
             // pointer is ours. The blob's own bytes; the root signature is
             // inside the shader.
@@ -327,7 +330,7 @@ impl Host {
         let mut decl_index: std::collections::HashMap<usize, usize> =
             std::collections::HashMap::new();
         // Each copy's ranges sorted and joined here, once (`decl_join`).
-        let joined_decl = crate::card_prof::decl_join();
+        let mut joined_decl = crate::card_prof::decl_join();
         if joined_decl {
             let mut join = crate::card_prof::DeclJoin::new();
             let mut gathered = 0u64;
@@ -399,6 +402,7 @@ impl Host {
             let gathered: usize = declared.iter().map(|(_, r)| r.len()).sum();
             crate::card_prof::add(P::DeclIn, gathered as u64);
         }
+        crate::card_skip_compare::filter_declared(&mut declared, &mut joined_decl);
         lap.mark(P::Declared);
         // With the relay: the order of the queue is held from here until
         // what is taken is on the queue, and the taking is numbered.
@@ -473,6 +477,8 @@ impl Host {
         let mut masks: Option<(ID3D12Resource, usize, u64)> = None;
         // (`VICTORY_SEND_OWN`) The chunks the sync list's sends read.
         let mut own: Vec<crate::windowup::Chunk> = Vec::new();
+        // (`VICTORY_CARD_SYNC_UPLOAD`) Chunks staged during `SyncRec::record`.
+        let mut staged: Option<Arc<std::sync::Mutex<Vec<crate::windowup::Chunk>>>> = None;
         if !dirty.is_empty() || !uploads.is_empty() {
             let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!(
@@ -547,6 +553,7 @@ impl Host {
             lap.mark(P::Masks);
             let mut rec = SyncRec::new(work, &mut dirty, sends, &uploads, masks.as_ref(), &whole);
             own = std::mem::take(&mut rec.own);
+            staged = Some(rec.staged.clone());
             // SAFETY (both recordings): the list's last run finished (it ran
             // ahead of a submission that was waited for, and came back after
             // that); live buffers, and the ranges lie in them.
@@ -591,6 +598,7 @@ impl Host {
                 .flat_map(|(_, parts)| parts.into_iter().map(|p| p.2))
                 .chain(own)
                 .collect(),
+            _staged: staged,
             lists: used,
             sent_as,
             snap: None,

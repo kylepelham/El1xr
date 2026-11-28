@@ -1166,15 +1166,11 @@ fn parse_bool_flag(raw: Option<&std::ffi::OsStr>, default: bool) -> bool {
 }
 
 /// Whether confirmed placeholder holes skip per-asking `VirtualQuery` probes
-/// until `title_memory_remapped` (`VICTORY_PLACEHOLDER_SKIP=1`, off by default).
-fn placeholder_skip_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        parse_bool_flag(
-            std::env::var_os("VICTORY_PLACEHOLDER_SKIP").as_deref(),
-            false,
-        )
-    })
+/// until `title_memory_remapped` (`VICTORY_PLACEHOLDER_SKIP=1`, Live, off by default).
+pub(super) fn placeholder_skip_enabled() -> bool {
+    static ON: victory_core::settings::Live =
+        victory_core::settings::Live::flag("VICTORY_PLACEHOLDER_SKIP");
+    ON.get_bool()
 }
 
 /// Whether contiguous guard/unguard runs coalesce into batched `VirtualProtect`
@@ -2693,6 +2689,7 @@ pub fn written_through_view(at: usize, len: usize) {
     if len == 0 {
         return;
     }
+    crate::bake_reuse::keep::invalidate(at as u64, len as u64);
     // Release any lazy GPU-resident pages without clobbering bytes already
     // written into the backing physical section through an alias view.
     crate::shadow::lazy_release_written_range(at, len);
@@ -3526,8 +3523,14 @@ fn guard_with_epochs_flags(
                 written.push(block);
                 continue;
             }
-            match absent_kind(block) {
-                ABSENT_PLACEHOLDER if skip_placeholders => continue,
+            let kind = absent_kind(block);
+            match kind {
+                ABSENT_PLACEHOLDER if skip_placeholders => {
+                    if pre.is_some() {
+                        guard_split::add(guard_split::S::PreHolePhSkipped, 1);
+                    }
+                    continue;
+                }
                 ABSENT_ORDINARY | ABSENT_PLACEHOLDER => {
                     // Ordinary reservations (or when placeholder skip is disabled):
                     // reuse one VirtualQuery across the contiguous uncommitted region.
@@ -3536,6 +3539,14 @@ fn guard_with_epochs_flags(
                         uncommitted_until = holes::uncommitted_end_cached(block);
                         if t.is_some() {
                             guard_split::add(guard_split::S::PreHoleCalls, 1);
+                            guard_split::add(
+                                if kind == ABSENT_PLACEHOLDER {
+                                    guard_split::S::PreHolePhCalls
+                                } else {
+                                    guard_split::S::PreHoleOrdCalls
+                                },
+                                1,
+                            );
                             guard_split::finish_ns(guard_split::S::PreHoleNs, t);
                         }
                     }
@@ -5162,6 +5173,7 @@ pub fn writing_hold(at: usize, len: usize) -> crate::shadow::LazyAccessHold {
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
+    crate::bake_reuse::keep::invalidate(at as u64, len as u64);
     // Flush any lazy GPU-resident deferred pages before a kernel write lands.
     crate::shadow::lazy_flush_range(at, len);
     // The length is the title's (`fread`'s size times count, saturated).
@@ -5254,6 +5266,7 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     if len == 0 {
         return;
     }
+    crate::bake_reuse::keep::invalidate(at as u64, len as u64);
     // `VICTORY_STREAM_AHEAD=1`: the placed textures under it handed to the
     // prepare threads once all below is done.
     let _ahead = crate::texture::stream_ahead::Arrived(at, len);
@@ -5534,6 +5547,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     if empty_notice::skip(at, len) {
         return;
     }
+    crate::bake_reuse::keep::invalidate(at as u64, len as u64);
     holes::forget(at, len);
     crate::texback::remapped(at, len);
     if reservation::enabled() {
@@ -7582,6 +7596,28 @@ mod tests {
         unsafe { ((start + 4 * BLOCK + 16) as *mut u8).write_volatile(0x7E) };
         assert_eq!(guard(start, end), Some(vec![base_page + 4]));
         assert_eq!(guard(start, end), Some(Vec::new()));
+
+        // Live toggle check (in the same test so no parallel test flips it mid-test):
+        // when toggled on, placeholder holes skip VirtualQuery and still notice a remapped block.
+        if victory_core::settings::check_live(
+            "VICTORY_PLACEHOLDER_SKIP",
+            "1",
+            placeholder_skip_enabled,
+            false,
+            true,
+        ) {
+            victory_core::settings::set("VICTORY_PLACEHOLDER_SKIP", "1").unwrap();
+            let vq_before = OS_VIRTUAL_QUERY_CALLS.get();
+            assert_eq!(guard(start, end), Some(Vec::new()));
+            let vq_after = OS_VIRTUAL_QUERY_CALLS.get();
+            assert_eq!(vq_after, vq_before, "live VICTORY_PLACEHOLDER_SKIP=1 skips VirtualQuery");
+            sp.map_run(5, 6);
+            title_memory_remapped(start + 5 * BLOCK, BLOCK);
+            assert_eq!(guard(start, end), Some(vec![base_page + 5]));
+            assert_eq!(guard(start, end), Some(Vec::new()));
+            victory_core::settings::set("VICTORY_PLACEHOLDER_SKIP", "").unwrap();
+            assert!(!placeholder_skip_enabled());
+        }
     }
 
     /// Simulates `guard()` protecting newly mapped memory between `MapViewOfFile3`

@@ -21,6 +21,8 @@ mod capture;
 mod barrier_skip;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod card_share;
+mod card_skip_compare;
+mod card_sync_upload;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod cold_skip;
 pub mod console;
@@ -158,6 +160,8 @@ mod fetch_check;
 #[cfg(windows)]
 mod relay_runs;
 #[cfg(windows)]
+pub mod report;
+#[cfg(windows)]
 mod screenshot;
 #[cfg(windows)]
 mod snap;
@@ -266,6 +270,7 @@ mod target_reuse;
 #[cfg(windows)]
 mod skin_watch;
 #[cfg(windows)]
+mod pixel_watch;
 mod tile_args_watch;
 #[cfg(windows)]
 mod material_demand;
@@ -324,6 +329,8 @@ mod tiles;
 pub mod signature;
 #[cfg(windows)]
 mod tex_check;
+#[cfg(all(windows, test))]
+pub(crate) mod test_d3d12_debug;
 mod tex_early;
 #[cfg(windows)]
 mod texback;
