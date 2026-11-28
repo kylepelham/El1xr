@@ -203,6 +203,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_SCOPED_FLUSH", "CPU copies into game memory flush only the host copies they overlap."),
     ("VICTORY_SCRATCH_AT_LANDING", "Returns a list's scratch memory when its submission finishes."),
     ("VICTORY_SCRUB_KEEP_INT", "Skips NaN scrubbing on integer bitmask and packed R9G9B9E5 image stores."),
+    ("VICTORY_SELECT_ARMS", "Guarded shader code skips selects its own guard already decides."),
     ("VICTORY_SEND_OWN", "Card copy uploads use bytes taken when the frame was prepared."),
     ("VICTORY_SEND_THREAD", "Sends submissions to the card from a separate thread."),
     ("VICTORY_SETTLE_ROOM", "Allows more lists and changed runs in flight before settling."),
