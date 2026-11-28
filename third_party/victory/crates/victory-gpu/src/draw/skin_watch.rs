@@ -49,7 +49,8 @@ impl Rows {
 pub(super) struct Watch {
     kind: &'static str,
     frame: u64,
-    before: Option<(usize, Arc<Rows>, crate::skin_watch::Output)>,
+    /// The target read, its rows before the draw, the output, and its index among the targets.
+    before: Option<(usize, Arc<Rows>, crate::skin_watch::Output, usize)>,
 }
 
 
@@ -233,8 +234,9 @@ impl State {
         let kind = self.skin_watch_kind(false)?;
         let frame = crate::frame::current();
         let mut before = None;
+        let rt = crate::skin_watch::target_of(kind);
         if (kind == LIGHTING || kind == RESOLVE)
-            && let Some(&target) = self.targets.first()
+            && let Some(&target) = self.targets.get(rt)
             && let Some(copy) = crate::resource::host_copy(target as This)
             && let Some(index) = crate::skin_watch::take_output(frame, kind)
             && let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
@@ -251,7 +253,7 @@ impl State {
                 blended: p.state.contains("blend true"),
             };
             before = read_rows(list, &copy, self.viewport_rect())
-                .map(|r| (target, Arc::new(r), output));
+                .map(|r| (target, Arc::new(r), output, rt));
         }
         Some(Watch {
             kind,
@@ -279,7 +281,7 @@ impl State {
         if !ran {
             return;
         }
-        if let Some((target, before, output)) = w.before
+        if let Some((target, before, output, rt)) = w.before
             && let Some(copy) = crate::resource::host_copy(target as This)
             && let Some(after) = read_rows(list, &copy, self.viewport_rect())
         {
@@ -295,6 +297,7 @@ impl State {
                     _ => (crate::skin_watch::Change::default(), None),
                 };
                 let shape = format!("f{} {}x{}", after.format, after.size[0], after.size[1]);
+                let shape = if rt > 0 { format!("rt{rt} {shape}") } else { shape };
                 crate::skin_watch::output_landed(&output, &shape, c, rgb);
             });
         }
