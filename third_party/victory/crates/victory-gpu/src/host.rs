@@ -754,6 +754,7 @@ fn card_clock_line(frames: f64, ms: f64) {
         }
     );
     crate::card_awake::line(frames, ms, idle);
+    crate::overlay_split::set_busy(ms - idle);
 }
 
 /// Of the preparing: title memory copies (microseconds, bytes) and texture
@@ -8232,6 +8233,7 @@ impl Meter {
         // Of a frame, ms preparing submissions and ms waiting for the GPU.
         let [cpu, gpu] =
             [0, 1].map(|i| SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+        crate::overlay_split::set_prep(cpu);
         // Process CPU share of the whole machine, GPU busy share of the frame,
         // and the process's working set.
         self.cpu_pct = {
@@ -8789,6 +8791,8 @@ impl Host {
             };
         }
         let p = presenter.as_mut()?;
+        // `VICTORY_PRESENT_BESIDE`: the last Present has returned before the chain is touched.
+        crate::present_beside::wait();
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);

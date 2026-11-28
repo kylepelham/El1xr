@@ -484,6 +484,7 @@ pub(super) fn log(frames: f64) {
     crate::descriptor::host::fast_alloc::line(frames);
     crate::table_cbv_fast::line(frames);
     crate::descriptor::host::keep_per_list::line(frames);
+    crate::descriptor::host::miss_diag::line(frames);
     crate::resource::host_side_fast::line(frames);
     crate::shadow::refresh_stamp::line(frames);
     super::scoped_flush::line(frames);

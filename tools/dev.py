@@ -132,6 +132,7 @@ def parse_overrides(items: list[str]) -> dict[str, str]:
 def acquire_gpu_lock(tag: str, timeout_s: float = 4 * 3600.0) -> Iterator[None]:
     ensure_coord_dirs()
     with dev_throttle.hold_first_free([LOCKS_DIR / GPU_LOCK.name], tag, timeout_s):
+        dev_throttle.clear_card_tests(LOCKS_DIR, tag, out=lambda line: print(line, flush=True))
         yield
 
 
@@ -174,6 +175,13 @@ def throttled(name: str, whole: bool = True):
         return run
 
     return wrap
+
+
+def card_tests(name: str):
+    """A factory for the guard around test runs: no test device on the card while a game run holds it."""
+    return lambda: dev_throttle.card_tests(
+        LOCKS_DIR, LOCKS_DIR / GPU_LOCK.name, name, out=lambda line: print(line, flush=True)
+    )
 
 
 def wait_for_game_room(name: str) -> float:
@@ -729,6 +737,7 @@ def cmd_test(args: argparse.Namespace) -> int:
     ok, _build, fields = dev_gate.gate(
         VICTORY_DIR, REPO_ROOT, COORD_DIR, DEV_DIR / "test.log", args.crate, build_slot("test"),
         lambda: wait_for_game_room("test"),
+        card_tests("test"),
     )
     print(_dev_line("test", ok, fields))
     return 0 if ok else 1
@@ -746,6 +755,7 @@ def cmd_gate(args: argparse.Namespace) -> int:
         ok, build, fields = dev_gate.gate(
             VICTORY_DIR, REPO_ROOT, COORD_DIR, DEV_DIR / "gate.log", None, build_slot("gate"),
             lambda: wait_for_game_room("gate"),
+            card_tests("gate"),
         )
         ok = ok and not build.warnings
         walls.append(fields["wall_s"])
