@@ -180,10 +180,12 @@ pub use shader::{
 pub use lower::thread_limit::on as dispatchx_mask;
 pub use lower::heap_address::on as heap_view_address;
 pub use lower::buffer_address::on as heap_buffer_address;
+pub use lower::buffer_address::table_buffers as heap_table_buffers;
 pub use lower::mask_elsewhere::on as mask_elsewhere;
 pub use lower::halves::{HalfViewsOff, half_views_off};
 pub use lower::f16_round::on as f16_round_mode;
 pub use lower::fma16::on as f16_fma_once;
+pub use bitcode::opt::arms::on as select_arms;
 pub use div_zero::on as div_inf_zero;
 pub use denorm::mode as fp32_denorm;
 pub use lower::scrub_keep_int;
@@ -394,6 +396,14 @@ pub struct HostShader {
     /// descriptor picked at run time keeps the float path (its slot, and so
     /// its format, is known only then).
     pub half_views: Vec<(u8, u32)>,
+    /// (`VICTORY_HEAP_TABLE_BUFFERS=1`) Table SRV `UsedResource` entries
+    /// `(root_slot, table_offset_dwords)` whose every read was lowered by title address
+    /// (never read through a host descriptor): `TablePlan` drops them.
+    pub table_address_srvs: Vec<(u8, u32)>,
+    /// (`VICTORY_HEAP_TABLE_BUFFERS=1`) Table descriptor places
+    /// `(root_slot, table_offset_dwords)` read as buffers by title address: the host ensures
+    /// their `SLOT_BUFFER_RANGES` entries before each draw.
+    pub table_address_places: Vec<(u8, u32)>,
 }
 
 impl HostShader {
@@ -1573,6 +1583,8 @@ fn emit_program_plain(
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
         half_views: l.half_views,
+        table_address_srvs: l.table_address_srvs,
+        table_address_places: l.table_address_places,
     };
     Ok((shader, wave_size))
 }
@@ -2115,6 +2127,8 @@ mod tests {
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
             half_views: Vec::new(),
+            table_address_srvs: Vec::new(),
+            table_address_places: Vec::new(),
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -2128,6 +2142,8 @@ mod tests {
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
                 half_views: Vec::new(),
+                table_address_srvs: Vec::new(),
+                table_address_places: Vec::new(),
             })
         };
         let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -2394,6 +2410,8 @@ mod tests {
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
                 half_views: l.half_views,
+                table_address_srvs: l.table_address_srvs,
+                table_address_places: l.table_address_places,
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let views: Vec<super::host::View> = if raw {
@@ -2539,6 +2557,8 @@ mod tests {
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
                 half_views: l.half_views,
+                table_address_srvs: l.table_address_srvs,
+                table_address_places: l.table_address_places,
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let inputs: Vec<u32> = [

@@ -23,6 +23,8 @@ use windows::Win32::Graphics::Direct3D12::*;
 use crate::host::{HostList, host};
 use crate::object::This;
 
+#[cfg(all(test, windows))]
+mod alias_cast;
 pub(crate) mod alias_skip;
 pub(crate) mod blind_hash;
 pub(crate) mod card_mips;
