@@ -1,18 +1,57 @@
-//! (El1xr, critpath #88) Probe for the next alias-copy cut: D3D12 relaxed
-//! format casting between `R32_UINT` / `R32_SINT` and `R9G9B9E5_SHAREDEXP`.
+//! (El1xr, critpath #88) `VICTORY_ALIAS_CAST=1` (Restart, default off): the
+//! alias copy ([`super::alias`]) of the title's lighting textures disappears.
 //!
 //! GTA VI writes its lighting textures as `R32_UINT` (59 of 59 alias pairs in
 //! the logs) and reads them through `R9G9B9E5_SHAREDEXP` views placed at the
 //! same memory: `ours: alias copy`, 54-68 copies and 1.57-1.71 ms of the card
-//! a frame. A texture made by `CreateCommittedResource3` with
-//! `R9G9B9E5_SHAREDEXP` among its castable formats can be read through such a
-//! view with no copy at all. This module only proves that on the devices at
-//! hand (WARP and the card); the switch that makes the title's targets so and
-//! lets placed views share them is the next piece (tests only for now).
+//! a frame. With the switch, and when the device has relaxed format casting
+//! (`D3D12_FEATURE_D3D12_OPTIONS12::RelaxedFormatCastingSupported`; the RTX
+//! 5090 and WARP do):
+//! - an `R32_UINT` / `R32_SINT` render target or unordered-access texture is
+//!   made by `CreateCommittedResource3` with `R9G9B9E5_SHAREDEXP` among its
+//!   castable formats ([`create`]), and tagged so ([`castable`]);
+//! - an `R9G9B9E5_SHAREDEXP` placed texture of the same size, levels and
+//!   layers at its memory takes that host texture as its own host copy
+//!   (`crate::resource` `cast_adopt`): its shader views read the target's
+//!   texels in `R9G9B9E5_SHAREDEXP`, the list's state tracking is shared, and
+//!   [`super::alias`] finds both sides on one texture and copies nothing.
+//!
+//! Anything else is as before: no relaxed casting, a placed texture made
+//! before its target or covering part of it, all keep their alias copy
+//! (counted as `copied` in the log line).
+
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::core::Interface;
+use windows::core::{GUID, Interface};
+
+/// `VICTORY_ALIAS_CAST=1`.
+pub(crate) fn on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_ON.get() {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_CAST").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the switch, and whether the device counts as casting, for this thread.
+    pub(crate) static TEST_ON: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_SUPPORTED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Marks a host texture made with `R9G9B9E5_SHAREDEXP` among its castable formats.
+const TAG: GUID = GUID::from_u128(0x6a1c_2f3e_9b4d_4c71_8e2a_e11a_5ca5_7001);
+
+/// Counts: targets made castable, placed textures that took one, alias copies
+/// left out, alias copies still made with the switch on, left-out copies whose
+/// target was stale with a newer writer (`VICTORY_ALIAS_STALE_SKIP` would have
+/// filled from that writer).
+static STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// Whether `device` supports D3D12 Relaxed Format Casting (`ID3D12Device10` +
 /// `D3D12_FEATURE_D3D12_OPTIONS12::RelaxedFormatCastingSupported`).
@@ -32,31 +71,67 @@ pub(crate) fn device_supported(device: &ID3D12Device) -> bool {
     asked.is_ok() && o.RelaxedFormatCastingSupported.as_bool()
 }
 
-/// Whether a host texture description with `format` (PC DXGI format), `flags`
-/// (PC resource flags) and `sample_count` qualifies for relaxed format casting
-/// to `R9G9B9E5_SHAREDEXP`.
-pub(crate) fn target_eligible(format: u32, flags: u32, sample_count: u32) -> bool {
+/// [`device_supported`] for the host device, asked once.
+fn supported(device: &ID3D12Device) -> bool {
+    #[cfg(test)]
+    if let Some(s) = TEST_SUPPORTED.get() {
+        return s && device_supported(device);
+    }
+    static OK: OnceLock<bool> = OnceLock::new();
+    *OK.get_or_init(|| {
+        let ok = device_supported(device);
+        tracing::info!(ok, "VICTORY_ALIAS_CAST: relaxed format casting (R32_UINT written, read as R9G9B9E5_SHAREDEXP)");
+        ok
+    })
+}
+
+/// Whether a texture of host `format` and `flags` (render target 1, unordered
+/// access 4, denied shader resource 8) with `samples` samples is made castable.
+pub(crate) fn target_eligible(format: u32, flags: u32, samples: u32) -> bool {
     const TARGET_OR_UAV: u32 = 0x1 | 0x4;
     const DENY_SRV: u32 = 0x8;
-    sample_count <= 1
+    samples <= 1
         && flags & TARGET_OR_UAV != 0
         && flags & DENY_SRV == 0
         && (format == DXGI_FORMAT_R32_UINT.0 as u32 || format == DXGI_FORMAT_R32_SINT.0 as u32)
 }
 
-/// Whether `view_format` on a `castable_rgb9e5` texture of `own_format` is a
-/// legal zero-copy relaxed-cast SRV.
-pub(crate) fn fits_srv(own_format: u32, view_format: u32) -> bool {
-    view_format == DXGI_FORMAT_R9G9B9E5_SHAREDEXP.0 as u32
-        && (own_format == DXGI_FORMAT_R32_UINT.0 as u32
-            || own_format == DXGI_FORMAT_R32_SINT.0 as u32)
+/// Whether a view in `view` format of a castable texture of `own` format reads
+/// it with no copy.
+pub(crate) fn fits_srv(own: u32, view: u32) -> bool {
+    view == DXGI_FORMAT_R9G9B9E5_SHAREDEXP.0 as u32
+        && (own == DXGI_FORMAT_R32_UINT.0 as u32 || own == DXGI_FORMAT_R32_SINT.0 as u32)
 }
 
-/// A committed texture of `desc` that views may also read as `R9G9B9E5_SHAREDEXP`.
+/// (`VICTORY_ALIAS_CAST=1`) The host texture of `desc` (host layout),
+/// castable to `R9G9B9E5_SHAREDEXP`, in the common layout: legacy barriers
+/// only work with a texture made by `CreateCommittedResource3` that starts
+/// there (the debug layer refuses one made in `UNORDERED_ACCESS` at the
+/// first execution). `None` when the switch is off, the texture or device
+/// does not qualify, or the device refuses (the caller makes it as before).
+pub(crate) fn create(
+    device: &ID3D12Device,
+    desc: &D3D12_RESOURCE_DESC,
+    clear: Option<*const D3D12_CLEAR_VALUE>,
+) -> Option<ID3D12Resource> {
+    if !on()
+        || !target_eligible(desc.Format.0 as u32, desc.Flags.0 as u32, desc.SampleDesc.Count)
+        || !supported(device)
+    {
+        return None;
+    }
+    let made = create_committed_castable(device, desc, D3D12_BARRIER_LAYOUT_COMMON, clear)?;
+    STATS[0].fetch_add(1, Relaxed);
+    Some(made)
+}
+
+/// A committed texture of `desc` in `layout` that views may also read as
+/// `R9G9B9E5_SHAREDEXP`, tagged [`castable`].
 pub(crate) fn create_committed_castable(
     device: &ID3D12Device,
     desc: &D3D12_RESOURCE_DESC,
-    clear_value: Option<*const D3D12_CLEAR_VALUE>,
+    layout: D3D12_BARRIER_LAYOUT,
+    clear: Option<*const D3D12_CLEAR_VALUE>,
 ) -> Option<ID3D12Resource> {
     let dev10: ID3D12Device10 = device.cast().ok()?;
     let heap = D3D12_HEAP_PROPERTIES {
@@ -76,27 +151,84 @@ pub(crate) fn create_committed_castable(
         Flags: desc.Flags,
         SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
     };
-    let castable = [
-        DXGI_FORMAT_R32_UINT,
-        DXGI_FORMAT_R32_SINT,
-        DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
-    ];
+    let castable = [DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_SINT, DXGI_FORMAT_R9G9B9E5_SHAREDEXP];
     let mut resource: Option<ID3D12Resource> = None;
-    // SAFETY: valid D3D12_RESOURCE_DESC1, castable format list slice, and out pointer;
-    // InitialLayout COMMON matches legacy D3D12_RESOURCE_STATE_COMMON (0).
-    let res = unsafe {
+    // SAFETY: a valid description, castable format list and out pointer.
+    let made = unsafe {
         dev10.CreateCommittedResource3(
             &heap,
             D3D12_HEAP_FLAG_NONE,
             &desc1,
-            D3D12_BARRIER_LAYOUT_COMMON,
-            clear_value,
+            layout,
+            clear,
             None,
             Some(&castable),
             &mut resource,
         )
     };
-    res.ok().and(resource)
+    if let Err(e) = made {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!(error = %e, format = desc.Format.0, "VICTORY_ALIAS_CAST: castable texture refused; alias copies as before");
+        });
+        return None;
+    }
+    let resource = resource?;
+    let one = 1u8;
+    // SAFETY: a live resource; one byte of our own.
+    unsafe { resource.SetPrivateData(&TAG, 1, Some((&raw const one).cast())) }.ok()?;
+    Some(resource)
+}
+
+/// Whether `texture` was made by [`create_committed_castable`].
+pub(crate) fn castable(texture: &ID3D12Resource) -> bool {
+    let (mut size, mut byte) = (1u32, 0u8);
+    // SAFETY: a live resource; a one-byte out buffer of our own.
+    unsafe { texture.GetPrivateData(&TAG, &mut size, Some((&raw mut byte).cast())) }.is_ok()
+        && byte == 1
+}
+
+/// Whether a view in `view` format of `texture` (own format `own`) reads it
+/// through relaxed format casting.
+pub(crate) fn casts(texture: &ID3D12Resource, own: u32, view: u32) -> bool {
+    fits_srv(own, view) && castable(texture)
+}
+
+/// A placed texture took a castable target's host texture.
+pub(crate) fn note_adopted() {
+    STATS[1].fetch_add(1, Relaxed);
+}
+
+/// An alias copy left out (both sides one texture), with a line every
+/// 10,000.
+pub(crate) fn note_left_out() {
+    let n = STATS[2].fetch_add(1, Relaxed) + 1;
+    if n == 1 || n.is_multiple_of(10_000) {
+        tracing::info!(
+            targets_castable = STATS[0].load(Relaxed),
+            placed_shared = STATS[1].load(Relaxed),
+            copies_left_out = n,
+            copied = STATS[3].load(Relaxed),
+            stale_shared = STATS[4].load(Relaxed),
+            "VICTORY_ALIAS_CAST: alias copies"
+        );
+    }
+}
+
+/// An alias copy made with the switch on between a castable pair's formats.
+pub(crate) fn note_copied() {
+    STATS[3].fetch_add(1, Relaxed);
+}
+
+/// A left-out copy whose target was stale with a newer writer.
+pub(crate) fn note_stale_shared() {
+    STATS[4].fetch_add(1, Relaxed);
+}
+
+/// (Tests) The counts of [`STATS`].
+#[cfg(test)]
+pub(crate) fn stats() -> [u64; 5] {
+    STATS.each_ref().map(|s| s.load(Relaxed))
 }
 
 #[cfg(all(test, windows))]
@@ -222,7 +354,7 @@ mod tests {
             Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             ..Default::default()
         };
-        let tex = create_committed_castable(device, &tex_desc, None)
+        let tex = create_committed_castable(device, &tex_desc, D3D12_BARRIER_LAYOUT_COMMON, None)
             .expect("CreateCommittedResource3 with R9G9B9E5 castable must succeed");
 
         // Compute shader 1: write distinct packed RGB9E5 bit patterns as R32_UINT.
@@ -278,7 +410,7 @@ mod tests {
             D3D12_HEAP_TYPE_DEFAULT,
             out_bytes,
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COMMON,
         );
         let readback = committed_buf(
             D3D12_HEAP_TYPE_READBACK,
