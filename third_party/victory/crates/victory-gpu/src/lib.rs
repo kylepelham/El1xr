@@ -169,6 +169,8 @@ pub mod modmenu;
 #[cfg(windows)]
 mod overlay;
 #[cfg(windows)]
+mod overlay_split;
+#[cfg(windows)]
 mod pacing;
 #[cfg(windows)]
 mod pixels;

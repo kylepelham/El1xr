@@ -173,6 +173,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_NEXT_START_AGE", "Old views in a reused pool stop capping a newer texture's levels."),
     ("VICTORY_NEXT_START_REQUEUE", "Uploads a capped texture again once the view inside it goes."),
     ("VICTORY_NORM_NEAREST", "Normalized buffer values load as the nearest float, as on the console."),
+    ("VICTORY_OVERLAY_SPLIT", "The overlay adds CPU vs GPU ms, render size, upscaler and low commit."),
     ("VICTORY_OWN_CPUS", "Our threads run on the die the title does not pin its threads to."),
     ("VICTORY_PAGE_ASK", "A write fault asks about its one page, not the whole region around it."),
     ("VICTORY_PARALLEL_REFRESH", "Runs a submission's texture checks in parallel on helper threads."),
