@@ -99,6 +99,10 @@ fn switches_in_the_shader_cache_key_are_retranslate() {
         "VICTORY_DIV_INF_ZERO",
         "VICTORY_LOOP_KEEP",
         "VICTORY_LOOP_ROOM",
+        "VICTORY_LOOP_CAP_WATCH",
+        "VICTORY_LOOP_KEEP",
+        "VICTORY_LOOP_ROOM",
+        "VICTORY_DIV_INF_ZERO",
         "VICTORY_RT_MISS_SKY",
         "VICTORY_RT_GLASS_SKY",
     ] {
