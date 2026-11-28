@@ -34,6 +34,7 @@ pub(crate) mod remade_safe;
 mod shown_already;
 mod slot_wait;
 mod srgb_cast;
+pub(crate) mod stale_packed;
 pub(crate) mod swap_watch;
 mod sweep_fast;
 pub(crate) mod view_ages;
@@ -543,14 +544,71 @@ impl Spans {
 
     /// The spans that say otherwise than that a texture with the resource
     /// description `desc` lies in `[start, end)`.
-    fn against(&self, start: u64, end: u64, desc: &[u32; 14]) -> Vec<(u64, u64)> {
-        let mut spans = self.overlapping(start, end);
+    /// When `packed` is true (`VICTORY_STALE_PACKED=1`), cross-start conflicts
+    /// are limited to head spans `[s, min(e, s + HEAD))`, so packed neighbours
+    /// starting at least `HEAD` (4 KiB) apart coexist while same-start and
+    /// `< HEAD` overlaps (including overlapping sub-4 KiB linear textures)
+    /// still clash.
+    fn against_with(
+        &self,
+        start: u64,
+        end: u64,
+        desc: &[u32; 14],
+        packed: bool,
+    ) -> Vec<(u64, u64)> {
+        if end <= start {
+            return Vec::new();
+        }
+        let mut spans = if packed {
+            let lo = start.saturating_sub(HEAD - 1);
+            let hi = end.min(start.saturating_add(HEAD));
+            self.spans
+                .range((lo, 0)..(hi, 0))
+                .map(|(&span, _)| span)
+                .filter(|span| span.1 > start)
+                .collect()
+        } else {
+            self.overlapping(start, end)
+        };
         spans.retain(|span| {
             let same = span.0 == start
                 && (span.1 == end || self.spans.get(span).is_some_and(|s| s.0 == *desc));
             !same
         });
         spans
+    }
+
+    /// Packed-neighbour slots overlapping `[start, end)` strictly outside its
+    /// head span `[start, min(end, start + HEAD))`: the exact slots full-span
+    /// overlap would have evicted or blocked as `Claim::Other`.
+    fn packed_tail_neighbours(&self, start: u64, end: u64) -> u64 {
+        if end <= start {
+            return 0;
+        }
+        let lo = start.saturating_sub(HEAD - 1);
+        let hi = end.min(start.saturating_add(HEAD));
+        let before_tail = self
+            .spans
+            .range(..(start, 0))
+            .next_back()
+            .map(|(&(at, _), _)| at)
+            .filter(|&at| at < lo)
+            .map_or(0u64, |at| {
+                self.spans
+                    .range((at, 0)..=(at, u64::MAX))
+                    .filter(|(span, _)| span.1 > start)
+                    .map(|(_, s)| s.1.len() as u64)
+                    .sum()
+            });
+        let after_tail: u64 = if hi < end {
+            self.spans
+                .range((hi, 0)..(end, 0))
+                .map(|(_, s)| s.1.len() as u64)
+                .sum()
+        } else {
+            0
+        };
+        before_tail + after_tail
     }
 
     /// Slot `index` holds a view of a texture with the resource description
@@ -566,17 +624,33 @@ impl Spans {
         desc: &[u32; 14],
         newer: bool,
     ) -> Vec<u32> {
+        let (stale, kept) = self.note_with(index, start, end, desc, newer, stale_packed::on());
+        if kept > 0 {
+            stale_packed::note_kept(kept);
+        }
+        stale
+    }
+
+    fn note_with(
+        &mut self,
+        index: u32,
+        start: u64,
+        end: u64,
+        desc: &[u32; 14],
+        newer: bool,
+        packed: bool,
+    ) -> (Vec<u32>, u64) {
         if self.by_slot.get(&index) == Some(&(start, end)) {
-            return Vec::new();
+            return (Vec::new(), 0);
         }
         self.forget(index);
         if end <= start {
-            return Vec::new();
+            return (Vec::new(), 0);
         }
         let mut stale = Vec::new();
-        for span in self.against(start, end, desc) {
+        for span in self.against_with(start, end, desc, packed) {
             if !newer {
-                return stale;
+                return (stale, 0);
             }
             if let Some((_, slots)) = self.spans.remove(&span) {
                 for slot in slots {
@@ -586,13 +660,18 @@ impl Spans {
                 }
             }
         }
+        let kept = if packed && newer {
+            self.packed_tail_neighbours(start, end)
+        } else {
+            0
+        };
         self.spans
             .entry((start, end))
             .or_insert_with(|| (*desc, Default::default()))
             .1
             .insert(index);
         self.by_slot.insert(index, (start, end));
-        stale
+        (stale, kept)
     }
 
     /// The view in slot `index` starts at level `first` of its texture.
@@ -653,14 +732,35 @@ impl Spans {
         end: u64,
         desc: &[u32; 14],
     ) -> (Claim, Option<(u64, u64)>) {
-        if self.by_slot.get(&index) == Some(&(start, end)) {
-            return (Claim::Own, None);
+        let (claim, against, unblocked) =
+            self.claim_with(index, start, end, desc, stale_packed::on());
+        if unblocked {
+            stale_packed::note_unblocked();
         }
-        let spans = self.against(start, end, desc);
+        (claim, against)
+    }
+
+    fn claim_with(
+        &self,
+        index: u32,
+        start: u64,
+        end: u64,
+        desc: &[u32; 14],
+        packed: bool,
+    ) -> (Claim, Option<(u64, u64)>, bool) {
+        if self.by_slot.get(&index) == Some(&(start, end)) {
+            return (Claim::Own, None, false);
+        }
+        let spans = self.against_with(start, end, desc, packed);
         match spans.first() {
-            None => (Claim::Free, None),
-            Some(&span) if spans.iter().all(|s| s.0 == start) => (Claim::SameStart, Some(span)),
-            Some(&span) => (Claim::Other, Some(span)),
+            None => {
+                let unblocked = packed && self.packed_tail_neighbours(start, end) > 0;
+                (Claim::Free, None, unblocked)
+            }
+            Some(&span) if spans.iter().all(|s| s.0 == start) => {
+                (Claim::SameStart, Some(span), false)
+            }
+            Some(&span) => (Claim::Other, Some(span), false),
         }
     }
 
@@ -3865,6 +3965,9 @@ impl HostHeap {
             );
             for stale in stale {
                 if stale != index && !self.stale_kept(made, stale) {
+                    if made.get(stale as usize).copied().unwrap_or(0) != 0 {
+                        stale_packed::note_stale_nulled();
+                    }
                     self.unmake(made, stale);
                 }
             }
@@ -5352,6 +5455,9 @@ pub(crate) fn make(
                     let d = whole_typeless(resource, texture, false)?;
                     Some(format_cast::whole_srv(&d, d.Format.0 as u32))
                 });
+                if let Some(d) = &mut desc {
+                    super::typeless_views::fill_inherited_srv(resource, texture, d);
+                }
                 if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false) {
                     return None;
                 }
@@ -5459,6 +5565,8 @@ pub(crate) fn make(
                         && let Some(d) = whole_typeless(resource, texture, true)
                     {
                         desc = Some(format_cast::whole_uav(&d, d.Format.0 as u32));
+                    } else if let Some(d) = &mut desc {
+                        super::typeless_views::fill_inherited_uav(resource, texture, d);
                     }
                     texture
                 }

@@ -2650,6 +2650,9 @@ struct CardPlan {
     /// slabs free for reuse) when `Host::card_done` lets the plan go, which is after the
     /// submission has run on the card.
     _uploads: Vec<crate::windowup::Chunk>,
+    /// (`VICTORY_CARD_SYNC_UPLOAD`) Upload-heap chunks staged during `SyncRec::record`,
+    /// kept alive until `Host::card_done` after the submission fence completes.
+    _staged: Option<std::sync::Arc<std::sync::Mutex<Vec<crate::windowup::Chunk>>>>,
     /// The lists of ours the plan recorded (whether the compare, the
     /// list), given back by `Host::card_done`.
     lists: Vec<(bool, Prelude)>,
@@ -8461,12 +8464,15 @@ impl Meter {
                     back,
                 ] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
                     .map(|i: usize| crate::descriptor::host::SWEPT[i].load(Ordering::Relaxed));
+                let [stale_nulled, packed_kept, packed_unblocked] =
+                    crate::descriptor::host::stale_packed::stats();
                 tracing::info!(
                     "placed texture views in the heap at the last look: {views}, of them {shown} shown, {waiting} in the queue, \
                      {tables} read through tables, {gone} without memory; with memory and nothing to bring them up to date: \
                      {own} of their own memory, {free} of memory no other view describes, {start} of memory another texture \
                      begins at, {other} of another's memory ({shows} of all these show another view); {back} put back into the \
-                     queue since the start"
+                     queue since the start; {stale_nulled} stale-nulled since the start, {packed_kept} packed neighbours kept, \
+                     {packed_unblocked} sweep lockouts avoided (VICTORY_STALE_PACKED=1)"
                 );
             }
             {
@@ -9495,3 +9501,7 @@ use step_reads::blocked_by;
 #[cfg(test)]
 #[path = "host_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "host_card_bench.rs"]
+mod card_bench;
