@@ -49,6 +49,8 @@ mod descriptor_data;
 pub(super) mod heap_address;
 #[path = "buffer_address.rs"]
 pub(super) mod buffer_address;
+#[path = "fault_on_miss.rs"]
+pub(super) mod fault_on_miss;
 #[path = "mask_elsewhere.rs"]
 pub(super) mod mask_elsewhere;
 
@@ -108,6 +110,7 @@ pub(super) mod halves_lane;
 #[path = "wide_auto.rs"]
 pub(super) mod wide_auto;
 pub(crate) use halves::nan_scrub;
+pub use halves::scrub_keep_int;
 use halves::{all_lane_blocks, lane_constant_masks, lane_scalars, lds_meetings, whole_masks};
 pub(super) use halves::{branches_around, lane_uniform};
 
@@ -217,6 +220,10 @@ pub(crate) struct Lowered {
     pub root_uavs: Vec<u8>,
     /// See [`super::HostShader::half_views`].
     pub half_views: Vec<(u8, u32)>,
+    /// See [`super::HostShader::table_address_srvs`].
+    pub table_address_srvs: Vec<(u8, u32)>,
+    /// See [`super::HostShader::table_address_places`].
+    pub table_address_places: Vec<(u8, u32)>,
     pub user_data: Vec<UserData>,
     pub samplers: Vec<[u32; 4]>,
     /// The wave size the shader requires of the host, if any.
@@ -393,6 +400,12 @@ struct Lower<'a> {
     half_views: std::collections::BTreeSet<(u8, u32)>,
     /// [`Self::places_read_as_halves`], found before the code is lowered.
     halves_only: std::collections::BTreeSet<(u8, u32)>,
+    /// (`VICTORY_HEAP_TABLE_BUFFERS=1`) Table SRV `UsedResource` keys `(slot, table_offset_dwords)`
+    /// lowered to read by title address, and those still read through `self.handle()`.
+    table_srv_by_address: std::collections::BTreeSet<(u8, u32)>,
+    table_srv_kept: std::collections::BTreeSet<(u8, u32)>,
+    /// (`VICTORY_HEAP_TABLE_BUFFERS=1`) Table descriptor places `(slot, dword)` read by address.
+    table_address_places: std::collections::BTreeSet<(u8, u32)>,
     /// (`VICTORY_F16_ROUND_MODE`) [`f16_round::modes`], made at the first f16 result.
     f16_modes: Option<HashMap<usize, Option<u8>>>,
     samplers: Vec<[u32; 4]>,
@@ -1156,6 +1169,14 @@ impl<'a> Lower<'a> {
             let mut wave = if x.native.wave64 { 64 } else { 32 };
             let group = cs.threads.iter().product::<u32>();
             let one_wave = group <= wave;
+            // `VICTORY_LDS_PRIVATE=1` (LooperSalty #489): LDS no two lanes of a console wave can
+            // share (per-thread BVH stacks) is not shared LDS.
+            let lds_private = wave == 64
+                && host_max_wave() == 32
+                && s.lds_dwords > 0
+                && super::lds_private::on()
+                && super::lds_private::is_lane_private(p, x.st, x.native);
+            let shared_lds = s.lds_dwords > 0 && !lds_private;
             // A host whose waves are at most 32 lanes (NVIDIA) refuses `WaveSize(64)`. A console
             // wave64 program whose cross-lane code stays inside 32-lane halves – DPP rows,
             // `ds_swizzle`, `v_permlane16` / `v_permlanex16`, `ds_bpermute`, which the ISA
@@ -1163,10 +1184,10 @@ impl<'a> Lower<'a> {
             // host wave one half of a console wave (lanes 32k..32k+31). Not when it crosses
             // halves (`v_mbcnt`, `v_readlane`, `v_writelane`, `ds_permute`, masks as numbers or
             // lane-constant masks), nor when LDS may be shared within the console wave without
-            // barriers (a group over 32 threads with LDS): those still need 64-lane waves.
+            // barriers (a group over 32 threads with shared LDS): those still need 64-lane waves.
             if wave == 64
                 && host_max_wave() == 32
-                && (console_lanes || one_wave && s.lds_dwords > 0)
+                && (console_lanes || one_wave && shared_lds)
             {
                 let crosses = insts().any(|i| {
                     let n = i.name();
@@ -1176,7 +1197,7 @@ impl<'a> Lower<'a> {
                         || reads_mask_as_data(x.st, i)
                 }) || lane_constant_masks(x.st)
                     || !x.st.wide.is_empty();
-                if !crosses && (s.lds_dwords == 0 || group <= 32) {
+                if !crosses && (!shared_lds || group <= 32) {
                     wave = 32;
                 } else {
                     // (Groups of several console waves too: each console wave is two host
@@ -1195,7 +1216,7 @@ impl<'a> Lower<'a> {
                                 .iter()
                                 .all(|inst| !lds(inst) || all.get(b).copied().unwrap_or(false))
                         });
-                        let mut lds_ok = !(s.lds_dwords > 0 && group > 32) || ok;
+                        let mut lds_ok = !(shared_lds && group > 32) || ok;
                         if !lds_ok && let Some(meet) = lds_meetings(p, x.st, &all) {
                             lds_meet = Some((all.clone(), meet));
                             lds_ok = true;
@@ -1213,7 +1234,7 @@ impl<'a> Lower<'a> {
                         }
                         if lds_ok {
                             wave = 32;
-                            split_lds = s.lds_dwords > 0 && group > 32;
+                            split_lds = shared_lds && group > 32;
                             if crosses {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
                                 // numbers go through exchange dwords past the program's LDS
@@ -1257,7 +1278,7 @@ impl<'a> Lower<'a> {
                     if lane_constant_masks(x.st) {
                         why.push("lane-constant mask");
                     }
-                    if s.lds_dwords > 0 && group > 32 {
+                    if shared_lds && group > 32 {
                         why.push("LDS in a group over 32");
                         match all_lane_blocks(x.st) {
                             None => why.push("an indirect exit"),
@@ -1270,7 +1291,7 @@ impl<'a> Lower<'a> {
                     why.sort_unstable();
                     eprintln!(
                         "WAVE64-WHY group={group} lds={} [{}]",
-                        s.lds_dwords > 0,
+                        shared_lds,
                         why.join(", ")
                     );
                 }
@@ -1284,7 +1305,7 @@ impl<'a> Lower<'a> {
                 ticket = Some(s.lds_dwords);
                 s.lds_dwords += 1;
             }
-            if console_lanes || one_wave && s.lds_dwords > 0 {
+            if console_lanes || one_wave && shared_lds {
                 s.wave_size = Some(wave);
             }
         }
@@ -1407,6 +1428,9 @@ impl<'a> Lower<'a> {
             user_reads: BTreeMap::new(),
             half_views: Default::default(),
             halves_only: Default::default(),
+            table_srv_by_address: Default::default(),
+            table_srv_kept: Default::default(),
+            table_address_places: Default::default(),
             f16_modes: None,
             samplers: Vec::new(),
             descriptors: x
@@ -2502,6 +2526,14 @@ impl<'a> Lower<'a> {
         let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let half_views = std::mem::take(&mut self.half_views).into_iter().collect();
+        let table_address_srvs = self
+            .table_srv_by_address
+            .difference(&self.table_srv_kept)
+            .copied()
+            .collect();
+        let table_address_places = std::mem::take(&mut self.table_address_places)
+            .into_iter()
+            .collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
         if let Some(what) = self.meet.refuse {
@@ -2516,6 +2548,8 @@ impl<'a> Lower<'a> {
             root_srvs,
             root_uavs,
             half_views,
+            table_address_srvs,
+            table_address_places,
             #[cfg(test)]
             nonuniform_handles: self.s.nonuniform_handles,
             #[cfg(test)]
@@ -3186,18 +3220,23 @@ impl<'a> Lower<'a> {
         let place = self.s.m.bin(c, Bin::Add, place, one);
         let k2 = k(self, 2);
         let place = self.s.m.bin(c, Bin::Shl, place, k2);
-        let place = self.s.m.select(c, missing, place, zero);
-        let faults = self.s.root_uav_handle(SLOT_FAULTS);
-        let void = self.s.t.void;
-        let mask = self.s.m.i8(1);
-        self.s.op(
-            c,
-            "rawBufferStore.i32",
-            Attr::NoUnwind,
-            void,
-            140,
-            &[faults, place, iu, page, iu, iu, iu, mask, align],
-        );
+        if fault_on_miss::on() {
+            self.fault_store_on_miss(missing, place, page);
+        } else {
+            let place = self.s.m.select(c, missing, place, zero);
+            let faults = self.s.root_uav_handle(SLOT_FAULTS);
+            let void = self.s.t.void;
+            let mask = self.s.m.i8(1);
+            self.s.op(
+                c,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                void,
+                140,
+                &[faults, place, iu, page, iu, iu, iu, mask, align],
+            );
+        }
+        let c = self.cur;
         let k64k = k(self, 0xFFFF);
         let within = self.s.m.bin(c, Bin::And, lo, k64k);
         let byte = self.s.m.bin(c, Bin::Add, start, within);
@@ -3205,6 +3244,14 @@ impl<'a> Lower<'a> {
     }
 
     fn memory(&mut self, lo: V, hi: V, guard: Option<V>) -> (V, V) {
+        let (handle, byte, _) = self.memory_entry(lo, hi, guard);
+        (handle, byte)
+    }
+
+    /// [`Lower::memory`] plus the copy number, which is zero for a missing
+    /// page. A BVH walker needs this distinction because zero is a valid
+    /// child pointer in a box node.
+    pub(super) fn memory_entry(&mut self, lo: V, hi: V, guard: Option<V>) -> (V, V, V) {
         use super::shader::USER_MEMORY_BASE;
         let (copy, byte) = self.memory_lookup(lo, hi, guard);
         let c = self.cur;
@@ -3213,7 +3260,7 @@ impl<'a> Lower<'a> {
         let h = self
             .s
             .heap_handle(c, slot, false, true, (self.window_properties, 0));
-        (h, byte)
+        (h, byte, copy)
     }
 
     /// `global_load_*`, `global_store_*` and `global_atomic_*` on title
@@ -6147,6 +6194,13 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         if matches!(kind, Some(u) if u.kind == ResourceType::Srv) {
+            // (`VICTORY_HEAP_TABLE_BUFFERS=1`) Scalar read of a table buffer SRV by title address.
+            if let Some(xs) = self.table_buffer_load(&src, None, addr, count, None)? {
+                for (k, x) in xs.into_iter().enumerate() {
+                    self.write(inst, Reg::S(code + k as u8), x, None);
+                }
+                return Ok(());
+            }
             let h = self.handle(site, src, false, (11, 0))?;
             for k in 0..count {
                 let off = self.s.m.i32(4 * k);
@@ -6531,7 +6585,7 @@ impl<'a> Lower<'a> {
         props: (u32, u32),
     ) -> Result<V, Why> {
         if !sampler {
-            self.table_cbv_kept(src);
+            self.table_view_kept(src);
         }
         match src {
             Source::Loaded { load, first } => {

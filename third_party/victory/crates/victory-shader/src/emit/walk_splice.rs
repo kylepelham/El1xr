@@ -30,6 +30,15 @@
 //!   ([`ShadowBinding::any`]).
 //!
 //! Hand-found programs keep their table rows; walks that are refused keep the title's walk.
+//!
+//! `VICTORY_NATIVE_VBUFFER=1` (with `VICTORY_NATIVE_BVH=1`) splices the same way the walks of the
+//! programs the shadow derivation leaves alone (the VBuffer and GI traces: screen probes,
+//! primary, irradiance cache, alpha), with two more results the arm can give: the walk's
+//! exhaustion flag (set to -1 when the iteration budget runs out, read after the walk only
+//! against -1: [`Out::Always`] 0) and the nearest non-opaque candidate's distance (only lowered in
+//! the loop as `cndmask r, r, min(r, t)`: kept, as the arm reports opaque hits only). Walks whose
+//! hit is read back from console memory after the walk (instance, geometry, primitive: the near
+//! walks) are still refused, so only walks that report a hit and its distance are spliced.
 
 use super::glass_patch::{ONE, ZERO};
 use super::shadow_patch::{self, Out, ShadowBinding, Walk};
@@ -44,6 +53,15 @@ pub fn native_shadow_auto() -> bool {
     *ON.get_or_init(|| {
         std::env::var_os("VICTORY_NATIVE_SHADOW_AUTO").is_some_and(|v| v == "1")
             && super::shadow_splice::native_shadow()
+    })
+}
+
+/// Whether the VBuffer and GI traces' walks are spliced too (see the module notes).
+pub fn native_vbuffer() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = |name: &str| std::env::var_os(name).is_some_and(|v| v == "1");
+        on("VICTORY_NATIVE_VBUFFER") && on("VICTORY_NATIVE_BVH")
     })
 }
 
@@ -126,6 +144,11 @@ fn within<'a, 'p>(code: &'a Ordered<'p>, lo: usize, hi: usize) -> impl Iterator<
 
 /// Every walk of `native`'s program, derived or refused.
 pub(super) fn derive(native: &NativeProgram) -> Vec<Result<Derived, (usize, Refused)>> {
+    derive_with(native, false)
+}
+
+/// [`derive`], with the VBuffer results when `vbuffer` (see the module notes).
+pub(super) fn derive_with(native: &NativeProgram, vbuffer: bool) -> Vec<Result<Derived, (usize, Refused)>> {
     let found = walk_find::walks(&native.code);
     if found.is_empty() {
         return Vec::new();
@@ -144,7 +167,7 @@ pub(super) fn derive(native: &NativeProgram) -> Vec<Result<Derived, (usize, Refu
             let (Some(p), Some(code)) = (program.as_ref(), code.as_ref()) else {
                 return Err((skip, Refused::Program));
             };
-            derive_one(&insts, p, code, &all, idx, f).map_err(|r| (skip, r))
+            derive_one(&insts, p, code, &all, idx, f, vbuffer).map_err(|r| (skip, r))
         })
         .collect()
 }
@@ -156,6 +179,7 @@ fn derive_one(
     all: &[Found],
     self_idx: usize,
     f: Found,
+    vbuffer: bool,
 ) -> Result<Derived, Refused> {
     let resume = resume(insts, &f)?;
     let written: std::collections::BTreeSet<Reg> =
@@ -176,6 +200,8 @@ fn derive_one(
             Reg::V(r) if is_leaf(p, code, resume, r) => outs.push(Out::Hit(r, ONE)),
             Reg::V(r) if is_count(p, code, &f, resume, r) => outs.push(Out::Always(r, ZERO)),
             Reg::V(r) if is_spurious_in_other_walk(p, code, all, self_idx, resume, r) => {}
+            Reg::V(r) if vbuffer && is_exhausted(p, code, &f, resume, r) => outs.push(Out::Always(r, ZERO)),
+            Reg::V(r) if vbuffer && is_candidate(code, &f, r) => {}
             Reg::V(r) => return Err(Refused::Output(r)),
             Reg::S(c) if EXEC.contains(&c) => {}
             Reg::S(c) => return Err(Refused::Scalar(c)),
@@ -380,6 +406,54 @@ fn is_count(p: &ir::Program, code: &Ordered<'_>, f: &Found, at: usize, r: u8) ->
     })
 }
 
+/// Whether `r` is the walk's exhaustion flag: the loop sets it with `v_cndmask_b32 r, 0, -1, _`
+/// (the iteration budget ran out), the code after the walk only compares it with -1.
+fn is_exhausted(p: &ir::Program, code: &Ordered<'_>, f: &Found, at: usize, r: u8) -> bool {
+    const MINUS_ONE: u8 = 0xc1;
+    let set = within(code, f.head, f.end).any(|i| {
+        i.name() == "v_cndmask_b32"
+            && i.writes.iter().any(|w| w.0 == Reg::V(r))
+            && matches!(&i.fields, Fields::Valu(v) if v.src.first() == Some(&Operand::Const(128)) && v.src.get(1) == Some(&Operand::Const(MINUS_ONE)))
+    });
+    let Some(reads) = reads_after(p, code, at, r) else {
+        return false;
+    };
+    set && reads.iter().all(|i| {
+        let n = i.name();
+        n.starts_with("v_cmp")
+            && (n.ends_with("_eq_u32") || n.ends_with("_ne_u32"))
+            && other_source(i, r) == Some(Operand::Const(MINUS_ONE))
+    })
+}
+
+/// Whether `r` is the nearest non-opaque candidate's distance: every write of it in the loop is
+/// `v_cndmask_b32 r, r, x, _` with `x` made in the loop by `v_min_f32 x, r, _` (either order).
+/// The arm reports opaque hits only, so it leaves `r` as the walk's set-up made it.
+fn is_candidate(code: &Ordered<'_>, f: &Found, r: u8) -> bool {
+    if r == f.extent {
+        return false;
+    }
+    let loop_code = || within(code, f.head, f.end);
+    let mut writes = loop_code().filter(|i| i.writes.iter().any(|w| w.0 == Reg::V(r))).peekable();
+    if writes.peek().is_none() {
+        return false;
+    }
+    writes.all(|i| {
+        let Fields::Valu(v) = &i.fields else {
+            return false;
+        };
+        let (Some(a), Some(&Operand::Vector { reg: x, .. })) = (v.src.first(), v.src.get(1)) else {
+            return false;
+        };
+        i.name() == "v_cndmask_b32"
+            && is_v(a, r)
+            && loop_code().any(|m| {
+                m.name() == "v_min_f32"
+                    && m.writes.iter().any(|w| w.0 == Reg::V(x))
+                    && other_source(m, r).is_some()
+            })
+    })
+}
 
 /// Whether every upward-exposed read of VGPR `r` reachable from `at` lies inside another 64-bit
 /// walk in `all` where `r` is purely a loop-internal scratch register (not a ray input of that
@@ -768,13 +842,55 @@ pub(super) fn rewrite(native: &mut NativeProgram) -> bool {
     true
 }
 
-/// For the host: how a program the automatic splice changes is bound (with
-/// `VICTORY_NATIVE_SHADOW_AUTO=1`), from its container; `None` for any other program.
-pub fn shadow_auto_binding(container: &[u8]) -> Option<ShadowBinding> {
-    if !native_shadow_auto() {
-        return None;
+/// The walks the VBuffer splice takes in `native` (see the module notes): only in a compute
+/// program that is not the glass trace, has no shadow table row, and has no walk the shadow
+/// derivation takes (so programs the shadow switches splice stay theirs).
+fn vbuffer_derived(digest: &[u8; 16], native: &NativeProgram) -> Vec<Derived> {
+    if native.stage != HwStage::Cs
+        || *digest == super::glass_patch::CONTAINER
+        || shadow_patch::known(digest, native).is_some()
+        || !derived(native).is_empty()
+    {
+        return Vec::new();
     }
-    binding_of(container)
+    derive_with(native, true).into_iter().flatten().collect()
+}
+
+/// Splices every walk the VBuffer splice takes in `native`; returns whether it changed the
+/// program.
+pub(super) fn rewrite_vbuffer(digest: &[u8; 16], native: &mut NativeProgram) -> bool {
+    let walks = vbuffer_derived(digest, native);
+    if walks.is_empty() {
+        return false;
+    }
+    let walks: Vec<Walk<'_>> = walks.iter().map(Derived::walk).collect();
+    shadow_patch::apply_walks(&walks, native);
+    true
+}
+
+/// For the host: how a program the automatic splice changes is bound (with
+/// `VICTORY_NATIVE_SHADOW_AUTO=1` or `VICTORY_NATIVE_VBUFFER=1`), from its container; `None`
+/// for any other program.
+pub fn shadow_auto_binding(container: &[u8]) -> Option<ShadowBinding> {
+    let shadow = native_shadow_auto().then(|| binding_of(container)).flatten();
+    shadow.or_else(|| native_vbuffer().then(|| vbuffer_binding_of(container)).flatten())
+}
+
+/// The binding of a program the VBuffer splice changes ([`vbuffer_derived`]).
+fn vbuffer_binding_of(container: &[u8]) -> Option<ShadowBinding> {
+    let c = crate::dxbc::Container::parse(container).ok()?;
+    let part = super::program_part(&c)?;
+    let native = crate::native_programs(part.data)
+        .ok()?
+        .into_iter()
+        .find(|p| p.stage == HwStage::Cs)?;
+    let walks = vbuffer_derived(&c.digest, &native);
+    (!walks.is_empty()).then(|| ShadowBinding {
+        hash: "vbuffer",
+        registers: [None, None],
+        per_wave: walks.iter().all(|w| w.choose.is_some()),
+        any: true,
+    })
 }
 
 fn binding_of(container: &[u8]) -> Option<ShadowBinding> {

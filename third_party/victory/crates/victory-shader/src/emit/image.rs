@@ -2,7 +2,7 @@
 
 use super::{
     Attr, Bin, Cast, Fields, Inst, Lower, Operand, Reg, ResourceType, Source, V, Val, Why, flags,
-    nan_scrub, packed_resinfo, pred, resinfo_sizes,
+    nan_scrub, packed_resinfo, pred, resinfo_sizes, scrub_keep_int,
 };
 
 impl Lower<'_> {
@@ -275,10 +275,11 @@ impl Lower<'_> {
             }
             let hold = crate::emit::store_hold::here()
                 .filter(|_| self.x.native.stage == crate::native::HwStage::Cs);
+            let keep_int = !*d16 && scrub_keep_int();
             let vals: Vec<V> = vals
                 .into_iter()
                 .map(|v| {
-                    if hold.is_some() {
+                    if hold.is_some() || (keep_int && self.s.m.is_integer_bits(v)) {
                         v
                     } else if nan_scrub() {
                         self.scrub_nan(v)

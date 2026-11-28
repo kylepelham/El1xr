@@ -449,8 +449,10 @@ pub(crate) enum C {
     /// Textures written in a bake's list (results), and results written over from elsewhere.
     Results,
     Replaced,
+    /// Results the title released (their resource may be a new texture next).
+    Released,
 }
-const N: usize = 13;
+const N: usize = 14;
 const NAMES: [&str; N] = [
     "bakes",
     "checked",
@@ -465,6 +467,7 @@ const NAMES: [&str; N] = [
     "dropped",
     "results",
     "replaced",
+    "released",
 ];
 static COUNTS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 static FRAME: AtomicU64 = AtomicU64::new(0);
@@ -730,6 +733,15 @@ enum Wrote {
 }
 
 impl Book {
+    /// The title released `resource`: it is no bake's result any more (the title makes its
+    /// next texture at the same address, which uploaded its own title memory and was told as
+    /// `replaced by=title_upload`: 173 of 200 such lines in batch 5, the next frame's
+    /// `bake watch: the host wrote a texture (first time)` on the same resource, often another
+    /// size). True if it was one.
+    fn forget(&mut self, resource: usize) -> bool {
+        self.results.remove(&resource).is_some()
+    }
+
     /// `resource` is written at `frame` by `kind` (an index of [`KINDS`]), in `list` (0: not a
     /// list's copy).
     fn write(&mut self, list: usize, resource: usize, kind: usize, frame: u64) -> Wrote {
@@ -803,6 +815,24 @@ pub(crate) fn written(list: usize, resource: usize, kind: &str, by: usize) {
         }
         Wrote::Nothing => {}
     }
+}
+
+/// The title released `resource` (`crate::texture::forget`).
+pub(crate) fn forget(resource: usize) {
+    if !result_set()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&resource)
+    {
+        return;
+    }
+    if book().forget(resource) {
+        add(C::Released, 1);
+    }
+    result_set()
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&resource);
 }
 
 /// A non-bake draw renders into `targets`: any that is a bake result is written over.
@@ -1054,13 +1084,35 @@ mod tests {
     }
 
     #[test]
+    fn a_released_result_is_not_replaced_by_the_next_texture_at_its_address() {
+        let mut b = Book::default();
+        let (list, tex) = (0x10, 0x900);
+        b.lists.insert(
+            list,
+            Baked {
+                id: 9,
+                frame: 565,
+                prog: "280967ad158cee0b",
+                told: 0,
+            },
+        );
+        assert_eq!(b.write(list, tex, 0, 565), Wrote::Result);
+        assert!(b.forget(tex), "it was a result");
+        assert!(!b.forget(tex), "once");
+        // the new texture the title makes at the same resource uploads its title memory
+        assert_eq!(b.write(0, tex, 2, 709), Wrote::Nothing);
+        // and a texture never baked is no result to forget
+        assert!(!b.forget(0x901));
+    }
+
+    #[test]
     fn the_frame_line_names_every_count() {
         let mut c = [0u64; N];
         c[C::Bakes as usize] = 3;
         c[C::Black as usize] = 1;
         assert_eq!(
             line(&c),
-            "bakes=3 checked=0 unchecked=0 black=1 dark=0 uniform=0 inputs_bad=0 inputs_black=0 inputs_held=0 unread=0 dropped=0 results=0 replaced=0"
+            "bakes=3 checked=0 unchecked=0 black=1 dark=0 uniform=0 inputs_bad=0 inputs_black=0 inputs_held=0 unread=0 dropped=0 results=0 replaced=0 released=0"
         );
     }
 }

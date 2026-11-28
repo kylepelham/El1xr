@@ -695,6 +695,16 @@ impl Lower<'_> {
                 }
                 let (a, bb) = (s(self, 0)?, s(self, 1)?);
                 let r = self.s.m.select(c, cond, bb, a);
+                if let Some(scale) = crate::emit::miss_sky::probe_sky_weight_at(inst.machine.offset) {
+                    let scaled = if scale == 0.0 {
+                        self.s.m.f32(0)
+                    } else {
+                        let f = self.as_float(r);
+                        let k = self.s.m.f32(scale.to_bits());
+                        self.s.m.bin(c, Bin::Mul, f, k)
+                    };
+                    return float(self, scaled);
+                }
                 int(self, r)
             }
             "v_add_nc_u32" | "v_sub_nc_u32" | "v_subrev_nc_u32" | "v_add3_u32" | "v_add_co_u32"

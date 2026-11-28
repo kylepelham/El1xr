@@ -164,6 +164,7 @@ fn run() {
         let began = std::time::Instant::now();
         let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             shader.translated();
+            shader.release_dxil_ahead();
         }))
         .is_ok();
         if !ok {
