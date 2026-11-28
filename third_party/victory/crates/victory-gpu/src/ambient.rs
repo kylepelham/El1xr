@@ -464,11 +464,28 @@ void keep(uint3 at : SV_DispatchThreadID) {
     }
     cells[at.y * CX + at.x] = float4(sum / 25.0, 1.0);
 }
+#ifdef TILED
+groupshared float3 g_mean[64];
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void mean(uint gi : SV_GroupIndex) {
+    float3 part = 0;
+    for (uint i = gi; i < CELLS; i += 64) part += cells[i].rgb;
+    g_mean[gi] = part;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint s = 32; s > 0; s >>= 1) {
+        if (gi < s) g_mean[gi] += g_mean[gi + s];
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (gi != 0) return;
+    float3 sum = g_mean[0];
+#else
 [RootSignature(RS)]
 [numthreads(1, 1, 1)]
 void mean() {
     float3 sum = 0;
     for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
+#endif
     float4 was = cells[CELLS];
     float3 now = sum / CELLS;
     float was_l = dot(was.rgb, LUMA);
@@ -489,6 +506,56 @@ void place(uint3 at : SV_DispatchThreadID) {
 #endif
 
 #ifdef GATHER
+#ifdef TILED
+// ToLIManl/VIctory-Hydra a7bfab0: each group of 16x8 points reads the cells
+// 128 at a time into group memory (CELLS = 18 * 128 exactly).
+groupshared float4 g_pos[128];
+groupshared float4 g_col[128];
+[RootSignature(RS)]
+[numthreads(16, 8, 1)]
+void gather(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+    bool valid = at.x < PX && at.y < PY;
+    float2 size = float2(width, height);
+    float3 p = valid ? seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size) : float3(0.0, 0.0, 1.0);
+    float r2 = 0.25 + 0.0025 * p.z * p.z;
+    float r2_q = 0.25 * r2;
+    float whole = 0;
+    float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
+    for (uint base = 0; base < CELLS; base += 128) {
+        g_pos[gi] = cells[CELLS + 1 + base + gi];
+        g_col[gi] = cells[base + gi];
+        GroupMemoryBarrierWithGroupSync();
+        if (valid) {
+            // Not Hydra's `[unroll(8)]`: compiled by fxc that gives other sums (the light
+            // off by up to 10% on WARP, `ambient_tiled_tests`).
+            [loop]
+            for (uint j = 0; j < 128; j++) {
+                float4 c = g_pos[j];
+                float3 L = g_col[j].rgb;
+                float3 d = c.xyz - p;
+                float dd = dot(d, d);
+                float w = c.w / (dd + r2);
+                float3 wdir = d * (w * rsqrt(dd + r2_q));
+                whole += w;
+                toward += wdir;
+                light += w * L;
+                red += L.r * wdir;
+                green += L.g * wdir;
+                blue += L.b * wdir;
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (!valid) return;
+    float inv_whole = 1.0 / max(whole, 1e-6);
+    light *= inv_whole;
+    toward *= inv_whole;
+    uint at0 = (at.y * PX + at.x) * 3;
+    points[at0] = float4(red * inv_whole - light.r * toward, light.r);
+    points[at0 + 1] = float4(green * inv_whole - light.g * toward, light.g);
+    points[at0 + 2] = float4(blue * inv_whole - light.b * toward, light.b);
+}
+#else
 [RootSignature(RS)]
 [numthreads(8, 2, 1)]
 void gather(uint3 at : SV_DispatchThreadID) {
@@ -519,6 +586,7 @@ void gather(uint3 at : SV_DispatchThreadID) {
     points[at0 + 1] = float4(green / whole - light.g * toward, light.g);
     points[at0 + 2] = float4(blue / whole - light.b * toward, light.b);
 }
+#endif
 #endif
 
 #ifdef AIR
@@ -903,13 +971,27 @@ fn violet() -> bool {
     *SET.get_or_init(|| std::env::var("VICTORY_AMBIENT_VIOLET").is_ok_and(|v| v.trim() == "1"))
 }
 
+/// `VICTORY_AMBIENT_TILED=1` (ToLIManl/VIctory-Hydra `a7bfab0`): the slow mean is summed by 64
+/// threads and the gather reads the cells through group memory, 128 at a time, in groups of
+/// 16x8 points; the same sums in another order. Read at start.
+fn tiled() -> bool {
+    static SET: OnceLock<bool> = OnceLock::new();
+    *SET.get_or_init(|| std::env::var("VICTORY_AMBIENT_TILED").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The groups of the gather over the `PX` x `PY` points: 8x2 points a group, or 16x8 tiled.
+fn gather_groups(tiled: bool) -> (u32, u32) {
+    if tiled { (160u32.div_ceil(16), 90u32.div_ceil(8)) } else { (20, 45) }
+}
+
 /// The defines every pass is made with: the violet drop's, the green and
 /// cyan scrub's (`crate::ambient_sky::chroma`) and the leftover's
 /// ([`leftover`]), all read at start.
 fn defines() -> String {
     let violet = if violet() { "#define VIOLET\n" } else { "" };
     let chroma = if crate::ambient_sky::chroma() { "#define CHROMA\n" } else { "" };
-    format!("{violet}{chroma}{}", leftover_define(leftover()))
+    let tiled = if tiled() { "#define TILED\n" } else { "" };
+    format!("{violet}{chroma}{tiled}{}", leftover_define(leftover()))
 }
 
 /// A pass made only once a live switch first asks for it
@@ -1177,6 +1259,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+        let gather = gather_groups(tiled());
         let run = |pso: &ID3D12PipelineState, x, y, z| {
             l.SetPipelineState(pso);
             l.Dispatch(x, y, z);
@@ -1198,7 +1281,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             Role::Resolve => {
                 if constant == 0.0 {
                     run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, 20, 45, 1);
+                    run(&pass.gather, gather.0, gather.1, 1);
                     GATHERED.store(true, Ordering::Relaxed);
                 }
                 let raise = if crate::ambient_sky::once() { raise_once(pass) } else { None };
@@ -1208,7 +1291,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 // The points afresh, from this frame's depth: the diffuse
                 // stand-in makes them later in the frame.
                 run(&pass.place, 8, 9, 1);
-                run(&pass.gather, 20, 45, 1);
+                run(&pass.gather, gather.0, gather.1, 1);
                 GATHERED.store(true, Ordering::Relaxed);
                 if let Some(reflect) = reflect {
                     run(reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
@@ -1557,3 +1640,7 @@ mod tests {
         make(&host.device, |bytes| host.uav_buffer(bytes)).expect("the passes");
     }
 }
+
+#[cfg(test)]
+#[path = "ambient_tiled_tests.rs"]
+mod tiled_tests;
