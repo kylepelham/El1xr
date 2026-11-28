@@ -101,6 +101,8 @@ mod descriptor_tests;
 #[cfg(all(test, windows))]
 mod typed_address_tests;
 #[cfg(all(test, windows))]
+mod uav_address_tests;
+#[cfg(all(test, windows))]
 mod diff_tests;
 #[cfg(all(test, windows))]
 mod envbrdf_tests;
@@ -167,7 +169,7 @@ pub use lower::with_uniform_strict;
 pub use rect::rect_list_gs;
 pub use glass_splice::{GLASS_TRACE, Marker, native_glass};
 pub use shadow_splice::native_shadow;
-pub use vbuffer_near::native_vbuffer_near;
+pub use vbuffer_near::{native_vbuffer_near, native_vbuffer_near_level};
 pub use walk_splice::{native_shadow_auto, native_vbuffer, shadow_auto_binding};
 pub use shadow_patch::{ShadowBinding, shadow_binding};
 pub use miss_sky::miss_sky_key;
@@ -187,6 +189,7 @@ pub use lower::thread_limit::on as dispatchx_mask;
 pub use lower::heap_address::on as heap_view_address;
 pub use lower::buffer_address::on as heap_buffer_address;
 pub use lower::buffer_address::table_buffers as heap_table_buffers;
+pub use lower::uav_address::on_uav as heap_uav_buffers;
 pub use lower::typed_address::{code as heap_typed_buffer_code, on_typed as heap_typed_buffers, STRIDE_MASK as HEAP_TYPED_STRIDE_MASK};
 pub use lower::mask_elsewhere::on as mask_elsewhere;
 pub use lower::halves::{HalfViewsOff, half_views_off};
@@ -403,7 +406,8 @@ pub struct HostShader {
     /// descriptor picked at run time keeps the float path (its slot, and so
     /// its format, is known only then).
     pub half_views: Vec<(u8, u32)>,
-    /// (`VICTORY_HEAP_TABLE_BUFFERS=1`) Table SRV `UsedResource` entries
+    /// (`VICTORY_HEAP_TABLE_BUFFERS=1`, `VICTORY_HEAP_TYPED_BUFFERS=1`,
+    /// `VICTORY_HEAP_UAV_BUFFERS=1`: UAVs too) Table SRV `UsedResource` entries
     /// `(root_slot, table_offset_dwords)` whose every read was lowered by title address
     /// (never read through a host descriptor): `TablePlan` drops them.
     pub table_address_srvs: Vec<(u8, u32)>,

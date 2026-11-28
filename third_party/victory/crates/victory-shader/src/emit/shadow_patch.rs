@@ -97,6 +97,9 @@ pub(super) enum Out {
     /// The title's straight code `from..to` (no branch), copied and run on the walk's lanes
     /// without a hit (what the title's miss path sets).
     Misses { from: usize, to: usize },
+    /// `sN` = the walk's lanes (the exec mask the merge restores, saved by title code the arm
+    /// skips).
+    SaveExec(u8),
 }
 
 /// One walk of a shadow trace.
@@ -537,6 +540,7 @@ pub(super) fn arm(w: &mut Vec<u32>, walk: &Walk<'_>, own: u8, structure: u8, cod
                 w.extend(cndmask(r, v(r), v(ray), TTMP0));
             }
             Out::Copy { from, to } => copy(w, from, to),
+            Out::SaveExec(s) => w.push(s_mov(u32::from(s), EXEC_LO)),
             Out::Misses { from, to } => {
                 w.push(s_mov(TTMP0 + 1, EXEC_LO));
                 w.push(sop2(S_ANDN2, EXEC_LO, EXEC_LO, TTMP0));

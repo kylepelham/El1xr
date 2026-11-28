@@ -846,37 +846,51 @@ pub(super) fn rewrite(native: &mut NativeProgram) -> bool {
 /// program that is not the glass trace, has no shadow table row, and has no walk the shadow
 /// derivation takes (so programs the shadow switches splice stay theirs).
 fn vbuffer_derived(digest: &[u8; 16], native: &NativeProgram) -> Vec<Derived> {
-    if native.stage != HwStage::Cs
-        || *digest == super::glass_patch::CONTAINER
-        || shadow_patch::known(digest, native).is_some()
-        || !derived(native).is_empty()
-    {
+    if !vbuffer_program(digest, native) {
         return Vec::new();
     }
     derive_with(native, true).into_iter().flatten().collect()
 }
 
+/// A program the VBuffer splices may change: a compute program that is not the glass trace,
+/// has no shadow table row and no walk the shadow derivation takes.
+fn vbuffer_program(digest: &[u8; 16], native: &NativeProgram) -> bool {
+    native.stage == HwStage::Cs
+        && *digest != super::glass_patch::CONTAINER
+        && shadow_patch::known(digest, native).is_none()
+        && derived(native).is_empty()
+}
+
+#[path = "near_derive.rs"]
+mod near;
+
 /// The VBuffer splices' walks in `native`: the far walks ([`vbuffer_derived`], with
 /// `VICTORY_NATIVE_VBUFFER`) and the near walks of a [`super::vbuffer_near`] row (with
 /// `VICTORY_NATIVE_VBUFFER_NEAR`), all from the program as the title made it.
-fn vbuffer_walks(digest: &[u8; 16], native: &NativeProgram, far: bool, near: bool) -> (Vec<Derived>, &'static [Walk<'static>]) {
-    let derived = if far { vbuffer_derived(digest, native) } else { Vec::new() };
-    let rows = if near && native.stage == HwStage::Cs {
+/// `near`: 0 none, 1 the rows' walks, 2 every near walk of the record's shape
+/// ([`near::near_derived`], in the programs [`vbuffer_derived`] would take).
+fn vbuffer_walks(digest: &[u8; 16], native: &NativeProgram, far: bool, near: u8) -> (Vec<Derived>, &'static [Walk<'static>]) {
+    let mut derived = if far { vbuffer_derived(digest, native) } else { Vec::new() };
+    let rows = if near == 1 && native.stage == HwStage::Cs {
         super::vbuffer_near::row(digest, native).map_or(&[][..], |r| r.walks)
     } else {
         &[]
     };
+    if near == 2 && vbuffer_program(digest, native) {
+        let near = near::near_derived(native);
+        derived.extend(near.into_iter().filter(|n| !derived.iter().any(|d| d.found.skip == n.found.skip)).collect::<Vec<_>>());
+    }
     (derived, rows)
 }
 
 /// Splices every walk the VBuffer splices take in `native` ([`vbuffer_walks`]); returns whether
 /// it changed the program.
 pub(super) fn rewrite_vbuffer(digest: &[u8; 16], native: &mut NativeProgram) -> bool {
-    rewrite_vbuffer_with(digest, native, native_vbuffer(), super::vbuffer_near::native_vbuffer_near())
+    rewrite_vbuffer_with(digest, native, native_vbuffer(), super::vbuffer_near::native_vbuffer_near_level())
 }
 
 /// [`rewrite_vbuffer`] with the far and near splices as given.
-fn rewrite_vbuffer_with(digest: &[u8; 16], native: &mut NativeProgram, far: bool, near: bool) -> bool {
+fn rewrite_vbuffer_with(digest: &[u8; 16], native: &mut NativeProgram, far: bool, near: u8) -> bool {
     let (derived, rows) = vbuffer_walks(digest, native, far, near);
     if derived.is_empty() && rows.is_empty() {
         return false;
@@ -891,12 +905,12 @@ fn rewrite_vbuffer_with(digest: &[u8; 16], native: &mut NativeProgram, far: bool
 /// for any other program.
 pub fn shadow_auto_binding(container: &[u8]) -> Option<ShadowBinding> {
     let shadow = native_shadow_auto().then(|| binding_of(container)).flatten();
-    let near = super::vbuffer_near::native_vbuffer_near();
-    shadow.or_else(|| (native_vbuffer() || near).then(|| vbuffer_binding_of(container, native_vbuffer(), near)).flatten())
+    let near = super::vbuffer_near::native_vbuffer_near_level();
+    shadow.or_else(|| (native_vbuffer() || near > 0).then(|| vbuffer_binding_of(container, native_vbuffer(), near)).flatten())
 }
 
 /// The binding of a program the VBuffer splice changes ([`vbuffer_derived`]).
-fn vbuffer_binding_of(container: &[u8], far: bool, near: bool) -> Option<ShadowBinding> {
+fn vbuffer_binding_of(container: &[u8], far: bool, near: u8) -> Option<ShadowBinding> {
     let c = crate::dxbc::Container::parse(container).ok()?;
     let part = super::program_part(&c)?;
     let native = crate::native_programs(part.data)
@@ -906,7 +920,11 @@ fn vbuffer_binding_of(container: &[u8], far: bool, near: bool) -> Option<ShadowB
     let (derived, rows) = vbuffer_walks(&c.digest, &native, far, near);
     let choices: Vec<bool> = derived.iter().map(|w| w.choose.is_some()).chain(rows.iter().map(|w| w.choose.is_some())).collect();
     (!choices.is_empty()).then(|| ShadowBinding {
-        hash: if rows.is_empty() { "vbuffer" } else { "vbuffer_near" },
+        hash: if !rows.is_empty() || derived.iter().any(|d| d.outs.iter().any(|o| matches!(o, Out::Misses { .. }))) {
+            "vbuffer_near"
+        } else {
+            "vbuffer"
+        },
         registers: [None, None],
         per_wave: choices.iter().all(|&c| c),
         any: true,
