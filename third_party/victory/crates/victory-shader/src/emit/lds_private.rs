@@ -20,6 +20,14 @@ thread_local! {
     pub(super) static TEST_ON: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// `VICTORY_LDS_PRIVATE_WHY=1` (diagnostic, no change to any translation): each console wave64
+/// compute program with LDS in a group over 32, lowered for a 32-lane host, prints
+/// `LDS-PRIVATE-WHY group=<n> [<reason>]` ([`why_not_private`]).
+pub(super) fn why() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LDS_PRIVATE_WHY").is_some_and(|v| v == "1"))
+}
+
 /// `VICTORY_LDS_PRIVATE=1`: a console wave64 compute program whose LDS is proven lane-private
 /// within each console wave runs in host waves of 32 with no LDS barriers.
 pub(super) fn on() -> bool {
@@ -475,11 +483,21 @@ fn ds_access_layout(name: &str, offset0: u8, offset1: u8) -> Option<Vec<(u32, u3
 /// lane-private within each 64-lane console wave (no two lanes of the same
 /// console wave can touch the same 32-bit LDS dword).
 pub(super) fn is_lane_private(p: &Program, st: &Structured, native: &NativeProgram) -> bool {
+    why_not_private(p, st, native).is_ok()
+}
+
+/// [`is_lane_private`], or the first reason it is not proven
+/// (`VICTORY_LDS_PRIVATE_WHY=1` prints it).
+pub(super) fn why_not_private(
+    p: &Program,
+    st: &Structured,
+    native: &NativeProgram,
+) -> Result<(), String> {
     let StageIo::Cs(cs) = &native.io else {
-        return false;
+        return Err("not compute".into());
     };
     if !native.wave64 {
-        return false;
+        return Err("not wave64".into());
     }
     let [tx, ty, tz] = cs.threads;
 
@@ -491,7 +509,7 @@ pub(super) fn is_lane_private(p: &Program, st: &Structured, native: &NativeProgr
                 inst.fields,
                 Fields::Buffer { lds: true, .. } | Fields::Flat { lds: true, .. }
             ) {
-                return false;
+                return Err("LDS loaded straight from memory".into());
             }
             let name = inst.name();
             if let Fields::Ds { addr, offset0, offset1, gds, .. } = &inst.fields {
@@ -499,25 +517,25 @@ pub(super) fn is_lane_private(p: &Program, st: &Structured, native: &NativeProgr
                     continue;
                 }
                 if *gds {
-                    return false;
+                    return Err("GDS".into());
                 }
                 let Some(pairs) = ds_access_layout(name, *offset0, *offset1) else {
-                    return false;
+                    return Err(format!("LDS op {name}"));
                 };
                 let Some(Operand::Vector { reg, .. }) = *addr else {
-                    return false;
+                    return Err("LDS address not in a VGPR".into());
                 };
                 let Some(v) = inst.read(Reg::V(reg)) else {
-                    return false;
+                    return Err("LDS address not in a VGPR".into());
                 };
                 accesses.push((v, pairs));
             } else if name.starts_with("ds_") {
-                return false;
+                return Err(format!("LDS op {name}"));
             }
         }
     }
     if accesses.is_empty() {
-        return false;
+        return Err("no LDS access".into());
     }
 
     // 2. Seed program inputs: unknown inputs start at Top; thread IDs give console lane6.
@@ -528,7 +546,7 @@ pub(super) fn is_lane_private(p: &Program, st: &Structured, native: &NativeProgr
     let tid_vgprs = cs.thread_id_vgprs();
     if tx.is_multiple_of(64) || (ty == 1 && tz == 1) {
         if tid_vgprs < 1 {
-            return false;
+            return Err("no thread id".into());
         }
         for &(reg, v) in &p.inputs {
             if reg == Reg::V(0) {
@@ -537,7 +555,7 @@ pub(super) fn is_lane_private(p: &Program, st: &Structured, native: &NativeProgr
         }
     } else if tx.saturating_mul(ty).is_multiple_of(64) || tz == 1 {
         if tid_vgprs < 2 {
-            return false;
+            return Err("no thread id y".into());
         }
         for &(reg, v) in &p.inputs {
             match reg {
@@ -551,7 +569,7 @@ pub(super) fn is_lane_private(p: &Program, st: &Structured, native: &NativeProgr
             }
         }
     } else {
-        return false;
+        return Err(format!("group {tx}x{ty}x{tz}"));
     }
 
     let op_val = |inst: &Inst, op: &Operand, state: &HashMap<Value, LdsAddr>| -> LdsAddr {
@@ -735,7 +753,7 @@ pub(super) fn is_lane_private(p: &Program, st: &Structured, native: &NativeProgr
         }
     }
     if !converged {
-        return false;
+        return Err("no fixed point".into());
     }
 
     // 4. Verify all DS accesses share one `(sh, odd)` (`2 <= sh <= 10`) and their
@@ -744,15 +762,26 @@ pub(super) fn is_lane_private(p: &Program, st: &Structured, native: &NativeProgr
     let mut global_arc: Option<(u32, u32)> = None;
     for (addr_val, pairs) in accesses {
         let Some(LdsAddr::Lane { sh, odd, base, span }) = state.get(&addr_val).copied() else {
-            return false;
+            return Err(match state.get(&addr_val) {
+                Some(LdsAddr::Const(_)) => "address the same in every lane".into(),
+                Some(LdsAddr::ZeroLow(_)) | Some(LdsAddr::Bounded(_)) => {
+                    "address bounded, not by lane".into()
+                }
+                Some(LdsAddr::Top) => "address not followed".into(),
+                Some(LdsAddr::TidX | LdsAddr::TidY | LdsAddr::ScaledTidY) => {
+                    "address from one thread-id axis".into()
+                }
+                Some(LdsAddr::Bot) | None => "address not reached".into(),
+                Some(LdsAddr::Lane { .. }) => unreachable!(),
+            });
         };
         if !(2..=10).contains(&sh) {
-            return false;
+            return Err(format!("lane stride 2^{sh}"));
         }
         match global_key {
             None => global_key = Some((sh, odd)),
             Some(k) if k == (sh, odd) => {}
-            Some(_) => return false,
+            Some(_) => return Err("lanes with two strides".into()),
         }
         let mask = (64u32 << sh) - 1;
         let slot = 1u32 << sh;
@@ -763,7 +792,7 @@ pub(super) fn is_lane_private(p: &Program, st: &Structured, native: &NativeProgr
             let hi_dw = (end_byte.saturating_sub(1) | 3).saturating_add(1);
             let len = hi_dw - lo_dw;
             if len > slot {
-                return false;
+                return Err("an access wider than a lane's slot".into());
             }
             global_arc = Some(match global_arc {
                 None => (lo_dw, len),
@@ -774,12 +803,12 @@ pub(super) fn is_lane_private(p: &Program, st: &Structured, native: &NativeProgr
                     let len2 = len.max(d21.saturating_add(g_len));
                     let (nb, nl) = if len1 <= len2 { (g_base, len1) } else { (lo_dw, len2) };
                     if nl > slot {
-                        return false;
+                        return Err("accesses spread past a lane's slot".into());
                     }
                     (nb, nl)
                 }
             });
         }
     }
-    true
+    Ok(())
 }

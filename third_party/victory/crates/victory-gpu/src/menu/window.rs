@@ -749,6 +749,82 @@ mod tests {
         save("player_5_advanced_opened_1080.png", &mut d, 1920, 1080);
     }
 
+    /// Live resolution (`VICTORY_LIVE_RESOLUTION=1` armed, started at 2560x1440): Display after
+    /// a quality change, no restart line, the readout of what renders now. PNGs `player_6_*`.
+    #[test]
+    fn player_view_with_live_resolution_after_a_quality_change() {
+        struct Clear(&'static [&'static str]);
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                for &n in self.0 {
+                    let _ = victory_core::settings::set(n, "");
+                }
+            }
+        }
+        let _lock = super::super::model::registry_lock();
+        hook_display();
+        let _clear = Clear(&["VICTORY_MENU_PLAYER", "VICTORY_UPSCALE", "VICTORY_UPSCALE_QUALITY", "VICTORY_RESOLUTION"]);
+        victory_core::settings::set("VICTORY_MENU_PLAYER", "1").unwrap();
+        victory_core::settings::set("VICTORY_RESOLUTION", "3840x2160").unwrap();
+        victory_core::settings::set("VICTORY_UPSCALE", "dlss").unwrap();
+        let mut d = Driver::new(Box::new(super::super::player::LiveModel(Registry::default())));
+        d.tick(0, &[Key::Hotkey], 0, 0);
+        d.tick(30, &[], 0, 0);
+        assert!(d.menu.open && d.menu.player_view());
+        d.menu.selected = 2;
+        assert_eq!(d.menu.player_rows(&*d.model)[2], super::super::player::Item::Quality);
+        d.tick(60, &[Key::Right], 0, 0);
+        d.tick(90, &[], 0, 0);
+        assert_eq!(d.model.get("VICTORY_UPSCALE_QUALITY").as_deref(), Some("balanced"));
+        assert!(super::super::player::waiting(&*d.model).is_empty(), "nothing waits for a restart");
+        for (w, h, tag) in [(1920, 1080, "1080"), (2560, 1440, "1440"), (3840, 2160, "4k")] {
+            save(&format!("player_6_display_live_{tag}.png"), &mut d, w, h);
+        }
+    }
+
+    /// The plain trainer (`VICTORY_MOD_MENU_PLAYER=1`): every tab at 1080p, 1440p and 4K, the
+    /// second row selected. With `VICTORY_MENU_PNG_DIR` set, PNGs there (`trainer_*`).
+    #[test]
+    fn plain_trainer_renders_every_tab_at_1080_1440_and_4k() {
+        use crate::modmenu::model::{OPTIONS, Trainer};
+        struct Off;
+        impl Drop for Off {
+            fn drop(&mut self) {
+                let _ = victory_core::settings::set("VICTORY_MOD_MENU_PLAYER", "");
+            }
+        }
+        let _lock = super::super::model::registry_lock();
+        hook_display();
+        let _off = Off;
+        victory_core::settings::set("VICTORY_MOD_MENU_PLAYER", "1").unwrap();
+        let trainer = Trainer::new(OPTIONS, Box::leak(Box::default()));
+        let mut d = Driver::new(Box::new(super::super::trainer_view::Plain::new(Box::new(trainer))));
+        d.tick(0, &[Key::Hotkey], 0, 0);
+        d.tick(30, &[], 0, 0);
+        assert!(d.menu.open && d.menu.plain);
+        let tabs = d.menu.tabs(&*d.model);
+        assert_eq!(tabs.iter().map(|t| t.title()).collect::<Vec<_>>(), ["World", "Player", "Teleport", "Set up", "Status"]);
+        let mut first = None;
+        for (k, &tab) in tabs.iter().enumerate() {
+            d.menu.select_tab(&*d.model, tab);
+            d.menu.selected = 1;
+            for (w, h, tag) in [(1920, 1080, "1080"), (2560, 1440, "1440"), (3840, 2160, "4k")] {
+                let name = tab.title().to_ascii_lowercase().replace(' ', "_");
+                let bm = save(&format!("trainer_{}_{name}_{tag}.png", k + 1), &mut d, w, h);
+                let mid = (bm.h / 2 * bm.w + bm.w / 2) * 4 + 3;
+                assert!(bm.px[mid] > 240, "the panel is opaque");
+                if tag == "1080" {
+                    assert_eq!(*first.get_or_insert((bm.w, bm.h)), (bm.w, bm.h), "every tab the same size");
+                }
+            }
+        }
+        // Scrolled to the end of the longest tab.
+        d.menu.select_tab(&*d.model, tabs[1]);
+        d.menu.selected = d.menu.rows(&*d.model).len() - 1;
+        save("trainer_2_player_end_1080.png", &mut d, 1920, 1080);
+        assert!(d.menu.scroll > 0, "the long tab scrolls to its last row");
+    }
+
     /// Renders the filter bar (search, Changed only, Reset all confirm) and Display RT Native
     /// row at 1080p and 1440p and checks pixels land inside their bounds.
     #[test]

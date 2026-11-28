@@ -221,19 +221,35 @@ mod tests {
         assert_eq!(conv.runs.load(Ordering::Relaxed), 1);
     }
 
-    /// [`Upper`], slow enough that the threads of a test all miss.
-    struct SlowUpper(Upper);
+    /// [`Upper`], converting only once `misses` threads hold the key's
+    /// conversion: the threads of a test all miss, however late the machine
+    /// starts some of them (a sleep was not enough on a loaded machine).
+    struct SlowUpper<'a> {
+        upper: Upper,
+        cache: &'a Cache,
+        misses: usize,
+    }
 
-    impl Converter for SlowUpper {
+    impl Converter for SlowUpper<'_> {
         fn id(&self) -> &'static str {
-            self.0.id()
+            self.upper.id()
         }
         fn version(&self) -> u32 {
-            self.0.version()
+            self.upper.version()
         }
         fn convert(&self, input: &[u8]) -> Result<Vec<u8>> {
-            std::thread::sleep(std::time::Duration::from_millis(30));
-            self.0.convert(input)
+            let running = self.cache.running.as_deref().expect("a sharing cache");
+            let key = CacheKey::new(self, input);
+            let holders = || {
+                let running = running.lock().unwrap_or_else(|e| e.into_inner());
+                running.get(&key).map_or(0, Weak::strong_count)
+            };
+            // A bound only a broken test reaches: the misses then come up short.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while holders() < self.misses && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            self.upper.convert(input)
         }
     }
 
@@ -242,10 +258,14 @@ mod tests {
     fn misses_at_once(threads: usize) -> usize {
         let tmp = tempfile::tempdir().unwrap();
         let cache = Cache::open_sharing(tmp.path().join("cache"), true).unwrap();
-        let conv = SlowUpper(Upper {
-            version: 1,
-            runs: AtomicUsize::new(0),
-        });
+        let conv = SlowUpper {
+            upper: Upper {
+                version: 1,
+                runs: AtomicUsize::new(0),
+            },
+            cache: &cache,
+            misses: threads,
+        };
         let start = std::sync::Barrier::new(threads);
         std::thread::scope(|scope| {
             for _ in 0..threads {
@@ -257,7 +277,7 @@ mod tests {
                 });
             }
         });
-        conv.0.runs.load(Ordering::Relaxed)
+        conv.upper.runs.load(Ordering::Relaxed)
     }
 
     #[test]

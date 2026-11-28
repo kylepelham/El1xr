@@ -54,6 +54,7 @@ pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
     })
 }
 
+mod fault_predict;
 mod guard4k;
 
 /// (feedcard, #88) `VICTORY_GUARD_4K_JOIN`, for the flush profile's line.
@@ -76,6 +77,7 @@ mod holes;
 pub(crate) mod ask_split;
 /// (worldstream) `VICTORY_ASK_END_FAST=1`: an end with nothing standing leaves the journal's lock alone.
 mod end_fast;
+pub(crate) mod remap_split;
 /// (worldstream) `VICTORY_LOOK_SKIP=1`: a submission covered by this frame's last asking takes it again.
 pub(crate) mod look_skip;
 mod reservation;
@@ -806,6 +808,7 @@ fn port6_count(what: usize, n: u64) {
 /// Renderer port #6's line of the frame lines, per frame.
 pub(crate) fn port_guard_line(frames: f64) {
     guard4k::line(frames);
+    fault_predict::line(frames);
     if frames <= 0.0 {
         return;
     }
@@ -5628,12 +5631,43 @@ pub fn title_memory_reading() -> Reading {
 /// [`title_memory_reading`] for `[at, at + len)` only: changes of mapping
 /// elsewhere go on meanwhile.
 pub fn title_memory_reading_range(at: usize, len: usize) -> Reading {
-    Reading(
+    use std::sync::atomic::Ordering::Relaxed;
+    let asked = std::time::Instant::now();
+    let reading = Reading(
         shards(at, len)
             .into_iter()
-            .map(|s| MAPPING[s].read().unwrap_or_else(|e| e.into_inner()))
+            .map(|s| match MAPPING[s].try_read() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    READERS_WAITING[s].fetch_add(1, Relaxed);
+                    let guard = MAPPING[s].read().unwrap_or_else(|e| e.into_inner());
+                    READERS_WAITING[s].fetch_sub(1, Relaxed);
+                    guard
+                }
+            })
             .collect(),
-    )
+    );
+    READ_WAIT_US.fetch_max(asked.elapsed().as_micros() as u64, Relaxed);
+    reading
+}
+
+/// Reads in place waiting for each shard of [`MAPPING`] (`VICTORY_REMAP_LOCK_RUNS` yields to them
+/// between runs).
+static READERS_WAITING: [std::sync::atomic::AtomicU32; SHARDS] = [const { std::sync::atomic::AtomicU32::new(0) }; SHARDS];
+
+/// Whether a read in place waits for a shard of `[at, at + len)`.
+pub fn title_memory_readers_waiting(at: usize, len: usize) -> bool {
+    shards(at, len).into_iter().any(|s| READERS_WAITING[s].load(std::sync::atomic::Ordering::Relaxed) != 0)
+}
+
+/// The longest wait of a read in place for the remapping lock since the last asking, in
+/// microseconds (the remap calls split line; `VICTORY_REMAP_LOCK_RUNS` shortens it).
+static READ_WAIT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`READ_WAIT_US`], taken.
+pub fn title_memory_reading_longest_wait_us() -> u64 {
+    READ_WAIT_US.swap(0, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// [`title_memory_reading_range`] if it can be had at once: `None` while
@@ -5655,31 +5689,44 @@ pub fn title_memory_reading_now(at: usize, len: usize) -> Option<Reading> {
 /// shows is new and read-write, so it is no longer guarded (nor known
 /// unmapped).
 pub fn title_memory_remapped(at: usize, len: usize) {
+    use remap_split::{Part, lap};
+    let mut clock = remap_split::start(false);
     reservation::quiet::forget(at, len);
+    lap(Part::Quiet, &mut clock);
     if empty_notice::skip(at, len) {
         return;
     }
     crate::bake_reuse::keep::invalidate(at as u64, len as u64);
+    lap(Part::BakeReuse, &mut clock);
     holes::forget(at, len);
+    lap(Part::Holes, &mut clock);
     crate::texback::remapped(at, len);
+    lap(Part::Texback, &mut clock);
     if reservation::enabled() {
         ask_once_end();
     }
+    lap(Part::AskEnd, &mut clock);
     // Flush any lazy deferred pages BEFORE views/sections are unmapped or closed.
     crate::shadow::lazy_flush_range(at, len);
+    lap(Part::LazyFlush, &mut clock);
     // A placed texture there arrives, goes or changes with no descriptor
     // written.
     crate::descriptor::host::remapped(at, len);
+    lap(Part::Slots, &mut clock);
     // The views the runtime told us of there are no longer what it shows.
     crate::inplace::views_gone(at, len);
+    lap(Part::ViewsGone, &mut clock);
     // And nothing stays in place over it.
     crate::inplace::title_memory_freeing(at, len);
+    lap(Part::Freeing, &mut clock);
     if len == 0 {
         return;
     }
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     clear_subpages_range(first, last);
+    lap(Part::Subpages, &mut clock);
     let g = guards_by(guard_split::Who::Remap);
+    lap(Part::GuardsWait, &mut clock);
     VIEWS.clear_range(first, last);
     if guard_hot() > 0 {
         for block in first..last {
@@ -5707,6 +5754,8 @@ pub fn title_memory_remapped(at: usize, len: usize) {
         }
     }
     g.aliased.remove_range(first, last);
+    drop(g);
+    lap(Part::GuardsHeld, &mut clock);
 }
 
 /// Fast-path flag indicating [`install`] has registered the VEH write handler.
@@ -5733,10 +5782,12 @@ fn install() {
     };
     unsafe extern "system" fn on_write(info: *mut EXCEPTION_POINTERS) -> i32 {
         let began = crate::title_waits::fault_start();
+        let path = crate::title_path::fault_start();
         // SAFETY: as for `on_write_untimed`.
         let answer = unsafe { on_write_untimed(info) };
         if answer == EXCEPTION_CONTINUE_EXECUTION {
             crate::title_waits::fault_end(began);
+            crate::title_path::fault_end(path);
         }
         answer
     }

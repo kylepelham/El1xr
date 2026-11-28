@@ -969,6 +969,8 @@ pub(crate) fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
 }
 
 #[cfg(all(test, windows))]
+mod barrier_cost;
+#[cfg(all(test, windows))]
 mod args_state_tests;
 
 #[cfg(all(test, windows))]

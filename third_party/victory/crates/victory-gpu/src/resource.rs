@@ -1283,6 +1283,9 @@ struct Hosted {
     /// The host copy (and twin) once made. Taken out again only by
     /// [`let_go_idle`] and when the title releases the resource.
     made: std::sync::Mutex<Option<Made>>,
+    /// (`VICTORY_HOST_SIDE_FAST`) A fresh number each time `made` changes, written under its
+    /// lock ([`host_side_fast`]).
+    made_gen: std::sync::atomic::AtomicU64,
     /// The state and clear value the title created the texture with.
     state: u32,
     clear: Option<[u32; 5]>,
@@ -1373,11 +1376,14 @@ pub(crate) mod alias_compatible;
 pub(crate) mod find_facts;
 #[cfg(windows)]
 pub(crate) mod idle_sweep;
+pub(crate) mod host_side_fast;
 pub(crate) mod console_formats;
 #[cfg(test)]
 mod format_table_tests;
 #[cfg(windows)]
 pub(crate) mod card_kept;
+#[cfg(windows)]
+mod cast_adopt;
 #[cfg(windows)]
 pub(crate) mod alias_stale;
 mod first_mip_array;
@@ -1706,6 +1712,17 @@ pub(crate) fn test_release_texture(this: This) {
     crate::object::release_boxed::<Resource>(this);
 }
 
+/// [`with_host_side`] as with `VICTORY_HOST_SIDE_FAST=1` (benches): the host copy's address.
+#[cfg(all(test, windows))]
+pub(crate) fn test_host_side_fast(this: This) -> Option<usize> {
+    host_side_fast::with(
+        this as usize,
+        &resource(this).host,
+        |copy, _| std::sync::Arc::as_ptr(copy) as usize,
+        || hosted_gen(this),
+    )
+}
+
 /// Lets texture `this`'s host copy go, as [`let_go_idle`] does for an idle
 /// one: the next use makes another.
 #[cfg(all(test, windows))]
@@ -1715,6 +1732,7 @@ pub(crate) fn test_let_go_host_copy(this: This) {
         let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
         crate::texture::unstage(this);
         let gone = made.take();
+        r.host.made_gen.store(host_side_fast::next_gen(), std::sync::atomic::Ordering::Release);
         bump_view_epoch();
         gone
     };
@@ -1743,6 +1761,26 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         if !make || r.host.refused.load(Relaxed) {
             return None;
         }
+        // (`VICTORY_ALIAS_CAST=1`) A placed view's texture over a castable
+        // target is that target on the host: kept as the host's own contents.
+        if crate::texture::alias_cast::on()
+            && r.host.placed.load(Relaxed)
+            && let Some(host) = cast_adopt::source(this, r)
+        {
+            r.host
+                .host_written
+                .store(true, std::sync::atomic::Ordering::Release);
+            *made = Some((host, None));
+            r.host.made_gen.store(host_side_fast::next_gen(), std::sync::atomic::Ordering::Release);
+            r.host.used.store(crate::host::moment(), Relaxed);
+            let adopted = made.clone();
+            drop(made);
+            crate::texture::mark_adopted(this, None);
+            crate::texture::alias_cast::note_adopted();
+            crate::readable_once::bump(this as usize);
+            crate::descriptor::texture_made(this as usize);
+            return adopted;
+        }
         // (`VICTORY_BAKE_REUSE_KEEP=1`) Adopt a retained GPU-written host copy if
         // one exists at this address with matching layout and untouched title memory.
         if fills(&r.desc)
@@ -1759,6 +1797,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 .host_written
                 .store(true, std::sync::atomic::Ordering::Release);
             *made = Some((host, None));
+            r.host.made_gen.store(host_side_fast::next_gen(), std::sync::atomic::Ordering::Release);
             r.host.used.store(crate::host::moment(), Relaxed);
             let adopted = made.clone();
             drop(made);
@@ -1877,7 +1916,13 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 "depth texture with unordered access"
             );
         }
-        let state = crate::host::legal_state(&texture, crate::host::texture_state(r.host.state));
+        // (`VICTORY_ALIAS_CAST`) A castable texture is made in the common
+        // layout (legacy barriers need it there): its lists start from it.
+        let state = if crate::texture::alias_cast::on() && crate::texture::alias_cast::castable(&texture) {
+            0
+        } else {
+            crate::host::legal_state(&texture, crate::host::texture_state(r.host.state))
+        };
         let mut host = match tiled {
             Some(tiled) => HostTexture::new_tiled(texture, state, tiled),
             None => HostTexture::new(texture, state),
@@ -1895,6 +1940,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         KINDS[6].fetch_add(1, Relaxed);
         crate::idle_evict::made_again(this as usize);
         *made = Some((std::sync::Arc::new(host), twin));
+        r.host.made_gen.store(host_side_fast::next_gen(), std::sync::atomic::Ordering::Release);
         crate::readable_once::bump(this as usize);
         // Slots the title wrote with views of it while it had no host copy
         // are made before the next submission runs.
@@ -1914,6 +1960,50 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     }
     r.host.used.store(crate::host::moment(), Relaxed);
     made.clone()
+}
+
+/// [`hosted`] with `made_gen` as it is under the lock (`host_side_fast`'s miss).
+#[cfg(windows)]
+fn hosted_gen(this: This) -> Option<(Made, u64)> {
+    let r = resource(this);
+    if r.desc.dimension == BUFFER {
+        return None;
+    }
+    let made = hosted(this, true)?;
+    // Read again under the lock: the generation of the state `made` is one of.
+    let held = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    let generation = r.host.made_gen.load(std::sync::atomic::Ordering::Relaxed);
+    let same = held
+        .as_ref()
+        .is_some_and(|(copy, twin)| {
+            std::sync::Arc::ptr_eq(copy, &made.0)
+                && twin.as_ref().map(std::sync::Arc::as_ptr) == made.1.as_ref().map(std::sync::Arc::as_ptr)
+        });
+    drop(held);
+    // Changed in between: used once, not cached (generation 0 never matches).
+    Some((made, if same { generation } else { 0 }))
+}
+
+/// Title texture `this`'s host copy and twin lent to `f` (made now if not there), as
+/// [`host_side`] gives them; without the texture's lock when `VICTORY_HOST_SIDE_FAST=1` and
+/// they are unchanged since this thread last read them ([`host_side_fast`]).
+#[cfg(windows)]
+pub(crate) fn with_host_side<R>(
+    this: This,
+    f: impl FnOnce(&std::sync::Arc<HostTexture>, Option<&std::sync::Arc<Twin>>) -> R,
+) -> Option<R> {
+    if this.is_null() {
+        return None;
+    }
+    if !host_side_fast::on() {
+        let (copy, twin) = hosted(this, true)?;
+        return Some(f(&copy, twin.as_ref()));
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER {
+        return None;
+    }
+    host_side_fast::with(this as usize, &r.host, f, || hosted_gen(this))
 }
 
 #[cfg(windows)]
@@ -2702,6 +2792,7 @@ pub(crate) fn let_go_idle() {
                 crate::table_null::unstaged(at, crate::table_null::Why::HostIdle);
                 crate::texture::unstage(at as This);
                 let gone = made.take();
+                r.host.made_gen.store(host_side_fast::next_gen(), std::sync::atomic::Ordering::Release);
                 bump_view_epoch();
                 gone
             } else {
@@ -2874,6 +2965,7 @@ fn slot_evict_with(all: &std::collections::BTreeSet<usize>, need: u64, idle_ms: 
                     .slot_evicted
                     .store(crate::host::moment().max(1), Relaxed);
                 let gone = made.take();
+                r.host.made_gen.store(host_side_fast::next_gen(), std::sync::atomic::Ordering::Release);
                 bump_view_epoch();
                 gone
             } else {
@@ -3347,6 +3439,21 @@ fn host_texture_as(
         }
         value
     });
+    // (`VICTORY_ALIAS_CAST=1`) A target placed views read in another format:
+    // castable to it.
+    if !reserved
+        // SAFETY: the description has the host layout (as below).
+        && let Some(t) = crate::texture::alias_cast::create(
+            &host.device,
+            unsafe { &*(&raw const d).cast::<D3D12_RESOURCE_DESC>() },
+            clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
+        )
+    {
+        crate::host::name(&t, || {
+            format!("texture {}x{} f{} flags {:#x} castable", d.width, d.height, d.format, d.flags)
+        });
+        return Ok(t);
+    }
     // In a piece of a block (`VICTORY_TEXTURE_HEAPS=1`).
     if blockable
         && !reserved
@@ -3577,6 +3684,7 @@ fn hand_out_resource(
         #[cfg(windows)]
         host: Hosted {
             made: std::sync::Mutex::new(None),
+            made_gen: std::sync::atomic::AtomicU64::new(host_side_fast::next_gen()),
             state,
             // SAFETY: the title passes a whole clear value (the format,
             // then color or depth and stencil: 5 words) or null.
@@ -3609,7 +3717,10 @@ fn hand_out_resource(
                 bake_reuse_layout(&desc, bytes),
             )
         {
-            *resource.host.made.lock().unwrap_or_else(|e| e.into_inner()) = Some((host, None));
+            let mut made = resource.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            *made = Some((host, None));
+            resource.host.made_gen.store(host_side_fast::next_gen(), std::sync::atomic::Ordering::Release);
+            drop(made);
             resource
                 .host
                 .host_written
@@ -4883,6 +4994,7 @@ mod tests {
         // As `hosted` leaves a texture the card had no room for just now:
         // not asked again yet, but still waited for (not refused).
         *r.host.made.lock().unwrap() = None;
+        r.host.made_gen.store(host_side_fast::next_gen(), std::sync::atomic::Ordering::Release);
         bump_view_epoch();
         r.host.no_room.store(crate::host::moment().max(1), Relaxed);
         assert!(
@@ -4899,6 +5011,7 @@ mod tests {
         assert_eq!(r.host.no_room.load(Relaxed), 0);
         // Refused: never again.
         *r.host.made.lock().unwrap() = None;
+        r.host.made_gen.store(host_side_fast::next_gen(), std::sync::atomic::Ordering::Release);
         bump_view_epoch();
         r.host.no_room.store(0, Relaxed);
         r.host.refused.store(true, Relaxed);

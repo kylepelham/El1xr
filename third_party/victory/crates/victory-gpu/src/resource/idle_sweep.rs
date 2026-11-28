@@ -151,6 +151,7 @@ fn take(
             crate::table_null::unstaged(at, crate::table_null::Why::Evicted);
             crate::texture::unstage(at as This);
             let gone = made.take();
+            r.host.made_gen.store(super::host_side_fast::next_gen(), std::sync::atomic::Ordering::Release);
             super::bump_view_epoch();
             gone
         } else {

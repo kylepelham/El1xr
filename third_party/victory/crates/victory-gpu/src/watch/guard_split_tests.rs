@@ -579,19 +579,21 @@ fn racing_refreshes_lose_nothing_walk_cuts() {
 /// `VICTORY_GUARD_STAMP_FRESH` off keeps the old walk-wide stamp, and its stale copies.
 #[test]
 fn racing_refreshes_stale_without_stamp_fresh() {
-    // A race: on a loaded machine one pass of 600 rounds can miss it, so up to four passes.
+    // A race: on a loaded machine a pass of 600 rounds can miss it (3 of 30 first passes with
+    // every core busy), so passes go on until one is stale: at least four, then on for two
+    // minutes, which only a walk that no longer loses the write runs out.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
     let mut missed = 0;
-    for pass in 1..=4 {
+    let mut pass = 0;
+    while missed == 0 && (pass < 4 || std::time::Instant::now() < until) {
+        pass += 1;
         missed = [false, true]
             .into_iter()
             .map(|publish_try| racing_refreshes_lose_nothing(publish_try, true, false))
             .sum::<usize>();
         eprintln!("VICTORY_GUARD_STAMP_FRESH=0, pass {pass}: {missed} of 600 rounds stale");
-        if missed > 0 {
-            break;
-        }
     }
-    assert!(missed > 0, "the walk-wide stamp lost no write in 4 x 600 rounds");
+    assert!(missed > 0, "the walk-wide stamp lost no write in {pass} x 600 rounds");
 }
 
 /// (Batch 5 part M's crash) A `try_get` that finds the block claimed leaves the holder's claim:

@@ -137,6 +137,12 @@ mod tests {
             subs_on, 0,
             "ON must return empty subpages with zero SUB_PAGES reads"
         );
+        // The FLUSH_PROF `subpages N/x ms` count and time are taken only while `dirty4k_kept()`
+        // (`Shadow::update_free`): in this, the game's case, nothing is counted.
+        FORCED.set(Some(true));
+        assert!(!dirty4k_kept(), "ON: subpages calls are not counted");
+        FORCED.set(Some(false));
+        assert!(dirty4k_kept(), "OFF: subpages calls are counted");
         // Verify whole-page writes returned None (copy whole page) and kernel writes returned exact bitmasks.
         assert_eq!(masks_on[2], None);
         assert_eq!(masks_on[5], None);

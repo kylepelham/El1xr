@@ -6,6 +6,27 @@ Ce guide explique comment installer et lancer le projet, et tout ce qu'il faut i
 
 Le lancement passe par [VIctory](https://github.com/Marvisak/VIctory) (Marvisak, GPL-3.0 ou ultérieure), copié dans ce dépôt sous `third_party/victory`, où il est notre code : rien n'est synchronisé ni épinglé. La copie part de la branche `anyxboxx/fork-7b0-lot9-murs` du fork du mainteneur [LooperSalty/victory](https://github.com/LooperSalty/victory), puis a reçu 57 commits pour Proton et les cartes AMD (voir plus bas). Cette branche assemble le fork [fxceless/victory-fork](https://github.com/fxceless/victory-fork) (GPL-3.0) au commit `7b0f736`, huit de ses pull requests précédentes, sept nouvelles, le portage de la précompilation hors ligne de #282 et des commits à nous (disposition `xg_xs.dll` servie comme la bibliothèque de Microsoft, voir plus bas), au commit `80d58f8`. Le script `tools/lancer_victory.ps1` le compile et le lance sur votre dossier du jeu.
 
+## Démarrage rapide (El1xr, novembre 2026)
+
+1. Installez [Git](https://git-scm.com/), Rust avec [rustup](https://rustup.rs/) (la chaîne d'outils épinglée s'installe d'elle-même à la première compilation) et les Build Tools de Visual Studio 2022 ou 2026 avec la charge de travail « Développement Desktop en C++ », en gardant son SDK Windows 11 (10.0.26100) : El1xr valide les shaders qu'il traduit avec le `dxil.dll` de ce SDK.
+2. Réglez le fichier d'échange de Windows sur une taille fixe de 64 Go, sur un disque qui a la place. Le jeu réserve 33 à 35 Go ; avec un fichier d'échange trop petit, il s'arrête sur l'erreur Windows 1455 dans `crashes.log`.
+3. Récupérez le code :
+
+   ```powershell
+   git clone https://github.com/kylepelham/El1xr.git
+   cd El1xr
+   ```
+
+4. Premier lancement : il compile El1xr (plusieurs minutes la première fois), traduit les shaders du jeu et prépare ses pipelines de calcul à l'avance, puis démarre le jeu. La traduction des shaders seule a pris environ 8 minutes sur le PC de test avec 12 threads, pendant que d'autres travaux tournaient, et a écrit environ 1 Go dans `%LOCALAPPDATA%\victory\cache` ; les pipelines de calcul s'y ajoutent, et le pilote GPU tient son propre cache (sur le PC de test, après de nombreux lancements, celui de NVIDIA atteignait 12 Go plus 26 Go). Les pipelines graphiques sont créés pendant la partie, la première fois que chacun sert.
+
+   ```powershell
+   .\tools\lancer_victory.ps1 -GameDir <dossier du jeu> -Precompile -Warm
+   ```
+
+5. Ensuite, lancez-le avec `.\tools\lancer_victory.ps1 -GameDir <dossier du jeu>`. En jeu, F9 ouvre le menu des réglages et F12 enregistre une capture d'écran.
+
+Le dossier du jeu est votre propre copie du build Xbox Series 1.0.2.1 (le dossier qui contient `game_scarlett_master.exe`) ; il n'est pas fourni et doit rester hors du dépôt. Chaque réglage qu'active le lanceur a été mesuré sur une seule machine, une RTX 5090 avec un Ryzen 9 9950X3D ; les autres GPU n'ont pas été mesurés avec la version actuelle. La suite de cette page retrace l'historique du projet et sert de référence.
+
 ## Base Neptune (25 novembre, soir)
 
 `third_party/victory` contient désormais la source correspondante de Neptune (VIctory Edit.) 2026-11-25c (GPL-3.0-or-later ; elle repose sur `fxceless/victory-fork`, `myokex/victory-amd`, `soldsawn/victory-nvidia-8gb`, ShakiraRED-dt, `ZSlayerHQ/victory-world-runtime`, `JoshuuDev/victory-amd` et d'autres, voir [THIRD_PARTY.md](../../THIRD_PARTY.md)), plus nos quatre commits `xg:` (la `xg_xs.dll` de Microsoft comme oracle, `-XgDll`) et la Rich Presence Discord éteinte sauf `VICTORY_DISCORD=1`. Les sections suivantes décrivent la base précédente `80d58f8` et ses 57 commits Proton/AMD, qui ne sont pas repris.
@@ -286,8 +307,8 @@ Variable ajoutée au tableau ci-dessus (diagnostic, build `diag`) :
 Récupérer le code (VIctory est inclus) :
 
 ```powershell
-git clone https://github.com/LooperSalty/AnyXboxX.git
-cd AnyXboxX
+git clone https://github.com/kylepelham/El1xr.git
+cd El1xr
 ```
 
 ## Compilation
@@ -413,4 +434,4 @@ py -3.12 -m venv .venv
 
 ## Où signaler un problème
 
-Ouvrez une issue sur [AnyXboxX, le projet d'origine d'El1xr](https://github.com/LooperSalty/AnyXboxX/issues) ou sur [VIctory](https://github.com/Marvisak/VIctory/issues) (l'issue #264 regroupe les blocages GPU sur NVIDIA). Décrivez le symptôme, votre GPU et votre pilote, et les lignes utiles de `crashes.log`. Ne joignez jamais de fichier du jeu.
+Ouvrez une issue sur [El1xr](https://github.com/kylepelham/El1xr/issues) ou sur [VIctory](https://github.com/Marvisak/VIctory/issues) (l'issue #264 regroupe les blocages GPU sur NVIDIA). Décrivez le symptôme, votre GPU et votre pilote, et les lignes utiles de `crashes.log`. Ne joignez jamais de fichier du jeu.

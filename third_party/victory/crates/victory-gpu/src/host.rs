@@ -737,6 +737,7 @@ fn card_clock_watch(clock: &'static CardClock) {
 fn card_clock_line(frames: f64, ms: f64) {
     crate::timeline::line(frames);
     crate::title_waits::line(frames);
+    crate::title_path::line(frames, ms);
     ask_aside::line(frames);
     crate::merge_runs::line(frames);
     readcopy::frame_line(frames);
@@ -754,6 +755,7 @@ fn card_clock_line(frames: f64, ms: f64) {
         }
     );
     crate::card_awake::line(frames, ms, idle);
+    crate::overlay_split::set_busy(ms - idle);
 }
 
 /// Of the preparing: title memory copies (microseconds, bytes) and texture
@@ -974,6 +976,7 @@ fn create() -> windows::core::Result<Host> {
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
         tracing::info!("host D3D12 device ready");
+        crate::pipeline::open_library_soon();
         Ok(Host {
             device,
             queue,
@@ -1084,7 +1087,8 @@ pub(crate) struct HostList {
     /// Incremented on every deferred title write (lock-free mirror of
     /// constant-buffer snapshot invalidations, read on every draw's table check).
     cbv_epoch: std::sync::atomic::AtomicU64,
-    /// Monotonic count of [`HostList::reset`] calls (invalidates per-State CBV slabs).
+    /// A number no other list or reset of this one had: new at each [`HostList::reset`]
+    /// (per-list caches keyed by it see a reset, or another list at the same address).
     reset_gen: std::sync::atomic::AtomicU64,
     /// True only while at least one depth twin in `twins` has `writing = true`,
     /// avoiding a `twins` mutex lock on every draw and dispatch.
@@ -2977,6 +2981,9 @@ struct Deferred {
     texture_backs: Vec<crate::texback::Back>,
     /// Whether a step zeroes the indirect-work budget.
     budget_zeroed: bool,
+    /// (`VICTORY_BUDGET_END_NO_WAIT`) A pass of the run wrote the budget words
+    /// with no wait for its writes after it (`crate::launch`).
+    budget_open: bool,
     /// (Neptune) Single indirect records clamped in the list's prelude
     /// ([`HostList::clamp_ahead`]), in the order of their slots.
     ahead: Vec<crate::indirect::Ahead>,
@@ -3595,8 +3602,8 @@ mod late;
 #[cfg(test)]
 use late::Landings;
 pub(crate) use late::{
-    CARD_COPY, PREP_PARTS, land, late_met, late_signal, settle_for_fence, settle_for_present,
-    walls_landed, walls_trace,
+    CARD_COPY, PREP_PARTS, land, land_before_remap, late_met, late_signal, settle_for_fence,
+    settle_for_present, walls_landed, walls_trace,
 };
 use late::{
     COPIES_JOINED, continues, declared_writes, hand_back, heap_landed, join_copies, late_line,
@@ -3847,7 +3854,7 @@ impl Host {
                 indirect_args: Mutex::default(),
                 kept_pipeline: std::sync::atomic::AtomicUsize::new(0),
                 cbv_epoch: std::sync::atomic::AtomicU64::new(0),
-                reset_gen: std::sync::atomic::AtomicU64::new(0),
+                reset_gen: std::sync::atomic::AtomicU64::new(next_reset_gen()),
                 twins_writing: std::sync::atomic::AtomicBool::new(false),
                 card_constants: Default::default(),
                 memory_ready: Default::default(),
@@ -5342,9 +5349,12 @@ impl HostList {
         self.twins_to_depth();
         self.textures_back();
         self.indirect_args_back();
-        let used = self.deferred().budget_zeroed;
+        let (used, open) = {
+            let deferred = self.deferred();
+            (deferred.budget_zeroed, deferred.budget_open)
+        };
         if let Some(Some((_, _, gpu))) = self.budget.get().filter(|_| used) {
-            crate::indirect::card_budget::end_run(&self.list, *gpu);
+            crate::indirect::card_budget::end_run(&self.list, *gpu, open);
         }
         crate::gpucost::end(&self.list);
         #[cfg(feature = "diagnostics")]
@@ -5390,7 +5400,7 @@ impl HostList {
             .readable = false;
         self.kept_pipeline.store(0, Ordering::Relaxed);
         self.cbv_epoch.store(0, Ordering::Relaxed);
-        self.reset_gen.fetch_add(1, Ordering::Relaxed);
+        self.reset_gen.store(next_reset_gen(), Ordering::Relaxed);
         self.twins_writing.store(false, Ordering::Relaxed);
         self.changes.fetch_add(1, Ordering::Relaxed);
         self.card_constants.clear();
@@ -6423,6 +6433,11 @@ impl HostList {
 
     /// The host address of the list's indirect-work budget, zeroed at each
     /// submission of the list from the first use after a reset on.
+    /// A pass that writes the budget words with no wait after it was recorded.
+    pub(crate) fn budget_written_open(&self) {
+        self.deferred().budget_open = true;
+    }
+
     pub(crate) fn budget(&self) -> Option<u64> {
         let (_, data, gpu) = self
             .budget
@@ -6594,6 +6609,12 @@ impl HostList {
             Step::Texture(upload) => Some(upload.clone()),
             _ => None,
         }).collect()
+    }
+
+    /// How many objects the list holds (tests).
+    #[cfg(test)]
+    pub(crate) fn kept_len(&self) -> usize {
+        self.deferred().kept.len()
     }
 
     /// The shader-visible descriptor heaps the list keeps (tests).
@@ -7543,6 +7564,12 @@ fn rearm_guard(page: usize) {
 /// Whether constant-buffer scratch snapshots are reused within a command list
 /// until a deferred title write intervenes. On by default;
 /// `VICTORY_CBV_SNAPSHOT_REUSE=0` disables reuse.
+/// A fresh [`HostList::reset_gen`].
+fn next_reset_gen() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 pub(crate) fn reuse_cbv_snapshots_on() -> bool {
     reuse_cbv_snapshots()
 }
@@ -8219,6 +8246,7 @@ impl Meter {
         // Of a frame, ms preparing submissions and ms waiting for the GPU.
         let [cpu, gpu] =
             [0, 1].map(|i| SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+        crate::overlay_split::set_prep(cpu);
         // Process CPU share of the whole machine, GPU busy share of the frame,
         // and the process's working set.
         self.cpu_pct = {
@@ -8468,6 +8496,7 @@ impl Meter {
             }
         }
         crate::draw::bind_split_line(frames);
+        crate::descriptor::host::slot_same::line(frames);
         // Passes over the heap's buffer views for shaders that pick them by index.
         let picked = crate::draw::HEAP_BUFFER_PASSES.swap(0, Ordering::Relaxed) as f64 / frames;
         let picked_ms =
@@ -8775,6 +8804,8 @@ impl Host {
             };
         }
         let p = presenter.as_mut()?;
+        // `VICTORY_PRESENT_BESIDE`: the last Present has returned before the chain is touched.
+        crate::present_beside::wait();
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);

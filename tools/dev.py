@@ -132,6 +132,7 @@ def parse_overrides(items: list[str]) -> dict[str, str]:
 def acquire_gpu_lock(tag: str, timeout_s: float = 4 * 3600.0) -> Iterator[None]:
     ensure_coord_dirs()
     with dev_throttle.hold_first_free([LOCKS_DIR / GPU_LOCK.name], tag, timeout_s):
+        dev_throttle.clear_card_tests(LOCKS_DIR, tag, out=lambda line: print(line, flush=True))
         yield
 
 
@@ -174,6 +175,13 @@ def throttled(name: str, whole: bool = True):
         return run
 
     return wrap
+
+
+def card_tests(name: str):
+    """A factory for the guard around test runs: no test device on the card while a game run holds it."""
+    return lambda: dev_throttle.card_tests(
+        LOCKS_DIR, LOCKS_DIR / GPU_LOCK.name, name, out=lambda line: print(line, flush=True)
+    )
 
 
 def wait_for_game_room(name: str) -> float:
@@ -729,6 +737,7 @@ def cmd_test(args: argparse.Namespace) -> int:
     ok, _build, fields = dev_gate.gate(
         VICTORY_DIR, REPO_ROOT, COORD_DIR, DEV_DIR / "test.log", args.crate, build_slot("test"),
         lambda: wait_for_game_room("test"),
+        card_tests("test"),
     )
     print(_dev_line("test", ok, fields))
     return 0 if ok else 1
@@ -746,6 +755,7 @@ def cmd_gate(args: argparse.Namespace) -> int:
         ok, build, fields = dev_gate.gate(
             VICTORY_DIR, REPO_ROOT, COORD_DIR, DEV_DIR / "gate.log", None, build_slot("gate"),
             lambda: wait_for_game_room("gate"),
+            card_tests("gate"),
         )
         ok = ok and not build.warnings
         walls.append(fields["wall_s"])
@@ -1315,7 +1325,9 @@ def write_verdict(
     window_from_logs(done, train_dir)
     noisy = dev_verdict.noisy_runs(done)
     rows, floor, sources = dev_verdict.set_verdicts(plan.sets, plan.baseline, done, flagged, noisy)
-    rows += [dev_verdict.live_verdict(r) for _, r in sorted(train_lives(plan, done, train_dir).items())]
+    lives = sorted(train_lives(plan, done, train_dir).items())
+    rows += [dev_verdict.live_verdict(r) for _, r in lives]
+    rows += dev_verdict.pooled_live_rows([(str(done[s]["set"]), r) for s, r in lives])
     rows += dev_mlrun.verdict_rows(dev_mlrun.analyses(plan, done, train_dir, read_log_text))
     notes = dev_verdict.gpu_cost_warning(plan.sets, plan.order)
     notes += [f"Left out as noisy: {dev_train.run_id(s, str(done[s]['set']))}: {why}" for s, why in sorted(noisy.items())]
@@ -1572,7 +1584,8 @@ def train_arm(
     )
     bench_args = argparse.Namespace(
         game_dir=args.game_dir, fast_boot=plan.fast_boot, save=plan.save, skip_intro=False, title_args=[],
-        unmute=plan.unmute, diag=False, seconds=seconds, quiet=quiet, snap_every=plan.snap_every, monitor=monitor,
+        unmute=plan.unmute, diag=False, seconds=seconds, quiet=quiet, snap_every=dev_train.step_snap_every(plan, name),
+        monitor=monitor,
         profile=dev_train.step_profile(plan, name), build=getattr(args, "build", None),
     )
     ahead = None

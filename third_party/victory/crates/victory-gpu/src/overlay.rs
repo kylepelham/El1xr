@@ -53,6 +53,8 @@ pub(crate) struct Stats {
     /// Of the last thirty seconds of that meter's frame rates: the highest, the lowest and the
     /// mean (none before there are two).
     half_minute: Option<(f64, f64, f64)>,
+    /// `VICTORY_OVERLAY_SPLIT=1`: CPU against GPU, what renders.
+    split: Option<crate::overlay_split::Split>,
 }
 
 /// Draws per frame, times 100, and the meter's last thirty frame rates (one a second).
@@ -89,6 +91,7 @@ pub(crate) fn snapshot() -> Option<Stats> {
     }
     let mut s = STATS.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
     (s.fps, s.ms) = frame_figures();
+    s.split = crate::overlay_split::sample();
     (s.draws, s.half_minute) = more_figures();
     Some(s)
 }
@@ -261,6 +264,7 @@ fn sample(cpu: &mut Cpu, gpu: Option<&Gpu3d>, adapter: Option<&IDXGIAdapter3>, n
         vram,
         cpu_name: names.0.clone(),
         gpu_name: names.1.clone(),
+        split: crate::overlay_split::sample(),
     }
 }
 
@@ -431,7 +435,7 @@ pub(crate) fn render(stats: &Stats, frame_h: usize) -> Option<Bitmap> {
     let (pad, gap) = (px(12.0), px(10.0));
     let pct = |p: f64| format!("{p:.0}%");
     let rate = |r: f64| if r < 10.0 { format!("{r:.1} fps") } else { format!("{r:.0} fps") };
-    let rows: Vec<(&str, String)> = vec![
+    let mut rows: Vec<(&str, String)> = vec![
         ("30 s high", stats.half_minute.map_or("...".into(), |(high, _, _)| rate(high))),
         ("30 s low", stats.half_minute.map_or("...".into(), |(_, low, _)| rate(low))),
         ("30 s avg", stats.half_minute.map_or("...".into(), |(_, _, mean)| format!("{mean:.1} fps"))),
@@ -441,6 +445,10 @@ pub(crate) fn render(stats: &Stats, frame_h: usize) -> Option<Bitmap> {
         ("RAM", format!("{:.1} GB  \u{b7}  {:.1} / {:.0} GB", stats.ram.0, stats.ram.1, stats.ram.2)),
         ("VRAM", stats.vram.map_or("n/a".into(), |(u, b)| format!("{u:.1} / {b:.1} GB"))),
     ];
+    // The split leads: where the frame's time goes reads first under the frame rate.
+    if let Some(split) = &stats.split {
+        rows.splice(0..0, crate::overlay_split::rows(split));
+    }
     let hardware = [
         short_cpu(&stats.cpu_name),
         short_gpu(&stats.gpu_name),
@@ -651,6 +659,61 @@ fn run(game: HWND, adapter: Option<IDXGIAdapter3>) {
             }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stats(split: bool) -> Stats {
+        Stats {
+            fps: 47.0,
+            ms: 21.3,
+            cpu: 18.0,
+            gpu: Some(92.0),
+            ram: (9.8, 31.2, 64.0),
+            vram: Some((14.1, 30.5)),
+            cpu_name: "AMD Ryzen 9 9950X3D 16-Core Processor".into(),
+            gpu_name: "NVIDIA GeForce RTX 5090".into(),
+            draws: 5120.0,
+            half_minute: Some((61.0, 38.0, 47.4)),
+            split: split.then(|| crate::overlay_split::Split {
+                prep_ms: 6.2,
+                busy_ms: Some(19.8),
+                output: (3840, 2160),
+                render: (2560, 1440),
+                upscaler: "DLSS Ultra performance".into(),
+                ray_tracing: true,
+                low_commit_gb: Some(5.2),
+            }),
+        }
+    }
+
+    /// The split adds its rows at every size, the panel stays a small corner of the frame, and
+    /// it composes with the frame graph (`VICTORY_FRAME_GRAPH` is read at start; both heights).
+    #[test]
+    fn the_split_fits_the_corner_at_1080_1440_and_4k() {
+        for (w, h) in [(1920, 1080), (2560, 1440), (3840, 2160)] {
+            let off = render(&stats(false), h).expect("fonts");
+            let on = render(&stats(true), h).expect("fonts");
+            let row = (scale(h) * 16.0) as usize;
+            assert!(on.h >= off.h + 5 * row, "{w}x{h}: {} vs {}", on.h, off.h);
+            assert!(on.w <= w / 4, "{w}x{h}: {} wide", on.w);
+            assert!(on.h + 2 * margin(h) <= h * 3 / 4, "{w}x{h}: {} tall", on.h);
+            let s = (on.w as f32) / (h as f32 / 1080.0);
+            assert!(s < 480.0, "{w}x{h}: {s} wide at 1080 lines");
+            if let Some(dir) = std::env::var_os("VICTORY_MENU_PNG_DIR") {
+                let mut rgb: Vec<u8> = (0..w * h).flat_map(|i| {
+                    let t = (i / w) as f32 / h as f32;
+                    [(60.0 + 120.0 * t) as u8, (64.0 + 40.0 * t) as u8, (110.0 - 40.0 * t) as u8]
+                }).collect();
+                let m = margin(h);
+                crate::pixels::blend_onto_rgb(&mut rgb, w, h, &on, m, m);
+                let png = crate::screenshot::encode_png(w as u32, h as u32, &rgb);
+                std::fs::write(std::path::Path::new(&dir).join(format!("overlay_split_{h}.png")), png).unwrap();
+            }
         }
     }
 }

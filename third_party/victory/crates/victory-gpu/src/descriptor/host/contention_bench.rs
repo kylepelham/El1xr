@@ -298,6 +298,51 @@ fn table_contention() {
         )
     });
 
+    // 7b. The same read with `VICTORY_HOST_SIDE_FAST` (each thread's cache).
+    line("resource::host_side shared texture, HOST_SIDE_FAST", TABLES * 2.0, |t| {
+        run(
+            t,
+            100_000,
+            |_| (),
+            |_, _| {
+                std::hint::black_box(crate::resource::test_host_side_fast(image_at as crate::object::This));
+            },
+            |_| crate::resource::host_side_fast::forget(),
+        )
+    });
+
+    // 4b. A fresh table's slots keeping one shared resource: per slot (lock, AddRef, and the
+    //     Release when the slots go back) against `VICTORY_KEEP_PER_LIST` (once per list).
+    for per_list in [false, true] {
+        let name = if per_list { "keep_ref fresh slots, KEEP_PER_LIST" } else { "keep_ref fresh slots + release (as before)" };
+        line(name, 50_000.0, |t| {
+            run(
+                t,
+                20_000,
+                |_| (h.new_list().unwrap(), heap.dynamic(8).unwrap(), title_buf_resource(&buf_view)),
+                |(list, first, res), i| {
+                    let slot = *first + (i & 7);
+                    if per_list {
+                        let _scope = super::super::keep_per_list::Scope::new_forced(list);
+                        heap.keep_ref(slot, res);
+                    } else {
+                        heap.keep_ref(slot, res);
+                        heap.keep(slot, None);
+                    }
+                    if i % 4096 == 4095 {
+                        list.close();
+                        list.reset();
+                    }
+                },
+                |(list, first, _)| {
+                    heap.release_many(heap.id(), &[(*first, 8)]);
+                    list.close();
+                    list.reset();
+                },
+            )
+        });
+    }
+
     // 8. The view memo (each thread its own).
     line("view memo hit (thread's own)", 50_000.0, |t| {
         run(
@@ -488,4 +533,70 @@ fn title_buf_resource(view: &View) -> ID3D12Resource {
         })
         .clone()
     })
+}
+
+/// (`VICTORY_TABLE_VIEW_MEMO_KEEP`) Per-slot cost of fresh tables' views through each thread's
+/// memo when every list begins afresh against when entries outlive the list: lists of 64 slots
+/// drawn from 512 records (buffer and texture views, through the global view cache as in the
+/// game), each list another recording.
+#[test]
+#[ignore = "timing; run alone"]
+fn memo_keep_costs() {
+    let Some(h) = crate::host::host() else {
+        return;
+    };
+    let Some(heap) = HostHeap::new(false, 64) else {
+        return;
+    };
+    let heap = &heap;
+    let title_buf = super::tests::TitleBuffer::new(0x7e57_cd01);
+    let (buf_view, _) = title_buf.view();
+    let image = crate::resource::test_lazy_texture();
+    let tex_view = View::Shader(image as usize, None);
+    let (buf_ref, tex_ref) = (&buf_view, &tex_view);
+    const RECORDS: u32 = 512;
+    const PER_LIST: u32 = 64;
+    for keep in [false, true] {
+        line(
+            &format!("memo slot, lists of 64 from 512 records, MEMO_KEEP={}", u8::from(keep)),
+            42_000.0,
+            |t| {
+                run(
+                    t,
+                    PER_LIST * 300,
+                    |thread| {
+                        let mut memo = view_memo::ViewMemo::new().unwrap();
+                        memo.set_keep(keep);
+                        (memo, view_memo::CopyBatch::new(), heap.dynamic(PER_LIST).unwrap(), thread as u64)
+                    },
+                    |(memo, batch, first, thread), i| {
+                        let list = i / PER_LIST;
+                        let s = i % PER_LIST;
+                        let recording = (*thread + 1) << 32 | u64::from(list) + 1;
+                        let record = (list * 37 + s * 13) % RECORDS;
+                        let view = if record % 4 == 0 { tex_ref } else { buf_ref };
+                        let dst = *first + s;
+                        memo.resolve_slot(
+                            recording,
+                            [super::super::super::VIEW_TAG, 0x7d_0000 + record, 1],
+                            view,
+                            dst,
+                            heap.cpu(dst),
+                            batch,
+                            true,
+                            true,
+                            |b, sb, ss| b.flush_raw(&h.device, heap.cpu, heap.step as usize, sb, ss),
+                            |_| {},
+                        );
+                        if s % 8 == 7 {
+                            batch.flush_raw(&h.device, heap.cpu, heap.step as usize, memo.start, memo.step);
+                        }
+                    },
+                    |(_, _, first, _)| heap.release_many(heap.id(), &[(*first, PER_LIST)]),
+                )
+            },
+        );
+    }
+    drop(title_buf);
+    crate::resource::test_release_texture(image);
 }

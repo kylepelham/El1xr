@@ -34,10 +34,12 @@ use crate::{HleModule, hle_export};
 
 /// (mandy 6e80eb8648) `VICTORY_ALIAS_LATER=1`: page-mapping copies looked up in the call, mapped behind it.
 mod alias_later;
+mod lock_runs;
 pub use alias_later::map_aliases_later;
 mod probe;
 mod section_mb;
 mod side_by_side;
+mod tell_joined;
 /// `VICTORY_UNMAP_LATER=1`: a call's pure unmaps done by a thread of their own.
 mod unmap_later;
 
@@ -1186,6 +1188,9 @@ fn map_pages(physical: &mut Physical, base: usize, n: usize, pages: Option<&[usi
             return false;
         }
     }
+    if let Some(pages) = pages.filter(|_| lock_runs::on() && !side_by_side::all_on()) {
+        return lock_runs::map_pages(physical, base, n, pages);
+    }
     let _changing = changing(physical, base, n * PAGE);
     if side_by_side::all_on() {
         // The slices up to an unknown page, which fails the call after
@@ -1363,6 +1368,12 @@ fn map_scattered(physical: &mut Physical, base: usize, want: &[Option<usize>]) -
         SCATTER[0].fetch_add((hi - lo) as u64, Relaxed);
         SCATTER[1].fetch_add(1, Relaxed);
         let (start, len) = (base + lo * PAGE, (hi - lo) * PAGE);
+        if lock_runs::on() && side_by_side::threads() <= 1 {
+            if !lock_runs::scatter(physical, base, want, lo, hi) {
+                return false;
+            }
+            continue;
+        }
         let _changing = changing(physical, start, len);
         if side_by_side::threads() > 1 {
             // A view per page, as below; every page of a run is known.
@@ -1474,9 +1485,12 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
             return true;
         }
     }
+    let apart = from.saturating_add(len) <= to || to.saturating_add(len) <= from;
+    if from != 0 && apart && alias_runs() && lock_runs::on() && !side_by_side::all_on() {
+        return lock_runs::copy(&mut physical, to, from, len);
+    }
     // As in `map_pages`: no read in place meets the gap.
     let _changing = changing(&physical, to, len);
-    let apart = from.saturating_add(len) <= to || to.saturating_add(len) <= from;
     if side_by_side::all_on() && (from == 0 || apart && alias_runs()) {
         // The source's slices up to one that is not mapped, which fails
         // the call after those before it are mapped, as below.
@@ -1778,7 +1792,7 @@ fn work_line() {
     );
     let c = [0, 1, 2, 3, 4].map(|i| CALL_SPLIT[i].swap(0, Relaxed));
     tracing::info!(
-        "title memory remap calls split, a second over {secs:.0} s: the longest call {:.2} ms, {:.1} calls of 1 ms or more; {:.1} ms waiting for the page table, {:.1} ms for the remapping lock (reads in place), {:.1} ms telling the GPU side; {:.0} calls, {:.1} us a call; {}",
+        "title memory remap calls split, a second over {secs:.0} s: the longest call {:.2} ms, {:.1} calls of 1 ms or more; {:.1} ms waiting for the page table, {:.1} ms for the remapping lock (reads in place), {:.1} ms telling the GPU side; {:.0} calls, {:.1} us a call; {}; the longest wait of a read in place for the remapping lock {:.2} ms{}",
         c[0] as f64 / 1e3,
         c[1] as f64 / secs,
         c[2] as f64 / 1e3 / secs,
@@ -1787,7 +1801,15 @@ fn work_line() {
         w[5] as f64 / secs,
         if w[5] == 0 { 0.0 } else { w[6] as f64 / w[5] as f64 },
         unmap_later::line(secs),
+        victory_gpu::title_memory_reading_longest_wait_us() as f64 / 1e3,
+        lock_runs::line(secs),
     );
+    if tell_joined::on() {
+        tracing::info!("{}", tell_joined::line(secs));
+    }
+    if let Some(line) = victory_gpu::remap_split_line(secs) {
+        tracing::info!("{line}");
+    }
     if let Some(line) = probe::line(secs) {
         tracing::info!("{line}");
     }
@@ -1858,14 +1880,25 @@ fn told_gpu(tell: impl FnOnce()) {
 /// views reaching past them, which `unmap` takes away and maps again in
 /// part. Reads of title memory elsewhere go on meanwhile.
 #[track_caller]
-fn changing(physical: &Physical, base: usize, len: usize) -> victory_gpu::Remapping {
+fn changing(physical: &Physical, base: usize, len: usize) -> Changing {
     let (lo, hi) = touched(physical, base, len);
     let asked = std::time::Instant::now();
     let held = victory_gpu::title_memory_remapping_range(lo, (hi - lo).max(1));
     let us = asked.elapsed().as_micros() as u64;
     CALL_SPLIT[3].fetch_add(us, Ordering::Relaxed);
     victory_gpu::hitch::remap_note(victory_gpu::hitch::remap_part::REMAP_LOCK_US, us);
-    held
+    Changing {
+        _joined: tell_joined::begin(),
+        _held: held,
+    }
+}
+
+/// What [`changing`] holds: the views made meanwhile are told
+/// (`VICTORY_REMAP_TELL_JOINED`) before the remapping lock goes (fields
+/// drop in order).
+struct Changing {
+    _joined: tell_joined::Joined,
+    _held: victory_gpu::Remapping,
 }
 
 /// The addresses a change of `[base, base + len)` touches: those, and the
@@ -2052,18 +2085,16 @@ fn noted(
     slice.section.mark_touched(slice.index, n);
     #[cfg(feature = "diagnostics")]
     let books = std::time::Instant::now();
-    told_gpu(|| {
-        // New contents, read-write: the GPU side's copies no longer guard it
-        // (what `unmap` maps again too: its protection is the view's, anew).
-        victory_gpu::title_memory_remapped(base, len);
-        // What the range shows now, for the GPU side's in-place census.
-        victory_gpu::title_memory_view(
-            base,
-            len,
-            slice.section.handle as usize,
-            (slice.index * PAGE) as u64,
-        );
-    });
+    let (section, offset) = (slice.section.handle as usize, (slice.index * PAGE) as u64);
+    if !tell_joined::view_made(base, len, section, offset) {
+        told_gpu(|| {
+            // New contents, read-write: the GPU side's copies no longer guard it
+            // (what `unmap` maps again too: its protection is the view's, anew).
+            victory_gpu::title_memory_remapped(base, len);
+            // What the range shows now, for the GPU side's in-place census.
+            victory_gpu::title_memory_view(base, len, section, offset);
+        });
+    }
     if fresh {
         for k in 0..n {
             let shown = physical.shown.entry(slice.key(k)).or_default();
@@ -2169,6 +2200,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         victory_gpu::titlemem::title_range_free(at);
         // Only the unmapped intersection is invalidated here; surviving tails
         // are invalidated in `map_again` when their views are mapped anew.
+        tell_joined::flush();
         told_gpu(|| victory_gpu::title_memory_remapped(at + lo, hi - lo));
         if at < base || at + size > end {
             SPLITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3361,6 +3393,17 @@ mod tests {
         );
         assert!(!at.is_null());
         at
+    }
+
+    /// For `lock_runs` tests: [`allocate`], [`reserve`], [`views_in`].
+    pub(super) fn allocate_pages(n: usize) -> Vec<usize> {
+        allocate(n)
+    }
+    pub(super) fn reserve_pages(n: usize) -> *mut c_void {
+        reserve(n)
+    }
+    pub(super) fn views_of(base: *mut c_void, n: usize) -> Vec<(usize, usize)> {
+        views_in(base, n)
     }
 
     /// The views over `[base, base + n pages)`: first page and pages.

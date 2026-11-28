@@ -204,12 +204,25 @@ extern "system" fn dispatch(context: *mut *mut c_void, desc: *const Header) -> u
             if victory_gpu::camera::on() {
                 note_camera(d);
             }
-            #[cfg(windows)]
-            let live = off_guard(live_mode(), d.upscale);
             // VICTORY_LIVE_RESOLUTION=1: the size this frame was drawn at;
-            // a change asked for is written for the next one.
+            // a change asked for is written for the next one. The upscaler
+            // and DLSS mode follow on the first frame drawn at the new size.
             #[cfg(windows)]
             let sized = victory_core::live_resolution::on_upscale();
+            #[cfg(windows)]
+            if let Some(a) = sized.first_at_new {
+                victory_gpu::upscale_live::request(victory_gpu::upscale_live::Request {
+                    mode: Some(if a.dlss() {
+                        victory_gpu::upscale_live::Live::Dlss
+                    } else {
+                        victory_gpu::upscale_live::Live::Stretch
+                    }),
+                    quality: Some(a.ngx() as i32),
+                    sharpness: None,
+                });
+            }
+            #[cfg(windows)]
+            let live = off_guard(live_mode(), d.upscale);
             // (None: the hook is only observing for `VICTORY_CAMERA_CAPTURE`.)
             #[cfg(windows)]
             if live.is_some() && live != Some(victory_gpu::upscale_live::Live::Native) {

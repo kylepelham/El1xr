@@ -213,4 +213,17 @@ fn integer_bits_skip_the_nan_scrub_only_with_the_switch() {
     assert!(on.dxil.len() < off.dxil.len(), "the scrub is left out, not added to");
     assert_eq!(run(true, program()).dxil, run(false, program()).dxil, "a plain value is scrubbed as before");
     validate(&on);
+    // a pick between those integer bits and a register the program never built as an
+    // integer (the thread number here, a float elsewhere) keeps its scrub
+    let mixed = || {
+        program_with(&[
+            0x3408_0092, // v_lshlrev_b32 v4, 18, v0
+            0x7D84_0080, // v_cmp_eq_u32 vcc_lo, 0, v0
+            0x0208_0900, // v_cndmask_b32 v4, v0, v4, vcc_lo
+            0x7E0A_0304, // v_mov_b32 v5, v4
+            0x7E0C_0304, // v_mov_b32 v6, v4
+            0x7E0E_0304, // v_mov_b32 v7, v4
+        ])
+    };
+    assert_eq!(run(true, mixed()).dxil, run(false, mixed()).dxil, "a mixed pick kept no scrub");
 }

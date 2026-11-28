@@ -211,12 +211,13 @@ impl<'a> Lower<'a> {
         // host descriptor handle just for `descriptor_data`: if dword 2 (record count) is never
         // read as data, skip `getDimensions`; if it is read as data, compute it from
         // `SLOT_BUFFER_RANGES`.
+        let table_view = |k: ResourceType| used.is_some_and(|u| u.root == super::RootType::Table && u.kind == k);
         if image.is_none()
-            && !uav
             && !sized
-            && (props.0 & 0xFF) != 10
-            && super::buffer_address::table_buffers()
-            && used.is_some_and(|u| u.root == super::RootType::Table && u.kind == ResourceType::Srv)
+            && ((!uav
+                && (super::buffer_address::table_buffers() || super::typed_address::on_typed())
+                && table_view(ResourceType::Srv))
+                || (super::uav_address::on_uav() && table_view(ResourceType::Uav)))
         {
             let mut words: Vec<(u32, V)> = Vec::new();
             let d2_used = inst
