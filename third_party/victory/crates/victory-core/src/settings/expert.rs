@@ -434,6 +434,7 @@ pub(super) const EXPERT: &[(&str, Apply)] = &[
     ("VICTORY_TEXTURE_SWEEP", Apply::Restart),
     ("VICTORY_TILES_TEST_CARD", Apply::Restart),
     ("VICTORY_TITLE_COPY_PLAIN", Apply::Restart),
+    ("VICTORY_TITLE_HEAP_EXTRA_ARENA0_MB", Apply::Restart),
     ("VICTORY_TITLE_TAG", Apply::Restart),
     ("VICTORY_TRACE_VA", Apply::Restart),
     ("VICTORY_TRACE_VA_FRAMES", Apply::Restart),
