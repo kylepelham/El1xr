@@ -987,6 +987,7 @@ pub(crate) struct HostList {
     /// nothing again (`crate::draw`, the tables made afresh).
     pub(crate) changes: std::sync::atomic::AtomicU64,
     pub(crate) card_constants: crate::card_constants::PerList,
+    pub(crate) memory_ready: crate::memory::ListReady,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Upload memory for data the list's draws make (expanded vertices),
@@ -3764,6 +3765,7 @@ impl Host {
                 cbv_epoch: std::sync::atomic::AtomicU64::new(0),
                 twins_writing: std::sync::atomic::AtomicBool::new(false),
                 card_constants: Default::default(),
+                memory_ready: Default::default(),
                 ahead_chunks: Mutex::default(),
                 left_open: crate::fresh_open::mark(),
                 prelude_open: std::sync::atomic::AtomicBool::new(false),
@@ -5302,6 +5304,7 @@ impl HostList {
         self.twins_writing.store(false, Ordering::Relaxed);
         self.changes.fetch_add(1, Ordering::Relaxed);
         self.card_constants.clear();
+        self.memory_ready.reset();
         crate::read_back_pool::give(&mut self.deferred().backs, |b| b.0);
         *self.deferred() = Deferred::default();
         use crate::list_reap::{alone, let_go};
@@ -8654,6 +8657,7 @@ impl Host {
                 .then(|| crate::screenshot::read_back(&self.device, list, texture))
                 .flatten();
             let snap = crate::snap::record(&self.device, list, texture, frame);
+            let report = crate::report::record(&self.device, list, texture, frame);
             #[cfg(feature = "diagnostics")]
             let capture = crate::capture::wanted(frame)
                 .then(|| crate::capture::read_back(&self.device, list, texture))
@@ -8667,6 +8671,7 @@ impl Host {
             let watched = crate::popwatch::take(&self.device, list, texture);
             let audited = crate::present_audit::take(&self.device, list, texture, index, frame);
             let caught = crate::flicker_catch::pass::take(&self.device, list, texture, frame);
+            let pixel_watched = crate::pixel_watch::gpu::present_take(&self.device, list, texture, frame);
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
             // A second plane over the first (the title's UI over its game plane).
@@ -8716,7 +8721,11 @@ impl Host {
             if let Some(caught) = caught {
                 crate::flicker_catch::pass::sent(caught, flown);
             }
+            if let Some(taken) = pixel_watched {
+                crate::pixel_watch::gpu::present_sent(taken, flown);
+            }
             crate::snap::finish(snap, slot.map_or(0, |i| p.ahead[i].1));
+            crate::report::sent(report, slot.map_or(0, |i| p.ahead[i].1));
             if let Some(shot) = shot {
                 crate::screenshot::finish(shot);
             }
