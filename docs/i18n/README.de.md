@@ -1,6 +1,6 @@
 <div align="center">
 
-![El1xr: Grand Theft Auto VI für Xbox Series auf einem Windows-PC. Etwa 16 fps in der Diner-Szene bei 3840x2160 auf einer RTX 5090 (nach Frames gewichtet, zwei Läufe), 1 abgelehnte Pipeline, 24,6 s vom Start bis zur Spielwelt, spielbar seit dem 28. November 2026](../images/hero.svg)
+![El1xr: Grand Theft Auto VI für Xbox Series auf einem Windows-PC. Etwa 16 fps in der Diner-Szene bei 3840x2160 Ausgabe (vom eigenen Upscaler des Spiels aus 2560x1440 hochgerechnet) auf einer RTX 5090 (nach Frames gewichtet, zwei Läufe), 1 abgelehnte Pipeline, 24,6 s vom Start bis zur Spielwelt, spielbar seit dem 28. November 2026](../images/hero.svg)
 
 [English](../../README.md) · [Français](README.fr.md) · [Español](README.es.md) · **Deutsch** · [Italiano](README.it.md) · [Português](README.pt-BR.md) · [日本語](README.ja.md) · [中文](README.zh-CN.md) · [Русский](README.ru.md)
 
@@ -11,7 +11,7 @@ El1xr führt die Xbox-Series-Version von Grand Theft Auto VI (Build 1.0.2.1) auf
 ## Status
 
 > [!NOTE]
-> **Stand 28. November 2026: GTA VI (Xbox Series, Build 1.0.2.1) startet, erreicht die Menüs und ist unter Windows in der offenen Welt spielbar.** Im letzten ruhigen Laufpaar (Batch 5, RTX 5090, Ausgabe 3840x2160) läuft die Diner-Szene mit etwa 16 fps: 15,5 und 17,0 fps, nach Frames gewichtet über die Minute von 20 bis 80 s nach dem Erscheinen der Spielwelt. Das ist etwa die Hälfte des nächsten Ziels, stabile 30 fps. Danach folgen keine Ruckler und keine Bildfehler. Frühere Werte von 21,6-26,0 fps stammten aus einer älteren Messung, die höher liegt (siehe Leistung).
+> **Stand 28. November 2026: GTA VI (Xbox Series, Build 1.0.2.1) startet, erreicht die Menüs und ist unter Windows in der offenen Welt spielbar.** Im letzten ruhigen Laufpaar (Batch 5, RTX 5090, Ausgabe 3840x2160, vom eigenen Upscaler des Spiels aus 2560x1440 hochgerechnet) läuft die Diner-Szene mit etwa 16 fps: 15,5 und 17,0 fps, nach Frames gewichtet über die Minute von 20 bis 80 s nach dem Erscheinen der Spielwelt. Das ist etwa die Hälfte des nächsten Ziels, stabile 30 fps. Danach folgen keine Ruckler und keine Bildfehler. Frühere Werte von 21,6-26,0 fps stammten aus einer älteren Messung, die höher liegt (siehe Leistung).
 
 ![Meilensteine: Start, Hauptmenü und im Spiel bis 24. November 2026; spielbar am 27. November 2026, jetzt etwa 16 fps in der Diner-Szene; als Nächstes 30 fps; Stabilität in Arbeit](../images/milestones.svg)
 
@@ -21,16 +21,16 @@ El1xr führt die Xbox-Series-Version von Grand Theft Auto VI (Build 1.0.2.1) auf
 | Erstes Bild | Erledigt | Die Startanimation und die rechtlichen Hinweise werden ohne Flackern dargestellt. | bis 24. Nov. 2026 |
 | Hauptmenü | Erledigt | Profilbildschirm, Ersteinrichtung, rechtliche Hinweise, Ladebildschirm und Pausenmenü funktionieren. Die Menüs laufen mit 30 fps (RTX 4070 SUPER). | bis 24. Nov. 2026 |
 | Im Spiel | Erledigt | Das Spiel erreicht die offene Welt, und die Figur lässt sich steuern. Eine 13-minütige Sitzung im Gefängnis lief mit etwa 4 fps (RTX 4070 SUPER). | bis 24. Nov. 2026 |
-| Spielbar | Erledigt, unter der Zielgeschwindigkeit | Das Spiel läuft in der Diner-Szene mit etwa 16 fps bei 3840x2160 (RTX 5090; zwei ruhige Läufe aus Batch 5, nach Frames gewichtet). Eine ältere Messung, die höher liegt, ergab 21,6-26,0 fps in Läufen von 110 bis 460 Sekunden. | 28. Nov. 2026 |
+| Spielbar | Erledigt, unter der Zielgeschwindigkeit | Das Spiel läuft in der Diner-Szene mit etwa 16 fps bei 3840x2160 Ausgabe, vom eigenen Upscaler des Spiels aus 2560x1440 hochgerechnet (RTX 5090; zwei ruhige Läufe aus Batch 5, nach Frames gewichtet). Eine ältere Messung, die höher liegt, ergab 21,6-26,0 fps in Läufen von 110 bis 460 Sekunden. | 28. Nov. 2026 |
 | Story-Fortschritt | Erste zwei Missionen abgeschlossen | Ein Mitwirkender hat die ersten beiden Missionen in einer 45-minütigen Sitzung mit etwa 2 fps abgeschlossen (RTX 4070 SUPER; gemeldet, nicht aus Logs gemessen). Alle Zwischensequenzen laufen vollständig. Unter Linux (Proton, RX 9070 XT) kam ein 23-minütiger Lauf über den Prolog hinaus bis in Kapitel 1. | 25. Nov. 2026 |
-| 30 fps | Noch nicht | Etwa 16 fps oder etwa 62 ms pro Frame, gegenüber dem Ziel von 33,3 ms (RTX 5090, 3840x2160, Diner-Szene). | 28. Nov. 2026 |
+| 30 fps | Noch nicht | Etwa 16 fps oder etwa 62 ms pro Frame, gegenüber dem Ziel von 33,3 ms (RTX 5090, Ausgabe 3840x2160 aus 2560x1440 gerendert, Diner-Szene). | 28. Nov. 2026 |
 | Stabil | In Arbeit | Mit den Standardeinstellungen gab es in den Testläufen von Batch 5 keinen Reset des GPU-Treibers und keinen Geräteverlust. Der Stillstand von 8-9 s beim Betreten der Spielwelt, der früh in Batch 5 in 5 von 5 Läufen auftrat, kam in den 47 Starts, die seit Einführung der Prüfung roher indirekter Records kontrolliert wurden, nicht wieder. Das Spiel kann noch abstürzen, wenn Windows der Commit-Speicher ausgeht, und Grafikfehler wechseln noch von Lauf zu Lauf (siehe Bekannte Probleme). | 28. Nov. 2026 |
 
 ## Leistung
 
 ![Auf einen Blick: etwa 16 fps in der Diner-Szene (15,5-17,0, nach Frames gewichtet, zwei Läufe), 24,6 s vom Start bis zum ersten Bild der Spielwelt (vorher 26,7 s), 0 Ein-Frame-Verdunkelungen im Diner (vorher 12-19 pro Lauf), 2,9 GB GPU-Pufferspeicher nach 180 s (vorher 4,5 GB)](../images/stats.svg)
 
-| Messgröße (RTX 5090, 4K) | Jetzt | Ziel |
+| Messgröße (RTX 5090, Ausgabe 3840x2160 aus 2560x1440 gerendert) | Jetzt | Ziel |
 |---|---|---|
 | Bildrate, Diner-Szene, 20-80 s nach dem Erscheinen der Spielwelt (nach Frames gewichtet, zwei Läufe) | **15,5-17,0 fps** | 30+ fps |
 | Frame im 99. Perzentil in dieser Minute (Median der 5-Sekunden-Fenster) | 174-190 ms | |
@@ -47,7 +47,7 @@ Die ersten beiden Zeilen stammen aus dem letzten ruhigen Basispaar von Batch 5 (
 
 ![Wohin ein Frame geht: Spiel-Passes 22,8 ms, GPU-Arbeit von El1xr 7,0 ms, nicht erfasst 3,8 ms, GPU-Leerlauf 6,2 ms, gemessen an der 33,3-ms-Linie für 30 fps](../images/frame-budget.svg)
 
-Das letzte GPU-Zeitprofil, aufgenommen vor Batch 3, ergab etwa 40 ms für einen eingependelten Frame, wovon die Render-Passes des Spiels selbst 22,8 ms brauchen. Batch 5 zeigte, dass der Frame jetzt durch die CPU-Arbeit begrenzt ist, die ihn vorbereitet und abschickt, nicht durch die GPU: Mit DLSS, das mit zwei Dritteln der 4K-Auflösung rendert, blieb die echte Bildrate bei 21,8-22,0 fps, genauso wie in nativem 4K (20,1-22,2 fps). Die meisten in Batch 5 behaltenen Änderungen senken daher die CPU-Zeit pro Frame. Diese Bildraten verwenden die ältere Messung, die höher liegt.
+Das letzte GPU-Zeitprofil, aufgenommen vor Batch 3, ergab etwa 40 ms für einen eingependelten Frame, wovon die Render-Passes des Spiels selbst 22,8 ms brauchen. In Batch 5 lief DLSS-Upscaling von 2561x1440 auf 3840x2160 mit 21,8-22,0 fps, genauso wie der eigene Upscaler des Spiels, der in 2560x1440 rendert (20,1-22,2 fps). Beide rendern etwa gleich viele Pixel, daher zeigt dieser Vergleich nicht, ob die CPU oder die GPU den Frame begrenzt, und das Rendern in vollen 3840x2160 läuft derzeit nicht (siehe Bekannte Probleme). Die meisten in Batch 5 behaltenen Änderungen senken die CPU-Zeit pro Frame. Diese Bildraten verwenden die ältere Messung, die höher liegt.
 
 ![Batch 5: Mit dem Ladepaket sank die Zeit vom Start bis zum ersten Bild der Spielwelt von 26,2-26,7 s auf 23,1-24,6 s; mit TABLE_NULL_ONCE sanken die dunklen Ein-Frame-Blitze im Diner von 12-19 pro Lauf auf 0; mit HEAP_WARM dauerte das erste Bild der Spielwelt 614-702 ms statt 781-1048 ms](../images/load-times.svg)
 
@@ -72,7 +72,26 @@ In den letzten Teilen von Batch 5 (28. November) wurden auch diese Änderungen b
 - **Weniger Speicher** (`VICTORY_HEAP_POOL_TRIM=1`, `VICTORY_DROP_DXIL_AHEAD=1`, `VICTORY_TRIM_IDLE_RINGS=1`), nacheinander eingeschaltet in einem einzigen Diner-Start: Leere Blöcke der Heap-Pools werden zurückgegeben (832 MB freigegeben, Prozessspeicher 0,72 GB niedriger), übersetzter Shader-Code wird auch nach dem Vorab-Übersetzen aus dem Speicher entfernt (585 MB auf 0), und ungenutzte Upload- und Staging-Ringe werden verkleinert (Prozessspeicher 0,99 GB niedriger). Keine neuen langsamen Frames.
 - **Ebenfalls an, ohne gemessene Wirkung auf die Bildrate:** die Streaming-Gruppe (`VICTORY_SWEEP_FAST=1`, `VICTORY_PLACED_FIRST_MIP_ARRAY=1`, `VICTORY_POOL_FENCE_REST=1`), schnellere Deskriptortabellen (`VICTORY_TABLE_FAST_ALLOC=1`, `VICTORY_TABLE_CBV_FAST=1`), Budgets indirekter Draws im Speicher der Karte (`VICTORY_BUDGET_ON_CARD=1`), Mesh-Pipelines aus gemeinsam übersetzten Programmen (`VICTORY_MESH_LINK=1`), Wave-Shader unter einem Lock übersetzt (`VICTORY_WIDE_LOCK=1`), Sauberkeitsprüfungen ohne Lock (`VICTORY_CLEAN_LOCKFREE=1`) und Detiling-Kopien fester Größe (`VICTORY_DETILE_FIXED_RUNS=1`).
 
-Upscaling in 4K stürzt nicht mehr ab: Drei Starts mit Upscaling liefen ohne Division durch null (0xc0000094). DLSS-Upscaling sieht scharf aus, bringt aber keine höhere Bildrate, weil der Frame auf die CPU wartet. DLSS-Frame-Generation (`-FrameGen` oder Frame generation = dlss im F9-Menü) zeigt etwa zwei Frames für jeden echten an; sie bleibt standardmäßig aus, bis die erzeugten Frames mit eigenen Augen geprüft wurden. Batch 5 hat außerdem Schalter verworfen, die etwas kaputt machten, darunter `PIPELINE_PIECES` (schwarzer Bildschirm) und `GUARD_PUBLISH_TRY` (ein Absturz). Der Raytracing-Builder des Spiels funktioniert, wenn er eingeschaltet wird, läuft dann aber mit 0,6-1,1 fps und bleibt daher aus.
+Upscaling auf 3840x2160 Ausgabe stürzt nicht mehr ab: Drei Starts mit Upscaling liefen ohne Division durch null (0xc0000094). DLSS-Upscaling sieht scharf aus, bringt aber keine höhere Bildrate als der eigene Upscaler des Spiels, der dieselben 2560x1440 rendert. DLSS-Frame-Generation (`-FrameGen` oder Frame generation = dlss im F9-Menü) zeigt etwa zwei Frames für jeden echten an; sie bleibt standardmäßig aus, bis die erzeugten Frames mit eigenen Augen geprüft wurden. Batch 5 hat außerdem Schalter verworfen, die etwas kaputt machten, darunter `PIPELINE_PIECES` (schwarzer Bildschirm) und `GUARD_PUBLISH_TRY` (ein Absturz). Der Raytracing-Builder des Spiels funktioniert, wenn er eingeschaltet wird, läuft dann aber mit 0,6-1,1 fps und bleibt daher aus.
+
+### Langer Lauf
+
+Gemessen: 15 min 00 s auf RTX 5090 + Ryzen 9 9950X3D, Ausgabe 3840x2160, eigenes Upscaling des Spiels, Launcher-Standards mit Überschreibungen, Build ee99ef6f.
+
+| Durchschnitt | 1 % Low | 0,1 % Low | Median-Frame | Frame im 99. Perzentil |
+| --- | --- | --- | --- | --- |
+| 20,1 fps | 5,8 fps | 1,9 fps | 46,5 ms | 106,5 ms |
+
+| Frames über | 50 ms | 100 ms | 250 ms |
+| --- | --- | --- | --- |
+| Pro Minute | 450,66 | 14,53 | 0,73 |
+| Im Lauf | 6760 | 218 | 11 |
+
+Vom Start bis zum ersten Frame der Spielwelt vergingen 37,1 s. Abgelehnte Pipelines: 1. Treiber-Resets während des Laufs: 0.
+
+Berechnet von `tools/dev.py report` aus dem Log des Laufs (18068 Frames ab dem ersten Frame der Spielwelt, Laden eingeschlossen). Die 1-%- und 0,1-%-Lows sind die durchschnittliche Bildrate der langsamsten 1 % und 0,1 % der Frames.
+
+Das ist ein einzelner Lauf von 15 Minuten, und er misst eher Stabilität und Speicher als die Bildrate im Spiel: Er begann im Diner und stand ohne Eingabe ab der zweiten Minute am Gefängnisfenster. In seinen ersten 9 Minuten belegte der Test eines anderen Programms etwa 11 CPU-Kerne; die Minuten 10 bis 15 liefen ohne ihn mit 20,6-25,0 fps und einem Frame im 99. Perzentil von 64-81 ms. Der Speicher des Spiels wuchs in den ersten 5 Minuten um 6,9 GB und blieb danach gleich (91 MB mehr über die letzten 10). Die Diner-Werte oben bleiben die maßgebliche Bildrate, bis ein sauberer langer Lauf im Spiel sie ersetzt.
 
 ### Testrechner
 
@@ -136,14 +155,15 @@ python tools/dev.py gate       # alle Tests, schlägt bei jeder Warnung fehl
 - **Der Telefonbildschirm zeigt kein Bild** in der Tischaufnahme im Diner: Das gesprungene Glas wird gezeichnet, der Bildschirm darunter bleibt dunkel ([#115](https://github.com/kylepelham/El1xr/issues/115)).
 - **Die Fotoansicht ist schwarz.** In der Gefängniszelle zeigt das Betrachten des Fotos aus der Nähe (LT zum Zoomen) einen schwarzen Bildschirm ([#337](https://github.com/kylepelham/El1xr/issues/337)). Wird untersucht.
 - **Hoher Speicherverbrauch.** Der Spielprozess erreicht Spitzen von 33-35 GB. Mit einer zu kleinen Auslagerungsdatei stürzt er ab, wenn Windows der Commit-Speicher ausgeht. Der Test-PC läuft mit einer 64-GB-Auslagerungsdatei.
+- **Natives 4K-Rendering geht der Speicher aus.** Das Rendern in vollen 3840x2160 (Skalierung 1.0) statt des eigenen Upscalings des Spiels aus 2560x1440 erschöpft derzeit den Speicher des Spiels. Daran wird gearbeitet ([#317](https://github.com/kylepelham/El1xr/issues/317)).
 - **Langsames Streaming.** Nach dem Betreten der Spielwelt dauert es etwa 72 s, bis alle Assets geladen sind; bis dahin ploppen Objekte auf.
-- **Der Frame wartet auf die CPU.** Einen Frame vorzubereiten und abzuschicken kostet 15,7-21,2 ms CPU-Zeit, und deshalb bringt Upscaling keine höhere Bildrate.
+- **Der Frame wartet auf die CPU.** Einen Frame vorzubereiten und abzuschicken kostet 15,7-21,2 ms CPU-Zeit.
 - **Raytracing-Beleuchtung ist aus.** Das Spiel baut seine Raytracing-Strukturen in Software; dieser Builder funktioniert, läuft aber mit 0,6-1,1 fps und bleibt daher aus.
 - **Ein einziger Referenzrechner.** Die aktuellen Werte stammen von der oben genannten RTX 5090. Andere GPUs wurden mit dem aktuellen Build noch nicht gemessen.
 
 ## Wie es weitergeht
 
-Ziel sind stabile 30 fps in 4K auf der RTX 5090, danach keine Ruckler und keine Grafikfehler. Jede neue Änderung bleibt standardmäßig ausgeschaltet, bis ruhige Testläufe sie bestätigen.
+Ziel sind stabile 30 fps bei 3840x2160 Ausgabe (vom eigenen Upscaler des Spiels aus 2560x1440 hochgerechnet) auf der RTX 5090, danach keine Ruckler und keine Grafikfehler. Jede neue Änderung bleibt standardmäßig ausgeschaltet, bis ruhige Testläufe sie bestätigen.
 
 - **Weniger CPU-Zeit pro Frame**: Der Frame ist CPU-gebunden, daher verlagern die nächsten Batches weiter Arbeit für das Abschicken und die Texturprüfung vom Frame-Thread weg.
 - **Die Quadrate am Fenster**, **Haut, die schwarz wird** ([#35](https://github.com/kylepelham/El1xr/issues/35)) und **die schwarze Fotoansicht** ([#337](https://github.com/kylepelham/El1xr/issues/337)).
