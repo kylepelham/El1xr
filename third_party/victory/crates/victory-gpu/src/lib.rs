@@ -281,6 +281,7 @@ mod zero_fill;
 mod shadow_idle;
 #[cfg(windows)]
 mod face_watch;
+mod exposure_reset_skip;
 #[cfg(windows)]
 mod exposure_watch;
 #[cfg(windows)]

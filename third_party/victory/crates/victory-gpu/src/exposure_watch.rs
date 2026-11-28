@@ -99,6 +99,24 @@ pub(crate) fn registers(words: &[u32]) -> (Vec<Option<u32>>, bool) {
     (xs, zero)
 }
 
+/// (inspectview, #337) Every register the reset and calculate passes read
+/// from their constant buffer, all four lanes as floats (`54:[..] 55:[..]`):
+/// the fit (54-56), the curve range (63), the manual/curve switches (64,
+/// 65) and the clamp (66: min, max, offset, scale). From these and the
+/// luminance texel (`+32`'s `.y`) the reset value can be worked out by
+/// hand and set against `rt0_texel`. Registers past the buffer are left out.
+pub(crate) fn vectors(words: &[u32]) -> String {
+    REGISTERS
+        .iter()
+        .filter_map(|&r| {
+            let w = words.get(4 * r..4 * r + 4)?;
+            let v: Vec<f32> = w.iter().map(|&x| f32::from_bits(x)).collect();
+            Some(format!("{r}:{v:?}"))
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// The first texel of a 1x1 R32G32B32A32 target as its title memory holds
 /// it (texel (0,0) is at the start in every console layout).
 pub(crate) fn texel(words: &[u32]) -> Option<[f32; 4]> {
@@ -202,6 +220,16 @@ mod tests {
         assert!(!zero);
         assert_eq!(xs[5], Some(1));
         assert_eq!(registers(&words[..4 * 60]).0[3], None);
+    }
+
+    #[test]
+    fn vectors_show_every_lane_of_each_register_in_the_buffer() {
+        let mut words = vec![0u32; 67 * 4];
+        words[4 * 66..4 * 66 + 4].copy_from_slice(&[-10.0f32, 4.0, 0.5, 0.0].map(f32::to_bits));
+        let text = vectors(&words);
+        assert!(text.starts_with("54:[0.0, 0.0, 0.0, 0.0]"), "{text}");
+        assert!(text.ends_with("66:[-10.0, 4.0, 0.5, 0.0]"), "{text}");
+        assert!(!vectors(&words[..4 * 60]).contains("63:"));
     }
 
     /// #545's texel reads back as itself.

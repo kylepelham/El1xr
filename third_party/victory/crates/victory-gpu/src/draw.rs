@@ -2157,6 +2157,13 @@ impl State {
             // Its geometry stage would turn each triangle into a rectangle.
             once!("a rectangle pipeline drawn with another topology");
         }
+        if crate::exposure_reset_skip::on()
+            && crate::exposure_reset_skip::skips(p.stages.iter().map(|s| s.shader.hash.as_str()))
+        {
+            crate::exposure_reset_skip::skipped();
+            crate::drop_why::set("exposure reset skipped (VICTORY_EXPOSURE_RESET_SKIP, a hack)");
+            return false;
+        }
         // `VICTORY_SKIN_FILL=1`: skin's probe inputs before its first draw of a frame.
         if crate::skin_fill::on() {
             self.skin_fill(list, p);
