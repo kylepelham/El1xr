@@ -30,6 +30,7 @@ import json
 import os
 import shutil
 import signal
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -221,13 +222,25 @@ def builds_idle(psutil_module=None) -> Iterator[int]:
                 pass
 
 
+def is_worktree_tool(exe: str) -> bool:
+    """Whether the program at `exe` is a writer's: anything run from a worktree (cargo test
+    executables in `target/*/deps`, offline `victory translate`, copies of either), or a copy run
+    from a job's folder under the coordination root (`AnyXboxX-coord/<job>/dev/victory_near.exe`:
+    rtlight's renamed victory.exe for an offline compare took 26 cores in a quiet run). Matched by
+    where it lives, never by name. The coordination root's Python venv is shared tooling, not a
+    writer's program."""
+    exe = (exe or "").lower().replace("/", "\\")
+    if "\\anyxboxx-wt\\" in exe:
+        return True
+    root, sep, rest = exe.partition("\\anyxboxx-coord\\")
+    return bool(sep) and not rest.startswith("venv\\") and "\\" in rest
+
+
 def _worktree_tools(psutil) -> list:
-    """Windowless programs run from a worktree's cargo target (offline `victory translate`, test
-    executables started by hand), which `_build_tree` does not see."""
+    """Writers' programs outside cargo (`is_worktree_tool`), which `_build_tree` does not see."""
     found = []
     for proc in psutil.process_iter(["exe"]):
-        exe = (proc.info.get("exe") or "").lower().replace("/", "\\")
-        if "\\anyxboxx-wt\\" in exe and "\\target\\" in exe:
+        if is_worktree_tool(proc.info.get("exe") or ""):
             found.append(proc)
     return found
 
@@ -390,8 +403,9 @@ def builds_suspended(
     priority, but no test may share the card with the game). Yields how many were suspended at the
     start. Installs SIGINT/SIGTERM/SIGBREAK handlers (on the main thread) and an atexit hook so
     suspended processes are always resumed on exit, and records suspended PIDs in `state_file` (when
-    given) so `resume_stale_builds` / `dev.py resume-builds` can recover after an uncatchable kill.
-    A no-op without psutil."""
+    given) so `resume_stale_builds` / `dev.py resume-builds` can recover after an uncatchable kill;
+    with a state file, a detached resume guard (`_start_resume_guard`) resumes them as soon as this
+    dev.py is gone, without waiting for the next dev.py. A no-op without psutil."""
     psutil = psutil_module
     if psutil is None:
         try:
@@ -489,6 +503,11 @@ def builds_suspended(
                 pass
 
     atexit.register(resume_all)
+    # (only with the real psutil: tests' fake processes must never meet a real guard)
+    guard = (
+        _start_resume_guard(state_file, me.pid, owner_created)
+        if state_file is not None and psutil_module is None else None
+    )
     try:
         sweep()
         first = len(paused)
@@ -501,12 +520,83 @@ def builds_suspended(
             resume_all()
         finally:
             atexit.unregister(resume_all)
+            _stop_resume_guard(guard)
             for sig, prev in prev_handlers.items():
                 with contextlib.suppress(OSError, ValueError):
                     signal.signal(sig, prev)
             resuming = False
         if deferred:
             _raise_for_signal(*deferred[0])
+
+
+# Windows creation flags for the resume guard: no console, its own process group, and out of the
+# launcher's job object when the job allows it (a killed tree must not take the guard with it).
+_DETACHED_PROCESS = 0x00000008
+_CREATE_NEW_PROCESS_GROUP = 0x00000200
+_CREATE_BREAKAWAY_FROM_JOB = 0x01000000
+_CREATE_NO_WINDOW = 0x08000000
+
+
+def _start_resume_guard(state_file: Path, owner_pid: int, owner_created: float | None, popen=None):
+    """Starts a small detached process (`python dev_throttle.py resume-guard ...`) that outlives a
+    `--quiet` run killed without a chance to clean up (TerminateProcess, a tree kill): once the run's
+    dev.py is gone it resumes what that run suspended (`resume_guard`). The run stops it when it
+    resumes them itself. Returns the process, or None if it could not start (the state file and
+    `resume_stale_builds` at the next dev.py start are the fallback)."""
+    import subprocess
+
+    popen = popen or subprocess.Popen
+    cmd = [sys.executable, str(Path(__file__).resolve()), "resume-guard", str(owner_pid),
+           repr(owner_created), str(state_file)]
+    kwargs: dict = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
+                    "close_fds": True}
+    if os.name == "nt":
+        base = _DETACHED_PROCESS | _CREATE_NEW_PROCESS_GROUP | _CREATE_NO_WINDOW
+        for flags in (base | _CREATE_BREAKAWAY_FROM_JOB, base):
+            try:
+                return popen(cmd, creationflags=flags, **kwargs)
+            except OSError:
+                continue
+        return None
+    try:
+        return popen(cmd, start_new_session=True, **kwargs)
+    except OSError:
+        return None
+
+
+def _stop_resume_guard(guard) -> None:
+    if guard is None:
+        return
+    with contextlib.suppress(Exception):
+        guard.kill()
+    with contextlib.suppress(Exception):
+        guard.wait(timeout=5)
+
+
+def resume_guard(
+    owner_pid: int, owner_created: float | None, state_file: Path, psutil_module=None,
+    poll_s: float = 2.0, sleep: Callable[[float], None] = time.sleep,
+) -> list[int]:
+    """The resume guard's loop: waits while the owning dev.py lives and its state file is there;
+    when the owner is gone with the file left behind, resumes the PIDs recorded there (as
+    `resume_stale_builds`, which leaves them while another run holds the gpu lock, so it waits for
+    that run too). Returns what it resumed."""
+    psutil = psutil_module
+    if psutil is None:
+        try:
+            import psutil
+        except ImportError:
+            return []
+    while True:
+        if not state_file.exists():
+            return []
+        data = _read_suspended_state(state_file)
+        if data is not None and data.get("owner_pid") != owner_pid:
+            return []  # another run's state now: its own guard and cleanup own it
+        if not _pid_alive(psutil, owner_pid, owner_created):
+            if not held_by_other(state_file.parent / "gpu.lock"):
+                return resume_suspended_builds(psutil_module=psutil, state_file=state_file)
+        sleep(poll_s)
 
 
 def _watch_loop(stop: threading.Event, rescan_s: float, sweep: Callable[[], None]) -> None:
@@ -1124,3 +1214,9 @@ def _settled_free(before: float, free_fn: Callable[[], float | None], sleep: Cal
         sleep(0.5)
         free = free_fn()
     return free
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 5 and sys.argv[1] == "resume-guard":
+        created = None if sys.argv[3] == "None" else float(sys.argv[3])
+        resume_guard(int(sys.argv[2]), created, Path(sys.argv[4]))
