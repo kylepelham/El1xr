@@ -51,6 +51,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_CARD_RECORD_SEND", "Records card sync and compare lists on the send thread."),
     ("VICTORY_CARD_SIDE", "Keeps buffers that shaders touch in card memory, not system memory."),
     ("VICTORY_CARD_WRITE_KEEP", "Bake writes into a new on-demand mip still get tiles, so they land."),
+    ("VICTORY_CHAR_KEEP_STRICT", "Character texture slots never show another texture while they load."),
     ("VICTORY_COMPARE_APART", "Runs the card copy compare in its own submission after the game's lists."),
     ("VICTORY_COMPUTE_QUAD_LOD", "Compute texture samples pick their mip from lane quads, not level 0."),
     ("VICTORY_CONSOLE_FORMATS", "Targets in console-only colour formats get a host stand-in, not none."),

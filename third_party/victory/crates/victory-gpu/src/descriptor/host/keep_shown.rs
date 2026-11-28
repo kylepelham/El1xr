@@ -153,6 +153,26 @@ fn stand_in_reading(old: &View, new: &View, keep: u8, read: impl Fn(u64, &mut [u
     kept
 }
 
+/// `VICTORY_CHAR_KEEP_STRICT=1` (`crate::char_keep`): whether slot `index`, one a character
+/// material or bake draw read lately, written with `new` (another texture), must not go on
+/// showing `old` (it is made null and its texture wanted first). Only the same texture moved
+/// whole may stand in: another of its description elsewhere is often another ped's map.
+pub(super) fn char_refuses(index: u32, old: &View, new: &View) -> bool {
+    if !crate::char_keep::on() || !crate::char_keep::noted(index) {
+        return false;
+    }
+    let refused = char_refuses_reading(old, new, |at, out| crate::host::read_into(at as *const u8, out));
+    crate::char_keep::counted(!refused);
+    if refused && crate::material_demand::on() {
+        crate::material_demand::want(&[index]);
+    }
+    refused
+}
+
+fn char_refuses_reading(old: &View, new: &View, read: impl Fn(u64, &mut [u8]) -> bool) -> bool {
+    !(kin(old, new) == Kin::Moved && moved_whole(old, new, read))
+}
+
 /// Whether the memories of two views of one texture description placed in
 /// two places begin and end with the same bytes (4 KiB at each end, all of
 /// it under 8 KiB), of the mips both views show. False where either cannot
@@ -305,5 +325,43 @@ mod tests {
         assert!(stand_in_as(&old, &moved, 1) && stand_in_as(&old, &sized, 1));
         assert!(!stand_in_as(&old, &other, 1) && stand_in_as(&old, &other, 2));
         assert!(!stand_in_as(&old, &cube, 2));
+    }
+
+    /// (#115) A character slot keeps showing its old texture only where that is the same
+    /// texture moved whole: never another of its size and format (another ped's jacket), nor
+    /// one of another size, shape or dimension, nor one whose memory cannot be read.
+    #[test]
+    fn a_character_slot_shows_only_its_own_texture_moved() {
+        let texture = [3, 0, 0, 0, 1024, 0, 1024, 0xa_0001, 71, 1, 0, 0x105, 0, 0];
+        let old = placed(texture, 71, 4, 0x1000_0000);
+        let moved = placed(texture, 71, 4, 0x2000_0000);
+        let mut half = texture;
+        (half[4], half[6], half[7]) = (512, 512, 0x9_0001);
+        let sized = placed(half, 71, 4, 0x2000_0000);
+        let mut wide = texture;
+        wide[6] = 512;
+        let other = placed(wide, 71, 4, 0x2000_0000);
+        let cube = placed(texture, 71, 9, 0x2000_0000);
+        let alike = |_: u64, out: &mut [u8]| {
+            out.fill(7);
+            true
+        };
+        let n = std::cell::Cell::new(0u8);
+        let unlike = |_: u64, out: &mut [u8]| {
+            n.set(n.get().wrapping_add(1));
+            out.fill(n.get());
+            true
+        };
+        assert!(!char_refuses_reading(&old, &moved, alike), "the same texture moved: kept");
+        assert!(char_refuses_reading(&old, &moved, unlike), "another of its description: null");
+        assert!(char_refuses_reading(&old, &moved, |_, _| false), "unreadable: null");
+        assert!(char_refuses_reading(&old, &sized, alike));
+        assert!(char_refuses_reading(&old, &other, alike));
+        assert!(char_refuses_reading(&old, &cube, alike));
+        // with the switch off (the default), nothing is refused
+        if std::env::var_os("VICTORY_CHAR_KEEP_STRICT").is_none() {
+            crate::char_keep::note(&[902_001]);
+            assert!(!char_refuses(902_001, &old, &other));
+        }
     }
 }

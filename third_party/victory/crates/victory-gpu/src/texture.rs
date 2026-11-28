@@ -1033,6 +1033,7 @@ pub(crate) fn forget(resource: usize) {
     }
     crate::target_reuse::forget(resource);
     crate::face_watch::result_gone(resource);
+    crate::bake_check::forget(resource);
 }
 
 /// `texture`'s size, format, mips and layers, for a log line.
