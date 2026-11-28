@@ -9,16 +9,22 @@ use victory_core::settings::on_change;
 use victory_gpu::upscale_live::{Live, Request, parse_quality, request};
 
 /// Registers the hooks once the image is patched: `upscale` when the title's
-/// upscale dispatch is ours (`VICTORY_UPSCALE` was set and taken).
-pub fn register(upscale: bool) {
+/// upscale dispatch is ours (`VICTORY_UPSCALE` was set and taken), `live_res`
+/// when `VICTORY_LIVE_RESOLUTION=1` found the render size (`crate::live_res`).
+pub fn register(upscale: bool, live_res: bool) {
+    if live_res {
+        crate::live_res::register();
+    }
     if upscale {
-        on_change("VICTORY_UPSCALE", |v| match Live::parse(v) {
-            Some(mode) => request(Request {
-                mode: Some(mode),
-                ..Request::default()
-            }),
-            None => tracing::warn!(value = v, "VICTORY_UPSCALE: not an upscaler; unchanged"),
-        });
+        if !live_res {
+            on_change("VICTORY_UPSCALE", |v| match Live::parse(v) {
+                Some(mode) => request(Request {
+                    mode: Some(mode),
+                    ..Request::default()
+                }),
+                None => tracing::warn!(value = v, "VICTORY_UPSCALE: not an upscaler; unchanged"),
+            });
+        }
         on_change("VICTORY_DLSS_QUALITY", |v| match parse_quality(v) {
             Some(q) => request(Request {
                 quality: Some(q),
