@@ -8774,6 +8774,8 @@ impl Host {
             };
         }
         let p = presenter.as_mut()?;
+        // `VICTORY_PRESENT_BESIDE`: the last Present has returned before the chain is touched.
+        crate::present_beside::wait();
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);

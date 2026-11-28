@@ -299,6 +299,8 @@ mod skin_fill;
 #[cfg(windows)]
 mod ramline;
 #[cfg(windows)]
+mod present_beside;
+#[cfg(windows)]
 mod working_set_floor;
 #[cfg(windows)]
 mod shadow;
