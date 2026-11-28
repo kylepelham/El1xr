@@ -38,6 +38,7 @@ pub use alias_later::map_aliases_later;
 mod probe;
 mod section_mb;
 mod side_by_side;
+mod tell_joined;
 /// `VICTORY_UNMAP_LATER=1`: a call's pure unmaps done by a thread of their own.
 mod unmap_later;
 
@@ -1786,6 +1787,12 @@ fn work_line() {
         if w[5] == 0 { 0.0 } else { w[6] as f64 / w[5] as f64 },
         unmap_later::line(secs),
     );
+    if tell_joined::on() {
+        tracing::info!("{}", tell_joined::line(secs));
+    }
+    if let Some(line) = victory_gpu::remap_split_line(secs) {
+        tracing::info!("{line}");
+    }
     if let Some(line) = probe::line(secs) {
         tracing::info!("{line}");
     }
@@ -1856,14 +1863,25 @@ fn told_gpu(tell: impl FnOnce()) {
 /// views reaching past them, which `unmap` takes away and maps again in
 /// part. Reads of title memory elsewhere go on meanwhile.
 #[track_caller]
-fn changing(physical: &Physical, base: usize, len: usize) -> victory_gpu::Remapping {
+fn changing(physical: &Physical, base: usize, len: usize) -> Changing {
     let (lo, hi) = touched(physical, base, len);
     let asked = std::time::Instant::now();
     let held = victory_gpu::title_memory_remapping_range(lo, (hi - lo).max(1));
     let us = asked.elapsed().as_micros() as u64;
     CALL_SPLIT[3].fetch_add(us, Ordering::Relaxed);
     victory_gpu::hitch::remap_note(victory_gpu::hitch::remap_part::REMAP_LOCK_US, us);
-    held
+    Changing {
+        _joined: tell_joined::begin(),
+        _held: held,
+    }
+}
+
+/// What [`changing`] holds: the views made meanwhile are told
+/// (`VICTORY_REMAP_TELL_JOINED`) before the remapping lock goes (fields
+/// drop in order).
+struct Changing {
+    _joined: tell_joined::Joined,
+    _held: victory_gpu::Remapping,
 }
 
 /// The addresses a change of `[base, base + len)` touches: those, and the
@@ -2050,18 +2068,16 @@ fn noted(
     slice.section.mark_touched(slice.index, n);
     #[cfg(feature = "diagnostics")]
     let books = std::time::Instant::now();
-    told_gpu(|| {
-        // New contents, read-write: the GPU side's copies no longer guard it
-        // (what `unmap` maps again too: its protection is the view's, anew).
-        victory_gpu::title_memory_remapped(base, len);
-        // What the range shows now, for the GPU side's in-place census.
-        victory_gpu::title_memory_view(
-            base,
-            len,
-            slice.section.handle as usize,
-            (slice.index * PAGE) as u64,
-        );
-    });
+    let (section, offset) = (slice.section.handle as usize, (slice.index * PAGE) as u64);
+    if !tell_joined::view_made(base, len, section, offset) {
+        told_gpu(|| {
+            // New contents, read-write: the GPU side's copies no longer guard it
+            // (what `unmap` maps again too: its protection is the view's, anew).
+            victory_gpu::title_memory_remapped(base, len);
+            // What the range shows now, for the GPU side's in-place census.
+            victory_gpu::title_memory_view(base, len, section, offset);
+        });
+    }
     if fresh {
         for k in 0..n {
             let shown = physical.shown.entry(slice.key(k)).or_default();
@@ -2167,6 +2183,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         victory_gpu::titlemem::title_range_free(at);
         // Only the unmapped intersection is invalidated here; surviving tails
         // are invalidated in `map_again` when their views are mapped anew.
+        tell_joined::flush();
         told_gpu(|| victory_gpu::title_memory_remapped(at + lo, hi - lo));
         if at < base || at + size > end {
             SPLITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
