@@ -192,7 +192,6 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_SHADOW_TILE_WATCH", "Logs sun-shadow tile programs that changed path between frames."),
     ("VICTORY_SHADOW_TRACE_IDLE", "Without ray hits, the sun shadow trace runs no groups (no lit tiles)."),
     ("VICTORY_SHARED_CONVERSIONS", "A shader two threads miss at once is translated once and shared."),
-    ("VICTORY_SINGLE_WAVE_LDS_SYNC", "Adds TGSM barriers to single-wave LDS shaders on 32-lane GPUs (ITS fix)."),
     ("VICTORY_SKIN_FILL", "Fills skin's probe radiance atlas with ambient light before skin draws."),
     ("VICTORY_SKIN_WATCH", "Logs per frame how skin lighting passes ran and what they wrote."),
     ("VICTORY_SPARSE_ZERO_SAFE", "Writes zeros for unmapped pages only where memory is committed."),

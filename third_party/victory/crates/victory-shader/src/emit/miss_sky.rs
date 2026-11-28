@@ -42,7 +42,7 @@ const PROGRAMS: [(&[u8], usize, Switch); 2] = [
 /// producing the sky-visibility blend weight `v18` (`0..1`) right before the
 /// `v_cmpx_lt_f32 exec_lo, 0, v18` guard for Stage C (sky/cubemap/clouds).
 const PROBE_SKY_WEIGHT: (&[u8], usize) = (
-    b"indirect_diffuse_lighting:CS_ScreenProbe_RayMiss_80a88544_Wrapped\0",
+    b"\0CS_ScreenProbe_RayMiss_80a88544_Wrapped\0",
     0x1ee4,
 );
 
@@ -184,7 +184,7 @@ mod tests {
         let vol = b"..\0sr_tracing:CS_RayMiss_Volumetrics_3c5d8c00_Wrapped\0..";
         let glass = b"..\0sr_tracing:CS_DeferredFallbacksAlpha_SkyProbe_99ec4412_Wrapped\0..";
         let water = b"..\0sr_tracing:CS_DeferredFallbacksWater_SkyProbe_05c8acba_Wrapped\0..";
-        let probe = b"..\0indirect_diffuse_lighting:CS_ScreenProbe_RayMiss_80a88544_Wrapped\0..";
+        let probe = b"..\0CS_ScreenProbe_RayMiss_80a88544_Wrapped\0..";
         let all = [Some(0.0), Some(0.5), Some(0.25)];
         assert_eq!(store_in(miss, all), Some((0x5948, 0.0)));
         assert_eq!(store_in(glass, all), Some((0x3dd8, 0.5)));
@@ -206,7 +206,7 @@ mod tests {
         assert_eq!(scale_at(0x3dd8), None);
         STORE.set(None);
         assert_eq!(scale_at(0x5948), None);
-        let p = b"..\0indirect_diffuse_lighting:CS_ScreenProbe_RayMiss_80a88544_Wrapped\0..";
+        let p = b"..\0CS_ScreenProbe_RayMiss_80a88544_Wrapped\0..";
         PROBE_WEIGHT.set(probe_weight_in(p, [None, None, Some(0.0)]));
         assert_eq!(probe_sky_weight_at(0x1ee4), Some(0.0));
         assert_eq!(probe_sky_weight_at(0x5948), None);

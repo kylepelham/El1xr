@@ -171,9 +171,6 @@ fn build(wave_wide: bool, wave_pairs: bool, wave_pairs_vt: bool, strict: bool) -
     if victory_shader::emit::scrub_keep_int() {
         h.update(b"VICTORY_SCRUB_KEEP_INT=1");
     }
-    if victory_shader::emit::single_wave_lds_sync() {
-        h.update(b"VICTORY_SINGLE_WAVE_LDS_SYNC=1");
-    }
     h.update(include_bytes!("shader_cache.rs"));
     *h.finalize().as_bytes()
 }

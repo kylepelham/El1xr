@@ -220,7 +220,6 @@ pub(crate) fn nan_scrub() -> bool {
 #[cfg(test)]
 thread_local! {
     pub(crate) static TEST_SCRUB_KEEP_INT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-    pub(crate) static TEST_SINGLE_WAVE_LDS_SYNC: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// `VICTORY_SCRUB_KEEP_INT=1` (off by default): `image_store` does not run
@@ -234,21 +233,6 @@ pub fn scrub_keep_int() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_SCRUB_KEEP_INT").is_ok_and(|v| v.trim() == "1"))
-}
-
-/// `VICTORY_SINGLE_WAVE_LDS_SYNC=1` (off by default): on a 32-lane host,
-/// emit TGSM barriers (`split_lds`) for single-wave (`group <= 32`) compute
-/// shaders that share LDS without console `s_barrier` (e.g.
-/// `CS_SSSTileClassification`), preventing NVIDIA ITS warp divergence races.
-pub fn single_wave_lds_sync() -> bool {
-    #[cfg(test)]
-    if let Some(v) = TEST_SINGLE_WAVE_LDS_SYNC.get() {
-        return v;
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("VICTORY_SINGLE_WAVE_LDS_SYNC").is_ok_and(|v| v.trim() == "1")
-    })
 }
 
 impl<'a> Lower<'a> {

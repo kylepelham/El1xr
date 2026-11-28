@@ -108,7 +108,7 @@ pub(super) mod halves_lane;
 #[path = "wide_auto.rs"]
 pub(super) mod wide_auto;
 pub(crate) use halves::nan_scrub;
-pub use halves::{scrub_keep_int, single_wave_lds_sync};
+pub use halves::scrub_keep_int;
 use halves::{all_lane_blocks, lane_constant_masks, lane_scalars, lds_meetings, whole_masks};
 pub(super) use halves::{branches_around, lane_uniform};
 
@@ -1274,30 +1274,6 @@ impl<'a> Lower<'a> {
                         s.lds_dwords > 0,
                         why.join(", ")
                     );
-                }
-            }
-            if !split_lds
-                && single_wave_lds_sync()
-                && host_max_wave() == 32
-                && s.lds_dwords > 0
-                && group <= 32
-            {
-                let lds = |i: &Inst| {
-                    matches!(i.fields, Fields::Ds { .. })
-                        && !(i.name().starts_with("ds_swizzle") || i.name().contains("permute"))
-                };
-                if let Some(all) = all_lane_blocks(x.st) {
-                    let ok = p.blocks.iter().enumerate().all(|(b, blk)| {
-                        blk.insts
-                            .iter()
-                            .all(|inst| !lds(inst) || all.get(b).copied().unwrap_or(false))
-                    });
-                    if ok {
-                        split_lds = true;
-                    } else if let Some(meet) = lds_meetings(p, x.st, &all) {
-                        lds_meet = Some((all, meet));
-                        split_lds = true;
-                    }
                 }
             }
             if wave == 32 && x.native.wave64 {
