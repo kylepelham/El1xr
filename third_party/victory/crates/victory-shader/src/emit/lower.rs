@@ -3137,6 +3137,13 @@ impl<'a> Lower<'a> {
     /// (and drops writes) through the null view at the first slot, and its
     /// number is left for the host, for lanes that run (`guard`).
     fn memory(&mut self, lo: V, hi: V, guard: Option<V>) -> (V, V) {
+        let (handle, byte, _) = self.memory_entry(lo, hi, guard);
+        (handle, byte)
+    }
+
+    /// The copy number is zero for a missing page. A BVH walker needs this
+    /// distinction because zero is a valid child pointer in a box node.
+    pub(super) fn memory_entry(&mut self, lo: V, hi: V, guard: Option<V>) -> (V, V, V) {
         use super::shader::{
             MEMORY_FAULTS, MEMORY_PAGES, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE,
         };
@@ -3202,7 +3209,7 @@ impl<'a> Lower<'a> {
         let k64k = k(self, 0xFFFF);
         let within = self.s.m.bin(c, Bin::And, lo, k64k);
         let byte = self.s.m.bin(c, Bin::Add, start, within);
-        (h, byte)
+        (h, byte, copy)
     }
 
     /// `global_load_*`, `global_store_*` and `global_atomic_*` on title
