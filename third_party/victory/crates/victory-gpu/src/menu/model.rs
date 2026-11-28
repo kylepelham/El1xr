@@ -61,6 +61,14 @@ pub trait MenuModel: Send {
     fn supports_player(&self) -> bool {
         false
     }
+    /// Whether this menu draws in the plain trainer style (`VICTORY_MOD_MENU_PLAYER`).
+    fn plain(&self) -> bool {
+        false
+    }
+    /// Whether no game run has confirmed `name` yet (the plain style says so beside its label).
+    fn untested(&self, _name: &str) -> bool {
+        false
+    }
 }
 
 /// The live registry. `save` is the registry's; in tests it never writes (the menu saves restart

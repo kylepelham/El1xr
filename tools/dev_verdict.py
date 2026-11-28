@@ -18,10 +18,20 @@ agrees in sign and the mean is at least FW_MIN_DIFF, INCONCLUSIVE otherwise (one
 FW_MIN_DIFF). The steady p99 difference is printed beside it. Runs whose `machine load:` lines show other programs
 over NOISY_OTHERS_CORES cores, or a CPU clock more than NOISY_CLOCK_DROP under the plan's median, are `noisy` and
 left out. The median rule's verdict is kept in the row as `median rule`.
+
+When every paired run also has the cell window (`cw_fps`, world entry +80..150 s, runs of 180 s or more), the pairs
+are judged on it instead, with CELL_MIN_DIFF: the static cell shot halves the run-to-run spread of the diner window.
+
+Live arms (#273 round 6h): each B segment is compared with the mean of the A segments around it (log fps, frame-
+weighted over its pacing windows; a linear drift cancels). KEEP / DROP when the mean of those differences clears both
+LIVE_PAIRED_FLOOR_PCT (twice the 2.8 % null spread measured in the cell) and twice its own standard error;
+INCONCLUSIVE otherwise, and always when a judged segment starts before world entry +80 s (the diner cutscene changes
+shot every few seconds: 10 % null spread). The median rule stays in the row.
 """
 
 from __future__ import annotations
 
+import math
 import statistics
 
 import dev_live
@@ -38,6 +48,8 @@ MIN_FLOOR = {"fps": 0.5, "prep_ms": 1.0, "steady_p99_ms": 5.0, "world_over250": 
 LIVE_DEFAULT_FLOOR = {"fps": 2.0, "prep_ms": 4.0, "p50_ms": 4.0, "p99_ms": 15.0, "over100_min": 3.0, "over250_min": 1.0}
 LIVE_MIN_FLOOR = {"fps": 0.3, "prep_ms": 0.5, "p50_ms": 0.5, "p99_ms": 3.0, "over100_min": 0.5, "over250_min": 0.2}
 FW_MIN_DIFF = 2.0
+CELL_MIN_DIFF = 1.0
+LIVE_PAIRED_FLOOR_PCT = 5.5
 NOISY_OTHERS_CORES = 1.0
 NOISY_CLOCK_DROP = 0.10
 GPU_COST = "VICTORY_GPU_COST"
@@ -107,13 +119,15 @@ def window_verdict(
 ) -> tuple[str, list[str], dict[str, float]]:
     """KEEP / DROP / INCONCLUSIVE from the pairs' fw fps differences, the reasons, and the figures."""
     fig = lambda step, key: _f(done[step]["stats"], key, 0.0)
-    d_fps = [fig(s, "fw_fps") - fig(b, "fw_fps") for s, b in pairs]
+    cell = all(done[x]["stats"].get("cw_window") for pair in pairs for x in pair)
+    key, least = ("cw_fps", CELL_MIN_DIFF) if cell else ("fw_fps", FW_MIN_DIFF)
+    d_fps = [fig(s, key) - fig(b, key) for s, b in pairs]
     d_p99 = [fig(s, "steady_p99_ms") - fig(b, "steady_p99_ms") for s, b in pairs
              if fig(s, "steady_p99_ms") > 0 and fig(b, "steady_p99_ms") > 0]
     mean = statistics.fmean(d_fps)
     spread = max(d_fps) - min(d_fps)
-    figures = {"fw_fps": mean, "fw_fps_spread": spread}
-    text = (f"fw_fps {mean:+.1f} (spread {spread:.1f} over {len(pairs)} pair{'s' if len(pairs) != 1 else ''}: "
+    figures = {key: mean, f"{key}_spread": spread}
+    text = (f"{key} {mean:+.1f} (spread {spread:.1f} over {len(pairs)} pair{'s' if len(pairs) != 1 else ''}: "
             + " ".join(f"{s:02d}-{b:02d} {d:+.1f}" for (s, b), d in zip(pairs, d_fps)) + ")")
     if d_p99:
         figures["steady_p99_ms"] = statistics.fmean(d_p99)
@@ -122,8 +136,8 @@ def window_verdict(
         return "INCONCLUSIVE", [text, "1 pair (ABBA needs 2)"], figures
     if not (all(d > 0 for d in d_fps) or all(d < 0 for d in d_fps)):
         return "INCONCLUSIVE", [text, "pairs disagree"], figures
-    if abs(mean) < FW_MIN_DIFF:
-        return "INCONCLUSIVE", [text, f"under {FW_MIN_DIFF:.0f} fps"], figures
+    if abs(mean) < least:
+        return "INCONCLUSIVE", [text, f"under {least:.0f} fps"], figures
     return ("KEEP" if mean > 0 else "DROP"), [text], figures
 
 
@@ -230,16 +244,59 @@ def live_verdict(result: dict[str, object]) -> dict[str, object]:
     keys = " ".join(f"{k}={b}" for k, (_, b) in result["keys"].items())
     row = {"set": f"{result['b']} (live vs {result['a']})", "switches": keys,
            "runs": sum(1 for s in result["segments"] if "figures" in s)}
+    paired = result.get("paired")
     if result["problems"]:
         row["verdict"], row["why"] = "INCONCLUSIVE", list(result["problems"])
-    elif not result["delta"]:
-        row["verdict"], row["why"] = "INCONCLUSIVE", ["no usable segment of one of the sets"]
-    else:
+        return {**row, "deltas": result["delta"]}
+    if result["delta"]:
         row["verdict"], row["why"] = judge(result["delta"], floor, [(k, s) for k, _, _, s in dev_live.METRICS])
         if not spread:
             row["why"].append("no same-set repeat: default floors")
+        median_rule = f"median rule: {row['verdict']} ({'; '.join(row['why'])})"
+    else:
+        row["verdict"], row["why"] = "INCONCLUSIVE", ["no usable segment of one of the sets"]
+        median_rule = "median rule: none (segments under MIN_KEPT_S of pacing windows)"
+    if paired and paired["n"] >= 2:
+        row["verdict"], why = paired_verdict(paired)
+        row["why"] = [*why, median_rule]
     row["deltas"] = result["delta"]
     return row
+
+
+def pooled_live_rows(results: list[tuple[str, dict[str, object]]]) -> list[dict[str, object]]:
+    """One row per live arm that ran in more than one launch: their bracketed differences pooled (the paired test
+    over all B segments of all its launches; diner when any launch's were)."""
+    by_arm: dict[str, list[dict[str, object]]] = {}
+    for arm, result in results:
+        if result.get("paired") and not result["problems"]:
+            by_arm.setdefault(arm, []).append(result)
+    rows = []
+    for arm, runs in by_arm.items():
+        if len(runs) < 2:
+            continue
+        diffs = [d for r in runs for d in r["paired"]["diffs"]]
+        se = statistics.stdev(diffs) / math.sqrt(len(diffs)) if len(diffs) >= 2 else float("inf")
+        paired = {"n": len(diffs), "mean_pct": statistics.fmean(diffs), "se_pct": se, "diffs": diffs,
+                  "diner": any(r["paired"]["diner"] for r in runs)}
+        verdict, why = paired_verdict(paired, len(runs))
+        keys = " ".join(f"{k}={b}" for k, (_, b) in runs[0]["keys"].items())
+        rows.append({"set": f"{runs[0]['b']} (live vs {runs[0]['a']}, {len(runs)} launches pooled)", "switches": keys,
+                     "runs": len(runs), "verdict": verdict, "why": why, "deltas": {}})
+    return rows
+
+
+def paired_verdict(paired: dict[str, object], launches: int = 1) -> tuple[str, list[str]]:
+    """KEEP / DROP / INCONCLUSIVE from a live arm's bracketed segment differences (`dev_live.bracketed`), over
+    `launches` launches (the floor shrinks with their square root)."""
+    mean, se, n = float(paired["mean_pct"]), float(paired["se_pct"]), int(paired["n"])
+    need = max(LIVE_PAIRED_FLOOR_PCT / math.sqrt(launches), 2 * se)
+    text = (f"paired fps {mean:+.1f}% (se {se:.1f}%, {n} B segments bracketed by A: "
+            + " ".join(f"{d:+.1f}" for d in paired["diffs"]) + f"; needs {need:.1f}%)")
+    if paired.get("diner"):
+        return "INCONCLUSIVE", [text, f"segments before world entry +{dev_live.CELL_FROM_WORLD_S:.0f} s (diner cutscene)"]
+    if abs(mean) < need:
+        return "INCONCLUSIVE", [text, "within noise"]
+    return ("KEEP" if mean > 0 else "DROP"), [text]
 
 
 def verdict_lines(

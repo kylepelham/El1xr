@@ -2,36 +2,59 @@
 //! Upscaler and Quality rows applied while the title runs
 //! (`victory_core::live_resolution`). Each change plans the render size from
 //! the three rows and asks for it at the next upscale; the upscaler and the
-//! DLSS mode go to `victory_gpu::upscale_live` with it. Off is a stretch at
-//! the full size (the title's own FSR 4 makes no context at 4K).
+//! DLSS mode follow on the first frame drawn at it (`victory_hle`'s ffx
+//! dispatch). Off is the stretch at the allocation (the title's own FSR 4
+//! makes no context at 4K). `VICTORY_LIVE_RES_PROBE` steps the rows on a
+//! timeline through the settings registry, as the menu would.
 
-use victory_core::live_resolution::{self, Choice, Upscaler};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use victory_core::live_resolution::{self, Choice, ROWS};
 use victory_core::render_plan::{TITLE_OUTPUT, chosen_resolution};
 use victory_core::settings::{get, on_change};
-use victory_gpu::upscale_live::{Live, Request, request};
 
-/// The rows that become live.
-const ROWS: [&str; 3] = [
-    "VICTORY_RESOLUTION",
-    "VICTORY_UPSCALE",
-    "VICTORY_UPSCALE_QUALITY",
-];
-
-/// Hooks the three rows (so the menu shows them Live) and asks for what they
-/// hold now: the title started at the full size, this is the first size.
+/// Hooks the three rows and asks for what they hold now: the title started
+/// at the allocation, this is the first size written.
 pub fn register() {
     for name in ROWS {
         on_change(name, |_| apply());
     }
     apply();
+    probe();
 }
 
-/// The upscale that stands in for the title's for `upscaler`.
-fn mode(upscaler: Upscaler) -> Live {
-    match upscaler {
-        Upscaler::Off | Upscaler::Stretch => Live::Stretch,
-        Upscaler::Dlss => Live::Dlss,
-    }
+/// `VICTORY_LIVE_RES_PROBE`: each step through `settings::set` at its time
+/// (seconds since the process started), logged as `live resolution: probe`.
+fn probe() {
+    let Ok(spec) = std::env::var(live_resolution::PROBE) else {
+        return;
+    };
+    let steps = match live_resolution::parse_probe(&spec) {
+        Ok(steps) => steps,
+        Err(why) => {
+            tracing::error!(why, "live resolution: probe refused; no change will be made");
+            return;
+        }
+    };
+    let _ = std::thread::Builder::new()
+        .name("live-res-probe".into())
+        .spawn(move || {
+            let start = victory_core::settings::started();
+            for step in steps {
+                let at = Duration::from_secs_f64(step.at_s);
+                if let Some(wait) = at.checked_sub(start.elapsed()) {
+                    std::thread::sleep(wait);
+                }
+                let done = victory_core::settings::set(step.name, &step.value);
+                tracing::info!(
+                    at_s = step.at_s,
+                    name = step.name,
+                    value = step.value,
+                    ?done,
+                    "live resolution: probe"
+                );
+            }
+        });
 }
 
 fn apply() {
@@ -44,11 +67,6 @@ fn apply() {
         started,
         victory_gpu::menu::primary_display_size,
     );
-    request(Request {
-        mode: Some(mode(choice.upscaler)),
-        quality: Some(choice.quality.ngx as i32),
-        sharpness: None,
-    });
     match live_resolution::request(choice) {
         Some(render) => tracing::info!(
             target_size = ?choice.target,
@@ -59,16 +77,23 @@ fn apply() {
         ),
         None => tracing::warn!("live resolution: not armed; unchanged"),
     }
+    watch();
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn off_is_a_stretch_and_dlss_is_dlss() {
-        assert_eq!(mode(Upscaler::Off), Live::Stretch);
-        assert_eq!(mode(Upscaler::Stretch), Live::Stretch);
-        assert_eq!(mode(Upscaler::Dlss), Live::Dlss);
+/// One watcher at a time: a change still unwritten after two seconds means
+/// no upscale was dispatched (the title skipped its upscale pass).
+fn watch() {
+    static WATCHING: AtomicBool = AtomicBool::new(false);
+    if WATCHING.swap(true, Ordering::AcqRel) {
+        return;
     }
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_secs(2));
+        WATCHING.store(false, Ordering::Release);
+        if live_resolution::waiting() {
+            tracing::warn!(
+                "live resolution: a change waited 2 s with no upscale dispatch; not applied yet"
+            );
+        }
+    });
 }
