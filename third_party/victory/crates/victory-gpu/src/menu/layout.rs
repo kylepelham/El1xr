@@ -551,3 +551,74 @@ mod tests {
         }
     }
 }
+
+/// The plain trainer's sizes (`VICTORY_MOD_MENU_PLAYER=1`), in 1080-line pixels: the player
+/// view's text and rows, a taller panel for the trainer's longer tabs, and a wider value column
+/// for its read-outs.
+pub mod trainer_size {
+    pub const PANEL_H: f32 = 960.0;
+    pub const VALUE_W: f32 = 500.0;
+    /// The Set up tab's line over its rows: two lines of body text.
+    pub const INTRO_H: f32 = 88.0;
+}
+
+/// Lays the plain trainer out: the player view's header, tabs, rows and footer, with `n` rows
+/// on the current tab scrolled so the selection shows, under the Set up line when `intro`.
+pub fn trainer_layout(frame_w: i32, frame_h: i32, menu: &mut Menu, tabs: &[Tab], n: usize, intro: bool) -> Layout {
+    use player_size as p;
+    let s = scale(frame_h);
+    let px = |v: f32| (v * s).round() as i32;
+    let shadow = px(SHADOW);
+    let w = px(p::PANEL_W).min(frame_w - 2 * shadow).max(px(480.0));
+    let h = px(trainer_size::PANEL_H).min(frame_h - 2 * shadow).max(px(320.0));
+    let window = Rect { x: 0, y: 0, w: w + 2 * shadow, h: h + 2 * shadow };
+    let panel = Rect { x: shadow, y: shadow, w, h };
+    let pad = px(p::PAD);
+    let header = Rect { x: panel.x, y: panel.y, w, h: px(p::HEADER_H) };
+    let button = px(48.0);
+    let close = Rect { x: panel.right() - pad - button, y: header.y + (header.h - button) / 2, w: button, h: button };
+    let tabs_y = header.bottom() + px(8.0);
+    let mut x = panel.x + pad;
+    let tabs: Vec<(Tab, Rect)> = tabs
+        .iter()
+        .map(|&t| {
+            let tw = px(letters(t.title()) * p::TAB_LETTER_W + p::TAB_PAD_W);
+            let r = Rect { x, y: tabs_y, w: tw, h: px(p::TABS_H) };
+            x += tw + px(8.0);
+            (t, r)
+        })
+        .collect();
+    let footer = Rect { x: panel.x, y: panel.bottom() - px(p::FOOTER_H), w, h: px(p::FOOTER_H) };
+    let top = tabs_y + px(p::TABS_H) + px(18.0) + if intro { px(trainer_size::INTRO_H) } else { 0 };
+    let list = Rect { x: panel.x + pad, y: top, w: w - 2 * pad, h: (footer.y - px(8.0) - top).max(0) };
+    let row_h = px(p::ROW_H);
+    let fit = (list.h / row_h.max(1)).max(1) as usize;
+    let visible = fit.min(n);
+    if menu.selected < menu.scroll {
+        menu.scroll = menu.selected;
+    } else if menu.selected >= menu.scroll + fit {
+        menu.scroll = menu.selected + 1 - fit;
+    }
+    menu.scroll = menu.scroll.min(n.saturating_sub(fit));
+    let rows = (menu.scroll..menu.scroll + visible)
+        .enumerate()
+        .map(|(k, i)| (i, Rect { x: list.x, y: list.y + k as i32 * row_h, w: list.w, h: row_h }))
+        .collect();
+    Layout {
+        s,
+        window,
+        panel,
+        header,
+        close,
+        expert: Rect::default(),
+        tabs,
+        filter: None,
+        banner: None,
+        list,
+        about: Rect::default(),
+        visible,
+        rows,
+        footer,
+        value_size: (trainer_size::VALUE_W, p::VALUE_H),
+    }
+}

@@ -410,6 +410,9 @@ impl Painter {
         if menu.player_view() {
             return Some(self.paint_player(l, menu, model, hover));
         }
+        if model.plain() {
+            return Some(self.paint_trainer(l, menu, model, hover));
+        }
         let mut bm = Bitmap {
             w: self.base.w,
             h: self.base.h,
@@ -1076,6 +1079,123 @@ mod tests {
             cut.len(),
             cut.join("\n")
         );
+    }
+
+    /// The plain trainer (`VICTORY_MOD_MENU_PLAYER=1`) at `w` x `h`: body text of the player
+    /// view, every label (with its untested word), sentence, value (at most two lines in its
+    /// column), tab, the Set up line and the hints within their room.
+    fn trainer_plain_cut(model: &dyn MenuModel, w: i32, h: i32) -> Vec<String> {
+        use super::super::layout::trainer_size;
+        use super::super::trainer_draw::{INSET, UNTESTED, hints, text_room, value_lines, value_of};
+        use super::super::trainer_view::{SET_UP, SET_UP_LINE, plain_value};
+        let mut cut = Vec::new();
+        let mut menu = Menu { open: true, plain: true, ..Menu::default() };
+        let all_tabs = tabs(model, false);
+        let mut text: Option<Text> = None;
+        for &tab in &all_tabs {
+            menu.tab = tab;
+            let n = rows(model, tab, false).len();
+            let l = super::super::layout::trainer_layout(w, h, &mut menu, &all_tabs, n, tab == super::super::state::Tab::Group(SET_UP));
+            let t = text.get_or_insert_with(|| Text::new(l.s).expect("fonts"));
+            if (FONTS[P_BODY].1 * l.s).round() < (22.0 * h as f32 / 1080.0).floor() {
+                cut.push(format!("{w}x{h} trainer body text"));
+            }
+            if l.window.w > w || l.window.h > h {
+                cut.push(format!("{w}x{h} trainer window {}x{}", l.window.w, l.window.h));
+            }
+            if let Some(&(_, last)) = l.tabs.last()
+                && last.right() > l.panel.right() - (l.list.x - l.panel.x)
+            {
+                cut.push(format!("{w}x{h} trainer tabs run past the panel by {}px", last.right() - l.panel.right()));
+            }
+            let Some(&(_, r)) = l.rows.first() else {
+                cut.push(format!("{w}x{h} trainer {} has no rows", tab.title()));
+                continue;
+            };
+            let room = text_room(&l, r);
+            for row in rows(model, tab, false) {
+                let Row::Setting(i) = row else { continue };
+                let info = model.infos()[i];
+                let lw = t.measure(P_LABEL, info.label).0
+                    + if model.untested(info.name) { l.px(12.0) + t.measure(P_BODY, UNTESTED).0 } else { 0 };
+                if lw > room {
+                    cut.push(format!("{w}x{h} trainer {} label +{}px", info.name, lw - room));
+                }
+                if t.measure(P_BODY, info.help).0 > room {
+                    cut.push(format!("{w}x{h} trainer {} sentence +{}px: {}", info.name, t.measure(P_BODY, info.help).0 - room, info.help));
+                }
+                let mut values = vec![value_of(model, info.name, info.kind)];
+                if let Kind::Choice(choices) = info.kind {
+                    values.extend(choices.iter().map(|c| plain_value(info.name, &shown(info.name, info.kind, c))));
+                }
+                for v in values {
+                    let lines = value_lines(t, &l, &v);
+                    let col = l.px(l.value_size.0);
+                    if lines.len() > 2 || lines.iter().any(|x| t.measure(P_VALUE, x).0 > col) {
+                        cut.push(format!("{w}x{h} trainer {} value: {v}", info.name));
+                    }
+                }
+            }
+            if tab == super::super::state::Tab::Group(SET_UP) {
+                let lines = t.wrap(P_BODY, SET_UP_LINE, l.list.w - 2 * l.px(INSET));
+                let tall = lines.len() as i32 * (t.measure(P_BODY, "Ag").1 + l.px(2.0)) + l.px(22.0);
+                if tall > l.px(trainer_size::INTRO_H) + l.px(18.0) {
+                    cut.push(format!("{w}x{h} trainer Set up line: {} lines", lines.len()));
+                }
+            }
+            for device in [super::super::input::Device::Keys, super::super::input::Device::Pad] {
+                menu.hints.device = device;
+                let pairs = hints(&menu);
+                let width: i32 = pairs.iter().map(|(c, wd)| t.measure(P_BODY, c).0 + l.px(8.0) + t.measure(P_BODY, wd).0).sum::<i32>()
+                    + l.px(28.0) * (pairs.len() as i32 - 1);
+                let room = l.footer.w - 2 * (l.list.x - l.panel.x) - 2 * l.px(INSET);
+                if width > room {
+                    cut.push(format!("{w}x{h} trainer hints {device:?} +{}px", width - room));
+                }
+            }
+        }
+        // Values the trainer prints at run time, as shown.
+        let l = super::super::layout::trainer_layout(w, h, &mut menu, &all_tabs, 1, false);
+        let t = text.as_ref().unwrap();
+        for (name, raw) in [
+            ("MOD_VEHICLE_MODEL", "0x1a2b3c4d (128/1340)"),
+            ("MOD_VEHICLE_MODEL", "1340 models: press to pick (else the found one)"),
+            ("MOD_VEHICLE_SPAWN", "vehicle spawned 0x1a2b3c4d 00000000000000010000000000000002 at 1.0 2.0 3.0 (0.4 m from the spot)"),
+            ("MOD_VEHICLE_SPAWN", "vehicle spawn failed: no entity read back after 120 ticks"),
+            ("MOD_WORKING", "17 of 38 confirmed in game; the rest say (unverified)"),
+            ("MOD_PLAYER_COORDS", "-1234.5 -2345.6 123.4"),
+            ("MOD_TP_SAVE_1", "-1234.5 -2345.6 123.4"),
+            ("MOD_FIND_ALL", "invincible (6/6)"),
+            ("MOD_FIND_STATS", "ped 12/40 0x00000000deadbeef; player 3/12 waiting for the getter to read back"),
+            ("MOD_TP_LAST", "tp goto 2: -1234.5 -2345.6 123.4 (0.3 m from the spot) through 0x00000000deadbeef"),
+        ] {
+            let v = plain_value(name, raw);
+            let lines = value_lines(t, &l, &v);
+            if lines.len() > 2 || v.contains("0x") {
+                cut.push(format!("{w}x{h} trainer {name} value: {v}"));
+            }
+        }
+        cut
+    }
+
+    #[test]
+    fn nothing_in_the_plain_trainer_is_cut_at_1080_1440_or_4k() {
+        use crate::modmenu::model::{OPTIONS, Trainer};
+        let _lock = registry_lock();
+        struct Off;
+        impl Drop for Off {
+            fn drop(&mut self) {
+                let _ = victory_core::settings::set("VICTORY_MOD_MENU_PLAYER", "");
+            }
+        }
+        let _off = Off;
+        victory_core::settings::set("VICTORY_MOD_MENU_PLAYER", "1").unwrap();
+        let model = super::super::trainer_view::Plain::new(Box::new(Trainer::new(OPTIONS, Box::leak(Box::default()))));
+        let cut: Vec<String> = [(1920, 1080), (2560, 1440), (3840, 2160)]
+            .iter()
+            .flat_map(|&(w, h)| trainer_plain_cut(&model, w, h))
+            .collect();
+        assert!(cut.is_empty(), "{} cut in the plain trainer:\n{}", cut.len(), cut.join("\n"));
     }
 
     #[test]
