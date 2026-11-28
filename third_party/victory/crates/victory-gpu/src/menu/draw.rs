@@ -7,9 +7,9 @@
 use windows_sys::Win32::Foundation::SIZE;
 use windows_sys::Win32::Graphics::Gdi::*;
 
-use super::layout::{ABOUT_LINES, Layout, Rect};
+use super::layout::{ABOUT_LINES, FilterBar, Layout, Rect};
 use super::model::{Apply, Info, Kind, MenuModel};
-use super::state::{Menu, Row, selectable, shown};
+use super::state::{Menu, Row, changed_count, is_changed, selectable, shown};
 use crate::pixels::Bitmap;
 
 const PANEL: [u8; 3] = [0x16, 0x0d, 0x2b];
@@ -335,7 +335,7 @@ pub(super) fn setting_line(info: &Info, model: &dyn MenuModel, expert: bool) -> 
 
 /// A developer-tab setting's short line ([`super::short::SHORT`]).
 fn short(name: &str) -> Option<&'static str> {
-    super::short::SHORT.iter().find(|(n, _)| *n == name).map(|&(_, line)| line)
+    super::short::line(name)
 }
 
 /// The selected row's whole description for the band under the list: a setting's full help
@@ -422,9 +422,11 @@ impl Painter {
         );
         self.legend(&mut bm, l, Rect { x: room.0, y: e.y, w: room.1 - room.0, h: e.h });
         t.centre(&mut bm, TAB, "\u{2715}", l.close, SOFT);
-        // Tabs: plain titles, the current one bright with the thin accent underline.
+        // Tabs: plain titles, the current one bright with the thin accent underline
+        // (all dimmed while cross-tab filtering is active).
+        let filtering = menu.is_filtering();
         for &(tab, r) in &l.tabs {
-            let on = tab == menu.tab;
+            let on = !filtering && tab == menu.tab;
             let title = tab.title();
             let w = t.measure(TAB, title).0;
             let x = r.x + (r.w - w) / 2;
@@ -433,6 +435,14 @@ impl Painter {
                 let line = Rect { x, y: r.bottom() - px(2.0), w, h: px(2.0).max(2) };
                 fill(&mut bm, line, 0.0, 255, ACCENT);
             }
+        }
+        if let Some(f) = l.filter {
+            let rows = menu.rows(model);
+            let selected_changed = matches!(
+                rows.get(menu.selected),
+                Some(&Row::Setting(i)) if is_changed(model, &model.infos()[i])
+            );
+            self.filter_bar(&mut bm, l, f, menu, model, selected_changed);
         }
         // Restart notice: a flat band, a quiet label, the settings that wait with their new
         // values, and whether they reached the settings file.
@@ -476,7 +486,16 @@ impl Painter {
             self.row(&mut bm, l, r, rows[i], model, selected, menu.expert);
         }
         if rows.is_empty() {
-            t.centre(&mut bm, HELP, "Nothing here yet", l.list, DIM);
+            let empty = if menu.is_filtering() {
+                if menu.changed_only && menu.search.is_empty() {
+                    "No changed settings"
+                } else {
+                    "No matching settings"
+                }
+            } else {
+                "Nothing here yet"
+            };
+            t.centre(&mut bm, HELP, empty, l.list, DIM);
         }
         // Scroll position: a hairline track and a plain thumb.
         let n = rows.len();
@@ -600,6 +619,110 @@ impl Painter {
             if selected { TEXT } else { SOFT },
         );
         t.draw(bm, HELP, &t.fit(HELP, &help, label_w), x, top + lh, DIM);
+    }
+
+    /// Flat search / Changed only / Reset / Reset all bar (`VICTORY_MENU_FILTER=1`).
+    /// No pills, no left accent borders: plain text, hairlines, and the thin sunset
+    /// underline only on active search, active Changed only, or armed Reset all.
+    fn filter_bar(
+        &self,
+        bm: &mut Bitmap,
+        l: &Layout,
+        f: FilterBar,
+        menu: &Menu,
+        model: &dyn MenuModel,
+        selected_changed: bool,
+    ) {
+        let t = &self.text;
+        let px = |v: f32| l.px(v);
+        fill(bm, f.bar, 0.0, 255, BANNER);
+        let sx = f.search.x + px(14.0);
+        let show_clear = !menu.search.is_empty() || menu.changed_only;
+        let text_room = (if show_clear { f.clear.x } else { f.search.right() } - sx - px(10.0)).max(0);
+        if menu.search.is_empty() && !menu.search_active {
+            let hint = match menu.hints.device {
+                super::input::Device::Keys => "/  Search settings...",
+                super::input::Device::Pad => "Y  Search settings...",
+            };
+            t.mid(bm, HELP, &t.fit(HELP, hint, text_room), sx, f.search, DIM);
+        } else {
+            let shown = t.fit(HELP, &menu.search, text_room);
+            t.mid(bm, HELP, &shown, sx, f.search, TEXT);
+            if menu.search_active {
+                let tw = t.measure(HELP, &shown).0;
+                let ch = t.measure(HELP, "Ag").1;
+                let caret = Rect {
+                    x: sx + tw + px(2.0),
+                    y: f.search.y + (f.search.h - ch) / 2,
+                    w: px(2.0).max(1),
+                    h: ch,
+                };
+                fill(bm, caret, 0.0, 255, ACCENT);
+                let line = Rect {
+                    x: f.search.x,
+                    y: f.search.bottom() - px(2.0).max(2),
+                    w: f.search.w,
+                    h: px(2.0).max(2),
+                };
+                fill(bm, line, 0.0, 255, ACCENT);
+            }
+        }
+        if show_clear {
+            t.centre(bm, CAPS, "CLEAR", f.clear, DIM);
+        }
+        // Quiet vertical hairline between search and the right-hand toggles.
+        let div_h = px(20.0);
+        fill(
+            bm,
+            Rect {
+                x: f.changed.x - px(6.0),
+                y: f.bar.y + (f.bar.h - div_h) / 2,
+                w: l.s.round().max(1.0) as i32,
+                h: div_h,
+            },
+            0.0,
+            255,
+            RULE,
+        );
+        let n = changed_count(model, menu.expert);
+        let changed_label = format!("CHANGED ({n})");
+        let changed_rgb = if menu.changed_only {
+            TEXT
+        } else if n > 0 {
+            SOFT
+        } else {
+            DIM
+        };
+        t.centre(bm, CAPS, &changed_label, f.changed, changed_rgb);
+        if menu.changed_only {
+            let w = t.measure(CAPS, &changed_label).0;
+            let line = Rect {
+                x: f.changed.x + (f.changed.w - w) / 2,
+                y: f.changed.bottom() - px(2.0).max(2),
+                w,
+                h: px(2.0).max(2),
+            };
+            fill(bm, line, 0.0, 255, ACCENT);
+        }
+        t.centre(bm, CAPS, "RESET", f.reset_row, if selected_changed { SOFT } else { DIM });
+        let (all_label, all_rgb) = if menu.reset_confirm {
+            ("CONFIRM RESET", ACCENT)
+        } else if n > 0 {
+            ("RESET ALL", SOFT)
+        } else {
+            ("RESET ALL", DIM)
+        };
+        t.centre(bm, CAPS, all_label, f.reset_all, all_rgb);
+        if menu.reset_confirm {
+            let w = t.measure(CAPS, all_label).0;
+            let line = Rect {
+                x: f.reset_all.x + (f.reset_all.w - w) / 2,
+                y: f.reset_all.bottom() - px(2.0).max(2),
+                w,
+                h: px(2.0).max(2),
+            };
+            fill(bm, line, 0.0, 255, ACCENT);
+        }
     }
 
     /// The apply class as small capitals, left-aligned in its column.
@@ -732,6 +855,37 @@ mod tests {
                         cut.push(format!("{w}x{h} {} {name} about: {} lines", tab.title(), lines.len()));
                     }
                 }
+            }
+        }
+        // Check every Ray Tracing mode + cache status variant fits its Display row.
+        use victory_core::settings::ray_tracing::Mode;
+        for mode in [Mode::Off, Mode::Console, Mode::Native] {
+            for native_ok in [false, true] {
+                for status in [crate::rt_cache::Status::Warm, crate::rt_cache::Status::Cold, crate::rt_cache::Status::Unknown] {
+                    let line = super::super::display::ray_tracing_line_for(mode, native_ok, status);
+                    let px = text.measure(HELP, &line).0;
+                    if px > room {
+                        cut.push(format!("{w}x{h} Display VICTORY_RAY_TRACING ({mode:?},{native_ok},{status:?}) +{}px: {line}", px - room));
+                    }
+                }
+            }
+        }
+        // Check every filter bar label fits its rect at this size.
+        let mut fm = Menu { filter_on: true, ..Menu::default() };
+        let fl = super::super::layout::layout(w, h, &mut fm, &tabs(&model, true), 6, &|_| false, true);
+        let f = fl.filter.expect("filter bar");
+        for (what, font, label, rect) in [
+            ("changed", CAPS, "CHANGED (999)", f.changed),
+            ("reset_row", CAPS, "RESET", f.reset_row),
+            ("reset_all", CAPS, "RESET ALL", f.reset_all),
+            ("confirm_reset", CAPS, "CONFIRM RESET", f.reset_all),
+            ("clear", CAPS, "CLEAR", f.clear),
+            ("search_keys", HELP, "/  Search settings...", f.search),
+            ("search_pad", HELP, "Y  Search settings...", f.search),
+        ] {
+            let px = text.measure(font, label).0;
+            if px > rect.w - fl.px(4.0) {
+                cut.push(format!("{w}x{h} FilterBar {what} +{}px: {label}", px - (rect.w - fl.px(4.0))));
             }
         }
         cut
