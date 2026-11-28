@@ -261,6 +261,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_STALE_PACKED", "Stops mip-0 placed views from evicting or blocking packed neighbours."),
     ("VICTORY_STALE_RUN_LEAN", "Joins touching stale copy runs and prefetches the next one."),
     ("VICTORY_STREAM_AHEAD", "Prepares a streamed texture as soon as its data arrives from disk."),
+    ("VICTORY_STUCK_SLOT_LOG", "Logs texture slots still waiting 120 frames after their write."),
     ("VICTORY_SUBPAGES_SKIP", "Skips dead SUB_PAGES lock and table when WATCH_4K=1 already tracks 4K."),
     ("VICTORY_SWEEP_ASIDE", "Runs the periodic cleanup sweep on its own thread."),
     ("VICTORY_SWEEP_FAST", "Rescues up to 2048 orphaned textures per sweep step and resumes mid-chunk."),

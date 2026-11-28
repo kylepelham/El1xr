@@ -3668,6 +3668,9 @@ impl State {
         let none_left = load_left.is_some_and(|left| left.is_zero());
         let (mut due, census) =
             host.texture_slots_due(frame, if only || none_left { 0 } else { slot_limit });
+        for stuck in host.texture_slots_stuck(frame) {
+            stuck.log(frame, &crate::descriptor::host::stuck_slots::describe(heap, stuck.index));
+        }
         // (`VICTORY_BAKE_INPUTS`) A bake draw's own textures go first, outside the budgets, in a
         // pass whose uploads must be there now.
         let pinned = if PASS_BUDGET.get().is_some_and(|(_, _, now)| now) {
