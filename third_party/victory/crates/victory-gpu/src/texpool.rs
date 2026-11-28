@@ -37,6 +37,7 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 mod buffers;
 mod fence_rest;
 mod maker;
+mod pool_classes;
 mod pool_trim;
 mod reuse;
 pub(crate) use pool_trim::{Frag, Trimmed};
@@ -188,11 +189,12 @@ impl Resting {
 }
 
 /// The free ranges of a block: start and length, never two that touch.
-struct Ranges(BTreeMap<u64, u64>);
+/// Free ranges by start, and (El1xr) their bytes in all.
+struct Ranges(BTreeMap<u64, u64>, u64);
 
 impl Ranges {
     fn new(size: u64) -> Ranges {
-        Ranges(BTreeMap::from([(0, size)]))
+        Ranges(BTreeMap::from([(0, size)]), size)
     }
 
     /// The lowest place for `len` bytes at a multiple of `align`, from
@@ -209,10 +211,12 @@ impl Ranges {
         if at + len < start + size {
             self.0.insert(at + len, start + size - at - len);
         }
+        self.1 -= len;
         Some(at)
     }
 
     fn give(&mut self, mut start: u64, mut len: u64) {
+        self.1 += len;
         if let Some((&before, &size)) = self.0.range(..start).next_back()
             && before + size == start
         {
@@ -251,6 +255,9 @@ struct Block<B> {
     empty_since: u64,
     drain: u64,
     pinned_until: u64,
+    /// (El1xr) `VICTORY_HEAP_POOL_CLASSES`: the size class of the pieces cut from it since it
+    /// was last empty (`pool_classes`; 0: none).
+    class: u8,
 }
 
 struct Pool<B> {
@@ -280,6 +287,9 @@ struct Pool<B> {
     reuse: bool,
     dirty: Vec<Piece>,
     clearing: VecDeque<(u64, Piece)>,
+    /// (El1xr) `VICTORY_HEAP_POOL_CLASSES`: pieces of a size class are cut from blocks of that
+    /// class only, the fullest first (`pool_classes`).
+    classed: bool,
 }
 
 impl<B: Clone> Pool<B> {
@@ -296,6 +306,7 @@ impl<B: Clone> Pool<B> {
             reuse: false,
             dirty: Vec::new(),
             clearing: VecDeque::new(),
+            classed: false,
         }
     }
 
@@ -328,6 +339,7 @@ impl<B: Clone> Pool<B> {
             reuse: false,
             dirty: Vec::new(),
             clearing: VecDeque::new(),
+            classed: false,
         }
     }
 
@@ -423,7 +435,14 @@ impl<B: Clone> Pool<B> {
         freed.extend(self.reclaim_at(now, started, finished, self.spares()));
         let mut found = None;
         let fresh = self.only_unused();
+        let class = if self.classed { pool_classes::class_of(len) } else { 0 };
+        if class != 0 {
+            found = self.cut_classed(len, align, ripe, class);
+        }
         for (i, block) in self.blocks.iter_mut().enumerate() {
+            if class != 0 {
+                break;
+            }
             if let Some(block) = block
                 && block.drain == 0
                 && ripe.is(block)
@@ -438,7 +457,11 @@ impl<B: Clone> Pool<B> {
                 self.blocks.iter().enumerate().filter_map(|(i, b)| Some((b.as_ref()?.made, i))).collect();
             unripe.sort_unstable();
             found = unripe.into_iter().find_map(|(_, i)| {
-                let least = self.least(self.blocks[i].as_ref().filter(|b| b.drain == 0)?);
+                let least = self.least(
+                    self.blocks[i]
+                        .as_ref()
+                        .filter(|b| b.drain == 0 && pool_classes::fits(b, class))?,
+                );
                 Some((i, self.blocks[i].as_mut()?.free.take(len, align, least)?))
             });
         }
@@ -453,6 +476,7 @@ impl<B: Clone> Pool<B> {
         let again = start < block.used_to;
         block.used_to = block.used_to.max(start + len);
         block.empty_since = 0;
+        block.class = class;
         Some((Piece { block: i, start, len }, block.memory.clone(), again))
     }
 
@@ -513,6 +537,7 @@ impl<B: Clone> Pool<B> {
             empty_since: 0,
             drain: 0,
             pinned_until: 0,
+            class: 0,
         });
         self.alive.fetch_add(1, Ordering::Relaxed);
         i
@@ -950,6 +975,11 @@ pub(crate) fn heap_pool_trim(idle_ms: u64, reserve: [usize; 5], drain: bool) -> 
     done
 }
 
+/// (El1xr) The texture pool's piece census line (`pool_classes`), with `commit rest:`.
+pub(crate) fn log_pieces() {
+    pool_classes::log();
+}
+
 /// (El1xr) How full every pool's blocks are, as [`blocks_alive`] names them.
 pub(crate) fn frag_census() -> [Frag; 5] {
     let b = buffers::frag();
@@ -1132,6 +1162,7 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
 /// A texture's piece back in its pool.
 fn give_texture(piece: Piece) {
     HELD.fetch_sub(piece.len, Ordering::Relaxed);
+    pool_classes::note_give(piece, now());
     lock(&TEXTURES).give(piece, now());
 }
 
@@ -1335,6 +1366,7 @@ pub(crate) unsafe fn texture(
     let started = std::time::Instant::now();
     let at = now();
     refresh_spares(at);
+    pool_classes::configure();
     // Small textures lie at multiples of 4 KiB where the host allows it
     // (the largest level 64 KiB at most), 64 KiB each otherwise.
     // SAFETY: the caller's description.
@@ -1376,6 +1408,7 @@ pub(crate) unsafe fn texture(
     match (result, made) {
         (Ok(()), Some(made)) => {
             HELD.fetch_add(piece.len, Ordering::Relaxed);
+            pool_classes::note_cut(piece, info.Alignment.max(1), at);
             give_back_with(&made, piece, give_texture);
             let us = started.elapsed().as_micros() as u64;
             let n = STATS[0].fetch_add(1, Ordering::Relaxed) + 1;
