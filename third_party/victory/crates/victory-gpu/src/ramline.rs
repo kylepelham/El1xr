@@ -377,6 +377,7 @@ pub(crate) fn log() {
         rebar_line(),
     );
     crate::commitline::log(card, c.PagefileUsage as u64, c.PeakPagefileUsage as u64);
+    crate::machine_load::log();
 }
 
 /// (Neptune) The rebar window part of the ram line (`VICTORY_WINDOW_REBAR=1`), else nothing.
