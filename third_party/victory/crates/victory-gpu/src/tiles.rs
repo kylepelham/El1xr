@@ -57,6 +57,9 @@ use windows::Win32::Graphics::Direct3D12::*;
 use crate::host::host;
 
 pub(crate) mod ahead;
+#[cfg(test)]
+mod bench;
+pub(crate) mod serial;
 
 /// The card's tile: 64 KiB.
 const TILE: u64 = 64 << 10;
@@ -209,7 +212,8 @@ fn make_heap(device: &ID3D12Device) -> Option<ID3D12Heap> {
     };
     let mut made: Option<ID3D12Heap> = None;
     // SAFETY: plain creation; the out pointer is ours.
-    if let Err(e) = unsafe { device.CreateHeap::<ID3D12Heap>(&raw const desc, &raw mut made) } {
+    let created = serial::call(serial::on(), || unsafe { device.CreateHeap::<ID3D12Heap>(&raw const desc, &raw mut made) });
+    if let Err(e) = created {
         tracing::warn!(error = %e, "no heap for texture levels given on demand: those levels stay empty");
         return None;
     }
@@ -708,26 +712,29 @@ impl Tiled {
         let mut mapped = 0u32;
         for (_, mut batch) in batches {
             given.runs.reserve(batch.runs.len());
-            let began = std::time::Instant::now();
-            // SAFETY: a live reserved texture and a live heap of ours;
-            // `batch.coords.len()` regions of `batch.sizes` tiles from each
-            // subresource's first tile; `batch.starts.len()` ranges whose
-            // counts add up to `batch.total_tiles`, in three arrays of that
-            // length that live through the call.
-            unsafe {
-                queue.UpdateTileMappings(
-                    texture,
-                    batch.coords.len() as u32,
-                    Some(batch.coords.as_ptr()),
-                    Some(batch.sizes.as_ptr()),
-                    &batch.heap,
-                    batch.starts.len() as u32,
-                    Some(batch.flags.as_ptr()),
-                    Some(batch.starts.as_ptr()),
-                    Some(batch.counts.as_ptr()),
-                    D3D12_TILE_MAPPING_FLAG_NONE,
-                );
-            }
+            let began = serial::call(serial::on(), || {
+                let began = std::time::Instant::now();
+                // SAFETY: a live reserved texture and a live heap of ours;
+                // `batch.coords.len()` regions of `batch.sizes` tiles from each
+                // subresource's first tile; `batch.starts.len()` ranges whose
+                // counts add up to `batch.total_tiles`, in three arrays of that
+                // length that live through the call.
+                unsafe {
+                    queue.UpdateTileMappings(
+                        texture,
+                        batch.coords.len() as u32,
+                        Some(batch.coords.as_ptr()),
+                        Some(batch.sizes.as_ptr()),
+                        &batch.heap,
+                        batch.starts.len() as u32,
+                        Some(batch.flags.as_ptr()),
+                        Some(batch.starts.as_ptr()),
+                        Some(batch.counts.as_ptr()),
+                        D3D12_TILE_MAPPING_FLAG_NONE,
+                    );
+                }
+                began
+            });
             STATS[6].fetch_add(1, Ordering::Relaxed);
             STATS[7].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
             ahead::mapped(began);
@@ -769,14 +776,18 @@ impl Tiled {
             given_tiles && given.fresh & (1 << level) == 0
         };
         let shown = (0..self.levels).find(|&level| has(level) && with_tiles(level)).unwrap_or(u32::MAX);
-        self.shown.swap(shown, Ordering::Relaxed) != shown
+        let changed = self.shown.swap(shown, Ordering::Release) != shown;
+        if changed {
+            crate::resource::bump_view_epoch();
+        }
+        changed
     }
 
     /// The first level a view of the texture may show; `None` while no
     /// level is both held and given (the views are then as the title made
     /// them, and read zeros).
     pub(crate) fn first_shown(&self) -> Option<u32> {
-        let shown = self.shown.load(Ordering::Relaxed);
+        let shown = self.shown.load(Ordering::Acquire);
         (shown != u32::MAX).then_some(shown)
     }
 
@@ -893,6 +904,7 @@ pub(crate) fn status() {
         s[10],
     );
     ahead::line();
+    serial::line();
 }
 
 /// On the card, without the title: what levels on demand relies on, with
@@ -981,9 +993,15 @@ void look() {
                 // The debug layer, before the device is made: a call that
                 // is not well formed is then refused and named by the
                 // runtime, not handed to the driver.
-                let mut layer: Option<ID3D12Debug> = None;
-                let layered = D3D12GetDebugInterface(&mut layer).is_ok() && layer.is_some();
-                layer.iter().for_each(|l| l.EnableDebugLayer());
+                let layered = if crate::test_d3d12_debug::wanted() {
+                    crate::test_d3d12_debug::enable();
+                    true
+                } else {
+                    let mut layer: Option<ID3D12Debug> = None;
+                    let ok = D3D12GetDebugInterface(&mut layer).is_ok() && layer.is_some();
+                    layer.iter().for_each(|l| l.EnableDebugLayer());
+                    ok
+                };
                 if card && !layered {
                     eprintln!("no D3D12 debug layer (Windows optional feature \"Graphics Tools\"): not run on the card without it");
                     return None;
@@ -1064,7 +1082,12 @@ void look() {
                         let text = String::from_utf8_lossy(text);
                         let text = text.trim_end_matches('\0');
                         eprintln!("D3D12 says (severity {}, id {}): {text}", m.Severity.0, m.ID.0);
-                        if m.Severity.0 <= D3D12_MESSAGE_SEVERITY_ERROR.0 && first_error.is_none() {
+                        let limit = if crate::test_d3d12_debug::wanted() {
+                            D3D12_MESSAGE_SEVERITY_WARNING.0
+                        } else {
+                            D3D12_MESSAGE_SEVERITY_ERROR.0
+                        };
+                        if m.Severity.0 <= limit && first_error.is_none() {
                             first_error = Some(text.to_owned());
                         }
                     }

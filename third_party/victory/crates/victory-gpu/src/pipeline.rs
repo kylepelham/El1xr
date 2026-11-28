@@ -82,6 +82,9 @@ pub(crate) struct Shader {
     /// Its part in a producer and consumer chain (`crate::consumer_gate`), looked up on first asking.
     #[cfg(windows)]
     chain: OnceLock<Option<crate::consumer_gate::Role>>,
+    /// Its number in the loop cap buffer (`crate::loop_cap`), given on first asking.
+    #[cfg(windows)]
+    loop_cap: OnceLock<u32>,
 }
 
 impl Shader {
@@ -107,6 +110,14 @@ impl Shader {
             (self.stage == "compute")
                 .then(|| crate::zero_out::of(&self.hash, &self.container))
                 .flatten()
+        })
+    }
+
+    /// Its number in the loop cap buffer (`crate::loop_cap`, `VICTORY_LOOP_CAP_WATCH`).
+    #[cfg(windows)]
+    pub(crate) fn loop_cap(&self) -> u32 {
+        *self.loop_cap.get_or_init(|| {
+            crate::loop_cap::register(self.stage, &self.hash, program_name(&self.container))
         })
     }
 
@@ -230,6 +241,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 bake: OnceLock::new(),
                 #[cfg(windows)]
                 chain: OnceLock::new(),
+                #[cfg(windows)]
+                loop_cap: OnceLock::new(),
             })
         })
         .clone()
@@ -256,6 +269,7 @@ pub fn warm(stage: &'static str, container: &[u8], compute: bool) -> (bool, Opti
         zero: OnceLock::new(),
         bake: OnceLock::new(),
         chain: OnceLock::new(),
+        loop_cap: OnceLock::new(),
     });
     let translated = shader.translated().is_some();
     let made = (translated && compute)
@@ -273,6 +287,13 @@ pub(crate) struct Translated {
     /// Whether the shader's code can store to buffer memory ([`stores`]);
     /// true when its code is not known.
     pub(crate) stores: bool,
+    /// Whether the shader's code can store through raw title memory (`Flat`/`Global`/`Smem`);
+    /// false when it only stores through buffer descriptors (`Mubuf`/`Mtbuf`), so
+    /// `VICTORY_HEAP_BUFFER_ADDRESS=1` read-only loads never declare all directory copies written.
+    pub(crate) memory_stores: bool,
+    /// Whether the shader's code accesses raw title memory directly (`Flat`/`Global`, BVH walk,
+    /// scalar store/atomic) rather than only through `SLOT_BUFFER_RANGES`.
+    pub(crate) raw_memory: bool,
     /// The host DXIL, moved out of `host`: read only to make a pipeline. With
     /// `VICTORY_DROP_DXIL=1` it is let go after each pipeline and translated
     /// again (the disk cache) when another needs it ([`Shader::dxil`]).
@@ -426,6 +447,8 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
     let mut host = crate::shader_cache::host_shader(container)?;
     let dxil = Mutex::new(Some(Arc::new(std::mem::take(&mut host.dxil))));
     let stores = programs.is_empty() || programs.iter().any(stores);
+    let memory_stores = programs.is_empty() || programs.iter().any(memory_stores);
+    let raw_memory = programs.is_empty() || programs.iter().any(raw_memory);
     let used = programs
         .into_iter()
         .find(|p| {
@@ -436,12 +459,16 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views, &host.half_views);
+    let by_address = crate::draw::table_plan::cbvs_by_address(&host.user_data);
+    let tables =
+        crate::draw::TablePlan::new(&used, &host.root_indexed_views, &host.half_views, &by_address);
     Ok(Translated {
         host,
         used,
         tables,
         stores,
+        memory_stores,
+        raw_memory,
         dxil,
     })
 }
@@ -521,7 +548,16 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
 /// march through the title's voxels, not the structures, and light the
 /// picture: they run. `CSGenerateHairVB` is grouped with `RayOnly::Trace`
 /// so `CSComputeSkinning` remains on by default (opt-in skip only via
-/// `VICTORY_SKIP_RT_SKIN=1`).
+/// `VICTORY_SKIP_RT_SKIN=1`). The screen probes' BVH traces are
+/// `RayOnly::ProbeTrace`: `VICTORY_PROBE_TRACE=1` runs them alone while every
+/// node test answers no hit (`VICTORY_BVH_NO_HIT=1`), so their hit records
+/// are fresh misses that `CS_ScreenProbe_RayMiss` lights, not stale bytes.
+///
+/// `CS_ScreenProbes_ActivateRays` (39f0e9aeb156a61c) holds no node test: it
+/// walks the probe grid (`buffer_load_format_x`, about 2,400 of them), picks
+/// each active probe's rays and writes the ray requests that
+/// `CS_ScreenProbes_EvaluateRayRequests*` reads. `VICTORY_BVH_NO_HIT` does
+/// not change its translation; left out, the requests are never written.
 ///
 /// The reflections' `CS_RaytraceVBuffer*` (`RayOnly::VBuffer`) also traces
 /// the structures. A frame dispatches it twice, each on its own list: after
@@ -544,7 +580,9 @@ fn for_rays(bytes: &[u8]) -> RayOnly {
         RayOnly::Activate
     } else if has(b"CS_RaytraceVBuffer") && !has(b"Voxels") {
         RayOnly::VBuffer
-    } else if (has(b"CS_ScreenProbes_TraceRays") && has(b"_BVH")) || has(b"CSGenerateHairVB") {
+    } else if has(b"CS_ScreenProbes_TraceRays") && has(b"_BVH") {
+        RayOnly::ProbeTrace
+    } else if has(b"CSGenerateHairVB") {
         RayOnly::Trace
     } else {
         RayOnly::No
@@ -561,6 +599,7 @@ enum RayOnly {
     Activate,
     Trace,
     VBuffer,
+    ProbeTrace,
 }
 
 #[cfg(all(test, windows))]
@@ -589,7 +628,7 @@ fn ray_programs_are_known_by_name() {
     );
     assert_eq!(
         for_rays(b"..\0CS_ScreenProbes_TraceRays_RayBinning_BVH_Mixed\0.."),
-        RayOnly::Trace
+        RayOnly::ProbeTrace
     );
     assert_eq!(
         for_rays(b"..\0CS_ScreenProbes_TraceRays_Voxels\0.."),
@@ -620,21 +659,26 @@ fn ray_programs_are_known_by_name() {
 /// (`VICTORY_BVH_NO_HIT=1` / `VICTORY_RT_MISS=1`) and the structure builder
 /// is off. `CS_RaytracingResolve*`, `CS_ScreenProbes_ActivateRays*`, and
 /// BVH-only trace/hair passes are skipped unless `VICTORY_RT_RESOLVE=1`,
-/// `VICTORY_ACTIVATE_RAYS=1`, or `VICTORY_RT_TRACE=1`.
+/// `VICTORY_ACTIVATE_RAYS=1`, or `VICTORY_RT_TRACE=1`; the screen probes'
+/// traces also run with `VICTORY_PROBE_TRACE=1` and `VICTORY_BVH_NO_HIT=1`.
 /// `CSComputeSkinning*` stays ON by default (skipping it caused a
 /// deterministic `0x887A0006` GPU hang at world entry on Series X); opt-in
 /// skip only via `VICTORY_SKIP_RT_SKIN=1`.
 #[cfg(windows)]
 pub(crate) fn skips_rt_skin(this: This, alpha_rays: bool) -> bool {
-    static SKIPS: [[OnceLock<bool>; 2]; 6] = [const { [const { OnceLock::new() }; 2] }; 6];
+    static SKIPS: [[OnceLock<bool>; 2]; 7] = [const { [const { OnceLock::new() }; 2] }; 7];
     if this.is_null() {
         return false;
     }
     let kind = pipeline(this).rt_only;
     *SKIPS[kind as usize][alpha_rays as usize].get_or_init(|| {
-        ray_kind_skipped(kind, alpha_rays, |name| {
+        let skip = ray_kind_skipped(kind, alpha_rays, |name| {
             std::env::var_os(name).is_some_and(|v| v == "1")
-        })
+        });
+        if !skip && matches!(kind, RayOnly::Activate | RayOnly::ProbeTrace) {
+            tracing::info!(?kind, alpha_rays, "ray-only pass runs (VICTORY_ACTIVATE_RAYS, VICTORY_PROBE_TRACE)");
+        }
+        skip
     })
 }
 
@@ -671,7 +715,7 @@ pub(crate) enum Walks {
 }
 
 /// For a program that walks the ray-tracing structures (`RayOnly::Trace`,
-/// `RayOnly::VBuffer`, a known shadow trace): which ([`Walks`]), and the buffer views it reads
+/// `RayOnly::VBuffer`, a known shadow trace or one the automatic splice changed): which ([`Walks`]), and the buffer views it reads
 /// from tables as (root parameter, dword in the table, register) (`crate::rt_bind`).
 /// `None` for any other program.
 #[cfg(windows)]
@@ -681,12 +725,12 @@ pub(crate) fn ray_views(this: This) -> Option<(Walks, Vec<(u8, u32, u32)>)> {
     }
     let p = pipeline(this);
     let shader = p.shaders.iter().find(|s| s.stage == "compute")?;
-    let shadow = victory_shader::emit::shadow_binding(&shader.hash);
+    let shadow = victory_shader::emit::shadow_binding(&shader.hash).or(p.auto_shadow);
     let walks = match (p.rt_only, shadow) {
         _ if shader.hash.starts_with(GLASS_TRACE) => Walks::Glass,
         (_, Some(binding)) => Walks::Shadow(binding),
         (RayOnly::VBuffer, None) => Walks::VBuffer,
-        (RayOnly::Trace, None) => Walks::Trace,
+        (RayOnly::Trace | RayOnly::ProbeTrace, None) => Walks::Trace,
         _ => return None,
     };
     let views = shader
@@ -727,6 +771,10 @@ fn ray_kind_skipped(kind: RayOnly, alpha_rays: bool, on: impl Fn(&str) -> bool) 
         RayOnly::Resolve => off("VICTORY_RT_RESOLVE"),
         RayOnly::Activate => off("VICTORY_ACTIVATE_RAYS"),
         RayOnly::Trace => off("VICTORY_RT_TRACE"),
+        // Only where the translation answers every node test no hit.
+        RayOnly::ProbeTrace => {
+            off("VICTORY_RT_TRACE") && !(on("VICTORY_PROBE_TRACE") && on("VICTORY_BVH_NO_HIT"))
+        }
         RayOnly::VBuffer => {
             off("VICTORY_RT_TRACE") && (!alpha_rays || on("VICTORY_SKIP_RT_VBUFFER"))
         }
@@ -758,6 +806,44 @@ fn the_alpha_vbuffer_trace_runs_when_every_ray_misses() {
             with(&["VICTORY_BVH_NO_HIT", "VICTORY_SKIP_RT_VBUFFER", "VICTORY_RT_TRACE"])
         ));
         assert!(!ray_kind_skipped(RayOnly::VBuffer, alpha, with(&[])));
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn activate_rays_and_probe_traces_run_on_their_own_switches() {
+    let with = |set: &'static [&'static str]| move |name: &str| set.contains(&name);
+    for alpha in [false, true] {
+        assert!(ray_kind_skipped(RayOnly::ProbeTrace, alpha, with(&["VICTORY_BVH_NO_HIT"])));
+        assert!(!ray_kind_skipped(
+            RayOnly::Activate,
+            alpha,
+            with(&["VICTORY_BVH_NO_HIT", "VICTORY_ACTIVATE_RAYS"])
+        ));
+        // Without the miss translation a probe trace would walk unbuilt bytes.
+        assert!(ray_kind_skipped(
+            RayOnly::ProbeTrace,
+            alpha,
+            with(&["VICTORY_RT_MISS", "VICTORY_PROBE_TRACE"])
+        ));
+        let probe = with(&["VICTORY_BVH_NO_HIT", "VICTORY_PROBE_TRACE"]);
+        assert!(!ray_kind_skipped(RayOnly::ProbeTrace, alpha, probe));
+        // The other ray-only passes stay out.
+        assert!(ray_kind_skipped(RayOnly::Trace, alpha, probe));
+        assert!(ray_kind_skipped(RayOnly::Activate, alpha, probe));
+        assert!(ray_kind_skipped(RayOnly::Resolve, alpha, probe));
+        assert!(ray_kind_skipped(RayOnly::VBuffer, false, probe));
+        assert!(!ray_kind_skipped(
+            RayOnly::ProbeTrace,
+            alpha,
+            with(&["VICTORY_BVH_NO_HIT", "VICTORY_RT_TRACE"])
+        ));
+        assert!(!ray_kind_skipped(RayOnly::ProbeTrace, alpha, with(&[])));
+        assert!(!ray_kind_skipped(
+            RayOnly::ProbeTrace,
+            alpha,
+            with(&["VICTORY_BVH_NO_HIT", "VICTORY_BVH_BUILDER"])
+        ));
     }
 }
 
@@ -928,6 +1014,47 @@ fn stores(program: &victory_shader::NativeProgram) -> bool {
     })
 }
 
+/// Like [`stores`], restricted to instructions that can write through `SLOT_MEMORY`
+/// (`Flat`/`Global`/`Smem` stores or atomics, excluding scratch, plus indirect jumps).
+#[cfg(windows)]
+fn memory_stores(program: &victory_shader::NativeProgram) -> bool {
+    use victory_shader::gfx10::{Encoding, decode};
+    let Ok(code) = decode(&program.code) else {
+        return true;
+    };
+    code.iter().any(|i| {
+        let name = i.name();
+        match i.encoding {
+            Encoding::Smem | Encoding::Flat | Encoding::Global => name.is_none_or(|n| {
+                (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
+            }),
+            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
+            _ => false,
+        }
+    })
+}
+
+/// Whether `program` can access raw title memory directly (flat/global non-scratch instructions,
+/// BVH ray-box/triangle walks, scalar stores/atomics, or indirect jumps) rather than only reading
+/// buffer descriptors via `SLOT_BUFFER_RANGES`.
+#[cfg(windows)]
+fn raw_memory(program: &victory_shader::NativeProgram) -> bool {
+    use victory_shader::gfx10::{Encoding, decode};
+    let Ok(code) = decode(&program.code) else {
+        return true;
+    };
+    code.iter().any(|i| {
+        let name = i.name();
+        match i.encoding {
+            Encoding::Flat | Encoding::Global => name.is_none_or(|n| !n.contains("scratch")),
+            Encoding::Smem => name.is_none_or(|n| n.contains("store") || n.contains("atomic")),
+            Encoding::Mimg => name.is_some_and(|n| n.contains("bvh")),
+            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
+            _ => false,
+        }
+    })
+}
+
 #[repr(C)]
 struct Pipeline {
     object: Object,
@@ -953,6 +1080,10 @@ struct Pipeline {
     /// [`shadow_idle`].
     #[cfg(windows)]
     shadow_idle: bool,
+    /// How a shadow walk the automatic splice changed is bound
+    /// (`victory_shader::emit::shadow_auto_binding`, [`ray_views`]).
+    #[cfg(windows)]
+    auto_shadow: Option<victory_shader::emit::ShadowBinding>,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -1008,6 +1139,7 @@ pub(crate) fn bound(this: This) {
     if p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
+    crate::flicker_catch::region::first_bound(this as usize);
     let frame = crate::frame::current();
     for shader in &p.shaders {
         tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "first bind");
@@ -1309,6 +1441,11 @@ fn hand_out(
         shadow_idle: crate::shadow_idle::of(
             shaders.iter().filter(|s| s.stage == "compute").map(|s| s.container.as_slice()),
         ),
+        #[cfg(windows)]
+        auto_shadow: shaders
+            .iter()
+            .filter(|s| s.stage == "compute")
+            .find_map(|s| victory_shader::emit::shadow_auto_binding(&s.container)),
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
