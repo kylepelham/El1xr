@@ -100,6 +100,8 @@ mod descriptor_tests;
 #[cfg(all(test, windows))]
 mod diff_tests;
 #[cfg(all(test, windows))]
+mod envbrdf_tests;
+#[cfg(all(test, windows))]
 mod intersect_tests;
 #[cfg(all(test, windows))]
 mod glass_splice_tests;
