@@ -45,9 +45,30 @@ pub const ROWS: [&str; 3] = [
 /// path has run with (its targets fit the title's memory at 4K).
 pub const START_QUALITY: &str = "quality";
 
+/// The switch that enlarges the title's graphics heap (`victory_loader::title_heap`).
+pub const HEAP_SWITCH: &str = "VICTORY_TITLE_HEAP_EXTRA_MB";
+
+/// The heap extra from which the title starts at its whole output (scale 1.0)
+/// with an upscaler: DLAA and Off live at the full output.
+pub const FULL_MIN_MB: u64 = 1024;
+
+/// `VICTORY_TITLE_HEAP_EXTRA_MB`'s value in MiB: `None` unset, 0 or not a number.
+pub fn heap_extra_mb(value: Option<&str>) -> Option<u64> {
+    value?.trim().parse().ok().filter(|&n| n > 0)
+}
+
+/// Whether the heap is large enough for targets at the whole output.
+pub fn full_allocation(heap_value: Option<&str>) -> bool {
+    heap_extra_mb(heap_value).is_some_and(|mb| mb >= FULL_MIN_MB)
+}
+
 /// The FidelityFX scale the title starts at for `output`, and the size its
-/// targets are then made at (the allocation), as the title computes it.
-pub fn start_scale(output: (u32, u32)) -> (f32, (u32, u32)) {
+/// targets are then made at (the allocation), as the title computes it:
+/// the whole output with `full` ([`full_allocation`]), else Quality's.
+pub fn start_scale(output: (u32, u32), full: bool) -> (f32, (u32, u32)) {
+    if full {
+        return (1.0, output);
+    }
     let q = render_plan::quality(START_QUALITY).unwrap();
     let (scale, _) = render_plan::render_scale(output, q.scale);
     (scale, render_plan::title_render_size(output, scale))
@@ -298,28 +319,74 @@ pub trait Slot {
     fn write(&self, size: (u32, u32));
 }
 
-struct Title(usize);
+/// The render size, and a copy written with it (0: none; [`mirror`]).
+struct Title(usize, usize);
+
+/// # Safety
+/// `at` is two aligned, mapped `u32`s.
+unsafe fn load(at: usize) -> (u32, u32) {
+    let p = at as *const AtomicU32;
+    // SAFETY: the caller's promise.
+    unsafe { ((*p).load(Ordering::Relaxed), (*p.add(1)).load(Ordering::Relaxed)) }
+}
+
+/// # Safety
+/// `at` is two aligned, mapped, writable `u32`s.
+unsafe fn store(at: usize, (w, h): (u32, u32)) {
+    let p = at as *const AtomicU32;
+    // SAFETY: the caller's promise.
+    unsafe {
+        (*p).store(w, Ordering::Relaxed);
+        (*p.add(1)).store(h, Ordering::Relaxed);
+    }
+}
 
 impl Slot for Title {
+    /// The render size; `(0, 0)` when the copy is set and differs from it
+    /// (the title re-made it), so both are written again.
     fn read(&self) -> (u32, u32) {
-        // SAFETY: `arm`'s promise: two aligned u32s, mapped for the run.
-        unsafe {
-            let p = self.0 as *const AtomicU32;
-            (
-                (*p).load(Ordering::Relaxed),
-                (*p.add(1)).load(Ordering::Relaxed),
-            )
+        // SAFETY: `arm`'s and `mirror`'s promises: two aligned u32s each,
+        // mapped for the run.
+        let size = unsafe { load(self.0) };
+        if self.1 != 0 {
+            // SAFETY: as above.
+            let copy = unsafe { load(self.1) };
+            if copy != (0, 0) && copy != size {
+                return (0, 0);
+            }
         }
+        size
     }
 
-    fn write(&self, (w, h): (u32, u32)) {
+    fn write(&self, size: (u32, u32)) {
         // SAFETY: as `read`; the title's data is writable.
         unsafe {
-            let p = self.0 as *const AtomicU32;
-            (*p).store(w, Ordering::Relaxed);
-            (*p.add(1)).store(h, Ordering::Relaxed);
+            store(self.0, size);
+            if self.1 != 0 {
+                store(self.1, size);
+            }
         }
     }
+}
+
+/// A copy of the render size written with it: `VICTORY_LIVE_RES_MIRROR=1`.
+static MIRROR: AtomicUsize = AtomicUsize::new(0);
+
+/// The switch for [`mirror`].
+pub const MIRROR_SWITCH: &str = "VICTORY_LIVE_RES_MIRROR";
+
+/// `VICTORY_LIVE_RES_MIRROR=1`.
+pub fn mirror_enabled() -> bool {
+    std::env::var(MIRROR_SWITCH).is_ok_and(|v| v.trim() == "1")
+}
+
+/// Writes the live size into `copy` too (a copy of the render size the
+/// title keeps), from the next change on.
+///
+/// # Safety
+/// `copy` is two aligned `u32`s, mapped and writable for the run.
+pub unsafe fn mirror(copy: usize) {
+    MIRROR.store(copy, Ordering::Release);
 }
 
 /// Called at each upscale the title dispatches (once a frame, after its
@@ -334,7 +401,7 @@ pub fn on_upscale() -> Frame {
         };
     }
     step(
-        &Title(SLOT.load(Ordering::Relaxed)),
+        &Title(SLOT.load(Ordering::Relaxed), MIRROR.load(Ordering::Acquire)),
         &mut state(),
         DIRTY.swap(false, Ordering::AcqRel),
     )
@@ -486,7 +553,7 @@ mod tests {
         const FSR_SHIPPING: (u32, u32) = (1920, 1080);
         let q = quality("quality").unwrap();
         for output in MODES {
-            let (scale, alloc) = start_scale(output);
+            let (scale, alloc) = start_scale(output, false);
             let (_, restart) = render_plan::render_scale(output, q.scale);
             let title = render_plan::title_render_size(output, scale);
             assert_eq!(alloc, title, "{output:?}");
@@ -496,7 +563,7 @@ mod tests {
                 assert!(alloc.0 < output.0 && alloc.1 < output.1, "{output:?}");
             }
         }
-        assert_eq!(start_scale((3840, 2160)).1.1, 1440);
+        assert_eq!(start_scale((3840, 2160), false).1.1, 1440);
     }
 
     #[test]
@@ -506,13 +573,30 @@ mod tests {
         assert_eq!(ngx_for(&dlaa, (2560, 1440), (2560, 1440)), dlaa.ngx);
         let perf = quality("performance").unwrap();
         assert_eq!(ngx_for(&perf, (1920, 1080), (3840, 2160)), perf.ngx);
-        let alloc = start_scale((3840, 2160)).1;
+        let alloc = start_scale((3840, 2160), false).1;
         let c = choice((3840, 2160), Upscaler::Dlss, "dlaa");
         let r = render_for(alloc, &c);
         assert_eq!(r, (2560, 1440));
         assert!(line((3840, 2160), r, &c, 5, 0.0).ends_with(" capped_from=3840x2160"));
         let off = choice((3840, 2160), Upscaler::Off, "quality");
         assert_eq!(render_for(alloc, &off), (2560, 1440));
+    }
+
+    /// With the heap enlarged by at least [`FULL_MIN_MB`], the allocation is
+    /// the whole output: DLAA and Off are no longer capped.
+    #[test]
+    fn a_large_heap_starts_at_the_whole_output() {
+        assert!(!full_allocation(None));
+        assert!(!full_allocation(Some("512")));
+        assert!(full_allocation(Some("1024")));
+        assert_eq!(start_scale((3840, 2160), true), (1.0, (3840, 2160)));
+        let alloc = start_scale((3840, 2160), true).1;
+        let dlaa = choice((3840, 2160), Upscaler::Dlss, "dlaa");
+        let r = render_for(alloc, &dlaa);
+        assert_eq!(r, (3840, 2160));
+        assert_eq!(ngx_for(&dlaa.quality, r, dlaa.target), dlaa.quality.ngx);
+        assert!(!line((3840, 2160), r, &dlaa, 1, 0.0).contains("capped_from"));
+        assert_eq!(render_for(alloc, &choice((3840, 2160), Upscaler::Off, "quality")), (3840, 2160));
     }
 
     #[test]
@@ -670,6 +754,24 @@ mod tests {
         assert_eq!(l, "Live: renders for 2560x1440 now; screen stays 3840x2160 until restart");
         assert!(l.len() <= 74);
         assert_eq!(resolution_line_for((3840, 2160), (3840, 2160)), "Live: renders for 3840x2160, the screen output");
+    }
+
+    /// The mirrored copy is written with the size; the title re-making it
+    /// (the copy differs) reads as stale, so both are written again.
+    #[test]
+    fn a_mirrored_copy_follows_the_size() {
+        let size = Box::new([2560u32, 1440]);
+        let copy = Box::new([0u32, 0]);
+        let t = Title(size.as_ptr() as usize, copy.as_ptr() as usize);
+        assert_eq!(t.read(), (2560, 1440), "an unset copy is not compared");
+        t.write((1920, 1080));
+        assert_eq!((*size, *copy), ([1920, 1080], [1920, 1080]));
+        assert_eq!(t.read(), (1920, 1080));
+        // SAFETY: our own box.
+        unsafe { store(copy.as_ptr() as usize, (2560, 1440)) };
+        assert_eq!(t.read(), (0, 0));
+        let plain = Title(size.as_ptr() as usize, 0);
+        assert_eq!(plain.read(), (1920, 1080));
     }
 
     #[test]

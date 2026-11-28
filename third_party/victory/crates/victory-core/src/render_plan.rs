@@ -223,6 +223,8 @@ pub fn plan(
     // known to fit its memory (`live_resolution::START_QUALITY`), whatever
     // the mode; the mode's size is written live inside those targets.
     let live = get(crate::live_resolution::SWITCH).as_deref().map(str::trim) == Some("1");
+    // `VICTORY_TITLE_HEAP_EXTRA_MB` >= 1024: the targets fit at the whole output.
+    let full = crate::live_resolution::full_allocation(get(crate::live_resolution::HEAP_SWITCH).as_deref());
     let upscale = upscale_of(&get);
     let alone = matches!(upscale.as_str(), "stretch" | "dlss")
         && get(UPSCALE_ALONE).as_deref().map(str::trim) == Some("1");
@@ -254,7 +256,7 @@ pub fn plan(
                 .unwrap_or_else(|| quality(DEFAULT_QUALITY).unwrap());
             let (scale, render) = render_scale(target, q.scale);
             let (scale, render, ngx) = if live {
-                let (start, alloc) = crate::live_resolution::start_scale(target);
+                let (start, alloc) = crate::live_resolution::start_scale(target, full);
                 let render = render.min_each(alloc);
                 (start, render, crate::live_resolution::ngx_for(&q, render, target))
             } else {
@@ -271,7 +273,7 @@ pub fn plan(
         }
         _ if live => {
             // Off live: the stretch at the whole allocation.
-            let (start, alloc) = crate::live_resolution::start_scale(target);
+            let (start, alloc) = crate::live_resolution::start_scale(target, full);
             plan.switches.push(("VICTORY_UPSCALER", "7".into()));
             plan.switches.push(("VICTORY_FFX_SCALE", format!("{start}")));
             plan.render = Some(alloc);
@@ -630,6 +632,20 @@ mod tests {
         .unwrap();
         assert_eq!(p.render, Some((2560, 1440)));
         assert!(switches(&p).contains(&("VICTORY_DLSS_QUALITY", "2")));
+        // With the heap enlarged: the whole output, DLAA uncapped.
+        let p = plan(
+            env(&[
+                ("VICTORY_LIVE_RESOLUTION", "1"),
+                ("VICTORY_TITLE_HEAP_EXTRA_MB", "1024"),
+                ("VICTORY_UPSCALE", "dlss"),
+                ("VICTORY_UPSCALE_QUALITY", "dlaa"),
+            ]),
+            || None,
+        )
+        .unwrap();
+        assert_eq!(p.render, Some((3840, 2160)));
+        assert!(switches(&p).contains(&("VICTORY_FFX_SCALE", "1")));
+        assert!(switches(&p).contains(&("VICTORY_DLSS_QUALITY", "5")));
         let p = plan(env(&[("VICTORY_LIVE_RESOLUTION", "1")]), || None).unwrap();
         let (q4k, _) = render_scale(TITLE_OUTPUT, quality("quality").unwrap().scale);
         assert_eq!(

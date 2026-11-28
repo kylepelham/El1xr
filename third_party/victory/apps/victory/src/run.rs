@@ -184,6 +184,17 @@ pub fn run(
         // VICTORY_NO_WATCHDOG=1 (off without it): the title's 30 s watchdog disarmed.
         // SAFETY: as above.
         unsafe { victory_loader::no_watchdog::apply_asked(image.base(), size) };
+        // VICTORY_TITLE_HEAP_EXTRA_MB (off without it): the graphics heap enlarged,
+        // and at scale 1.0 with it the upscale kept at render == output.
+        // SAFETY: as above.
+        unsafe {
+            victory_loader::title_heap::apply(image.base(), size);
+            victory_loader::live_render::keep_native_upscale(
+                image.base(),
+                size,
+                take && upscale_mode.is_some(),
+            );
+        }
         // VICTORY_LIVE_RESOLUTION=1 (off without it): the render size found.
         // SAFETY: as above.
         let live_res = unsafe {

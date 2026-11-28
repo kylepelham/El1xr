@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="900" height="430" viewBox="0 0 900 430" role="img" aria-labelledby="title desc">
-  <title id="title">Batch 5: launch time, diner flashes and the world-entry frame before and after its kept switches, RTX 5090, 4K</title>
+  <title id="title">Batch 5: launch time, diner flashes and the world-entry frame before and after its kept switches, RTX 5090, 3840x2160 output</title>
   <desc id="desc">Before and after bars from batch 5 runs; each pair ran on one build. Launch to the first world frame: 26.2 to 26.7 seconds with the loading bundle off, 23.1 to 24.6 seconds with it on, two quiet back-to-back pairs. One-frame dark flashes of the diner background per run: 12 to 19 without TABLE_NULL_ONCE, 0 with it. The first world frame took 781 to 1048 milliseconds without HEAP_WARM and 614 to 702 milliseconds with it, two pairs.</desc>
   <style>
     .d{font-family:"Bahnschrift SemiBold Condensed","Bahnschrift Condensed","DIN Condensed","Roboto Condensed","Arial Narrow",Impact,sans-serif;font-weight:600}
@@ -61,5 +61,5 @@
   <text class="d fade t6" x="570" y="378" font-size="28" font-style="italic" fill="#ffd36e">614-702 ms</text>
   <rect x="36" y="194" width="828" height="1" fill="#2c2048"/>
   <rect x="36" y="294" width="828" height="1" fill="#2c2048"/>
-  <text class="s" x="36" y="408" font-size="13" fill="#a99bc6">RTX 5090, 4K, batch 5. Each before/after pair ran on one build. Less is better. Pale end of a bar: spread between runs.</text>
+  <text class="s" x="36" y="408" font-size="13" fill="#a99bc6">RTX 5090, 3840x2160 output, batch 5. Each before/after pair ran on one build. Less is better. Pale end of a bar: spread between runs.</text>
 </svg>

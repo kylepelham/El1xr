@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="900" height="320" viewBox="0 0 900 320" role="img" aria-labelledby="title desc">
-  <title id="title">Where a 40 ms frame goes on the RTX 5090 (GTA VI, 4K, El1xr, 27 November 2026)</title>
+  <title id="title">Where a 40 ms frame goes on the RTX 5090 (GTA VI, 3840x2160 output, El1xr, 27 November 2026)</title>
   <desc id="desc">Stacked bar of GPU time per settled frame: the game's own rendering passes 22.8 ms, El1xr's own GPU work 7.0 ms, untimed 3.8 ms, GPU idle waiting for the CPU 6.2 ms, about 40 ms in all. The 30 fps line, 33.3 ms, falls inside the untimed part.</desc>
   <style>
     .d{font-family:"Bahnschrift SemiBold Condensed","Bahnschrift Condensed","DIN Condensed","Roboto Condensed","Arial Narrow",Impact,sans-serif;font-weight:600}
@@ -28,7 +28,7 @@
     <rect width="900" height="4" fill="url(#sunset)"/>
   </g>
   <rect x=".5" y=".5" width="899" height="319" rx="18" fill="none" stroke="#2c2048"/>
-  <text class="s up" x="36" y="42" font-size="12.5" font-weight="700" fill="#ff3d8b">Frame budget, RTX 5090, 4K, 27 Nov 2026</text>
+  <text class="s up" x="36" y="42" font-size="12.5" font-weight="700" fill="#ff3d8b">Frame budget, RTX 5090, 3840x2160 output, 27 Nov 2026</text>
   <text class="d up" x="34" y="78" font-size="32" letter-spacing=".04em" fill="#f6eefe">Where a frame goes</text>
   <clipPath id="bar"><rect x="40" y="148" width="796" height="60" rx="6"/></clipPath>
   <g clip-path="url(#bar)">
