@@ -292,6 +292,12 @@ pub(crate) fn ensure_slot(
             let stride = range_stride(v);
             crate::memory::note_buffer_range_result(true);
             put(table, index, direct_entry(copy_num, off as u32, len, stride));
+            // (`VICTORY_HEAP_UAV_BUFFERS=1`) a UAV read by address is written by this draw
+            if victory_shader::emit::heap_uav_buffers()
+                && matches!(v, View::Unordered(..) | View::Placed(true, ..))
+            {
+                shadow.gpu_writes(list, at, len);
+            }
             return;
         }
     }

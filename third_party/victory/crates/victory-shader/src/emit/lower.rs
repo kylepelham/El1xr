@@ -51,6 +51,8 @@ pub(super) mod heap_address;
 pub(super) mod buffer_address;
 #[path = "typed_address.rs"]
 pub(super) mod typed_address;
+#[path = "uav_address.rs"]
+pub(super) mod uav_address;
 #[path = "fault_on_miss.rs"]
 pub(super) mod fault_on_miss;
 #[path = "mask_elsewhere.rs"]
