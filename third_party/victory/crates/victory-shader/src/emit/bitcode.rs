@@ -259,9 +259,14 @@ impl Module {
         let is_i32 = matches!(self.types[inst.ty.0 as usize], TypeDef::Int(32));
         match &inst.op {
             Op::Cast(Cast::Bitcast, inner) => self.is_integer_bits_depth(*inner, depth + 1),
+            // integer only when both sides are: a pick between integer bits and a float's
+            // bits keeps the scrub
             Op::Select(_, a, b) if is_i32 => {
-                self.is_integer_bits_depth(*a, depth + 1)
-                    || self.is_integer_bits_depth(*b, depth + 1)
+                let side = |x: V| {
+                    matches!(x, V::Const(c) if matches!(self.consts[c as usize].1, Const::Int(_)))
+                        || self.is_integer_bits_depth(x, depth + 1)
+                };
+                side(*a) && side(*b)
             }
             Op::Bin(Bin::Or, a, b) if is_i32 => {
                 // Exclude float sign-bit set `or(x, 0x8000_0000)`.
@@ -1424,11 +1429,17 @@ mod tests {
         let ld_depth = m.load(b, p1);
         let cond = m.cmp(b, pred::EQ, z, z);
         let bounded = m.select(b, cond, ld_mask, z);
-        let guarded = m.select(b, cond, bounded, fbits);
-        m.tag(guarded, Tag::Guard);
-        let guarded_f = m.cast(b, Cast::Bitcast, guarded, f32t);
+        let bounded_f = m.cast(b, Cast::Bitcast, bounded, f32t);
         let depth_f = m.cast(b, Cast::Bitcast, ld_depth, f32t);
-        assert!(m.is_integer_bits(guarded_f), "LDS atomicrmw-or read through guard must be integer bits");
+        assert!(m.is_integer_bits(bounded_f), "an LDS or-mask picked against 0 is integer bits");
         assert!(!m.is_integer_bits(depth_f), "LDS atomicrmw-umax depth read must stay float-scrubbable");
+
+        let mixed = m.select(b, cond, bounded, fbits);
+        let mixed_f = m.cast(b, Cast::Bitcast, mixed, f32t);
+        assert!(!m.is_integer_bits(mixed_f), "a pick between integer bits and a float keeps the scrub");
+        let mixed_back = m.select(b, cond, fbits, packed);
+        assert!(!m.is_integer_bits(mixed_back), "either order");
+        let both = m.select(b, cond, packed, sh);
+        assert!(m.is_integer_bits(both), "a pick between two integer values is integer bits");
     }
 }

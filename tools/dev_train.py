@@ -44,8 +44,9 @@ Plan (TOML or JSON; every key optional but `sets`):
     profile = "release"                 # the cargo profile whose victory.exe runs (dev_warm.RELEASE_PROFILES;
                                         # release-lto: build it first with `dev.py build --profile release-lto`)
 
-A set may say `quiet = true|false`, `early_stop = true|false` and `profile = "..."` (its runs only; not inherited
-through `from`): two exes A/B'd in one plan. `[live.<name>]` tables are
+A set may say `quiet = true|false`, `early_stop = true|false`, `profile = "..."`, `seconds = N` and
+`snap_every = S` (its runs only; not inherited through `from`): two exes A/B'd in one plan, or one box of launches
+of different lengths and snap rates in one plan. `[live.<name>]` tables are
 live arms (one launch, Live settings switched A/B/A/B; see tools/dev_live.py) and `[multilive.<name>]` tables
 multi-switch live launches (one launch, several Live switches A/B'd one after another; see tools/dev_multilive.py);
 `order` names both like sets.
@@ -82,7 +83,7 @@ PLAN_KEYS = {
     "live", "multilive", "prewarm", "prewarm_ahead", "ahead_jobs", "early_stop", "min_seconds", "steady_seconds",
     "profile",
 }
-SET_FLAGS = ("from", "quiet", "early_stop", "profile")
+SET_FLAGS = ("from", "quiet", "early_stop", "profile", "seconds", "snap_every")
 DEFAULT_MIN_SECONDS = 90
 DEFAULT_STEADY_SECONDS = 60
 # `--all`: per arm beyond its seconds (boot, prewarm made ahead, report), plus once for the first prewarm and a retry.
@@ -131,6 +132,8 @@ class Plan:
     live: dict[str, dev_live.LiveArm] = field(default_factory=dict)
     multilive: dict[str, dev_multilive.MultiLive] = field(default_factory=dict)
     set_quiet: dict[str, bool] = field(default_factory=dict)
+    set_seconds: dict[str, int] = field(default_factory=dict)
+    set_snap_every: dict[str, float] = field(default_factory=dict)
     prewarm: str = "pipelines"
     prewarm_ahead: bool = True
     ahead_jobs: int = DEFAULT_AHEAD_JOBS
@@ -250,6 +253,9 @@ def parse_plan(name: str, data: dict[str, object], kinds: dict[str, str] | None 
         live=live,
         multilive=multilive,
         set_quiet={n: bool(t["quiet"]) for n, t in raw_sets.items() if isinstance(t, dict) and "quiet" in t},
+        set_seconds={n: int(t["seconds"]) for n, t in raw_sets.items() if isinstance(t, dict) and "seconds" in t},
+        set_snap_every={n: float(t["snap_every"]) for n, t in raw_sets.items()
+                        if isinstance(t, dict) and "snap_every" in t},
         prewarm=prewarm,
         prewarm_ahead=bool(data.get("prewarm_ahead", True)),
         ahead_jobs=int(data.get("ahead_jobs", DEFAULT_AHEAD_JOBS)),
@@ -285,7 +291,12 @@ def step_seconds(plan: Plan, name: str, done: dict[int, dict[str, object]] | Non
         ml = plan.multilive[name]
         active = dev_multilive.owed(ml, done, step)[0] if done is not None else [a.name for a in ml.arms]
         return dev_multilive.seconds(ml, active) if active else 0
-    return plan.live[name].seconds if name in plan.live else plan.seconds
+    return plan.live[name].seconds if name in plan.live else plan.set_seconds.get(name, plan.seconds)
+
+
+def step_snap_every(plan: Plan, name: str) -> float:
+    """A step's snap interval: the set's `snap_every`, else the plan's (live and multilive launches take the plan's)."""
+    return plan.set_snap_every.get(name, plan.snap_every)
 
 
 def step_quiet(plan: Plan, name: str) -> bool:

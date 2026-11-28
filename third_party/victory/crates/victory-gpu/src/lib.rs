@@ -284,6 +284,7 @@ mod zero_fill;
 mod shadow_idle;
 #[cfg(windows)]
 mod face_watch;
+mod exposure_reset_skip;
 #[cfg(windows)]
 mod exposure_watch;
 #[cfg(windows)]
@@ -347,6 +348,9 @@ mod timeline;
 pub mod title_threads;
 /// (critpath #88) `VICTORY_TITLE_WAITS=1`: the title's threads' time in our faults, and their die.
 mod title_waits;
+/// (racefix #57) `VICTORY_TITLE_PATH=1`: the title's critical path per frame, thread by thread.
+#[cfg(windows)]
+mod title_path;
 #[cfg(windows)]
 mod merge_runs;
 #[cfg(windows)]

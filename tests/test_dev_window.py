@@ -39,14 +39,16 @@ def load(s: float, others: float, clock: str = "105%") -> str:
             f"{others * 100 / 32:.0f}% = {others:.1f} cores), clock {clock} of nominal; others by cores: [rustc {others:.1f}]")
 
 
-def run_log(fps_world: float, entry: float = 30.0, others: float | None = None, clock: str = "105%") -> str:
-    """Boot (6 draws) until `entry`, then the world (4000 draws) at `fps_world` until entry + 100 s; 5 s windows."""
+def run_log(fps_world: float, entry: float = 30.0, others: float | None = None, clock: str = "105%",
+            until: float = 100.0, cell_fps: float | None = None) -> str:
+    """Boot (6 draws) until `entry`, then the world (4000 draws) at `fps_world` (from entry + 80 s at `cell_fps` when
+    given) until entry + `until` s; 5 s windows."""
     lines = [f"{ts(0)}  INFO victory: start"]
     s = 5.0
-    while s <= entry + 100:
+    while s <= entry + until:
         world = s >= entry
         draws = 4000 if world else 6
-        fps = fps_world if world else 5.0
+        fps = (cell_fps if cell_fps is not None and s > entry + 80 else fps_world) if world else 5.0
         lines.append(frame(s, fps, draws))
         lines.append(pacing(s, round(fps * 5), 5.0, 1000 / fps, 3000 / fps, draws))
         if others is not None:
@@ -212,3 +214,123 @@ def test_the_verdict_file_reads_old_runs_window_from_their_logs(tmp_path):
     row = next(r for r in rows if r["set"] == "on")
     assert row["verdict"] == "KEEP" and row["why"][0].startswith("fw_fps +4.5 (spread 1.0 over 2 pairs")
     assert (train_dir / "verdict.md").read_text(encoding="utf-8") == text
+
+
+import dev_live
+
+
+def test_the_cell_window_needs_a_long_run():
+    short = dev_window.from_text(run_log(20.0))
+    assert short["cw_window"] == "" and short["cw_fps"] == 0.0
+    assert "cw_fps" not in dev_window.fields(short)
+    long = dev_window.from_text(run_log(20.0, until=160, cell_fps=25.0))
+    assert long["cw_window"] == "110.0-180.0" and long["cw_windows"] == 14
+    assert abs(long["cw_fps"] - 25.0) < 1e-9 and abs(long["fw_fps"] - 20.0) < 1e-9
+    assert "cw_fps=25.0 cw_p99=120.0 cw_window=110.0-180.0" in dev_window.fields(long)
+
+
+def test_pairs_are_judged_on_the_cell_window_when_every_run_has_it():
+    done = {1: rec(1, "on", 21), 2: rec(2, "off", 20), 3: rec(3, "off", 20), 4: rec(4, "on", 21)}
+    for step, cw in ((1, 26.3), (2, 25.0), (3, 25.1), (4, 26.4)):
+        done[step]["stats"].update(cw_fps=cw, cw_window="110.0-180.0")
+    row = verdict(done)
+    assert row["verdict"] == "KEEP" and row["why"][0].startswith("cw_fps +1.3 (spread 0.0 over 2 pairs")
+    done[4]["stats"]["cw_window"] = ""
+    row = verdict(done)
+    assert row["verdict"] == "INCONCLUSIVE" and row["why"][0].startswith("fw_fps +1.0") and "under 2 fps" in row["why"]
+
+
+def seg(label, fps, start):
+    return {"label": label, "start_s": start, "figures": {"fw_fps": fps}}
+
+
+def test_live_b_segments_are_bracketed_by_the_a_segments_around_them():
+    # A scene that climbs 10 % a segment: plain medians would see it, bracketing cancels it.
+    segs = [seg("A", 20.0, 90), seg("B", 22.0 * 1.06, 100), seg("A", 24.2, 110), seg("B", 26.62 * 1.06, 120),
+            seg("A", 29.28, 130), {"label": "B", "start_s": 140, "skipped": "too short"}]
+    p = dev_live.bracketed(segs, T0)
+    assert p["n"] == 2 and not p["diner"]
+    assert all(abs(d - 100 * __import__("math").log(1.06)) < 0.05 for d in p["diffs"])
+    verdict_, why = dev_verdict.paired_verdict(p)
+    assert verdict_ == "KEEP" and why[0].startswith("paired fps +5.8% (se 0.0%, 2 B segments")
+    early = dev_live.bracketed([seg("A", 20, 40), seg("B", 24, 50), seg("A", 21, 60)], T0)
+    assert early["diner"] and dev_verdict.paired_verdict(early)[0] == "INCONCLUSIVE"
+    small = dev_live.bracketed([seg("A", 25, 90), seg("B", 25.5, 100), seg("A", 25, 110), seg("B", 25.6, 120),
+                                seg("A", 25.1, 130)], T0)
+    assert dev_verdict.paired_verdict(small) == ("INCONCLUSIVE", [dev_verdict.paired_verdict(small)[1][0], "within noise"])
+    assert dev_live.bracketed([seg("A", 20, 90)], T0) is None
+
+
+def test_a_live_verdict_takes_the_paired_test_and_keeps_the_median_rule():
+    result = {"a": "off", "b": "on", "keys": {"VICTORY_FOO": ["0", "1"]}, "segments": [], "problems": [],
+              "delta": {"fps": 1.6, "prep_ms": -1.0, "p50_ms": -2.0, "p99_ms": -3.0, "over100_min": 0.0, "over250_min": 0.0},
+              "spread": {}, "paired": {"n": 3, "mean_pct": -7.0, "se_pct": 1.0, "diffs": [-6.0, -7.0, -8.0], "diner": False}}
+    row = dev_verdict.live_verdict(result)
+    assert row["verdict"] == "DROP" and row["why"][0].startswith("paired fps -7.0%")
+    assert row["why"][-1].startswith("median rule: ")
+
+
+def card(s: float, frame_ms: float, busy: float = 60.0) -> str:
+    idle = frame_ms * (1 - busy / 100)
+    return (f"{ts(s)}  INFO victory_gpu::host: the card's clock per frame: nothing of ours queued {idle:.1f} ms (the card "
+            f"about {busy:.0f}% busy by this count), 1.0 ms of that while the submitting thread was working")
+
+
+def test_ten_second_cell_segments_are_judged_from_the_card_clock():
+    """Protocol v2 schedule (start 112 s, 7 x 10 s, drop 2 s): pacing windows (5 s, misaligned) rarely fit a kept
+    segment, the 1 s card-clock lines always do; B runs 8 % faster."""
+    arm = dev_live.parse_live({"x": {"a": "off", "b": "on", "start_s": 112, "segment_s": 10, "segments": 7, "drop_s": 2}},
+                              {"off": {"VICTORY_FOO": "0"}, "on": {"VICTORY_FOO": "1"}}, None)["x"]
+    lines = [f"{ts(0)}  INFO victory: start"]
+    entry = 28.0
+    label_at = lambda t: "AB"[min(int((t - 112) // 10), 6) % 2] if t >= 112 else "A"
+    for i in range(7):
+        at = 112 + 10 * i
+        lines.append(f"{ts(at)}  INFO victory_core::settings: settings: segment {i + 1} VICTORY_FOO={'01'[i % 2]} at {at}")
+    t = 1.0
+    while t <= 190:
+        world = t >= entry
+        ms = 40.0 / (1.08 if label_at(t - 0.5) == "B" else 1.0)
+        lines.append(card(t, ms if world else 500.0))
+        if t % 5 == 0:
+            lines.append(pacing(t, 125 if world else 5, 5.0, 40.0 if world else 300.0, 60.0, 4000 if world else 6))
+        t += 1.0
+    result = dev_live.analyse(arm, "\n".join(sorted(lines)))
+    assert not result["problems"], result["problems"]
+    p = result["paired"]
+    assert p["n"] == 3 and not p["diner"]
+    assert all(abs(d - 100 * __import__("math").log(1.08)) < 0.6 for d in p["diffs"]), p["diffs"]
+    assert dev_verdict.paired_verdict(p)[0] == "KEEP"
+
+
+def test_ten_second_segments_parse_and_a_bracket_in_the_diner_is_left_out_when_the_cell_has_two():
+    with __import__("pytest").raises(dev_live.LiveError):
+        dev_live.parse_live({"x": {"a": "off", "b": "on", "segment_s": 6, "drop_s": 2}},
+                            {"off": {"VICTORY_FOO": "0"}, "on": {"VICTORY_FOO": "1"}}, None)
+    segs = [seg("A", 20, 70), seg("B", 30, 78), seg("A", 21, 88), seg("B", 22.7, 98), seg("A", 21, 108),
+            seg("B", 22.7, 118), seg("A", 21, 128)]
+    p = dev_live.bracketed(segs, T0)
+    assert p["n"] == 2 and not p["diner"] and abs(p["mean_pct"] - 100 * __import__("math").log(22.7 / 21)) < 1e-6
+
+
+def test_live_launches_of_one_arm_are_pooled_and_judged_without_pacing_medians():
+    def result(diffs):
+        return {"a": "b0", "b": "pb", "keys": {"VICTORY_PRESENT_BESIDE": ["0", "1"]}, "segments": [], "problems": [],
+                "delta": {}, "spread": {}, "paired": {"n": len(diffs), "mean_pct": sum(diffs) / len(diffs),
+                                                      "se_pct": 3.0, "diffs": diffs, "diner": False}}
+    one = dev_verdict.live_verdict(result([4.0, 9.0, 2.0]))
+    assert one["verdict"] == "INCONCLUSIVE" and one["why"][-1].startswith("median rule: none")
+    rows = dev_verdict.pooled_live_rows([("pb", result([4.0, 9.0, 2.0])), ("pb", result([6.0, 7.0, 5.0])),
+                                         ("mk", result([1.0, -1.0]))])
+    assert len(rows) == 1 and rows[0]["set"] == "pb (live vs b0, 2 launches pooled)"
+    assert rows[0]["verdict"] == "KEEP" and rows[0]["why"][0].startswith("paired fps +5.5% (se 1.0%, 6 B segments")
+    assert rows[0]["why"][0].endswith("needs 3.9%)")
+
+
+def test_a_set_may_give_its_own_seconds_and_snap_rate():
+    plan = dev_train.parse_plan("box", {"seconds": 190, "snap_every": 0, "order": ["b0", "face", "cell"],
+                                        "sets": {"b0": {}, "face": {"seconds": 110, "snap_every": 1, "VICTORY_FACE_WATCH": 1},
+                                                 "cell": {"from": "b0", "seconds": 300}}})
+    assert [dev_train.step_seconds(plan, n) for n in plan.order] == [190, 110, 300]
+    assert [dev_train.step_snap_every(plan, n) for n in plan.order] == [0.0, 1.0, 0.0]
+    assert plan.sets["face"] == {"VICTORY_FACE_WATCH": "1"}

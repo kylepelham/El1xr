@@ -94,6 +94,7 @@ mod glass_patch;
 mod shadow_patch;
 mod walk_find;
 mod walk_splice;
+mod vbuffer_near;
 mod hit_only;
 #[cfg(all(test, windows))]
 mod descriptor_tests;
@@ -166,6 +167,7 @@ pub use lower::with_uniform_strict;
 pub use rect::rect_list_gs;
 pub use glass_splice::{GLASS_TRACE, Marker, native_glass};
 pub use shadow_splice::native_shadow;
+pub use vbuffer_near::native_vbuffer_near;
 pub use walk_splice::{native_shadow_auto, native_vbuffer, shadow_auto_binding};
 pub use shadow_patch::{ShadowBinding, shadow_binding};
 pub use miss_sky::miss_sky_key;
@@ -449,12 +451,12 @@ pub struct UserData {
 /// the sake of 9 that did not translate.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     store_hold::with_container(container, || {
-        miss_sky::with_container(container, || match translate_retried(container) {
+        match translate_retried(container) {
             Err(ShaderError::Unsupported { what, .. }) if what == lower::CONSTANT_MASK => {
                 structure::without_live_quads(|| translate_retried(container))
             }
             other => other,
-        })
+        }
     })
 }
 
@@ -482,7 +484,9 @@ pub fn host_form(c: &Container, native: &mut NativeProgram) -> bool {
     if walk_splice::native_shadow_auto() && walk_splice::rewrite(native) {
         return true;
     }
-    if walk_splice::native_vbuffer() && walk_splice::rewrite_vbuffer(&c.digest, native) {
+    if (walk_splice::native_vbuffer() || vbuffer_near::native_vbuffer_near())
+        && walk_splice::rewrite_vbuffer(&c.digest, native)
+    {
         return true;
     }
     lower::host_max_wave() == 32
@@ -553,7 +557,9 @@ pub fn emit(
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
     sync_full::with_container(c, || {
-        shadow_raster::with_container(c, || emit_listed(c, native, p, st, io, res))
+        shadow_raster::with_container(c, || {
+            miss_sky::with_container(c, || emit_listed(c, native, p, st, io, res))
+        })
     })
 }
 
@@ -637,6 +643,7 @@ fn emit_any(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
+    miss_sky::resolve(p);
     // (a program whose wave-wide form puts a group barrier of the translator's into a loop
     // keeps the per-lane form as well)
     let (first, looped) = if st.wide.is_empty() {

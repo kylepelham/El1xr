@@ -737,6 +737,7 @@ fn card_clock_watch(clock: &'static CardClock) {
 fn card_clock_line(frames: f64, ms: f64) {
     crate::timeline::line(frames);
     crate::title_waits::line(frames);
+    crate::title_path::line(frames, ms);
     ask_aside::line(frames);
     crate::merge_runs::line(frames);
     readcopy::frame_line(frames);
@@ -3597,8 +3598,8 @@ mod late;
 #[cfg(test)]
 use late::Landings;
 pub(crate) use late::{
-    CARD_COPY, PREP_PARTS, land, late_met, late_signal, settle_for_fence, settle_for_present,
-    walls_landed, walls_trace,
+    CARD_COPY, PREP_PARTS, land, land_before_remap, late_met, late_signal, settle_for_fence,
+    settle_for_present, walls_landed, walls_trace,
 };
 use late::{
     COPIES_JOINED, continues, declared_writes, hand_back, heap_landed, join_copies, late_line,

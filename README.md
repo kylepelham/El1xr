@@ -1,13 +1,6 @@
 <div align="center">
 
-![El1xr: Grand Theft Auto VI for Xbox Series, running on a Windows PC. 21.6-26.0 fps at 4K on an RTX 5090, 1 refused pipeline, 24.6 s from launch to the world, playable as of 28 November 2026](docs/images/hero.svg)
-
-![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-9b5cff?style=flat-square&labelColor=170f2b)
-![Platform: Windows 10 and 11](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-2de2e6?style=flat-square&labelColor=170f2b)
-![Built with Rust](https://img.shields.io/badge/built%20with-Rust-ff8a3d?style=flat-square&labelColor=170f2b&logo=rust&logoColor=white)
-![Status: playable](https://img.shields.io/badge/status-playable-ff3d8b?style=flat-square&labelColor=170f2b)
-![21.6-26.0 fps at 4K on RTX 5090](https://img.shields.io/badge/4K%20on%20RTX%205090-21.6--26.0%20fps-ffd36e?style=flat-square&labelColor=170f2b)
-![Discord: bonemeld](https://img.shields.io/badge/Discord-bonemeld-5865F2?style=flat-square&labelColor=170f2b&logo=discord&logoColor=white)
+![El1xr: Grand Theft Auto VI for Xbox Series, running on a Windows PC. About 16 fps in the diner scene at 3840x2160 on an RTX 5090 (frame-weighted, two runs), 1 refused pipeline, 24.6 s from launch to the world, playable as of 28 November 2026](docs/images/hero.svg)
 
 **English** · [Français](docs/i18n/README.fr.md) · [Español](docs/i18n/README.es.md) · [Deutsch](docs/i18n/README.de.md) · [Italiano](docs/i18n/README.it.md) · [Português](docs/i18n/README.pt-BR.md) · [日本語](docs/i18n/README.ja.md) · [中文](docs/i18n/README.zh-CN.md) · [Русский](docs/i18n/README.ru.md)
 
@@ -18,9 +11,9 @@ El1xr runs the Xbox Series version of Grand Theft Auto VI (build 1.0.2.1) on a W
 ## Status
 
 > [!NOTE]
-> **As of 28 November 2026, GTA VI (Xbox Series, build 1.0.2.1) boots, reaches the menus and is playable in the open world on Windows.** In the latest quiet test runs (batch 5, 4K, RTX 5090) the game runs at 21.6-22.4 fps in 110-second runs from launch and at 25.8-26.0 fps in 180- and 460-second runs. That is still short of the next goal, a steady 30 fps. After that come no hitches and no visual faults.
+> **As of 28 November 2026, GTA VI (Xbox Series, build 1.0.2.1) boots, reaches the menus and is playable in the open world on Windows.** In the latest quiet pair of test runs (batch 5, RTX 5090, 3840x2160 output) the diner scene runs at about 16 fps: 15.5 and 17.0 fps, frame-weighted over the minute from 20 to 80 s after the world appears. That is about half of the next goal, a steady 30 fps. After that come no hitches and no visual faults. Earlier figures of 21.6-26.0 fps came from an older measure that reads higher (see Performance).
 
-![Milestones: boots, main menu and in-game by 24 November 2026; playable on 27 November 2026, now 21.6-26.0 fps; 30 fps next; stable in progress](docs/images/milestones.svg)
+![Milestones: boots, main menu and in-game by 24 November 2026; playable on 27 November 2026, now about 16 fps in the diner scene; 30 fps next; stable in progress](docs/images/milestones.svg)
 
 | Milestone | Status | Evidence | Date |
 |---|---|---|---|
@@ -28,19 +21,20 @@ El1xr runs the Xbox Series version of Grand Theft Auto VI (build 1.0.2.1) on a W
 | First frame | Done | The startup animation and legal screens render without flicker. | by 24 Nov 2026 |
 | Main menu | Done | Profile screen, first-run settings, legal screens, loading screen and pause menu all work. Menus run at 30 fps (RTX 4070 SUPER). | by 24 Nov 2026 |
 | In-game | Done | The game reaches the open world and the character moves under player control. A 13-minute session in the prison ran at about 4 fps (RTX 4070 SUPER). | by 24 Nov 2026 |
-| Playable | Done, below target speed | The game plays at 21.6-26.0 fps at 4K (RTX 5090; quiet batch 5 runs of 110 to 460 seconds). | 28 Nov 2026 |
+| Playable | Done, below target speed | The game plays at about 16 fps in the diner scene at 3840x2160 (RTX 5090; two quiet batch 5 runs, frame-weighted). An older measure that reads higher gave 21.6-26.0 fps in runs of 110 to 460 seconds. | 28 Nov 2026 |
 | Story progress | First two missions completed | A contributor completed the first two missions in a 45-minute session at about 2 fps (RTX 4070 SUPER; reported, not measured from logs). All cutscenes play in full. On Linux (Proton, RX 9070 XT), a 23-minute run got past the prologue into chapter 1. | 25 Nov 2026 |
-| 30 fps | Not yet | 21.6-26.0 fps, or 38-46 ms a frame, against the 33.3 ms target (RTX 5090, 4K). | 28 Nov 2026 |
+| 30 fps | Not yet | About 16 fps, or about 62 ms a frame, against the 33.3 ms target (RTX 5090, 3840x2160, diner scene). | 28 Nov 2026 |
 | Stable | In progress | With the default settings, batch 5's test runs had no GPU driver reset and no device loss. The 8-9 s stall when entering the world, seen in 5 of 5 runs early in batch 5, did not come back in the 47 launches checked after raw indirect records began to be checked. The game can still crash when Windows runs out of memory commit, and visual faults still vary from run to run (see Known issues). | 28 Nov 2026 |
 
 ## Performance
 
-![At a glance: 21.6-26.0 fps, 24.6 s from launch to the first world frame (was 26.7 s), 0 one-frame dark flashes in the diner (was 12-19 per run), 2.9 GB of GPU buffer memory after 180 s (was 4.5 GB)](docs/images/stats.svg)
+![At a glance: about 16 fps in the diner scene (15.5-17.0, frame-weighted, two runs), 24.6 s from launch to the first world frame (was 26.7 s), 0 one-frame dark flashes in the diner (was 12-19 per run), 2.9 GB of GPU buffer memory after 180 s (was 4.5 GB)](docs/images/stats.svg)
 
 | Measure (RTX 5090, 4K) | Now | Goal |
 |---|---|---|
-| Frame rate, 110 s runs from launch | **21.6-22.4 fps** | 30+ fps |
-| Frame rate, 180 s and 460 s runs | **25.8-26.0 fps** | 30+ fps |
+| Frame rate, diner scene, 20-80 s after the world appears (frame-weighted, two runs) | **15.5-17.0 fps** | 30+ fps |
+| 99th-percentile frame in that minute (median of 5-second windows) | 174-190 ms | |
+| Frame rate, older measure that reads higher (110 s runs; 180 s and 460 s runs) | 21.6-22.4; 25.8-26.0 fps | |
 | CPU time to prepare a frame | 15.7-21.2 ms | under the GPU's time |
 | Refused GPU pipelines | 1 | 0 |
 | Launch to first world frame | 23.1-24.6 s | |
@@ -49,28 +43,36 @@ El1xr runs the Xbox Series version of Grand Theft Auto VI (build 1.0.2.1) on a W
 | One-frame dark flashes in the diner | 0 (was 12-19 per run) | none |
 | GPU buffer memory after 180 s | 2.9 GB (was 4.5 GB) | |
 
-These figures come from batch 5 (finished 28 November 2026), with the switches the launcher now turns on. Every run was quiet: other work on the machine was paused or held back, the game fast-booted from a fixed checkpoint, and the numbers were read from the emulator's own frame log (frame rate and CPU time are medians over the second half of a run's frames in the world). The 110-second figures come from two back-to-back loading pairs, the 180-second figure from the `CARD_BLOCK_REUSE` pair, and the 460-second figure from a CPU test launch. Frame rate depends on the scene and on the length of the run, so compare figures only within a pair. Some diagnostic logging was on in every run.
+The first two rows come from the latest quiet base pair of batch 5 (Part AC, runs 04_s0 and 07_s0b), measured the way later tests are: frames over seconds in the minute from 20 to 80 s after the world appears, in the diner scene, at the game's 3840x2160 output (the game renders at 2560x1440 and upscales it itself), with the GPU cost diagnostic off. In those runs a descriptor table profiler and a machine-load log were on, and other programs used 5.6-8.2 cores. The scene alone moves the frame rate by about 1.5 fps, so treat differences under 2 fps as noise. The other figures come from earlier batch 5 runs, with the switches the launcher turned on at the time (the changes kept later in batch 5, below, came after them), each from one or two pairs of runs: the 110-second figures from two back-to-back loading pairs, the 180-second figure from the `CARD_BLOCK_REUSE` pair, and the 460-second figure from a CPU test launch. Their frame rate is the median of 5-second windows over the second half of a run's frames in the world, an older measure that reads higher (24.3 against 18.6 fps in one run). Builds were suspended in every run, but other programs' CPU use was logged only from Part AC on. Some diagnostic logging was on in every run.
 
 ![Where a frame goes: game passes 22.8 ms, El1xr GPU work 7.0 ms, untimed 3.8 ms, GPU idle 6.2 ms, against the 33.3 ms line for 30 fps](docs/images/frame-budget.svg)
 
-The last GPU timing profile, taken before batch 3, put a settled frame at about 40 ms, of which the game's own rendering passes need 22.8 ms. Batch 5 showed that the frame is now limited by the CPU work that prepares and sends it, not by the GPU: with DLSS rendering at two thirds of 4K, the real frame rate stayed at 21.8-22.0 fps, the same as at native 4K (20.1-22.2 fps). Most of batch 5's kept changes therefore cut CPU time per frame.
+The last GPU timing profile, taken before batch 3, put a settled frame at about 40 ms, of which the game's own rendering passes need 22.8 ms. Batch 5 showed that the frame is now limited by the CPU work that prepares and sends it, not by the GPU: with DLSS rendering at two thirds of 4K, the real frame rate stayed at 21.8-22.0 fps, the same as at native 4K (20.1-22.2 fps). Most of batch 5's kept changes therefore cut CPU time per frame. These frame rates use the older measure, which reads higher.
 
 ![Batch 5: with the loading bundle, launch to the first world frame went from 26.2-26.7 s to 23.1-24.6 s; with TABLE_NULL_ONCE, one-frame dark flashes in the diner went from 12-19 per run to 0; with HEAP_WARM, the first world frame took 614-702 ms instead of 781-1048 ms](docs/images/load-times.svg)
 
-Batch 5 kept these changes, now on by default in the launcher. The switches of batches 3 and 4 stay on.
+Batch 5 kept these changes, now on by default in the launcher. The switches of batches 3 and 4 stay on. Frame rates measured for single switches in batch 5 came from one pair of runs each and do not hold up under the stricter measure used since (two pairs, a fixed scene window, differences under 2 fps treated as noise), so none is given here.
 
-- **Faster loading** (`VICTORY_TEXTURE_HEAPS=1`, `VICTORY_TEXTURE_BLOCK_THREAD=1`, `VICTORY_DSTORAGE_STAGING_MB=256`, `VICTORY_DSTORAGE_POLL_WAIT=1`, `VICTORY_BAKE_STAGE_ALL=1`): streamed textures share large memory blocks made on a thread of their own, up to 256 MiB of DirectStorage reads are in flight instead of 32, the game's poll for finished disk reads returns as soon as they finish, and bake passes are staged together while loading. In the confirming quiet pair, launch to the first world frame went from 26.7 to 24.6 s, launch to the first full world frame from 29.2 to 26.2 s, and the worst frame from 1049 to 832 ms, at the same frame rate. The first pair agreed (26.2 to 23.1 s).
+- **Faster loading** (`VICTORY_TEXTURE_HEAPS=1`, `VICTORY_TEXTURE_BLOCK_THREAD=1`, `VICTORY_DSTORAGE_STAGING_MB=256`, `VICTORY_DSTORAGE_POLL_WAIT=1`, `VICTORY_BAKE_STAGE_ALL=1`): streamed textures share large memory blocks made on a thread of their own, up to 256 MiB of DirectStorage reads are in flight instead of 32, the game's poll for finished disk reads returns as soon as they finish, and bake passes are staged together while loading. In two quiet pairs, launch to the first world frame went from 26.7 to 24.6 s and from 26.2 to 23.1 s.
 - **Diner flicker fixed** (`VICTORY_TABLE_NULL_ONCE=1`): in the diner, the background went dark for one frame about every 2 s, 12-19 times per run. A descriptor table emptied a texture's slot each time that texture's prepare work was pruned; now a slot is emptied at most once. With the switch on, no such frame came in a 110-second run or in two 18-second test segments, at no measured cost.
 - **No more stall at world entry** (`VICTORY_RAW_CHECK=2`): indirect draw records written by the game's shaders are checked before they run. Early in batch 5 every run froze for 8.2-9.0 s about 4 s after entering the world (5 of 5); none of the 47 launches checked after this change stalled.
 - **Less CPU time per frame**:
-  - `VICTORY_SKIP_WC_BACK=1`: large shader writes to write-combining memory stay on the card instead of being copied back. 24.6 fps in 2 of 2 runs, against 21.5 fps in the best quiet run without it, and 7.3 ms less CPU time per frame.
-  - `VICTORY_CARD_BLOCK_REUSE=1`: GPU memory pieces are zeroed and reused instead of allocated again. 23.6 to 26.0 fps in a quiet 180-second pair, with 2.9 GB of GPU buffer memory at the end instead of 4.5 GB.
+  - `VICTORY_SKIP_WC_BACK=1`: large shader writes to write-combining memory stay on the card instead of being copied back.
+  - `VICTORY_CARD_BLOCK_REUSE=1`: GPU memory pieces are zeroed and reused instead of allocated again. After 180 s, GPU buffer memory was 2.9 GB instead of 4.5 GB.
   - `VICTORY_SEND_THREAD=1` and `VICTORY_CARD_RECORD_SEND=1`: command lists are sent, and GPU sync lists recorded, on a thread of their own. Sending time on the frame thread went from 1.56 to 0.11 ms.
-  - `VICTORY_FLUSH_BESIDE=1`, `VICTORY_RESET_ASIDE=1`, `VICTORY_COPIED_SHARED=1`, `VICTORY_TEXTURE_HASH_BEHIND=1`, `VICTORY_RESULT_RING=1`, and `VICTORY_WIDE_WAKE_ONE=1` with `VICTORY_WAIT_SPIN=50`: smaller cuts of 0.5-1.8 ms of CPU time per frame each, or up to 1.4 fps, measured by turning each one on and off within a single run.
+  - `VICTORY_FLUSH_BESIDE=1`, `VICTORY_RESET_ASIDE=1`, `VICTORY_COPIED_SHARED=1`, `VICTORY_TEXTURE_HASH_BEHIND=1`, `VICTORY_RESULT_RING=1`, and `VICTORY_WIDE_WAKE_ONE=1` with `VICTORY_WAIT_SPIN=50`: smaller cuts to the CPU work of each frame.
 - **Faster world entry** (`VICTORY_HEAP_WARM=1`): the host copies of the game's view heaps are made on the loading screen, so the first world frame took 614 ms instead of 1048 ms (second pair; first pair 781 to 702 ms).
-- **Fewer slow frames** (`VICTORY_AMBIENT_ONCE=1`): the stand-in for the game's ambient lighting counts one bounce. The 99th-percentile frame time was 11 ms lower in a same-run test.
+- **Cheaper ambient light** (`VICTORY_AMBIENT_ONCE=1`): the stand-in for the game's ambient lighting counts one bounce.
 
-Upscaling at 4K no longer crashes: three upscaling launches ran with no divide by zero (0xc0000094). DLSS upscaling looks sharp but adds no frame rate, because the frame waits on the CPU. DLSS frame generation (`-FrameGen`, or Frame generation = dlss in the F9 menu) presents about 44-47 fps from 22-24 real frames; it stays off by default until generated frames have been checked by eye. Batch 5 also dropped switches that broke something or cost speed, among them `PIPELINE_PIECES` (black screen), `BAKE_SPREAD=12` (1.2-2.2 fps slower) and `GUARD_PUBLISH_TRY` (a crash). The game's ray-tracing builder works when turned on but runs at 0.6-1.1 fps, so it stays off.
+In the last parts of batch 5 (28 November) these changes were kept as well and are on in the launcher:
+
+- **Prison window sill fixed** (`VICTORY_VIEW_REPOINT=1` with `VICTORY_STALE_PACKED=1`): texture views that an overlapping view had left out are made again as soon as the memory under them is mapped or written, instead of waiting for the texture sweep to find them. The sill was right from the first prison frame in 2 of 2 runs; without the pair it was wrong for the first 2-5 s of the shot in 3 of 5 recent runs. The darker sill later in the shot is the game's own lighting.
+- **World bake stalls gone** (`VICTORY_BAKE_WORLD_OWN=1`): in the world, a face or skin bake draw makes only the textures it reads. In its run the bake watch flagged 0 stalls in the world, against 93 and 98 in the two base runs.
+- **No refused pipelines** (`VICTORY_HEAP_VIEW_ADDRESS=1`, `VICTORY_MASK_ELSEWHERE=1`, `VICTORY_VOLUMETRICS_WIDE=2`): the shadow-ray and water volumetrics shaders that were refused now translate. In a prewarmed diner run no pipeline was refused, in play or ahead of it (1 and 6-7 in the base runs), and the pictures were clean. Underwater scenes have not been checked with them yet.
+- **Less memory** (`VICTORY_HEAP_POOL_TRIM=1`, `VICTORY_DROP_DXIL_AHEAD=1`, `VICTORY_TRIM_IDLE_RINGS=1`), each turned on in turn in one diner launch: empty heap pool blocks are given back (832 MB released, process memory 0.72 GB lower), translated shader code is dropped from memory after translate-ahead too (585 MB to 0), and idle upload and staging rings are trimmed (process memory 0.99 GB lower). No new slow frames.
+- **Also on, with no measured effect on frame rate:** the streaming set (`VICTORY_SWEEP_FAST=1`, `VICTORY_PLACED_FIRST_MIP_ARRAY=1`, `VICTORY_POOL_FENCE_REST=1`), faster descriptor tables (`VICTORY_TABLE_FAST_ALLOC=1`, `VICTORY_TABLE_CBV_FAST=1`), indirect draw budgets in the card's memory (`VICTORY_BUDGET_ON_CARD=1`), mesh pipelines made from programs translated together (`VICTORY_MESH_LINK=1`), wave shaders translated under a lock (`VICTORY_WIDE_LOCK=1`), clean checks without a lock (`VICTORY_CLEAN_LOCKFREE=1`) and fixed-size detiling copies (`VICTORY_DETILE_FIXED_RUNS=1`).
+
+Upscaling at 4K no longer crashes: three upscaling launches ran with no divide by zero (0xc0000094). DLSS upscaling looks sharp but adds no frame rate, because the frame waits on the CPU. DLSS frame generation (`-FrameGen`, or Frame generation = dlss in the F9 menu) presents about two frames for each real one; it stays off by default until generated frames have been checked by eye. Batch 5 also dropped switches that broke something, among them `PIPELINE_PIECES` (black screen) and `GUARD_PUBLISH_TRY` (a crash). The game's ray-tracing builder works when turned on but runs at 0.6-1.1 fps, so it stays off.
 
 ### Test machine
 
@@ -103,8 +105,11 @@ All current figures come from this machine. Older figures in this README were me
 You need your own copy of the game, Windows 10 or 11, a GPU with Shader Model 6.6 and mesh shaders, and Rust.
 
 ```powershell
-tools\lancer_victory.ps1 -GameDir <game folder>
+tools\lancer_victory.ps1 -GameDir <game folder> -Precompile -Warm   # first launch
+tools\lancer_victory.ps1 -GameDir <game folder>                     # after that
 ```
+
+The first launch builds El1xr and translates the game's shaders before the game starts. The [quick start](docs/running-gta6.md#quick-start-el1xr-november-2026) lists every step, the 64 GB page file included.
 
 The full guide (install, settings, troubleshooting) is in [docs/running-gta6.md](docs/running-gta6.md).
 
@@ -125,11 +130,11 @@ python tools/dev.py gate       # every test, fails on any warning
 
 ## Known issues
 
-- **The prison window sill goes dark after the prologue.** In the cell shot after the PROLOGUE title, the sunlit sill turns dark and loses its detail from one frame to the next, with the same camera. Reproduced twice in batch 5; the cause is under investigation.
-- **Skin can turn black.** In some runs a character's skin, most often in the diner, turns solid black for a few seconds and then comes back ([#35](https://github.com/kylepelham/El1xr/issues/35)). The waitress's shirt also changes colour from run to run.
+- **Skin can turn black.** In some runs a character's skin, most often in the diner, turns solid black for a few seconds and then comes back ([#35](https://github.com/kylepelham/El1xr/issues/35)).
 - **Dark squares over a window.** In the opening cutscene, about 44 s in, stair-stepped dark squares cover the window behind Jason. Batch 5 ruled out two suspected causes; the search goes on.
 - **Descriptor heap limit.** The game addresses up to 1,245,184 descriptor slots, but the host heap on the RTX 5090 holds about 1,000,000. In batch 5 runs, 313,000-504,000 of the game's live views sat past the part the host heap can hold. No way of fitting them has been kept yet.
-- **The phone screen is black** in the diner's table shot.
+- **The phone screen shows no picture** in the diner's table shot: the cracked glass is drawn, but the screen under it stays dark ([#115](https://github.com/kylepelham/El1xr/issues/115)).
+- **Photo inspect is black.** In the prison cell, looking at the photo up close (LT to zoom) shows a black screen ([#337](https://github.com/kylepelham/El1xr/issues/337)). Under investigation.
 - **High memory use.** The game process peaks at 33-35 GB. With too small a page file, it crashes when Windows runs out of memory commit. The test PC runs with a 64 GB page file.
 - **Slow streaming.** After entering the world it takes about 72 s for every asset to arrive, with pop-in meanwhile.
 - **The frame waits on the CPU.** Preparing and sending a frame takes 15.7-21.2 ms of CPU time, and upscaling gives no frame rate for that reason.
@@ -141,7 +146,7 @@ python tools/dev.py gate       # every test, fails on any warning
 The target is a steady 30 fps at 4K on the RTX 5090, then no hitches and no visual faults. Each new change is off by default until quiet test runs prove it.
 
 - **Less CPU time per frame**: the frame is CPU-bound, so the next batches keep moving submission and texture-check work off the frame thread.
-- **The window sill and the window squares**, and **skin that turns black** ([#35](https://github.com/kylepelham/El1xr/issues/35)).
+- **The window squares**, **skin that turns black** ([#35](https://github.com/kylepelham/El1xr/issues/35)) and **the black photo inspect** ([#337](https://github.com/kylepelham/El1xr/issues/337)).
 - **The descriptor heap**: fitting the game's 1,245,184 slots into the host heap.
 - **Hardware ray tracing on the RT cores**, which would bring back ray-traced lighting.
 - **DLSS frame generation by default**, once its generated frames have been checked by eye.
