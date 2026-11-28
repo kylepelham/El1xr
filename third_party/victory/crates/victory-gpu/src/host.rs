@@ -3530,8 +3530,8 @@ mod late;
 #[cfg(test)]
 use late::Landings;
 pub(crate) use late::{
-    CARD_COPY, PREP_PARTS, land, late_met, late_signal, settle_for_fence, settle_for_present,
-    walls_landed, walls_trace,
+    CARD_COPY, PREP_PARTS, land, land_before_remap, late_met, late_signal, settle_for_fence,
+    settle_for_present, walls_landed, walls_trace,
 };
 use late::{
     COPIES_JOINED, continues, declared_writes, hand_back, heap_landed, join_copies, late_line,
