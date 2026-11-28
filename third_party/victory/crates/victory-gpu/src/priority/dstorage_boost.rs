@@ -3,14 +3,15 @@
 //! DirectStorage workers run at normal priority, then go back to
 //! `VICTORY_DSTORAGE_PRIORITY` (the launcher sets -1, below normal).
 //!
-//! Part AB (`train_b5ab` 06_b0, 08_st, 09_b0b): after world entry the title's
-//! held levels reach about 1,000 MB in 20-25 s and level off at about 1,100 MB
-//! after 50-60 s. Over that time DirectStorage reads 100-450 MB/s (700 at its
-//! peak) with up to 11 of 32 workers busy and the slowest read taking 130-187
-//! ms. The texture queue never backs up: the oldest due slot is 1-9 frames old,
-//! the prepare threads are about 5% busy, and the 192 MB per-frame cap is never
-//! reached. The reads, on below-normal workers beside title threads at time
-//! critical priority, set the pace.
+//! Part AB (`train_b5ab` 06_b0, 08_st, 09_b0b): the title holds 620-770 MB
+//! of levels on demand at world entry, about 980 MB (89%) 20-25 s after it,
+//! and 1,100-1,120 MB (99%) after 56-59 s. Our side keeps up: the texture
+//! queue's due slots come in bursts (up to 12k at a cut) but the oldest due
+//! one is 1-12 frames old, the prepare threads are 10-25% busy, and the 192 MB
+//! per-frame cap is never reached. DirectStorage reads 87-450 MB/s with
+//! 1.4-7.3 of 32 workers busy and the slowest read 97-187 ms: the title waits
+//! on read latency, on below-normal workers beside its own time-critical
+//! threads.
 //!
 //! Counted: line `dstorage world boost:`.
 
