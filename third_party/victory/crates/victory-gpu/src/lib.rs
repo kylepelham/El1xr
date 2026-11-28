@@ -33,6 +33,8 @@ mod commit_rest;
 #[cfg(windows)]
 mod idle_rings;
 #[cfg(windows)]
+mod heap_trim;
+#[cfg(windows)]
 mod inplace_free;
 #[cfg(windows)]
 mod poolslack;
@@ -299,6 +301,8 @@ mod skin_fill;
 #[cfg(windows)]
 mod ramline;
 #[cfg(windows)]
+mod working_set_floor;
+#[cfg(windows)]
 mod shadow;
 #[cfg(windows)]
 mod copy_profile;
@@ -370,6 +374,8 @@ mod watch;
 mod wc_skip;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod default_back;
+#[cfg(windows)]
+mod machine_load;
 
 #[cfg(windows)]
 pub use defrag::log_defrag_counters;
