@@ -36,6 +36,7 @@ mod slot_wait;
 mod srgb_cast;
 pub(crate) mod stale_packed;
 pub(crate) mod swap_watch;
+mod repoint;
 mod sweep_fast;
 pub(crate) mod view_ages;
 mod view_addresses;
@@ -502,6 +503,8 @@ pub(crate) struct Spans {
     /// mip: worked out once for each (a title writes the views of a few
     /// thousand descriptions, thousands of times a frame).
     sizes: std::collections::HashMap<([u32; 14], u32), Option<u64>>,
+    /// (El1xr) `VICTORY_VIEW_REPOINT`: slots left out, by span ([`repoint`]).
+    orphans: repoint::Orphans,
 }
 
 /// The first bytes of a texture's memory hold its smallest levels: a texture that starts
@@ -644,18 +647,22 @@ impl Spans {
             return (Vec::new(), 0);
         }
         self.forget(index);
+        self.orphans.forget(index);
         if end <= start {
             return (Vec::new(), 0);
         }
+        let now = crate::host::now_ms();
         let mut stale = Vec::new();
         for span in self.against_with(start, end, desc, packed) {
             if !newer {
+                self.orphans.left_out(index, start, end, now);
                 return (stale, 0);
             }
             if let Some((_, slots)) = self.spans.remove(&span) {
                 for slot in slots {
                     self.by_slot.remove(&slot);
                     self.first.remove(&slot);
+                    self.orphans.left_out(slot, span.0, span.1, now);
                     stale.push(slot);
                 }
             }
@@ -718,6 +725,7 @@ impl Spans {
             span.1.remove(&index);
             if span.1.is_empty() {
                 self.spans.remove(&at);
+                self.orphans.touched(at.0, at.1, repoint::Why::Freed, crate::host::now_ms());
             }
         }
     }
@@ -2298,6 +2306,7 @@ impl HostHeap {
         };
         join_ranges(&mut ranges, 0);
         heap_remap::memory_changed(&ranges);
+        self.repoint(&ranges, frame, 1);
         if ranges.is_empty() {
             return 0;
         }
@@ -2350,6 +2359,7 @@ impl HostHeap {
         if crate::texture::settle_reread::on() {
             crate::texture::settle_reread::page_written(&ranges, crate::host::now_ms());
         }
+        self.repoint(&ranges, frame, PAGE_WRITE_AFTER);
         if ranges.is_empty() {
             return 0;
         }
