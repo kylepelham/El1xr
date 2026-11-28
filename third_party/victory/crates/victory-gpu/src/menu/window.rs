@@ -749,6 +749,39 @@ mod tests {
         save("player_5_advanced_opened_1080.png", &mut d, 1920, 1080);
     }
 
+    /// Live resolution (`VICTORY_LIVE_RESOLUTION=1` armed, started at 2560x1440): Display after
+    /// a quality change, no restart line, the readout of what renders now. PNGs `player_6_*`.
+    #[test]
+    fn player_view_with_live_resolution_after_a_quality_change() {
+        struct Clear(&'static [&'static str]);
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                for &n in self.0 {
+                    let _ = victory_core::settings::set(n, "");
+                }
+            }
+        }
+        let _lock = super::super::model::registry_lock();
+        hook_display();
+        let _clear = Clear(&["VICTORY_MENU_PLAYER", "VICTORY_UPSCALE", "VICTORY_UPSCALE_QUALITY", "VICTORY_RESOLUTION"]);
+        victory_core::settings::set("VICTORY_MENU_PLAYER", "1").unwrap();
+        victory_core::settings::set("VICTORY_RESOLUTION", "3840x2160").unwrap();
+        victory_core::settings::set("VICTORY_UPSCALE", "dlss").unwrap();
+        let mut d = Driver::new(Box::new(super::super::player::LiveModel(Registry::default())));
+        d.tick(0, &[Key::Hotkey], 0, 0);
+        d.tick(30, &[], 0, 0);
+        assert!(d.menu.open && d.menu.player_view());
+        d.menu.selected = 2;
+        assert_eq!(d.menu.player_rows(&*d.model)[2], super::super::player::Item::Quality);
+        d.tick(60, &[Key::Right], 0, 0);
+        d.tick(90, &[], 0, 0);
+        assert_eq!(d.model.get("VICTORY_UPSCALE_QUALITY").as_deref(), Some("balanced"));
+        assert!(super::super::player::waiting(&*d.model).is_empty(), "nothing waits for a restart");
+        for (w, h, tag) in [(1920, 1080, "1080"), (2560, 1440, "1440"), (3840, 2160, "4k")] {
+            save(&format!("player_6_display_live_{tag}.png"), &mut d, w, h);
+        }
+    }
+
     /// Renders the filter bar (search, Changed only, Reset all confirm) and Display RT Native
     /// row at 1080p and 1440p and checks pixels land inside their bounds.
     #[test]

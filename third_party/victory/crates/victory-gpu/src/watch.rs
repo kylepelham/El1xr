@@ -76,6 +76,7 @@ mod holes;
 pub(crate) mod ask_split;
 /// (worldstream) `VICTORY_ASK_END_FAST=1`: an end with nothing standing leaves the journal's lock alone.
 mod end_fast;
+pub(crate) mod remap_split;
 /// (worldstream) `VICTORY_LOOK_SKIP=1`: a submission covered by this frame's last asking takes it again.
 pub(crate) mod look_skip;
 mod reservation;
@@ -5655,31 +5656,44 @@ pub fn title_memory_reading_now(at: usize, len: usize) -> Option<Reading> {
 /// shows is new and read-write, so it is no longer guarded (nor known
 /// unmapped).
 pub fn title_memory_remapped(at: usize, len: usize) {
+    use remap_split::{Part, lap};
+    let mut clock = remap_split::start(false);
     reservation::quiet::forget(at, len);
+    lap(Part::Quiet, &mut clock);
     if empty_notice::skip(at, len) {
         return;
     }
     crate::bake_reuse::keep::invalidate(at as u64, len as u64);
+    lap(Part::BakeReuse, &mut clock);
     holes::forget(at, len);
+    lap(Part::Holes, &mut clock);
     crate::texback::remapped(at, len);
+    lap(Part::Texback, &mut clock);
     if reservation::enabled() {
         ask_once_end();
     }
+    lap(Part::AskEnd, &mut clock);
     // Flush any lazy deferred pages BEFORE views/sections are unmapped or closed.
     crate::shadow::lazy_flush_range(at, len);
+    lap(Part::LazyFlush, &mut clock);
     // A placed texture there arrives, goes or changes with no descriptor
     // written.
     crate::descriptor::host::remapped(at, len);
+    lap(Part::Slots, &mut clock);
     // The views the runtime told us of there are no longer what it shows.
     crate::inplace::views_gone(at, len);
+    lap(Part::ViewsGone, &mut clock);
     // And nothing stays in place over it.
     crate::inplace::title_memory_freeing(at, len);
+    lap(Part::Freeing, &mut clock);
     if len == 0 {
         return;
     }
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     clear_subpages_range(first, last);
+    lap(Part::Subpages, &mut clock);
     let g = guards_by(guard_split::Who::Remap);
+    lap(Part::GuardsWait, &mut clock);
     VIEWS.clear_range(first, last);
     if guard_hot() > 0 {
         for block in first..last {
@@ -5707,6 +5721,8 @@ pub fn title_memory_remapped(at: usize, len: usize) {
         }
     }
     g.aliased.remove_range(first, last);
+    drop(g);
+    lap(Part::GuardsHeld, &mut clock);
 }
 
 /// Fast-path flag indicating [`install`] has registered the VEH write handler.
