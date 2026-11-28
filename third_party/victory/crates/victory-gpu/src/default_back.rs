@@ -76,6 +76,27 @@ fn inside(buffers: &BTreeMap<usize, usize>, (from, to): (usize, usize)) -> bool 
             .is_some_and(|(&base, &len)| base <= from && to <= base.saturating_add(len))
 }
 
+/// Whether `VICTORY_DEFAULT_NO_BACK=1` is currently active.
+pub(crate) fn on() -> bool {
+    ON.get_bool()
+}
+
+/// Runs `f` with the committed DEFAULT-heap buffer map locked once.
+pub(crate) fn with_buffers<R>(f: impl FnOnce(&BTreeMap<usize, usize>) -> R) -> R {
+    let buffers = BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
+    f(&buffers)
+}
+
+/// Whether `declared` lies wholly inside one committed DEFAULT-heap buffer.
+pub(crate) fn is_inside(buffers: &BTreeMap<usize, usize>, declared: (usize, usize)) -> bool {
+    inside(buffers, declared)
+}
+
+#[cfg(test)]
+pub(crate) fn insert_for_test(buffers: &mut BTreeMap<usize, usize>, at: usize, len: usize) {
+    insert(buffers, at, len);
+}
+
 /// Whether a card-copy piece of `bytes` of the declared range `declared`
 /// stays on the card (`crate::wc_skip::skip_back`).
 pub(crate) fn skip(declared: (usize, usize), bytes: u64) -> bool {

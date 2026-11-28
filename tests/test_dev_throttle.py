@@ -397,3 +397,167 @@ def test_quiet_never_suspends_a_process_this_run_started_even_between_scans():
     with dev_throttle.builds_suspended(ps, rescan_s=0) as paused:
         assert paused == 0
         assert game.state == cargo.state == "running"
+
+
+class _HardenedProc(_SuspendProc):
+    def __init__(self, pid, name, exe="", created=100.0, ppid=0, suspend_count=0):
+        super().__init__(pid, name, exe)
+        self.created = created
+        self._ppid = ppid
+        self.suspend_count = suspend_count
+        self.state = "suspended" if suspend_count > 0 else "running"
+        self.alive = True
+
+    def create_time(self):
+        return self.created
+
+    def ppid(self):
+        return self._ppid
+
+    def is_running(self):
+        return self.alive
+
+    def status(self):
+        return "stopped" if self.suspend_count > 0 else "running"
+
+    def suspend(self):
+        self.suspend_count += 1
+        self.state = "suspended"
+
+    def resume(self):
+        if self.suspend_count > 0:
+            self.suspend_count -= 1
+        if self.suspend_count == 0:
+            self.state = "running"
+
+
+class _HardenedPsutil(_SuspendPsutil):
+    STATUS_STOPPED = "stopped"
+
+    def __init__(self, procs, children_of_me=(), by_pid=None):
+        super().__init__(procs, children_of_me)
+        self._by_pid = {p.pid: p for p in procs}
+        if by_pid:
+            self._by_pid.update(by_pid)
+
+    def Process(self, pid=None):
+        if pid is None:
+            return super().Process()
+        if pid not in self._by_pid or not getattr(self._by_pid[pid], "alive", True):
+            raise self.NoSuchProcess(pid)
+        return self._by_pid[pid]
+
+
+def test_builds_suspended_resumes_on_exception_and_clears_state_file(tmp_path):
+    cargo = _HardenedProc(601, "cargo.exe")
+    rustc = _HardenedProc(602, "rustc.exe")
+    ps = _HardenedPsutil([cargo, rustc])
+    state_file = tmp_path / dev_throttle.SUSPENDED_STATE
+    with pytest.raises(RuntimeError, match="boom"):
+        with dev_throttle.builds_suspended(ps, rescan_s=0, state_file=state_file) as paused:
+            assert paused == 2
+            assert cargo.state == rustc.state == "suspended"
+            assert state_file.is_file()
+            raise RuntimeError("boom")
+    assert cargo.state == rustc.state == "running"
+    assert not state_file.exists()
+
+
+def test_builds_suspended_resumes_on_sigterm_and_sigint_and_restores_handlers(tmp_path):
+    import signal
+
+    prev_term = signal.getsignal(signal.SIGTERM)
+    prev_int = signal.getsignal(signal.SIGINT)
+    cargo = _HardenedProc(611, "cargo.exe")
+    ps = _HardenedPsutil([cargo])
+    state_file = tmp_path / dev_throttle.SUSPENDED_STATE
+
+    with pytest.raises(SystemExit) as excinfo:
+        with dev_throttle.builds_suspended(ps, rescan_s=0, state_file=state_file):
+            assert cargo.state == "suspended"
+            handler = signal.getsignal(signal.SIGTERM)
+            handler(signal.SIGTERM, None)
+    assert excinfo.value.code == 128 + signal.SIGTERM
+    assert cargo.state == "running"
+    assert not state_file.exists()
+    assert signal.getsignal(signal.SIGTERM) == prev_term
+    assert signal.getsignal(signal.SIGINT) == prev_int
+
+    with pytest.raises(KeyboardInterrupt):
+        with dev_throttle.builds_suspended(ps, rescan_s=0, state_file=state_file):
+            assert cargo.state == "suspended"
+            handler = signal.getsignal(signal.SIGINT)
+            handler(signal.SIGINT, None)
+    assert cargo.state == "running"
+    assert not state_file.exists()
+    assert signal.getsignal(signal.SIGINT) == prev_int
+
+
+def test_builds_suspended_spares_grandchild_after_intermediate_launcher_exits():
+    launcher = _HardenedProc(701, "powershell.exe", ppid=1)
+    # Launcher was seen in children_of_me, then exited; grandchild has ppid=701 and empty parents() (Windows reparent).
+    grandchild = _HardenedProc(
+        702, "victory.exe",
+        r"E:\Gta6\AnyXboxX-wt\train\third_party\victory\target\release\victory.exe",
+        ppid=701,
+    )
+    grandchild.ancestors = []
+    ps = _HardenedPsutil([], children_of_me=[launcher])
+    with dev_throttle.builds_suspended(ps, rescan_s=0.03) as paused:
+        assert paused == 0
+        ps.children_of_me.clear()
+        ps.procs.append(grandchild)
+        time.sleep(0.08)
+        assert grandchild.state == "running"
+
+
+def test_stale_suspended_builds_recovery_and_cli_resume_builds(tmp_path, monkeypatch, capsys):
+    import json
+
+    dead_owner = _HardenedProc(9999, "python.exe", created=50.0)
+    dead_owner.alive = False
+    # Suspended twice to verify bounded resume loop decrements suspend count back to 0.
+    cargo = _HardenedProc(801, "cargo.exe", created=101.0, suspend_count=2)
+    rustc = _HardenedProc(802, "rustc.exe", created=102.0, suspend_count=1)
+    ps = _HardenedPsutil([cargo, rustc], by_pid={9999: dead_owner})
+
+    state_file = tmp_path / dev_throttle.SUSPENDED_STATE
+    state_file.write_text(json.dumps({
+        "owner_pid": 9999,
+        "owner_create_time": 50.0,
+        "pids": [{"pid": 801, "create_time": 101.0}],
+    }), encoding="utf-8")
+
+    # While gpu.lock is held by an active quiet run, automatic recovery does NOT resume builds.
+    with dev_throttle.hold_first_free([tmp_path / "gpu.lock"], "operator:quiet", 1.0):
+        assert dev_throttle.resume_stale_builds(tmp_path, psutil_module=ps) == []
+        assert cargo.state == rustc.state == "suspended"
+        assert state_file.is_file()
+
+    # Once gpu.lock is free and owner is dead, recovery resumes both recorded and scanned stopped builds.
+    lines = []
+    resumed = dev_throttle.resume_stale_builds(tmp_path, psutil_module=ps, out=lines.append)
+    assert resumed == [801, 802]
+    assert cargo.state == rustc.state == "running"
+    assert not state_file.exists()
+    assert lines and "resumed 2 stale suspended" in lines[0]
+
+    # CLI `dev.py resume-builds`: refuses while gpu.lock is held unless --force, succeeds when free.
+    dev = load_dev()
+    monkeypatch.setattr(dev, "LOCKS_DIR", tmp_path)
+    monkeypatch.setattr(dev, "ensure_coord_dirs", lambda: None)
+    cargo.suspend()
+    real_resume = dev_throttle.resume_suspended_builds
+    monkeypatch.setattr(
+        dev.dev_throttle, "resume_suspended_builds",
+        lambda state_file=None, force=False: real_resume(
+            psutil_module=ps, state_file=state_file, force=force,
+        ),
+    )
+    with dev_throttle.hold_first_free([tmp_path / "gpu.lock"], "operator:quiet", 1.0):
+        assert dev.main(["resume-builds"]) == 1
+        assert "reason=gpu_lock_held" in capsys.readouterr().out
+        assert cargo.state == "suspended"
+        assert dev.main(["resume-builds", "--force"]) == 0
+        assert "DEV resume-builds PASS resumed=1 pids=801" in capsys.readouterr().out
+        assert cargo.state == "running"
