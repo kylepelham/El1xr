@@ -31,6 +31,10 @@
 //! - `VICTORY_FIXED_TRIPS=1`: a loop whose trip count the code fixes (a constant counter, one
 //!   step, one exit) runs to its end instead of being cut at the stage's loop limit
 //!   (`trips.rs`). Source: DexNom/VIctory PR #137 (11run11).
+//! - `VICTORY_FIXED_TRIPS_CHAIN=1`: extends fixed-trip loop detection to unrolled loops whose
+//!   scalar counter is stepped through a chain of constant `s_add`/`s_sub`/`s_addk_i32`
+//!   instructions per iteration (including through scratch SGPRs, as in GTA VI's 2x/4x unrolled
+//!   1024-sample `PS_IntegrateEnvBRDF*` 256x256 LUT bakes; `trips.rs`).
 //! - `VICTORY_WREXEC_SCC=1`: the SCC that the `s_andn2_wrexec` closing a waterfall loop writes
 //!   is false after the loop (it is left only with no lane), instead of the program being
 //!   refused for a lane mask read as data (`sop.rs`). Source: Marvisak/VIctory PR #3016.
@@ -45,7 +49,7 @@
 
 use std::sync::OnceLock;
 
-const COUNT: usize = 12;
+const COUNT: usize = 13;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Fix {
@@ -58,6 +62,7 @@ pub(crate) enum Fix {
     NormNearest,
     ComputeQuadLod,
     FixedTrips,
+    FixedTripsChain,
     WrexecScc,
     U32Clamp,
     MaskMoves,
@@ -75,6 +80,7 @@ impl Fix {
             Fix::NormNearest => "VICTORY_NORM_NEAREST",
             Fix::ComputeQuadLod => "VICTORY_COMPUTE_QUAD_LOD",
             Fix::FixedTrips => "VICTORY_FIXED_TRIPS",
+            Fix::FixedTripsChain => "VICTORY_FIXED_TRIPS_CHAIN",
             Fix::WrexecScc => "VICTORY_WREXEC_SCC",
             Fix::U32Clamp => "VICTORY_U32_CLAMP",
             Fix::MaskMoves => "VICTORY_MASK_MOVES",
