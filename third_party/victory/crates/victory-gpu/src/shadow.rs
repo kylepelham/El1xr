@@ -6483,7 +6483,10 @@ impl Shadow {
                 self.watched.store(1, Ordering::Relaxed);
                 let stale = crate::refresh_prof::start();
                 // With `VICTORY_DIRTY_4K`: the 4 KiB pages the kernel found, read before the copy's lock.
-                let prof_sub = crate::refresh_prof::start();
+                // Counted only when the table is read (not with `VICTORY_SUBPAGES_SKIP` acting).
+                let prof_sub = crate::watch::dirty4k_kept()
+                    .then(crate::refresh_prof::start)
+                    .flatten();
                 let subs = crate::watch::subpages(from, to);
                 if prof_sub.is_some() {
                     crate::refresh_prof::add(crate::refresh_prof::P::SubpagesCalls, 1);
