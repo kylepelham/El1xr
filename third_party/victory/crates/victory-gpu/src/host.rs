@@ -830,9 +830,17 @@ fn create() -> windows::core::Result<Host> {
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
         // The debug layer only in builds with diagnostics.
-        let debug =
-            cfg!(feature = "diagnostics") && std::env::var_os("VICTORY_D3D12_DEBUG").is_some();
-        if debug {
+        #[cfg(test)]
+        let test_debug = crate::test_d3d12_debug::wanted();
+        #[cfg(not(test))]
+        let test_debug = false;
+        let debug = test_debug
+            || (cfg!(feature = "diagnostics") && std::env::var_os("VICTORY_D3D12_DEBUG").is_some());
+        #[cfg(test)]
+        if test_debug {
+            crate::test_d3d12_debug::enable();
+        }
+        if debug && !test_debug {
             let mut layer: Option<ID3D12Debug> = None;
             match D3D12GetDebugInterface(&mut layer) {
                 Ok(()) => layer.iter().for_each(|l| l.EnableDebugLayer()),
@@ -943,6 +951,10 @@ fn create() -> windows::core::Result<Host> {
 /// Whether the host device is the software adapter (WARP): diagnostics
 /// builds with `VICTORY_D3D12_WARP`.
 pub(crate) fn on_warp() -> bool {
+    #[cfg(test)]
+    if crate::test_d3d12_debug::wanted() {
+        return true;
+    }
     cfg!(feature = "diagnostics") && std::env::var_os("VICTORY_D3D12_WARP").is_some()
 }
 
@@ -3562,10 +3574,12 @@ impl Host {
     fn new_warp() -> Option<Host> {
         // SAFETY: plain WARP D3D12 object creation for unit tests.
         unsafe {
+            crate::test_d3d12_debug::enable();
             let adapter = warp_adapter().ok()?;
             let mut device: Option<ID3D12Device> = None;
             D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
             let device = device?;
+            let messages = crate::test_d3d12_debug::messages(&device);
             let queue: ID3D12CommandQueue = device
                 .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
                     Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -3581,7 +3595,7 @@ impl Host {
                 submitted: Mutex::new(0),
                 submitted_fence: std::sync::atomic::AtomicU64::new(0),
                 event,
-                messages: None,
+                messages,
                 presenter: Mutex::new(None),
                 adapter: None,
             })
@@ -5137,6 +5151,10 @@ impl Host {
                     let text = String::from_utf8_lossy(text);
                     let text = text.trim_end_matches('\0');
                     tracing::warn!(id = m.ID.0, severity = m.Severity.0, "D3D12: {text}");
+                    #[cfg(test)]
+                    if crate::test_d3d12_debug::wanted() && m.Severity.0 <= D3D12_MESSAGE_SEVERITY_WARNING.0 {
+                        eprintln!("d3d12 debug layer (host): severity {} id {}: {text}", m.Severity.0, m.ID.0);
+                    }
                     if m.Severity.0 <= D3D12_MESSAGE_SEVERITY_ERROR.0 && first_error.is_none() {
                         first_error = Some(text.to_owned());
                     }
@@ -6706,7 +6724,12 @@ impl ShadowBatch<std::sync::Arc<crate::shadow::Shadow>> {
                 ShadowStep::Write(address, len) => {
                     #[cfg(feature = "diagnostics")]
                     let snapshot = std::time::Instant::now();
+                    let prof_w = crate::refresh_prof::start();
                     self.shadow.writing(address, len);
+                    if prof_w.is_some() {
+                        crate::refresh_prof::add(crate::refresh_prof::P::WritingCalls, 1);
+                        crate::refresh_prof::finish(crate::refresh_prof::P::WritingUs, prof_w);
+                    }
                     #[cfg(feature = "diagnostics")]
                     crate::copystat::add(
                         crate::copystat::C::SnapshotUs,
@@ -6734,7 +6757,12 @@ impl ShadowBatch<std::sync::Arc<crate::shadow::Shadow>> {
                 ShadowStep::Write(address, len) => {
                     #[cfg(feature = "diagnostics")]
                     let snapshot = std::time::Instant::now();
+                    let prof_w = crate::refresh_prof::start();
                     self.shadow.writing(address, len);
+                    if prof_w.is_some() {
+                        crate::refresh_prof::add(crate::refresh_prof::P::WritingCalls, 1);
+                        crate::refresh_prof::finish(crate::refresh_prof::P::WritingUs, prof_w);
+                    }
                     #[cfg(feature = "diagnostics")]
                     crate::copystat::add(
                         crate::copystat::C::SnapshotUs,
@@ -6906,6 +6934,51 @@ impl Batch {
             .insert(std::sync::Arc::as_ptr(staging) as *const () as usize)
     }
 
+    /// Batch-level lazy access guard when no lazy pages are armed, letting
+    /// upload-memory fills bypass per-fill `lazy_hold_access` + `lazy_read_bypass`.
+    fn fills_lazy_hold() -> Option<crate::shadow::LazyAccessHold> {
+        if !crate::shadow::lazy_copyback() {
+            (crate::shadow::LAZY_ARMED_COUNT.load(Ordering::Acquire) == 0)
+                .then(|| crate::shadow::lazy_hold_access(0, 0))
+        } else if crate::shadow::LAZY_ARMED_COUNT.load(Ordering::Acquire) == 0 {
+            let hold = crate::shadow::lazy_hold_access(0, 9 * crate::watch::PAGE);
+            (crate::shadow::LAZY_ARMED_COUNT.load(Ordering::SeqCst) == 0).then_some(hold)
+        } else {
+            None
+        }
+    }
+
+    /// Takes any queued upload-memory fills so [`beside`] can run them on the
+    /// submitting thread beside host-copy refreshes (`VICTORY_FLUSH_FILLS_BESIDE`).
+    pub(super) fn take_fills(&mut self) -> Vec<(usize, usize, usize)> {
+        std::mem::take(&mut self.pending_fills)
+    }
+
+    /// Copies `fills` into upload memory on the calling thread alone (no
+    /// `wide_chunks` wake-up, so it does not contend with concurrent refreshes).
+    pub(super) fn flush_fills_serial(fills: Vec<(usize, usize, usize)>) -> u64 {
+        if fills.is_empty() {
+            return 0;
+        }
+        let started = std::time::Instant::now();
+        let total_bytes: usize = fills.iter().map(|&(_, _, len)| len).sum();
+        let _lazy_hold = Self::fills_lazy_hold();
+        let no_lazy = _lazy_hold.is_some();
+        for (dst, src, len) in fills {
+            if no_lazy {
+                copy_mapped_direct(dst as *mut u8, src as *const u8, len);
+            } else {
+                copy_mapped(dst as *mut u8, src as *const u8, len, false);
+            }
+        }
+        let us = started.elapsed().as_micros() as u64;
+        crate::copy_profile::fill(total_bytes, us);
+        PREPARING[0].fetch_add(us, Ordering::Relaxed);
+        PREPARING[1].fetch_add(total_bytes as u64, Ordering::Relaxed);
+        flush::fills(us, total_bytes);
+        us
+    }
+
     /// Copies queued upload-memory fills, in parallel when large enough and
     /// `VICTORY_WIDE_REFRESH=1`.
     fn flush_fills(&mut self) {
@@ -6914,18 +6987,7 @@ impl Batch {
         }
         let started = std::time::Instant::now();
         let total_bytes: usize = self.pending_fills.iter().map(|&(_, _, len)| len).sum();
-        // When no lazy pages are armed, hold one batch-level access guard so
-        // concurrent relay threads cannot arm a page mid-batch, and bypass
-        // per-fill `lazy_hold_access` + `lazy_read_bypass`.
-        let _lazy_hold = if !crate::shadow::lazy_copyback() {
-            (crate::shadow::LAZY_ARMED_COUNT.load(Ordering::Acquire) == 0)
-                .then(|| crate::shadow::lazy_hold_access(0, 0))
-        } else if crate::shadow::LAZY_ARMED_COUNT.load(Ordering::Acquire) == 0 {
-            let hold = crate::shadow::lazy_hold_access(0, 9 * crate::watch::PAGE);
-            (crate::shadow::LAZY_ARMED_COUNT.load(Ordering::SeqCst) == 0).then_some(hold)
-        } else {
-            None
-        };
+        let _lazy_hold = Self::fills_lazy_hold();
         let no_lazy = _lazy_hold.is_some();
         let cut = crate::wide_copy::on() && crate::wide_copy::split_fills(&mut self.pending_fills);
         if wide_refresh() && total_bytes >= 32 * 1024 && (self.pending_fills.len() >= 8 || cut) {

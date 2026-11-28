@@ -776,14 +776,18 @@ impl Tiled {
             given_tiles && given.fresh & (1 << level) == 0
         };
         let shown = (0..self.levels).find(|&level| has(level) && with_tiles(level)).unwrap_or(u32::MAX);
-        self.shown.swap(shown, Ordering::Relaxed) != shown
+        let changed = self.shown.swap(shown, Ordering::Release) != shown;
+        if changed {
+            crate::resource::bump_view_epoch();
+        }
+        changed
     }
 
     /// The first level a view of the texture may show; `None` while no
     /// level is both held and given (the views are then as the title made
     /// them, and read zeros).
     pub(crate) fn first_shown(&self) -> Option<u32> {
-        let shown = self.shown.load(Ordering::Relaxed);
+        let shown = self.shown.load(Ordering::Acquire);
         (shown != u32::MAX).then_some(shown)
     }
 
@@ -989,9 +993,15 @@ void look() {
                 // The debug layer, before the device is made: a call that
                 // is not well formed is then refused and named by the
                 // runtime, not handed to the driver.
-                let mut layer: Option<ID3D12Debug> = None;
-                let layered = D3D12GetDebugInterface(&mut layer).is_ok() && layer.is_some();
-                layer.iter().for_each(|l| l.EnableDebugLayer());
+                let layered = if crate::test_d3d12_debug::wanted() {
+                    crate::test_d3d12_debug::enable();
+                    true
+                } else {
+                    let mut layer: Option<ID3D12Debug> = None;
+                    let ok = D3D12GetDebugInterface(&mut layer).is_ok() && layer.is_some();
+                    layer.iter().for_each(|l| l.EnableDebugLayer());
+                    ok
+                };
                 if card && !layered {
                     eprintln!("no D3D12 debug layer (Windows optional feature \"Graphics Tools\"): not run on the card without it");
                     return None;
@@ -1072,7 +1082,12 @@ void look() {
                         let text = String::from_utf8_lossy(text);
                         let text = text.trim_end_matches('\0');
                         eprintln!("D3D12 says (severity {}, id {}): {text}", m.Severity.0, m.ID.0);
-                        if m.Severity.0 <= D3D12_MESSAGE_SEVERITY_ERROR.0 && first_error.is_none() {
+                        let limit = if crate::test_d3d12_debug::wanted() {
+                            D3D12_MESSAGE_SEVERITY_WARNING.0
+                        } else {
+                            D3D12_MESSAGE_SEVERITY_ERROR.0
+                        };
+                        if m.Severity.0 <= limit && first_error.is_none() {
                             first_error = Some(text.to_owned());
                         }
                     }
