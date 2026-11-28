@@ -622,6 +622,7 @@ fn emit_any(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
+    miss_sky::resolve(p);
     // (a program whose wave-wide form puts a group barrier of the translator's into a loop
     // keeps the per-lane form as well)
     let (first, looped) = if st.wide.is_empty() {
