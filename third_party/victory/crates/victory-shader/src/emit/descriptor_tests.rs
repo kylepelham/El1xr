@@ -861,6 +861,56 @@ fn a_buffer_picked_from_the_heap_reads_the_same_bytes_by_address_as_through_its_
     }
 }
 
+#[test]
+fn the_fault_note_only_on_a_miss_reads_the_same_bytes_and_validates() {
+    let program = heap_buffer_program();
+    let with = |fault: bool| {
+        let was = super::lower::fault_on_miss::FORCED.replace(Some(fault));
+        let shader = translate_buffer_address(&program, true);
+        super::lower::fault_on_miss::FORCED.set(was);
+        shader
+    };
+    let (always, on_miss) = (with(false), with(true));
+    assert_ne!(always.dxil, on_miss.dxil, "the switch changes the translation");
+    let data = [0x11u32, 0x22, 0x33, 0x44, 0x55, 0x66];
+    let mut page = vec![0xDEAD_BEEFu32; 16384];
+    page[4..10].copy_from_slice(&data);
+    let views = [
+        View::Buffer {
+            data: &data,
+            stride: super::host::Stride::Raw,
+        },
+        View::RawUav(4),
+        View::RawUavData(&page),
+    ];
+    // Title slot 0: page 3 (mapped, copy 1); slot 6: page 5, which has no copy (a miss).
+    let mut ranges = vec![0u32; 4 * 8];
+    ranges[..4].copy_from_slice(&[0x3_0010, 0, 24, 4]);
+    ranges[24..28].copy_from_slice(&[0x5_0000, 0, 16, 4]);
+    let mut directory = vec![0u32; 2 * 8];
+    directory[6] = 1;
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {label} device; skipped");
+            continue;
+        };
+        let run = |shader: &HostShader, s0: u32, s1: u32| {
+            run_by_address(&host, label, shader, &views, &ranges, &directory, [s0, s1], 2)
+        };
+        for (s0, s1) in [(0, 0), (0, 8), (0, 16), (0, 20), (0, 4096), (6, 0), (6, 8), (5, 0)] {
+            assert_eq!(
+                run(&always, s0, s1),
+                run(&on_miss, s0, s1),
+                "{label}: slot {s0}, byte {s1}"
+            );
+        }
+        assert_eq!(run(&on_miss, 0, 8), [0x33, 0x44], "{label}: mapped page");
+    }
+}
+
 /// A program that picks a constant buffer (or a buffer) from the view heap by a root constant
 /// (`s0`, root type `ResourceHeap`), reads eight dwords of it at byte `s1` with a scalar load and
 /// stores them to the raw UAV at heap index 1.
