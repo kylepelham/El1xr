@@ -2945,6 +2945,8 @@ impl State {
             .or_insert_with(|| PickedRanges::new(crate::heap_pass::full_pass()));
         // `VICTORY_HEAP_NET_IN_PLACE`: a look at every slot keeps what is known.
         ranges.set_net_in_place(crate::heap_pass_split::net_in_place());
+        // `VICTORY_HEAP_NET_SPREAD`: that look spread over the passes after it.
+        ranges.set_net_spread(crate::heap_pass::net_spread());
         let changed = host.buffer_changes();
         let record = |index: u32| heap.handle(index).map(crate::descriptor::record_at);
         // Always take dirty pages (including on pass 0) so `buffer_written`
@@ -2999,6 +3001,7 @@ impl State {
             ..Default::default()
         };
         let all = ranges.last_all();
+        let net = ranges.net_part();
         use crate::heap_pass_split::Look;
         // `VICTORY_HEAP_PASS_SPLIT`: the slots that show their view already are
         // looked at on helper threads first (`heap_pass_split`), and taken in
@@ -3152,7 +3155,7 @@ impl State {
         }
         drop(kept);
         times.spans = spanning.elapsed().as_micros() as u64;
-        crate::heap_pass_split::line(slots.len(), all, threads, counts, copies, times);
+        crate::heap_pass_split::line(slots.len(), all, net, threads, counts, copies, times);
         let textures_began = std::time::Instant::now();
         {
             let _hitch = crate::hitch::span(crate::hitch::Phase::HeapTextures);
