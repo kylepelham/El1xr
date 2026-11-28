@@ -224,6 +224,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_TILE_ARGS_WATCH", "Logs the indirect records skin lighting draws ran with, per draw."),
     ("VICTORY_TITLE_BOOST", "Keeps the priority boost on when the title asks to turn it off."),
     ("VICTORY_TITLE_WAITS", "Logs title-thread write faults and which die title and our threads ran."),
+    ("VICTORY_TYPELESS_VIEW_DESC", "Fixes typeless RTV/DSV dimensions and Format=0 views on typeless copies."),
     ("VICTORY_TYPELESS_WHOLE_VIEW", "Views with no description of typeless copies show it, not null."),
     ("VICTORY_U32_CLAMP", "Clamped unsigned adds saturate as on the console, instead of a refusal."),
     ("VICTORY_UNMAP_LATER", "Calls that only unmap title pages leave the unmapping to a thread."),
