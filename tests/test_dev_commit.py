@@ -124,6 +124,85 @@ def test_writers_wait_while_a_game_run_holds_the_gpu_lock_and_commit_is_short(tm
     dev_throttle.wait_for_game_room(lock, "gate", free_fn=lambda: 1.0, sleep=pytest.fail, out=pytest.fail)
 
 
+def test_writers_wait_while_a_game_run_holds_the_gpu_lock_and_ram_is_short(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANYXBOXX_WRITER_PHYS_GB", "16")
+    lock = tmp_path / "gpu.lock"
+    lines, sleeps = [], []
+    phys = iter([9.5, 12.0, 15.9, 16.0])
+    with dev_throttle.hold_first_free([lock], "operator:train", 1.0):
+        dev_throttle.wait_for_game_room(
+            lock, "test", free_fn=lambda: 60.0, phys_fn=lambda: next(phys), sleep=sleeps.append, out=lines.append,
+        )
+        assert len(sleeps) == 3
+        assert lines[0] == "DEV test: waiting: a game run holds the gpu lock and RAM free is 9.5 GB (need 16 GB to start)"
+        assert lines[-1].startswith("DEV test: going on after waiting")
+        # Both short: both said.
+        why = dev_throttle.room_short(lock, free_fn=lambda: 30.0, phys_fn=lambda: 5.0)
+        assert why == "commit free is 30.0 GB (need 45 GB to start) and RAM free is 5.0 GB (need 16 GB to start)"
+        # Off (0): commit alone decides.
+        monkeypatch.setenv("ANYXBOXX_WRITER_PHYS_GB", "0")
+        assert dev_throttle.room_short(lock, free_fn=lambda: 60.0, phys_fn=lambda: 1.0) is None
+    # No game run: no wait however short RAM is.
+    monkeypatch.setenv("ANYXBOXX_WRITER_PHYS_GB", "16")
+    dev_throttle.wait_for_game_room(lock, "test", free_fn=lambda: 60.0, phys_fn=lambda: 1.0, sleep=pytest.fail, out=pytest.fail)
+
+
+def test_a_ram_wait_ends_when_the_game_run_lets_the_lock_go(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANYXBOXX_WRITER_PHYS_GB", "16")
+    lock = tmp_path / "gpu.lock"
+    run = contextlib.ExitStack()
+    run.enter_context(dev_throttle.hold_first_free([lock], "operator:train", 1.0))
+    sleeps = []
+
+    def sleep(s):
+        sleeps.append(s)
+        run.close()  # the run ends while RAM is still short
+
+    dev_throttle.wait_for_game_room(lock, "gate", free_fn=lambda: 60.0, phys_fn=lambda: 2.0, sleep=sleep, out=lambda _: None)
+    assert len(sleeps) == 1
+
+
+def test_ram_thresholds_come_from_the_environment(monkeypatch):
+    monkeypatch.delenv("ANYXBOXX_WRITER_PHYS_GB")
+    monkeypatch.delenv("ANYXBOXX_GAME_PHYS_GB")
+    assert dev_throttle.writer_phys_gb() == dev_throttle.WRITER_PHYS_GB == 16.0
+    assert dev_throttle.game_phys_gb() == dev_throttle.GAME_PHYS_GB == 12.0
+    monkeypatch.setenv("ANYXBOXX_WRITER_PHYS_GB", "20")
+    monkeypatch.setenv("ANYXBOXX_GAME_PHYS_GB", "nope")
+    assert dev_throttle.writer_phys_gb() == 20.0
+    assert dev_throttle.game_phys_gb() == 12.0
+
+
+def test_phys_free_reads_the_machine():
+    free = dev_throttle.phys_free_gb()
+    if os.name == "nt":
+        assert free is not None and free > 0
+    else:
+        assert free is None
+
+
+def test_a_game_launch_logs_free_ram_and_refuses_when_short(tmp_path, monkeypatch, capsys):
+    dev = load_dev()
+    monkeypatch.setattr(dev, "LOCKS_DIR", tmp_path)
+    monkeypatch.setattr(dev.dev_throttle, "make_room", lambda *a, **k: dev_throttle.Room(None, 40.0))
+    monkeypatch.setenv("ANYXBOXX_GAME_PHYS_GB", "12")
+    monkeypatch.setattr(dev.dev_throttle, "phys_free_gb", lambda: 8.5)
+    with pytest.raises(dev.RoomRefused, match=r"bench refused: PC free RAM 8\.5 GB is under 12 GB.*ANYXBOXX_GAME_PHYS_GB=0"):
+        with dev._room("bench"):
+            pytest.fail("launched with RAM short")
+    assert "DEV bench: ram line: PC free 8.5 GB before launch (need 12 GB)" in capsys.readouterr().out
+    # A refusal is a ValueError: bench, profile and train report it as a failed run.
+    assert issubclass(dev.RoomRefused, ValueError)
+    monkeypatch.setattr(dev.dev_throttle, "phys_free_gb", lambda: 20.0)
+    with dev._room("bench"):
+        pass
+    # Forced (0): launches however short.
+    monkeypatch.setenv("ANYXBOXX_GAME_PHYS_GB", "0")
+    monkeypatch.setattr(dev.dev_throttle, "phys_free_gb", lambda: 1.0)
+    with dev._room("capture"):
+        pass
+
+
 class Mem:
     def __init__(self, private):
         self.private = private
@@ -320,3 +399,18 @@ def test_a_build_slot_waits_for_a_short_game_run(tmp_path, monkeypatch):
         with dev.build_slot("gate")():
             pass
     assert next(frees, None) is None
+
+
+def test_a_build_slot_waits_for_ram_during_a_game_run(tmp_path, monkeypatch):
+    dev = load_dev()
+    monkeypatch.setattr(dev, "LOCKS_DIR", tmp_path)
+    monkeypatch.setenv("ANYXBOXX_BUILD_SLOTS", "1")
+    monkeypatch.setenv("ANYXBOXX_WRITER_PHYS_GB", "16")
+    phys = iter([10.0, 10.0, 30.0, 30.0])
+    monkeypatch.setattr(dev.dev_throttle, "commit_free_gb", lambda: 60.0)
+    monkeypatch.setattr(dev.dev_throttle, "phys_free_gb", lambda: next(phys))
+    monkeypatch.setattr(dev.dev_throttle, "COMMIT_POLL_S", 0.01)
+    with dev_throttle.hold_first_free([tmp_path / "gpu.lock"], "operator", 1.0):
+        with dev.build_slot("gate")():
+            pass
+    assert next(phys, None) is None

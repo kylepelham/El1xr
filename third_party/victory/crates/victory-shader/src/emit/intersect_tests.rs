@@ -24,6 +24,8 @@ use crate::native::{
 use crate::resource::BvhNodes;
 use crate::{ShaderError, io, ir, resource, structure};
 
+mod residency;
+
 /// Threads of one group, each with its own record.
 const THREADS: u32 = 32;
 /// Bytes of a thread's record: the node pointer (two dwords), the ray's
@@ -189,6 +191,8 @@ fn build(
         root_uavs: lowered.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
         half_views: lowered.half_views,
+        table_address_srvs: lowered.table_address_srvs,
+        table_address_places: lowered.table_address_places,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();
@@ -448,19 +452,23 @@ fn buffer(scene: &Scene, batch: &[Case], base: u64) -> Vec<u32> {
     let mut data = vec![0u32; (NODES / 4) as usize];
     for (t, case) in batch.iter().enumerate() {
         let Some((n, kind, ray)) = case else { continue };
-        let r = &mut data[t * (RECORD / 4) as usize..][..13];
         let pointer = (base >> 3) + u64::from(scene.pointer(*n, *kind));
-        (r[0], r[1]) = (pointer as u32, (pointer >> 32) as u32);
-        r[2] = ray.extent.to_bits();
-        for a in 0..3 {
-            r[3 + a] = ray.origin[a].to_bits();
-            r[6 + a] = ray.direction[a].to_bits();
-            r[9 + a] = ray.inverse[a].to_bits();
-        }
-        r[12] = 1;
+        ray_record(&mut data, t, pointer, ray);
     }
     data.extend(&scene.words);
     data
+}
+
+fn ray_record(data: &mut [u32], lane: usize, pointer: u64, ray: &Ray) {
+    let r = &mut data[lane * (RECORD / 4) as usize..][..13];
+    (r[0], r[1]) = (pointer as u32, (pointer >> 32) as u32);
+    r[2] = ray.extent.to_bits();
+    for a in 0..3 {
+        r[3 + a] = ray.origin[a].to_bits();
+        r[6 + a] = ray.direction[a].to_bits();
+        r[9 + a] = ray.inverse[a].to_bits();
+    }
+    r[12] = 1;
 }
 
 fn expected(scene: &Scene, case: &Case, sort: bool) -> [u32; 4] {

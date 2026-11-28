@@ -149,6 +149,8 @@ fn a_division_by_infinity_is_zero_with_its_sign_only_with_the_switch() {
             root_uavs: l.root_uavs,
             root_indexed_views: Vec::new(),
             half_views: l.half_views,
+            table_address_srvs: l.table_address_srvs,
+            table_address_places: l.table_address_places,
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         let out = host

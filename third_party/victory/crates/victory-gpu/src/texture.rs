@@ -23,15 +23,19 @@ use windows::Win32::Graphics::Direct3D12::*;
 use crate::host::{HostList, host};
 use crate::object::This;
 
+#[cfg(all(test, windows))]
+mod alias_cast;
 pub(crate) mod alias_skip;
 pub(crate) mod blind_hash;
 pub(crate) mod card_mips;
+mod detile_fixed;
 mod gpu_detile;
 mod hash_behind;
 mod inside_copy;
 mod mapped_holes;
 pub(crate) mod own_copy;
 mod partial_grown;
+mod partial_write_reread;
 #[cfg(all(test, windows))]
 mod inside_copy_tests;
 pub(crate) mod prepare;
@@ -1033,6 +1037,7 @@ pub(crate) fn forget(resource: usize) {
     }
     crate::target_reuse::forget(resource);
     crate::face_watch::result_gone(resource);
+    crate::bake_check::forget(resource);
 }
 
 /// `texture`'s size, format, mips and layers, for a log line.
@@ -1958,6 +1963,8 @@ impl Staging {
         // that only changed every eighth frame, one old picture after
         // another on the screen).
         let mut unseen = false;
+        // `VICTORY_PARTIAL_WRITE_REREAD`: the guards ran and saw a write since the last look.
+        let mut guard_saw_write = false;
         // `VICTORY_TEXTURE_HASH_SAMPLED`: a guarded texture's sample is taken with its
         // whole reads, and a look for an unseen write that is not a whole one reads the
         // sample alone.
@@ -2003,6 +2010,7 @@ impl Staging {
                 hash_behind::Look::Read => {}
             }
             unseen = unwritten;
+            guard_saw_write = !unwritten && asked_before != 0;
             if unwritten {
                 *blind = blind_hash::Read::Blind;
             }
@@ -2047,9 +2055,12 @@ impl Staging {
             let frame = crate::frame::current();
             let grown = partial_grown::on();
             let memory = self.memory;
-            if partial_grown::holds(last.partial, frame, grown, &mut last.grown, || {
-                mapped_bytes(memory, size)
-            }) {
+            let bypass = partial_write_reread::bypass_hold(partial_write_reread::on(), guard_saw_write);
+            if !bypass
+                && partial_grown::holds(last.partial, frame, grown, &mut last.grown, || {
+                    mapped_bytes(memory, size)
+                })
+            {
                 if last.grown.waiting() {
                     last.asked = asked_before;
                 }
@@ -2074,11 +2085,13 @@ impl Staging {
                 self.detile(read);
                 true
             });
+            if bypass {
+                partial_write_reread::note_read(changed, size);
+            }
             #[cfg(feature = "diagnostics")]
             if changed {
                 crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
             }
-            let _ = changed;
             return size;
         }
         if through_copy() {
@@ -2252,6 +2265,7 @@ impl Staging {
             return;
         }
         let started = gpu_detile::on().then(std::time::Instant::now);
+        detile_fixed::apply();
         for (i, (footprint, &rows)) in self.footprints.iter().zip(&self.rows).enumerate() {
             let (mip, slice) = self.part(i);
             let f = footprint.Footprint;
