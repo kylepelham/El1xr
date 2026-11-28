@@ -49,6 +49,8 @@ mod descriptor_data;
 pub(super) mod heap_address;
 #[path = "buffer_address.rs"]
 pub(super) mod buffer_address;
+#[path = "typed_address.rs"]
+pub(super) mod typed_address;
 #[path = "fault_on_miss.rs"]
 pub(super) mod fault_on_miss;
 #[path = "mask_elsewhere.rs"]
@@ -6356,7 +6358,7 @@ impl<'a> Lower<'a> {
     // some values; correct it with an integer check if a title compares
     // converted values exactly.
     fn format_load(&mut self, h: V, off: V, format: u8, channels: u32) -> Result<Vec<V>, Why> {
-        let (bits, numeric) = buffer_format(format).ok_or("a buffer format")?;
+        let (bits, _) = buffer_format(format).ok_or("a buffer format")?;
         let c = self.cur;
         let total: u32 = bits.iter().sum();
         let (u, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
@@ -6388,6 +6390,14 @@ impl<'a> Lower<'a> {
         } else {
             load(self, off, total / 32)
         };
+        self.format_fields(&words, format, channels)
+    }
+
+    /// The channels of an element of GFX10 buffer format `format` from its dwords `words`
+    /// (one shifted down to the element for a format below a dword), as [`Self::format_load`].
+    fn format_fields(&mut self, words: &[V], format: u8, channels: u32) -> Result<Vec<V>, Why> {
+        let (bits, numeric) = buffer_format(format).ok_or("a buffer format")?;
+        let c = self.cur;
         let float = |l: &mut Self, f: V| l.as_int(f);
         let mut out = Vec::new();
         let mut at = 0;
@@ -8519,8 +8529,17 @@ impl<'a> Lower<'a> {
         next
     }
 
+    /// Whether loop `to` runs a count its code fixes, under a limit set just above that count
+    /// ([`trips::counted_limit`]): its last iteration is the one the limit falls on, so a lane
+    /// leaving it there left by its own exit.
+    pub(super) fn runs_its_count(&self, to: usize) -> bool {
+        self.trips
+            .get(&to)
+            .is_some_and(|&n| self.iteration_limit(to) == n.saturating_add(1))
+    }
+
     /// The iterations a lane makes of loop `to` before it is taken out of it.
-    fn iteration_limit(&self, to: usize) -> u32 {
+    pub(super) fn iteration_limit(&self, to: usize) -> u32 {
         // Per stage unless the switch names one: a loop that never meets its
         // exit (a count read from a buffer the host has not got yet, say)
         // runs to the limit in every lane. A million iterations a pixel

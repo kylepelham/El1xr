@@ -113,6 +113,7 @@ impl Painter {
         }
         let get = |n: &str| model.get(n);
         let native = super::display::primary_display_size();
+        let live = player::live_output(model, native);
         let rows = menu.player_rows(model);
         for &(i, r) in &l.rows {
             let item = rows[i];
@@ -131,7 +132,7 @@ impl Painter {
                 t.mid(
                     &mut bm,
                     P_BODY,
-                    &player::readout(&get, native),
+                    &player::readout(&get, native, live),
                     x,
                     r,
                     SECONDARY,
@@ -144,7 +145,7 @@ impl Painter {
             t.draw(
                 &mut bm,
                 P_BODY,
-                item.sentence(),
+                item.sentence_now(&get, live.is_some()),
                 x,
                 top + lh + px(4.0),
                 SECONDARY,
@@ -175,7 +176,7 @@ impl Painter {
             }
         }
         // What waits for the next start, in one line.
-        if let (Some(b), Some(line)) = (l.banner, player::restart_line(&model.pending_restart())) {
+        if let (Some(b), Some(line)) = (l.banner, player::restart_line(&player::waiting(model))) {
             rule(&mut bm, l, b.x, b.y, b.w, RULE);
             t.mid(&mut bm, P_BODY, &line, b.x + px(INSET), b, LABEL);
         }

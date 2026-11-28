@@ -48,7 +48,10 @@ pub(crate) mod buffer_ranges;
 pub(crate) mod view_cache;
 pub(crate) mod fast_alloc;
 pub(crate) mod keep_per_list;
+pub(crate) mod miss_diag;
 pub(crate) mod view_memo;
+#[cfg(all(test, windows))]
+mod alias_cast_tests;
 pub(crate) use list_views::on as list_views;
 
 /// [`HostHeap::slot_flags`]: title slot `index` is in the queue of
@@ -5508,6 +5511,10 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
         }
         return true;
     }
+    // (`VICTORY_ALIAS_CAST`) A castable target read as R9G9B9E5_SHAREDEXP.
+    if !unordered && crate::texture::alias_cast::casts(texture, own, view) {
+        return true;
+    }
     if family(view) != family(own) {
         once!(view, own, "view format of another family");
         format_cast::note(view, own, unordered, format_cast::Outcome::OtherFamily);
@@ -5553,6 +5560,20 @@ fn whole_typeless(
         Format: DXGI_FORMAT(format_cast::readable(own, unordered) as i32),
         ..d
     })
+}
+
+/// (`VICTORY_ALIAS_CAST`) For a view without a description of title texture
+/// `resource`, whose host copy `texture` is a castable target of another
+/// format: all of it in the title's format (R9G9B9E5_SHAREDEXP).
+fn whole_cast(resource: crate::object::This, texture: &ID3D12Resource) -> Option<D3D12_SHADER_RESOURCE_VIEW_DESC> {
+    if !crate::texture::alias_cast::on() {
+        return None;
+    }
+    let title = crate::resource::view_format(resource)?;
+    // SAFETY: a live resource.
+    let d = unsafe { texture.GetDesc() };
+    crate::texture::alias_cast::casts(texture, d.Format.0 as u32, title)
+        .then(|| format_cast::whole_srv(&d, title))
 }
 
 /// The title's unordered access view of a depth texture, as a view of the
@@ -5741,10 +5762,14 @@ pub(crate) fn make(
                         }
                     }
                 }
-                let mut desc = desc.as_ref().map(srv_desc).or_else(|| {
-                    let d = whole_typeless(resource, texture, false)?;
-                    Some(format_cast::whole_srv(&d, d.Format.0 as u32))
-                });
+                let mut desc = desc
+                    .as_ref()
+                    .map(srv_desc)
+                    .or_else(|| {
+                        let d = whole_typeless(resource, texture, false)?;
+                        Some(format_cast::whole_srv(&d, d.Format.0 as u32))
+                    })
+                    .or_else(|| whole_cast(resource, texture));
                 if let Some(d) = &mut desc {
                     super::typeless_views::fill_inherited_srv(resource, texture, d);
                 }

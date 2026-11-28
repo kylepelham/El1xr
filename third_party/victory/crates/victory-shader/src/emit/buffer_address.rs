@@ -52,7 +52,7 @@ pub fn table_buffers() -> bool {
 impl Lower<'_> {
     /// The title slot (not the host's: the table is by title slot) of the
     /// descriptor `src` loads from the view heap, if it does.
-    fn heap_buffer_slot(&mut self, src: &Source) -> Result<Option<V>, Why> {
+    pub(super) fn heap_buffer_slot(&mut self, src: &Source) -> Result<Option<V>, Why> {
         let Source::Loaded { load, first } = *src else {
             return Ok(None);
         };
@@ -112,7 +112,7 @@ impl Lower<'_> {
     /// `USER_TABLE_SLOT(rp.slot) + descriptor_index_within_table`. The root argument may name
     /// the host's fresh copy of the table, whose slots the ranges table does not know; the
     /// descriptor is the same distance past the table's start in both.
-    fn table_slot(&mut self, src: &Source) -> Result<Option<V>, Why> {
+    pub(super) fn table_slot(&mut self, src: &Source) -> Result<Option<V>, Why> {
         use super::super::shader::USER_TABLE_SLOT;
         let Source::Loaded { load, first } = *src else {
             return Ok(None);
@@ -186,6 +186,13 @@ impl Lower<'_> {
         let Some(slot) = self.table_slot(src)? else {
             return Ok(None);
         };
+        self.note_table_address(src);
+        Ok(Some(self.load_by_slot(slot, index, off, count, guard)))
+    }
+
+    /// A table SRV read by title address: its `UsedResource` may leave `TablePlan`
+    /// (`table_srv_by_address`) and its place is pre-populated (`table_address_places`).
+    pub(super) fn note_table_address(&mut self, src: &Source) {
         let place = self.table_place(src);
         if let Some(u) = self.used_kind(src)
             && u.root == RootType::Table
@@ -201,7 +208,6 @@ impl Lower<'_> {
         if let Some(place) = place {
             self.table_address_places.insert(place);
         }
-        Ok(Some(self.load_by_slot(slot, index, off, count, guard)))
     }
 
     /// (`VICTORY_HEAP_TABLE_BUFFERS=1`) Reads dword 2 (record count) of a table raw/structured
@@ -213,7 +219,8 @@ impl Lower<'_> {
         props: (u32, u32),
     ) -> Result<Option<V>, Why> {
         use super::super::shader::{BUFFER_RANGES_COUNT, SLOT_BUFFER_RANGES};
-        if !table_buffers() {
+        let typed = props.0 & 0xFF == 10;
+        if !table_buffers() && !super::typed_address::on_typed() {
             return Ok(None);
         }
         let Some(slot) = self.table_slot(src)? else {
@@ -259,9 +266,13 @@ impl Lower<'_> {
         let n = if used_stride > 1 {
             let k = self.s.m.i32(used_stride);
             self.s.m.bin(c, Bin::UDiv, size, k)
-        } else if props.0 & 0xFF == 12 {
+        } else if props.0 & 0xFF == 12 || typed {
             let stride = self.s.m.extract(c, r, 3);
-            let stride = self.as_int(stride);
+            let mut stride = self.as_int(stride);
+            if super::typed_address::on_typed() {
+                let m = self.s.m.i32(super::typed_address::STRIDE_MASK);
+                stride = self.s.m.bin(c, Bin::And, stride, m);
+            }
             let zero = self.s.m.i32(0);
             let one = self.s.m.i32(1);
             let nonzero = self.s.m.cmp(c, pred::NE, stride, zero);
@@ -339,7 +350,7 @@ impl Lower<'_> {
             super::ResourceType::Cbv => {
                 let _ = self.host_word(RootType::Other(USER_TABLE_SLOT), u.slot, TABLE_SLOT_KEPT);
             }
-            super::ResourceType::Srv if table_buffers() => {
+            super::ResourceType::Srv if table_buffers() || super::typed_address::on_typed() => {
                 self.table_srv_kept.insert((u.slot, u.table_offset_dwords));
             }
             _ => {}
@@ -348,7 +359,7 @@ impl Lower<'_> {
 
     /// A read-only load of `count` dwords at byte `off` (of element `index`, if indexed) of the
     /// buffer at title slot `slot`, by address.
-    fn load_by_slot(
+    pub(super) fn load_by_slot(
         &mut self,
         slot: V,
         index: Option<V>,
@@ -385,7 +396,12 @@ impl Lower<'_> {
                 self.as_int(x)
             })
             .collect();
-        let (lo, hi, size, stride) = (words[0], words[1], words[2], words[3]);
+        let (lo, hi, size, mut stride) = (words[0], words[1], words[2], words[3]);
+        // (`VICTORY_HEAP_TYPED_BUFFERS=1`) the host keeps a format code over the stride
+        if super::typed_address::on_typed() {
+            let m = self.s.m.i32(super::typed_address::STRIDE_MASK);
+            stride = self.s.m.bin(c, Bin::And, stride, m);
+        }
         let byte = match index {
             Some(element) => {
                 let at = self.s.m.bin(c, Bin::Mul, element, stride);
