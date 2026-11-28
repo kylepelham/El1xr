@@ -28,8 +28,10 @@ pub(crate) const SLOT_STRIDE: u64 = 512;
 /// Slots per 64 KiB pooled read-back buffer.
 pub(crate) const BATCH_SLOTS: u32 = 128;
 pub(crate) const BATCH_BYTES: u64 = BATCH_SLOTS as u64 * SLOT_STRIDE;
-/// Cap on `CHANGE` log lines per run so an animated pixel cannot flood the log.
-const MAX_CHANGE_LOGS: u64 = 4000;
+/// Cap on `CHANGE` log lines per second of run time, so an animated pixel cannot flood the
+/// log and a long watch window still logs its later frames (a 4,000-line cap per run was
+/// spent by f1118 in `train_b5z/10_px2`).
+const CHANGE_LOGS_PER_SECOND: u64 = 400;
 /// Cap on `CHANGE` log lines per frame.
 const MAX_CHANGES_PER_FRAME: u32 = 256;
 /// Heartbeat interval (in watched frames) when nothing changes.
@@ -1067,7 +1069,45 @@ struct Tracker {
     prev: HashMap<PassKey, PrevSample>,
     cur: FrameSummary,
     watched_frames: u64,
-    total_changes: u64,
+    budget: ChangeBudget,
+}
+
+/// `CHANGE` lines per second of run time ([`CHANGE_LOGS_PER_SECOND`]).
+#[derive(Default)]
+struct ChangeBudget {
+    /// Run second of the batch being evaluated (set by [`landed`]).
+    second: u64,
+    /// The second the counts below are of.
+    budget_second: u64,
+    /// `CHANGE` lines logged in `budget_second`.
+    second_changes: u64,
+    /// `CHANGE` lines dropped in `budget_second`.
+    second_dropped: u64,
+}
+
+impl ChangeBudget {
+    /// Whether one more `CHANGE` line fits this second's budget; reports the
+    /// previous second's dropped lines into `out` when the second rolls over.
+    fn allow(&mut self, out: &mut Vec<String>) -> bool {
+        if self.second != self.budget_second {
+            if self.second_dropped > 0 {
+                out.push(format!(
+                    "pixel watch: change budget: second={} logged={} dropped={}",
+                    self.budget_second, self.second_changes, self.second_dropped
+                ));
+            }
+            self.budget_second = self.second;
+            self.second_changes = 0;
+            self.second_dropped = 0;
+        }
+        if self.second_changes < CHANGE_LOGS_PER_SECOND {
+            self.second_changes += 1;
+            true
+        } else {
+            self.second_dropped += 1;
+            false
+        }
+    }
 }
 
 static TRACKER: Mutex<Option<Tracker>> = Mutex::new(None);
@@ -1250,8 +1290,7 @@ fn evaluate_batch(
                 let stencil_changed = prev.stencil != s.stencil;
                 if val_delta.is_some() || stencil_changed {
                     t.cur.changed += 1;
-                    if t.cur.changed <= MAX_CHANGES_PER_FRAME && t.total_changes < MAX_CHANGE_LOGS {
-                        t.total_changes += 1;
+                    if t.cur.changed <= MAX_CHANGES_PER_FRAME && t.budget.allow(out) {
                         let draws_diff = if prev.cover_sig != csig { "yes" } else { "no" };
                         let delta_txt = match val_delta {
                             Some(d) if d.is_infinite() => "inf".to_owned(),
@@ -1325,6 +1364,7 @@ pub(crate) fn landed(frame: u64, list_id: u64, samples: &[LandedSample]) {
     {
         let mut guard = TRACKER.lock().unwrap_or_else(|e| e.into_inner());
         let t = guard.get_or_insert_with(Tracker::default);
+        t.budget.second = victory_core::settings::started().elapsed().as_secs();
         evaluate_batch(t, frame, list_id, samples, &mut lines);
     }
     for line in lines {
@@ -1836,6 +1876,30 @@ mod tests {
 
         // BC1 (71) is rejected cleanly.
         assert!(format_info(71).is_none());
+    }
+
+    #[test]
+    fn change_budget_is_per_second_so_later_frames_still_log() {
+        let mut t = ChangeBudget::default();
+        let mut out = Vec::new();
+        // A whole run's worth of changes early on (the old per-run cap was 4,000).
+        for second in 0..20 {
+            t.second = second;
+            let logged = (0..1000).filter(|_| t.allow(&mut out)).count() as u64;
+            assert_eq!(logged, CHANGE_LOGS_PER_SECOND);
+        }
+        assert_eq!(out.len(), 19);
+        assert_eq!(out[0], "pixel watch: change budget: second=0 logged=400 dropped=600");
+        // A later second (the watch window that matters) gets its own budget.
+        out.clear();
+        t.second = 140;
+        assert!(t.allow(&mut out));
+        assert_eq!(out, ["pixel watch: change budget: second=19 logged=400 dropped=600"]);
+        // A quiet second reports nothing when it rolls over.
+        out.clear();
+        t.second = 141;
+        assert!(t.allow(&mut out));
+        assert!(out.is_empty());
     }
 
     #[test]

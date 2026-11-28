@@ -142,7 +142,7 @@ pub(crate) fn log(regions: &[Region], private: u64, title_heap_committed: u64) {
          tables: title_heap {} MB, desc_heaps {} (~{} MB), views {}, cmd_allocs {}, rust_heap {} MB; \
          vq_private: >=256M {} ({} MB), 64-256M {} ({} MB), 1-64M {} ({} MB), <1M {} ({} MB); \
          vq_mapped: {} ({} MB, inplace_aliases {} {} MB); \
-         top_private_allocs: {}",
+         top_private_allocs: {}; pool {}",
         mb(rest),
         mb(private),
         mb(card[1]),
@@ -183,6 +183,7 @@ pub(crate) fn log(regions: &[Region], private: u64, title_heap_committed: u64) {
         alias_count,
         mb(alias_bytes),
         top.join(", "),
+        crate::heap_trim::frag_line(),
     );
 }
 

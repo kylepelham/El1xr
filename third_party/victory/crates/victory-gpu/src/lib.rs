@@ -33,6 +33,8 @@ mod commit_rest;
 #[cfg(windows)]
 mod idle_rings;
 #[cfg(windows)]
+mod heap_trim;
+#[cfg(windows)]
 mod inplace_free;
 #[cfg(windows)]
 mod poolslack;
@@ -44,6 +46,7 @@ mod idle_evict;
 mod copystat;
 #[cfg(windows)]
 mod gpucost;
+mod gpucost_pass;
 mod gpucost_slow;
 #[cfg(feature = "mimalloc")]
 pub mod heap;
@@ -89,6 +92,8 @@ mod bake_spread;
 #[cfg(windows)]
 mod bake_world_own;
 #[cfg(windows)]
+mod boot_cpu;
+#[cfg(windows)]
 mod bind_hash;
 #[cfg(windows)]
 mod root_memo;
@@ -131,6 +136,7 @@ pub mod fence;
 #[cfg(windows)]
 mod flight_settle;
 pub mod frame;
+mod frame_times;
 pub mod frametime;
 pub mod hitch;
 pub mod host_facts;
@@ -299,6 +305,8 @@ mod skin_fill;
 #[cfg(windows)]
 mod ramline;
 #[cfg(windows)]
+mod working_set_floor;
+#[cfg(windows)]
 mod shadow;
 #[cfg(windows)]
 mod copy_profile;
@@ -370,6 +378,8 @@ mod watch;
 mod wc_skip;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod default_back;
+#[cfg(windows)]
+mod machine_load;
 
 #[cfg(windows)]
 pub use defrag::log_defrag_counters;
