@@ -50,6 +50,8 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_CARD_PROF", "Logs where pre-submission card checks spend their time."),
     ("VICTORY_CARD_RECORD_SEND", "Records card sync and compare lists on the send thread."),
     ("VICTORY_CARD_SIDE", "Keeps buffers that shaders touch in card memory, not system memory."),
+    ("VICTORY_CARD_SKIP_COMPARE", "Skips GPU card compare and rehash for WC/DEFAULT ranges not copied back."),
+    ("VICTORY_CARD_SYNC_UPLOAD", "Stages card sync copies into upload heap to avoid snooped PCIe DMA."),
     ("VICTORY_CARD_WRITE_KEEP", "Bake writes into a new on-demand mip still get tiles, so they land."),
     ("VICTORY_COMPARE_APART", "Runs the card copy compare in its own submission after the game's lists."),
     ("VICTORY_COMPUTE_QUAD_LOD", "Compute texture samples pick their mip from lane quads, not level 0."),
