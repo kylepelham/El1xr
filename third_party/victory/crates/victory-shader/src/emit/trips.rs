@@ -60,6 +60,7 @@ fn constant(op: &Operand) -> Option<u32> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Step {
     Add(u32),
+    #[cfg_attr(not(test), allow(dead_code))]
     Sub(u32),
 }
 
@@ -97,10 +98,21 @@ impl Compare {
     }
 }
 
+/// Maximum number of chained constant scalar steps per loop iteration
+/// (`VICTORY_FIXED_TRIPS_CHAIN=1`, e.g. 2x/4x unrolled loops).
+const MAX_CHAIN: usize = 64;
+
 /// Back edges taken per entry, for every loop header `trips` can bound.
 /// `rpo` is each block's reverse-postorder index (a pred at or after its
 /// header is a back edge, as in `lower`).
+#[cfg(test)]
 pub(super) fn trips(p: &Program, rpo: &[usize]) -> HashMap<usize, u32> {
+    trips_with(p, rpo, false)
+}
+
+/// Like [`trips`], optionally walking chained constant scalar steps
+/// (`VICTORY_FIXED_TRIPS_CHAIN=1`, `chained = true`).
+pub(super) fn trips_with(p: &Program, rpo: &[usize], chained: bool) -> HashMap<usize, u32> {
     let mut def: HashMap<Value, (usize, usize)> = HashMap::new();
     for (b, block) in p.blocks.iter().enumerate() {
         for (i, inst) in block.insts.iter().enumerate() {
@@ -114,7 +126,7 @@ pub(super) fn trips(p: &Program, rpo: &[usize]) -> HashMap<usize, u32> {
         if rpo[h] == usize::MAX {
             continue;
         }
-        if let Some(n) = header_trips(p, rpo, &def, h) {
+        if let Some(n) = header_trips(p, rpo, &def, h, chained) {
             out.insert(h, n);
         }
     }
@@ -126,6 +138,7 @@ fn header_trips(
     rpo: &[usize],
     def: &HashMap<Value, (usize, usize)>,
     h: usize,
+    chained: bool,
 ) -> Option<u32> {
     let block = &p.blocks[h];
     let reachable = |q: usize| rpo[q] != usize::MAX;
@@ -148,9 +161,7 @@ fn header_trips(
         _ => return None,
     };
     let scc = branch.read(Reg::Scc)?;
-    if !single_exit(p, h, latch) {
-        return None;
-    }
+    let body = single_exit_body(p, h, latch)?;
     // Continue (go back) when SCC is `again`.
     let again = on_set == (taken == h);
     for phi in &block.phis {
@@ -158,6 +169,7 @@ fn header_trips(
         let Some(n) = counted(
             p,
             def,
+            &body,
             phi.value,
             r,
             &phi.args,
@@ -167,6 +179,7 @@ fn header_trips(
             h,
             scc,
             again,
+            chained,
         ) else {
             continue;
         };
@@ -175,8 +188,8 @@ fn header_trips(
     None
 }
 
-/// Whether the natural loop of `h` and `latch` leaves only from the latch.
-fn single_exit(p: &Program, h: usize, latch: usize) -> bool {
+/// The natural loop body of `h` and `latch` when it leaves only from the latch.
+fn single_exit_body(p: &Program, h: usize, latch: usize) -> Option<HashSet<usize>> {
     let mut body = HashSet::from([h, latch]);
     let mut work = vec![latch];
     while let Some(b) = work.pop() {
@@ -189,19 +202,99 @@ fn single_exit(p: &Program, h: usize, latch: usize) -> bool {
             }
         }
     }
-    body.iter().all(|&b| match p.blocks[b].exit {
+    let ok = body.iter().all(|&b| match p.blocks[b].exit {
         Exit::End | Exit::Indirect => false,
         e => e
             .successors()
             .iter()
             .all(|s| body.contains(s) || b == latch),
-    })
+    });
+    ok.then_some(body)
+}
+
+/// Total constant step from `head` (header phi of `s[r]`) to `next` (back-edge
+/// value of `s[r]`). Without `chained`, requires a single direct step in `s[r]`;
+/// with `chained`, walks a straight-line SSA chain of constant scalar adds/subs
+/// (and register copies) inside `body`, handling unrolled loops that step through
+/// intermediate values or scratch SGPRs.
+fn step_of(
+    p: &Program,
+    def: &HashMap<Value, (usize, usize)>,
+    body: &HashSet<usize>,
+    head: Value,
+    r: u8,
+    next: Value,
+    chained: bool,
+) -> Option<Step> {
+    let mut cur = next;
+    let mut cur_reg = r;
+    let mut delta = 0u32;
+    let limit = if chained { MAX_CHAIN } else { 1 };
+    for _ in 0..limit {
+        let &(b, i) = def.get(&cur)?;
+        if chained && !body.contains(&b) {
+            return None;
+        }
+        let step_inst = &p.blocks[b].insts[i];
+        if step_inst.write(Reg::S(cur_reg)) != Some(cur) {
+            return None;
+        }
+        let (prev_reg, prev_val, d) = match (&step_inst.fields, step_inst.name()) {
+            (
+                Fields::Sop { src, .. },
+                n @ ("s_add_u32" | "s_add_i32" | "s_sub_u32" | "s_sub_i32"),
+            ) if src.len() == 2 => {
+                let add = n.starts_with("s_add");
+                if let Operand::Scalar { code, dwords: 1 } = src[0]
+                    && let Some(c) = constant(&src[1])
+                {
+                    let v = step_inst.read(Reg::S(code))?;
+                    (code, v, if add { c } else { 0u32.wrapping_sub(c) })
+                } else if add
+                    && let Operand::Scalar { code, dwords: 1 } = src[1]
+                    && let Some(c) = constant(&src[0])
+                {
+                    let v = step_inst.read(Reg::S(code))?;
+                    (code, v, c)
+                } else {
+                    return None;
+                }
+            }
+            (
+                Fields::Sop {
+                    dst: Some(Operand::Scalar { code, dwords: 1 }),
+                    imm: Some(imm),
+                    ..
+                },
+                "s_addk_i32",
+            ) if *code == cur_reg => {
+                let v = step_inst.read(Reg::S(cur_reg))?;
+                (cur_reg, v, *imm as i16 as i32 as u32)
+            }
+            (Fields::Sop { src, .. }, "s_mov_b32") if chained && src.len() == 1 => {
+                let Operand::Scalar { code, dwords: 1 } = src[0] else {
+                    return None;
+                };
+                let v = step_inst.read(Reg::S(code))?;
+                (code, v, 0)
+            }
+            _ => return None,
+        };
+        delta = delta.wrapping_add(d);
+        cur = prev_val;
+        cur_reg = prev_reg;
+        if cur == head {
+            return (cur_reg == r).then_some(Step::Add(delta));
+        }
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
 fn counted(
     p: &Program,
     def: &HashMap<Value, (usize, usize)>,
+    body: &HashSet<usize>,
     head: Value,
     r: u8,
     args: &[Value],
@@ -211,44 +304,12 @@ fn counted(
     h: usize,
     scc: Value,
     again: bool,
+    chained: bool,
 ) -> Option<u32> {
     let inst = |v: Value| def.get(&v).map(|&(b, i)| &p.blocks[b].insts[i]);
     // The step: the back edge's value, made from the header's own value.
     let next = args[k_back];
-    let step_inst = inst(next)?;
-    let reads_head = |op: &Operand| {
-        matches!(*op, Operand::Scalar { code, dwords: 1 } if code == r)
-            && step_inst.read(Reg::S(r)) == Some(head)
-    };
-    let step = match (&step_inst.fields, step_inst.name()) {
-        (Fields::Sop { src, .. }, n @ ("s_add_u32" | "s_add_i32" | "s_sub_u32" | "s_sub_i32"))
-            if src.len() == 2 =>
-        {
-            let add = n.starts_with("s_add");
-            if reads_head(&src[0]) {
-                let c = constant(&src[1])?;
-                if add { Step::Add(c) } else { Step::Sub(c) }
-            } else if add && reads_head(&src[1]) {
-                Step::Add(constant(&src[0])?)
-            } else {
-                return None;
-            }
-        }
-        (
-            Fields::Sop {
-                dst: Some(Operand::Scalar { code, dwords: 1 }),
-                imm: Some(imm),
-                ..
-            },
-            "s_addk_i32",
-        ) if *code == r && step_inst.read(Reg::S(r)) == Some(head) => {
-            Step::Add(*imm as i16 as i32 as u32)
-        }
-        _ => return None,
-    };
-    if step_inst.write(Reg::S(r)) != Some(next) {
-        return None;
-    }
+    let step = step_of(p, def, body, head, r, next, chained)?;
     // The compare that sets the latch's SCC, of the stepped value.
     let cmp_inst = inst(scc)?;
     if cmp_inst.write(Reg::Scc) != Some(scc) {
@@ -477,5 +538,76 @@ mod tests {
         assert_eq!(run(1, Step::Sub(2), lg0(), true), None);
         // Exit on scc0 of "lg": continue while x != 0 is false, i.e. stop at once.
         assert_eq!(run(10, Step::Sub(1), lg0(), false), Some(0));
+    }
+
+    fn program_trips_chained(code: &[u8]) -> Vec<u32> {
+        let p = crate::ir::build(code, false, 8).expect("ir");
+        let mut rpo = vec![usize::MAX; p.blocks.len()];
+        for (n, &b) in crate::ir::reverse_postorder(&p.blocks).iter().enumerate() {
+            rpo[b] = n;
+        }
+        let mut t: Vec<u32> = trips_with(&p, &rpo, true).into_values().collect();
+        t.sort_unstable();
+        t
+    }
+
+    #[test]
+    fn unrolled_chained_steps_are_counted_only_with_chained() {
+        // 4x unrolled 1024-sample EnvBRDF shape:
+        // s_mov_b32 s2, 0; loop: 4x (s_add_i32 s2, s2, 1); s_cmpk_eq_i32 s2, 0x400; s_cbranch_scc0 loop
+        let mut w = vec![0xBE82_0380u32]; // s_mov_b32 s2, 0
+        let at = w.len();
+        for _ in 0..4 {
+            w.push(0x8102_8102); // s_add_i32 s2, s2, 1
+        }
+        w.push(0xB182_0400); // s_cmpk_eq_i32 s2, 0x400
+        let n = w.len();
+        w.push(0xBF84_0000 | ((at as i32 - (n as i32 + 1)) as u32 & 0xFFFF)); // s_cbranch_scc0 loop
+        w.push(0xBF81_0000); // s_endpgm
+        let code: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+        assert!(program_trips(&code).is_empty(), "single-step misses 4x unroll");
+        assert_eq!(program_trips_chained(&code), vec![255]);
+    }
+
+    #[test]
+    fn unrolled_chain_through_scratch_sgpr_is_counted() {
+        // EnvBRDF loop 2 shape: s_mov_b32 s1, 0; loop: s0 = s1 + 1; s0 += 1; s0 += 1; s1 = s0 + 1;
+        // s_cmpk_eq_i32 s1, 0x400; s_cbranch_scc0 loop
+        let mut w = vec![0xBE81_0380u32]; // s_mov_b32 s1, 0
+        let at = w.len();
+        w.extend([
+            0x8100_8101, // s_add_i32 s0, s1, 1
+            0x8100_8100, // s_add_i32 s0, s0, 1
+            0x8100_8100, // s_add_i32 s0, s0, 1
+            0x8101_8100, // s_add_i32 s1, s0, 1
+            0xB181_0400, // s_cmpk_eq_i32 s1, 0x400
+        ]);
+        let n = w.len();
+        w.push(0xBF84_0000 | ((at as i32 - (n as i32 + 1)) as u32 & 0xFFFF)); // s_cbranch_scc0 loop
+        w.push(0xBF81_0000); // s_endpgm
+        let code: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+        assert!(program_trips(&code).is_empty());
+        assert_eq!(program_trips_chained(&code), vec![255]);
+    }
+
+    #[test]
+    fn conditional_step_inside_chain_is_not_counted() {
+        // If one of the adds is conditional (creates a phi in the chain), the step is not fixed.
+        // s_mov_b32 s2, 0; loop: s_add_i32 s2, s2, 1; s_cmp_eq_u32 s5, 0; s_cbranch_scc1 skip;
+        // s_add_i32 s2, s2, 1; skip: s_cmpk_eq_i32 s2, 0x400; s_cbranch_scc0 loop; s_endpgm
+        let mut w = vec![0xBE82_0380u32];
+        let at = w.len();
+        w.extend([
+            0x8102_8102, // s_add_i32 s2, s2, 1
+            0xBF06_8005, // s_cmp_eq_u32 s5, 0
+            0xBF85_0001, // s_cbranch_scc1 +1 (skips next dword)
+            0x8102_8102, // s_add_i32 s2, s2, 1
+            0xB182_0400, // s_cmpk_eq_i32 s2, 0x400
+        ]);
+        let n = w.len();
+        w.push(0xBF84_0000 | ((at as i32 - (n as i32 + 1)) as u32 & 0xFFFF));
+        w.push(0xBF81_0000);
+        let code: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+        assert!(program_trips_chained(&code).is_empty());
     }
 }

@@ -37,7 +37,13 @@ const VK_LEFT: i32 = 0x25;
 const VK_UP: i32 = 0x26;
 const VK_RIGHT: i32 = 0x27;
 const VK_DOWN: i32 = 0x28;
+const VK_BACK: i32 = 0x08;
 const VK_TAB: i32 = 0x09;
+const VK_SHIFT: i32 = 0x10;
+const VK_CONTROL: i32 = 0x11;
+const VK_OEM_MINUS: i32 = 0xBD;
+const VK_OEM_PERIOD: i32 = 0xBE;
+const VK_OEM_2: i32 = 0xBF;
 
 /// The keys the menu reads while open, and what each means.
 const KEYS: [(i32, Key); 13] = [
@@ -109,6 +115,59 @@ fn down(vk: i32) -> bool {
     unsafe { GetAsyncKeyState(vk) < 0 }
 }
 
+fn poll_filter_shortcuts(keys: &mut Vec<Key>) {
+    let ctrl = down(VK_CONTROL);
+    let shift = down(VK_SHIFT);
+    if down(VK_OEM_2) || (ctrl && down(b'F' as i32)) {
+        keys.push(Key::Search);
+    }
+    if !ctrl && down(b'C' as i32) {
+        keys.push(Key::ChangedOnly);
+    }
+    if !ctrl && down(b'R' as i32) {
+        keys.push(if shift { Key::ResetAll } else { Key::ResetRow });
+    }
+}
+
+fn poll_search_keys(keys: &mut Vec<Key>) {
+    for (vk, k) in [
+        (VK_ESCAPE, Key::Esc),
+        (VK_RETURN, Key::Enter),
+        (VK_UP, Key::Up),
+        (VK_DOWN, Key::Down),
+        (VK_LEFT, Key::Left),
+        (VK_RIGHT, Key::Right),
+        (VK_BACK, Key::Backspace),
+    ] {
+        if down(vk) {
+            keys.push(k);
+        }
+    }
+    if down(VK_CONTROL) {
+        return;
+    }
+    let shift = down(VK_SHIFT);
+    for b in b'A'..=b'Z' {
+        if down(i32::from(b)) {
+            keys.push(Key::Char((b + 32) as char));
+        }
+    }
+    for b in b'0'..=b'9' {
+        if down(i32::from(b)) {
+            keys.push(Key::Char(b as char));
+        }
+    }
+    if down(VK_SPACE) {
+        keys.push(Key::Char(' '));
+    }
+    if down(VK_OEM_MINUS) {
+        keys.push(Key::Char(if shift { '_' } else { '-' }));
+    }
+    if down(VK_OEM_PERIOD) {
+        keys.push(Key::Char('.'));
+    }
+}
+
 /// The game window's client area on the screen.
 fn client(game: HWND) -> Option<(i32, i32, POINT)> {
     // SAFETY: plain queries on a window handle (a dead one just fails).
@@ -134,7 +193,14 @@ impl Ctx {
                 keys.push(Key::Hotkey);
             }
             if self.driver.menu.open || self.driver.blocked() {
-                keys.extend(KEYS.iter().filter(|(vk, _)| down(*vk)).map(|&(_, k)| k));
+                if self.driver.menu.filter_on && self.driver.menu.search_active {
+                    poll_search_keys(&mut keys);
+                } else {
+                    keys.extend(KEYS.iter().filter(|(vk, _)| down(*vk)).map(|&(_, k)| k));
+                    if self.driver.menu.filter_on {
+                        poll_filter_shortcuts(&mut keys);
+                    }
+                }
             }
         }
         let mut test_pad = 0;
@@ -627,5 +693,67 @@ mod tests {
             d.model.set(name, "").unwrap();
         }
         assert!(d.model.pending_restart().is_empty());
+    }
+
+    /// Renders the filter bar (search, Changed only, Reset all confirm) and Display RT Native
+    /// row at 1080p and 1440p and checks pixels land inside their bounds.
+    #[test]
+    fn filter_bar_and_rt_modes_render_cleanly_at_1080_and_1440() {
+        struct Clear(&'static [&'static str]);
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                for &n in self.0 {
+                    let _ = victory_core::settings::set(n, "");
+                }
+            }
+        }
+        let _lock = super::super::model::registry_lock();
+        let _clear = Clear(&["VICTORY_RAY_TRACING", "VICTORY_RAY_TRACING_NATIVE", "VICTORY_MENU_FILTER"]);
+        victory_core::settings::set("VICTORY_MENU_FILTER", "1").unwrap();
+        victory_core::settings::set("VICTORY_RAY_TRACING_NATIVE", "1").unwrap();
+        victory_core::settings::set("VICTORY_RAY_TRACING", "native").unwrap();
+        let mut d = Driver::new(Box::new(Registry::default()));
+        d.tick(0, &[Key::Hotkey], 0, 0);
+        d.tick(30, &[], 0, 0);
+        assert!(d.menu.filter_on);
+        for (w, h, tag) in [(1920, 1080, "1080"), (2560, 1440, "1440")] {
+            let l = d.layout(w as i32, h as i32);
+            let f = l.filter.expect("filter bar laid out");
+            let bm = save(&format!("menu_filter_rt_{tag}.png"), &mut d, w, h);
+            assert_eq!(bm.px[3], 0, "{tag}: corner transparent");
+            // Filter bar interior is opaque and has drawn glyphs (differs from flat BANNER).
+            let mut bar_ink = 0usize;
+            for y in f.bar.y..f.bar.bottom() {
+                for x in f.bar.x..f.bar.right() {
+                    let i = (y as usize * bm.w + x as usize) * 4;
+                    assert!(bm.px[i + 3] > 240, "{tag}: bar opaque");
+                    if bm.px[i] > 0x40 || bm.px[i + 1] > 0x40 || bm.px[i + 2] > 0x60 {
+                        bar_ink += 1;
+                    }
+                }
+            }
+            assert!(bar_ink > 100, "{tag}: filter bar text rendered ({bar_ink})");
+        }
+        // Active cross-tab search for "ray" at 1080p.
+        d.tick(60, &[Key::Search], 0, 0);
+        d.tick(90, &[], 0, 0);
+        for (k, ch) in "ray".chars().enumerate() {
+            d.tick(120 + k as u64 * 60, &[Key::Char(ch)], 0, 0);
+            d.tick(150 + k as u64 * 60, &[], 0, 0);
+        }
+        assert!(d.menu.is_filtering());
+        save("menu_filter_search_1080.png", &mut d, 1920, 1080);
+        // Changed only + Reset all confirm armed at 1440p.
+        d.tick(400, &[Key::Esc], 0, 0);
+        d.tick(430, &[], 0, 0);
+        d.tick(460, &[Key::ChangedOnly], 0, 0);
+        d.tick(490, &[], 0, 0);
+        d.tick(520, &[Key::ResetAll], 0, 0);
+        d.tick(550, &[], 0, 0);
+        assert!(d.menu.changed_only && d.menu.reset_confirm);
+        save("menu_filter_changed_1440.png", &mut d, 2560, 1440);
+        for name in ["VICTORY_RAY_TRACING", "VICTORY_RAY_TRACING_NATIVE", "VICTORY_MENU_FILTER"] {
+            let _ = victory_core::settings::set(name, "");
+        }
     }
 }
