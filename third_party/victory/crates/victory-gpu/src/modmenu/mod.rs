@@ -30,6 +30,9 @@
 //! Teleport ([`teleport`]) needs a set-coords native that offline analysis did not pin: Find
 //! teleport ([`finder`]) names it in game, or `VICTORY_MOD_MENU_TP_NATIVE=<hash>:<slots>` does at
 //! start (logged as `mod menu: teleport native <hash> from VICTORY_MOD_MENU_TP_NATIVE`).
+//!
+//! `VICTORY_TRAINER_SCRIPT` ([`script`]) drives the rows without keys, at times from world entry,
+//! and logs `trainer script:` and `trainer state:` lines; it turns the trainer on by itself.
 
 pub mod candidates;
 pub mod census;
@@ -40,8 +43,10 @@ pub mod god;
 pub mod guard;
 pub mod model;
 pub mod natives;
+pub mod places;
 pub mod probe;
 pub mod queue;
+pub mod script;
 pub mod stats;
 pub mod teleport;
 pub mod vehicle;
@@ -56,10 +61,12 @@ use queue::{Call, Outcome, Queue};
 
 const VK_F8: u8 = 0x77;
 
-/// `VICTORY_MOD_MENU=1`.
+/// `VICTORY_MOD_MENU=1`, or a trainer script ([`script::VAR`]) to run.
 pub fn enabled() -> bool {
-    static ON: LazyLock<bool> =
-        LazyLock::new(|| std::env::var("VICTORY_MOD_MENU").is_ok_and(|v| v.trim() == "1"));
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        std::env::var("VICTORY_MOD_MENU").is_ok_and(|v| v.trim() == "1")
+            || std::env::var(script::VAR).is_ok_and(|v| !v.trim().is_empty())
+    });
     *ON
 }
 
@@ -152,11 +159,13 @@ pub unsafe fn init(base: usize, size: usize) {
                     ),
                 }
             }
-            if let Some(v) = victory_core::settings::get(found::SETTING) {
+            if let Some((v, from)) = found::load() {
+                tracing::info!("mod menu: finds from {from}");
                 for line in found::apply(&v) {
                     tracing::info!("mod menu: {line}");
                 }
             }
+            script::init();
             Ok(Table { base, scan })
         }
         Err(e) => {
@@ -220,6 +229,7 @@ pub fn game_tick() {
     if vehicle::real_wanted() && TICKS.load(Relaxed) % vehicle::refresh_every() == 0 {
         vehicle::refresh_real(|| vehicle::real_models(&vehicle::live_read, table.base));
     }
+    script::tick(&mut native);
     clock::tick(&mut native);
     god::hold(TICKS.load(Relaxed), stats::god_on(), &mut native);
     vehicle::spawn_tick(&mut native);

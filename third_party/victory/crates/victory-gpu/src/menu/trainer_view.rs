@@ -55,6 +55,11 @@ pub const COPY: &[(&str, &str, &str)] = &[
         "The in-game time in hours and minutes.",
     ),
     (
+        "MOD_CLOCK_SET_TIME",
+        "Set time",
+        "Sets the clock to this time once, written as hh:mm.",
+    ),
+    (
         "MOD_CLOCK_FREEZE",
         "Freeze clock",
         "Stops the clock where it is, so the sun stands still.",
@@ -136,6 +141,11 @@ pub const COPY: &[(&str, &str, &str)] = &[
         "Picks the vehicle to spawn. Left and right step through them.",
     ),
     (
+        "MOD_VEHICLE_NAME",
+        "Vehicle by name",
+        "Picks the vehicle to spawn by its name.",
+    ),
+    (
         "MOD_FIND_ALL",
         "Find all",
         "Runs every step below in turn and saves what they find.",
@@ -174,6 +184,16 @@ pub const COPY: &[(&str, &str, &str)] = &[
         "MOD_TP_NATIVE",
         "Teleport",
         "Whether teleport is set up. Find teleport on Set up does it.",
+    ),
+    (
+        "MOD_TP_TO",
+        "Teleport to",
+        "Moves the player to the x,y,z written here.",
+    ),
+    (
+        "MOD_TP_WHERE",
+        "Where am I",
+        "Writes where you stand to the log.",
     ),
     (
         "MOD_TP_LAST",

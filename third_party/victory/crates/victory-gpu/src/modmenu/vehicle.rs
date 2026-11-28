@@ -307,6 +307,38 @@ pub fn step_pick(at: usize, n: usize, picked: bool, v: &str) -> usize {
     }
 }
 
+/// Vehicle by name: picks a model by name or `0x` hash for Spawn vehicle (the trainer script's
+/// `vehicle=`); any hash is taken, the spawn says whether the title has it. `found`: the model
+/// Find vehicle proved.
+pub fn name_set(v: &str) {
+    if v.trim().eq_ignore_ascii_case("found") {
+        PICK.store(0, Relaxed);
+    } else if let Some(m) = model_hash(v) {
+        PICK.store(m, Relaxed);
+    }
+}
+
+pub fn name_get() -> String {
+    match PICK.load(Relaxed) {
+        0 => "name or 0x hash".into(),
+        m => label(m),
+    }
+}
+
+/// The last vehicle Spawn vehicle made: model and entity handle. Taken by the trainer script's
+/// check; [`spawned`] keeps it for the state line.
+static SPAWNED: Mutex<Option<(u32, [u64; 2])>> = Mutex::new(None);
+static SPAWN_NEW: AtomicBool = AtomicBool::new(false);
+
+pub fn spawned() -> Option<(u32, [u64; 2])> {
+    *lock(&SPAWNED)
+}
+
+/// Whether a spawn finished since the last call, and its log line.
+pub fn take_spawn_line() -> Option<String> {
+    SPAWN_NEW.swap(false, Relaxed).then(|| lock(&LAST).clone())
+}
+
 pub fn pick_get() -> String {
     want_real();
     let real = lock(&REAL);
@@ -731,20 +763,24 @@ pub fn spawn_tick(call: &mut Native) {
     }
     let line = match player(call).and_then(|p| coords(call, p)).map(ahead) {
         Some(at) => match try_create(call, f.create, f.slots, pick, at) {
-            Ok((h, pos)) => format!(
-                "vehicle spawned {} {:016x}{:016x} at {} ({:.1} m from the spot)",
-                label(pick),
-                h[1],
-                h[0],
-                show(pos),
-                dist(pos, at)
-            ),
+            Ok((h, pos)) => {
+                *lock(&SPAWNED) = Some((pick, h));
+                format!(
+                    "vehicle spawned {} {:016x}{:016x} at {} ({:.1} m from the spot)",
+                    label(pick),
+                    h[1],
+                    h[0],
+                    show(pos),
+                    dist(pos, at)
+                )
+            }
             Err(e) => format!("vehicle spawn failed: {e}"),
         },
         None => "vehicle spawn: no player".into(),
     };
     tracing::info!("mod menu: {line}");
     *lock(&LAST) = line;
+    SPAWN_NEW.store(true, Relaxed);
     *job = None;
     SPAWNING.store(false, Relaxed);
 }

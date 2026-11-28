@@ -168,6 +168,21 @@ fn clock_time(v: &str) -> Vec<u64> {
     vec![v.parse().unwrap_or(0), 0, 0, 0]
 }
 
+/// `hh:mm` as a time of day.
+pub fn parse_hhmm(v: &str) -> Option<(u8, u8)> {
+    let (h, m) = v.trim().split_once(':')?;
+    let (h, m) = (h.trim().parse::<u8>().ok()?, m.trim().parse::<u8>().ok()?);
+    (h < 24 && m < 60).then_some((h, m))
+}
+
+fn clock_hhmm(v: &str) -> Vec<u64> {
+    let (h, m) = parse_hhmm(v).unwrap_or((0, 0));
+    vec![u64::from(h), u64::from(m), 0, 0]
+}
+
+/// The Where row's one value.
+pub const WHERE: &[&str] = &["log"];
+
 // Rows in menu order: per tab, what works first. `verified`: batch 5 part I read the clock (12:00,
 // 8:00, 7:30 as the prologue sets it), the frame rate (60 while loading, 30 in game) and set the
 // hour (read 3 right after; the prologue's script put 7:30 back within 10 s, hence the hold);
@@ -277,6 +292,20 @@ pub const OPTIONS: &[Opt] = &[
         effect: Effect::Own {
             get: finder::clock_get,
             set: finder::clock_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_CLOCK_SET_TIME",
+            "World",
+            "Set time (unverified)",
+            "Sets the clock to hh:mm once (script: time=).",
+            Kind::Text,
+        ),
+        effect: Effect::Set {
+            hash: NATIVE_SET_CLOCK_TIME,
+            args: clock_hhmm,
         },
         verified: false,
     },
@@ -560,6 +589,20 @@ pub const OPTIONS: &[Opt] = &[
     },
     Opt {
         info: info(
+            "MOD_VEHICLE_NAME",
+            "Player",
+            "Vehicle by name (unverified)",
+            "Picks the model to spawn by name or 0x hash (script: vehicle=).",
+            Kind::Text,
+        ),
+        effect: Effect::Own {
+            get: vehicle::name_get,
+            set: vehicle::name_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
             "MOD_VEHICLE_FIND",
             "Player",
             "Find vehicle (unverified)",
@@ -699,6 +742,34 @@ pub const OPTIONS: &[Opt] = &[
     },
     Opt {
         info: info(
+            "MOD_TP_TO",
+            "Teleport",
+            "Teleport to (unverified)",
+            "Moves the player to x,y,z and reads it back (script: teleport=).",
+            Kind::Text,
+        ),
+        effect: Effect::Own {
+            get: teleport::to_get,
+            set: teleport::to_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_TP_WHERE",
+            "Teleport",
+            "Where am I (unverified)",
+            "Logs the player's position (script: where).",
+            Kind::Choice(WHERE),
+        ),
+        effect: Effect::Own {
+            get: teleport::last_get,
+            set: teleport::where_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
             "MOD_WORKING",
             "Status",
             "Working options",
@@ -785,8 +856,10 @@ pub const SHORT: &[(&str, &str)] = &[
     ("MOD_TP_GOTO_2", "Moves the player to spot 2 and reads the position back."),
     ("MOD_TP_GOTO_3", "Moves the player to spot 3 and reads the position back."),
     ("MOD_TP_NATIVE", "The native the teleport rows call (Find teleport names it)."),
+    ("MOD_TP_TO", "Moves the player to x,y,z and reads the position back."),
     ("MOD_VEHICLE_FIND", "Finds the spawn natives with the title's own vehicle models."),
     ("MOD_VEHICLE_MODEL", "Steps through the title's vehicle registry for Spawn vehicle."),
+    ("MOD_VEHICLE_NAME", "Picks the model Spawn vehicle spawns by name or 0x hash."),
     ("MOD_VEHICLE_SPAWN", "Spawns the picked (else found) model 4 m ahead of the player."),
     ("MOD_WEATHER", "Sets the weather to a type the title has, through the found setter."),
     ("MOD_WEATHER_FIND", "Finds the weather setter by reading the weather back, then restores."),
@@ -1178,7 +1251,7 @@ mod tests {
             "no ped, no read"
         );
         assert!(
-            working_status().starts_with("7 of 37 confirmed"),
+            working_status().starts_with("7 of 41 confirmed"),
             "{}",
             working_status()
         );
