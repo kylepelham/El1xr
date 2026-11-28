@@ -19,6 +19,11 @@
 //! `VICTORY_FRAME_PHASES=1` also writes every frame's phases, all of them,
 //! on three sets of threads: ours that presents, the title's that called
 //! the present, and all others ([`frame_line`]).
+//!
+//! `VICTORY_HITCH_REMAP=1` ends each hitch line with the split of the
+//! title's memory remap calls in that frame ([`remap_note`], [`remap_part`]):
+//! the 5-second `title memory remap calls split` line cannot say which
+//! frame a 50 ms call or a long wait landed in.
 
 #[cfg(windows)]
 mod cpu;
@@ -241,6 +246,51 @@ pub fn add(phase: Phase, micros: u64) {
 /// The previous present, for the frame's time.
 static LAST: Mutex<Option<Instant>> = Mutex::new(None);
 
+/// Whether hitch lines end with the frame's remap split (`VICTORY_HITCH_REMAP=1`).
+fn hitch_remap() -> bool {
+    static ON: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_HITCH_REMAP");
+    ON.get_bool()
+}
+
+/// The title's remap calls since the last present (`VICTORY_HITCH_REMAP=1`): the longest call,
+/// calls of 1 ms or more, waiting for the page table, waiting for the remapping lock, telling
+/// the GPU side (microseconds but the count).
+static REMAP: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Parts of [`REMAP`] (`victory-hle` xmem notes them as it times a call).
+pub mod remap_part {
+    pub const LONGEST_US: usize = 0;
+    pub const LONG_CALLS: usize = 1;
+    pub const PAGE_TABLE_US: usize = 2;
+    pub const REMAP_LOCK_US: usize = 3;
+    pub const GPU_SIDE_US: usize = 4;
+}
+
+/// Notes `n` for `part` of [`REMAP`] (the longest call keeps the largest); nothing without the
+/// switch.
+pub fn remap_note(part: usize, n: u64) {
+    if part >= REMAP.len() || !hitch_remap() {
+        return;
+    }
+    if part == remap_part::LONGEST_US {
+        REMAP[part].fetch_max(n, Ordering::Relaxed);
+    } else {
+        REMAP[part].fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+/// The end of a hitch line with the frame's remap split.
+fn remap_suffix(r: &[u64; 5]) -> String {
+    format!(
+        "; remap calls in the frame (VICTORY_HITCH_REMAP=1): longest {:.1} ms, {} of 1 ms or more, page table {:.1} ms, remapping lock {:.1} ms, telling the GPU side {:.1} ms",
+        r[remap_part::LONGEST_US] as f64 / 1e3,
+        r[remap_part::LONG_CALLS],
+        r[remap_part::PAGE_TABLE_US] as f64 / 1e3,
+        r[remap_part::REMAP_LOCK_US] as f64 / 1e3,
+        r[remap_part::GPU_SIDE_US] as f64 / 1e3,
+    )
+}
+
 /// Ends a frame: called by the thread that presents, once per present.
 /// Writes the hitch line if the frame took the threshold or more.
 pub(crate) fn presented(frame: u64) {
@@ -262,6 +312,7 @@ pub(crate) fn presented(frame: u64) {
             )
         })
     });
+    let remap: [u64; 5] = std::array::from_fn(|i| REMAP[i].swap(0, Ordering::Relaxed));
     let last = LAST.lock().unwrap_or_else(|e| e.into_inner()).replace(now);
     let Some(last) = last else {
         return;
@@ -281,7 +332,11 @@ pub(crate) fn presented(frame: u64) {
         return;
     }
     COUNTS[0].fetch_add(1, Ordering::Relaxed);
-    tracing::info!("{}", line(frame, frame_us, &taken));
+    if hitch_remap() {
+        tracing::info!("{}{}", line(frame, frame_us, &taken), remap_suffix(&remap));
+    } else {
+        tracing::info!("{}", line(frame, frame_us, &taken));
+    }
 }
 
 /// Every frame of 250 ms or more is named; shorter hitches at most four
@@ -450,6 +505,23 @@ mod tests {
         let line = frame_line(3, 40_000, &taken, [Some(30_000), None, Some(200_000)]);
         assert!(line.starts_with("frame phases: frame 3 took 40000 us; ours: submit 20000/24"));
         assert!(line.ends_with("cpu us: ours 30000, title ?, process 200000"), "{line}");
+    }
+
+    #[test]
+    fn the_remap_split_ends_the_line() {
+        use victory_core::settings::check_live;
+        check_live("VICTORY_HITCH_REMAP", "1", hitch_remap, false, true);
+        let mut r = [0u64; 5];
+        r[remap_part::LONGEST_US] = 56_500;
+        r[remap_part::LONG_CALLS] = 18;
+        r[remap_part::PAGE_TABLE_US] = 12_700;
+        r[remap_part::REMAP_LOCK_US] = 2_400;
+        r[remap_part::GPU_SIDE_US] = 37_700;
+        assert_eq!(
+            remap_suffix(&r),
+            "; remap calls in the frame (VICTORY_HITCH_REMAP=1): longest 56.5 ms, 18 of 1 ms or more, \
+             page table 12.7 ms, remapping lock 2.4 ms, telling the GPU side 37.7 ms"
+        );
     }
 
     #[test]
