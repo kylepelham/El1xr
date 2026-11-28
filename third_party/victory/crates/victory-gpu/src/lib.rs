@@ -250,6 +250,7 @@ pub mod camera_mv;
 mod sampler;
 #[cfg(windows)]
 pub mod shader_cache;
+pub mod rt_cache;
 #[cfg(windows)]
 mod shader_pack;
 #[cfg(windows)]

@@ -544,6 +544,18 @@ def test_precompile_ray_tracing_also_warms_the_other_variant(tmp_path, faux_outi
     fini, appels, _, _ = _lancer(tmp_path / "seul", faux_outil, options=("-Precompile",), code_victory=0)
     assert [a.split()[1] for a in appels[1:]] == ["warm", "run"], appels
 
+    fini, appels, _, _ = _lancer(
+        tmp_path / "native",
+        faux_outil,
+        echo=(nom,),
+        code_victory=0,
+        commande="-Precompile -PrecompileRayTracing -Override @{ VICTORY_RAY_TRACING_NATIVE = '1' }",
+    )
+    assert fini.returncode == 0, fini.stderr
+    assert [a.split()[1] for a in appels[1:]] == ["warm", "warm", "warm", "run"], appels
+    vus = [l.split("=", 1)[1] for l in fini.stdout.splitlines() if l.startswith(nom + "=")]
+    assert vus == ["unset", "on", "native", "unset"]
+
 
 def test_mute_switch_sets_victory_mute_and_allows_override(tmp_path, faux_outil):
     texte = _lanceur()
