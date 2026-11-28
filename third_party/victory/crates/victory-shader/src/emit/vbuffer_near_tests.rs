@@ -44,3 +44,19 @@ fn the_arm_asks_for_the_hit_kind_and_the_indices() {
     assert!(copied(0x1234_5678) < copied(0x8765_4321));
     assert_eq!(w.iter().filter(|&&x| x == 0x1234_5678).count(), 1);
 }
+
+/// A walk whose merge restores the hit path's saved mask gets it set to the walk's lanes,
+/// after the miss path has run.
+#[test]
+fn the_merge_mask_is_saved_after_the_miss_path() {
+    use super::super::glass_patch::{EXEC_LO, s_mov};
+    let outs = [Out::Misses { from: 0x1bbc, to: 0x1c04 }, Out::SaveExec(3)];
+    let walk = Walk { outs: &outs, ..PRIMARY.walks[0] };
+    let mut code = vec![0u8; PRIMARY.bytes];
+    code[0x1bbc..0x1bc0].copy_from_slice(&0x8765_4321u32.to_le_bytes());
+    let mut w = Vec::new();
+    arm(&mut w, &walk, 80, 0, &code, 0);
+    let save = w.iter().position(|&x| x == s_mov(3, EXEC_LO)).expect("s_mov_b32 s3, exec_lo");
+    let miss = w.iter().position(|&x| x == 0x8765_4321).expect("the miss path");
+    assert!(miss < save);
+}

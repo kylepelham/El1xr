@@ -132,8 +132,14 @@ fn build(wave_wide: bool, wave_pairs: bool, wave_pairs_vt: bool, strict: bool) -
     if victory_shader::emit::native_vbuffer() {
         h.update(b"VICTORY_NATIVE_VBUFFER=1");
     }
-    if victory_shader::emit::native_vbuffer_near() {
-        h.update(b"VICTORY_NATIVE_VBUFFER_NEAR=1");
+    match victory_shader::emit::native_vbuffer_near_level() {
+        0 => {}
+        1 => {
+            h.update(b"VICTORY_NATIVE_VBUFFER_NEAR=1");
+        }
+        _ => {
+            h.update(b"VICTORY_NATIVE_VBUFFER_NEAR=2");
+        }
     }
     if victory_shader::emit::heap_view_address() {
         h.update(b"VICTORY_HEAP_VIEW_ADDRESS=1");

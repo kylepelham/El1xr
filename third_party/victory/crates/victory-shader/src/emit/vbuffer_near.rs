@@ -25,13 +25,23 @@ use super::glass_patch::{ONE, ZERO};
 use super::shadow_patch::{Out, Walk};
 use crate::native::NativeProgram;
 
-/// Whether the near walks are spliced (see the module notes).
-pub fn native_vbuffer_near() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = |name: &str| std::env::var_os(name).is_some_and(|v| v == "1");
-        on("VICTORY_NATIVE_VBUFFER_NEAR") && on("VICTORY_NATIVE_BVH")
+/// Whether the near walks are spliced (see the module notes): 1 the rows' walks, 2 every walk
+/// of the record's shape (`walk_splice`'s near derivation), else 0.
+pub fn native_vbuffer_near_level() -> u8 {
+    static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        let bvh = std::env::var_os("VICTORY_NATIVE_BVH").is_some_and(|v| v == "1");
+        match std::env::var("VICTORY_NATIVE_VBUFFER_NEAR").as_deref() {
+            Ok("1") if bvh => 1,
+            Ok("2") if bvh => 2,
+            _ => 0,
+        }
     })
+}
+
+/// Whether any near walk is spliced ([`native_vbuffer_near_level`]).
+pub fn native_vbuffer_near() -> bool {
+    native_vbuffer_near_level() > 0
 }
 
 /// A program whose near walks are spliced: its container digest, program length and code

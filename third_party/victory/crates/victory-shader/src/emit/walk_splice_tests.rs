@@ -375,9 +375,9 @@ fn a_far_walk_splices_only_with_the_vbuffer_results() {
     assert_eq!(d.outs, vec![Out::Hit(15, ONE), Out::Always(42, ZERO)]);
     assert_eq!((d.choose, d.mask, d.tmin), (Some(8), 0x80, Some(7)));
     assert!(!rewrite(&mut n.clone()), "the shadow splice leaves it");
-    assert!(!rewrite_vbuffer_with(&super::super::glass_patch::CONTAINER, &mut n.clone(), true, true), "not the glass trace");
+    assert!(!rewrite_vbuffer_with(&super::super::glass_patch::CONTAINER, &mut n.clone(), true, 2), "not the glass trace");
     let vgprs = n.vgprs;
-    assert!(rewrite_vbuffer_with(&[0; 16], &mut n, true, false));
+    assert!(rewrite_vbuffer_with(&[0; 16], &mut n, true, 0));
     assert_eq!(n.vgprs, vgprs + shadow_patch::ARM_VGPRS);
     let skip = u32::from_le_bytes(n.code[4 * 8..4 * 9].try_into().unwrap());
     assert_eq!(skip >> 16, 0xbf82, "s_branch to the spliced region");
@@ -386,7 +386,7 @@ fn a_far_walk_splices_only_with_the_vbuffer_results() {
 #[test]
 fn the_vbuffer_splice_leaves_what_the_shadow_splice_takes() {
     let mut n = native(&branch_walk_words(false));
-    assert!(!rewrite_vbuffer_with(&[0; 16], &mut n, true, true));
+    assert!(!rewrite_vbuffer_with(&[0; 16], &mut n, true, 2));
     assert!(!native_vbuffer());
 }
 
@@ -438,7 +438,7 @@ fn the_title_vbuffer_walks_splice_translate_and_validate() {
             .iter()
             .map(|d| format!("{:#x}->{:#x} {:?} mask={:#x} {:?}", d.found.skip, d.resume, d.choose, d.mask, d.outs))
             .collect();
-        if !rewrite_vbuffer_with(&c.digest, &mut native, true, false) {
+        if !rewrite_vbuffer_with(&c.digest, &mut native, true, 0) {
             continue;
         }
         let shader = (|| {
@@ -455,7 +455,7 @@ fn the_title_vbuffer_walks_splice_translate_and_validate() {
             let mut copy = shader.dxil.clone();
             v.validate(&mut copy).unwrap_or_else(|e| panic!("{name}: {e:?}"));
         }
-        assert!(vbuffer_binding_of(&bytes, true, false).is_some(), "{name}");
+        assert!(vbuffer_binding_of(&bytes, true, 0).is_some(), "{name}");
         spliced += 1;
         eprintln!("walk_splice vbuffer: {name}: {walks:?}");
     }
@@ -524,7 +524,7 @@ fn the_near_rows_are_the_walks_found_and_validate() {
                 }
             }
         }
-        for (far, near) in [(false, true), (true, true)] {
+        for (far, near) in [(false, 1), (true, 1)] {
             let (derived, near_walks) = vbuffer_walks(&c.digest, &native, far, near);
             let walks: Vec<Walk<'_>> = derived.iter().map(Derived::walk).chain(near_walks.iter().copied()).collect();
             let mut spliced = native.clone();
@@ -547,8 +547,121 @@ fn the_near_rows_are_the_walks_found_and_validate() {
             }
             eprintln!("walk_splice near: {name} far={far}: {} walks spliced, validated", walks.len());
         }
-        assert_eq!(vbuffer_binding_of(&bytes, false, true).map(|b| (b.hash, b.per_wave)), Some(("vbuffer_near", true)));
+        assert_eq!(vbuffer_binding_of(&bytes, false, 1).map(|b| (b.hash, b.per_wave)), Some(("vbuffer_near", true)));
         rows += 1;
     }
     eprintln!("walk_splice near: {rows} programs with a row");
+}
+
+/// The title's own programs (`SHADOW_TRACE_DIR`): every near walk the record's shape takes
+/// (`VICTORY_NATIVE_VBUFFER_NEAR=2`) is listed; where a row exists, its walk is derived with the
+/// row's results (and the candidate's material set to 0 besides); every program with one
+/// translates and validates spliced with its near and far walks.
+#[test]
+fn the_near_walks_are_derived_as_the_rows_and_validate() {
+    let Some(dir) = std::env::var_os("SHADOW_TRACE_DIR") else {
+        eprintln!("SHADOW_TRACE_DIR not set: skipped");
+        return;
+    };
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .expect("the folder")
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "cdxil"))
+        .collect();
+    files.sort();
+    let (mut programs, mut walks_total) = (0, 0);
+    for path in &files {
+        let bytes = std::fs::read(path).expect("the container");
+        let c = crate::dxbc::Container::parse(&bytes).expect("a container");
+        let Some(part) = super::super::program_part(&c) else {
+            continue;
+        };
+        let Some(native) = crate::native_programs(part.data)
+            .ok()
+            .and_then(|n| n.into_iter().find(|p| p.stage == HwStage::Cs))
+        else {
+            continue;
+        };
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let insts = gfx10::decode(&native.code).expect("decodes");
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("builds");
+        let code = ordered(&p);
+        let all: Vec<String> = walk_find::walks(&native.code)
+            .into_iter()
+            .map(|f| {
+                let skip = f.skip;
+                match near::near_one(&insts, &p, &code, f) {
+                    Ok(d) => format!("{skip:#x}->{:#x} ok", d.resume),
+                    Err(e) => format!("{skip:#x} {e:?}"),
+                }
+            })
+            .collect();
+        eprintln!("near derive: {name}: {all:?}");
+        let near = near::near_derived(&native);
+        if let Some(row) = super::super::vbuffer_near::row(&c.digest, &native) {
+            for w in row.walks {
+                let d = near.iter().find(|d| d.found.skip == w.skip).unwrap_or_else(|| panic!("{name}: row walk {:#x} not derived", w.skip));
+                let got = d.walk();
+                assert_eq!(
+                    (got.head, got.resume, got.body, got.choose, got.mask, got.tmin, got.origin, got.direction, got.extent),
+                    (w.head, w.resume, w.body, w.choose, w.mask, w.tmin, w.origin, w.direction, w.extent),
+                    "{name}"
+                );
+                let extra: Vec<&Out> = got.outs.iter().filter(|o| !w.outs.contains(o)).collect();
+                // Besides the row's: the leaf 0 on a miss, the candidate's material 0.
+                let leaf = w.outs.iter().find_map(|o| match *o {
+                    Out::Hit(r, ONE) => Some(r),
+                    _ => None,
+                });
+                assert!(
+                    extra.iter().all(|o| matches!(**o, Out::Hit(_, ZERO)) || leaf.is_some_and(|r| **o == Out::Always(r, ZERO))) && extra.len() <= 2,
+                    "{name}: {extra:?}"
+                );
+                let kept: Vec<&Out> = got.outs.iter().filter(|o| w.outs.contains(o)).collect();
+                assert_eq!(kept, w.outs.iter().collect::<Vec<_>>(), "{name}: the row's results in its order");
+            }
+        }
+        if near.is_empty() {
+            continue;
+        }
+        let (derived, rows) = vbuffer_walks(&c.digest, &native, true, 2);
+        assert!(rows.is_empty());
+        let walks: Vec<Walk<'_>> = derived.iter().map(Derived::walk).collect();
+        let mut spliced = native.clone();
+        shadow_patch::apply_walks(&walks, &mut spliced);
+        let shader = (|| {
+            let p = crate::spill::build(&spliced)?;
+            let st = crate::structure::structure(&p)?;
+            let res = crate::resource::track(&p, &spliced.layout, spliced.stage, Some(&st))?;
+            let io = crate::io::raise(&p, &spliced)?;
+            super::super::emit(&c, &spliced, &p, &st, &io, &res)
+        })();
+        if shader.is_err() {
+            for d in &derived {
+                let mut one = native.clone();
+                shadow_patch::apply_walks(&[d.walk()], &mut one);
+                let r = (|| {
+                    let p = crate::spill::build(&one)?;
+                    let st = crate::structure::structure(&p)?;
+                    let res = crate::resource::track(&p, &one.layout, one.stage, Some(&st))?;
+                    let io = crate::io::raise(&p, &one)?;
+                    super::super::emit(&c, &one, &p, &st, &io, &res)
+                })();
+                eprintln!("near derive: {name}: alone {:#x}: {:?}", d.found.skip, r.err());
+            }
+        }
+        let shader = shader.unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        if let Ok(mut v) = super::super::validator::Validator::load(
+            super::super::validator::Validator::default_path().as_deref(),
+        ) {
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        }
+        assert_eq!(vbuffer_binding_of(&bytes, true, 2).map(|b| b.hash), Some("vbuffer_near"), "{name}");
+        programs += 1;
+        walks_total += near.len();
+        eprintln!("near derive: {name}: {} near + {} far walks spliced, validated", near.len(), derived.len() - near.len());
+    }
+    eprintln!("near derive: {walks_total} near walks in {programs} programs");
 }
