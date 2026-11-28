@@ -331,6 +331,13 @@ pub(crate) fn dxil_ahead_dropped() -> u64 {
     DXIL_AHEAD_DROPPED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// `VICTORY_LIBRARY_BESIDE`: opens the pipeline library on a thread of its
+/// own, as the host device is made.
+#[cfg(windows)]
+pub(crate) fn open_library_soon() {
+    library::open_soon();
+}
+
 #[cfg(windows)]
 pub(crate) fn library_is_mapped() -> bool {
     library::is_mapped()
@@ -1757,6 +1764,8 @@ pub(crate) mod pieces;
 mod early;
 #[cfg(windows)]
 mod library;
+#[cfg(windows)]
+mod library_beside;
 #[cfg(windows)]
 pub(crate) mod samplers;
 #[cfg(windows)]
