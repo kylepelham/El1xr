@@ -96,7 +96,7 @@ fn buffer(
 struct Seen {
     one_texture: bool,
     castable: bool,
-    counts: [u64; 4],
+    counts: [u64; 5],
     read: Vec<[f32; 4]>,
 }
 
@@ -348,7 +348,7 @@ fn a_castable_target_and_its_rgb9e5_view_are_one_texture_and_read_the_same_as_th
         !off.one_texture && !off.castable,
         "switch off: two textures, as before"
     );
-    assert_eq!(off.counts, [0; 4], "switch off: nothing counted");
+    assert_eq!(off.counts, [0; 5], "switch off: nothing counted");
     assert_eq!(bits(&off.read), bits(&want), "switch off: the alias copy");
 
     let on = pass(host, true, true, 0x7fed_6200_0000);
@@ -356,7 +356,7 @@ fn a_castable_target_and_its_rgb9e5_view_are_one_texture_and_read_the_same_as_th
     assert!(on.one_texture, "the placed view's texture is the target's");
     assert_eq!(
         on.counts,
-        [1, 1, 1, 0],
+        [1, 1, 1, 0, 0],
         "made castable, shared, copy left out, nothing copied"
     );
     assert_eq!(
@@ -372,7 +372,7 @@ fn a_castable_target_and_its_rgb9e5_view_are_one_texture_and_read_the_same_as_th
     );
     assert_eq!(
         refused.counts,
-        [0, 0, 0, 1],
+        [0, 0, 0, 1, 0],
         "no relaxed casting: the copy, counted"
     );
     assert_eq!(

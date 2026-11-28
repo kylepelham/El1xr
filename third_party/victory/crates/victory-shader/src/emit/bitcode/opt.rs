@@ -27,10 +27,16 @@
 //!   store may fall between any two reads or before both: the title's code
 //!   cannot tell which).
 //!
+//! - [`ARMS`] (`VICTORY_SELECT_ARMS=1`, not in [`ALL`]): in what only a
+//!   select's arm reads, a select on the same condition gives its arm of
+//!   that side (`opt/arms.rs`).
+//!
 //! Which passes run is `emit::shader_opt()` (`VICTORY_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
 
 use std::collections::HashMap;
+
+pub(crate) mod arms;
 
 use super::{
     Attr, Bin, Cast, Const, Func, MdDef, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred,
@@ -52,6 +58,10 @@ pub const LOADS: u32 = 16;
 /// half has a lane where every lane is in EXEC (`lower.rs`,
 /// `v_readfirstlane_b32`).
 pub const FIRST: u32 = 32;
+/// A select read only by an arm of a select on its condition gives its
+/// arm (`opt/arms.rs`). Its own switch (`emit::select_arms()`), not in
+/// [`MODULE`] or [`ALL`].
+pub const ARMS: u32 = 64;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS;
 /// Every pass.
@@ -232,6 +242,10 @@ impl Module {
                     break;
                 }
             }
+        }
+        if passes & ARMS != 0 && self.arms() && passes & (FOLD | REUSE) != 0 {
+            // (a select left between one value and itself, values now made alike)
+            self.merge(passes);
         }
         if passes & DEAD != 0 {
             self.drop_dead();
@@ -1841,6 +1855,74 @@ mod tests {
         m.write();
     }
 
+    /// [`ARMS`]: in what only one arm of a select on `g` reads, a select on `g` (or on
+    /// `g xor true`) gives its arm of that side; a value read elsewhere too, a division
+    /// and a join keep theirs.
+    #[test]
+    fn a_select_only_an_arm_reads_gives_that_arm() {
+        let Kit {
+            mut m, b, writes, ..
+        } = kit();
+        let (one, two, three) = (m.i32(1), m.i32(2), m.i32(3));
+        let input = {
+            let i32t = m.int(32);
+            let fty = m.func_ty(i32t, vec![i32t, i32t]);
+            m.function("dx.op.loadInput.i32", fty, Some(Attr::ReadNone), false)
+        };
+        let zero = m.i32(0);
+        let x = m.call(b, input, vec![one, zero]);
+        let y = m.call(b, input, vec![two, zero]);
+        let old = m.call(b, input, vec![three, zero]);
+        let g = m.cmp(b, pred::IULT, x, y);
+        let h = m.cmp(b, pred::IULT, y, x);
+        let yes = m.bool(true);
+        let not_g = m.bin(b, Bin::Xor, g, yes);
+        // Read only under g: the inner select goes.
+        let s1 = m.select(b, g, x, old);
+        let f1 = m.bin(b, Bin::Add, s1, one);
+        let s2 = m.select(b, g, f1, old);
+        // The opposite side, through `g xor true`: the inner select's false arm.
+        let s3 = m.select(b, not_g, y, old);
+        let f3 = m.bin(b, Bin::Mul, s3, two);
+        let s4 = m.select(b, g, old, f3);
+        // Read under g and under h: kept.
+        let s5 = m.select(b, g, y, old);
+        let f5 = m.bin(b, Bin::Sub, s5, one);
+        let s6 = m.select(b, g, f5, old);
+        let s7 = m.select(b, h, f5, old);
+        // A division is not given another divisor.
+        let s8 = m.select(b, g, y, one);
+        let d8 = m.bin(b, Bin::UDiv, x, s8);
+        let s9 = m.select(b, g, d8, old);
+        for (k, v) in [s2, s4, s6, s7, s9].into_iter().enumerate() {
+            let at = m.i32(k as u32);
+            m.call(b, writes, vec![at, v]);
+        }
+        m.terminate(b, Term::Ret);
+        let before: Vec<_> = (0..4u32)
+            .map(|n| run(&m, &[9, n + 1, 4 - n, n * 5 + 1]))
+            .collect();
+        m.optimise(ARMS | DEAD);
+        let op = |m: &Module, v: V| {
+            let V::Inst(i) = v else { panic!("an instruction") };
+            m.insts[i as usize].op.clone()
+        };
+        assert!(matches!(op(&m, f1), Op::Bin(Bin::Add, a, _) if a == x));
+        assert!(matches!(op(&m, f3), Op::Bin(Bin::Mul, a, _) if a == y));
+        assert!(matches!(op(&m, f5), Op::Bin(Bin::Sub, a, _) if a == s5));
+        assert!(matches!(op(&m, d8), Op::Bin(Bin::UDiv, _, d) if d == s8));
+        let live: Vec<u32> = m.blocks[b].body.clone();
+        for gone in [s1, s3] {
+            let V::Inst(i) = gone else { unreachable!() };
+            assert!(!live.contains(&i), "{gone:?} left");
+        }
+        let after: Vec<_> = (0..4u32)
+            .map(|n| run(&m, &[9, n + 1, 4 - n, n * 5 + 1]))
+            .collect();
+        assert_eq!(before, after);
+        m.write();
+    }
+
     // ---- the passes against an interpreter, on random programs ----
 
     /// Runs `m` on `inputs`: the stores it makes, in order (and how it
@@ -1902,6 +1984,8 @@ mod tests {
                                     Bin::Shl => x << y,
                                     Bin::LShr => x >> y,
                                     Bin::AShr => (signed(bits, x) >> y) as u64,
+                                    // (a zero divisor run panics here)
+                                    Bin::UDiv => x / y,
                                     _ => panic!("no divisions here"),
                                 };
                                 r & mask(bits)
@@ -2104,8 +2188,13 @@ mod tests {
                     self.k.m.bin(c, op, x, by)
                 }
                 5 | 6 => {
-                    // A guarded write: the old value where the guard fails.
-                    let g = self.cond();
+                    // A guarded write: the old value where the guard fails (half the
+                    // time under the guard before it, as a run of guarded instructions).
+                    let again = self.next(2) == 0;
+                    let g = match self.conds.last() {
+                        Some(&g) if again => g,
+                        _ => self.cond(),
+                    };
                     let x = self.value();
                     self.k.m.select(self.cur, g, x, self.regs[d])
                 }
@@ -2300,6 +2389,7 @@ mod tests {
     #[test]
     fn every_pass_leaves_what_random_programs_store() {
         let mut removed = 0;
+        let mut by_arms = 0usize;
         for seed in 1..=400u64 {
             let plain = random_program(seed);
             let inputs: Vec<Vec<u32>> = (0..6u32)
@@ -2333,21 +2423,31 @@ mod tests {
                 LOADS,
                 FOLD | FACTS,
                 FOLD | REUSE | DEAD,
+                ARMS,
+                ARMS | DEAD,
                 ALL,
+                ALL | ARMS,
             ] {
                 let mut m = random_program(seed);
                 m.optimise(passes);
                 for (i, want) in inputs.iter().zip(&expected) {
                     assert_eq!(&run(&m, i), want, "seed {seed}, passes {passes}");
                 }
+                let left: usize = m.blocks.iter().map(|b| b.body.len() + b.phis.len()).sum();
                 if passes == ALL {
-                    let left: usize = m.blocks.iter().map(|b| b.body.len() + b.phis.len()).sum();
                     removed += written - left;
+                }
+                // (what [`ARMS`] adds to dead-code elimination alone)
+                if passes == DEAD {
+                    by_arms += left;
+                } else if passes == ARMS | DEAD {
+                    by_arms -= left;
                 }
                 m.write();
             }
         }
         // The programs are of the wasteful kind: the passes find work.
         assert!(removed > 4000, "{removed} instructions removed");
+        assert!(by_arms > 30, "{by_arms} selects passed through");
     }
 }

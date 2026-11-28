@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use super::queue::{Call, Outcome, Queue, Script};
-use super::{finder, stats, teleport, vehicle, weather};
+use super::{clock, finder, stats, teleport, vehicle, weather};
 use crate::menu::model::{Applied, Apply, Info, Kind, MenuModel, SetError};
 
 /// What an option does.
@@ -238,6 +238,50 @@ pub const OPTIONS: &[Opt] = &[
     },
     Opt {
         info: info(
+            "MOD_CLOCK_TIME",
+            "World",
+            "Time (unverified)",
+            "The in-game time as hours and minutes, read through the clock getters.",
+            Kind::Text,
+        ),
+        effect: Effect::Read {
+            hash: NATIVE_CLOCK_HOURS,
+            args: &[],
+            script: Some(clock::time_script),
+            show: clock::show_time,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_CLOCK_FREEZE",
+            "World",
+            "Freeze clock (unverified)",
+            "Stops the clock at the time it reads when turned on, so the sun stands still: through the pause native Find clock pause found, else by setting that time again on every game tick.",
+            Kind::Choice(ON_OFF),
+        ),
+        effect: Effect::Own {
+            get: clock::freeze_get,
+            set: clock::freeze_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_CLOCK_FIND",
+            "World",
+            "Find clock pause (unverified)",
+            "Times the clock with nothing set, then turns each candidate pause native on and keeps the one under which the minute stands still; each is turned off after.",
+            Kind::Choice(RUN),
+        ),
+        effect: Effect::Own {
+            get: finder::clock_get,
+            set: finder::clock_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
             "MOD_WEATHER_NOW",
             "World",
             "Weather now (unverified)",
@@ -363,7 +407,7 @@ pub const OPTIONS: &[Opt] = &[
             "MOD_GOD_MODE",
             "Player",
             "God mode (unverified)",
-            "Refills the player's health whenever it is below the maximum (checked every 10 game ticks).",
+            "Keeps the player from harm: sets the invincible flag Find invincible found and refills health when it is below the maximum (every 10 game ticks).",
             Kind::Choice(ON_OFF),
         ),
         effect: Effect::Own {
@@ -416,6 +460,64 @@ pub const OPTIONS: &[Opt] = &[
     },
     Opt {
         info: info(
+            "MOD_GOD_FIND",
+            "Player",
+            "Find invincible (unverified)",
+            "Drops the player a few metres with nothing set, then with each candidate player flag on, and keeps the flag under which the fall does not hurt. Needs Find teleport and Find stats first.",
+            Kind::Choice(RUN),
+        ),
+        effect: Effect::Own {
+            get: finder::god_get,
+            set: finder::god_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_WANTED_NOW",
+            "Player",
+            "Wanted level now (unverified)",
+            "The player's wanted level through the getter Find stats paired with the wanted setter.",
+            Kind::Text,
+        ),
+        effect: Effect::Read {
+            hash: NATIVE_PLAYER_PED_ID,
+            args: &[],
+            script: Some(stats::wanted_script),
+            show: stats::show_wanted,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_WANTED_LEVEL",
+            "Player",
+            "Set wanted level (unverified)",
+            "Sets the wanted level (0 to 5) once through the setter Find stats found.",
+            Kind::Choice(stats::WANTED_LEVELS),
+        ),
+        effect: Effect::Own {
+            get: stats::wanted_level_get,
+            set: stats::wanted_level_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_WANTED_HOLD",
+            "Player",
+            "Freeze wanted (unverified)",
+            "Keeps the wanted level at this level (set every 10 game ticks). Off lets it change again.",
+            Kind::Choice(stats::WANTED_HOLDS),
+        ),
+        effect: Effect::Own {
+            get: stats::wanted_hold_get,
+            set: stats::wanted_hold_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
             "MOD_FIND_STATS",
             "Player",
             "Find stats (unverified)",
@@ -433,7 +535,7 @@ pub const OPTIONS: &[Opt] = &[
             "MOD_VEHICLE_SPAWN",
             "Player",
             "Spawn vehicle (unverified)",
-            "Spawns the model Find vehicle found 4 m ahead of the player and reads its position back.",
+            "Spawns the model picked in Vehicle model (else the one Find vehicle found) 4 m ahead of the player and reads its position back.",
             Kind::Choice(vehicle::SPAWN_CHOICES),
         ),
         effect: Effect::Own {
@@ -444,10 +546,24 @@ pub const OPTIONS: &[Opt] = &[
     },
     Opt {
         info: info(
+            "MOD_VEHICLE_MODEL",
+            "Player",
+            "Vehicle model (unverified)",
+            "Picks the model Spawn vehicle spawns from the title's own vehicle registry (left and right step through it); named when the hash is a known name, else shown as its hash.",
+            Kind::Choice(vehicle::PICK_CHOICES),
+        ),
+        effect: Effect::Own {
+            get: vehicle::pick_get,
+            set: vehicle::pick_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
             "MOD_VEHICLE_FIND",
             "Player",
             "Find vehicle (unverified)",
-            "Tries model request, loaded and create natives with candidate models and keeps the chain whose new entity reads back where it was asked to stand.",
+            "Tries model request, loaded and create natives with the title's own vehicle models and keeps the chain whose new entity reads back where it was asked to stand.",
             Kind::Choice(RUN),
         ),
         effect: Effect::Own {
@@ -640,7 +756,7 @@ pub const OPTIONS: &[Opt] = &[
             "MOD_FIND_ALL",
             "Status",
             "Find all (unverified)",
-            "Runs Find teleport, Find stats, Find weather and Find vehicle in turn and saves what they found to the settings file, so later launches skip the search.",
+            "Runs every finder in turn (teleport, stats, weather, vehicle, clock pause, invincible) and saves what they found to the settings file, so later launches skip the search.",
             Kind::Choice(RUN),
         ),
         effect: Effect::Own {
@@ -649,6 +765,31 @@ pub const OPTIONS: &[Opt] = &[
         },
         verified: false,
     },
+];
+
+/// `(row, line)` for rows whose help is too long for the row, sorted by row: the row shows the
+/// line, the band under the list the whole help.
+pub const SHORT: &[(&str, &str)] = &[
+    ("MOD_CLOCK_FIND", "Finds the native that pauses the clock: the minute stops under it."),
+    ("MOD_CLOCK_FREEZE", "Stops the clock at the time it reads, so the sun stands still."),
+    ("MOD_CLOCK_HOLD", "Sets the clock to this hour on every game tick; off lets it run."),
+    ("MOD_CLOCK_SET_HOUR", "Sets the clock to this hour once; scripts may set their own again."),
+    ("MOD_FIND_ALL", "Runs every finder in turn and saves what they found for next launch."),
+    ("MOD_FIND_STATS", "Finds the health, armour and wanted setters by reading values back."),
+    ("MOD_GET_SWEEP", "Logs every candidate getter, then those that changed 60 s later."),
+    ("MOD_GOD_FIND", "Finds the invincible flag: a short fall does not hurt under it."),
+    ("MOD_GOD_MODE", "Invincible flag (once found) and a health refill every 10 ticks."),
+    ("MOD_TITLE_FPS", "The title's frame rate read through its own native (30 in game)."),
+    ("MOD_TP_FIND", "Finds the teleport native: the one that moves the player 3 m."),
+    ("MOD_TP_GOTO_1", "Moves the player to spot 1 and reads the position back."),
+    ("MOD_TP_GOTO_2", "Moves the player to spot 2 and reads the position back."),
+    ("MOD_TP_GOTO_3", "Moves the player to spot 3 and reads the position back."),
+    ("MOD_TP_NATIVE", "The native the teleport rows call (Find teleport names it)."),
+    ("MOD_VEHICLE_FIND", "Finds the spawn natives with the title's own vehicle models."),
+    ("MOD_VEHICLE_MODEL", "Steps through the title's vehicle registry for Spawn vehicle."),
+    ("MOD_VEHICLE_SPAWN", "Spawns the picked (else found) model 4 m ahead of the player."),
+    ("MOD_WEATHER", "Sets the weather to a type the title has, through the found setter."),
+    ("MOD_WEATHER_FIND", "Finds the weather setter by reading the weather back, then restores."),
 ];
 
 /// The trainer's options behind [`MenuModel`].
@@ -725,6 +866,10 @@ impl MenuModel for Trainer {
 
     fn launched(&self, name: &str) -> Option<String> {
         self.get(name)
+    }
+
+    fn detail(&self, name: &str) -> Option<String> {
+        SHORT.iter().find(|s| s.0 == name).map(|s| s.1.to_string())
     }
 
     fn apply_of(&self, _: &str) -> Apply {
@@ -925,6 +1070,21 @@ mod tests {
     }
 
     #[test]
+    fn short_lines_are_sorted_plain_and_name_rows() {
+        assert!(SHORT.windows(2).all(|w| w[0].0 < w[1].0), "sorted, unique");
+        for (name, line) in SHORT {
+            assert!(OPTIONS.iter().any(|o| o.info.name == *name), "{name} is not a row");
+            assert!(line.is_ascii() && line.len() <= 74, "{name}: {line}");
+        }
+        let t = Trainer::new(OPTIONS, queue());
+        assert_eq!(
+            t.detail("MOD_CLOCK_FREEZE").as_deref(),
+            Some("Stops the clock at the time it reads, so the sun stands still.")
+        );
+        assert_eq!(t.detail("MOD_CLOCK_HOUR"), None, "a short help is its own line");
+    }
+
+    #[test]
     fn teleport_rows_are_buttons_that_queue_their_spot_on_the_game_thread() {
         use crate::menu::state::step_value;
         let mut t = Trainer::new(OPTIONS, queue());
@@ -1018,7 +1178,7 @@ mod tests {
             "no ped, no read"
         );
         assert!(
-            working_status().starts_with("7 of 29 confirmed"),
+            working_status().starts_with("7 of 37 confirmed"),
             "{}",
             working_status()
         );

@@ -48,8 +48,10 @@ thread_local! {
 const TAG: GUID = GUID::from_u128(0x6a1c_2f3e_9b4d_4c71_8e2a_e11a_5ca5_7001);
 
 /// Counts: targets made castable, placed textures that took one, alias copies
-/// left out, alias copies still made between a castable pair's formats.
-static STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// left out, alias copies still made with the switch on, left-out copies whose
+/// target was stale with a newer writer (`VICTORY_ALIAS_STALE_SKIP` would have
+/// filled from that writer).
+static STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// Whether `device` supports D3D12 Relaxed Format Casting (`ID3D12Device10` +
 /// `D3D12_FEATURE_D3D12_OPTIONS12::RelaxedFormatCastingSupported`).
@@ -207,6 +209,7 @@ pub(crate) fn note_left_out() {
             placed_shared = STATS[1].load(Relaxed),
             copies_left_out = n,
             copied = STATS[3].load(Relaxed),
+            stale_shared = STATS[4].load(Relaxed),
             "VICTORY_ALIAS_CAST: alias copies"
         );
     }
@@ -217,9 +220,14 @@ pub(crate) fn note_copied() {
     STATS[3].fetch_add(1, Relaxed);
 }
 
+/// A left-out copy whose target was stale with a newer writer.
+pub(crate) fn note_stale_shared() {
+    STATS[4].fetch_add(1, Relaxed);
+}
+
 /// (Tests) The counts of [`STATS`].
 #[cfg(test)]
-pub(crate) fn stats() -> [u64; 4] {
+pub(crate) fn stats() -> [u64; 5] {
     STATS.each_ref().map(|s| s.load(Relaxed))
 }
 
