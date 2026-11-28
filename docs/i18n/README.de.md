@@ -1,6 +1,6 @@
 <div align="center">
 
-![El1xr: Grand Theft Auto VI für Xbox Series auf einem Windows-PC. 21,6-26,0 fps in 4K auf einer RTX 5090, 1 abgelehnte Pipeline, 24,6 s vom Start bis zur Spielwelt, spielbar, Stand 28. November 2026](../images/hero.svg)
+![El1xr: Grand Theft Auto VI für Xbox Series auf einem Windows-PC. Etwa 16 fps in der Diner-Szene bei 3840x2160 auf einer RTX 5090 (nach Frames gewichtet, zwei Läufe), 1 abgelehnte Pipeline, 24,6 s vom Start bis zur Spielwelt, spielbar seit dem 28. November 2026](../images/hero.svg)
 
 [English](../../README.md) · [Français](README.fr.md) · [Español](README.es.md) · **Deutsch** · [Italiano](README.it.md) · [Português](README.pt-BR.md) · [日本語](README.ja.md) · [中文](README.zh-CN.md) · [Русский](README.ru.md)
 
@@ -11,9 +11,9 @@ El1xr führt die Xbox-Series-Version von Grand Theft Auto VI (Build 1.0.2.1) auf
 ## Status
 
 > [!NOTE]
-> **Stand 28. November 2026: GTA VI (Xbox Series, Build 1.0.2.1) startet, erreicht die Menüs und ist unter Windows in der offenen Welt spielbar.** In den jüngsten Testläufen auf ruhigem Rechner (Batch 5, 4K, RTX 5090) läuft das Spiel in 110-Sekunden-Läufen ab dem Start mit 21,6-22,4 fps und in Läufen von 180 und 460 Sekunden mit 25,8-26,0 fps. Das liegt noch unter dem nächsten Ziel, stabilen 30 fps. Danach folgen: keine Ruckler und keine Grafikfehler.
+> **Stand 28. November 2026: GTA VI (Xbox Series, Build 1.0.2.1) startet, erreicht die Menüs und ist unter Windows in der offenen Welt spielbar.** Im letzten ruhigen Laufpaar (Batch 5, RTX 5090, Ausgabe 3840x2160) läuft die Diner-Szene mit etwa 16 fps: 15,5 und 17,0 fps, nach Frames gewichtet über die Minute von 20 bis 80 s nach dem Erscheinen der Spielwelt. Das ist etwa die Hälfte des nächsten Ziels, stabile 30 fps. Danach folgen keine Ruckler und keine Bildfehler. Frühere Werte von 21,6-26,0 fps stammten aus einer älteren Messung, die höher liegt (siehe Leistung).
 
-![Meilensteine: Start, Hauptmenü und Spielwelt bis 24. November 2026; spielbar seit 27. November 2026, jetzt 21,6-26,0 fps; als Nächstes 30 fps; Stabilität in Arbeit](../images/milestones.svg)
+![Meilensteine: Start, Hauptmenü und im Spiel bis 24. November 2026; spielbar am 27. November 2026, jetzt etwa 16 fps in der Diner-Szene; als Nächstes 30 fps; Stabilität in Arbeit](../images/milestones.svg)
 
 | Meilenstein | Status | Beleg | Datum |
 |---|---|---|---|
@@ -21,19 +21,20 @@ El1xr führt die Xbox-Series-Version von Grand Theft Auto VI (Build 1.0.2.1) auf
 | Erstes Bild | Erledigt | Die Startanimation und die rechtlichen Hinweise werden ohne Flackern dargestellt. | bis 24. Nov. 2026 |
 | Hauptmenü | Erledigt | Profilbildschirm, Ersteinrichtung, rechtliche Hinweise, Ladebildschirm und Pausenmenü funktionieren. Die Menüs laufen mit 30 fps (RTX 4070 SUPER). | bis 24. Nov. 2026 |
 | Im Spiel | Erledigt | Das Spiel erreicht die offene Welt, und die Figur lässt sich steuern. Eine 13-minütige Sitzung im Gefängnis lief mit etwa 4 fps (RTX 4070 SUPER). | bis 24. Nov. 2026 |
-| Spielbar | Erledigt, unter der Zielgeschwindigkeit | Das Spiel läuft in 4K mit 21,6-26,0 fps (RTX 5090; Läufe aus Batch 5 auf ruhigem Rechner, 110 bis 460 Sekunden lang). | 28. Nov. 2026 |
+| Spielbar | Erledigt, unter der Zielgeschwindigkeit | Das Spiel läuft in der Diner-Szene mit etwa 16 fps bei 3840x2160 (RTX 5090; zwei ruhige Läufe aus Batch 5, nach Frames gewichtet). Eine ältere Messung, die höher liegt, ergab 21,6-26,0 fps in Läufen von 110 bis 460 Sekunden. | 28. Nov. 2026 |
 | Story-Fortschritt | Erste zwei Missionen abgeschlossen | Ein Mitwirkender hat die ersten beiden Missionen in einer 45-minütigen Sitzung mit etwa 2 fps abgeschlossen (RTX 4070 SUPER; gemeldet, nicht aus Logs gemessen). Alle Zwischensequenzen laufen vollständig. Unter Linux (Proton, RX 9070 XT) kam ein 23-minütiger Lauf über den Prolog hinaus bis in Kapitel 1. | 25. Nov. 2026 |
-| 30 fps | Noch nicht | 21,6-26,0 fps, also 38-46 ms pro Frame, gegenüber dem Ziel von 33,3 ms (RTX 5090, 4K). | 28. Nov. 2026 |
+| 30 fps | Noch nicht | Etwa 16 fps oder etwa 62 ms pro Frame, gegenüber dem Ziel von 33,3 ms (RTX 5090, 3840x2160, Diner-Szene). | 28. Nov. 2026 |
 | Stabil | In Arbeit | Mit den Standardeinstellungen gab es in den Testläufen von Batch 5 keinen Reset des GPU-Treibers und keinen Geräteverlust. Der Stillstand von 8-9 s beim Betreten der Spielwelt, der früh in Batch 5 in 5 von 5 Läufen auftrat, kam in den 47 Starts, die seit Einführung der Prüfung roher indirekter Records kontrolliert wurden, nicht wieder. Das Spiel kann noch abstürzen, wenn Windows der Commit-Speicher ausgeht, und Grafikfehler wechseln noch von Lauf zu Lauf (siehe Bekannte Probleme). | 28. Nov. 2026 |
 
 ## Leistung
 
-![Auf einen Blick: 21,6-26,0 fps, 24,6 s vom Start bis zum ersten Bild der Spielwelt (vorher 26,7 s), 0 dunkle Ein-Frame-Blitze im Diner (vorher 12-19 pro Lauf), 2,9 GB GPU-Pufferspeicher nach 180 s (vorher 4,5 GB)](../images/stats.svg)
+![Auf einen Blick: etwa 16 fps in der Diner-Szene (15,5-17,0, nach Frames gewichtet, zwei Läufe), 24,6 s vom Start bis zum ersten Bild der Spielwelt (vorher 26,7 s), 0 Ein-Frame-Verdunkelungen im Diner (vorher 12-19 pro Lauf), 2,9 GB GPU-Pufferspeicher nach 180 s (vorher 4,5 GB)](../images/stats.svg)
 
 | Messgröße (RTX 5090, 4K) | Jetzt | Ziel |
 |---|---|---|
-| Bildrate, 110-s-Läufe ab dem Start | **21,6-22,4 fps** | 30+ fps |
-| Bildrate, Läufe von 180 s und 460 s | **25,8-26,0 fps** | 30+ fps |
+| Bildrate, Diner-Szene, 20-80 s nach dem Erscheinen der Spielwelt (nach Frames gewichtet, zwei Läufe) | **15,5-17,0 fps** | 30+ fps |
+| Frame im 99. Perzentil in dieser Minute (Median der 5-Sekunden-Fenster) | 174-190 ms | |
+| Bildrate, ältere Messung, die höher liegt (110-s-Läufe; 180-s- und 460-s-Läufe) | 21,6-22,4; 25,8-26,0 fps | |
 | CPU-Zeit zur Vorbereitung eines Frames | 15,7-21,2 ms | unter der GPU-Zeit |
 | Abgelehnte GPU-Pipelines | 1 | 0 |
 | Vom Start bis zum ersten Bild der Spielwelt | 23,1-24,6 s | |
@@ -42,11 +43,11 @@ El1xr führt die Xbox-Series-Version von Grand Theft Auto VI (Build 1.0.2.1) auf
 | Dunkle Ein-Frame-Blitze im Diner | 0 (vorher 12-19 pro Lauf) | keine |
 | GPU-Pufferspeicher nach 180 s | 2,9 GB (vorher 4,5 GB) | |
 
-Diese Werte stammen aus Batch 5 (abgeschlossen am 28. November 2026), mit den Schaltern, die der Launcher damals einschaltete; die später in Batch 5 behaltenen Änderungen (unten) kamen danach. Jeder Wert stammt aus einem oder zwei Laufpaaren: die 110-Sekunden-Werte aus zwei direkt aufeinanderfolgenden Lade-Paaren, der 180-Sekunden-Wert aus dem Paar zu `CARD_BLOCK_REUSE` und der 460-Sekunden-Wert aus einem CPU-Teststart. Während dieser Läufe waren Builds angehalten und das Spiel startete per Schnellstart von einem festen Checkpoint, die CPU-Last anderer Programme wurde aber nicht geloggt; spätere Läufe, die sie loggen, fanden auch dann andere Programme auf 6-8 Kernen. Die Bildrate ist der Median der 5-Sekunden-Fenster über die zweite Hälfte der Frames eines Laufs in der Spielwelt, aus dem eigenen Frame-Log des Emulators. Sie liegt höher als die nach Frames gewichtete Bildrate über ein festes Szenenfenster, die spätere Tests verwenden (24,3 gegen 18,6 fps in einem Lauf), und die Szene allein verschiebt sie um etwa 1,5 fps: Unterschiede unter 2 fps sind daher Rauschen, und Werte sind nur innerhalb eines Paares vergleichbar. In jedem Lauf war ein Teil der Diagnose-Logs eingeschaltet.
+Die ersten beiden Zeilen stammen aus dem letzten ruhigen Basispaar von Batch 5 (Teil AC, Läufe 04_s0 und 07_s0b), gemessen wie spätere Tests: Frames geteilt durch Sekunden über die Minute von 20 bis 80 s nach dem Erscheinen der Spielwelt, in der Diner-Szene, bei der 3840x2160-Ausgabe des Spiels (das Spiel rendert in 2560x1440 und skaliert selbst hoch), mit ausgeschalteter GPU-Kosten-Diagnose. In diesen Läufen waren ein Profiler der Deskriptortabellen und ein Log der Rechnerlast an, und andere Programme belegten 5,6-8,2 Kerne. Die Szene allein verschiebt die Bildrate um etwa 1,5 fps, Unterschiede unter 2 fps sind daher Rauschen. Die übrigen Werte stammen aus früheren Läufen von Batch 5, mit den Schaltern, die der Launcher damals einschaltete (die später in Batch 5 behaltenen Änderungen, unten, kamen danach), jeweils aus einem oder zwei Laufpaaren: die 110-Sekunden-Werte aus zwei direkt aufeinanderfolgenden Lade-Paaren, der 180-Sekunden-Wert aus dem Paar zu `CARD_BLOCK_REUSE` und der 460-Sekunden-Wert aus einem CPU-Teststart. Ihre Bildrate ist der Median der 5-Sekunden-Fenster über die zweite Hälfte der Frames eines Laufs in der Spielwelt, eine ältere Messung, die höher liegt (24,3 gegen 18,6 fps in einem Lauf). Builds waren in jedem Lauf angehalten, die CPU-Last anderer Programme wird aber erst seit Teil AC geloggt. In jedem Lauf war ein Teil der Diagnose-Logs eingeschaltet.
 
 ![Wohin ein Frame geht: Spiel-Passes 22,8 ms, GPU-Arbeit von El1xr 7,0 ms, nicht erfasst 3,8 ms, GPU-Leerlauf 6,2 ms, gemessen an der 33,3-ms-Linie für 30 fps](../images/frame-budget.svg)
 
-Das letzte GPU-Zeitprofil, aufgenommen vor Batch 3, ergab etwa 40 ms für einen eingependelten Frame, wovon die Render-Passes des Spiels selbst 22,8 ms brauchen. Batch 5 zeigte, dass der Frame jetzt durch die CPU-Arbeit begrenzt ist, die ihn vorbereitet und abschickt, nicht durch die GPU: Mit DLSS, das mit zwei Dritteln der 4K-Auflösung rendert, blieb die echte Bildrate bei 21,8-22,0 fps, genauso wie in nativem 4K (20,1-22,2 fps). Die meisten in Batch 5 behaltenen Änderungen senken daher die CPU-Zeit pro Frame.
+Das letzte GPU-Zeitprofil, aufgenommen vor Batch 3, ergab etwa 40 ms für einen eingependelten Frame, wovon die Render-Passes des Spiels selbst 22,8 ms brauchen. Batch 5 zeigte, dass der Frame jetzt durch die CPU-Arbeit begrenzt ist, die ihn vorbereitet und abschickt, nicht durch die GPU: Mit DLSS, das mit zwei Dritteln der 4K-Auflösung rendert, blieb die echte Bildrate bei 21,8-22,0 fps, genauso wie in nativem 4K (20,1-22,2 fps). Die meisten in Batch 5 behaltenen Änderungen senken daher die CPU-Zeit pro Frame. Diese Bildraten verwenden die ältere Messung, die höher liegt.
 
 ![Batch 5: Mit dem Ladepaket sank die Zeit vom Start bis zum ersten Bild der Spielwelt von 26,2-26,7 s auf 23,1-24,6 s; mit TABLE_NULL_ONCE sanken die dunklen Ein-Frame-Blitze im Diner von 12-19 pro Lauf auf 0; mit HEAP_WARM dauerte das erste Bild der Spielwelt 614-702 ms statt 781-1048 ms](../images/load-times.svg)
 

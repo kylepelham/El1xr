@@ -1,6 +1,6 @@
 <div align="center">
 
-![El1xr: Grand Theft Auto VI per Xbox Series in esecuzione su un PC Windows. 21,6-26,0 fps in 4K su una RTX 5090, 1 pipeline rifiutata, 24,6 s dall'avvio al mondo di gioco, giocabile al 28 novembre 2026](../images/hero.svg)
+![El1xr: Grand Theft Auto VI per Xbox Series, su un PC Windows. Circa 16 fps nella scena del diner a 3840x2160 su una RTX 5090 (pesati sui fotogrammi, due sessioni), 1 pipeline rifiutata, 24,6 s dall'avvio al mondo, giocabile al 28 novembre 2026](../images/hero.svg)
 
 [English](../../README.md) · [Français](README.fr.md) · [Español](README.es.md) · [Deutsch](README.de.md) · **Italiano** · [Português](README.pt-BR.md) · [日本語](README.ja.md) · [中文](README.zh-CN.md) · [Русский](README.ru.md)
 
@@ -11,9 +11,9 @@ El1xr esegue la versione Xbox Series di Grand Theft Auto VI (build 1.0.2.1) su u
 ## Stato
 
 > [!NOTE]
-> **Al 28 novembre 2026, GTA VI (Xbox Series, build 1.0.2.1) si avvia, raggiunge i menu ed è giocabile nel mondo aperto su Windows.** Nelle ultime sessioni di prova a macchina scarica (batch 5, 4K, RTX 5090) il gioco gira a 21,6-22,4 fps in sessioni di 110 secondi dall'avvio e a 25,8-26,0 fps in sessioni di 180 e 460 secondi. È ancora sotto il prossimo obiettivo, 30 fps stabili. Poi vengono l'assenza di scatti e di difetti visivi.
+> **Al 28 novembre 2026, GTA VI (Xbox Series, build 1.0.2.1) si avvia, raggiunge i menu ed è giocabile nel mondo aperto su Windows.** Nell'ultima coppia di sessioni a riposo (batch 5, RTX 5090, uscita 3840x2160) la scena del diner gira a circa 16 fps: 15,5 e 17,0 fps, pesati sui fotogrammi nel minuto che va da 20 a 80 s dopo la comparsa del mondo. È circa metà del prossimo obiettivo, 30 fps stabili. Poi verranno l'assenza di scatti e di difetti visivi. I valori precedenti di 21,6-26,0 fps venivano da una misura più vecchia che dà valori più alti (vedi Prestazioni).
 
-![Traguardi: avvio, menu principale e mondo di gioco entro il 24 novembre 2026; giocabile dal 27 novembre 2026, ora a 21,6-26,0 fps; prossimo traguardo i 30 fps; stabilità in corso](../images/milestones.svg)
+![Traguardi: avvio, menu principale e in gioco entro il 24 novembre 2026; giocabile il 27 novembre 2026, ora circa 16 fps nella scena del diner; poi 30 fps; stabilità in corso](../images/milestones.svg)
 
 | Traguardo | Stato | Riscontro | Data |
 |---|---|---|---|
@@ -21,19 +21,20 @@ El1xr esegue la versione Xbox Series di Grand Theft Auto VI (build 1.0.2.1) su u
 | Primo fotogramma | Fatto | L'animazione iniziale e le schermate legali vengono visualizzate senza sfarfallio. | entro il 24 nov 2026 |
 | Menu principale | Fatto | Schermata del profilo, impostazioni del primo avvio, schermate legali, schermata di caricamento e menu di pausa funzionano tutti. I menu girano a 30 fps (RTX 4070 SUPER). | entro il 24 nov 2026 |
 | In gioco | Fatto | Il gioco raggiunge il mondo aperto e il personaggio si muove sotto il controllo del giocatore. Una sessione di 13 minuti nella prigione è girata a circa 4 fps (RTX 4070 SUPER). | entro il 24 nov 2026 |
-| Giocabile | Fatto, sotto la velocità obiettivo | Il gioco gira a 21,6-26,0 fps in 4K (RTX 5090; sessioni del batch 5 a macchina scarica, da 110 a 460 secondi). | 28 nov 2026 |
+| Giocabile | Fatto, sotto la velocità obiettivo | Il gioco gira a circa 16 fps nella scena del diner a 3840x2160 (RTX 5090; due sessioni a riposo del batch 5, pesate sui fotogrammi). Una misura più vecchia che dà valori più alti indicava 21,6-26,0 fps in sessioni da 110 a 460 secondi. | 28 nov 2026 |
 | Avanzamento della storia | Prime due missioni completate | Un collaboratore ha completato le prime due missioni in una sessione di 45 minuti a circa 2 fps (RTX 4070 SUPER; riferito, non misurato dai log). Tutte le cutscene vengono riprodotte per intero. Su Linux (Proton, RX 9070 XT) una sessione di 23 minuti ha superato il prologo ed è arrivata al capitolo 1. | 25 nov 2026 |
-| 30 fps | Non ancora | 21,6-26,0 fps, ossia 38-46 ms per fotogramma, contro l'obiettivo di 33,3 ms (RTX 5090, 4K). | 28 nov 2026 |
+| 30 fps | Non ancora | Circa 16 fps, ovvero circa 62 ms per fotogramma, contro l'obiettivo di 33,3 ms (RTX 5090, 3840x2160, scena del diner). | 28 nov 2026 |
 | Stabile | In corso | Con le impostazioni predefinite, le sessioni di prova del batch 5 non hanno avuto reset del driver GPU né perdite del dispositivo. Il blocco di 8-9 s all'ingresso nel mondo, visto in 5 sessioni su 5 all'inizio del batch 5, non si è ripresentato nei 47 avvii controllati da quando i record indiretti grezzi vengono verificati. Il gioco può ancora andare in crash quando Windows esaurisce la memoria di commit, e i difetti visivi cambiano ancora da una sessione all'altra (vedi Problemi noti). | 28 nov 2026 |
 
 ## Prestazioni
 
-![In breve: 21,6-26,0 fps, 24,6 s dall'avvio al primo fotogramma del mondo (prima 26,7 s), 0 lampi scuri di un fotogramma nel diner (prima 12-19 per sessione), 2,9 GB di memoria buffer GPU dopo 180 s (prima 4,5 GB)](../images/stats.svg)
+![In breve: circa 16 fps nella scena del diner (15,5-17,0, pesati sui fotogrammi, due sessioni), 24,6 s dall'avvio al primo fotogramma del mondo (prima 26,7 s), 0 oscuramenti di un fotogramma nel diner (prima 12-19 a sessione), 2,9 GB di memoria dei buffer GPU dopo 180 s (prima 4,5 GB)](../images/stats.svg)
 
 | Misura (RTX 5090, 4K) | Ora | Obiettivo |
 |---|---|---|
-| Frame rate, sessioni di 110 s dall'avvio | **21,6-22,4 fps** | 30+ fps |
-| Frame rate, sessioni di 180 s e 460 s | **25,8-26,0 fps** | 30+ fps |
+| Frame rate, scena del diner, da 20 a 80 s dopo la comparsa del mondo (pesato sui fotogrammi, due sessioni) | **15,5-17,0 fps** | 30+ fps |
+| Fotogramma al 99° percentile in quel minuto (mediana delle finestre di 5 secondi) | 174-190 ms | |
+| Frame rate, misura più vecchia che dà valori più alti (sessioni da 110 s; sessioni da 180 s e 460 s) | 21,6-22,4; 25,8-26,0 fps | |
 | Tempo CPU per preparare un fotogramma | 15,7-21,2 ms | sotto il tempo della GPU |
 | Pipeline GPU rifiutate | 1 | 0 |
 | Dall'avvio al primo fotogramma del mondo | 23,1-24,6 s | |
@@ -42,11 +43,11 @@ El1xr esegue la versione Xbox Series di Grand Theft Auto VI (build 1.0.2.1) su u
 | Lampi scuri di un fotogramma nel diner | 0 (prima 12-19 per sessione) | nessuno |
 | Memoria buffer GPU dopo 180 s | 2,9 GB (prima 4,5 GB) | |
 
-Questi valori vengono dal batch 5 (concluso il 28 novembre 2026), con gli switch che il launcher attivava allora; le modifiche tenute più avanti nel batch 5 (sotto) sono venute dopo. Ciascuno viene da una o due coppie di sessioni: i valori su 110 secondi da due coppie di sessioni di caricamento consecutive, quello su 180 secondi dalla coppia di `CARD_BLOCK_REUSE` e quello su 460 secondi da un avvio di prova della CPU. Durante quelle sessioni le compilazioni erano sospese e il gioco partiva con l'avvio rapido da un checkpoint fisso, ma l'uso della CPU da parte degli altri programmi non veniva registrato; sessioni successive che lo registrano hanno trovato altri programmi che occupavano comunque 6-8 core. Il frame rate è la mediana delle finestre di 5 secondi sulla seconda metà dei fotogrammi di una sessione nel mondo, letta dal log dei fotogrammi dell'emulatore stesso. Risulta più alto del frame rate pesato sui fotogrammi in una finestra fissa della scena usato dai test successivi (24,3 contro 18,6 fps in una sessione), e la scena da sola lo sposta di circa 1,5 fps: considera rumore le differenze sotto i 2 fps e confronta i valori solo all'interno di una coppia. In ogni sessione era attiva una parte dei log diagnostici.
+Le prime due righe vengono dall'ultima coppia di base a riposo del batch 5 (parte AC, sessioni 04_s0 e 07_s0b), misurata come i test più recenti: fotogrammi diviso secondi nel minuto che va da 20 a 80 s dopo la comparsa del mondo, nella scena del diner, all'uscita 3840x2160 del gioco (il gioco renderizza a 2560x1440 e fa da sé l'upscaling), con la diagnostica del costo GPU disattivata. In quelle sessioni erano attivi un profiler delle tabelle dei descrittori e un log del carico della macchina, e altri programmi occupavano 5,6-8,2 core. La scena da sola sposta il frame rate di circa 1,5 fps, quindi considera rumore le differenze sotto i 2 fps. Gli altri valori vengono da sessioni precedenti del batch 5, con gli switch che il launcher attivava allora (le modifiche tenute più avanti nel batch 5, sotto, sono venute dopo), ciascuno da una o due coppie di sessioni: i valori su 110 secondi da due coppie di sessioni di caricamento consecutive, quello su 180 secondi dalla coppia di `CARD_BLOCK_REUSE` e quello su 460 secondi da un avvio di prova della CPU. Il loro frame rate è la mediana delle finestre di 5 secondi sulla seconda metà dei fotogrammi di una sessione nel mondo, una misura più vecchia che dà valori più alti (24,3 contro 18,6 fps in una sessione). Le compilazioni erano sospese in ogni sessione, ma l'uso della CPU degli altri programmi viene registrato solo dalla parte AC. In ogni sessione era attiva una parte dei log diagnostici.
 
 ![Dove va un fotogramma: passate del gioco 22,8 ms, lavoro GPU di El1xr 7,0 ms, non misurato 3,8 ms, GPU inattiva 6,2 ms, rispetto alla soglia di 33,3 ms per i 30 fps](../images/frame-budget.svg)
 
-L'ultimo profilo dei tempi GPU, misurato prima del batch 3, indicava circa 40 ms per un fotogramma stabilizzato, di cui 22,8 ms servono alle passate di rendering del gioco stesso. Il batch 5 ha mostrato che ora il fotogramma è limitato dal lavoro della CPU che lo prepara e lo invia, non dalla GPU: con DLSS che renderizza a due terzi del 4K, il frame rate reale è rimasto a 21,8-22,0 fps, lo stesso del 4K nativo (20,1-22,2 fps). Per questo la maggior parte delle modifiche tenute nel batch 5 riduce il tempo CPU per fotogramma.
+L'ultimo profilo dei tempi GPU, misurato prima del batch 3, indicava circa 40 ms per un fotogramma stabilizzato, di cui 22,8 ms servono alle passate di rendering del gioco stesso. Il batch 5 ha mostrato che ora il fotogramma è limitato dal lavoro della CPU che lo prepara e lo invia, non dalla GPU: con DLSS che renderizza a due terzi del 4K, il frame rate reale è rimasto a 21,8-22,0 fps, lo stesso del 4K nativo (20,1-22,2 fps). Per questo la maggior parte delle modifiche tenute nel batch 5 riduce il tempo CPU per fotogramma. Questi frame rate usano la misura più vecchia, che dà valori più alti.
 
 ![Batch 5: con il pacchetto di caricamento, dall'avvio al primo fotogramma del mondo da 26,2-26,7 s a 23,1-24,6 s; con TABLE_NULL_ONCE, lampi scuri di un fotogramma nel diner da 12-19 per sessione a 0; con HEAP_WARM, il primo fotogramma del mondo ha richiesto 614-702 ms invece di 781-1048 ms](../images/load-times.svg)
 

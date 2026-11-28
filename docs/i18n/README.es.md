@@ -1,6 +1,6 @@
 <div align="center">
 
-![El1xr: Grand Theft Auto VI para Xbox Series, funcionando en un PC con Windows. 21,6-26,0 fps en 4K en una RTX 5090, 1 pipeline rechazado, 24,6 s desde el arranque hasta el mundo, jugable a 28 de noviembre de 2026](../images/hero.svg)
+![El1xr: Grand Theft Auto VI para Xbox Series, en un PC con Windows. Unos 16 fps en la escena del diner a 3840x2160 en una RTX 5090 (ponderado por fotogramas, dos pruebas), 1 pipeline rechazado, 24,6 s desde el arranque hasta el mundo, jugable a 28 de noviembre de 2026](../images/hero.svg)
 
 [English](../../README.md) · [Français](README.fr.md) · **Español** · [Deutsch](README.de.md) · [Italiano](README.it.md) · [Português](README.pt-BR.md) · [日本語](README.ja.md) · [中文](README.zh-CN.md) · [Русский](README.ru.md)
 
@@ -11,9 +11,9 @@ El1xr ejecuta la versión de Xbox Series de Grand Theft Auto VI (build 1.0.2.1) 
 ## Estado
 
 > [!NOTE]
-> **A 28 de noviembre de 2026, GTA VI (Xbox Series, build 1.0.2.1) arranca, llega a los menús y es jugable en el mundo abierto en Windows.** En las últimas pruebas con el equipo en reposo (lote 5, 4K, RTX 5090), el juego funciona a 21,6-22,4 fps en pruebas de 110 segundos desde el arranque y a 25,8-26,0 fps en pruebas de 180 y 460 segundos. Aún queda por debajo del siguiente objetivo, 30 fps estables. Después vendrá eliminar los tirones y los fallos visuales.
+> **A 28 de noviembre de 2026, GTA VI (Xbox Series, build 1.0.2.1) arranca, llega a los menús y es jugable en el mundo abierto en Windows.** En la última pareja de pruebas sin carga (lote 5, RTX 5090, salida a 3840x2160) la escena del diner va a unos 16 fps: 15,5 y 17,0 fps, ponderados por fotogramas durante el minuto que va de 20 a 80 s después de que aparece el mundo. Es más o menos la mitad del siguiente objetivo, 30 fps estables. Después vendrán la ausencia de tirones y de fallos visuales. Las cifras anteriores de 21,6-26,0 fps salían de una medida antigua que da más (ver Rendimiento).
 
-![Hitos: arranque, menú principal y partida a más tardar el 24 de noviembre de 2026; jugable el 27 de noviembre de 2026, ahora a 21,6-26,0 fps; 30 fps a continuación; estabilidad en curso](../images/milestones.svg)
+![Hitos: arranque, menú principal y partida a 24 de noviembre de 2026; jugable el 27 de noviembre de 2026, ahora unos 16 fps en la escena del diner; después 30 fps; estabilidad en curso](../images/milestones.svg)
 
 | Hito | Estado | Pruebas | Fecha |
 |---|---|---|---|
@@ -21,19 +21,20 @@ El1xr ejecuta la versión de Xbox Series de Grand Theft Auto VI (build 1.0.2.1) 
 | Primer fotograma | Hecho | La animación de inicio y las pantallas legales se muestran sin parpadeos. | a más tardar el 24 nov. 2026 |
 | Menú principal | Hecho | La pantalla de perfil, los ajustes del primer arranque, las pantallas legales, la pantalla de carga y el menú de pausa funcionan. Los menús van a 30 fps (RTX 4070 SUPER). | a más tardar el 24 nov. 2026 |
 | En partida | Hecho | El juego llega al mundo abierto y el personaje se mueve bajo el control del jugador. Una sesión de 13 minutos en la prisión funcionó a unos 4 fps (RTX 4070 SUPER). | a más tardar el 24 nov. 2026 |
-| Jugable | Hecho, por debajo de la velocidad objetivo | El juego funciona a 21,6-26,0 fps en 4K (RTX 5090; pruebas del lote 5 de 110 a 460 segundos con el equipo en reposo). | 28 nov. 2026 |
+| Jugable | Hecho, por debajo de la velocidad objetivo | El juego va a unos 16 fps en la escena del diner a 3840x2160 (RTX 5090; dos pruebas sin carga del lote 5, ponderadas por fotogramas). Una medida antigua que da más indicaba 21,6-26,0 fps en pruebas de 110 a 460 segundos. | 28 nov. 2026 |
 | Avance en la historia | Dos primeras misiones completadas | Un colaborador completó las dos primeras misiones en una sesión de 45 minutos a unos 2 fps (RTX 4070 SUPER; según su informe, no medido a partir de los registros). Todas las cinemáticas se reproducen completas. En Linux (Proton, RX 9070 XT), una prueba de 23 minutos superó el prólogo y llegó al capítulo 1. | 25 nov. 2026 |
-| 30 fps | Todavía no | 21,6-26,0 fps, es decir, 38-46 ms por fotograma, frente al objetivo de 33,3 ms (RTX 5090, 4K). | 28 nov. 2026 |
+| 30 fps | Todavía no | Unos 16 fps, o unos 62 ms por fotograma, frente al objetivo de 33,3 ms (RTX 5090, 3840x2160, escena del diner). | 28 nov. 2026 |
 | Estable | En curso | Con los ajustes por defecto, las pruebas del lote 5 no tuvieron ningún reinicio del controlador de la GPU ni pérdida del dispositivo. El parón de 8-9 s al entrar en el mundo, visto en 5 de 5 pruebas al principio del lote 5, no ha vuelto en los 47 arranques revisados desde que se comprueban los registros indirectos en bruto. El juego todavía puede cerrarse cuando Windows se queda sin memoria confirmada (commit), y los fallos visuales todavía varían de una prueba a otra (ver Problemas conocidos). | 28 nov. 2026 |
 
 ## Rendimiento
 
-![De un vistazo: 21,6-26,0 fps, 24,6 s desde el arranque hasta el primer fotograma del mundo (antes 26,7 s), 0 destellos oscuros de un fotograma en el diner (antes 12-19 por prueba), 2,9 GB de memoria de búferes de GPU tras 180 s (antes 4,5 GB)](../images/stats.svg)
+![De un vistazo: unos 16 fps en la escena del diner (15,5-17,0, ponderados por fotogramas, dos pruebas), 24,6 s desde el arranque hasta el primer fotograma del mundo (antes 26,7 s), 0 oscurecimientos de un fotograma en el diner (antes 12-19 por prueba), 2,9 GB de memoria de búferes de GPU tras 180 s (antes 4,5 GB)](../images/stats.svg)
 
 | Medida (RTX 5090, 4K) | Ahora | Objetivo |
 |---|---|---|
-| Tasa de fotogramas, pruebas de 110 s desde el arranque | **21,6-22,4 fps** | 30+ fps |
-| Tasa de fotogramas, pruebas de 180 s y 460 s | **25,8-26,0 fps** | 30+ fps |
+| Tasa de fotogramas, escena del diner, de 20 a 80 s después de que aparece el mundo (ponderada por fotogramas, dos pruebas) | **15,5-17,0 fps** | 30+ fps |
+| Fotograma en el percentil 99 en ese minuto (mediana de ventanas de 5 segundos) | 174-190 ms | |
+| Tasa de fotogramas, medida antigua que da más (pruebas de 110 s; pruebas de 180 s y 460 s) | 21,6-22,4; 25,8-26,0 fps | |
 | Tiempo de CPU para preparar un fotograma | 15,7-21,2 ms | por debajo del tiempo de la GPU |
 | Pipelines de GPU rechazados | 1 | 0 |
 | Del arranque al primer fotograma del mundo | 23,1-24,6 s | |
@@ -42,11 +43,11 @@ El1xr ejecuta la versión de Xbox Series de Grand Theft Auto VI (build 1.0.2.1) 
 | Destellos oscuros de un fotograma en el diner | 0 (antes 12-19 por prueba) | ninguno |
 | Memoria de búferes de GPU tras 180 s | 2,9 GB (antes 4,5 GB) | |
 
-Estas cifras proceden del lote 5 (terminado el 28 de noviembre de 2026), con los switches que el lanzador activaba entonces; los cambios conservados después en el lote 5 (más abajo) llegaron más tarde. Cada una sale de una o dos parejas de pruebas: las cifras de 110 segundos de dos parejas de pruebas de carga seguidas, la de 180 segundos de la pareja de `CARD_BLOCK_REUSE` y la de 460 segundos de un arranque de prueba de CPU. Durante esas pruebas las compilaciones estaban suspendidas y el juego arrancaba en modo rápido desde un punto de control fijo, pero no se registraba el uso de CPU de otros programas; pruebas posteriores que sí lo registran encontraron otros programas ocupando 6-8 núcleos aun así. La tasa de fotogramas es la mediana de las ventanas de 5 segundos sobre la segunda mitad de los fotogramas de una prueba en el mundo, leída del propio registro de fotogramas del emulador. Da más que la tasa ponderada por fotogramas sobre una ventana fija de la escena que usan las pruebas posteriores (24,3 frente a 18,6 fps en una prueba), y la escena por sí sola la mueve en torno a 1,5 fps, así que trata las diferencias de menos de 2 fps como ruido y compara cifras solo dentro de una misma pareja. En todas las pruebas había parte del registro de diagnóstico activado.
+Las dos primeras filas proceden de la última pareja base sin carga del lote 5 (parte AC, pruebas 04_s0 y 07_s0b), medida como se miden las pruebas recientes: fotogramas entre segundos durante el minuto que va de 20 a 80 s después de que aparece el mundo, en la escena del diner, con la salida a 3840x2160 del juego (el juego renderiza a 2560x1440 y escala la imagen él mismo), con el diagnóstico de coste de GPU desactivado. En esas pruebas estaban activados un perfilador de tablas de descriptores y un registro de la carga de la máquina, y otros programas ocupaban 5,6-8,2 núcleos. La escena por sí sola mueve la tasa de fotogramas en torno a 1,5 fps, así que trata las diferencias de menos de 2 fps como ruido. Las demás cifras proceden de pruebas anteriores del lote 5, con los switches que el lanzador activaba entonces (los cambios conservados después en el lote 5, más abajo, llegaron más tarde), cada una de una o dos parejas de pruebas: las cifras de 110 segundos de dos parejas de pruebas de carga seguidas, la de 180 segundos de la pareja de `CARD_BLOCK_REUSE` y la de 460 segundos de un arranque de prueba de CPU. Su tasa de fotogramas es la mediana de las ventanas de 5 segundos sobre la segunda mitad de los fotogramas de una prueba en el mundo, una medida antigua que da más (24,3 frente a 18,6 fps en una prueba). Las compilaciones estaban suspendidas en todas las pruebas, pero el uso de CPU de otros programas solo se registra desde la parte AC. En todas las pruebas había parte del registro de diagnóstico activado.
 
 ![En qué se va un fotograma: pasadas del juego 22,8 ms, trabajo de GPU de El1xr 7,0 ms, sin medir 3,8 ms, GPU inactiva 6,2 ms, frente a la línea de 33,3 ms de los 30 fps](../images/frame-budget.svg)
 
-El último perfil de tiempos de GPU, tomado antes del lote 3, situaba un fotograma estabilizado en unos 40 ms, de los que las pasadas de renderizado del propio juego necesitan 22,8 ms. El lote 5 mostró que ahora el fotograma está limitado por el trabajo de CPU que lo prepara y lo envía, no por la GPU: con DLSS renderizando a dos tercios de 4K, la tasa de fotogramas real se mantuvo en 21,8-22,0 fps, la misma que en 4K nativo (20,1-22,2 fps). Por eso la mayoría de los cambios que conservó el lote 5 recortan el tiempo de CPU por fotograma.
+El último perfil de tiempos de GPU, tomado antes del lote 3, situaba un fotograma estabilizado en unos 40 ms, de los que las pasadas de renderizado del propio juego necesitan 22,8 ms. El lote 5 mostró que ahora el fotograma está limitado por el trabajo de CPU que lo prepara y lo envía, no por la GPU: con DLSS renderizando a dos tercios de 4K, la tasa de fotogramas real se mantuvo en 21,8-22,0 fps, la misma que en 4K nativo (20,1-22,2 fps). Por eso la mayoría de los cambios que conservó el lote 5 recortan el tiempo de CPU por fotograma. Estas tasas de fotogramas usan la medida antigua, que da más.
 
 ![Lote 5: con el paquete de carga, del arranque al primer fotograma del mundo pasó de 26,2-26,7 s a 23,1-24,6 s; con TABLE_NULL_ONCE, los destellos oscuros de un fotograma en el diner bajaron de 12-19 por prueba a 0; con HEAP_WARM, el primer fotograma del mundo tardó 614-702 ms en lugar de 781-1048 ms](../images/load-times.svg)
 

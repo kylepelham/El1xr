@@ -1,6 +1,6 @@
 <div align="center">
 
-![El1xr: Grand Theft Auto VI for Xbox Series, running on a Windows PC. 21.6-26.0 fps at 4K on an RTX 5090, 1 refused pipeline, 24.6 s from launch to the world, playable as of 28 November 2026](docs/images/hero.svg)
+![El1xr: Grand Theft Auto VI for Xbox Series, running on a Windows PC. About 16 fps in the diner scene at 3840x2160 on an RTX 5090 (frame-weighted, two runs), 1 refused pipeline, 24.6 s from launch to the world, playable as of 28 November 2026](docs/images/hero.svg)
 
 **English** · [Français](docs/i18n/README.fr.md) · [Español](docs/i18n/README.es.md) · [Deutsch](docs/i18n/README.de.md) · [Italiano](docs/i18n/README.it.md) · [Português](docs/i18n/README.pt-BR.md) · [日本語](docs/i18n/README.ja.md) · [中文](docs/i18n/README.zh-CN.md) · [Русский](docs/i18n/README.ru.md)
 
@@ -11,9 +11,9 @@ El1xr runs the Xbox Series version of Grand Theft Auto VI (build 1.0.2.1) on a W
 ## Status
 
 > [!NOTE]
-> **As of 28 November 2026, GTA VI (Xbox Series, build 1.0.2.1) boots, reaches the menus and is playable in the open world on Windows.** In the latest quiet test runs (batch 5, 4K, RTX 5090) the game runs at 21.6-22.4 fps in 110-second runs from launch and at 25.8-26.0 fps in 180- and 460-second runs. That is still short of the next goal, a steady 30 fps. After that come no hitches and no visual faults.
+> **As of 28 November 2026, GTA VI (Xbox Series, build 1.0.2.1) boots, reaches the menus and is playable in the open world on Windows.** In the latest quiet pair of test runs (batch 5, RTX 5090, 3840x2160 output) the diner scene runs at about 16 fps: 15.5 and 17.0 fps, frame-weighted over the minute from 20 to 80 s after the world appears. That is about half of the next goal, a steady 30 fps. After that come no hitches and no visual faults. Earlier figures of 21.6-26.0 fps came from an older measure that reads higher (see Performance).
 
-![Milestones: boots, main menu and in-game by 24 November 2026; playable on 27 November 2026, now 21.6-26.0 fps; 30 fps next; stable in progress](docs/images/milestones.svg)
+![Milestones: boots, main menu and in-game by 24 November 2026; playable on 27 November 2026, now about 16 fps in the diner scene; 30 fps next; stable in progress](docs/images/milestones.svg)
 
 | Milestone | Status | Evidence | Date |
 |---|---|---|---|
@@ -21,19 +21,20 @@ El1xr runs the Xbox Series version of Grand Theft Auto VI (build 1.0.2.1) on a W
 | First frame | Done | The startup animation and legal screens render without flicker. | by 24 Nov 2026 |
 | Main menu | Done | Profile screen, first-run settings, legal screens, loading screen and pause menu all work. Menus run at 30 fps (RTX 4070 SUPER). | by 24 Nov 2026 |
 | In-game | Done | The game reaches the open world and the character moves under player control. A 13-minute session in the prison ran at about 4 fps (RTX 4070 SUPER). | by 24 Nov 2026 |
-| Playable | Done, below target speed | The game plays at 21.6-26.0 fps at 4K (RTX 5090; quiet batch 5 runs of 110 to 460 seconds). | 28 Nov 2026 |
+| Playable | Done, below target speed | The game plays at about 16 fps in the diner scene at 3840x2160 (RTX 5090; two quiet batch 5 runs, frame-weighted). An older measure that reads higher gave 21.6-26.0 fps in runs of 110 to 460 seconds. | 28 Nov 2026 |
 | Story progress | First two missions completed | A contributor completed the first two missions in a 45-minute session at about 2 fps (RTX 4070 SUPER; reported, not measured from logs). All cutscenes play in full. On Linux (Proton, RX 9070 XT), a 23-minute run got past the prologue into chapter 1. | 25 Nov 2026 |
-| 30 fps | Not yet | 21.6-26.0 fps, or 38-46 ms a frame, against the 33.3 ms target (RTX 5090, 4K). | 28 Nov 2026 |
+| 30 fps | Not yet | About 16 fps, or about 62 ms a frame, against the 33.3 ms target (RTX 5090, 3840x2160, diner scene). | 28 Nov 2026 |
 | Stable | In progress | With the default settings, batch 5's test runs had no GPU driver reset and no device loss. The 8-9 s stall when entering the world, seen in 5 of 5 runs early in batch 5, did not come back in the 47 launches checked after raw indirect records began to be checked. The game can still crash when Windows runs out of memory commit, and visual faults still vary from run to run (see Known issues). | 28 Nov 2026 |
 
 ## Performance
 
-![At a glance: 21.6-26.0 fps, 24.6 s from launch to the first world frame (was 26.7 s), 0 one-frame dark flashes in the diner (was 12-19 per run), 2.9 GB of GPU buffer memory after 180 s (was 4.5 GB)](docs/images/stats.svg)
+![At a glance: about 16 fps in the diner scene (15.5-17.0, frame-weighted, two runs), 24.6 s from launch to the first world frame (was 26.7 s), 0 one-frame dark flashes in the diner (was 12-19 per run), 2.9 GB of GPU buffer memory after 180 s (was 4.5 GB)](docs/images/stats.svg)
 
 | Measure (RTX 5090, 4K) | Now | Goal |
 |---|---|---|
-| Frame rate, 110 s runs from launch | **21.6-22.4 fps** | 30+ fps |
-| Frame rate, 180 s and 460 s runs | **25.8-26.0 fps** | 30+ fps |
+| Frame rate, diner scene, 20-80 s after the world appears (frame-weighted, two runs) | **15.5-17.0 fps** | 30+ fps |
+| 99th-percentile frame in that minute (median of 5-second windows) | 174-190 ms | |
+| Frame rate, older measure that reads higher (110 s runs; 180 s and 460 s runs) | 21.6-22.4; 25.8-26.0 fps | |
 | CPU time to prepare a frame | 15.7-21.2 ms | under the GPU's time |
 | Refused GPU pipelines | 1 | 0 |
 | Launch to first world frame | 23.1-24.6 s | |
@@ -42,11 +43,11 @@ El1xr runs the Xbox Series version of Grand Theft Auto VI (build 1.0.2.1) on a W
 | One-frame dark flashes in the diner | 0 (was 12-19 per run) | none |
 | GPU buffer memory after 180 s | 2.9 GB (was 4.5 GB) | |
 
-These figures come from batch 5 (finished 28 November 2026), with the switches the launcher turned on at the time; the changes kept later in batch 5 (below) came after them. Each comes from one or two pairs of runs: the 110-second figures from two back-to-back loading pairs, the 180-second figure from the `CARD_BLOCK_REUSE` pair, and the 460-second figure from a CPU test launch. During those runs builds were suspended and the game fast-booted from a fixed checkpoint, but other programs' CPU use was not logged; later runs that log it found other programs using 6-8 cores even then. The frame rate is the median of the 5-second windows over the second half of a run's frames in the world, from the emulator's own frame log. It reads higher than the frame-weighted rate over a fixed scene window that later tests use (24.3 against 18.6 fps in one run), and the scene alone moves it by about 1.5 fps, so treat differences under 2 fps as noise and compare figures only within a pair. Some diagnostic logging was on in every run.
+The first two rows come from the latest quiet base pair of batch 5 (Part AC, runs 04_s0 and 07_s0b), measured the way later tests are: frames over seconds in the minute from 20 to 80 s after the world appears, in the diner scene, at the game's 3840x2160 output (the game renders at 2560x1440 and upscales it itself), with the GPU cost diagnostic off. In those runs a descriptor table profiler and a machine-load log were on, and other programs used 5.6-8.2 cores. The scene alone moves the frame rate by about 1.5 fps, so treat differences under 2 fps as noise. The other figures come from earlier batch 5 runs, with the switches the launcher turned on at the time (the changes kept later in batch 5, below, came after them), each from one or two pairs of runs: the 110-second figures from two back-to-back loading pairs, the 180-second figure from the `CARD_BLOCK_REUSE` pair, and the 460-second figure from a CPU test launch. Their frame rate is the median of 5-second windows over the second half of a run's frames in the world, an older measure that reads higher (24.3 against 18.6 fps in one run). Builds were suspended in every run, but other programs' CPU use was logged only from Part AC on. Some diagnostic logging was on in every run.
 
 ![Where a frame goes: game passes 22.8 ms, El1xr GPU work 7.0 ms, untimed 3.8 ms, GPU idle 6.2 ms, against the 33.3 ms line for 30 fps](docs/images/frame-budget.svg)
 
-The last GPU timing profile, taken before batch 3, put a settled frame at about 40 ms, of which the game's own rendering passes need 22.8 ms. Batch 5 showed that the frame is now limited by the CPU work that prepares and sends it, not by the GPU: with DLSS rendering at two thirds of 4K, the real frame rate stayed at 21.8-22.0 fps, the same as at native 4K (20.1-22.2 fps). Most of batch 5's kept changes therefore cut CPU time per frame.
+The last GPU timing profile, taken before batch 3, put a settled frame at about 40 ms, of which the game's own rendering passes need 22.8 ms. Batch 5 showed that the frame is now limited by the CPU work that prepares and sends it, not by the GPU: with DLSS rendering at two thirds of 4K, the real frame rate stayed at 21.8-22.0 fps, the same as at native 4K (20.1-22.2 fps). Most of batch 5's kept changes therefore cut CPU time per frame. These frame rates use the older measure, which reads higher.
 
 ![Batch 5: with the loading bundle, launch to the first world frame went from 26.2-26.7 s to 23.1-24.6 s; with TABLE_NULL_ONCE, one-frame dark flashes in the diner went from 12-19 per run to 0; with HEAP_WARM, the first world frame took 614-702 ms instead of 781-1048 ms](docs/images/load-times.svg)
 

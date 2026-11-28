@@ -1,6 +1,6 @@
 <div align="center">
 
-![El1xr : Grand Theft Auto VI pour Xbox Series, sur un PC Windows. 21,6-26,0 fps en 4K sur une RTX 5090, 1 pipeline refusé, 24,6 s du lancement au monde, jouable au 28 novembre 2026](../images/hero.svg)
+![El1xr : Grand Theft Auto VI pour Xbox Series, sur un PC Windows. Environ 16 fps dans la scène du diner en 3840x2160 sur une RTX 5090 (pondéré par les images, deux essais), 1 pipeline refusé, 24,6 s du lancement au monde, jouable au 28 novembre 2026](../images/hero.svg)
 
 [English](../../README.md) · **Français** · [Español](README.es.md) · [Deutsch](README.de.md) · [Italiano](README.it.md) · [Português](README.pt-BR.md) · [日本語](README.ja.md) · [中文](README.zh-CN.md) · [Русский](README.ru.md)
 
@@ -11,9 +11,9 @@ El1xr fait tourner la version Xbox Series de Grand Theft Auto VI (build 1.0.2.1)
 ## État
 
 > [!NOTE]
-> **Au 28 novembre 2026, GTA VI (Xbox Series, build 1.0.2.1) démarre, atteint les menus et se joue en monde ouvert sous Windows.** Lors des derniers essais sur machine au repos (lot 5, 4K, RTX 5090), le jeu tourne entre 21,6 et 22,4 fps sur des essais de 110 secondes depuis le lancement, et entre 25,8 et 26,0 fps sur des essais de 180 et 460 secondes. C'est encore en dessous du prochain objectif, un 30 fps stable. Viendront ensuite l'absence d'à-coups et l'absence de défauts visuels.
+> **Au 28 novembre 2026, GTA VI (Xbox Series, build 1.0.2.1) démarre, atteint les menus et se joue en monde ouvert sous Windows.** Lors de la dernière paire d'essais sur machine au repos (lot 5, RTX 5090, sortie 3840x2160), la scène du diner tourne à environ 16 fps : 15,5 et 17,0 fps, pondérés par les images sur la minute qui va de 20 à 80 s après l'apparition du monde. C'est environ la moitié du prochain objectif, 30 fps stables. Viendront ensuite l'absence d'à-coups et de défauts visuels. Les chiffres antérieurs de 21,6-26,0 fps venaient d'une ancienne mesure qui donne plus (voir Performances).
 
-![Étapes : démarrage, menu principal et en jeu au plus tard le 24 novembre 2026 ; jouable le 27 novembre 2026, aujourd'hui à 21,6-26,0 fps ; 30 fps ensuite ; stabilité en cours](../images/milestones.svg)
+![Étapes : démarrage, menu principal et en jeu au 24 novembre 2026 ; jouable le 27 novembre 2026, désormais environ 16 fps dans la scène du diner ; 30 fps ensuite ; stabilité en cours](../images/milestones.svg)
 
 | Étape | État | Éléments de preuve | Date |
 |---|---|---|---|
@@ -21,19 +21,20 @@ El1xr fait tourner la version Xbox Series de Grand Theft Auto VI (build 1.0.2.1)
 | Première image | Fait | L'animation de démarrage et les écrans légaux s'affichent sans scintillement. | au plus tard le 24 nov. 2026 |
 | Menu principal | Fait | L'écran de profil, les réglages du premier lancement, les écrans légaux, l'écran de chargement et le menu pause fonctionnent tous. Les menus tournent à 30 fps (RTX 4070 SUPER). | au plus tard le 24 nov. 2026 |
 | En jeu | Fait | Le jeu atteint le monde ouvert et le personnage se déplace sous le contrôle du joueur. Une session de 13 minutes dans la prison a tourné à environ 4 fps (RTX 4070 SUPER). | au plus tard le 24 nov. 2026 |
-| Jouable | Fait, sous la vitesse visée | Le jeu tourne à 21,6-26,0 fps en 4K (RTX 5090 ; essais du lot 5 de 110 à 460 secondes, sur machine au repos). | 28 nov. 2026 |
+| Jouable | Fait, sous la vitesse visée | Le jeu tourne à environ 16 fps dans la scène du diner en 3840x2160 (RTX 5090 ; deux essais au repos du lot 5, pondérés par les images). Une ancienne mesure qui donne plus indiquait 21,6-26,0 fps sur des essais de 110 à 460 secondes. | 28 nov. 2026 |
 | Progression de l'histoire | Deux premières missions terminées | Un contributeur a terminé les deux premières missions au cours d'une session de 45 minutes, à environ 2 fps (RTX 4070 SUPER ; rapporté, non mesuré dans les journaux). Toutes les cinématiques se jouent en entier. Sous Linux (Proton, RX 9070 XT), un essai de 23 minutes a dépassé le prologue et atteint le chapitre 1. | 25 nov. 2026 |
-| 30 fps | Pas encore | 21,6-26,0 fps, soit 38 à 46 ms par image, pour un objectif de 33,3 ms (RTX 5090, 4K). | 28 nov. 2026 |
+| 30 fps | Pas encore | Environ 16 fps, soit environ 62 ms par image, contre l'objectif de 33,3 ms (RTX 5090, 3840x2160, scène du diner). | 28 nov. 2026 |
 | Stabilité | En cours | Avec les réglages par défaut, les essais du lot 5 n'ont connu ni réinitialisation du pilote GPU ni perte du périphérique. Le blocage de 8 à 9 s à l'entrée dans le monde, observé dans 5 essais sur 5 au début du lot 5, n'est pas revenu dans les 47 lancements examinés depuis que les enregistrements indirects bruts sont vérifiés. Le jeu peut encore planter quand Windows atteint sa limite de mémoire validée (commit), et les défauts visuels varient encore d'un essai à l'autre (voir Problèmes connus). | 28 nov. 2026 |
 
 ## Performances
 
-![En bref : 21,6-26,0 fps, 24,6 s du lancement à la première image du monde (contre 26,7 s), 0 flash sombre d'une image au diner (contre 12 à 19 par essai), 2,9 Go de mémoire de buffers GPU après 180 s (contre 4,5 Go)](../images/stats.svg)
+![En bref : environ 16 fps dans la scène du diner (15,5-17,0, pondérés par les images, deux essais), 24,6 s du lancement à la première image du monde (contre 26,7 s), 0 assombrissement d'une image au diner (contre 12 à 19 par essai), 2,9 Go de mémoire de buffers GPU après 180 s (contre 4,5 Go)](../images/stats.svg)
 
 | Mesure (RTX 5090, 4K) | Aujourd'hui | Objectif |
 |---|---|---|
-| Fréquence d'images, essais de 110 s depuis le lancement | **21,6-22,4 fps** | 30+ fps |
-| Fréquence d'images, essais de 180 s et de 460 s | **25,8-26,0 fps** | 30+ fps |
+| Fréquence d'images, scène du diner, de 20 à 80 s après l'apparition du monde (pondérée par les images, deux essais) | **15,5-17,0 fps** | 30+ fps |
+| Image au 99e centile sur cette minute (médiane des fenêtres de 5 secondes) | 174-190 ms | |
+| Fréquence d'images, ancienne mesure qui donne plus (essais de 110 s ; essais de 180 s et 460 s) | 21,6-22,4 ; 25,8-26,0 fps | |
 | Temps CPU pour préparer une image | 15,7-21,2 ms | inférieur au temps GPU |
 | Pipelines GPU refusés | 1 | 0 |
 | Du lancement à la première image du monde | 23,1-24,6 s | |
@@ -42,11 +43,11 @@ El1xr fait tourner la version Xbox Series de Grand Theft Auto VI (build 1.0.2.1)
 | Flashs sombres d'une image au diner | 0 (contre 12-19 par essai) | aucun |
 | Mémoire de buffers GPU après 180 s | 2,9 Go (contre 4,5 Go) | |
 
-Ces chiffres proviennent du lot 5 (terminé le 28 novembre 2026), avec les switches que le lanceur activait alors ; les changements conservés plus tard au lot 5 (plus bas) sont venus ensuite. Chacun vient d'une ou deux paires d'essais : les chiffres sur 110 secondes de deux paires d'essais de chargement consécutifs, celui sur 180 secondes de la paire `CARD_BLOCK_REUSE`, et celui sur 460 secondes d'un lancement de test CPU. Pendant ces essais, les compilations étaient suspendues et le jeu démarrait rapidement depuis un point de sauvegarde fixe, mais l'usage CPU des autres programmes n'était pas journalisé ; des essais plus récents qui le journalisent ont trouvé d'autres programmes occupant 6 à 8 cœurs malgré tout. La fréquence d'images est la médiane des fenêtres de 5 secondes sur la seconde moitié des images d'un essai passées dans le monde, lue dans le journal d'images de l'émulateur lui-même. Elle donne plus que la fréquence pondérée par les images sur une fenêtre de scène fixe qu'utilisent les tests plus récents (24,3 contre 18,6 fps dans un essai), et la scène seule la fait varier d'environ 1,5 fps : tenez les écarts de moins de 2 fps pour du bruit et ne comparez des chiffres qu'au sein d'une même paire. Une partie de la journalisation de diagnostic était activée dans chaque essai.
+Les deux premières lignes viennent de la dernière paire de base au repos du lot 5 (partie AC, essais 04_s0 et 07_s0b), mesurée comme le sont les tests récents : images divisées par secondes sur la minute qui va de 20 à 80 s après l'apparition du monde, dans la scène du diner, à la sortie 3840x2160 du jeu (le jeu rend en 2560x1440 et fait lui-même l'upscaling), avec le diagnostic de coût GPU désactivé. Dans ces essais, un profileur des tables de descripteurs et un journal de charge de la machine étaient activés, et d'autres programmes occupaient 5,6 à 8,2 cœurs. La scène seule fait varier la fréquence d'images d'environ 1,5 fps : tenez les écarts de moins de 2 fps pour du bruit. Les autres chiffres viennent d'essais antérieurs du lot 5, avec les switches que le lanceur activait alors (les changements conservés plus tard au lot 5, plus bas, sont venus ensuite), chacun d'une ou deux paires d'essais : les chiffres sur 110 secondes de deux paires d'essais de chargement consécutifs, celui sur 180 secondes de la paire `CARD_BLOCK_REUSE`, et celui sur 460 secondes d'un lancement de test CPU. Leur fréquence d'images est la médiane des fenêtres de 5 secondes sur la seconde moitié des images d'un essai passées dans le monde, une ancienne mesure qui donne plus (24,3 contre 18,6 fps dans un essai). Les compilations étaient suspendues dans chaque essai, mais l'usage CPU des autres programmes n'est journalisé que depuis la partie AC. Une partie de la journalisation de diagnostic était activée dans chaque essai.
 
 ![Où passe une image : passes du jeu 22,8 ms, travail GPU d'El1xr 7,0 ms, non mesuré 3,8 ms, GPU inactif 6,2 ms, face à la limite de 33,3 ms pour 30 fps](../images/frame-budget.svg)
 
-Le dernier profil de temps GPU, mesuré avant le lot 3, donnait environ 40 ms pour une image stabilisée, dont 22,8 ms pour les passes de rendu du jeu lui-même. Le lot 5 a montré que l'image est désormais limitée par le travail CPU qui la prépare et l'envoie, et non par le GPU : avec le DLSS rendant aux deux tiers de la 4K, la fréquence d'images réelle est restée à 21,8-22,0 fps, la même qu'en 4K native (20,1-22,2 fps). La plupart des changements conservés au lot 5 réduisent donc le temps CPU par image.
+Le dernier profil de temps GPU, mesuré avant le lot 3, donnait environ 40 ms pour une image stabilisée, dont 22,8 ms pour les passes de rendu du jeu lui-même. Le lot 5 a montré que l'image est désormais limitée par le travail CPU qui la prépare et l'envoie, et non par le GPU : avec le DLSS rendant aux deux tiers de la 4K, la fréquence d'images réelle est restée à 21,8-22,0 fps, la même qu'en 4K native (20,1-22,2 fps). La plupart des changements conservés au lot 5 réduisent donc le temps CPU par image. Ces fréquences d'images utilisent l'ancienne mesure, qui donne plus.
 
 ![Lot 5 : avec le groupe de chargement, du lancement à la première image du monde de 26,2-26,7 s à 23,1-24,6 s ; avec TABLE_NULL_ONCE, flashs sombres d'une image au diner de 12-19 par essai à 0 ; avec HEAP_WARM, première image du monde en 614-702 ms au lieu de 781-1048 ms](../images/load-times.svg)
 
