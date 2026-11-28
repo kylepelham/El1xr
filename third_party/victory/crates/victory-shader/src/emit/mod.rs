@@ -178,6 +178,7 @@ pub use lower::mask_elsewhere::on as mask_elsewhere;
 pub use lower::halves::{HalfViewsOff, half_views_off};
 pub use lower::f16_round::on as f16_round_mode;
 pub use div_zero::on as div_inf_zero;
+pub use lower::{scrub_keep_int, single_wave_lds_sync};
 pub(crate) use lower::isa_fixes;
 
 /// The loop limit without an override: 2^20.

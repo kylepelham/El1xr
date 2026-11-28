@@ -742,6 +742,17 @@ fn pre_pass_of(bytes: &[u8]) -> Option<bool> {
     has(b"CS_RayPrePass_").then(|| has(b"CS_RayPrePass_Alpha"))
 }
 
+/// Whether `VICTORY_PROBE_TRACE=1` is running screen-probe BVH traces as clean
+/// misses (`VICTORY_BVH_NO_HIT=1` without `VICTORY_BVH_BUILDER=1`).
+#[cfg(windows)]
+pub(crate) fn probe_trace_active() -> bool {
+    static ACTIVE: OnceLock<bool> = OnceLock::new();
+    *ACTIVE.get_or_init(|| {
+        let on = |name: &str| std::env::var(name).is_ok_and(|v| v == "1");
+        on("VICTORY_PROBE_TRACE") && on("VICTORY_BVH_NO_HIT") && !on("VICTORY_BVH_BUILDER")
+    })
+}
+
 /// Whether dispatches of `kind` are left out, `alpha_rays` telling whether
 /// the list last ran the alpha ray pre-pass and `on(name)` whether the
 /// switch `name` is `1` ([`skips_rt_skin`]).
