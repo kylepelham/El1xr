@@ -604,3 +604,62 @@ fn a_derived_value_is_built_again_after_a_live_change() {
     set("VICTORY_PRESENT_SYNC", "").unwrap();
     assert_eq!(CAP.get(), (0, false));
 }
+
+#[test]
+fn audited_table_defaults_match_code_defaults() {
+    let expected: &[(&str, &str)] = &[
+        ("VICTORY_AMBIENT_MOST", "4"),
+        ("VICTORY_AMBIENT_SPECULAR_ALPHA", "1"),
+        ("VICTORY_ASK_ONCE", "1"),
+        ("VICTORY_EARLY_TEXTURES_MS", "40"),
+        ("VICTORY_HDR_STANDIN", "26"),
+        ("VICTORY_HEAP_SCAN_EVERY", "1"),
+        ("VICTORY_LIST_POOL_MB", "256"),
+        ("VICTORY_LIST_POOL_MOST", "128"),
+        ("VICTORY_MAP_THREADS", "1"),
+        ("VICTORY_NAN_SCRUB", "1"),
+        ("VICTORY_PORT_CBV_COPY_ORDER", "1"),
+        ("VICTORY_REAPER", "1"),
+        ("VICTORY_RELAY", "2"),
+        ("VICTORY_SCATTER_RUNS", "0"),
+        ("VICTORY_SHOW_AFTER", "1"),
+        ("VICTORY_TEXTURE_HASH_EVERY", "8"),
+        ("VICTORY_TEXTURE_ROOM_PERCENT", "90"),
+        ("VICTORY_TEXTURE_STAGE_MB", "192"),
+        ("VICTORY_UNDER_WRITES_MASKS_LEAST", "4"),
+        ("VICTORY_VIEWS_REMADE_QUIET", "0"),
+        ("VICTORY_WINDOW_KB", "1024"),
+        ("VICTORY_WINDOW_TAILS", "1"),
+    ];
+    for &(name, default) in expected {
+        let entry = info(name).unwrap_or_else(|| panic!("{name} missing from settings table"));
+        assert_eq!(entry.default, default, "{name} default in table.rs");
+    }
+    assert!(matches!(
+        info("VICTORY_UNDER_WRITES_MASKS_LEAST").unwrap().kind,
+        Kind::Int { min: 1, .. }
+    ));
+    assert_eq!(info("VICTORY_VIEWS_REMADE_QUIET").unwrap().kind, Kind::Bool);
+}
+
+#[test]
+fn default_on_var_os_bool_switches_declare_default_one_in_table() {
+    let mut files = Vec::new();
+    rs_files(&victory_root().join("crates"), &mut files);
+    rs_files(&victory_root().join("apps"), &mut files);
+    let mut bad = Vec::new();
+    for file in files {
+        let text = std::fs::read_to_string(&file).unwrap_or_default();
+        let compact: String = text.split_whitespace().collect();
+        for entry in table::TABLE.iter().filter(|i| i.kind == Kind::Bool) {
+            let needle = format!("var_os(\"{}\").is_none_or(|v|v!=\"0\")", entry.name);
+            if compact.contains(&needle) && entry.default != "1" {
+                bad.push((entry.name, entry.default, file.display().to_string()));
+            }
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "default-on Bool switches with non-\"1\" default in table.rs: {bad:?}"
+    );
+}
