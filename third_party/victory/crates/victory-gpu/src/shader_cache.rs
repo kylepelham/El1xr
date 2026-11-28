@@ -147,6 +147,12 @@ fn build(wave_wide: bool, wave_pairs: bool, wave_pairs_vt: bool, strict: bool) -
     if victory_shader::emit::div_inf_zero() {
         h.update(b"VICTORY_DIV_INF_ZERO=1");
     }
+    if victory_shader::emit::f16_fma_once() {
+        h.update(b"VICTORY_F16_FMA_ONCE=1");
+    }
+    if let Some(mode) = victory_shader::emit::fp32_denorm() {
+        h.update(format!("VICTORY_FP32_DENORM={mode}").as_bytes());
+    }
     if let Some(key) = victory_shader::emit::miss_sky_key() {
         h.update(key.as_bytes());
     }
