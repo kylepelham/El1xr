@@ -351,6 +351,41 @@ fn bury(finished: u64) {
     reap(ready);
 }
 
+/// Synchronously drops all retired objects up to the current submission count and any objects
+/// queued for the reaper thread, directly on the calling thread. Caller must have already waited
+/// for in-flight GPU work to finish (used by `crate::inplace_free` before `VirtualFree`).
+pub(crate) fn drain_retired_and_reaper_sync() {
+    let upto = STARTED.load(Ordering::Acquire);
+    let mut ready = Vec::new();
+    for list in &RETIRED {
+        let taken = {
+            let mut retired = list.lock().unwrap_or_else(|e| e.into_inner());
+            if retired.is_empty() {
+                continue;
+            }
+            std::mem::take(&mut *retired)
+        };
+        let (done, keep): (Vec<(u64, Retired)>, Vec<(u64, Retired)>) =
+            taken.into_iter().partition(|(at, _)| *at <= upto);
+        if !keep.is_empty() {
+            list.lock().unwrap_or_else(|e| e.into_inner()).extend(keep);
+        }
+        ready.extend(done.into_iter().map(|(_, object)| object));
+    }
+    {
+        let mut waiting = REAP.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !waiting.is_empty() {
+            ready.extend(std::mem::take(&mut *waiting));
+        }
+    }
+    drop(ready);
+    // A batch the reaper took before us is still being dropped there: wait for it (bounded).
+    let until = std::time::Instant::now() + std::time::Duration::from_millis(50);
+    while REAPING.load(Ordering::Acquire) > 0 && std::time::Instant::now() < until {
+        std::thread::yield_now();
+    }
+}
+
 /// Whether host objects that are let go are dropped by a thread of their
 /// own (`VICTORY_REAPER=0`: off; `alt`: twenty seconds with, twenty without,
 /// in turn, each change said in the log). On by default.
@@ -407,6 +442,9 @@ fn reaper_on() -> bool {
 static REAP: (Mutex<Vec<Retired>>, std::sync::Condvar) =
     (Mutex::new(Vec::new()), std::sync::Condvar::new());
 
+/// Batches [`reaper`] has taken out of [`REAP`] and not finished dropping.
+static REAPING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Objects [`reaper`] dropped since the start, and the microseconds that took.
 static REAPED: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
@@ -449,11 +487,13 @@ fn reaper() {
             while waiting.is_empty() {
                 waiting = REAP.1.wait(waiting).unwrap_or_else(|e| e.into_inner());
             }
+            REAPING.fetch_add(1, Ordering::AcqRel);
             std::mem::take(&mut *waiting)
         };
         let began = std::time::Instant::now();
         let count = objects.len() as u64;
         drop(objects);
+        REAPING.fetch_sub(1, Ordering::AcqRel);
         let us = began.elapsed().as_micros() as u64;
         let before = REAPED[0].fetch_add(count, Ordering::Relaxed);
         let spent = REAPED[1].fetch_add(us, Ordering::Relaxed) + us;
@@ -714,6 +754,7 @@ fn card_clock_line(frames: f64, ms: f64) {
         }
     );
     crate::card_awake::line(frames, ms, idle);
+    crate::overlay_split::set_busy(ms - idle);
 }
 
 /// Of the preparing: title memory copies (microseconds, bytes) and texture
@@ -1044,7 +1085,8 @@ pub(crate) struct HostList {
     /// Incremented on every deferred title write (lock-free mirror of
     /// constant-buffer snapshot invalidations, read on every draw's table check).
     cbv_epoch: std::sync::atomic::AtomicU64,
-    /// Monotonic count of [`HostList::reset`] calls (invalidates per-State CBV slabs).
+    /// A number no other list or reset of this one had: new at each [`HostList::reset`]
+    /// (per-list caches keyed by it see a reset, or another list at the same address).
     reset_gen: std::sync::atomic::AtomicU64,
     /// True only while at least one depth twin in `twins` has `writing = true`,
     /// avoiding a `twins` mutex lock on every draw and dispatch.
@@ -1891,6 +1933,31 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     }
     // Freed outside the lock.
     drop(freed);
+}
+
+/// Drops spare scratch chunks until at most `keep_bytes` remain in [`SPARE`],
+/// returning `(chunks_dropped, bytes_dropped)`.
+pub(crate) fn trim_scratch_spares(keep_bytes: u64) -> (u64, u64) {
+    let mut freed = Vec::new();
+    let mut bytes = 0u64;
+    {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        while spare.bytes > keep_bytes {
+            let Some((chunk, size)) = spare.kept.pop() else {
+                break;
+            };
+            spare.bytes -= size;
+            ALIVE[3].fetch_sub(1, Ordering::Relaxed);
+            ALIVE[4].fetch_sub(size, Ordering::Relaxed);
+            ALIVE[1].fetch_sub(1, Ordering::Relaxed);
+            ALIVE[2].fetch_sub(size, Ordering::Relaxed);
+            bytes += size;
+            freed.push(chunk);
+        }
+    }
+    let n = freed.len() as u64;
+    drop(freed);
+    (n, bytes)
 }
 
 /// [`give_chunks`] for a held list whose submission landed, before its reset
@@ -3782,7 +3849,7 @@ impl Host {
                 indirect_args: Mutex::default(),
                 kept_pipeline: std::sync::atomic::AtomicUsize::new(0),
                 cbv_epoch: std::sync::atomic::AtomicU64::new(0),
-                reset_gen: std::sync::atomic::AtomicU64::new(0),
+                reset_gen: std::sync::atomic::AtomicU64::new(next_reset_gen()),
                 twins_writing: std::sync::atomic::AtomicBool::new(false),
                 card_constants: Default::default(),
                 memory_ready: Default::default(),
@@ -5325,7 +5392,7 @@ impl HostList {
             .readable = false;
         self.kept_pipeline.store(0, Ordering::Relaxed);
         self.cbv_epoch.store(0, Ordering::Relaxed);
-        self.reset_gen.fetch_add(1, Ordering::Relaxed);
+        self.reset_gen.store(next_reset_gen(), Ordering::Relaxed);
         self.twins_writing.store(false, Ordering::Relaxed);
         self.changes.fetch_add(1, Ordering::Relaxed);
         self.card_constants.clear();
@@ -6531,6 +6598,12 @@ impl HostList {
         }).collect()
     }
 
+    /// How many objects the list holds (tests).
+    #[cfg(test)]
+    pub(crate) fn kept_len(&self) -> usize {
+        self.deferred().kept.len()
+    }
+
     /// The shader-visible descriptor heaps the list keeps (tests).
     #[cfg(test)]
     pub(crate) fn kept_shader_heaps(&self) -> Vec<ID3D12DescriptorHeap> {
@@ -7478,6 +7551,12 @@ fn rearm_guard(page: usize) {
 /// Whether constant-buffer scratch snapshots are reused within a command list
 /// until a deferred title write intervenes. On by default;
 /// `VICTORY_CBV_SNAPSHOT_REUSE=0` disables reuse.
+/// A fresh [`HostList::reset_gen`].
+fn next_reset_gen() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 pub(crate) fn reuse_cbv_snapshots_on() -> bool {
     reuse_cbv_snapshots()
 }
@@ -8154,6 +8233,7 @@ impl Meter {
         // Of a frame, ms preparing submissions and ms waiting for the GPU.
         let [cpu, gpu] =
             [0, 1].map(|i| SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+        crate::overlay_split::set_prep(cpu);
         // Process CPU share of the whole machine, GPU busy share of the frame,
         // and the process's working set.
         self.cpu_pct = {
@@ -8403,6 +8483,7 @@ impl Meter {
             }
         }
         crate::draw::bind_split_line(frames);
+        crate::descriptor::host::slot_same::line(frames);
         // Passes over the heap's buffer views for shaders that pick them by index.
         let picked = crate::draw::HEAP_BUFFER_PASSES.swap(0, Ordering::Relaxed) as f64 / frames;
         let picked_ms =
@@ -8691,6 +8772,7 @@ impl Host {
         frame: u64,
         over: Option<(&ID3D12Resource, u32)>,
     ) -> Option<bool> {
+        crate::gpucost_pass::presented();
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         let Some(format) = swap_format(desc.Format) else {
@@ -8709,6 +8791,8 @@ impl Host {
             };
         }
         let p = presenter.as_mut()?;
+        // `VICTORY_PRESENT_BESIDE`: the last Present has returned before the chain is touched.
+        crate::present_beside::wait();
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);

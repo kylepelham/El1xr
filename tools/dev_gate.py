@@ -35,6 +35,10 @@ SHARDED_BINARIES = {"victory_shader": 8, "victory_gpu": 4}
 PYTEST_WORKERS = 4
 MAX_SHARD_ARGS_CHARS = 24_000  # Windows command lines end at 32,767 characters
 STEP_TIMEOUT_S = 900.0
+# A step's timeout counts only the seconds it was not suspended: a `--quiet` game run suspends
+# every worktree test executable for its length (15 min for `bench --longrun`), which used to time
+# out a gate's shards while they stood still.
+STEP_POLL_S = 1.0
 CARGO_RESULT_RE = re.compile(r"test result: (?:ok|FAILED)\.\s*(\d+) passed;\s*(\d+) failed;")
 PYTEST_COUNT_RE = re.compile(r"\b(\d+) (passed|failed|error|errors)\b")
 SUMMARY_WARNING_RE = re.compile(r"^\d+ warnings? emitted")
@@ -204,22 +208,52 @@ def plan(b: Build, victory_dir: Path, repo_root: Path, python: str) -> list[Step
     return steps
 
 
+def suspended(pid: int) -> bool:
+    """Whether `pid` stands suspended (psutil's `stopped`); False without psutil or the process."""
+    try:
+        import psutil
+    except ImportError:
+        return False
+    try:
+        return psutil.Process(pid).status() == psutil.STATUS_STOPPED
+    except (psutil.Error, OSError):
+        return False
+
+
+def wait_running(
+    proc: subprocess.Popen, timeout_s: float, poll_s: float = STEP_POLL_S,
+    is_suspended: Callable[[int], bool] = suspended,
+) -> tuple[str, bool]:
+    """`proc`'s output once it exits, and whether it ran out of `timeout_s` seconds of running
+    (suspended seconds do not count): then it is killed and its output so far returned."""
+    ran = 0.0
+    while True:
+        try:
+            out, _ = proc.communicate(timeout=poll_s)
+            return out or "", False
+        except subprocess.TimeoutExpired:
+            if not is_suspended(proc.pid):
+                ran += poll_s
+            if ran >= timeout_s:
+                proc.kill()
+                out, _ = proc.communicate()
+                return out or "", True
+
+
 def run_step(step: Step) -> Step:
     t0 = time.monotonic()
-    try:
-        proc = subprocess.run(
-            step.cmd, cwd=str(step.cwd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, encoding="utf-8", errors="replace", timeout=STEP_TIMEOUT_S,
-        )
-        step.output, step.ok = proc.stdout or "", proc.returncode == 0
+    proc = subprocess.Popen(
+        step.cmd, cwd=str(step.cwd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, encoding="utf-8", errors="replace",
+    )
+    step.output, timed_out = wait_running(proc, STEP_TIMEOUT_S)
+    if timed_out:
+        step.output += f"\n(timed out after {STEP_TIMEOUT_S:.0f} s of running)\n"
+        step.ok = False
+    else:
+        step.ok = proc.returncode == 0
         if not step.ok:
             step.output += f"\n(exit code {proc.returncode})\n"
-    except subprocess.TimeoutExpired as exc:
-        out = exc.stdout or b""
-        step.output = (out.decode("utf-8", "replace") if isinstance(out, bytes) else out) + (
-            f"\n(timed out after {STEP_TIMEOUT_S:.0f} s)\n"
-        )
-        step.ok = False
     step.secs = time.monotonic() - t0
     step.passed, step.failed = count_results(step.kind, step.output)
     if step.kind == "cargo" and not step.ok and step.failed == 0:
@@ -274,17 +308,20 @@ def gate(
     victory_dir: Path, repo_root: Path, coord_dir: Path, log_path: Path, crate: str | None,
     build_slot: Callable[[], ContextManager[object]] = contextlib.nullcontext,
     wait_room: Callable[[], object] = lambda: None,
+    card_guard: Callable[[], ContextManager[object]] = contextlib.nullcontext,
 ) -> tuple[bool, Build, dict[str, str]]:
     """Builds inside `build_slot()`, then outside it runs every check at once and logs them;
     whether all passed, the build, and the DEV line's fields. `wait_room()` runs before the checks
-    (they hold tens of GB of commit: `dev.py` waits there while a game run is short of it)."""
+    (they hold tens of GB of commit: `dev.py` waits there while a game run is short of it); the
+    checks run inside `card_guard()` (they make devices on the card: `dev_throttle.card_tests`)."""
     t0 = time.monotonic()
     with build_slot():
         b = build(victory_dir / "Cargo.toml", crate)
     steps: list[Step] = []
     if b.ok:
         wait_room()
-        steps = run_all(plan(b, victory_dir, repo_root, python_for_tests(repo_root, coord_dir)))
+        with card_guard():
+            steps = run_all(plan(b, victory_dir, repo_root, python_for_tests(repo_root, coord_dir)))
     write_log(log_path, b, steps)
     ok = b.ok and all(s.ok for s in steps)
     return ok, b, summary(b, steps, time.monotonic() - t0)

@@ -695,6 +695,93 @@ mod tests {
         assert!(d.model.pending_restart().is_empty());
     }
 
+    /// The player view (`VICTORY_MENU_PLAYER=1`): each tab at 1080p, 1440p and 4K, Display with
+    /// DLSS on and a change waiting for the restart, the Advanced entry page and the full menu it
+    /// opens. With `VICTORY_MENU_PNG_DIR` set, PNGs there (`player_*`).
+    #[test]
+    fn player_view_renders_every_tab_at_1080_1440_and_4k() {
+        struct Clear(&'static [&'static str]);
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                for &n in self.0 {
+                    let _ = victory_core::settings::set(n, "");
+                }
+            }
+        }
+        let _lock = super::super::model::registry_lock();
+        hook_display();
+        let _clear = Clear(&["VICTORY_MENU_PLAYER", "VICTORY_UPSCALE", "VICTORY_UPSCALE_QUALITY", "VICTORY_RAY_TRACING"]);
+        victory_core::settings::set("VICTORY_MENU_PLAYER", "1").unwrap();
+        let mut d = Driver::new(Box::new(Registry::default()));
+        d.tick(0, &[Key::Hotkey], 0, 0);
+        d.tick(30, &[], 0, 0);
+        assert!(d.menu.open && d.menu.player_view());
+        let sizes = [(1920, 1080, "1080"), (2560, 1440, "1440"), (3840, 2160, "4k")];
+        let mut first = None;
+        for (i, title) in ["display", "graphics", "performance", "advanced"].iter().enumerate() {
+            d.menu.tab = Tab::Player(i as u8);
+            d.menu.selected = super::super::player::first_selectable(&d.menu.player_rows(&*d.model));
+            for (w, h, tag) in sizes {
+                let bm = save(&format!("player_{}_{title}_{tag}.png", i + 1), &mut d, w, h);
+                let mid = (bm.h / 2 * bm.w + bm.w / 2) * 4 + 3;
+                assert!(bm.px[mid] > 240, "the panel is opaque");
+                assert_eq!(bm.px[3], 0, "the corner is clear");
+                if tag == "1080" {
+                    assert_eq!(*first.get_or_insert((bm.w, bm.h)), (bm.w, bm.h), "every tab the same size");
+                }
+            }
+        }
+        // Display with DLSS on (Quality and Sharpness show) and ray tracing waiting for a restart.
+        victory_core::settings::set("VICTORY_UPSCALE", "dlss").unwrap();
+        victory_core::settings::set("VICTORY_UPSCALE_QUALITY", "quality").unwrap();
+        victory_core::settings::set("VICTORY_RAY_TRACING", "on").unwrap();
+        d.menu.tab = Tab::Player(0);
+        d.menu.selected = 2;
+        for (w, h, tag) in sizes {
+            save(&format!("player_1_display_dlss_{tag}.png"), &mut d, w, h);
+        }
+        // The Advanced entry opens the full menu.
+        d.menu.tab = Tab::Player(super::super::player::ADVANCED);
+        d.menu.selected = 1;
+        d.tick(60, &[Key::Enter], 0, 0);
+        d.tick(90, &[], 0, 0);
+        assert!(d.menu.advanced);
+        save("player_5_advanced_opened_1080.png", &mut d, 1920, 1080);
+    }
+
+    /// Live resolution (`VICTORY_LIVE_RESOLUTION=1` armed, started at 2560x1440): Display after
+    /// a quality change, no restart line, the readout of what renders now. PNGs `player_6_*`.
+    #[test]
+    fn player_view_with_live_resolution_after_a_quality_change() {
+        struct Clear(&'static [&'static str]);
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                for &n in self.0 {
+                    let _ = victory_core::settings::set(n, "");
+                }
+            }
+        }
+        let _lock = super::super::model::registry_lock();
+        hook_display();
+        let _clear = Clear(&["VICTORY_MENU_PLAYER", "VICTORY_UPSCALE", "VICTORY_UPSCALE_QUALITY", "VICTORY_RESOLUTION"]);
+        victory_core::settings::set("VICTORY_MENU_PLAYER", "1").unwrap();
+        victory_core::settings::set("VICTORY_RESOLUTION", "3840x2160").unwrap();
+        victory_core::settings::set("VICTORY_UPSCALE", "dlss").unwrap();
+        let mut d = Driver::new(Box::new(super::super::player::LiveModel(Registry::default())));
+        d.tick(0, &[Key::Hotkey], 0, 0);
+        d.tick(30, &[], 0, 0);
+        assert!(d.menu.open && d.menu.player_view());
+        d.menu.selected = 2;
+        assert_eq!(d.menu.player_rows(&*d.model)[2], super::super::player::Item::Quality);
+        d.tick(60, &[Key::Right], 0, 0);
+        d.tick(90, &[], 0, 0);
+        assert_eq!(d.model.get("VICTORY_UPSCALE_QUALITY").as_deref(), Some("balanced"));
+        assert!(super::super::player::waiting(&*d.model).is_empty(), "nothing waits for a restart");
+        for (w, h, tag) in [(1920, 1080, "1080"), (2560, 1440, "1440"), (3840, 2160, "4k")] {
+            save(&format!("player_6_display_live_{tag}.png"), &mut d, w, h);
+        }
+    }
+
     /// Renders the filter bar (search, Changed only, Reset all confirm) and Display RT Native
     /// row at 1080p and 1440p and checks pixels land inside their bounds.
     #[test]

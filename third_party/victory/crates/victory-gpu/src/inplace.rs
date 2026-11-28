@@ -261,6 +261,8 @@ pub(crate) fn gone(window: bool, bytes: u64) {
 /// slot that hold it do). Called for memory the runtime maps anew; for
 /// the runtime to call before the title's own `VirtualFree` once it takes
 /// that call over.
+pub use crate::inplace_free::{before_virtual_free, free_hook_on, free_with_eviction, note_err87};
+
 pub fn title_memory_freeing(at: usize, len: usize) {
     // Renderer port 1's regions there: no longer what the title shows.
     crate::port::forget(at, len);
@@ -292,16 +294,17 @@ fn say() {
         s[6],
         s[7]
     );
-    if windows_on() {
+    if windows_on() || free_hook_on() {
         let w: Vec<u64> = WINDOWS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
         tracing::info!(
             "title memory in place (VICTORY_INPLACE_WINDOWS=1, asks of {} KiB and more): {} windows placed so far, {} small or unsized asks left to their copies; \
-             {} ranges shaders wrote in place told written ({} MB)",
+             {} ranges shaders wrote in place told written ({} MB); {}",
             windows_min() >> 10,
             w[0],
             w[1],
             w[2],
-            w[3] >> 20
+            w[3] >> 20,
+            crate::inplace_free::summary()
         );
     }
 }
@@ -399,6 +402,7 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
 /// The runtime mapped `[at, at + len)` as a view of `section` from
 /// `offset` on. Call after [`crate::title_memory_remapped`] of the range.
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
+    let mut clock = crate::watch::remap_split::start(true);
     {
         let mut v = views();
         v.views.insert(at, (len, section, offset));
@@ -417,6 +421,7 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     // another view must look at them again, and the pages are noted written
     // there (`crate::watch`).
     crate::watch::views_mapped(section, offset, len);
+    crate::watch::remap_split::lap(crate::watch::remap_split::Part::ViewTold, &mut clock);
 }
 
 /// What `[at, at + len)` showed is gone ([`crate::title_memory_remapped`]):
@@ -571,6 +576,13 @@ pub(crate) fn aliases_for_blocks(runs: &[(usize, usize)]) -> Vec<usize> {
 /// (Neptune) Views of our own of the title's sections, whole and writable, by the section's
 /// handle: the address (0: it could not be mapped) and the section's bytes.
 static ALIASES: Mutex<BTreeMap<usize, (usize, u64)>> = Mutex::new(BTreeMap::new());
+
+/// For `commit_rest`: count and total bytes of whole-section mapped views kept in [`ALIASES`].
+pub(crate) fn aliases_stats() -> (usize, u64) {
+    let aliases = ALIASES.lock().unwrap_or_else(|e| e.into_inner());
+    let bytes: u64 = aliases.values().map(|&(_, len)| len).sum();
+    (aliases.len(), bytes)
+}
 
 /// (Neptune) Where the bytes of title view memory `[at, at + len)` are in a view of our own of
 /// the same section: the same physical pages at an address the guards know nothing of.

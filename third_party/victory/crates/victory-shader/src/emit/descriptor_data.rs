@@ -207,6 +207,56 @@ impl<'a> Lower<'a> {
             }
         };
         let src = Source::Loaded { load: site, first };
+        // (`VICTORY_HEAP_TABLE_BUFFERS=1`) Don't pull a table raw/structured buffer SRV onto a
+        // host descriptor handle just for `descriptor_data`: if dword 2 (record count) is never
+        // read as data, skip `getDimensions`; if it is read as data, compute it from
+        // `SLOT_BUFFER_RANGES`.
+        if image.is_none()
+            && !uav
+            && !sized
+            && (super::buffer_address::table_buffers() || super::typed_address::on_typed())
+            && used.is_some_and(|u| u.root == super::RootType::Table && u.kind == ResourceType::Srv)
+        {
+            let mut words: Vec<(u32, V)> = Vec::new();
+            let d2_used = inst
+                .write(Reg::S(code + first + 2))
+                .is_some_and(|v| self.value_read_as_data(v));
+            let ok = if d2_used {
+                if let Some(n) = self.table_buffer_record_count(&src, used, props)? {
+                    words.push((2, n));
+                    true
+                } else {
+                    false
+                }
+            } else {
+                true
+            };
+            if ok {
+                let computed = (0..2u8).any(|k| {
+                    inst.write(Reg::S(code + first + k))
+                        .is_some_and(|v| self.computed_with(v, 6))
+                });
+                if first == 0
+                    && computed
+                    && let Some((lo, hi)) = self.view_address(site)
+                {
+                    words.extend([(0, lo), (1, hi)]);
+                }
+                for k in 0..count {
+                    let rel = k.wrapping_sub(u32::from(first));
+                    match words.iter().find(|w| w.0 == rel) {
+                        Some(&(_, x)) => self.write(inst, Reg::S(code + k as u8), x, None),
+                        None => {
+                            if let Some(v) = inst.write(Reg::S(code + k as u8)) {
+                                self.vals.insert(v, Val::Missing(OTHER));
+                                self.stale.insert(v);
+                            }
+                        }
+                    }
+                }
+                return Ok(());
+            }
+        }
         let h = self.handle(site, &src, false, props)?;
         let c = self.cur;
         let i32t = self.s.t.i32;

@@ -28,6 +28,8 @@ mod levels_wait;
 mod list_views;
 mod next_start_fix;
 pub(crate) mod mirror_known;
+/// (feedcard, #88) `VICTORY_HEAP_SLOT_SAME`: heap-buffers pass slots found as they were.
+pub(crate) mod slot_same;
 pub(crate) mod live_watch;
 pub(crate) mod queue_marks;
 mod recheck_tail;
@@ -44,7 +46,11 @@ mod view_addresses;
 pub(crate) mod buffer_ranges;
 pub(crate) mod view_cache;
 pub(crate) mod fast_alloc;
+pub(crate) mod keep_per_list;
+pub(crate) mod miss_diag;
 pub(crate) mod view_memo;
+#[cfg(all(test, windows))]
+mod alias_cast_tests;
 pub(crate) use list_views::on as list_views;
 
 /// [`HostHeap::slot_flags`]: title slot `index` is in the queue of
@@ -2925,6 +2931,63 @@ impl HostHeap {
             .collect()
     }
 
+    /// (El1xr) Synchronously clears every slot (title or dynamic) currently holding one of the
+    /// D3D12 resources in `raws`, dropping the old `ID3D12Resource`s directly (without `retire`).
+    /// Caller must have waited for GPU idle first (used by `crate::inplace_free`).
+    pub(crate) fn evict_resources_sync(
+        &self,
+        raws: &std::collections::HashSet<usize>,
+    ) -> u64 {
+        let mut matches = Vec::new();
+        for (i, slot) in self.kept.iter().enumerate() {
+            let hit = {
+                let r = slot.lock().unwrap_or_else(|e| e.into_inner());
+                r.as_ref()
+                    .is_some_and(|res| raws.contains(&(windows::core::Interface::as_raw(res) as usize)))
+            };
+            if hit {
+                matches.push(i as u32);
+            }
+        }
+        if matches.is_empty() {
+            return 0;
+        }
+        let mut dropped = Vec::with_capacity(matches.len());
+        {
+            // Lock order: `made` before `kept`, matching `mirror`.
+            let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+            for index in matches {
+                if let Some(slot) = self.kept.get(index as usize) {
+                    let old = {
+                        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard.as_ref().is_some_and(|res| {
+                            raws.contains(&(windows::core::Interface::as_raw(res) as usize))
+                        }) {
+                            guard.take()
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(old) = old {
+                        if let Some(m) = made.get_mut(index as usize) {
+                            *m = 0;
+                        }
+                        if let Some(m) = self.made_too.get(index as usize) {
+                            m.store(0, std::sync::atomic::Ordering::Release);
+                        }
+                        if !self.sampler {
+                            null_buffer_view(self.cpu(index));
+                        }
+                        dropped.push(old);
+                    }
+                }
+            }
+        }
+        let n = dropped.len() as u64;
+        drop(dropped);
+        n
+    }
+
     /// (El1xr) [`HostHeap::slots_showing`] for `crate::resource::idle_sweep`: every slot
     /// showing one of the host textures `raws`, as (index, raw, its kind).
     pub(crate) fn slots_by_class(
@@ -3610,6 +3673,12 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
+        if index >= self.count
+            && let Some(r) = &resource
+            && keep_per_list::hold(r)
+        {
+            return;
+        }
         if let Some(slot) = self.kept.get(index as usize) {
             let old = {
                 let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -3635,6 +3704,9 @@ impl HostHeap {
     /// Slot `index` now views `resource`, avoiding a COM clone and retire when
     /// the slot already holds the exact same resource pointer.
     pub(crate) fn keep_ref(&self, index: u32, resource: &ID3D12Resource) {
+        if index >= self.count && keep_per_list::hold(resource) {
+            return;
+        }
         if let Some(slot) = self.kept.get(index as usize) {
             let old = {
                 let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -4605,6 +4677,12 @@ fn view_extent() -> bool {
 /// buffer object. The slot then showed a copy nothing brought up to date,
 /// and what shaders wrote through it was looked for in the other copy.
 pub(crate) fn buffer_copy(view: &View) -> Option<BufferCopy> {
+    buffer_copy_own(view).map(|(copy, _)| copy)
+}
+
+/// [`buffer_copy`], and whether the copy is one of the view's own bytes
+/// (`own_bytes`, looked up by `crate::shadow::exact`).
+pub(crate) fn buffer_copy_own(view: &View) -> Option<(BufferCopy, bool)> {
     let (address, len) = buffer_range(view)?;
     if len == 0 {
         return None;
@@ -4629,14 +4707,14 @@ pub(crate) fn buffer_copy(view: &View) -> Option<BufferCopy> {
             )
             && let Some(own) = crate::shadow::exact(start, bytes)
         {
-            return Some((own, start, bytes));
+            return Some(((own, start, bytes), true));
         }
         // (The console is lax: a view may begin past its buffer's end.)
         if view_extent() && address >= base && address - base < width.max(1) {
-            return Some((whole, address, len));
+            return Some(((whole, address, len), false));
         }
     }
-    crate::shadow::find(address, len).map(|shadow| (shadow, address, len))
+    crate::shadow::find(address, len).map(|shadow| ((shadow, address, len), false))
 }
 
 /// [`buffer_range`] of an unordered access view of memory at `base`.
@@ -5395,6 +5473,10 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
         }
         return true;
     }
+    // (`VICTORY_ALIAS_CAST`) A castable target read as R9G9B9E5_SHAREDEXP.
+    if !unordered && crate::texture::alias_cast::casts(texture, own, view) {
+        return true;
+    }
     if family(view) != family(own) {
         once!(view, own, "view format of another family");
         format_cast::note(view, own, unordered, format_cast::Outcome::OtherFamily);
@@ -5440,6 +5522,20 @@ fn whole_typeless(
         Format: DXGI_FORMAT(format_cast::readable(own, unordered) as i32),
         ..d
     })
+}
+
+/// (`VICTORY_ALIAS_CAST`) For a view without a description of title texture
+/// `resource`, whose host copy `texture` is a castable target of another
+/// format: all of it in the title's format (R9G9B9E5_SHAREDEXP).
+fn whole_cast(resource: crate::object::This, texture: &ID3D12Resource) -> Option<D3D12_SHADER_RESOURCE_VIEW_DESC> {
+    if !crate::texture::alias_cast::on() {
+        return None;
+    }
+    let title = crate::resource::view_format(resource)?;
+    // SAFETY: a live resource.
+    let d = unsafe { texture.GetDesc() };
+    crate::texture::alias_cast::casts(texture, d.Format.0 as u32, title)
+        .then(|| format_cast::whole_srv(&d, title))
 }
 
 /// The title's unordered access view of a depth texture, as a view of the
@@ -5628,10 +5724,14 @@ pub(crate) fn make(
                         }
                     }
                 }
-                let mut desc = desc.as_ref().map(srv_desc).or_else(|| {
-                    let d = whole_typeless(resource, texture, false)?;
-                    Some(format_cast::whole_srv(&d, d.Format.0 as u32))
-                });
+                let mut desc = desc
+                    .as_ref()
+                    .map(srv_desc)
+                    .or_else(|| {
+                        let d = whole_typeless(resource, texture, false)?;
+                        Some(format_cast::whole_srv(&d, d.Format.0 as u32))
+                    })
+                    .or_else(|| whole_cast(resource, texture));
                 if let Some(d) = &mut desc {
                     super::typeless_views::fill_inherited_srv(resource, texture, d);
                 }
@@ -8143,5 +8243,38 @@ mod dynamic_bits_tests {
         assert_eq!(d.Format, DXGI_FORMAT_R32_UINT);
         // SAFETY: plain device query.
         assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    }
+
+    #[test]
+    fn evict_resources_sync_clears_slot_and_drops_com_ref_synchronously() {
+        use super::*;
+        let Some(host) = host() else {
+            return;
+        };
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return;
+        };
+        let Some((buffer, _)) = host.upload_buffer(4096) else {
+            return;
+        };
+        let base_refs = crate::host::references(&buffer);
+        {
+            let mut made = heap.made.lock().unwrap();
+            made[2] = 0x1234_5678;
+            heap.made_too[2].store(0x1234_5678, std::sync::atomic::Ordering::Release);
+            *heap.kept[2].lock().unwrap() = Some(buffer.clone());
+        }
+        assert!(crate::host::references(&buffer) > base_refs);
+        let mut raws = std::collections::HashSet::new();
+        raws.insert(windows::core::Interface::as_raw(&buffer) as usize);
+        assert_eq!(heap.evict_resources_sync(&raws), 1);
+        assert!(heap.kept[2].lock().unwrap().is_none());
+        assert_eq!(heap.made.lock().unwrap()[2], 0);
+        assert_eq!(heap.made_too[2].load(std::sync::atomic::Ordering::Acquire), 0);
+        assert_eq!(
+            crate::host::references(&buffer),
+            base_refs,
+            "evict_resources_sync must drop the slot's COM ref synchronously"
+        );
     }
 }

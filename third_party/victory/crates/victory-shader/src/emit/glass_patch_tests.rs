@@ -315,6 +315,8 @@ fn the_native_arm_picks_its_top_level_per_lane_on_the_card() {
         root_uavs: out.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
         half_views: out.half_views,
+        table_address_srvs: out.table_address_srvs,
+        table_address_places: out.table_address_places,
     };
     assert!(shader.root_cbvs.is_empty() && shader.root_uavs.is_empty());
     assert_eq!(shader.root_srvs.iter().copied().collect::<std::collections::BTreeSet<_>>(), [SLOT_TLAS_NEAR, SLOT_TLAS].into());

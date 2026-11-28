@@ -29,6 +29,14 @@ pub mod console;
 #[cfg(windows)]
 mod commitline;
 #[cfg(windows)]
+mod commit_rest;
+#[cfg(windows)]
+mod idle_rings;
+#[cfg(windows)]
+mod heap_trim;
+#[cfg(windows)]
+mod inplace_free;
+#[cfg(windows)]
 mod poolslack;
 #[cfg(windows)]
 mod staging_hold;
@@ -38,6 +46,7 @@ mod idle_evict;
 mod copystat;
 #[cfg(windows)]
 mod gpucost;
+mod gpucost_pass;
 mod gpucost_slow;
 #[cfg(feature = "mimalloc")]
 pub mod heap;
@@ -83,9 +92,12 @@ mod bake_spread;
 #[cfg(windows)]
 mod bake_world_own;
 #[cfg(windows)]
+mod boot_cpu;
+#[cfg(windows)]
 mod bind_hash;
 #[cfg(windows)]
 mod root_memo;
+mod brlock;
 #[cfg(windows)]
 mod table_cbv_fast;
 mod table_prof;
@@ -124,8 +136,10 @@ pub mod fence;
 #[cfg(windows)]
 mod flight_settle;
 pub mod frame;
+mod frame_times;
 pub mod frametime;
 pub mod hitch;
+mod hitch_bind;
 pub mod host_facts;
 #[cfg(windows)]
 pub mod card_awake;
@@ -155,6 +169,8 @@ mod menu_shot;
 pub mod modmenu;
 #[cfg(windows)]
 mod overlay;
+#[cfg(windows)]
+mod overlay_split;
 #[cfg(windows)]
 mod pacing;
 #[cfg(windows)]
@@ -292,6 +308,10 @@ mod skin_fill;
 #[cfg(windows)]
 mod ramline;
 #[cfg(windows)]
+mod present_beside;
+#[cfg(windows)]
+mod working_set_floor;
+#[cfg(windows)]
 mod shadow;
 #[cfg(windows)]
 mod copy_profile;
@@ -363,18 +383,21 @@ mod watch;
 mod wc_skip;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod default_back;
+#[cfg(windows)]
+mod machine_load;
 
 #[cfg(windows)]
 pub use defrag::log_defrag_counters;
 #[cfg(windows)]
 pub use host::on_failure;
 #[cfg(windows)]
-pub use inplace::{title_memory_freeing, title_memory_section, title_memory_view};
+pub use inplace::{before_virtual_free, free_hook_on, free_with_eviction, note_err87, title_memory_freeing, title_memory_section, title_memory_view};
 #[cfg(windows)]
 pub use wc_skip::title_memory_reserved;
 #[cfg(windows)]
 pub use shadow::LazyAccessHold;
 #[cfg(windows)]
+pub use watch::remap_split::line as remap_split_line;
 pub use watch::{
     Remapping, notify_view_writes, title_memory_reading, title_memory_reading_range, title_memory_remapped,
     title_pages_committed,

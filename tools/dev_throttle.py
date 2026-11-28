@@ -13,8 +13,13 @@
   (the game peaks at 33-35 GB of private commit; a suspended build keeps all of its own): waits for
   running builds while holding the build slots that free up, then preempts (kills) the build trees
   holding the most and leaves a marker for the writer's dev.py, which waits for the run and retries.
+- `card_tests` / `clear_card_tests`: test runs (they make D3D12 devices on the card: WARP and the
+  hardware adapter) never share the card with a game run. A test run leaves a marker, then waits,
+  with no time limit, while anyone else holds the gpu lock; whoever takes the gpu lock kills the
+  test trees of live markers (`preempt`), whose dev.py retries once the run ends.
 - `wait_for_game_room`: builds, tests and gates wait while a game run holds the gpu lock and free
-  commit is under `WRITER_COMMIT_GB`.
+  commit is under `WRITER_COMMIT_GB` or free physical RAM under `writer_phys_gb()` (a trimmed game
+  crawls: run b5aa 03_ff).
 """
 
 from __future__ import annotations
@@ -709,9 +714,43 @@ def game_commit_gb() -> float:
         return GAME_COMMIT_GB
 
 
+WRITER_PHYS_GB = 16.0
+GAME_PHYS_GB = 12.0
+
+
+def _env_gb(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, default))
+    except ValueError:
+        return default
+
+
+def writer_phys_gb() -> float:
+    """The free physical RAM a new build, test or gate needs to start while a game run holds the gpu
+    lock (`ANYXBOXX_WRITER_PHYS_GB`, default WRITER_PHYS_GB; 0 turns the check off)."""
+    return _env_gb("ANYXBOXX_WRITER_PHYS_GB", WRITER_PHYS_GB)
+
+
+def game_phys_gb() -> float:
+    """The free physical RAM a game launch needs (`ANYXBOXX_GAME_PHYS_GB`, default GAME_PHYS_GB;
+    0 forces a launch anyway)."""
+    return _env_gb("ANYXBOXX_GAME_PHYS_GB", GAME_PHYS_GB)
+
+
 def commit_free_gb() -> float | None:
     """The commit the machine can still hand out (commit limit minus commit charge), in GiB; None
     off Windows. Suspending a process gives none back: only its exit does."""
+    status = _memory_status()
+    return None if status is None else status.ullAvailPageFile / GIB
+
+
+def phys_free_gb() -> float | None:
+    """Free physical RAM (available: free plus standby), in GiB; None off Windows."""
+    status = _memory_status()
+    return None if status is None else status.ullAvailPhys / GIB
+
+
+def _memory_status():
     if os.name != "nt":
         return None
     import ctypes
@@ -729,7 +768,7 @@ def commit_free_gb() -> float | None:
     status.dwLength = ctypes.sizeof(status)
     if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
         return None
-    return status.ullAvailPageFile / GIB
+    return status
 
 
 def held_by_other(path: Path) -> bool:
@@ -747,32 +786,144 @@ def held_by_other(path: Path) -> bool:
         os.close(fd)
 
 
+def room_short(
+    gpu_lock: Path, need_gb: float = WRITER_COMMIT_GB,
+    free_fn: Callable[[], float | None] | None = None, phys_fn: Callable[[], float | None] | None = None,
+) -> str | None:
+    """Why a new build, test or gate may not start now (a game run holds `gpu_lock` and free commit
+    is under `need_gb` or free physical RAM under `writer_phys_gb()`), or None."""
+    free = (free_fn or commit_free_gb)()
+    phys = (phys_fn or phys_free_gb)()
+    need_phys = writer_phys_gb()
+    short = []
+    if free is not None and free < need_gb:
+        short.append(f"commit free is {free:.1f} GB (need {need_gb:g} GB to start)")
+    if phys is not None and phys < need_phys:
+        short.append(f"RAM free is {phys:.1f} GB (need {need_phys:g} GB to start)")
+    if not short or not held_by_other(gpu_lock):
+        return None
+    return " and ".join(short)
+
+
 def wait_for_game_room(
     gpu_lock: Path, name: str, need_gb: float = WRITER_COMMIT_GB,
     free_fn: Callable[[], float | None] | None = None, poll_s: float | None = None,
     sleep: Callable[[float], None] = time.sleep, out: Callable[[str], None] = print,
+    phys_fn: Callable[[], float | None] | None = None,
 ) -> float:
     """Builds, tests and gates: waits while a game run holds `gpu_lock` and free commit is under
-    `need_gb` (two programs over the commit limit kill the game with 0x8007000E). Returns the
-    seconds waited."""
-    free_fn = free_fn or commit_free_gb
+    `need_gb` (two programs over the commit limit kill the game with 0x8007000E) or free physical
+    RAM under `writer_phys_gb()` (the game is trimmed and crawls). Ends when the run lets the lock
+    go, as before. Returns the seconds waited."""
     poll_s = COMMIT_POLL_S if poll_s is None else poll_s
     t0 = time.monotonic()
     said = None
     while True:
-        free = free_fn()
-        if free is None or free >= need_gb or not held_by_other(gpu_lock):
+        why = room_short(gpu_lock, need_gb, free_fn, phys_fn)
+        if why is None:
             break
         now = time.monotonic()
         if said is None or now - said >= 60:
-            out(f"DEV {name}: waiting: a game run holds the gpu lock and commit free is {free:.1f} GB "
-                f"(need {need_gb:g} GB to start)")
+            out(f"DEV {name}: waiting: a game run holds the gpu lock and {why}")
             said = now
         sleep(poll_s)
     waited = time.monotonic() - t0
     if said is not None:
         out(f"DEV {name}: going on after waiting {waited:.0f}s for the game run")
     return waited
+
+
+CARD_TESTS_DIR = "card_tests"
+
+
+def card_marker(locks_dir: Path, pid: int) -> Path:
+    return locks_dir / CARD_TESTS_DIR / str(pid)
+
+
+@contextlib.contextmanager
+def card_tests(
+    locks_dir: Path, gpu_lock: Path, name: str, poll_s: float | None = None,
+    sleep: Callable[[float], None] = time.sleep, out: Callable[[str], None] = print,
+    pid: int | None = None,
+) -> Iterator[float]:
+    """Test runs (they make devices on the card): leaves this process's marker, then checks the
+    gpu lock; while someone else holds it, takes the marker away and waits (no time limit), so no
+    test device meets a game run. The marker is written before the check, and a game run looks for
+    markers after taking the lock (`clear_card_tests`): one of the two always sees the other.
+    Yields the seconds waited; the marker goes when the tests end."""
+    poll_s = COMMIT_POLL_S if poll_s is None else poll_s
+    marker = card_marker(locks_dir, os.getpid() if pid is None else pid)
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    t0 = time.monotonic()
+    said = None
+    while True:
+        marker.write_text(name + "\n", encoding="utf-8")
+        if not held_by_other(gpu_lock):
+            break
+        with contextlib.suppress(OSError):
+            marker.unlink()
+        now = time.monotonic()
+        if said is None or now - said >= 60:
+            out(f"DEV {name}: waiting for the gpu lock: a game run holds the card and tests make devices "
+                f"on it ({now - t0:.0f}s)")
+            said = now
+        sleep(poll_s)
+    waited = time.monotonic() - t0
+    if said is not None:
+        out(f"DEV {name}: the gpu lock is free after {waited:.0f}s; tests start")
+    try:
+        yield waited
+    finally:
+        with contextlib.suppress(OSError):
+            marker.unlink()
+
+
+def clear_card_tests(
+    locks_dir: Path, what: str, psutil_module=None, out: Callable[[str], None] = print,
+    wait_s: float = 15.0,
+) -> int:
+    """Inside the gpu lock, before the card is used: kills the tests of every live card-test marker
+    (`card_tests`; its dev.py lives on and retries after the run, `preempt`), waits up to `wait_s`
+    for them to exit, and drops stale markers. Returns how many test trees were stopped."""
+    folder = locks_dir / CARD_TESTS_DIR
+    try:
+        markers = sorted(folder.iterdir())
+    except OSError:
+        return 0
+    psutil = psutil_module
+    if psutil is None:
+        try:
+            import psutil
+        except ImportError:
+            psutil = None
+    me = os.getpid() if psutil is None else psutil.Process().pid
+    stopped = 0
+    for marker in markers:
+        try:
+            pid = int(marker.name)
+        except ValueError:
+            continue
+        if pid == me:
+            continue
+        if psutil is None or not psutil.pid_exists(pid):
+            with contextlib.suppress(OSError):
+                marker.unlink()
+            continue
+        try:
+            owner = psutil.Process(pid)
+            procs = owner.children(recursive=True)
+            label = " ".join(owner.cmdline()[1:])[:120]
+        except Exception:
+            continue
+        out(f"DEV {what}: stopping the tests of pid {pid} ({label or marker.read_text(errors='replace').strip()}): "
+            f"they make devices on the card; its dev.py retries after the run")
+        preempt(Tree(pid, pid, procs, label=f"card tests: {label}"), locks_dir, what)
+        with contextlib.suppress(Exception):
+            psutil.wait_procs(procs, timeout=wait_s)
+        with contextlib.suppress(OSError):
+            marker.unlink()
+        stopped += 1
+    return stopped
 
 
 def preempt_marker(locks_dir: Path, pid: int) -> Path:

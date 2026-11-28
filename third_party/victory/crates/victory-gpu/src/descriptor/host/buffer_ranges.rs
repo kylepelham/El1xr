@@ -121,9 +121,67 @@ fn view_parts(view: Option<&View>) -> Option<(u64, u64, u32, bool)> {
         Some(View::Constant(at, size)) if *at != 0 => Some((*at, u64::from(*size), 0, true)),
         Some(v) => super::buffer_range(v)
             .filter(|&(at, _)| at != 0)
-            .map(|(at, len)| (at, len, super::view_stride(v).unwrap_or(0), false)),
+            .map(|(at, len)| (at, len, range_stride(v), false)),
         None => None,
     }
+}
+
+/// Typed views coded for the shader's decode and views whose format has no code (read 0), since
+/// the last line ([`say`]).
+static TYPED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Dword 3 of a range entry for `view`: its element stride, and (`VICTORY_HEAP_TYPED_BUFFERS=1`)
+/// for a typed view the format code the shader decodes by
+/// (`victory_shader::emit::heap_typed_buffer_code`).
+pub(crate) fn range_stride(view: &View) -> u32 {
+    let stride = super::view_stride(view).unwrap_or(0);
+    if !victory_shader::emit::heap_typed_buffers() {
+        return stride;
+    }
+    let Some(format) = typed_format(view) else {
+        return stride;
+    };
+    let code = victory_shader::emit::heap_typed_buffer_code(format);
+    if code == 0 {
+        TYPED[1].fetch_add(1, Relaxed);
+        static SEEN: Mutex<std::collections::BTreeSet<u32>> = Mutex::new(std::collections::BTreeSet::new());
+        if SEEN.lock().unwrap_or_else(|e| e.into_inner()).insert(format) {
+            tracing::warn!(
+                format,
+                "heap typed buffers: a typed buffer view's format has no decode by address (reads 0)"
+            );
+        }
+    } else {
+        TYPED[0].fetch_add(1, Relaxed);
+    }
+    (stride & victory_shader::emit::HEAP_TYPED_STRIDE_MASK) | code
+}
+
+/// The DXGI format of a typed buffer view (not raw, not structured).
+fn typed_format(view: &View) -> Option<u32> {
+    const BUFFER: u32 = 1;
+    let (words, unordered): (&[u32; 10], bool) = match view {
+        View::Shader(_, Some(d)) if d[1] == BUFFER => (d, false),
+        View::Unordered(_, _, Some(d)) if d[1] == BUFFER => (d, true),
+        View::Placed(unordered, resource, d) if resource[0] == BUFFER => {
+            (d[..10].try_into().ok()?, *unordered)
+        }
+        _ => return None,
+    };
+    use windows::Win32::Graphics::Direct3D12::{D3D12_BUFFER_SRV_FLAG_RAW, D3D12_BUFFER_UAV_FLAG_RAW};
+    // SAFETY: buffer views' union members.
+    let (stride, raw, format) = unsafe {
+        if unordered {
+            let d = super::uav_desc(words);
+            let b = d.Anonymous.Buffer;
+            (b.StructureByteStride, b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0, d.Format.0)
+        } else {
+            let d = super::srv_desc(words);
+            let b = d.Anonymous.Buffer;
+            (b.StructureByteStride, b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, d.Format.0)
+        }
+    };
+    (stride == 0 && !raw && format != 0).then_some(format as u32)
 }
 
 /// Pure title-address entry (for unit tests and fallback when no direct copy is available).
@@ -206,11 +264,37 @@ pub(super) fn write_shadow(
 }
 
 /// Ensures title slot `index`'s entry and host copy are populated before a draw reads it
-/// (used for table constant buffers lowered to read by title address).
-pub(crate) fn ensure_slot(host: &super::HostHeap, index: u32, view: Option<&View>) {
+/// (used for table constant buffers and table buffer SRVs lowered to read by title address).
+/// For buffer SRVs, resolves the exact `buffer_copy` shadow used by UAV/descriptor paths and
+/// refreshes its range on `list` so mid-frame CPU writes are never stale.
+pub(crate) fn ensure_slot(
+    list: &crate::host::HostList,
+    host: &super::HostHeap,
+    index: u32,
+    view: Option<&View>,
+) {
     let Some(table) = host.buffer_ranges() else {
         return;
     };
+    if let Some(v) = view
+        && !matches!(v, View::Constant(..))
+        && let Some((shadow, at, len)) = super::buffer_copy(v)
+    {
+        #[cfg(feature = "diagnostics")]
+        crate::trace_va::view(false, at, len);
+        crate::bake_watch::view(at, len, false);
+        shadow.refresh(list, at, len);
+        if let Some(off) = shadow.offset_in(at)
+            && shadow.left(at) >= len
+            && off.checked_add(len).is_some_and(|e| e <= u64::from(u32::MAX))
+            && let Some(copy_num) = crate::memory::register_shadow(&shadow, false)
+        {
+            let stride = range_stride(v);
+            crate::memory::note_buffer_range_result(true);
+            put(table, index, direct_entry(copy_num, off as u32, len, stride));
+            return;
+        }
+    }
     put(table, index, entry_for(view, true));
 }
 
@@ -359,11 +443,14 @@ fn say(frame: u64) {
     }
     let [read, changed, us] = [0, 1, 2].map(|k| COUNTS[k].swap(0, Relaxed));
     let skipped_cbv_views = SKIPPED_CBV_VIEWS.swap(0, Relaxed);
+    let [typed_coded, typed_uncoded] = [0, 1].map(|k| TYPED[k].swap(0, Relaxed));
     tracing::info!(
         frames = frame - last,
         read,
         changed,
         skipped_cbv_views,
+        typed_coded,
+        typed_uncoded,
         ms = us as f64 / 1000.0,
         "heap buffer address: title slots past the host heap read for their buffer ranges"
     );

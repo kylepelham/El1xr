@@ -106,6 +106,56 @@ pub(crate) fn texel(words: &[u32]) -> Option<[f32; 4]> {
     Some([w[0], w[1], w[2], w[3]].map(f32::from_bits))
 }
 
+/// Builds the `b0` user-data dwords a translated shader reads (`USER_DATA_SPACE = 0`,
+/// bound as root 32-bit constants) using `resolve(slot, root, dword)`.
+pub(crate) fn user_data_words(
+    entries: &[victory_shader::emit::UserData],
+    dwords: u32,
+    mut resolve: impl FnMut(u8, victory_shader::RootType, u32) -> u32,
+) -> Vec<u32> {
+    let mut out = vec![0u32; dwords as usize];
+    for u in entries {
+        if matches!(u.root, victory_shader::RootType::Other(_)) {
+            continue;
+        }
+        if let Some(cell) = out.get_mut(u.index as usize) {
+            *cell = resolve(u.slot, u.root, u.dword);
+        }
+    }
+    out
+}
+
+/// The `(dword_index, base_byte_offset)` pairs in `words` to inspect in the
+/// view heap: every `RootType::Table` entry in `entries` (including offset 0)
+/// plus any non-zero [`BASE_DWORDS`] entry within `words` (never indexing past
+/// `words.len()`, e.g. 8-dword compute `b0`).
+pub(crate) fn base_dwords(
+    entries: &[victory_shader::emit::UserData],
+    words: &[u32],
+) -> Vec<(usize, u32)> {
+    let mut out: Vec<(usize, u32)> = Vec::new();
+    for u in entries {
+        if u.root == victory_shader::RootType::Table {
+            let d = u.index as usize;
+            if let Some(&base) = words.get(d)
+                && !out.iter().any(|&(seen, _)| seen == d)
+            {
+                out.push((d, base));
+            }
+        }
+    }
+    for d in BASE_DWORDS {
+        if let Some(&base) = words.get(d)
+            && base != 0
+            && !out.iter().any(|&(seen, _)| seen == d)
+        {
+            out.push((d, base));
+        }
+    }
+    out.sort_unstable_by_key(|&(d, _)| d);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -165,5 +215,89 @@ mod tests {
     #[test]
     fn the_switch_is_live() {
         victory_core::settings::check_live("VICTORY_EXPOSURE_WATCH", "1", on, false, true);
+    }
+
+    /// `b0` is the translated shader's user-data root constants, not a title
+    /// CBV: both 12-dword pixel passes (`b0[9]`) and 8-dword compute passes
+    /// (`b0[5]`, shorter than `BASE_DWORDS[1] == 9`) produce non-empty `b0`
+    /// words and heap bases without panicking.
+    #[test]
+    fn user_data_b0_and_bases_work_for_pixel_and_compute() {
+        use victory_shader::RootType;
+        use victory_shader::emit::UserData;
+
+        let ps_entries = [
+            UserData { index: 9, slot: 2, root: RootType::Table, dword: 0 },
+            UserData { index: 11, slot: 0, root: RootType::Other(1), dword: 0 },
+        ];
+        let ps_words = user_data_words(&ps_entries, 12, |slot, root, _| {
+            assert_eq!((slot, root), (2, RootType::Table));
+            32 * 500_000
+        });
+        assert_eq!(ps_words.len(), 12);
+        assert_eq!(ps_words[9], 32 * 500_000);
+        assert_eq!(ps_words[11], 0);
+        assert_eq!(base_dwords(&ps_entries, &ps_words), vec![(9, 32 * 500_000)]);
+
+        let cs_entries = [UserData { index: 5, slot: 1, root: RootType::Table, dword: 0 }];
+        let cs_words = user_data_words(&cs_entries, 8, |slot, root, _| {
+            assert_eq!((slot, root), (1, RootType::Table));
+            32 * 12_345
+        });
+        assert_eq!(cs_words.len(), 8);
+        assert_eq!(cs_words[5], 32 * 12_345);
+        assert_eq!(base_dwords(&cs_entries, &cs_words), vec![(5, 32 * 12_345)]);
+
+        // A table starting at slot 0 (byte offset 0) is still inspected; a
+        // root-constant base in BASE_DWORDS is also picked up.
+        let zero_table = [UserData { index: 9, slot: 2, root: RootType::Table, dword: 0 }];
+        let zero_words = user_data_words(&zero_table, 12, |_, _, _| 0);
+        assert_eq!(base_dwords(&zero_table, &zero_words), vec![(9, 0)]);
+
+        let const_base = [UserData { index: 5, slot: 0, root: RootType::Constants, dword: 2 }];
+        let const_words = user_data_words(&const_base, 8, |_, _, _| 32 * 42);
+        assert_eq!(base_dwords(&const_base, &const_words), vec![(5, 32 * 42)]);
+    }
+
+    /// Optional offline check against the title's exposure shaders
+    /// (`EXPOSURE_SHADER_DIR` = folder of `.cdxil` containers): confirms each
+    /// translates with its heap-base user-data dword in `b0` (`[9]` for PS,
+    /// `[5]` for CS).
+    #[test]
+    fn real_exposure_shaders_expose_their_b0_user_data_bases() {
+        let Some(dir) = std::env::var_os("EXPOSURE_SHADER_DIR") else {
+            return;
+        };
+        let files: Vec<_> = std::fs::read_dir(dir)
+            .expect("EXPOSURE_SHADER_DIR")
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        for (hash, expected_dword) in [
+            ("42ac930cbc57650f", 9usize),
+            ("00fae01469d3945d", 9usize),
+            ("e622b718b6d9b057", 5usize),
+        ] {
+            let path = files
+                .iter()
+                .find(|p| p.to_string_lossy().contains(hash))
+                .unwrap_or_else(|| panic!("missing {hash}"));
+            let bytes = std::fs::read(path).expect("read container");
+            let host = victory_shader::emit::translate(&bytes).expect("translate");
+            let words = user_data_words(&host.user_data, host.user_data_dwords(), |slot, _, _| {
+                32 * (1000 + u32::from(slot))
+            });
+            let bases = base_dwords(&host.user_data, &words);
+            eprintln!(
+                "{hash}: dwords={} user_data={:?} bases={bases:?}",
+                host.user_data_dwords(),
+                host.user_data
+            );
+            assert!(
+                bases.iter().any(|&(d, _)| d == expected_dword),
+                "{hash}: expected base at b0[{expected_dword}], got {bases:?} from {:?}",
+                host.user_data
+            );
+        }
     }
 }

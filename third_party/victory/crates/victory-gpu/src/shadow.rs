@@ -821,7 +821,7 @@ pub(crate) struct Shadow {
     /// the title's own bytes and nothing is copied either way. The heap,
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
-    place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64, crate::inplace_free::LiveGuard)>,
     /// Per-64 KiB page state for opt-in lazy GPU-resident write-back
     /// (`VICTORY_LAZY_COPYBACK=1`). Zero overhead when unused.
     lazy_state: Vec<AtomicU8>,
@@ -5080,7 +5080,7 @@ pub(crate) fn cpu_ranges() -> [Vec<(usize, usize)>; 2] {
         .values()
         .cloned()
         .collect();
-    let kept: Vec<_> = build::walk(&BUFFERS, build::read_locks_on(), buffers)
+    let kept: Vec<_> = build::walk_br(&BUFFERS, build::read_locks_on(), buffers)
         .values()
         .filter_map(|e| e.shadow.clone())
         .collect();
@@ -5190,7 +5190,12 @@ impl Shadow {
         LIVE[1].fetch_sub(len, Ordering::Relaxed);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
-        shadow.place = Some((placed.heap, placed.bias));
+        let guard = crate::inplace_free::register(
+            start,
+            len,
+            windows::core::Interface::as_raw(&shadow.buffer) as usize,
+        );
+        shadow.place = Some((placed.heap, placed.bias, guard));
         IN_PLACE_LIVE.fetch_add(1, Ordering::Relaxed);
         shadow
     }
@@ -7485,12 +7490,12 @@ struct Entry {
 // (Neptune) Read by many at once: the title's recording threads look a copy up for every
 // buffer view a draw names, and stood in line at one lock for it (a tenth of their working
 // time in a sample).
-static BUFFERS: std::sync::RwLock<BTreeMap<(u64, usize), Entry>> =
-    std::sync::RwLock::new(BTreeMap::new());
+static BUFFERS: crate::brlock::BrLock<BTreeMap<(u64, usize), Entry>> =
+    crate::brlock::BrLock::new(BTreeMap::new());
 
-fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entry>> {
+fn buffers() -> crate::brlock::WriteGuard<'static, BTreeMap<(u64, usize), Entry>> {
     SHAPE.fetch_add(1, Ordering::Release);
-    BUFFERS.write().unwrap_or_else(|e| e.into_inner())
+    BUFFERS.write()
 }
 
 /// (Neptune) Counts the takings of the two tables' locks to write (title buffers, windows):
@@ -7515,6 +7520,12 @@ pub(crate) fn view_epoch() -> u64 {
 #[inline]
 pub(super) fn bump_view_epoch() {
     VIEW_EPOCH.fetch_add(1, Ordering::Release);
+}
+
+/// [`bump_view_epoch`] (tests).
+#[cfg(test)]
+pub(crate) fn bump_view_epoch_for_test() {
+    bump_view_epoch();
 }
 
 /// The windows' table, to change it.
@@ -7618,7 +7629,10 @@ pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
 /// given up: what is in place there (`crate::inplace`) is taken out of the
 /// tables, so that the next ask makes a copy or opens the memory anew, and
 /// goes when no list and no slot holds it any more. Returns how many.
-pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
+/// Removes every in-place [`Shadow`] overlapping `[at, at + len)` from `LOOSE` and `BUFFERS`
+/// and returns them without retiring, so callers that have waited for GPU idle can drop them
+/// synchronously (used by `crate::inplace_free` before `VirtualFree`).
+pub(crate) fn in_place_take(at: u64, len: u64) -> Vec<Arc<Shadow>> {
     let end = at.saturating_add(len);
     let mut gone: Vec<Arc<Shadow>> = Vec::new();
     {
@@ -7647,6 +7661,17 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
             bump_view_epoch();
         }
     }
+    gone
+}
+
+#[cfg(test)]
+pub(crate) fn insert_placed_for_test(placed: crate::inplace::Placed, start: u64, len: u64) {
+    let shadow = Arc::new(Shadow::placed(placed, start, len, true));
+    loose_write().insert((start, len), shadow);
+}
+
+pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
+    let gone = in_place_take(at, len);
     let n = gone.len() as u64;
     for shadow in gone {
         crate::host::retire(shadow);
@@ -7659,7 +7684,7 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
 /// bytes, true).
 pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
     let read = build::read_locks_on();
-    let mut spans: Vec<(u64, u64, bool)> = build::walk(&BUFFERS, read, buffers)
+    let mut spans: Vec<(u64, u64, bool)> = build::walk_br(&BUFFERS, read, buffers)
         .iter()
         .map(|(key, entry)| (key.0, entry.end - key.0, false))
         .collect();
@@ -7681,7 +7706,7 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
 pub(crate) fn find_existing(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
     {
-        let map = BUFFERS.read().unwrap_or_else(|e| e.into_inner());
+        let map = BUFFERS.read();
         if let Some((_, entry)) = map
             .range(..=(address, usize::MAX))
             .rev()
@@ -7732,7 +7757,7 @@ fn lookup_tables(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     {
         // (Neptune) The buffer's copy is there already, the usual case: found beside the
         // other readers.
-        let map = BUFFERS.read().unwrap_or_else(|e| e.into_inner());
+        let map = BUFFERS.read();
         match map
             .range(..=(address, usize::MAX))
             .rev()
@@ -8485,6 +8510,26 @@ unsafe impl Send for Spare {}
 /// Buffers kept to be used again, by width; at most 256 MB of them.
 static SPARES: Mutex<Spares<Spare>> = Mutex::new(Spares::new(256 << 20));
 
+/// Bytes held in [`SPARES`] for `commit_rest`.
+pub(crate) fn spares_bytes() -> u64 {
+    SPARES.lock().unwrap_or_else(|e| e.into_inner()).bytes
+}
+
+/// Releases all buffers sitting in [`SPARES`], returning `(count, bytes)`.
+pub(crate) fn trim_spares() -> (u64, u64) {
+    let (items, bytes) = {
+        let mut s = SPARES.lock().unwrap_or_else(|e| e.into_inner());
+        let bytes = s.bytes;
+        s.bytes = 0;
+        (std::mem::take(&mut s.items), bytes)
+    };
+    let n = items.len() as u64;
+    for (_, _, spare) in items {
+        crate::host::retire(spare.buffer);
+    }
+    (n, bytes)
+}
+
 /// A copy of [`exact`] let go of: its buffer to the spares, if nothing but
 /// the copy names it.
 fn spare_exact(shadow: Arc<Shadow>) {
@@ -8928,7 +8973,7 @@ mod card_merge_tests {
 /// starts closest below host GPU address `va`, and where `va` is in it.
 pub(crate) fn near(va: u64) -> String {
     let read = build::read_locks_on();
-    let mut all: Vec<(u64, u64, u64)> = build::walk(&BUFFERS, read, buffers)
+    let mut all: Vec<(u64, u64, u64)> = build::walk_br(&BUFFERS, read, buffers)
         .values()
         .filter_map(|e| e.shadow.as_deref().map(|s| (s.gpu, s.start, s.len)))
         .collect();
