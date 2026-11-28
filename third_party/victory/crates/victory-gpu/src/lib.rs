@@ -46,6 +46,7 @@ mod idle_evict;
 mod copystat;
 #[cfg(windows)]
 mod gpucost;
+mod gpucost_pass;
 mod gpucost_slow;
 #[cfg(feature = "mimalloc")]
 pub mod heap;
