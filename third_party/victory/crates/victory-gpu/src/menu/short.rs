@@ -222,6 +222,8 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_TEXTURE_HEAPS", "Places host copies of streamed textures in shared memory blocks."),
     ("VICTORY_TEX_EARLY", "Starts texture checks as soon as they are reached, on helper threads."),
     ("VICTORY_TILES_AHEAD", "Gives streamed textures card memory ahead, off the submitting thread."),
+    ("VICTORY_TILES_BATCH_SEND", "Queues tile mapping calls onto victory-send without waiting per texture."),
+    ("VICTORY_TILES_JOIN", "Joins consecutive mip regions and heap ranges in tile mapping calls."),
     ("VICTORY_TILES_SERIAL", "Makes tile mapping calls one at a time instead of side by side."),
     ("VICTORY_TILE_ARGS_WATCH", "Logs the indirect records skin lighting draws ran with, per draw."),
     ("VICTORY_TITLE_BOOST", "Keeps the priority boost on when the title asks to turn it off."),
