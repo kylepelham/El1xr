@@ -78,7 +78,7 @@ pub(super) fn made_outside(
 ) -> Option<Arc<Shadow>> {
     let _only = ticket.lock().unwrap_or_else(|e| e.into_inner());
     {
-        let map = BUFFERS.read().unwrap_or_else(|e| e.into_inner());
+        let map = BUFFERS.read();
         if !still(&map, address, end, key, &ticket) {
             drop(map);
             return lookup_tables(address, ask_len, any);
@@ -228,6 +228,8 @@ pub(super) fn read_locks_on() -> bool {
 pub(super) enum Walk<'a, T> {
     Read(std::sync::RwLockReadGuard<'a, T>),
     Write(std::sync::RwLockWriteGuard<'a, T>),
+    BrRead(crate::brlock::ReadGuard<'a, T>),
+    BrWrite(crate::brlock::WriteGuard<'a, T>),
 }
 
 impl<T> std::ops::Deref for Walk<'_, T> {
@@ -236,6 +238,8 @@ impl<T> std::ops::Deref for Walk<'_, T> {
         match self {
             Walk::Read(guard) => guard,
             Walk::Write(guard) => guard,
+            Walk::BrRead(guard) => guard,
+            Walk::BrWrite(guard) => guard,
         }
     }
 }
@@ -250,6 +254,19 @@ pub(super) fn walk<'a, T>(
         Walk::Read(table.read().unwrap_or_else(|e| e.into_inner()))
     } else {
         Walk::Write(write())
+    }
+}
+
+/// As [`walk`], for a table behind a [`crate::brlock::BrLock`].
+pub(super) fn walk_br<'a, T>(
+    table: &'a crate::brlock::BrLock<T>,
+    read: bool,
+    write: impl FnOnce() -> crate::brlock::WriteGuard<'a, T>,
+) -> Walk<'a, T> {
+    if read {
+        Walk::BrRead(table.read())
+    } else {
+        Walk::BrWrite(write())
     }
 }
 

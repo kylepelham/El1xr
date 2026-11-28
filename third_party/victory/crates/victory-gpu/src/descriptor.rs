@@ -957,7 +957,7 @@ struct Views {
 /// table is looked up here, on several recording threads at once in the
 /// world. Readers share it; only a view not seen before (a new table entry
 /// or shape) and a released resource take it alone.
-static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
+static VIEWS: crate::brlock::BrLock<Views> = crate::brlock::BrLock::new(Views {
     list: Vec::new(),
     #[cfg(all(windows, feature = "diagnostics"))]
     address_entries: [0, 0],
@@ -1262,12 +1262,12 @@ fn words_for(view: View) -> [u32; 2] {
     views_write().entry(view)
 }
 
-fn views_read() -> std::sync::RwLockReadGuard<'static, Views> {
-    crate::table_prof::timed_read(|| VIEWS.read().unwrap_or_else(|e| e.into_inner()))
+fn views_read() -> crate::brlock::ReadGuard<'static, Views> {
+    crate::table_prof::timed_read(|| VIEWS.read())
 }
 
-fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
-    VIEWS.write().unwrap_or_else(|e| e.into_inner())
+fn views_write() -> crate::brlock::WriteGuard<'static, Views> {
+    VIEWS.write()
 }
 
 /// For the memory line: the distinct views kept ([`Views`]), those of them
@@ -1641,7 +1641,7 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
 fn view_with(
     i: u32,
     generation: u32,
-    held: &mut Option<std::sync::RwLockReadGuard<'static, Views>>,
+    held: &mut Option<crate::brlock::ReadGuard<'static, Views>>,
 ) -> Option<View> {
     match generation >> KIND_SHIFT {
         0 => {
@@ -2541,7 +2541,6 @@ mod tests {
         let entries = || {
             VIEWS
                 .read()
-                .unwrap()
                 .list
                 .iter()
                 .filter(|(v, _)| mine(v))
@@ -2550,7 +2549,6 @@ mod tests {
         let shapes = || {
             VIEWS
                 .read()
-                .unwrap()
                 .shapes
                 .iter()
                 .filter(|s| s.1 == resource)
