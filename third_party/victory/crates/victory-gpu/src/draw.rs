@@ -641,11 +641,17 @@ pub(crate) struct State {
     glass_tlas: Option<crate::rt_bind::Bound>,
     /// (`VICTORY_PIXEL_WATCH`) Per-list batched 1x1 texel samples.
     pixel_watch: pixel_watch::ListState,
+    /// (`VICTORY_TABLE_FAST_ALLOC`) Per-list lock-free dynamic slot chunk.
+    dyn_chunk: crate::descriptor::host::fast_alloc::DynamicChunk,
+    /// (`VICTORY_TABLE_CBV_FAST`) Per-list staging slab for table CBVs.
+    cbv_slab: crate::table_cbv_fast::TableCbvSlab,
 }
 
 impl Drop for State {
     fn drop(&mut self) {
         crate::descriptor::host::view_memo::forget(self.recording);
+        crate::table_cbv_fast::forget(self.recording);
+        self.cbv_slab.clear();
         crate::descriptor::release_dynamic_many(&self.dynamic);
         self.commit_pending_shows();
     }
@@ -755,6 +761,9 @@ impl State {
                 tracing::warn!("a list ran again after its descriptor tables were given back")
             });
         }
+        crate::table_cbv_fast::forget(self.recording);
+        self.dyn_chunk.clear();
+        self.cbv_slab.clear();
         crate::descriptor::release_dynamic_many(&self.dynamic);
         self.dynamic.clear();
         self.fresh_tables.clear();
@@ -765,6 +774,24 @@ impl State {
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
         self.tables_gone = true;
+    }
+
+    /// (`VICTORY_TABLE_FAST_ALLOC`) Returns any unused tail slots of the
+    /// list's active dynamic chunk back to its host heap on command list close.
+    pub(crate) fn trim_dynamic_chunk(&mut self) {
+        self.dyn_chunk.trim(&mut self.dynamic);
+    }
+
+    /// Allocates `n` consecutive dynamic slots for this list on `(heap_addr, host)`.
+    #[inline]
+    fn alloc_dynamic(
+        &mut self,
+        heap_addr: usize,
+        host: &crate::descriptor::host::HostHeap,
+        n: u32,
+    ) -> Option<u32> {
+        self.dyn_chunk
+            .alloc(heap_addr, host, n, &mut self.dynamic)
     }
 }
 
@@ -1342,6 +1369,8 @@ impl State {
             alpha_rays,
             glass_tlas,
             pixel_watch,
+            dyn_chunk,
+            cbv_slab,
             root_bindings,
         } = self;
         *pipeline = new_pipeline as usize;
@@ -1400,6 +1429,9 @@ impl State {
             fresh_tables.shrink_to(1024);
         }
         crate::descriptor::host::view_memo::forget(*recording);
+        crate::table_cbv_fast::forget(*recording);
+        dyn_chunk.clear();
+        cbv_slab.clear();
         *recording = 0;
         crate::readable_once::forget();
         ready_tables.clear();
@@ -1512,8 +1544,7 @@ impl State {
             return None;
         }
         let host = heap.host()?;
-        let slot = host.dynamic(1)?;
-        self.dynamic.push((address, host.id(), slot, 1));
+        let slot = self.alloc_dynamic(address, host, 1)?;
         self.bind_heaps(list);
         Some((host.cpu(slot), host.gpu_handle(slot)))
     }
@@ -2737,10 +2768,9 @@ impl State {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
                 let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
-                let Some(index) = host.dynamic(1) else {
+                let Some(index) = self.alloc_dynamic(key.0, host, 1) else {
                     return prepare_failed!(self, RootUavSlot);
                 };
-                self.dynamic.push((key.0, host.id(), index, 1));
                 if let Some((a, s)) = &shadow {
                     // SAFETY: a live buffer.
                     let base = unsafe { s.buffer.GetGPUVirtualAddress() };
@@ -2806,10 +2836,9 @@ impl State {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
                 let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
-                let Some(index) = host.dynamic(1) else {
+                let Some(index) = self.alloc_dynamic(key.0, host, 1) else {
                     return prepare_failed!(self, RootSrvSlot);
                 };
-                self.dynamic.push((key.0, host.id(), index, 1));
                 self.root_srv_slots
                     .insert(key, (index, shadow.as_ref().map(|(_, s)| s.clone())));
                 match &shadow {
@@ -4802,6 +4831,31 @@ impl State {
         }
     }
 
+    #[inline]
+    fn table_entry_resolved(
+        list: &HostList,
+        heap: &crate::descriptor::Heap,
+        host: &crate::descriptor::host::HostHeap,
+        table: u64,
+        u: &UsedResource,
+    ) {
+        let handle = table + u64::from(u.table_offset_dwords) * 4;
+        let Some(index) = heap.index(handle) else {
+            return;
+        };
+        match host.mirror(index, handle, true) {
+            Some(view) => {
+                readable(list, u.kind, &view);
+                if crate::descriptor::host::is_texture_view(&view) {
+                    host.texture_slot_tabled(index, true);
+                } else {
+                    host.table_slot(index);
+                }
+            }
+            None => host.table_slot(index),
+        }
+    }
+
     /// The descriptors a shader reads through tables. Tables holding a
     /// constant buffer are made afresh for the draw in dynamic slots, with
     /// the constant data copied to upload memory when the list is
@@ -4828,8 +4882,16 @@ impl State {
         made: &mut Vec<(u8, u32)>,
     ) {
         made.clear();
+        let fast_alloc_on = crate::descriptor::host::fast_alloc::on();
+        let cbv_fast_on = crate::table_cbv_fast::on();
         let mut fresh = root_slots::RootSlots::default();
-        for group in &plan.groups {
+        let mut fresh_count = 0usize;
+        let mut group_info: [Option<(
+            u64,
+            &'static crate::descriptor::Heap,
+            &'static crate::descriptor::host::HostHeap,
+        )>; 16] = [None; 16];
+        for (gi, group) in plan.groups.iter().enumerate() {
             let slot = group.slot;
             let table = match self.roots_ref(compute).get(usize::from(slot)) {
                 Some(&Root::Table(table)) => Some(table),
@@ -4853,7 +4915,21 @@ impl State {
                 // Tables reaching past a host heap smaller than the title's (the
                 // host's limit, 1,000,000 views on NVIDIA) are made afresh too: the
                 // title's slots there have no host slot of their own.
-                if !needs_snapshot
+                if fast_alloc_on {
+                    if let Some(heap) = self.heap_of(table)
+                        && let Some(host) = heap.host()
+                    {
+                        if gi < group_info.len() {
+                            group_info[gi] = Some((table, heap, host));
+                        }
+                        if !needs_snapshot
+                            && heap.count() > host.count()
+                            && group.needs_snapshot(heap, host.count(), table)
+                        {
+                            needs_snapshot = true;
+                        }
+                    }
+                } else if !needs_snapshot
                     && self.heap_of(table).is_some_and(|heap| {
                         heap.host()
                             .is_some_and(|host| group.needs_snapshot(heap, host.count(), table))
@@ -4864,33 +4940,55 @@ impl State {
             }
             if needs_snapshot {
                 fresh.insert(slot);
+                fresh_count += 1;
             }
         }
-        for &(g, e) in &plan.direct {
-            let group = &plan.groups[g];
-            if !fresh.contains(group.slot) {
-                self.table_entry(list, &group.entries[e], compute);
+        if !(fast_alloc_on && fresh_count == plan.groups.len()) {
+            for &(g, e) in &plan.direct {
+                let group = &plan.groups[g];
+                if !fresh.contains(group.slot) {
+                    if fast_alloc_on
+                        && g < group_info.len()
+                        && let Some((table, heap, host)) = group_info[g]
+                    {
+                        Self::table_entry_resolved(list, heap, host, table, &group.entries[e]);
+                    } else {
+                        self.table_entry(list, &group.entries[e], compute);
+                    }
+                }
             }
         }
         let mut selected = std::mem::take(&mut self.scratch_selected);
         let mut textures = std::mem::take(&mut self.scratch_textures);
         let mut cbv_epoch = None;
-        for group in &plan.groups {
+        for (gi, group) in plan.groups.iter().enumerate() {
             let slot = group.slot;
             if !fresh.contains(slot) {
                 continue;
             }
-            let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
-                continue;
-            };
-            let Some(heap) = self.heap_of(table) else {
-                continue;
-            };
-            if heap.samplers() || (table - heap.start) % 32 != 0 {
-                continue;
-            }
-            let Some(host) = heap.host() else {
-                continue;
+            let (table, heap, host) = if fast_alloc_on
+                && gi < group_info.len()
+                && let Some(info) = group_info[gi]
+            {
+                if info.1.samplers() || (info.0 - info.1.start) % 32 != 0 {
+                    continue;
+                }
+                info
+            } else {
+                let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot))
+                else {
+                    continue;
+                };
+                let Some(heap) = self.heap_of(table) else {
+                    continue;
+                };
+                if heap.samplers() || (table - heap.start) % 32 != 0 {
+                    continue;
+                }
+                let Some(host) = heap.host() else {
+                    continue;
+                };
+                (table, heap, host)
             };
             let entries = &group.entries;
             selected.clear();
@@ -4930,22 +5028,34 @@ impl State {
             }
             // The table and what its entries hold (record words).
             let key = {
-                const K: u64 = 0x517c_c1b7_2722_0a95;
-                let mut hash = u64::from(n).wrapping_mul(K);
-                for k in 0..n {
-                    let at = table + u64::from(k) * 32;
-                    // SAFETY: a descriptor slot in title memory.
-                    let words = unsafe { (at as *const [u32; 3]).read_unaligned() };
-                    let w01 = u64::from(words[0]) | (u64::from(words[1]) << 32);
-                    hash = (hash.rotate_left(5) ^ w01).wrapping_mul(K);
-                    hash = (hash.rotate_left(5) ^ u64::from(words[2])).wrapping_mul(K);
-                    // (Another table than the same slots made for a shader
-                    // that reads them in the title's formats.)
-                    hash = (hash.rotate_left(5) ^ u64::from(group.has_half(k * 8)))
-                        .wrapping_mul(K);
-                }
-                // (Another table than the same slots made with their constant buffers.)
-                hash = (hash.rotate_left(5) ^ u64::from(group.cbv_by_address)).wrapping_mul(K);
+                let hash = if fast_alloc_on {
+                    // SAFETY: `[table, table + n * 32)` lies inside `heap` (checked above).
+                    unsafe {
+                        crate::descriptor::host::fast_alloc::table_content_hash(
+                            table,
+                            n,
+                            &group.half,
+                            group.cbv_by_address,
+                        )
+                    }
+                } else {
+                    const K: u64 = 0x517c_c1b7_2722_0a95;
+                    let mut hash = u64::from(n).wrapping_mul(K);
+                    for k in 0..n {
+                        let at = table + u64::from(k) * 32;
+                        // SAFETY: a descriptor slot in title memory.
+                        let words = unsafe { (at as *const [u32; 3]).read_unaligned() };
+                        let w01 = u64::from(words[0]) | (u64::from(words[1]) << 32);
+                        hash = (hash.rotate_left(5) ^ w01).wrapping_mul(K);
+                        hash = (hash.rotate_left(5) ^ u64::from(words[2])).wrapping_mul(K);
+                        // (Another table than the same slots made for a shader
+                        // that reads them in the title's formats.)
+                        hash = (hash.rotate_left(5) ^ u64::from(group.has_half(k * 8)))
+                            .wrapping_mul(K);
+                    }
+                    // (Another table than the same slots made with their constant buffers.)
+                    (hash.rotate_left(5) ^ u64::from(group.cbv_by_address)).wrapping_mul(K)
+                };
                 // (Neptune) By contents alone (`tables_by_content`): the title writes every
                 // draw's table at a place of its own, and two thirds of a frame's tables
                 // (9,600 of 15,200, 73,000 slots) were made afresh although others with the
@@ -5098,7 +5208,8 @@ impl State {
                 made.push((slot, first * 32));
                 continue;
             }
-            let Some(first) = host.dynamic(n) else {
+            let Some(first) = self.alloc_dynamic(std::ptr::from_ref(heap) as usize, host, n)
+            else {
                 // No room: the draw must not run with the title's own
                 // offsets (slots never made for it); `bind` drops it.
                 made.push((slot, u32::MAX));
@@ -5109,17 +5220,21 @@ impl State {
             self.seen_tables.insert(here);
             TABLES[2].fetch_add(1, Ordering::Relaxed);
             TABLES[3].fetch_add(u64::from(n), Ordering::Relaxed);
-            self.dynamic
-                .push((std::ptr::from_ref(heap) as usize, host.id(), first, n));
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             let title_first = heap.index(table).filter(|first| first + n <= host.count());
             let memo_on = crate::descriptor::host::view_memo::on();
-            if self.recording == 0 && (crate::descriptor::host::list_views() || memo_on) {
+            if self.recording == 0
+                && (crate::descriptor::host::list_views() || memo_on || cbv_fast_on)
+            {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
                 self.recording = NEXT.fetch_add(1, Ordering::Relaxed);
             }
             let mut copy_batch = crate::descriptor::host::view_memo::CopyBatch::new();
+            let mut pending_cbv_fills = crate::table_cbv_fast::PendingCbvFills::new();
+            let mut cbv_copied_unshadowed = 0u64;
+            let mut null_run_start = 0u32;
+            let mut null_run_len = 0u32;
             let mut plain = ready_tables_on() && !group.has_uav;
             let mut deferred = false;
             textures.clear();
@@ -5142,8 +5257,39 @@ impl State {
                 crate::table_prof::part(crate::table_prof::P::Lookup, looked);
                 match view {
                     // (`VICTORY_HEAP_BUFFER_ADDRESS=1`) Read by title address: nothing to copy.
-                    Some(View::Constant(..)) if group.cbv_by_address => host.make_null(index),
+                    Some(View::Constant(..)) if group.cbv_by_address => {
+                        if fast_alloc_on {
+                            if null_run_len == 0 {
+                                null_run_start = index;
+                                null_run_len = 1;
+                            } else if null_run_start + null_run_len == index {
+                                null_run_len += 1;
+                            } else {
+                                host.make_null_dynamic_run(null_run_start, null_run_len);
+                                null_run_start = index;
+                                null_run_len = 1;
+                            }
+                        } else {
+                            host.make_null(index);
+                        }
+                    }
                     Some(View::Constant(address, size)) => {
+                        if cbv_fast_on {
+                            crate::table_cbv_fast::bind_table_cbv(
+                                self.recording,
+                                list,
+                                host,
+                                index,
+                                address,
+                                size,
+                                cbv_epoch,
+                                &mut scratch_epoch,
+                                &mut self.cbv_slab,
+                                &mut pending_cbv_fills,
+                                &mut cbv_copied_unshadowed,
+                            );
+                            continue;
+                        }
                         let written = crate::port_cbv::written_level();
                         if written > 0
                             && let Some(shadow) = crate::shadow::find(address, u64::from(size))
@@ -5331,12 +5477,32 @@ impl State {
                         }
                     }
                     None => {
-                        host.make_null(index);
+                        if fast_alloc_on {
+                            if null_run_len == 0 {
+                                null_run_start = index;
+                                null_run_len = 1;
+                            } else if null_run_start + null_run_len == index {
+                                null_run_len += 1;
+                            } else {
+                                host.make_null_dynamic_run(null_run_start, null_run_len);
+                                null_run_start = index;
+                                null_run_len = 1;
+                            }
+                        } else {
+                            host.make_null(index);
+                        }
                         if entry.is_some() {
                             once!(slot, "a table entry without a view");
                         }
                     }
                 }
+            }
+            if null_run_len > 0 {
+                host.make_null_dynamic_run(null_run_start, null_run_len);
+            }
+            if cbv_fast_on {
+                pending_cbv_fills.flush(list);
+                crate::port_cbv::copied_many(cbv_copied_unshadowed);
             }
             if !copy_batch.is_empty() {
                 let making = crate::table_prof::now();

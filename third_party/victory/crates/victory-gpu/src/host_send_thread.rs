@@ -62,10 +62,16 @@ pub(super) fn on() -> bool {
     ON.get_bool()
 }
 
-/// What the thread runs: one submission's tail.
+/// What the thread runs: one submission's tail (or a queued batch of tile
+/// mappings under `VICTORY_TILES_BATCH_SEND=1`).
 pub(super) trait Work: Send + 'static {
-    /// The fence value it signals (to check the order jobs come in).
-    fn fence(&self) -> u64;
+    /// The fence value it signals (to check the order jobs come in); `None`
+    /// for non-submission items such as tile mappings.
+    fn fence(&self) -> Option<u64>;
+    /// Whether this item counts as a submission job in `send_thread`'s stats.
+    fn is_job(&self) -> bool {
+        true
+    }
     /// Sends and signals; `Err` with the run's failure when the signal (or
     /// what comes before it) failed.
     fn run(&mut self) -> Result<(), String>;
@@ -82,6 +88,8 @@ struct State<W> {
     handed: u64,
     /// Jobs the thread is finished with (sent, or failed and signalled).
     done: u64,
+    /// Threads currently waiting in `wait_idle`.
+    waiters: usize,
 }
 
 /// Since the last line: jobs, ns the thread spent in them, waits that found
@@ -118,6 +126,7 @@ impl<W: Work> Sender<W> {
                 jobs: VecDeque::new(),
                 handed: 0,
                 done: 0,
+                waiters: 0,
             }),
             work: Condvar::new(),
             idle: Condvar::new(),
@@ -153,17 +162,27 @@ impl<W: Work> Sender<W> {
     /// Returns once every job handed over so far is done; at once when none
     /// is outstanding or on the sending thread itself.
     pub(super) fn wait_idle(&self) {
+        self.wait_until(crate::tiles::batch_send::on());
+    }
+
+    /// Waits for the jobs handed over before the call (`handed_before`, as
+    /// `VICTORY_TILES_BATCH_SEND=1` does), or until the queue is empty however
+    /// much is handed over meanwhile (without the switch).
+    pub(super) fn wait_until(&self, handed_before: bool) {
         if SENDING.with(Cell::get) {
             return;
         }
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.handed == state.done {
+        let target = state.handed;
+        if state.done >= target {
             return;
         }
+        state.waiters += 1;
         let began = Instant::now();
-        while state.handed != state.done {
+        while state.done < if handed_before { target } else { state.handed } {
             state = self.idle.wait(state).unwrap_or_else(|e| e.into_inner());
         }
+        state.waiters -= 1;
         drop(state);
         self.stats[WAITS].fetch_add(1, Ordering::Relaxed);
         self.stats[WAIT_NS].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -185,15 +204,18 @@ impl<W: Work> Sender<W> {
             };
             // Out of order is counted and said, then run anyway: holding it
             // back would leave its fence value unsignalled.
-            if !in_order(&mut last, job.fence()) {
+            if let Some(fence) = job.fence()
+                && !in_order(&mut last, fence)
+            {
                 let seen = self.stats[DISORDER].fetch_add(1, Ordering::Relaxed);
                 if seen < 4 {
                     tracing::warn!(
-                        fence = job.fence(),
+                        fence,
                         "a submission reached the thread that sends out of order (VICTORY_SEND_THREAD=1)"
                     );
                 }
             }
+            let count_job = job.is_job();
             let began = Instant::now();
             let failure = match std::panic::catch_unwind(AssertUnwindSafe(|| job.run())) {
                 Ok(Ok(())) => None,
@@ -204,8 +226,10 @@ impl<W: Work> Sender<W> {
                 }
             };
             drop(job);
-            self.stats[JOBS].fetch_add(1, Ordering::Relaxed);
-            self.stats[BUSY_NS].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            if count_job {
+                self.stats[JOBS].fetch_add(1, Ordering::Relaxed);
+                self.stats[BUSY_NS].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
             self.state.lock().unwrap_or_else(|e| e.into_inner()).done += 1;
             self.idle.notify_all();
             if let Some(what) = failure {
@@ -261,8 +285,8 @@ fn steps(
 unsafe impl Send for Job {}
 
 impl Work for Job {
-    fn fence(&self) -> u64 {
-        self.fence
+    fn fence(&self) -> Option<u64> {
+        Some(self.fence)
     }
 
     /// The calls `Host::submit` makes inline, in the same order.
@@ -305,7 +329,88 @@ impl Work for Job {
     }
 }
 
-static SEND: Sender<Job> = Sender::new("victory-send");
+/// Either a submission's tail or a batch of tile mappings queued by
+/// `VICTORY_TILES_BATCH_SEND=1`, drained in strict FIFO order on `victory-send`.
+enum SendItem {
+    Submit(Job),
+    Tiles(Vec<crate::tiles::batch_send::Op>),
+}
+
+impl Work for SendItem {
+    fn fence(&self) -> Option<u64> {
+        match self {
+            SendItem::Submit(job) => job.fence(),
+            SendItem::Tiles(_) => None,
+        }
+    }
+
+    fn is_job(&self) -> bool {
+        matches!(self, SendItem::Submit(_))
+    }
+
+    fn run(&mut self) -> Result<(), String> {
+        match self {
+            SendItem::Submit(job) => job.run(),
+            SendItem::Tiles(ops) => {
+                crate::tiles::batch_send::run_batch(ops);
+                Ok(())
+            }
+        }
+    }
+
+    fn rescue(&mut self) {
+        if let SendItem::Submit(job) = self {
+            job.rescue();
+        }
+    }
+
+    fn failed(what: &str) {
+        Job::failed(what);
+    }
+}
+
+/// Cap on coalescing consecutive tile ops into one batch entry so `wait_idle`
+/// latency stays bounded.
+const TILE_BATCH_CAP: usize = 32;
+
+impl Sender<SendItem> {
+    fn hand_over_tiles(
+        &'static self,
+        ops: Vec<crate::tiles::batch_send::Op>,
+    ) -> Result<(), Vec<crate::tiles::batch_send::Op>> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        let started = *self.started.get_or_init(|| {
+            match std::thread::Builder::new().name(self.name.into()).spawn(move || self.worker()) {
+                Ok(_) => true,
+                Err(e) => {
+                    tracing::warn!(error = %e, "no thread to send tile mappings with: mapping inline (VICTORY_TILES_BATCH_SEND=1)");
+                    false
+                }
+            }
+        });
+        if !started {
+            return Err(ops);
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.waiters == 0
+            && let Some(SendItem::Tiles(back)) = state.jobs.back_mut()
+            && back.len() + ops.len() <= TILE_BATCH_CAP
+        {
+            crate::tiles::batch_send::coalesced(ops.len());
+            back.extend(ops);
+            return Ok(());
+        }
+        state.jobs.push_back(SendItem::Tiles(ops));
+        state.handed += 1;
+        drop(state);
+        self.work.notify_one();
+        Ok(())
+    }
+}
+
+static SEND: Sender<SendItem> = Sender::new("victory-send");
 
 /// With the switch, for the host every run has: `note` (what is noted as
 /// submitted at `fence`), then `lists` and `apart` handed to the thread,
@@ -335,17 +440,17 @@ pub(super) fn send_ahead(
         signalled: false,
     };
     let carded = job.card.is_some();
-    match SEND.hand_over(job) {
+    match SEND.hand_over(SendItem::Submit(job)) {
         Ok(()) => {
             if carded {
                 Pending::counted(false);
             }
         }
-        Err(mut job) => {
+        Err(mut item) => {
             if carded {
                 Pending::counted(true);
             }
-            if let Err(what) = job.run() {
+            if let Err(what) = item.run() {
                 Job::failed(&what);
             }
         }
@@ -369,6 +474,15 @@ pub(super) fn record_here(card: &mut Option<Pending>) {
 /// anything else of ours goes to the host queue.
 pub(crate) fn wait_idle() {
     SEND.wait_idle();
+}
+
+/// (`VICTORY_TILES_BATCH_SEND=1`) Queues `ops` onto `victory-send` in FIFO
+/// order behind earlier submissions and ahead of later submissions, without
+/// waiting for `victory-send` to drain.
+pub(crate) fn hand_over_tiles(
+    ops: Vec<crate::tiles::batch_send::Op>,
+) -> Result<(), Vec<crate::tiles::batch_send::Op>> {
+    SEND.hand_over_tiles(ops)
 }
 
 /// The line, per frame, when the thread sent anything.

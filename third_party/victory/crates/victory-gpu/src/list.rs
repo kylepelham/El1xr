@@ -765,6 +765,9 @@ extern "system" fn close(this: This) -> HRESULT {
         if crate::pixel_watch::on() {
             with_state(this, |list, state| state.pixel_watch_close(list));
         }
+        if crate::descriptor::host::fast_alloc::on() {
+            with_state(this, |_, state| state.trim_dynamic_chunk());
+        }
         crate::timeline::closed(std::ptr::from_ref(host) as usize);
         crate::watch::look_skip::closed(std::ptr::from_ref(host) as usize);
         host.close();

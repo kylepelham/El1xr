@@ -118,6 +118,13 @@ pub enum Action {
     ToggleExpert,
     SelectTab(Tab),
     SelectRow(usize),
+    FocusSearch,
+    ClearFilter,
+    SearchChar(char),
+    SearchBackspace,
+    ToggleChangedOnly,
+    ResetRow,
+    ResetAll,
 }
 
 pub struct Menu {
@@ -128,6 +135,16 @@ pub struct Menu {
     /// First visible row.
     pub scroll: usize,
     pub expert: bool,
+    /// `VICTORY_MENU_FILTER=1` (live, settings menu only).
+    pub filter_on: bool,
+    /// Active cross-tab search query.
+    pub search: String,
+    /// Whether keyboard typing goes into `search`.
+    pub search_active: bool,
+    /// Show only settings differing from their launch/effective value.
+    pub changed_only: bool,
+    /// Two-step confirmation armed for `Reset all`.
+    pub reset_confirm: bool,
     /// The last change's outcome, shown in the footer.
     pub status: Option<String>,
     /// The last save of a restart change failed: the restart band says so.
@@ -142,6 +159,8 @@ pub struct Hints {
     pub hotkey: String,
     pub chord: &'static str,
     pub device: super::input::Device,
+    pub filter: bool,
+    pub searching: bool,
 }
 
 impl Hints {
@@ -149,6 +168,24 @@ impl Hints {
     pub fn pairs(&self) -> Vec<(String, &'static str)> {
         let owned = |list: &[(&str, &'static str)]| list.iter().map(|&(c, w)| (c.to_string(), w)).collect::<Vec<_>>();
         match self.device {
+            super::input::Device::Keys if self.filter && self.searching => owned(&[
+                ("Type", "filter"),
+                ("Esc", "clear"),
+                ("\u{2191}\u{2193}", "select"),
+                ("\u{2190}\u{2192}", "change"),
+                ("Enter", "done"),
+            ]),
+            super::input::Device::Keys if self.filter => {
+                let mut v = vec![(format!("{} / Esc", self.hotkey), "close")];
+                v.extend(owned(&[
+                    ("/", "search"),
+                    ("C", "changed"),
+                    ("R", "reset"),
+                    ("Q E", "tabs"),
+                    ("X", "expert"),
+                ]));
+                v
+            }
             super::input::Device::Keys => {
                 let mut v = vec![(format!("{} / Esc", self.hotkey), "close")];
                 v.extend(owned(&[
@@ -160,6 +197,15 @@ impl Hints {
                 ]));
                 v
             }
+            super::input::Device::Pad if self.filter => owned(&[
+                ("A", "change"),
+                ("B", "clear/close"),
+                ("LB RB", "tabs"),
+                ("LT RT", "value"),
+                ("Y", "search"),
+                ("X", "reset"),
+                ("LS", "changed"),
+            ]),
             super::input::Device::Pad => {
                 let mut v = owned(&[
                     ("A", "change"),
@@ -181,6 +227,8 @@ impl Default for Hints {
             hotkey: "F9".into(),
             chord: "View + Menu",
             device: super::input::Device::Keys,
+            filter: false,
+            searching: false,
         }
     }
 }
@@ -193,6 +241,11 @@ impl Default for Menu {
             selected: 0,
             scroll: 0,
             expert: false,
+            filter_on: false,
+            search: String::new(),
+            search_active: false,
+            changed_only: false,
+            reset_confirm: false,
             status: None,
             unsaved: false,
             hints: Hints::default(),
@@ -217,8 +270,22 @@ impl Menu {
         tabs(model, self.expert)
     }
 
+    /// Whether the list is currently showing cross-tab filtered rows.
+    pub fn is_filtering(&self) -> bool {
+        self.filter_on && (!self.search.is_empty() || self.changed_only)
+    }
+
     pub fn rows(&self, model: &dyn MenuModel) -> Vec<Row> {
-        rows(model, self.tab, self.expert)
+        if self.is_filtering() {
+            filtered_rows(model, self.expert, &self.search, self.changed_only)
+        } else {
+            rows(model, self.tab, self.expert)
+        }
+    }
+
+    fn reset_selection(&mut self, model: &dyn MenuModel) {
+        self.selected = first_selectable(&self.rows(model));
+        self.scroll = 0;
     }
 
     /// Applies `action`; returns whether anything the menu draws changed.
@@ -235,9 +302,30 @@ impl Menu {
             }
             return false;
         }
+        if !matches!(action, Action::ResetAll | Action::Close) {
+            self.reset_confirm = false;
+        }
         let rows = self.rows(model);
         match action {
-            Action::Toggle | Action::Close => self.open = false,
+            Action::Toggle => {
+                self.open = false;
+                self.search_active = false;
+                self.reset_confirm = false;
+            }
+            Action::Close => {
+                if self.reset_confirm {
+                    self.reset_confirm = false;
+                    self.status = Some("Reset all cancelled".into());
+                } else if self.filter_on && (self.search_active || !self.search.is_empty() || self.changed_only) {
+                    self.search.clear();
+                    self.search_active = false;
+                    self.changed_only = false;
+                    self.reset_selection(model);
+                    self.status = Some("Filter cleared".into());
+                } else {
+                    self.open = false;
+                }
+            }
             Action::Up => {
                 if let Some(r) = (0..self.selected).rev().find(|&r| selectable(&rows[r])) {
                     self.selected = r;
@@ -259,6 +347,9 @@ impl Menu {
                     _ => return false,
                 }
             }
+            Action::Activate if self.search_active => {
+                self.search_active = false;
+            }
             Action::Activate => match rows.get(self.selected) {
                 Some(&Row::Setting(i)) => {
                     let info = model.infos()[i];
@@ -276,6 +367,9 @@ impl Menu {
                 Some(Row::Heading(_)) | None => return false,
             },
             Action::NextTab | Action::PrevTab => {
+                self.search.clear();
+                self.search_active = false;
+                self.changed_only = false;
                 let tabs = self.tabs(model);
                 let at = tabs.iter().position(|&t| t == self.tab).unwrap_or(0);
                 let n = tabs.len();
@@ -287,9 +381,13 @@ impl Menu {
                 self.select_tab(model, tabs[next]);
             }
             Action::SelectTab(tab) => {
-                if tab == self.tab || !self.tabs(model).contains(&tab) {
+                let filtering = self.is_filtering() || self.search_active;
+                if (!filtering && tab == self.tab) || !self.tabs(model).contains(&tab) {
                     return false;
                 }
+                self.search.clear();
+                self.search_active = false;
+                self.changed_only = false;
                 self.select_tab(model, tab);
             }
             Action::SelectRow(row) => {
@@ -303,7 +401,61 @@ impl Menu {
                 let tabs = self.tabs(model);
                 if !tabs.contains(&self.tab) {
                     self.select_tab(model, tabs[0]);
+                } else if self.is_filtering() {
+                    self.reset_selection(model);
                 }
+            }
+            Action::FocusSearch => {
+                if !self.filter_on {
+                    return false;
+                }
+                self.search_active = true;
+            }
+            Action::ClearFilter => {
+                if !self.filter_on {
+                    return false;
+                }
+                self.search.clear();
+                self.search_active = false;
+                self.changed_only = false;
+                self.reset_selection(model);
+                self.status = Some("Filter cleared".into());
+            }
+            Action::SearchChar(c) => {
+                if !self.filter_on || !self.search_active || self.search.len() >= 48 || !c.is_ascii() || c.is_ascii_control() {
+                    return false;
+                }
+                self.search.push(c);
+                self.reset_selection(model);
+            }
+            Action::SearchBackspace => {
+                if !self.filter_on || !self.search_active || self.search.pop().is_none() {
+                    return false;
+                }
+                self.reset_selection(model);
+            }
+            Action::ToggleChangedOnly => {
+                if !self.filter_on {
+                    return false;
+                }
+                self.changed_only = !self.changed_only;
+                self.search_active = false;
+                self.reset_selection(model);
+            }
+            Action::ResetRow => {
+                if !self.filter_on {
+                    return false;
+                }
+                match rows.get(self.selected) {
+                    Some(&Row::Setting(i)) => self.reset_row(model, i),
+                    _ => return false,
+                }
+            }
+            Action::ResetAll => {
+                if !self.filter_on {
+                    return false;
+                }
+                self.reset_all(model);
             }
         }
         true
@@ -400,6 +552,71 @@ impl Menu {
         });
     }
 
+    /// Resets one setting back to its launch/default value.
+    fn reset_row(&mut self, model: &mut dyn MenuModel, i: usize) {
+        let info = model.infos()[i];
+        if !is_changed(model, &info) {
+            self.status = Some(format!("{} is already at its launch value", info.label));
+            return;
+        }
+        let _ = model.set(info.name, "");
+        let kept = if Self::any_restart(model, &[info.name]) {
+            self.keep(model)
+        } else {
+            String::new()
+        };
+        let back = model
+            .get(info.name)
+            .filter(|v| !v.is_empty())
+            .or_else(|| model.effective(info.name))
+            .unwrap_or_default();
+        let shown = shown(info.name, info.kind, &back);
+        self.status = Some(format!("{}: reset to {shown}{kept}", info.label));
+        if self.changed_only {
+            let remaining = self.rows(model);
+            if remaining.get(self.selected).is_none_or(|r| !selectable(r)) {
+                self.selected = first_selectable(&remaining);
+                self.scroll = 0;
+            }
+        }
+    }
+
+    /// Two-step reset of every changed setting back to its launch/default value.
+    fn reset_all(&mut self, model: &mut dyn MenuModel) {
+        let changed: Vec<&'static str> = model
+            .infos()
+            .iter()
+            .filter(|i| is_changed(model, i))
+            .map(|i| i.name)
+            .collect();
+        if changed.is_empty() {
+            self.reset_confirm = false;
+            self.status = Some("No changed settings to reset".into());
+            return;
+        }
+        if !self.reset_confirm {
+            self.reset_confirm = true;
+            self.status = Some(format!(
+                "Press Reset all again to reset {} changes (Esc cancels)",
+                changed.len()
+            ));
+            return;
+        }
+        self.reset_confirm = false;
+        for name in &changed {
+            let _ = model.set(name, "");
+        }
+        let kept = if Self::any_restart(model, &changed) {
+            self.keep(model)
+        } else {
+            String::new()
+        };
+        self.status = Some(format!("Reset {} changes{kept}", changed.len()));
+        if self.changed_only {
+            self.reset_selection(model);
+        }
+    }
+
     /// Every setting changed while running back to its launch value.
     fn undo(&mut self, model: &mut dyn MenuModel) {
         let changed: Vec<&'static str> = model
@@ -436,6 +653,76 @@ fn save_status(saved: std::io::Result<()>) -> String {
         }
         Err(e) => format!("Not saved: {e}"),
     }
+}
+
+/// Whether `info` currently differs from its effective launch/default value.
+pub fn is_changed(model: &dyn MenuModel, info: &Info) -> bool {
+    model.get(info.name) != model.launched(info.name)
+}
+
+/// Number of listed settings currently differing from their launch/default value.
+pub fn changed_count(model: &dyn MenuModel, expert: bool) -> usize {
+    model
+        .infos()
+        .iter()
+        .filter(|i| listed(i, expert) && is_changed(model, i))
+        .count()
+}
+
+/// Case-insensitive multi-token search across label, switch name, help, group and plain line.
+pub fn matches_query(info: &Info, query: &str) -> bool {
+    let q = query.trim();
+    if q.is_empty() {
+        return true;
+    }
+    let label = info.label.to_ascii_lowercase();
+    let name = info.name.to_ascii_lowercase();
+    let help = info.help.to_ascii_lowercase();
+    let group = info.group.to_ascii_lowercase();
+    let extra = super::display::plain(info.name)
+        .or_else(|| super::short::line(info.name))
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    q.split_whitespace().all(|tok| {
+        let tok = tok.to_ascii_lowercase();
+        label.contains(&tok)
+            || name.contains(&tok)
+            || help.contains(&tok)
+            || group.contains(&tok)
+            || extra.contains(&tok)
+    })
+}
+
+/// Matching settings across all listed tabs, grouped under their tab headings.
+pub fn filtered_rows(
+    model: &dyn MenuModel,
+    expert: bool,
+    query: &str,
+    changed_only: bool,
+) -> Vec<Row> {
+    let infos = model.infos();
+    let mut out = Vec::new();
+    for tab in tabs(model, expert) {
+        let Tab::Group(group) = tab else { continue };
+        let found: Vec<usize> = rows(model, tab, expert)
+            .into_iter()
+            .filter_map(|r| match r {
+                Row::Setting(i)
+                    if (!changed_only || is_changed(model, &infos[i]))
+                        && matches_query(&infos[i], query) =>
+                {
+                    Some(i)
+                }
+                _ => None,
+            })
+            .collect();
+        if found.is_empty() {
+            continue;
+        }
+        out.push(Row::Heading(group));
+        out.extend(found.into_iter().map(Row::Setting));
+    }
+    out
 }
 
 /// The rows of `tab`: a group's listed settings in the registry's order, or under its section
@@ -928,6 +1215,80 @@ mod tests {
         );
         let none = std::io::Error::new(std::io::ErrorKind::Unsupported, "no settings file (VICTORY_SETTINGS_FILE=none)");
         assert_eq!(save_status(Err(none)), "Not saved: no settings file in this run");
+    }
+
+    #[test]
+    fn filter_searches_across_tabs_by_label_switch_and_help_and_esc_clears() {
+        let _lock = registry_lock();
+        let mut model = Registry::default();
+        let mut m = opened(&mut model);
+        m.filter_on = true;
+        assert!(m.act(&mut model, Action::FocusSearch));
+        assert!(m.search_active);
+        for c in "ray".chars() {
+            assert!(m.act(&mut model, Action::SearchChar(c)));
+        }
+        let rows = m.rows(&model);
+        let names: Vec<&str> = rows.iter().filter_map(|r| match r { Row::Setting(i) => Some(model.infos()[*i].name), _ => None }).collect();
+        assert!(names.contains(&"VICTORY_RAY_TRACING"), "Display match");
+        assert!(names.contains(&"VICTORY_NATIVE_BVH"), "Shaders match by short/help");
+        assert!(names.contains(&"VICTORY_NATIVE_RT_BIND"), "Diagnostics match");
+        assert!(rows.iter().filter(|r| matches!(r, Row::Heading(_))).count() >= 3, "grouped by tab");
+        // Search by raw switch name works too.
+        assert!(m.act(&mut model, Action::ClearFilter));
+        assert!(m.act(&mut model, Action::FocusSearch));
+        for c in "victory_native_shadow".chars() {
+            assert!(m.act(&mut model, Action::SearchChar(c)));
+        }
+        let names: Vec<&str> = m.rows(&model).iter().filter_map(|r| match r { Row::Setting(i) => Some(model.infos()[*i].name), _ => None }).collect();
+        assert!(names.contains(&"VICTORY_NATIVE_SHADOW"));
+        assert!(m.act(&mut model, Action::SearchBackspace));
+        assert!(m.search.ends_with("shado"));
+        // Enter exits typing mode without clearing the filter.
+        assert!(m.act(&mut model, Action::Activate));
+        assert!(!m.search_active && m.is_filtering());
+        // First Esc clears the filter and keeps the menu open; second Esc closes it.
+        assert!(m.act(&mut model, Action::Close));
+        assert!(m.open && !m.is_filtering() && m.search.is_empty());
+        assert!(m.act(&mut model, Action::Close));
+        assert!(!m.open);
+    }
+
+    #[test]
+    fn changed_only_and_reset_row_and_two_step_reset_all() {
+        let _lock = registry_lock();
+        let mut model = Registry::with_save(|| Ok(()));
+        let mut m = opened(&mut model);
+        m.filter_on = true;
+        assert_eq!(changed_count(&model, false), 0);
+        // Change one live setting and one restart setting.
+        model.set("VICTORY_OVERLAY", "0").unwrap();
+        model.set("VICTORY_RAY_TRACING", "on").unwrap();
+        assert_eq!(changed_count(&model, false), 2);
+        assert!(m.act(&mut model, Action::ToggleChangedOnly));
+        assert!(m.changed_only);
+        let shown: Vec<&str> = m.rows(&model).iter().filter_map(|r| match r { Row::Setting(i) => Some(model.infos()[*i].name), _ => None }).collect();
+        assert_eq!(shown.len(), 2);
+        assert!(shown.contains(&"VICTORY_OVERLAY") && shown.contains(&"VICTORY_RAY_TRACING"));
+        // Reset the selected row only.
+        assert!(m.act(&mut model, Action::ResetRow));
+        assert_eq!(changed_count(&model, false), 1);
+        // Two-step Reset all: first arms confirm, Esc cancels without resetting.
+        assert!(m.act(&mut model, Action::ResetAll));
+        assert!(m.reset_confirm);
+        assert_eq!(changed_count(&model, false), 1);
+        assert!(m.act(&mut model, Action::Close));
+        assert!(!m.reset_confirm && m.open && m.changed_only);
+        // Two-step Reset all: arm then confirm resets the remaining setting.
+        assert!(m.act(&mut model, Action::ResetAll));
+        assert!(m.reset_confirm);
+        assert!(m.act(&mut model, Action::ResetAll));
+        assert!(!m.reset_confirm);
+        assert_eq!(changed_count(&model, false), 0);
+        assert!(model.pending_restart().is_empty());
+        assert!(m.rows(&model).is_empty(), "Changed only is now empty");
+        let _ = model.set("VICTORY_OVERLAY", "");
+        let _ = model.set("VICTORY_RAY_TRACING", "");
     }
 
     #[test]

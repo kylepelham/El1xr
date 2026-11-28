@@ -309,7 +309,6 @@ pub(super) const EXPERT: &[(&str, Apply)] = &[
     ("VICTORY_PLACED_INSIDE", Apply::Restart),
     ("VICTORY_PLACED_INSIDE_DIAG", Apply::Live),
     ("VICTORY_PLACED_LOOSE_KEY", Apply::Restart),
-    ("VICTORY_PLACEHOLDER_SKIP", Apply::Restart),
     ("VICTORY_PORT_CBV_PLACE", Apply::Restart),
     ("VICTORY_PREPARE_FLUSH", Apply::Restart),
     ("VICTORY_PREPARE_STACK_COMMIT", Apply::Restart),
