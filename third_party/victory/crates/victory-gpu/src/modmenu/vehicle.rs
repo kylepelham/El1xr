@@ -90,6 +90,14 @@ pub fn read_registry(read: Read, base: usize) -> Result<Vec<u32>, String> {
 /// which table Find vehicle reads.
 pub const STORE_RVA: usize = 0x856_e320;
 pub const STORE_BASE_RVA: usize = 0xab8_3ec0;
+/// The vehicle store: the create (`+0x4c204a0`) and the vehicle factory (`+0x3341ca0`) both search
+/// it first (same layout and base as [`STORE_RVA`]) and translate a loaded entry's key through its
+/// model (+0x10, then +0x10) before the general lookup. Its keys are the names scripts pass. The
+/// general store holds every kind of model, and the factory does not check the type: a non-vehicle
+/// model gave an entity that never showed (parts 20f, 21g-i).
+pub const VEHICLE_STORE_RVA: usize = 0xaae_38b8;
+/// Vehicles Spawn prefers when the vehicle store holds them loaded (joaat names the code uses).
+pub const PREFERRED: &[&str] = &["police", "taxi"];
 
 /// What the archetype store holds: its count and how many of its entries are loaded.
 pub fn primary_store(read: Read, base: usize) -> String {
@@ -122,7 +130,17 @@ pub fn primary_store(read: Read, base: usize) -> String {
 /// is 1 and its model at +0x10 is set: the title's lookup (`+0x17896e0`) and the create natives
 /// take exactly those, so a loaded model spawns at once with no request.
 pub fn store_entries(read: Read, base: usize) -> Result<Vec<(u32, bool)>, String> {
-    let hdr = le(read, base + STORE_RVA, 8).ok_or("store pointer not readable")? as usize;
+    store_entries_at(read, base, STORE_RVA)
+}
+
+/// The vehicle store's entries ([`VEHICLE_STORE_RVA`]): (vehicle name hash, loaded).
+pub fn vehicle_entries(read: Read, base: usize) -> Result<Vec<(u32, bool)>, String> {
+    store_entries_at(read, base, VEHICLE_STORE_RVA)
+}
+
+/// A store's entries at `store_rva` (a pointer to its header).
+pub fn store_entries_at(read: Read, base: usize, store_rva: usize) -> Result<Vec<(u32, bool)>, String> {
+    let hdr = le(read, base + store_rva, 8).ok_or("store pointer not readable")? as usize;
     if hdr == 0 {
         return Err("no archetype store".into());
     }
@@ -161,9 +179,9 @@ pub fn store_loaded(read: Read, base: usize, hash: u32) -> Option<bool> {
         .map(|e| e.1)
 }
 
-/// The store's models, the loaded ones first; how many are loaded.
+/// The vehicle store's models, the loaded ones first; how many are loaded.
 pub fn store_models(read: Read, base: usize) -> Result<(Vec<u32>, usize), String> {
-    let all = store_entries(read, base)?;
+    let all = vehicle_entries(read, base)?;
     let mut models: Vec<u32> = all.iter().filter(|e| e.1).map(|e| e.0).collect();
     let loaded = models.len();
     models.extend(all.iter().filter(|e| !e.1).map(|e| e.0));
@@ -338,6 +356,11 @@ static REAL_LOADED: AtomicUsize = AtomicUsize::new(0);
 static REAL_WANTED: AtomicBool = AtomicBool::new(false);
 /// The model the Spawn row uses (0: the one Find vehicle found).
 static PICK: AtomicU32 = AtomicU32::new(0);
+/// `#N` picks: the vehicle store's entry N, plus one (0: none).
+static PICK_INDEX: AtomicUsize = AtomicUsize::new(0);
+/// Spawns so far: each one stands [`ROW_M`] to the side of the last, so a row of them is told apart.
+static SPAWNS: AtomicUsize = AtomicUsize::new(0);
+pub const ROW_M: f32 = 5.0;
 static PICK_AT: AtomicUsize = AtomicUsize::new(0);
 
 pub fn real() -> Vec<u32> {
@@ -420,11 +443,44 @@ pub fn step_pick(at: usize, n: usize, picked: bool, v: &str) -> usize {
 /// `vehicle=`); any hash is taken, the spawn says whether the title has it. `found`: the model
 /// Find vehicle proved.
 pub fn name_set(v: &str) {
-    if v.trim().eq_ignore_ascii_case("found") {
+    if let Some(n) = v.trim().strip_prefix('#').and_then(|n| n.parse::<usize>().ok()) {
         PICK.store(0, Relaxed);
+        PICK_INDEX.store(n + 1, Relaxed);
+    } else if v.trim().eq_ignore_ascii_case("found") {
+        PICK.store(0, Relaxed);
+        PICK_INDEX.store(0, Relaxed);
     } else if let Some(m) = model_hash(v) {
         PICK.store(m, Relaxed);
+        PICK_INDEX.store(0, Relaxed);
     }
+}
+
+/// The store entry an `#N` pick names (its key), when it is loaded.
+fn indexed() -> Option<u32> {
+    let n = PICK_INDEX.load(Relaxed).checked_sub(1)?;
+    let all = vehicle_entries(&live_read, super::image_base()?).ok()?;
+    let e = all.get(n)?;
+    tracing::info!("mod menu: vehicle store #{n}: key {:#010x} loaded {}", e.0, e.1);
+    e.1.then_some(e.0)
+}
+
+/// `at` moved sideways (across `forward`, level) for the `k`th spawn: 0, +1, -1, +2, -2 rows.
+pub fn row(at: [f32; 3], forward: Option<[f32; 3]>, k: usize) -> [f32; 3] {
+    let side = match k % 5 {
+        0 => 0.0,
+        1 => 1.0,
+        2 => -1.0,
+        3 => 2.0,
+        _ => -2.0,
+    } * ROW_M;
+    let [x, y] = match forward {
+        Some([x, y, _]) if (x * x + y * y).sqrt() > 1e-3 => {
+            let n = (x * x + y * y).sqrt();
+            [x / n, y / n]
+        }
+        _ => [1.0, 0.0],
+    };
+    [at[0] - y * side, at[1] + x * side, at[2]]
 }
 
 pub fn name_get() -> String {
@@ -470,6 +526,9 @@ pub fn pick_get() -> String {
 /// The model the Spawn row spawns: the picked one, else the one Find vehicle found while it is
 /// loaded, else the first model the archetype store holds loaded now (0: none known).
 fn spawn_model(f: &Found) -> u32 {
+    if PICK_INDEX.load(Relaxed) != 0 {
+        return indexed().unwrap_or(0);
+    }
     match PICK.load(Relaxed) {
         0 if f.model != 0 && loaded_now(f.model) != Some(false) => f.model,
         0 => first_loaded().unwrap_or(f.model),
@@ -479,13 +538,21 @@ fn spawn_model(f: &Found) -> u32 {
 
 /// Whether the archetype store holds `model` loaded now (`None`: no title image, or not in it).
 fn loaded_now(model: u32) -> Option<bool> {
-    store_loaded(&live_read, super::image_base()?, model)
+    let all = vehicle_entries(&live_read, super::image_base()?).ok()?;
+    all.into_iter().find(|e| e.0 == model).map(|e| e.1)
 }
 
-/// The first model the archetype store holds loaded now.
+/// The vehicle Spawn uses with none picked: a [`PREFERRED`] one loaded now, else the first loaded.
 fn first_loaded() -> Option<u32> {
-    let all = store_entries(&live_read, super::image_base()?).ok()?;
-    all.into_iter().find(|e| e.1).map(|e| e.0)
+    pick_loaded(&vehicle_entries(&live_read, super::image_base()?).ok()?)
+}
+
+pub fn pick_loaded(all: &[(u32, bool)]) -> Option<u32> {
+    PREFERRED
+        .iter()
+        .map(|n| joaat(n))
+        .find(|h| all.contains(&(*h, true)))
+        .or_else(|| all.iter().find(|e| e.1).map(|e| e.0))
 }
 
 pub const REQUEST: &[(u64, u8)] = &[
@@ -719,6 +786,12 @@ fn try_create(
     let Some(pos) = coords(call, [lo, hi]) else {
         return Err("no position".into());
     };
+    if pos == [0.0; 3] {
+        // GET_ENTITY_COORDS does not resolve a created entity's handle (it reads 0,0,0 for 300
+        // ticks), yet the entity stands where it was asked (part 22b PNGs): a handle is the call
+        // having worked.
+        return Ok(([lo, hi], at));
+    }
     if dist(pos, at) <= NEAR {
         Ok(([lo, hi], pos))
     } else {
@@ -988,6 +1061,27 @@ pub fn spawn_tick(call: &mut Native) {
     if !ready && s.wait < LOAD_TICKS {
         return;
     }
+    if let Some(base) = super::image_base() {
+        let line = match vehicle_entries(&live_read, base) {
+            Ok(all) => {
+                let known: Vec<String> = PREFERRED
+                    .iter()
+                    .map(|n| {
+                        let e = all.iter().find(|e| e.0 == joaat(n));
+                        format!("{n}={}", e.map_or("absent", |e| if e.1 { "loaded" } else { "known" }))
+                    })
+                    .collect();
+                format!(
+                    "{} entries, {} loaded; {}",
+                    all.len(),
+                    all.iter().filter(|e| e.1).count(),
+                    known.join(" ")
+                )
+            }
+            Err(e) => e,
+        };
+        tracing::info!("mod menu: vehicle store (+0xaae38b8): {line}");
+    }
     if let Some(base) = super::image_base()
         && let Some((kinds, mine)) = store_kinds(&live_read, base, pick)
     {
@@ -999,7 +1093,8 @@ pub fn spawn_tick(call: &mut Native) {
         );
     }
     let fwd = camera_forward();
-    let line = match player(call).and_then(|p| coords(call, p)).map(|p| in_view(p, fwd)) {
+    let k = SPAWNS.fetch_add(1, Relaxed);
+    let line = match player(call).and_then(|p| coords(call, p)).map(|p| row(in_view(p, fwd), fwd, k)) {
         Some(at) => match try_create(call, f.create, f.slots, pick, at) {
             Ok((h, pos)) => {
                 *lock(&SPAWNED) = Some((pick, h));
@@ -1026,6 +1121,25 @@ pub fn spawn_tick(call: &mut Native) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_row_of_spawns_steps_sideways() {
+        let f = Some([0.0, 1.0, 0.0]);
+        assert_eq!(row([0.0, 0.0, 1.0], f, 0), [0.0, 0.0, 1.0]);
+        assert_eq!(row([0.0, 0.0, 1.0], f, 1), [-ROW_M, 0.0, 1.0]);
+        assert_eq!(row([0.0, 0.0, 1.0], f, 2), [ROW_M, 0.0, 1.0]);
+        assert_eq!(row([0.0, 0.0, 1.0], None, 3), [0.0, 2.0 * ROW_M, 1.0]);
+    }
+
+    #[test]
+    fn spawn_prefers_a_known_vehicle_loaded_now() {
+        let police = joaat("police");
+        let taxi = joaat("taxi");
+        assert_eq!(pick_loaded(&[(7, true), (taxi, true), (police, false)]), Some(taxi));
+        assert_eq!(pick_loaded(&[(7, false), (9, true)]), Some(9));
+        assert_eq!(pick_loaded(&[(police, true), (taxi, true)]), Some(police));
+        assert_eq!(pick_loaded(&[(7, false)]), None);
+    }
 
     #[test]
     fn in_view_goes_level_along_the_camera() {

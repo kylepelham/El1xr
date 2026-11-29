@@ -314,6 +314,10 @@ pub fn rows(action: &Action) -> Result<Vec<(&'static str, String)>, String> {
         ],
         Action::Freeze(b) => vec![("MOD_CLOCK_FREEZE", onoff(*b))],
         Action::Weather(w) => vec![("MOD_WEATHER", w.clone())],
+        Action::Vehicle(v) if v.starts_with('#') => vec![
+            ("MOD_VEHICLE_NAME", v.clone()),
+            ("MOD_VEHICLE_SPAWN", "spawn".into()),
+        ],
         Action::Vehicle(v) => vec![
             ("MOD_VEHICLE_NAME", v.clone()),
             ("MOD_VEHICLE_SPAWN", "spawn".into()),
@@ -1066,6 +1070,11 @@ fn check(action: &Action, call: &mut Native, world: &mut dyn World) -> Result<St
                 Err(format!("reads {name}"))
             }
         }
+        Action::Vehicle(v) if v.starts_with('#') => match world.spawn_line() {
+            Some(l) if l.starts_with("vehicle spawned") => Ok(l),
+            Some(l) => Err(l),
+            None => Err("no spawn yet".into()),
+        },
         Action::Vehicle(_) => match world.spawn_line() {
             Some(l) if l.starts_with("vehicle spawned") => {
                 let seat = world
