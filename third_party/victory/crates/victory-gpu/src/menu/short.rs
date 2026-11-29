@@ -19,6 +19,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_AMBIENT_DAY", "Exposure-calibrated daylight ambient cap and sun-following shadow floor."),
     ("VICTORY_AMBIENT_DEPTH_CHECK", "Checks depth before applying ambient stand-in light."),
     ("VICTORY_AMBIENT_FLOOR", "Minimum exposure-calibrated diffuse light for deep shadows and nights."),
+    ("VICTORY_AMBIENT_GEO_TILED", "Sky bound's geometric mean summed by 256 threads: same light, faster."),
     ("VICTORY_AMBIENT_ONCE_DIRECT", "Ambient one bounce keeps sun and lamp light; no black rooms or flicker."),
     ("VICTORY_AMBIENT_ONCE_SUB", "Subtracts our added indirect bounce instead of scaling radiance (stops strobe)."),
     ("VICTORY_AMBIENT_REFLECT", "Caps temporal reflections at a multiple of local ambient light."),
