@@ -610,10 +610,15 @@ pub(crate) fn settle_submit_core() {
     );
 }
 
+/// Whether `VICTORY_CCD_PLACE=split` placed this process.
+pub(crate) fn split_active() -> bool {
+    is_placed() && mode() == Mode::Split
+}
+
 /// `split`: places the calling thread (`what`, see [`split_side`]); whether it was split's to place.
 pub(crate) fn place_split(what: &str) -> bool {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
-    if mode() != Mode::Split || !is_placed() {
+    if !split_active() {
         return false;
     }
     let Some(p) = APPLIED.get() else {
