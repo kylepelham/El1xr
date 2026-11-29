@@ -65,6 +65,10 @@ pub trait MenuModel: Send {
     fn plain(&self) -> bool {
         false
     }
+    /// Whether this is the trainer, which opens on its player view ([`super::trainer_quick`]).
+    fn quick(&self) -> bool {
+        false
+    }
     /// Whether no game run has confirmed `name` yet (the plain style says so beside its label).
     fn untested(&self, _name: &str) -> bool {
         false
