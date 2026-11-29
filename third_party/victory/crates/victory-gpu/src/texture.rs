@@ -42,7 +42,7 @@ pub(crate) mod prepare_fenced;
 #[cfg(all(test, windows))]
 mod read_marks_tests;
 mod recheck_mips;
-mod reinterpret;
+pub(crate) mod reinterpret;
 pub(crate) mod settle_reread;
 mod short_remap;
 mod slice_len;
@@ -422,6 +422,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     crate::gpucost::mark(&list.list, || "ours: alias copy");
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("alias copy of {source:?} into {placed:?}"));
+    reinterpret::count(through.buffer.is_none());
     let Some(buffer) = &through.buffer else {
         alias_skip::under(&list.list, predicate.as_ref(), || match &through.from_parts {
             Some(parts) => inside_copy::record_direct(&list.list, from, to, parts),
