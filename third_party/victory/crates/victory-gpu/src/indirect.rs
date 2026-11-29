@@ -848,6 +848,14 @@ fn record_clamp_as(
         ),
     ];
     let skip = usize::from(!waits);
+    // (Androtim/MiniVI #64, 92959cd6) After the clamp, transitioning `dst`
+    // `UNORDERED_ACCESS -> INDIRECT_ARGUMENT` already orders the clamp's writes
+    // to `dst` before `ExecuteIndirect`, and `budget` is ordered by the next
+    // clamp's entry barrier (and by `card_budget::end_run` at list close).
+    // With `VICTORY_CLAMP_NO_GLOBAL_UAV=1` we skip the redundant global NULL
+    // `uav_barrier()` after the clamp so unrelated in-flight GPU work is not
+    // stalled ~2,000 times per frame.
+    let skip_after = clamp_after_skip(waits, clamp_no_global_uav());
     unsafe {
         // Earlier shader writes (the title's argument and count passes) first.
         l.ResourceBarrier(&first[skip..]);
@@ -861,9 +869,24 @@ fn record_clamp_as(
             l.SetComputeRootUnorderedAccessView(4, budget);
             l.Dispatch(records.div_ceil(64), 1, 1);
         }
-        l.ResourceBarrier(&second[skip..]);
+        l.ResourceBarrier(&second[skip_after..]);
     }
     true
+}
+
+/// (Androtim/MiniVI #64) `VICTORY_CLAMP_NO_GLOBAL_UAV=1` (live, off by default):
+/// skips the redundant global NULL UAV barrier after `record_clamp_as`, keeping
+/// only the `UNORDERED_ACCESS -> INDIRECT_ARGUMENT` transition on `dst`.
+pub(super) fn clamp_no_global_uav() -> bool {
+    static ON: victory_core::settings::Live =
+        victory_core::settings::Live::flag("VICTORY_CLAMP_NO_GLOBAL_UAV");
+    ON.get_bool()
+}
+
+/// Index into `second = [uav_barrier(), transition(dst)]` in [`record_clamp_as`].
+#[inline]
+const fn clamp_after_skip(waits: bool, no_global_uav: bool) -> usize {
+    if !waits || no_global_uav { 1 } else { 0 }
 }
 
 /// (Neptune) A record clamped ahead of its list ([`record_ahead`]): the
@@ -3186,6 +3209,33 @@ void work() {
         assert!(
             least.iter().all(|us| us.is_finite() && *us > 0.0),
             "the card gave no time for a batch"
+        );
+    }
+}
+
+
+#[cfg(test)]
+mod clamp_no_global_uav_tests {
+    use super::*;
+
+    #[test]
+    fn clamp_after_skip_drops_only_post_clamp_uav_when_enabled() {
+        // Default OFF: matches previous `usize::from(!waits)`.
+        assert_eq!(clamp_after_skip(true, false), 0);
+        assert_eq!(clamp_after_skip(false, false), 1);
+        // Enabled ON: always skips `second[0]` (NULL UAV barrier), keeps `second[1]` (transition).
+        assert_eq!(clamp_after_skip(true, true), 1);
+        assert_eq!(clamp_after_skip(false, true), 1);
+    }
+
+    #[test]
+    fn clamp_no_global_uav_is_live_and_defaults_off() {
+        victory_core::settings::check_live(
+            "VICTORY_CLAMP_NO_GLOBAL_UAV",
+            "1",
+            clamp_no_global_uav,
+            false,
+            true,
         );
     }
 }

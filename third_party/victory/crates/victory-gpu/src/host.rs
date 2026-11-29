@@ -932,7 +932,9 @@ fn create() -> windows::core::Result<Host> {
         // stopped (run 54, 08:32:01 to 08:32:06). Left as it is by default:
         // whether the card is slower with the shaders it then keeps is not
         // known.
-        if std::env::var_os("VICTORY_D3D12_BACKGROUND").is_some_and(|v| v == "0")
+        if crate::bg_proc::enabled() {
+            crate::bg_proc::apply(&device);
+        } else if std::env::var_os("VICTORY_D3D12_BACKGROUND").is_some_and(|v| v == "0")
             && let Ok(device6) = device.cast::<ID3D12Device6>()
         {
             let set = device6.SetBackgroundProcessingMode(
@@ -6840,8 +6842,18 @@ impl std::hash::Hasher for AddressHash {
     }
 
     fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.write_u64(u64::from(b));
+        // (PastiiJay/klbf-lab #241) Eight bytes a round instead of one byte per
+        // multiply: byte arrays and tuples hash in chunks of 8 bytes, with the
+        // remainder length folded into the top byte so trailing zeros still count.
+        let mut words = bytes.chunks_exact(8);
+        for w in &mut words {
+            self.write_u64(u64::from_le_bytes(w.try_into().unwrap_or([0; 8])));
+        }
+        let rest = words.remainder();
+        if !rest.is_empty() {
+            let mut last = [0u8; 8];
+            last[..rest.len()].copy_from_slice(rest);
+            self.write_u64(u64::from_le_bytes(last) ^ ((rest.len() as u64) << 56));
         }
     }
 
@@ -6855,6 +6867,59 @@ impl std::hash::Hasher for AddressHash {
 }
 
 type ByCopy<T> = std::collections::HashMap<usize, T, std::hash::BuildHasherDefault<AddressHash>>;
+
+#[cfg(test)]
+mod address_hash_tests {
+    use super::AddressHash;
+    use std::collections::HashSet;
+    use std::hash::{BuildHasher, BuildHasherDefault, Hasher};
+
+    fn hash_of<T: std::hash::Hash>(v: &T) -> u64 {
+        BuildHasherDefault::<AddressHash>::default().hash_one(v)
+    }
+
+    #[test]
+    fn byte_runs_hash_every_byte_and_length() {
+        let a = [0x1122_3344_5566_7788u64, 1, 2, 3];
+        assert_eq!(hash_of(&a), hash_of(&[0x1122_3344_5566_7788u64, 1, 2, 3]));
+        for word in 0..4 {
+            for byte in 0..8 {
+                let mut b = a;
+                b[word] ^= 1 << (8 * byte);
+                assert_ne!(hash_of(&a), hash_of(&b), "word {word} byte {byte}");
+            }
+        }
+        assert_ne!(hash_of(&[1u32, 2, 3]), hash_of(&[1u32, 2, 3, 0]));
+        let mut h1 = AddressHash::default();
+        h1.write(&[5, 0, 0]);
+        let mut h2 = AddressHash::default();
+        h2.write(&[5, 0]);
+        assert_ne!(h1.finish(), h2.finish());
+    }
+
+    #[test]
+    fn zero_collisions_and_spread_on_descriptor_and_address_keys() {
+        let mut desc_hashes = HashSet::with_capacity(4096);
+        for i in 0..4096u64 {
+            let mut desc = [0u8; 32];
+            desc[0..8].copy_from_slice(&(0xd_0000_0000u64 + i * 64).to_le_bytes());
+            desc[8..16].copy_from_slice(&(i * 0x1000).to_le_bytes());
+            desc[16..24].copy_from_slice(&0x0000_0000_0001_0000u64.to_le_bytes());
+            desc[24..32].copy_from_slice(&(i % 17).to_le_bytes());
+            let mut h = AddressHash::default();
+            h.write(&desc);
+            assert!(desc_hashes.insert(h.finish()), "collision at descriptor {i}");
+        }
+        let mut addr_hashes = HashSet::with_capacity(4096);
+        for i in 0..4096usize {
+            let addr = 0x0000_7ff0_0000_0000usize + i * 0x10000;
+            assert!(addr_hashes.insert(hash_of(&addr)), "collision at addr {i}");
+        }
+        // Low 8 bits spread across buckets (at least 200 of 256 buckets hit).
+        let buckets: HashSet<u8> = desc_hashes.iter().map(|&h| h as u8).collect();
+        assert!(buckets.len() >= 200, "poor low-bit spread: {} buckets", buckets.len());
+    }
+}
 
 /// One thing a flush of a [`Batch`] does to a host copy, in the order of
 /// the submission's steps for that copy.

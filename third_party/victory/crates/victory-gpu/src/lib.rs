@@ -101,6 +101,8 @@ mod bake_world_own;
 #[cfg(windows)]
 mod boot_cpu;
 #[cfg(windows)]
+mod bg_proc;
+#[cfg(windows)]
 mod bind_hash;
 #[cfg(windows)]
 mod root_memo;
