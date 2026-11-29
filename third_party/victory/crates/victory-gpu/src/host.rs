@@ -305,10 +305,7 @@ fn sweep() {
     crate::flicker_catch::periodic::ran(crate::flicker_catch::periodic::Task::Sweep);
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
-    crate::reap_idle::timed(|| {
-        crate::texture::let_go_idle();
-        crate::resource::let_go_idle();
-    });
+    crate::reap_idle::timed(crate::texture::let_go_idle, crate::resource::let_go_idle);
 }
 
 /// Drops `object` once every submission running now has finished: at once

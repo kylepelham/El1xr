@@ -49,7 +49,8 @@ const HANDED: usize = 0;
 const SWEEPS: usize = 1;
 const SWEEP_US: usize = 2;
 const LONGEST_US: usize = 3;
-static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+const STAGING_US: usize = 4;
+static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// Drops `object`: with the switch through `crate::host::retire`, without it
 /// here and now, as before.
@@ -62,10 +63,13 @@ pub(crate) fn hand<T: 'static>(object: T) {
     }
 }
 
-/// The sweep's let-go passes, timed for the line.
-pub(crate) fn timed(passes: impl FnOnce()) {
+/// The sweep's let-go passes (staging buffers, then textures' host copies
+/// and twins), timed for the line.
+pub(crate) fn timed(staging: impl FnOnce(), textures: impl FnOnce()) {
     let at = Instant::now();
-    passes();
+    staging();
+    COUNTS[STAGING_US].fetch_add(at.elapsed().as_micros() as u64, Relaxed);
+    textures();
     let us = at.elapsed().as_micros() as u64;
     COUNTS[SWEEPS].fetch_add(1, Relaxed);
     COUNTS[SWEEP_US].fetch_add(us, Relaxed);
@@ -74,17 +78,18 @@ pub(crate) fn timed(passes: impl FnOnce()) {
 
 /// The frame line's, once a sweep ran since the last one.
 pub(crate) fn line(frames: f64) {
-    let [handed, sweeps, us, longest] =
-        [HANDED, SWEEPS, SWEEP_US, LONGEST_US].map(|i| COUNTS[i].swap(0, Relaxed));
+    let [handed, sweeps, us, longest, staging] =
+        [HANDED, SWEEPS, SWEEP_US, LONGEST_US, STAGING_US].map(|i| COUNTS[i].swap(0, Relaxed));
     if sweeps == 0 && handed == 0 {
         return;
     }
     let frames = frames.max(1.0);
     tracing::info!(
         "idle let go per frame (VICTORY_REAP_IDLE={}): {:.2} ms in {sweeps} sweeps' texture and staging passes \
-         (longest {:.2} ms), {:.1} staging buffers and twins handed to the reaper",
+         ({:.2} ms of it the staging pass; longest sweep {:.2} ms), {:.1} staging buffers and twins handed to the reaper",
         u8::from(on()),
         us as f64 / 1e3 / frames,
+        staging as f64 / 1e3 / frames,
         longest as f64 / 1e3,
         handed as f64 / frames,
     );
@@ -136,7 +141,7 @@ mod tests {
     #[test]
     fn timed_sweeps_are_counted_with_their_longest() {
         let before = COUNTS[SWEEPS].load(Relaxed);
-        timed(|| std::thread::sleep(std::time::Duration::from_millis(2)));
+        timed(|| std::thread::sleep(std::time::Duration::from_millis(2)), || {});
         assert!(COUNTS[SWEEPS].load(Relaxed) > before);
         assert!(COUNTS[LONGEST_US].load(Relaxed) >= 2_000);
     }
