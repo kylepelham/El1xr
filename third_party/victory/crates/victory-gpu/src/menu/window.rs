@@ -710,7 +710,7 @@ mod tests {
         }
         let _lock = super::super::model::registry_lock();
         hook_display();
-        let _clear = Clear(&["VICTORY_MENU_PLAYER", "VICTORY_UPSCALE", "VICTORY_UPSCALE_QUALITY", "VICTORY_RAY_TRACING"]);
+        let _clear = Clear(&["VICTORY_MENU_PLAYER", "VICTORY_UPSCALE", "VICTORY_UPSCALE_QUALITY", "VICTORY_RAY_TRACING", "VICTORY_WINDOW_MODE"]);
         victory_core::settings::set("VICTORY_MENU_PLAYER", "1").unwrap();
         let mut d = Driver::new(Box::new(Registry::default()));
         d.tick(0, &[Key::Hotkey], 0, 0);
@@ -718,7 +718,7 @@ mod tests {
         assert!(d.menu.open && d.menu.player_view());
         let sizes = [(1920, 1080, "1080"), (2560, 1440, "1440"), (3840, 2160, "4k")];
         let mut first = None;
-        for (i, title) in ["display", "graphics", "performance", "advanced"].iter().enumerate() {
+        for (i, title) in super::super::player::TITLES.iter().map(|t| t.to_ascii_lowercase()).enumerate() {
             d.menu.tab = Tab::Player(i as u8);
             d.menu.selected = super::super::player::first_selectable(&d.menu.player_rows(&*d.model));
             for (w, h, tag) in sizes {
@@ -736,9 +736,19 @@ mod tests {
         victory_core::settings::set("VICTORY_UPSCALE_QUALITY", "quality").unwrap();
         victory_core::settings::set("VICTORY_RAY_TRACING", "on").unwrap();
         d.menu.tab = Tab::Player(0);
-        d.menu.selected = 2;
+        d.menu.selected = 3;
         for (w, h, tag) in sizes {
             save(&format!("player_1_display_dlss_{tag}.png"), &mut d, w, h);
+        }
+        // Window mode set to Borderless from its row (selected, the accent on its value).
+        d.menu.selected = 0;
+        assert_eq!(d.menu.player_rows(&*d.model)[0], super::super::player::Item::WindowMode);
+        d.tick(40, &[Key::Right], 0, 0);
+        d.tick(50, &[], 0, 0);
+        assert_eq!(d.model.get("VICTORY_WINDOW_MODE").as_deref(), Some("borderless"));
+        assert!(super::super::player::waiting(&*d.model).iter().all(|n| *n != "VICTORY_WINDOW_MODE"), "live: never waits");
+        for (w, h, tag) in sizes {
+            save(&format!("player_7_display_window_mode_{tag}.png"), &mut d, w, h);
         }
         // The Advanced entry opens the full menu.
         d.menu.tab = Tab::Player(super::super::player::ADVANCED);
@@ -771,8 +781,8 @@ mod tests {
         d.tick(0, &[Key::Hotkey], 0, 0);
         d.tick(30, &[], 0, 0);
         assert!(d.menu.open && d.menu.player_view());
-        d.menu.selected = 2;
-        assert_eq!(d.menu.player_rows(&*d.model)[2], super::super::player::Item::Quality);
+        d.menu.selected = 3;
+        assert_eq!(d.menu.player_rows(&*d.model)[3], super::super::player::Item::Quality);
         d.tick(60, &[Key::Right], 0, 0);
         d.tick(90, &[], 0, 0);
         assert_eq!(d.model.get("VICTORY_UPSCALE_QUALITY").as_deref(), Some("balanced"));

@@ -597,6 +597,28 @@ def test_mute_switch_sets_victory_mute_and_allows_override(tmp_path, faux_outil)
     assert _valeurs(fini.stdout)["VICTORY_MUTE"] == "0"
 
 
+def test_window_mode_sets_victory_window_mode_and_allows_override(tmp_path, faux_outil):
+    texte = _lanceur()
+    assert "[ValidateSet('windowed', 'borderless')][string]$WindowMode" in texte
+
+    fini, _, _, _ = _lancer(tmp_path / "default", faux_outil, echo=("VICTORY_WINDOW_MODE",))
+    assert fini.returncode == CODE_SORTIE_VICTORY, fini.stderr
+    assert _valeurs(fini.stdout)["VICTORY_WINDOW_MODE"] == "unset"
+
+    fini, _, _, _ = _lancer(
+        tmp_path / "borderless", faux_outil, echo=("VICTORY_WINDOW_MODE",), commande="-WindowMode borderless"
+    )
+    assert fini.returncode == CODE_SORTIE_VICTORY, fini.stderr
+    assert _valeurs(fini.stdout)["VICTORY_WINDOW_MODE"] == "borderless"
+
+    fini, _, _, _ = _lancer(
+        tmp_path / "override", faux_outil, echo=("VICTORY_WINDOW_MODE",),
+        commande="-WindowMode borderless -Override @{ VICTORY_WINDOW_MODE = 'windowed' }",
+    )
+    assert fini.returncode == CODE_SORTIE_VICTORY, fini.stderr
+    assert _valeurs(fini.stdout)["VICTORY_WINDOW_MODE"] == "windowed"
+
+
 def test_frame_gen_switch_adds_what_dlss_g_needs(tmp_path, faux_outil):
     noms = ("VICTORY_FRAME_GEN", "VICTORY_CAMERA_CAPTURE", "VICTORY_DLSSG_EVERY_FRAME", "VICTORY_STREAMLINE_DIR")
     fini, _, _, _ = _lancer(tmp_path / "default", faux_outil, echo=noms)

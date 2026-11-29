@@ -19,9 +19,9 @@ pub fn enabled() -> bool {
 }
 
 /// The player tabs' titles, then the Advanced entry's.
-pub const TITLES: [&str; 4] = ["Display", "Graphics", "Performance", "Advanced"];
+pub const TITLES: [&str; 5] = ["Display", "Graphics", "Performance", "Game", "Advanced"];
 /// [`Tab::Player`]'s index of the Advanced entry.
-pub const ADVANCED: u8 = 3;
+pub const ADVANCED: u8 = 4;
 
 /// The player view's tabs, the Advanced entry last.
 pub fn tabs() -> Vec<Tab> {
@@ -60,6 +60,7 @@ pub fn contrast(a: [u8; 3], b: [u8; 3]) -> f64 {
 /// One line of a player tab.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Item {
+    WindowMode,
     Resolution,
     Upscaling,
     Quality,
@@ -70,8 +71,14 @@ pub enum Item {
     FrameGen,
     FrameCap,
     Vsync,
+    VariableRefresh,
     Overlay,
+    SkipIntro,
+    Sound,
+    Trainer,
     ReportKey,
+    /// The screenshot key, as a reminder: no value, never selected.
+    Screenshots,
     /// The Advanced entry's warning: text only.
     Warning,
     OpenAdvanced,
@@ -79,12 +86,13 @@ pub enum Item {
 
 impl Item {
     pub fn selectable(self) -> bool {
-        !matches!(self, Item::Readout | Item::Warning)
+        !matches!(self, Item::Readout | Item::Warning | Item::Screenshots)
     }
 
     /// The row's label.
     pub fn label(self) -> &'static str {
         match self {
+            Item::WindowMode => "Window mode",
             Item::Resolution => "Resolution",
             Item::Upscaling => "Upscaling",
             Item::Quality => "Upscaling quality",
@@ -94,8 +102,13 @@ impl Item {
             Item::FrameGen => "Frame generation",
             Item::FrameCap => "Frame-rate limit",
             Item::Vsync => "V-sync",
+            Item::VariableRefresh => "Variable refresh",
             Item::Overlay => "Performance overlay",
+            Item::SkipIntro => "Skip intro",
+            Item::Sound => "Game sound",
+            Item::Trainer => "Trainer (F8)",
             Item::ReportKey => "Problem report key",
+            Item::Screenshots => "Screenshots",
             Item::Warning => "These settings are for testing and troubleshooting.",
             Item::OpenAdvanced => "Open advanced settings",
         }
@@ -130,6 +143,7 @@ impl Item {
     /// The row's one short sentence.
     pub fn sentence(self) -> &'static str {
         match self {
+            Item::WindowMode => "Borderless fills the whole screen; a window can be moved and sized.",
             Item::Resolution => "The size of the picture. Native matches your monitor.",
             Item::Upscaling => UPSCALING[2],
             Item::Quality => "Higher quality draws more pixels; lower runs faster.",
@@ -141,7 +155,12 @@ impl Item {
             Item::FrameGen => "Adds an extra frame between each pair, for smoother motion.",
             Item::FrameCap => "The most frames drawn each second.",
             Item::Vsync => "Stops tearing by waiting for your screen; adds a little delay.",
+            Item::VariableRefresh => "For G-SYNC and FreeSync screens: each frame shows when it is ready.",
             Item::Overlay => "Shows the frame rate in the top-left corner of the game.",
+            Item::SkipIntro => "Starts at the title screen, without the logos and the opening movie.",
+            Item::Sound => "Muted starts the game silent; nothing else changes.",
+            Item::Trainer => "F8 opens the single-player trainer: time, weather, vehicles and more.",
+            Item::Screenshots => "F12 saves a picture to your Pictures folder, under Neptune.",
             Item::ReportKey => {
                 "Hold F11, or View and RS, to save a report of the last few seconds."
             }
@@ -153,6 +172,7 @@ impl Item {
     /// The registry settings the row writes.
     pub fn names(self) -> &'static [&'static str] {
         match self {
+            Item::WindowMode => &["VICTORY_WINDOW_MODE"],
             Item::Resolution => &["VICTORY_RESOLUTION"],
             Item::Upscaling => &["VICTORY_UPSCALE"],
             Item::Quality => &["VICTORY_UPSCALE_QUALITY"],
@@ -161,9 +181,13 @@ impl Item {
             Item::FrameGen => &["VICTORY_FRAME_GEN"],
             Item::FrameCap => &["VICTORY_PRESENT_CAP"],
             Item::Vsync => &["VICTORY_PRESENT_SYNC"],
+            Item::VariableRefresh => &["VICTORY_PRESENT_TEARING"],
             Item::Overlay => &["VICTORY_OVERLAY", "VICTORY_FRAME_GRAPH"],
+            Item::SkipIntro => &["VICTORY_SKIP_INTRO"],
+            Item::Sound => &["VICTORY_MUTE"],
+            Item::Trainer => &["VICTORY_MOD_MENU"],
             Item::ReportKey => &["VICTORY_REPORT_KEY"],
-            Item::Readout | Item::Warning | Item::OpenAdvanced => &[],
+            Item::Readout | Item::Warning | Item::OpenAdvanced | Item::Screenshots => &[],
         }
     }
 }
@@ -181,7 +205,7 @@ pub fn rows(tab: u8, get: &dyn Fn(&str) -> Option<String>) -> Vec<Item> {
                 .unwrap_or_default()
                 .trim()
                 .to_ascii_lowercase();
-            let mut v = vec![Item::Resolution, Item::Upscaling];
+            let mut v = vec![Item::WindowMode, Item::Resolution, Item::Upscaling];
             if matches!(upscale.as_str(), "stretch" | "dlss") {
                 v.push(Item::Quality);
             }
@@ -192,7 +216,8 @@ pub fn rows(tab: u8, get: &dyn Fn(&str) -> Option<String>) -> Vec<Item> {
             v
         }
         1 => vec![Item::RayTracing, Item::FrameGen],
-        2 => vec![Item::FrameCap, Item::Vsync, Item::Overlay, Item::ReportKey],
+        2 => vec![Item::FrameCap, Item::Vsync, Item::VariableRefresh, Item::Overlay],
+        3 => vec![Item::SkipIntro, Item::Sound, Item::Trainer, Item::ReportKey, Item::Screenshots],
         _ => vec![Item::Warning, Item::OpenAdvanced],
     }
 }
@@ -239,6 +264,7 @@ const SHARPNESS_STEPS: u32 = 10;
 fn choices(item: Item, native: Option<(u32, u32)>) -> Vec<(String, String)> {
     let pair = |v: &str, t: &str| (v.to_string(), t.to_string());
     match item {
+        Item::WindowMode => vec![pair("windowed", "Windowed"), pair("borderless", "Borderless")],
         Item::Resolution => render_plan::RESOLUTIONS
             .iter()
             .map(|&r| {
@@ -289,13 +315,16 @@ fn choices(item: Item, native: Option<(u32, u32)>) -> Vec<(String, String)> {
                 )
             })
             .collect(),
-        Item::Vsync | Item::ReportKey => vec![pair("0", "Off"), pair("1", "On")],
+        Item::Vsync | Item::ReportKey | Item::VariableRefresh | Item::SkipIntro | Item::Trainer => {
+            vec![pair("0", "Off"), pair("1", "On")]
+        }
+        Item::Sound => vec![pair("0", "On"), pair("1", "Muted")],
         Item::Overlay => vec![
             pair("off", "Off"),
             pair("fps", "FPS"),
             pair("graph", "FPS and graph"),
         ],
-        Item::Readout | Item::Warning => Vec::new(),
+        Item::Readout | Item::Warning | Item::Screenshots => Vec::new(),
         Item::OpenAdvanced => vec![pair("open", "Open")],
     }
 }
@@ -319,6 +348,7 @@ fn current(item: Item, get: &dyn Fn(&str) -> Option<String>, list: &[(String, St
                 .map_or("3840x2160".to_string(), |(r, _)| r);
             find(r.trim()).unwrap_or(1)
         }
+        Item::WindowMode => usize::from(value("VICTORY_WINDOW_MODE").as_deref() == Some("borderless")),
         Item::Upscaling => value("VICTORY_UPSCALE").and_then(|v| find(&v)).unwrap_or(0),
         Item::Quality => {
             find(&value("VICTORY_UPSCALE_QUALITY").unwrap_or(render_plan::DEFAULT_QUALITY.into()))
@@ -345,6 +375,11 @@ fn current(item: Item, get: &dyn Fn(&str) -> Option<String>, list: &[(String, St
                 > 0,
         ),
         Item::ReportKey => usize::from(is_on(get("VICTORY_REPORT_KEY"), "1")),
+        Item::VariableRefresh => usize::from(is_on(get("VICTORY_PRESENT_TEARING"), "1")),
+        Item::Trainer => usize::from(is_on(get("VICTORY_MOD_MENU"), "1")),
+        // As the game reads them at start: `1`, `true` (and for the intro `yes`, `on`).
+        Item::SkipIntro => usize::from(value("VICTORY_SKIP_INTRO").is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))),
+        Item::Sound => usize::from(value("VICTORY_MUTE").is_some_and(|v| matches!(v.as_str(), "1" | "true"))),
         Item::Overlay => match (
             is_on(get("VICTORY_OVERLAY"), "0"),
             is_on(get("VICTORY_FRAME_GRAPH"), "1"),
@@ -353,7 +388,7 @@ fn current(item: Item, get: &dyn Fn(&str) -> Option<String>, list: &[(String, St
             (false, false) => 1,
             (false, true) => 2,
         },
-        Item::Readout | Item::Warning | Item::OpenAdvanced => 0,
+        Item::Readout | Item::Warning | Item::OpenAdvanced | Item::Screenshots => 0,
     }
 }
 
@@ -466,7 +501,12 @@ pub fn readout(
 
 /// The player label of a setting that waits for a restart, or `None` for advanced settings.
 fn label_of(name: &str) -> Option<&'static str> {
-    const ITEMS: [Item; 10] = [
+    const ITEMS: [Item; 15] = [
+        Item::VariableRefresh,
+        Item::SkipIntro,
+        Item::Sound,
+        Item::Trainer,
+        Item::WindowMode,
         Item::Resolution,
         Item::Upscaling,
         Item::Quality,
@@ -558,6 +598,10 @@ pub fn apply(model: &mut dyn MenuModel, item: Item, dir: i32) -> Option<Option<S
 
 /// Whether a change of `item` waits for the next start.
 pub fn waits(model: &dyn MenuModel, item: Item) -> bool {
+    // The overlay itself turns on and off at once; only adding or dropping its graph waits.
+    if item == Item::Overlay {
+        return waiting(model).contains(&"VICTORY_FRAME_GRAPH");
+    }
     item.names()
         .iter()
         .any(|n| model.apply_of(n) != Apply::Live)
@@ -615,7 +659,13 @@ mod tests {
         move |n: &str| map.get(n).cloned()
     }
 
-    const ALL: [Item; 13] = [
+    const ALL: [Item; 19] = [
+        Item::VariableRefresh,
+        Item::SkipIntro,
+        Item::Sound,
+        Item::Trainer,
+        Item::Screenshots,
+        Item::WindowMode,
         Item::Resolution,
         Item::Upscaling,
         Item::Quality,
@@ -656,7 +706,7 @@ mod tests {
     /// the Advanced entry.
     #[test]
     fn rows_are_plain_language() {
-        assert_eq!(TITLES.len(), 4);
+        assert_eq!(TITLES.len(), 5);
         for item in ALL {
             for text in std::iter::once(item.label()).chain(item.sentences()) {
                 assert!(!text.contains("VICTORY_") && !text.contains('_'), "{text}");
@@ -682,11 +732,12 @@ mod tests {
     fn display_rows_follow_the_upscaler() {
         assert_eq!(
             rows(0, &with(&[])),
-            [Item::Resolution, Item::Upscaling, Item::Readout]
+            [Item::WindowMode, Item::Resolution, Item::Upscaling, Item::Readout]
         );
         assert_eq!(
             rows(0, &with(&[("VICTORY_UPSCALE", "stretch")])),
             [
+                Item::WindowMode,
                 Item::Resolution,
                 Item::Upscaling,
                 Item::Quality,
@@ -696,6 +747,7 @@ mod tests {
         assert_eq!(
             rows(0, &with(&[("VICTORY_UPSCALE", "DLSS")])),
             [
+                Item::WindowMode,
                 Item::Resolution,
                 Item::Upscaling,
                 Item::Quality,
@@ -706,7 +758,7 @@ mod tests {
         assert_eq!(rows(1, &with(&[])), [Item::RayTracing, Item::FrameGen]);
         assert_eq!(
             rows(2, &with(&[])),
-            [Item::FrameCap, Item::Vsync, Item::Overlay, Item::ReportKey]
+            [Item::FrameCap, Item::Vsync, Item::VariableRefresh, Item::Overlay]
         );
         assert_eq!(
             rows(ADVANCED, &with(&[])),
@@ -932,6 +984,85 @@ mod tests {
         for name in ["VICTORY_UPSCALE", "VICTORY_UPSCALE_QUALITY", "VICTORY_RESOLUTION"] {
             let _ = model.set(name, "");
         }
+    }
+
+    /// The Window mode row: Windowed by default, Borderless when set; it changes at once, so it
+    /// never waits for a restart.
+    #[test]
+    fn window_mode_row_reads_and_steps() {
+        assert_eq!(value_text(Item::WindowMode, &with(&[]), None), "Windowed");
+        let borderless = with(&[("VICTORY_WINDOW_MODE", "borderless")]);
+        assert_eq!(value_text(Item::WindowMode, &borderless, None), "Borderless");
+        assert_eq!(step(Item::WindowMode, &with(&[]), 1), [("VICTORY_WINDOW_MODE", "borderless".to_string())]);
+        assert_eq!(step(Item::WindowMode, &borderless, -1), [("VICTORY_WINDOW_MODE", "windowed".to_string())]);
+        assert!(step(Item::WindowMode, &borderless, 1).is_empty());
+        assert_eq!(all_values(Item::WindowMode, None), ["Windowed", "Borderless"]);
+        assert_eq!(
+            victory_core::settings::info("VICTORY_WINDOW_MODE").map(|i| i.apply),
+            Some(victory_core::settings::Apply::Live)
+        );
+    }
+
+    /// Every player row writes registry settings that exist, are not expert-only, and accept
+    /// every value the row offers (as the menu's own `set` checks them); the shown value reads
+    /// the written one back.
+    #[test]
+    fn every_row_maps_to_a_real_setting() {
+        use super::super::model::registry_lock;
+        let _lock = registry_lock();
+        for item in ALL {
+            for &name in item.names() {
+                let info = victory_core::settings::info(name).unwrap_or_else(|| panic!("{item:?}: {name} not registered"));
+                assert!(!info.expert, "{item:?}: {name} is expert-only");
+            }
+            let get0 = |n: &str| victory_core::settings::get(n);
+            let n = all_values(item, None).len();
+            // Walk the choices from the first to the last through `step`, as the row does.
+            while step(item, &get0, -1).iter().all(|(name, v)| victory_core::settings::set(name, v).is_ok()) && can_step(item, &get0, -1) {}
+            for k in 0..n {
+                assert_eq!(value_text(item, &get0, None), all_values(item, None)[k], "{item:?}");
+                for (name, v) in step(item, &get0, 1) {
+                    victory_core::settings::set(name, &v).unwrap_or_else(|e| panic!("{item:?}: {name}={v}: {e}"));
+                }
+            }
+            for &name in item.names() {
+                let _ = victory_core::settings::set(name, "");
+            }
+        }
+    }
+
+    /// "restart needed" beside restart-only rows; the overlay only while its graph change waits.
+    #[test]
+    fn restart_needed_follows_how_each_row_applies() {
+        use super::super::model::{Registry, registry_lock};
+        let _lock = registry_lock();
+        let mut model = Registry::default();
+        for item in [Item::SkipIntro, Item::Sound, Item::Trainer, Item::VariableRefresh, Item::ReportKey] {
+            assert!(waits(&model, item), "{item:?}");
+        }
+        for item in [Item::WindowMode, Item::FrameCap, Item::Vsync, Item::Overlay] {
+            assert!(!waits(&model, item), "{item:?}");
+        }
+        model.set("VICTORY_FRAME_GRAPH", "1").unwrap();
+        assert!(waits(&model, Item::Overlay));
+        model.set("VICTORY_FRAME_GRAPH", "").unwrap();
+    }
+
+    #[test]
+    fn game_tab_rows_read_as_the_game_reads_them() {
+        assert_eq!(
+            rows(3, &with(&[])),
+            [Item::SkipIntro, Item::Sound, Item::Trainer, Item::ReportKey, Item::Screenshots]
+        );
+        assert_eq!(rows(2, &with(&[])), [Item::FrameCap, Item::Vsync, Item::VariableRefresh, Item::Overlay]);
+        assert_eq!(value_text(Item::SkipIntro, &with(&[("VICTORY_SKIP_INTRO", "true")]), None), "On");
+        assert_eq!(value_text(Item::Sound, &with(&[]), None), "On");
+        assert_eq!(value_text(Item::Sound, &with(&[("VICTORY_MUTE", "1")]), None), "Muted");
+        assert_eq!(step(Item::Sound, &with(&[]), 1), [("VICTORY_MUTE", "1".to_string())]);
+        assert_eq!(value_text(Item::Trainer, &with(&[("VICTORY_MOD_MENU", "1")]), None), "On");
+        assert_eq!(step(Item::VariableRefresh, &with(&[]), 1), [("VICTORY_PRESENT_TEARING", "1".to_string())]);
+        assert!(!Item::Screenshots.selectable() && value_text(Item::Screenshots, &with(&[]), None).is_empty());
+        assert_eq!(first_selectable(&rows(3, &with(&[]))), 0);
     }
 
     #[test]
