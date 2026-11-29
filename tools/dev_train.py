@@ -44,7 +44,8 @@ Plan (TOML or JSON; every key optional but `sets`):
     profile = "release"                 # the cargo profile whose victory.exe runs (dev_warm.RELEASE_PROFILES;
                                         # release-lto: build it first with `dev.py build --profile release-lto`)
 
-A set may say `quiet = true|false`, `early_stop = true|false`, `profile = "..."`, `seconds = N` and
+A set (or `[common]`) may say `trainer = "<script>"`: the trainer script its runs carry (VICTORY_TRAINER_SCRIPT,
+see tools/dev_trainer.py). A set may say `quiet = true|false`, `early_stop = true|false`, `profile = "..."`, `seconds = N` and
 `snap_every = S` (its runs only; not inherited through `from`): two exes A/B'd in one plan, or one box of launches
 of different lengths and snap rates in one plan. `[live.<name>]` tables are
 live arms (one launch, Live settings switched A/B/A/B; see tools/dev_live.py) and `[multilive.<name>]` tables
@@ -69,6 +70,7 @@ from pathlib import Path
 import dev_greps
 import dev_live
 import dev_multilive
+import dev_trainer
 import dev_warm
 
 OVERRIDE_KEY_RE = re.compile(r"^VICTORY_[A-Z0-9_]+$")
@@ -165,6 +167,9 @@ def _overrides(where: str, table: object) -> dict[str, str]:
     out: dict[str, str] = {}
     for key, value in table.items():
         if key in SET_FLAGS:
+            continue
+        if key == "trainer":
+            out[dev_trainer.VAR] = _value(f"{where}.{key}", value)
             continue
         if not OVERRIDE_KEY_RE.match(key):
             raise PlanError(f"{where}: '{key}' is not a VICTORY_* name")
