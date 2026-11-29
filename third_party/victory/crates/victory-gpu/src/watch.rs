@@ -8551,17 +8551,23 @@ mod mapping_tests {
 
     /// Multi-threaded stress test for `VICTORY_GUARDS_SHARD=1`: spans multiple
     /// 1-MiB guard stripes (24 blocks = 1.5 MiB) with 1 and 3 aliased views,
-    /// both `PORT_GUARD=0` and `PORT_GUARD=1`, mixed sharded/unsharded threads,
-    /// and concurrent writes + refreshes + kernel `writing()` notices to verify
-    /// zero bytes are lost and no deadlock occurs.
+    /// both `PORT_GUARD=0` and `PORT_GUARD=1`, and concurrent writes + refreshes
+    /// + kernel `writing()` notices to verify zero bytes are lost and no deadlock
+    /// occurs. (Every thread sharded: the switch is read once per process, and a
+    /// sharded thread does not take the global gate an unsharded one holds.)
     #[test]
     fn no_write_is_lost_with_sharded_guards() {
-        const ALL: u32 = u32::MAX;
-        const HALF: u32 = 0x5555_5555;
-        writes_to_views_are_not_lost_sharded::<1>(0, ALL);
-        writes_to_views_are_not_lost_sharded::<3>(0, ALL);
-        writes_to_views_are_not_lost_sharded::<3>(ALL, ALL);
-        writes_to_views_are_not_lost_sharded::<3>(HALF, HALF);
+        writes_to_views_are_not_lost_sharded::<1>(0, u32::MAX);
+    }
+
+    #[test]
+    fn no_write_is_lost_with_sharded_guards_three_views() {
+        writes_to_views_are_not_lost_sharded::<3>(0, u32::MAX);
+    }
+
+    #[test]
+    fn no_write_is_lost_with_sharded_guards_and_port_guard() {
+        writes_to_views_are_not_lost_sharded::<3>(u32::MAX, u32::MAX);
     }
 
     fn writes_to_views_are_not_lost_sharded<const VIEWS: usize>(port: u32, sharded: u32) {
@@ -8619,9 +8625,6 @@ mod mapping_tests {
                         (seed >> 33) as usize % n
                     };
                     for round in 0..ROUNDS {
-                        if sharded == 0x5555_5555 && round % 7 == 0 {
-                            guards_shard::set_test_sharded(!guards_shard::SHARD_IN_TEST.get());
-                        }
                         round_start.wait();
                         for step in 0..16usize {
                             let page = next(PAGES);
@@ -8668,10 +8671,7 @@ mod mapping_tests {
                             }
                         }
                     };
-                    for round in 0..ROUNDS {
-                        if sharded == 0x5555_5555 && round % 5 == 0 {
-                            guards_shard::set_test_sharded(!guards_shard::SHARD_IN_TEST.get());
-                        }
+                    for _ in 0..ROUNDS {
                         round_start.wait();
                         // Exercise sub-ranges crossing the 1-MiB stripe boundary (page 16).
                         take(&mut copy, 0, 18);
