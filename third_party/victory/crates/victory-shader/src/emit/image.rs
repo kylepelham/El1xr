@@ -994,11 +994,33 @@ impl Lower<'_> {
                 None => self.s.m.extract(c, r, ch),
             };
             xs.push(if *d16 {
-                // shortcut: d16 results are taken as floats (rounded to
-                // nearest even); integer formats would keep 16 bits.
                 let i32t = self.s.t.i32;
-                self.s
-                    .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[x])
+                let f16 = self
+                    .s
+                    .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[x]);
+                if super::isa_fixes::Fix::D16Int.on() {
+                    // Integer 16-bit/8-bit textures loaded via textureLoad.f32 return
+                    // raw 32-bit zero- or sign-extended integers (0x0000_0000..=0x0000_FFFF
+                    // or 0xFFFF_8000..=0xFFFF_FFFF), which legacyF32ToF16 turns into 0 or
+                    // qNaN. Preserve their low 16 bits; non-zero finite/inf/canonical-NaN
+                    // floats never fall in those ranges (+0.0 maps to 0 either way).
+                    let bits = self.as_int(x);
+                    let (hi_mask, neg_mask, low16, zero) = (
+                        self.s.m.i32(0xFFFF_0000),
+                        self.s.m.i32(0xFFFF_8000),
+                        self.s.m.i32(0xFFFF),
+                        self.s.m.i32(0),
+                    );
+                    let hi = self.s.m.bin(c, Bin::And, bits, hi_mask);
+                    let is_u16 = self.s.m.cmp(c, pred::EQ, hi, zero);
+                    let top17 = self.s.m.bin(c, Bin::And, bits, neg_mask);
+                    let is_neg_i16 = self.s.m.cmp(c, pred::EQ, top17, neg_mask);
+                    let is_int16 = self.s.m.bin(c, Bin::Or, is_u16, is_neg_i16);
+                    let int16 = self.s.m.bin(c, Bin::And, bits, low16);
+                    self.s.m.select(c, is_int16, int16, f16)
+                } else {
+                    f16
+                }
             } else {
                 self.as_int(x)
             });

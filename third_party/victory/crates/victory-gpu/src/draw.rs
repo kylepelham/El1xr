@@ -636,9 +636,9 @@ pub(crate) struct State {
     bake_check: Option<bake_check::Pending>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
-    /// The last `CS_RayPrePass*` this list dispatched was the alpha one: its
-    /// `CS_RaytraceVBuffer*` serves the glass (`crate::pipeline::skips_rt_skin`).
-    alpha_rays: bool,
+    /// Which `CS_RayPrePass*` this list last dispatched (`Alpha` for glass,
+    /// `Water` for water reflections, `Other` otherwise; `crate::pipeline::skips_rt_skin`).
+    ray_pre_pass: crate::pipeline::RayPrePass,
     /// The host top levels of the glass dispatch being made
     /// (`crate::rt_bind::dispatch`), for its root SRVs.
     glass_tlas: Option<crate::rt_bind::Bound>,
@@ -1389,7 +1389,7 @@ impl State {
             pending_shows,
             bake_check,
             tables_gone,
-            alpha_rays,
+            ray_pre_pass,
             glass_tlas,
             pixel_watch,
             dyn_chunk,
@@ -1474,7 +1474,7 @@ impl State {
         pending_shows.clear();
         *bake_check = None;
         *tables_gone = false;
-        *alpha_rays = false;
+        *ray_pre_pass = crate::pipeline::RayPrePass::Other;
         *glass_tlas = None;
         pixel_watch.reset();
     }
@@ -4417,11 +4417,12 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return;
         }
-        if let Some(alpha) = crate::pipeline::ray_pre_pass(self.pipeline as This) {
-            self.alpha_rays = alpha;
+        if let Some(pre) = crate::pipeline::ray_pre_pass(self.pipeline as This) {
+            self.ray_pre_pass = pre;
         }
-        self.glass_tlas = crate::rt_bind::dispatch(self.pipeline as This, self.alpha_rays, |slot| match self.compute.get(usize::from(slot)) { Some(&Root::Table(t)) => Some(t), _ => None });
-        if crate::pipeline::skips_rt_skin(self.pipeline as This, self.alpha_rays) {
+        let alpha_rays = self.ray_pre_pass == crate::pipeline::RayPrePass::Alpha;
+        self.glass_tlas = crate::rt_bind::dispatch(self.pipeline as This, alpha_rays, |slot| match self.compute.get(usize::from(slot)) { Some(&Root::Table(t)) => Some(t), _ => None });
+        if crate::pipeline::skips_rt_skin(self.pipeline as This, self.ray_pre_pass) {
             once!(
                 "passes that only serve rays are left out (VICTORY_BVH_NO_HIT=1, builder off; VICTORY_RT_RESOLVE, VICTORY_ACTIVATE_RAYS, VICTORY_RT_TRACE =1 run them; VICTORY_SKIP_RT_SKIN=1 skips skinning; the alpha CS_RaytraceVBuffer runs unless VICTORY_SKIP_RT_VBUFFER=1)"
             );
@@ -6147,11 +6148,12 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
         }
-        if let Some(alpha) = crate::pipeline::ray_pre_pass(self.pipeline as This) {
-            self.alpha_rays = alpha;
+        if let Some(pre) = crate::pipeline::ray_pre_pass(self.pipeline as This) {
+            self.ray_pre_pass = pre;
         }
-        self.glass_tlas = crate::rt_bind::dispatch(self.pipeline as This, self.alpha_rays, |slot| match self.compute.get(usize::from(slot)) { Some(&Root::Table(t)) => Some(t), _ => None });
-        if crate::pipeline::skips_rt_skin(self.pipeline as This, self.alpha_rays) {
+        let alpha_rays = self.ray_pre_pass == crate::pipeline::RayPrePass::Alpha;
+        self.glass_tlas = crate::rt_bind::dispatch(self.pipeline as This, alpha_rays, |slot| match self.compute.get(usize::from(slot)) { Some(&Root::Table(t)) => Some(t), _ => None });
+        if crate::pipeline::skips_rt_skin(self.pipeline as This, self.ray_pre_pass) {
             once!(
                 "passes that only serve rays are left out (VICTORY_BVH_NO_HIT=1, builder off; VICTORY_RT_RESOLVE, VICTORY_ACTIVATE_RAYS =1 run them; VICTORY_SKIP_RT_SKIN=1 skips skinning; the alpha CS_RaytraceVBuffer runs unless VICTORY_SKIP_RT_VBUFFER=1)"
             );

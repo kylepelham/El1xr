@@ -231,6 +231,34 @@ fn transpose_swaps_rows_and_columns() {
 }
 
 #[test]
+fn reflex_cap_pacing_only_applies_when_enabled_and_generating() {
+    assert_eq!(desired_reflex_cap_us(false, false, 16_666), 0);
+    assert_eq!(desired_reflex_cap_us(false, true, 16_666), 0);
+    assert_eq!(desired_reflex_cap_us(true, false, 16_666), 0);
+    assert_eq!(desired_reflex_cap_us(true, true, 0), 0);
+    assert_eq!(desired_reflex_cap_us(true, true, 16_666), 16_666);
+    assert_eq!(desired_reflex_cap_us(true, true, 33_333), 33_333);
+}
+
+#[test]
+fn reflex_pace_switch_and_present_cap_us_are_live() {
+    victory_core::settings::check_live(
+        "VICTORY_FG_REFLEX_PACE",
+        "1",
+        reflex_pace_on,
+        false,
+        true,
+    );
+    victory_core::settings::check_live(
+        "VICTORY_PRESENT_CAP",
+        "60",
+        crate::pacing::cap_us,
+        0,
+        16_666,
+    );
+}
+
+#[test]
 fn without_the_proxy_everything_is_a_no_op() {
     assert!(!active());
     before_present();

@@ -5507,8 +5507,15 @@ impl<'a> Lower<'a> {
                 use super::bitcode::Rmw;
                 let g = self.lds_guard(guard, ok);
                 let at = self.begin_guarded(Some(g));
-                self.s.m.atomic(self.cur, Rmw::And, p, keep);
-                self.s.m.atomic(self.cur, Rmw::Or, p, x);
+                if super::isa_fixes::Fix::LdsSubwordCas.on() {
+                    self.lds_rmw_loop(p, |l, old| {
+                        let cleared = l.s.m.bin(l.cur, Bin::And, old, keep);
+                        l.s.m.bin(l.cur, Bin::Or, cleared, x)
+                    });
+                } else {
+                    self.s.m.atomic(self.cur, Rmw::And, p, keep);
+                    self.s.m.atomic(self.cur, Rmw::Or, p, x);
+                }
                 self.end_guarded(at, &[]);
             }
             return Ok(());
