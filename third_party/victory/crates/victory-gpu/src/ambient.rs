@@ -213,6 +213,28 @@ pub(crate) fn probe_diffuse_live() -> bool {
     probe_steps_aside(Role::Resolve, crate::pipeline::probe_trace_active(), probe_no_ambient())
 }
 
+fn reflections_traced_of(
+    builder: bool,
+    ray_tracing: bool,
+    reflections: bool,
+    probes: bool,
+    native_glass: bool,
+) -> bool {
+    (builder && rays_find(Role::Miss, ray_tracing, reflections, probes)) || native_glass
+}
+
+/// Whether reflection rays are actively traced against a BVH (console builder
+/// with reflection walks, or host DXR `VICTORY_NATIVE_GLASS=1`).
+pub(crate) fn reflections_traced() -> bool {
+    reflections_traced_of(
+        crate::pipeline::builder_runs(),
+        victory_core::settings::ray_tracing::on(),
+        crate::rt_hit_only::reflections_walk(),
+        crate::rt_hit_only::probes_walk(),
+        victory_shader::emit::native_glass(),
+    )
+}
+
 /// Whether the stand-in following `role` is on: set, and the title's rays
 /// find nothing there ([`rays_find`]).
 pub(crate) fn on(role: Role) -> bool {
@@ -1661,6 +1683,12 @@ mod tests {
         for role in [Role::Resolve, Role::Radiance, Role::Air] {
             assert!(!rays_find(role, true, true, false), "{role:?}");
         }
+        // RAYMISS_LEAVE_OUT steps aside whenever RT reflections are actively traced.
+        assert!(!reflections_traced_of(false, false, false, false, false));
+        assert!(reflections_traced_of(true, false, false, false, false));
+        assert!(reflections_traced_of(true, true, true, false, false));
+        assert!(!reflections_traced_of(true, true, false, true, false));
+        assert!(reflections_traced_of(false, false, false, false, true));
     }
 
     #[test]
