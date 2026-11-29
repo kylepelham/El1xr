@@ -43,7 +43,7 @@ mod scene_said;
 mod screen_wait;
 mod siblings;
 
-pub(super) use compile_wait::compile_begins;
+pub(super) use compile_wait::{Translating, compile_begins, translating, translation_fresh};
 
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
@@ -300,7 +300,7 @@ impl Pending {
         let left_out = left_out(&shaders);
         let head_map = head_map::is_head_map(shaders.iter().map(|s| (s.stage, s.hash.as_str())));
         let scene_input = left_out.is_none()
-            && head_map::scene_input(scene_input(&shaders), head_map, head_map::wait_on());
+            && head_map::scene_input(scene_input(&shaders), head_map, head_map::wait_on() || compile_wait::on());
         Pending {
             head_map,
             screen: graphics.as_ref().is_some_and(|g| g.screen_pass()),
@@ -863,10 +863,12 @@ fn wait(p: &Pending, frame: u64) {
     // milliseconds, by kind (others, compute).
     static PAST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
     let past = &PAST[usize::from(compute)];
+    // (`VICTORY_PIPELINE_COMPILE_NO_WAIT`) In the world, no loading allowance.
+    let allowance = if grace.is_some() { Duration::ZERO } else { loading_allowance() };
     let budget = frame_budget(
         base,
         compute,
-        loading_allowance(),
+        allowance,
         Duration::from_millis(past.load(Ordering::Relaxed)),
     );
     // The frame the budget belongs to, and what was waited of it (or is
@@ -891,7 +893,7 @@ fn wait(p: &Pending, frame: u64) {
             break;
         }
         // Woken now and then to see whether it has become a slow one.
-        let rest = compile_wait::cut(p, grace, rest.min(Duration::from_millis(250)));
+        let rest = compile_wait::cut(p, grace, rest.min(Duration::from_millis(250)), started);
         if rest.is_zero() {
             break;
         }

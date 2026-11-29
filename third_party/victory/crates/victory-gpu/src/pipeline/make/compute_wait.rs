@@ -209,7 +209,7 @@ pub(super) fn wait_taken(
     let (lock, done) = &p.completion;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
     while p.made.get().is_none() {
-        let rest = super::compile_wait::cut(p, grace, allowed.saturating_sub(started.elapsed()));
+        let rest = super::compile_wait::cut(p, grace, allowed.saturating_sub(started.elapsed()), started);
         if rest.is_zero() {
             break;
         }

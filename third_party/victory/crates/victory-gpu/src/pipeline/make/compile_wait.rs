@@ -1,13 +1,19 @@
 //! `VICTORY_PIPELINE_COMPILE_NO_WAIT=<grace ms>` (live, off by default): in
 //! the world, a draw stops waiting for its pipeline once the build has gone
 //! past the translations on disk and the pipeline library, to a fresh
-//! translation or the driver's compiler ([`compile_begins`]). Its draws are
-//! dropped until a worker has made it, as they are past the frame budget.
-//! Passes over the screen and dispatches still wait `<grace ms>` (`=1`: 50)
-//! into the compile, which a pipeline the driver keeps in its own cache on
-//! disk comes within; a compile of its own does not, and the frame goes on
-//! without it. Both kinds go to the front of the workers' queue at their
-//! first ask, so a library load (about 11 ms) comes within the grace.
+//! translation (its own or another thread's) or the driver's compiler
+//! ([`compile_begins`]). Its draws are dropped until a worker has made it,
+//! as they are past the frame budget. Passes over the screen and
+//! dispatches still wait `<grace ms>` (`=1`: 50) into the compile, which a
+//! pipeline the driver keeps in its own cache on disk comes within; a
+//! compile of its own does not, and the frame goes on without it. A
+//! pipeline goes to the front of the workers' queue at its first ask, and
+//! a draw waits at most the grace for a worker to take it (all workers
+//! busy translating at world entry: 1716 pipelines queued in our first
+//! run), so a library load (about 11 ms) comes within the waits. And in
+//! the world a frame waits for pipelines no longer than its gameplay budget
+//! (`VICTORY_PIPELINE_WAIT_MS`, 25 ms graphics / 200 ms compute), without
+//! the run's loading allowance (up to 4 s / 12 s a frame for 120 s).
 //!
 //! The waits this cuts: while the run's loading allowance lasts
 //! ([`super::frame_budget`]), a frame waits up to 4 s for a graphics
@@ -17,8 +23,13 @@
 //! `VICTORY_PIPELINE_COMPUTE_WAIT` and `VICTORY_SCREEN_PIPELINE_WAIT` add up
 //! to 1 s / 10 s more. Before the world's first frame (boot, loading screen:
 //! the passes that unpack a world's models run once then) and for scene
-//! inputs (`VICTORY_SCENE_INPUT`: bakes, the face network) the waits stay as
-//! they were.
+//! inputs (`VICTORY_SCENE_INPUT`: bakes, the face network) and the head
+//! blend-shape map (dispatched once; dropped, the player has no face) the
+//! waits stay as they were; the switch makes the head map a scene input as
+//! `VICTORY_HEAD_MAP_WAIT=1` does (queued at its creation at the front of
+//! the workers' queue; its first dispatch waits up to 3 s): with a cold
+//! cache its dispatch came 48 frames into the world with the pipeline not
+//! made, and the player had no face.
 //!
 //! Risk: a pass whose pipeline is compiled goes missing for the frames the
 //! compile takes (pop-in, a one-frame hole); a compute pass the title runs
@@ -33,8 +44,9 @@
 
 use std::cell::Cell;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::Pending;
 
@@ -83,6 +95,12 @@ fn grace() -> Option<Duration> {
     bits.checked_sub(1).map(Duration::from_millis)
 }
 
+/// Whether the switch is on (the head blend-shape map is then made from
+/// its creation as with `VICTORY_HEAD_MAP_WAIT=1`, `super::head_map`).
+pub(super) fn on() -> bool {
+    grace().is_some()
+}
+
 fn in_world() -> bool {
     #[cfg(test)]
     if let Some((_, world)) = TEST_ON.get() {
@@ -91,28 +109,42 @@ fn in_world() -> bool {
     crate::load_rate::in_world()
 }
 
-/// How long a wait for `p` may go on into its compile: `None` waits as
-/// before (off, before the world, a scene input); zero for a draw; the
-/// grace for a pass over the screen or a dispatch.
-pub(super) fn grace_for(p: &Pending) -> Option<Duration> {
-    if p.scene_input {
+/// How long a wait for a pipeline may go on: into its compile, and while
+/// it is still queued for the workers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Grace {
+    compile: Duration,
+    queued: Duration,
+}
+
+/// The graces of a wait for `p`: `None` waits as before (off, before the
+/// world, a scene input, the head blend-shape map). Into a compile: none
+/// for a draw, the switch's for a pass over the screen or a dispatch. In
+/// the queue: the switch's.
+pub(super) fn grace_for(p: &Pending) -> Option<Grace> {
+    // The head map is dispatched once: dropped, the player has no face
+    // (cold cache, switch on: `made=false` at its first dispatch).
+    if p.scene_input || p.head_map {
         return None;
     }
     let grace = grace()?;
     if !in_world() {
         return None;
     }
-    Some(if p.screen || p.computes() {
-        grace
-    } else {
-        Duration::ZERO
-    })
+    let compile = if p.screen || p.computes() { grace } else { Duration::ZERO };
+    Some(Grace { compile, queued: grace })
 }
 
 thread_local! {
     /// The pending pipeline this thread is making ([`Building`]).
     static BUILDING: Cell<*const Pending> = const { Cell::new(std::ptr::null()) };
+    /// The shader this thread asks the translation of ([`Translating`]).
+    static TRANSLATING: Cell<usize> = const { Cell::new(0) };
 }
+
+/// Shaders translated afresh now, by address: a build that finds one of
+/// them not translated yet waits for that translation as for a compile.
+static FRESH: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
 /// Marks this thread as making a pipeline until dropped (a panicking build
 /// too), for [`compile_begins`].
@@ -128,6 +160,39 @@ impl Drop for Building {
     fn drop(&mut self) {
         BUILDING.set(self.0);
     }
+}
+
+/// This thread asks the translation of the shader at `shader`, not
+/// translated yet, until dropped ([`translating`]).
+pub(crate) struct Translating(usize);
+
+/// The shader at `shader` is not translated yet and this thread is to
+/// translate it or wait for its translation: if another thread translates
+/// it afresh, the pipeline this thread makes waits for a compile.
+pub(crate) fn translating(shader: usize) -> Option<Translating> {
+    grace()?;
+    if FRESH.lock().unwrap_or_else(|e| e.into_inner()).contains(&shader) {
+        compile_begins();
+    }
+    Some(Translating(TRANSLATING.replace(shader)))
+}
+
+impl Drop for Translating {
+    fn drop(&mut self) {
+        let shader = TRANSLATING.replace(self.0);
+        FRESH.lock().unwrap_or_else(|e| e.into_inner()).retain(|&s| s != shader);
+    }
+}
+
+/// The shader this thread asks for is not in the translations on disk and
+/// is translated afresh: a compile for the pipeline this thread makes and
+/// for the builds that wait for it.
+pub(crate) fn translation_fresh() {
+    let shader = TRANSLATING.get();
+    if shader != 0 {
+        FRESH.lock().unwrap_or_else(|e| e.into_inner()).push(shader);
+    }
+    compile_begins();
 }
 
 /// The pipeline this thread makes goes past the library to the driver's
@@ -151,66 +216,82 @@ pub(crate) fn compile_begins() {
     }
 }
 
-/// What is left of `grace` into `p`'s compile; `None` while it does not
-/// compile (call with `p`'s completion lock held, see [`compile_begins`]).
-pub(super) fn left(p: &Pending, grace: Duration) -> Option<Duration> {
-    if !p.compiling.load(Ordering::SeqCst) {
-        return None;
-    }
-    let since = crate::host::now_ms().saturating_sub(p.compile_at.load(Ordering::SeqCst));
-    Some(grace.saturating_sub(Duration::from_millis(since)))
+/// Whether `p` waits in the workers' queue, not taken by one yet.
+fn queued(p: &Pending) -> bool {
+    p.begun.get().is_none() && matches!(p.queue_state.load(Ordering::Relaxed), super::EARLY | super::REQUESTED)
 }
 
-/// `rest` of a wait for `p`, cut to what is left of `grace` into its
-/// compile.
-pub(super) fn cut(p: &Pending, grace: Option<Duration>, rest: Duration) -> Duration {
-    match grace.and_then(|g| left(p, g)) {
+/// What is left of a wait for `p` that began at `started`: of the compile
+/// grace into its compile, or of the queue grace while it is queued;
+/// `None` otherwise (call with `p`'s completion lock held, see
+/// [`compile_begins`]).
+fn left(p: &Pending, grace: Grace, started: Instant) -> Option<Duration> {
+    if p.compiling.load(Ordering::SeqCst) {
+        let since = crate::host::now_ms().saturating_sub(p.compile_at.load(Ordering::SeqCst));
+        return Some(grace.compile.saturating_sub(Duration::from_millis(since)));
+    }
+    queued(p).then(|| grace.queued.saturating_sub(started.elapsed()))
+}
+
+/// `rest` of a wait for `p` that began at `started`, cut to what is left
+/// of its grace.
+pub(super) fn cut(p: &Pending, grace: Option<Grace>, rest: Duration, started: Instant) -> Duration {
+    match grace.and_then(|g| left(p, g, started)) {
+        // Woken while queued to see whether a worker took it.
+        Some(left) if queued(p) => rest.min(left).min(Duration::from_millis(5)),
         Some(left) => rest.min(left),
         None => rest,
     }
 }
 
-/// Whether a wait for `p` with `grace` is over before it begins.
-pub(super) fn over(p: &Pending, grace: Option<Duration>) -> bool {
-    grace.and_then(|g| left(p, g)).is_some_and(|l| l.is_zero())
+/// Whether a wait for `p` is over before it begins (in a compile past its
+/// grace).
+pub(super) fn over(p: &Pending, grace: Option<Grace>) -> bool {
+    grace.is_some_and(|g| p.compiling.load(Ordering::SeqCst) && left(p, g, Instant::now()).is_some_and(|l| l.is_zero()))
 }
 
-/// Draws (graphics, passes over the screen, dispatches) whose wait the
-/// compile ended since the last present, and in the run.
-static STOPPED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Draws (graphics, passes over the screen, dispatches) whose wait a
+/// compile ended since the last present; those whose wait ended while
+/// their pipeline was still queued; both in the run.
+static STOPPED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static STOPPED_RUN: AtomicU64 = AtomicU64::new(0);
 static LINES: AtomicU64 = AtomicU64::new(0);
 
-/// After a wait for `p` with `grace`: counted if the compile ended it.
-pub(super) fn after_wait(p: &Pending, grace: Option<Duration>) {
-    if grace.is_none() || p.made.get().is_some() || !p.compiling.load(Ordering::Relaxed) {
+/// After a wait for `p` with `grace`: counted if a grace ended it.
+pub(super) fn after_wait(p: &Pending, grace: Option<Grace>) {
+    if grace.is_none() || p.made.get().is_some() {
         return;
     }
-    let kind = if p.computes() {
-        2
-    } else if p.screen {
-        1
+    let kind = if p.compiling.load(Ordering::Relaxed) {
+        if p.computes() {
+            2
+        } else if p.screen {
+            1
+        } else {
+            0
+        }
+    } else if queued(p) {
+        3
     } else {
-        0
+        return;
     };
     STOPPED[kind].fetch_add(1, Ordering::Relaxed);
     STOPPED_RUN.fetch_add(1, Ordering::Relaxed);
 }
 
-/// At a first ask of `p` not made yet: a pass over the screen or a
-/// compute pipeline goes to the front of the workers' queue while the
-/// switch is on, so it is made within its grace when the library has it.
+/// At a first ask of `p` not made yet, while the switch is on: it goes to
+/// the front of the workers' queue, so it is taken within its queue grace
+/// and made within its compile grace when the library has it.
 pub(super) fn first_ask(p: &Arc<Pending>) {
-    if grace_for(p).is_some_and(|g| !g.is_zero()) {
+    if grace_for(p).is_some() {
         super::compute_wait::to_front(p);
     }
 }
 
-/// At present `frame`: one line for a frame in which the compile ended
-/// waits.
+/// At present `frame`: one line for a frame in which a grace ended waits.
 pub(super) fn presented(frame: u64) {
-    let [draws, screen, dispatches] = STOPPED.each_ref().map(|s| s.swap(0, Ordering::Relaxed));
-    if draws + screen + dispatches == 0 || LINES.fetch_add(1, Ordering::Relaxed) >= LINES_MOST {
+    let [draws, screen, dispatches, queued] = STOPPED.each_ref().map(|s| s.swap(0, Ordering::Relaxed));
+    if draws + screen + dispatches + queued == 0 || LINES.fetch_add(1, Ordering::Relaxed) >= LINES_MOST {
         return;
     }
     tracing::info!(
@@ -218,9 +299,10 @@ pub(super) fn presented(frame: u64) {
         draws,
         screen,
         dispatches,
+        queued,
         run = STOPPED_RUN.load(Ordering::Relaxed),
         pipelines_waiting = super::waiting(),
-        "compile no-wait: draws stopped waiting for pipelines being compiled (VICTORY_PIPELINE_COMPILE_NO_WAIT)"
+        "compile no-wait: draws stopped waiting for pipelines being compiled or still queued (VICTORY_PIPELINE_COMPILE_NO_WAIT)"
     );
 }
 
@@ -281,11 +363,15 @@ mod tests {
         TEST_ON.set(Some((Some(ms(50)), false)));
         assert_eq!(grace_for(&screen), None, "before the world");
         TEST_ON.set(Some((Some(ms(50)), true)));
-        assert_eq!(grace_for(&lines), Some(Duration::ZERO), "a draw");
-        assert_eq!(grace_for(&screen), Some(ms(50)));
+        let draws = Some(Grace { compile: Duration::ZERO, queued: ms(50) });
+        assert_eq!(grace_for(&lines), draws, "a draw");
+        assert_eq!(grace_for(&screen), Some(Grace { compile: ms(50), queued: ms(50) }));
         assert_eq!(grace_for(&scene), None, "a scene input");
+        let mut head = Pending::new(Vec::new(), None);
+        head.head_map = true;
+        assert_eq!(grace_for(&head), None, "the head blend-shape map");
         // (No shaders is no compute pipeline: `computes` wants one stage.)
-        assert_eq!(grace_for(&draw), Some(Duration::ZERO));
+        assert_eq!(grace_for(&draw), draws);
         TEST_ON.set(None);
     }
 
@@ -412,6 +498,79 @@ mod tests {
         wait(&p, u64::MAX - 301);
         assert!(p.made.get().is_some(), "waited until it was made");
         builder.join().unwrap();
+        TEST_ON.set(None);
+        TEST_BUDGET.set(None);
+    }
+
+    /// A draw waits the queue grace for a pipeline no worker has taken,
+    /// not the frame's budget.
+    #[test]
+    fn a_draw_waits_the_queue_grace_for_a_queued_pipeline() {
+        TEST_ON.set(Some((Some(ms(50)), true)));
+        TEST_BUDGET.set(Some(Duration::from_secs(10)));
+        let p = Pending::new(Vec::new(), None);
+        p.queue_state.store(super::super::REQUESTED, Ordering::Relaxed);
+        let at = Instant::now();
+        wait(&p, u64::MAX - 401);
+        let waited = at.elapsed();
+        assert!(waited >= ms(45) && waited < Duration::from_secs(2), "the grace ({waited:?})");
+        TEST_ON.set(None);
+        let p = Pending::new(Vec::new(), None);
+        p.queue_state.store(super::super::REQUESTED, Ordering::Relaxed);
+        TEST_BUDGET.set(Some(ms(300)));
+        let at = Instant::now();
+        wait(&p, u64::MAX - 402);
+        assert!(at.elapsed() >= ms(290), "off: the budget");
+        TEST_BUDGET.set(None);
+    }
+
+    /// A build that finds its shader translated afresh by another thread
+    /// waits for it as for a compile: its draw stops waiting.
+    #[test]
+    fn a_translation_afresh_elsewhere_is_a_compile() {
+        TEST_ON.set(Some((Some(ms(50)), true)));
+        let shader = 0x5eed_usize;
+        let (marked, was_marked) = std::sync::mpsc::channel::<()>();
+        let (end, ended) = std::sync::mpsc::channel::<()>();
+        let translator = std::thread::spawn(move || {
+            TEST_ON.set(Some((Some(ms(50)), true)));
+            let _t = translating(shader).expect("on");
+            translation_fresh();
+            marked.send(()).unwrap();
+            ended.recv().unwrap();
+        });
+        was_marked.recv().unwrap();
+        let p = Pending::new(Vec::new(), None);
+        {
+            let _b = Building::begin(&p);
+            let _t = translating(shader).expect("on");
+        }
+        assert!(p.compiling.load(Ordering::SeqCst), "the build waits for a compile");
+        end.send(()).unwrap();
+        translator.join().unwrap();
+        assert!(!FRESH.lock().unwrap().contains(&shader), "forgotten once translated");
+        let q = Pending::new(Vec::new(), None);
+        {
+            let _b = Building::begin(&q);
+            let _t = translating(shader);
+        }
+        assert!(!q.compiling.load(Ordering::SeqCst), "a shader not translated afresh is no compile");
+        TEST_ON.set(None);
+    }
+
+    /// In the world a frame waits for a pipeline being made no longer than
+    /// its gameplay budget: no loading allowance (4 s a frame off).
+    #[test]
+    fn in_the_world_no_loading_allowance() {
+        TEST_ON.set(Some((Some(ms(50)), true)));
+        TEST_BUDGET.set(Some(ms(30)));
+        let p = Pending::new(Vec::new(), None);
+        p.queue_state.store(super::super::MAKING, Ordering::Relaxed);
+        let _ = p.begun.set(Instant::now());
+        let at = Instant::now();
+        wait(&p, u64::MAX - 501);
+        let waited = at.elapsed();
+        assert!(waited >= ms(25) && waited < Duration::from_secs(1), "the gameplay budget ({waited:?})");
         TEST_ON.set(None);
         TEST_BUDGET.set(None);
     }
