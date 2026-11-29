@@ -1970,6 +1970,10 @@ pub(crate) fn ask_ahead(ranges: impl IntoIterator<Item = (usize, usize)>) {
         ask_run(j, &pieces[i..k]);
         i = k;
     }
+    if crate::shadow::fast::on() {
+        crate::shadow::fast::merge_ahead(&mut j.ahead);
+        j.ordered = true;
+    }
 }
 
 /// Since the last frame line: the kernel askings that took a millisecond
@@ -2247,7 +2251,12 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     j.kept = !asked.is_empty();
     KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
     j.ahead = asked;
-    j.ordered = false;
+    if crate::shadow::fast::on() {
+        crate::shadow::fast::merge_ahead(&mut j.ahead);
+        j.ordered = true;
+    } else {
+        j.ordered = false;
+    }
 }
 
 /// (Neptune) `VICTORY_ASK_QUIET=<frames>` (0 or unset: off): memory nothing was found written
@@ -2513,6 +2522,10 @@ fn ask_once_quiet(ranges: &[(usize, usize)]) {
             state.told[4] += 1;
             j.ahead.push((first, last));
         }
+    }
+    if crate::shadow::fast::on() {
+        crate::shadow::fast::merge_ahead(&mut j.ahead);
+        j.ordered = true;
     }
     j.kept = !j.ahead.is_empty();
     KEPT.store(j.kept, std::sync::atomic::Ordering::Release);

@@ -177,7 +177,11 @@ fn wake_releaser() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         let made = std::thread::Builder::new().name("victory-submit".into()).spawn(|| {
-            crate::topology::pin_hot("victory-submit");
+            if crate::ccd_place::is_placed() {
+                crate::ccd_place::keep_submit_core("victory-submit");
+            } else {
+                crate::topology::pin_hot("victory-submit");
+            }
             RELEASER.with(|mine| mine.set(true));
             loop {
                 {
