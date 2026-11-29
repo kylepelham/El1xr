@@ -1261,6 +1261,10 @@ pub(crate) struct HostTexture {
     /// yet): a table that reads it later finds it filled
     /// (`crate::table_defer`, `VICTORY_PREPARE_PRUNE_SAFE`).
     pub(crate) uploaded_from: std::sync::atomic::AtomicU32,
+    /// (#425, `VICTORY_TEXTURE_SAFE_SHOW`) The submission after which a
+    /// list's first upload into it has run (0: none sent yet):
+    /// [`HostTexture::landed`].
+    sent: std::sync::atomic::AtomicU64,
     /// The host texture's resource flags (render target, depth, unordered
     /// access, denied shader resource), read once: a texture's description
     /// never changes, and every read of it asked the driver again.
@@ -1674,6 +1678,27 @@ pub(crate) fn host_waits_now(this: This) -> Option<bool> {
     match r.host.made.try_lock() {
         Ok(made) => Some(made.is_none()),
         Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner().is_none()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
+/// (#425, `VICTORY_TEXTURE_SAFE_SHOW`) Whether texture `this`'s host copy
+/// has had its first upload run ([`HostTexture::landed`]); `None` if it has
+/// no copy, or its lock is held now (a copy being made is a fresh one).
+#[cfg(windows)]
+pub(crate) fn host_copy_landed(this: This) -> Option<bool> {
+    if this.is_null() {
+        return None;
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER {
+        return None;
+    }
+    match r.host.made.try_lock() {
+        Ok(made) => made.as_ref().map(|(host, _)| host.landed()),
+        Err(std::sync::TryLockError::Poisoned(e)) => {
+            e.into_inner().as_ref().map(|(host, _)| host.landed())
+        }
         Err(std::sync::TryLockError::WouldBlock) => None,
     }
 }
@@ -3165,7 +3190,30 @@ impl HostTexture {
             prefill: Default::default(),
             prefilled: Default::default(),
             uploaded_from: std::sync::atomic::AtomicU32::new(u32::MAX),
+            sent: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// (#425) A list whose prelude uploads title memory into it is being
+    /// submitted: its first upload has run once that submission has
+    /// finished. Called from `PreludeUpload::finish_refresh`, after the
+    /// submission was counted as started.
+    pub(crate) fn note_sent(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.sent.load(Relaxed) == 0 {
+            let at = crate::host::submissions_started().max(1);
+            let _ = self.sent.compare_exchange(0, at, Relaxed, Relaxed);
+        }
+    }
+
+    /// (#425) Whether what the card holds of it is the title's: a list's
+    /// upload into it has run ([`HostTexture::note_sent`]). A fresh piece
+    /// of a texture block holds what the textures placed there before held.
+    pub(crate) fn landed(&self) -> bool {
+        crate::descriptor::host::safe_show::landed(
+            self.sent.load(std::sync::atomic::Ordering::Relaxed),
+            crate::host::submissions_finished(),
+        )
     }
 
     /// [`crate::host::legal_state`] of `state` for this texture.
@@ -3201,6 +3249,7 @@ impl HostTexture {
             prefill: Default::default(),
             prefilled: Default::default(),
             uploaded_from: std::sync::atomic::AtomicU32::new(u32::MAX),
+            sent: std::sync::atomic::AtomicU64::new(0),
         }
     }
 }

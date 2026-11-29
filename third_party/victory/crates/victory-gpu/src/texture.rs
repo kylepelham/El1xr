@@ -1347,6 +1347,7 @@ impl PreludeUpload {
         self.copy
             .uploaded_from
             .fetch_min(self.staging.first, std::sync::atomic::Ordering::AcqRel);
+        self.copy.note_sent();
         if crate::bake_watch::on() {
             let (at, len) = self.staging.memory();
             if let Some((baked_at, baked)) = in_host_written(at as u64, len as u64, self.resource) {

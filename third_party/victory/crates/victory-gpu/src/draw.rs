@@ -4018,9 +4018,10 @@ impl State {
             // before.
             if !room {
                 let has_its_texture = reupload_when_full()
-                    && heap
+                    && (heap
                         .handle(index)
-                        .is_some_and(|handle| host.texture_slot_made_from(index, handle));
+                        .is_some_and(|handle| host.texture_slot_made_from(index, handle))
+                        || crate::descriptor::host::safe_show::copy_there(heap.handle(index)));
                 // (Neptune) Nor a slot whose texture a prepare thread made
                 // ready (its host copy made while the card had room).
                 let prepared = is_ready;
