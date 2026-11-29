@@ -77,12 +77,15 @@ impl Mode {
 /// 205,000 while the lists not yet submitted hold theirs, and a builder
 /// dispatch that found none turned the builder off for the run (#396:
 /// r3_rt_base and r5 on frame 331; r6 with 400,000 kept it on 110 s).
+/// Each registered copy refreshed once a frame, not at every list's first
+/// draw (#396 r5: preparing 40.7 -> 30.4 ms, write-watch 12.7 -> 5.8 ms).
 pub const ON: &[(&str, &str)] = &[
     ("VICTORY_BVH_BUILDER", "1"),
     ("VICTORY_BVH_BUILDER_EARLY", "1"),
     ("VICTORY_BVH_CARD_WINDOWS_MB", "8192"),
     ("VICTORY_BVH_HOOK", "1"),
     ("VICTORY_BVH_PREMAP", "1"),
+    ("VICTORY_BVH_REFRESH_ONCE", "1"),
     ("VICTORY_DISPATCHX_MASK", "1"),
     ("VICTORY_DISPATCHX_THREADS", "1"),
     ("VICTORY_DYNAMIC_SLOTS", "400000"),
@@ -280,7 +283,7 @@ mod tests {
                 .all(|(n, _)| *n != "VICTORY_BVH_PREMAP" && *n != "VICTORY_RT_HIT_ONLY")
         );
         let line = line(Some("on"), &added).unwrap();
-        assert!(line.contains("added 8 (VICTORY_BVH_BUILDER=1 "), "{line}");
+        assert!(line.contains("added 9 (VICTORY_BVH_BUILDER=1 "), "{line}");
         assert!(
             line.ends_with("2 kept as set (VICTORY_BVH_PREMAP VICTORY_RT_HIT_ONLY)"),
             "{line}"
