@@ -35,8 +35,8 @@ EVENTS = ("world", "trainer", "steady")
 SPEC_RE = re.compile(r"^(world|trainer|steady)(?:\+([0-9]+(?:\.[0-9]+)?)s?)?$")
 FRAME_DRAWS_RE = re.compile(r"ms/frame \(.*?\), ([0-9.]+) draws/frame, dropped")
 REFUSED_RE = re.compile(r"trainer script: VICTORY_TRAINER_SCRIPT refused")
-# A trainer script's `exit` step ran: the game ends itself (suspend, pipeline cache saved, process end).
-EXIT_RE = re.compile(r"trainer script: (?:exit|quit) ok\b")
+# A trainer script's `exit` step (or a `dev.py serve` exit request) ran: the game ends itself (suspend, pipeline cache saved, process end).
+EXIT_RE = re.compile(r"trainer script: (?:exit|quit) ok\b|serve: request \S+ exit ok\b")
 
 
 class UntilError(ValueError):

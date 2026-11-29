@@ -360,3 +360,9 @@ def test_a_long_steady_wait_still_gives_the_snap_its_own_time(tmp_path):
     s.feed(saved(png(tmp_path / "snaps" / "snap-3.png")), 106.0)
     r = json.loads((root / "results" / f"{req['id']}.json").read_text())
     assert r["ok"] and len(r["snaps"]) == 1 and r["picture"] == "clear"
+
+
+def test_a_game_ended_by_the_servers_exit_request_did_not_die():
+    dev = load_dev()
+    text = "2026-11-29T16:06:00Z  INFO victory_gpu::serve: serve: request 9004 exit ok (ending the title)\n"
+    assert dev.game_death(dev.RunEnd(False, 0, 300.0), text) is None
