@@ -1,8 +1,8 @@
 //! (El1xr) The player menu, `VICTORY_MENU_PLAYER=1` (live, default off): what F9 opens with it on.
-//! Three tabs of settings a player understands and that work in this build, in plain words, and an
-//! Advanced entry at the end that opens the full settings menu (every registry tab, the filter
-//! bar, the expert toggle) behind a one-line warning. No switch names, apply tags or legend here;
-//! a change that waits for the next start is named in one line at the bottom.
+//! Tabs of settings a player understands and that work in this build, one line each (label left,
+//! value right, [`super::compact`]), and an Advanced entry at the end that opens the full settings
+//! menu (every registry tab, the filter bar, the expert toggle). No switch names, apply tags or
+//! legend here; a row whose change waits for the next start says "applies on restart".
 //!
 //! Each row maps its few plain choices onto one or two registry settings, so saving, the native
 //! default and everything else keep working through [`MenuModel`]. With no OS calls.
@@ -64,9 +64,6 @@ pub enum Item {
     Resolution,
     Upscaling,
     Quality,
-    Sharpness,
-    /// What the picture renders at and is shown at: text only, never selected.
-    Readout,
     RayTracing,
     FrameGen,
     FrameCap,
@@ -77,16 +74,12 @@ pub enum Item {
     Sound,
     Trainer,
     ReportKey,
-    /// The screenshot key, as a reminder: no value, never selected.
-    Screenshots,
-    /// The Advanced entry's warning: text only.
-    Warning,
     OpenAdvanced,
 }
 
 impl Item {
     pub fn selectable(self) -> bool {
-        !matches!(self, Item::Readout | Item::Warning | Item::Screenshots)
+        self == Item::OpenAdvanced || !self.names().is_empty()
     }
 
     /// The row's label.
@@ -96,8 +89,6 @@ impl Item {
             Item::Resolution => "Resolution",
             Item::Upscaling => "Upscaling",
             Item::Quality => "Upscaling quality",
-            Item::Sharpness => "Sharpness",
-            Item::Readout => "",
             Item::RayTracing => "Ray tracing",
             Item::FrameGen => "Frame generation",
             Item::FrameCap => "Frame-rate limit",
@@ -108,64 +99,19 @@ impl Item {
             Item::Sound => "Game sound",
             Item::Trainer => "Trainer (F8)",
             Item::ReportKey => "Problem report key",
-            Item::Screenshots => "Screenshots",
-            Item::Warning => "These settings are for testing and troubleshooting.",
             Item::OpenAdvanced => "Open advanced settings",
         }
     }
 
-    /// The row's one short sentence as it reads now: Upscaling's follows its choice, and
-    /// Resolution says when it applies with live resolution (`live`).
-    pub fn sentence_now(self, get: &dyn Fn(&str) -> Option<String>, live: bool) -> &'static str {
+    /// The footer's one line for the row when it is not obvious from the label, else `None`.
+    pub fn help(self) -> Option<&'static str> {
         match self {
-            Item::Resolution if live => LIVE_RESOLUTION,
-            Item::Upscaling => {
-                let upscale = get("VICTORY_UPSCALE").unwrap_or_default().trim().to_ascii_lowercase();
-                match upscale.as_str() {
-                    "stretch" => UPSCALING[1],
-                    "dlss" => UPSCALING[2],
-                    _ => UPSCALING[0],
-                }
-            }
-            _ => self.sentence(),
-        }
-    }
-
-    /// Every sentence the row can show, for the fit and wording tests.
-    pub fn sentences(self) -> Vec<&'static str> {
-        match self {
-            Item::Resolution => vec![self.sentence(), LIVE_RESOLUTION],
-            Item::Upscaling => UPSCALING.to_vec(),
-            _ => vec![self.sentence()],
-        }
-    }
-
-    /// The row's one short sentence.
-    pub fn sentence(self) -> &'static str {
-        match self {
-            Item::WindowMode => "Borderless fills the whole screen; a window can be moved and sized.",
-            Item::Resolution => "The size of the picture. Native matches your monitor.",
-            Item::Upscaling => UPSCALING[2],
-            Item::Quality => "Higher quality draws more pixels; lower runs faster.",
-            Item::Sharpness => "How crisp DLSS makes edges and fine detail.",
-            Item::Readout => "",
-            Item::RayTracing => {
-                "Realistic reflections. The first start after turning it on takes longer."
-            }
-            Item::FrameGen => "Adds an extra frame between each pair, for smoother motion.",
-            Item::FrameCap => "The most frames drawn each second.",
-            Item::Vsync => "Stops tearing by waiting for your screen; adds a little delay.",
-            Item::VariableRefresh => "For G-SYNC and FreeSync screens: each frame shows when it is ready.",
-            Item::Overlay => "Shows the frame rate in the top-left corner of the game.",
-            Item::SkipIntro => "Starts at the title screen, without the logos and the opening movie.",
-            Item::Sound => "Muted starts the game silent; nothing else changes.",
-            Item::Trainer => "F8 opens the single-player trainer: time, weather, vehicles and more.",
-            Item::Screenshots => "F12 saves a picture to your Pictures folder, under Neptune.",
-            Item::ReportKey => {
-                "Hold F11, or View and RS, to save a report of the last few seconds."
-            }
-            Item::Warning => "Changing them can make the game unstable. Esc comes back here.",
-            Item::OpenAdvanced => "Every setting, with the names the developers use.",
+            Item::RayTracing => Some("The first start after turning it on takes longer."),
+            Item::VariableRefresh => Some("For G-SYNC and FreeSync screens."),
+            Item::Trainer => Some("F8 opens the trainer: time, weather, vehicles and more."),
+            Item::ReportKey => Some("Hold F11 (or View + RS) to save a report of the last few seconds."),
+            Item::OpenAdvanced => Some("Every setting, for testing and troubleshooting. Esc comes back here."),
+            _ => None,
         }
     }
 
@@ -176,7 +122,6 @@ impl Item {
             Item::Resolution => &["VICTORY_RESOLUTION"],
             Item::Upscaling => &["VICTORY_UPSCALE"],
             Item::Quality => &["VICTORY_UPSCALE_QUALITY"],
-            Item::Sharpness => &["VICTORY_DLSS_SHARPNESS"],
             Item::RayTracing => &["VICTORY_RAY_TRACING"],
             Item::FrameGen => &["VICTORY_FRAME_GEN"],
             Item::FrameCap => &["VICTORY_PRESENT_CAP"],
@@ -187,7 +132,7 @@ impl Item {
             Item::Sound => &["VICTORY_MUTE"],
             Item::Trainer => &["VICTORY_MOD_MENU"],
             Item::ReportKey => &["VICTORY_REPORT_KEY"],
-            Item::Readout | Item::Warning | Item::OpenAdvanced | Item::Screenshots => &[],
+            Item::OpenAdvanced => &[],
         }
     }
 }
@@ -196,8 +141,8 @@ fn is_on(v: Option<String>, on: &str) -> bool {
     v.is_some_and(|v| v.trim().eq_ignore_ascii_case(on))
 }
 
-/// The rows of player tab `tab` for these values: Quality only with an upscaler, Sharpness only
-/// with DLSS.
+/// The rows of player tab `tab` for these values: Quality only with an upscaler. DLSS sharpness
+/// is left to Advanced (current DLSS presets ignore it).
 pub fn rows(tab: u8, get: &dyn Fn(&str) -> Option<String>) -> Vec<Item> {
     match tab {
         0 => {
@@ -209,28 +154,14 @@ pub fn rows(tab: u8, get: &dyn Fn(&str) -> Option<String>) -> Vec<Item> {
             if matches!(upscale.as_str(), "stretch" | "dlss") {
                 v.push(Item::Quality);
             }
-            if upscale == "dlss" {
-                v.push(Item::Sharpness);
-            }
-            v.push(Item::Readout);
             v
         }
         1 => vec![Item::RayTracing, Item::FrameGen],
         2 => vec![Item::FrameCap, Item::Vsync, Item::VariableRefresh, Item::Overlay],
-        3 => vec![Item::SkipIntro, Item::Sound, Item::Trainer, Item::ReportKey, Item::Screenshots],
-        _ => vec![Item::Warning, Item::OpenAdvanced],
+        3 => vec![Item::SkipIntro, Item::Sound, Item::Trainer, Item::ReportKey],
+        _ => vec![Item::OpenAdvanced],
     }
 }
-
-/// Upscaling's sentence for Off, Simple stretch and DLSS.
-const UPSCALING: [&str; 3] = [
-    "Draws every pixel: the sharpest picture, and the slowest.",
-    "Draws fewer pixels and just enlarges them: faster, but blurrier than DLSS.",
-    "Draws fewer pixels and rebuilds the fine detail, for a higher frame rate.",
-];
-
-/// Resolution's sentence with live resolution.
-const LIVE_RESOLUTION: &str = "Detail changes at once; the size on screen changes at the next start.";
 
 /// With live resolution (`VICTORY_LIVE_RESOLUTION=1` armed: Resolution's change applies now),
 /// the output the game started at, which stays until the next start.
@@ -257,7 +188,6 @@ fn size_text((w, h): (u32, u32)) -> String {
 }
 
 const CAPS: [u32; 6] = [0, 30, 60, 90, 120, 144];
-const SHARPNESS_STEPS: u32 = 10;
 
 /// The row's choices as (value of its first setting, shown text); the Overlay's value is its
 /// own key (`off`, `fps`, `graph`).
@@ -290,16 +220,6 @@ fn choices(item: Item, native: Option<(u32, u32)>) -> Vec<(String, String)> {
                 )
             })
             .collect(),
-        Item::Sharpness => (0..=SHARPNESS_STEPS)
-            .map(|k| {
-                let shown = if k == 0 {
-                    "Off".to_string()
-                } else {
-                    format!("{}%", k * 100 / SHARPNESS_STEPS)
-                };
-                (format!("{}", k as f32 / SHARPNESS_STEPS as f32), shown)
-            })
-            .collect(),
         Item::RayTracing => vec![pair("off", "Off"), pair("on", "On")],
         Item::FrameGen => vec![pair("off", "Off"), pair("dlss", "On")],
         Item::FrameCap => CAPS
@@ -324,7 +244,6 @@ fn choices(item: Item, native: Option<(u32, u32)>) -> Vec<(String, String)> {
             pair("fps", "FPS"),
             pair("graph", "FPS and graph"),
         ],
-        Item::Readout | Item::Warning | Item::Screenshots => Vec::new(),
         Item::OpenAdvanced => vec![pair("open", "Open")],
     }
 }
@@ -354,12 +273,6 @@ fn current(item: Item, get: &dyn Fn(&str) -> Option<String>, list: &[(String, St
             find(&value("VICTORY_UPSCALE_QUALITY").unwrap_or(render_plan::DEFAULT_QUALITY.into()))
                 .unwrap_or(1)
         }
-        Item::Sharpness => {
-            let s = value("VICTORY_DLSS_SHARPNESS")
-                .and_then(|v| v.parse::<f32>().ok())
-                .unwrap_or(0.0);
-            ((s.clamp(0.0, 1.0) * SHARPNESS_STEPS as f32).round() as usize).min(list.len() - 1)
-        }
         Item::RayTracing => usize::from(value("VICTORY_RAY_TRACING").is_some_and(|v| v != "off")),
         Item::FrameGen => usize::from(value("VICTORY_FRAME_GEN").is_some_and(|v| v != "off")),
         Item::FrameCap => {
@@ -388,7 +301,7 @@ fn current(item: Item, get: &dyn Fn(&str) -> Option<String>, list: &[(String, St
             (false, false) => 1,
             (false, true) => 2,
         },
-        Item::Readout | Item::Warning | Item::OpenAdvanced | Item::Screenshots => 0,
+        Item::OpenAdvanced => 0,
     }
 }
 
@@ -501,7 +414,7 @@ pub fn readout(
 
 /// The player label of a setting that waits for a restart, or `None` for advanced settings.
 fn label_of(name: &str) -> Option<&'static str> {
-    const ITEMS: [Item; 15] = [
+    const ITEMS: [Item; 14] = [
         Item::VariableRefresh,
         Item::SkipIntro,
         Item::Sound,
@@ -510,7 +423,6 @@ fn label_of(name: &str) -> Option<&'static str> {
         Item::Resolution,
         Item::Upscaling,
         Item::Quality,
-        Item::Sharpness,
         Item::RayTracing,
         Item::FrameGen,
         Item::FrameCap,
@@ -560,6 +472,7 @@ pub fn hints(device: super::input::Device, hotkey: &str) -> Vec<(String, &'stati
             let mut v = owned(&[
                 ("\u{2191}\u{2193}", "select"),
                 ("\u{2190}\u{2192}", "change"),
+                ("Enter", "use"),
                 ("Q E", "tabs"),
             ]);
             v.push((format!("{hotkey} / Esc"), "close"));
@@ -568,6 +481,7 @@ pub fn hints(device: super::input::Device, hotkey: &str) -> Vec<(String, &'stati
         super::input::Device::Pad => owned(&[
             ("D-pad", "select"),
             ("LT RT", "change"),
+            ("A", "use"),
             ("LB RB", "tabs"),
             ("B", "close"),
         ]),
@@ -605,6 +519,62 @@ pub fn waits(model: &dyn MenuModel, item: Item) -> bool {
     item.names()
         .iter()
         .any(|n| model.apply_of(n) != Apply::Live)
+}
+
+/// What renders now and, when a change waits for the next start, what renders after it: the help
+/// line of the Resolution, Upscaling and Quality rows.
+pub fn render_help(model: &dyn MenuModel, native: Option<(u32, u32)>) -> String {
+    let get = |n: &str| model.get(n);
+    let live = live_output(model, native);
+    if live.is_some() {
+        return readout(&get, native, live);
+    }
+    let launched = |n: &str| model.launched(n);
+    let now = readout(&launched, native, None);
+    let next = readout(&get, native, None);
+    if now == next {
+        return now;
+    }
+    format!("Now {}. After restart: {}.", brief(&now), brief(&next))
+}
+
+/// A readout in a few words: `2560 x 1440`, or `1706 x 960 upscaled to 2560 x 1440`.
+fn brief(readout: &str) -> String {
+    if let Some(at) = readout.strip_prefix("Renders and shows at ").or_else(|| readout.strip_prefix("Shown at ")) {
+        return at.to_string();
+    }
+    match readout.strip_prefix("Renders at ").and_then(|r| r.split_once(", shown at ")) {
+        Some((render, shown)) => format!("{render} upscaled to {shown}"),
+        None => readout.to_string(),
+    }
+}
+
+/// The player tab `tab` as compact lines.
+pub fn lines(model: &dyn MenuModel, tab: u8, native: Option<(u32, u32)>) -> Vec<super::compact::Line> {
+    use super::compact::{Control, Line};
+    let get = |n: &str| model.get(n);
+    rows(tab, &get)
+        .into_iter()
+        .map(|item| {
+            let press = item == Item::OpenAdvanced;
+            Line {
+                label: item.label().to_string(),
+                value: if press { String::new() } else { value_text(item, &get, native) },
+                control: if press { Control::Press } else { Control::Step },
+                left: can_step(item, &get, -1),
+                right: can_step(item, &get, 1),
+                restart: !press && waits(model, item),
+            }
+        })
+        .collect()
+}
+
+/// The help line for `item` on the footer, if it needs one.
+pub fn help_line(model: &dyn MenuModel, item: Item, native: Option<(u32, u32)>) -> Option<String> {
+    match item {
+        Item::Resolution | Item::Upscaling | Item::Quality => Some(render_help(model, native)),
+        _ => item.help().map(str::to_string),
+    }
 }
 
 /// The registry as a run with live resolution armed, started at 2560x1440: Resolution,
@@ -659,25 +629,21 @@ mod tests {
         move |n: &str| map.get(n).cloned()
     }
 
-    const ALL: [Item; 19] = [
+    const ALL: [Item; 15] = [
         Item::VariableRefresh,
         Item::SkipIntro,
         Item::Sound,
         Item::Trainer,
-        Item::Screenshots,
         Item::WindowMode,
         Item::Resolution,
         Item::Upscaling,
         Item::Quality,
-        Item::Sharpness,
-        Item::Readout,
         Item::RayTracing,
         Item::FrameGen,
         Item::FrameCap,
         Item::Vsync,
         Item::Overlay,
         Item::ReportKey,
-        Item::Warning,
         Item::OpenAdvanced,
     ];
 
@@ -708,7 +674,7 @@ mod tests {
     fn rows_are_plain_language() {
         assert_eq!(TITLES.len(), 5);
         for item in ALL {
-            for text in std::iter::once(item.label()).chain(item.sentences()) {
+            for text in std::iter::once(item.label()).chain(item.help()) {
                 assert!(!text.contains("VICTORY_") && !text.contains('_'), "{text}");
                 for tag in [
                     "LIVE",
@@ -721,10 +687,11 @@ mod tests {
                     assert!(!text.contains(tag), "{text}");
                 }
             }
-            for text in item.sentences() {
+            if let Some(text) = item.help() {
                 assert!(text.len() <= 76, "{item:?}: {text}");
             }
-            assert!(item.label().len() <= 52, "{item:?}");
+            assert!(item.label().len() <= 24, "{item:?}");
+            assert_eq!(super::super::compact::debug_word(item.label()), None);
         }
     }
 
@@ -732,7 +699,7 @@ mod tests {
     fn display_rows_follow_the_upscaler() {
         assert_eq!(
             rows(0, &with(&[])),
-            [Item::WindowMode, Item::Resolution, Item::Upscaling, Item::Readout]
+            [Item::WindowMode, Item::Resolution, Item::Upscaling]
         );
         assert_eq!(
             rows(0, &with(&[("VICTORY_UPSCALE", "stretch")])),
@@ -741,7 +708,6 @@ mod tests {
                 Item::Resolution,
                 Item::Upscaling,
                 Item::Quality,
-                Item::Readout
             ]
         );
         assert_eq!(
@@ -751,8 +717,6 @@ mod tests {
                 Item::Resolution,
                 Item::Upscaling,
                 Item::Quality,
-                Item::Sharpness,
-                Item::Readout
             ]
         );
         assert_eq!(rows(1, &with(&[])), [Item::RayTracing, Item::FrameGen]);
@@ -762,9 +726,9 @@ mod tests {
         );
         assert_eq!(
             rows(ADVANCED, &with(&[])),
-            [Item::Warning, Item::OpenAdvanced]
+            [Item::OpenAdvanced]
         );
-        assert_eq!(first_selectable(&rows(ADVANCED, &with(&[]))), 1);
+        assert_eq!(first_selectable(&rows(ADVANCED, &with(&[]))), 0);
     }
 
     /// Kyle's 2560x1440 monitor with the launcher's native default: Native shows the size, a
@@ -788,7 +752,6 @@ mod tests {
         assert_eq!(value_text(Item::Resolution, &saved, monitor), "3840 x 2160");
         assert_eq!(value_text(Item::Upscaling, &saved, monitor), "DLSS");
         assert_eq!(value_text(Item::Quality, &saved, monitor), "Quality");
-        assert_eq!(value_text(Item::Sharpness, &saved, monitor), "Off");
         assert_eq!(
             readout(&saved, monitor, None),
             "Renders at 2560 x 1440, shown at 3840 x 2160"
@@ -830,7 +793,6 @@ mod tests {
             ),
             "On"
         );
-        assert_eq!(value_text(Item::Readout, &title, monitor), "");
     }
 
     #[test]
@@ -860,10 +822,6 @@ mod tests {
         assert_eq!(
             step(Item::Quality, &title, -1),
             [("VICTORY_UPSCALE_QUALITY", "dlaa".to_string())]
-        );
-        assert_eq!(
-            step(Item::Sharpness, &title, 1),
-            [("VICTORY_DLSS_SHARPNESS", "0.1".to_string())]
         );
         assert_eq!(
             step(Item::RayTracing, &title, 1),
@@ -904,22 +862,37 @@ mod tests {
                 ("VICTORY_FRAME_GRAPH", "0".to_string())
             ]
         );
-        for item in [Item::Readout, Item::Warning, Item::OpenAdvanced] {
+        for item in [Item::OpenAdvanced] {
             assert!(step(item, &title, 1).is_empty() && step(item, &title, -1).is_empty());
         }
     }
 
-    /// "Simple stretch" is what the stretch is; each Upscaling choice has its own sentence.
+    /// "Simple stretch" is what the stretch is. The render rows' help line says what renders now
+    /// and, when a change waits for the next start, what renders after it.
     #[test]
-    fn upscaling_choices_say_what_they_are() {
+    fn upscaling_choices_and_the_render_help() {
+        use super::super::model::{Registry, registry_lock};
+        let _lock = registry_lock();
         assert_eq!(all_values(Item::Upscaling, None), ["Off", "Simple stretch", "DLSS"]);
-        let of = |v: &'static str| Item::Upscaling.sentence_now(&with(&[("VICTORY_UPSCALE", v)]), false);
-        assert!(of("off").starts_with("Draws every pixel"));
-        assert!(of("stretch").contains("blurrier than DLSS"));
-        assert!(of("dlss").contains("rebuilds the fine detail"));
-        assert_eq!(Item::Upscaling.sentence_now(&with(&[]), false), of("off"));
-        assert_eq!(Item::Resolution.sentence_now(&with(&[]), false), Item::Resolution.sentence());
-        assert!(Item::Resolution.sentence_now(&with(&[]), true).contains("changes at the next start"));
+        assert_eq!(brief("Renders and shows at 2560 x 1440"), "2560 x 1440");
+        assert_eq!(brief("Renders at 1706 x 960, shown at 2560 x 1440"), "1706 x 960 upscaled to 2560 x 1440");
+        let mut model = Registry::default();
+        let monitor = Some((2560, 1440));
+        let before = render_help(&model, monitor);
+        assert!(!before.contains("After restart"), "{before}");
+        model.set("VICTORY_RESOLUTION", "2560x1440").unwrap();
+        model.set("VICTORY_UPSCALE", "dlss").unwrap();
+        model.set("VICTORY_UPSCALE_QUALITY", "quality").unwrap();
+        let after = render_help(&model, monitor);
+        assert!(after.ends_with("After restart: 1706 x 960 upscaled to 2560 x 1440."), "{after}");
+        assert!(waits(&model, Item::Resolution), "no live hook: applies on restart");
+        let lines = lines(&model, 0, monitor);
+        assert!(lines[1].restart && lines[3].restart, "{lines:?}");
+        assert_eq!(help_line(&model, Item::Quality, monitor), Some(after));
+        assert_eq!(help_line(&model, Item::WindowMode, monitor), None, "obvious rows have no help");
+        for name in ["VICTORY_UPSCALE", "VICTORY_UPSCALE_QUALITY", "VICTORY_RESOLUTION"] {
+            model.set(name, "").unwrap();
+        }
     }
 
     /// Live resolution, started at 2560x1440: the readout is what renders now inside the started
@@ -980,7 +953,6 @@ mod tests {
         assert_eq!(restart_line(&waiting(&model)), None);
         let line = restart_line(&waiting(&model.0)).unwrap();
         assert!(line.contains("Upscaling quality") && line.contains("Resolution"), "{line}");
-        assert!(Item::Resolution.sentence_now(&|n| model.get(n), live.is_some()).contains("next start"));
         for name in ["VICTORY_UPSCALE", "VICTORY_UPSCALE_QUALITY", "VICTORY_RESOLUTION"] {
             let _ = model.set(name, "");
         }
@@ -1052,7 +1024,7 @@ mod tests {
     fn game_tab_rows_read_as_the_game_reads_them() {
         assert_eq!(
             rows(3, &with(&[])),
-            [Item::SkipIntro, Item::Sound, Item::Trainer, Item::ReportKey, Item::Screenshots]
+            [Item::SkipIntro, Item::Sound, Item::Trainer, Item::ReportKey]
         );
         assert_eq!(rows(2, &with(&[])), [Item::FrameCap, Item::Vsync, Item::VariableRefresh, Item::Overlay]);
         assert_eq!(value_text(Item::SkipIntro, &with(&[("VICTORY_SKIP_INTRO", "true")]), None), "On");
@@ -1061,7 +1033,6 @@ mod tests {
         assert_eq!(step(Item::Sound, &with(&[]), 1), [("VICTORY_MUTE", "1".to_string())]);
         assert_eq!(value_text(Item::Trainer, &with(&[("VICTORY_MOD_MENU", "1")]), None), "On");
         assert_eq!(step(Item::VariableRefresh, &with(&[]), 1), [("VICTORY_PRESENT_TEARING", "1".to_string())]);
-        assert!(!Item::Screenshots.selectable() && value_text(Item::Screenshots, &with(&[]), None).is_empty());
         assert_eq!(first_selectable(&rows(3, &with(&[]))), 0);
     }
 
