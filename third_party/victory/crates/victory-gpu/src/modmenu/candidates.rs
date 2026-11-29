@@ -3,9 +3,37 @@
 //! Candidate natives for the finder ([`super::finder`]), by shape only: the in-game read-back names
 //! the one that does the job.
 
-/// Natives that fault for the player on 1.0.2.1: never called. `0xf272ca4d7752933e` (an entity
-/// getter) read through a null at `+0x1479bd0` in batch 5 part T.
+/// Natives that fault for the player on 1.0.2.1: never called by any row or finder
+/// ([`super::may_call`]). `0xf272ca4d7752933e` (an entity getter) read through a null at
+/// `+0x1479bd0` (read 0x2b8) in batch 5 part T: the crash came 0.5 ms after the get sweep's 11th
+/// getter (`0x4d5f4ae35aed4c0e`) logged, and this is the sweep's 12th; teleport candidate 1
+/// (`0x4a6560c618a11572`), whose try line came before the sweep, had already returned. A native
+/// that faults later is caught by the guard ([`super::guard`]), never called again, and kept in
+/// the finds cache's `faults=` part for later runs.
 pub const FAULTS: &[u64] = &[0xf272_ca4d_7752_933e];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Batch 5 part T: the getter sweep's 12th native faulted; it stays out of every call, and
+    /// the teleport candidate logged before it (which had returned) stays first.
+    #[test]
+    fn part_t_faulting_getter_is_never_called() {
+        let sweep = ENTITY_GETTERS
+            .iter()
+            .position(|&h| h == 0x4d5f_4ae3_5aed_4c0e)
+            .unwrap();
+        assert_eq!(ENTITY_GETTERS[sweep + 1], 0xf272_ca4d_7752_933e);
+        assert!(FAULTS.contains(&ENTITY_GETTERS[sweep + 1]));
+        assert!(!crate::modmenu::may_call(0xf272_ca4d_7752_933e));
+        assert!(crate::modmenu::may_call(0x4a65_60c6_18a1_1572));
+        assert_eq!(TELEPORT[0].0, 0x4a65_60c6_18a1_1572);
+        crate::modmenu::add_faulted(0x1234);
+        assert!(!crate::modmenu::may_call(0x1234));
+        assert!(crate::modmenu::faulted_list().contains(&0x1234));
+    }
+}
 
 /// Teleport candidates: (hash, argument slots). Shape: entity handle (slots 0-1), a vector (slots
 /// 2-3), then scalars; no result; reaches an entity or ped resolver. Most likely first: the first
@@ -553,4 +581,78 @@ pub const PLAYER_SETTERS: &[(u64, u8)] = &[
     (0xfb96_13a8_a15a_ecaf, 2),
     (0x1ac0_32fa_6c0b_6635, 3),
     (0x6880_512c_68e8_77a4, 3),
+];
+
+/// Seat candidates: (handle, handle, scalar) = 5 slots, no more; the teleport
+/// candidates left out. `SET_PED_INTO_VEHICLE`-like (ped, vehicle, seat) should be among them. Those that
+/// reach the entity resolver (`+0x350170`) within two calls first, then by handler size.
+/// Static read of game_scarlett_master.exe 1.0.2.1 (`AnyXboxX-coord/modmenu/dev/offline/handlers.py`).
+pub const SEAT: &[u64] = &[
+    0x3822_b391_dcea_772f,
+    0x1d05_5530_7b60_5f8a,
+    0xf53c_7a8e_e225_6cf5,
+    0x2c63_6492_ae6f_8691,
+    0x62af_3f33_444e_cb04,
+    0x15a3_92f3_be10_012f,
+    0x3980_b5ae_4651_05cb,
+    0x6b57_7b79_d6cb_a4da,
+    0xfc28_595c_a008_8af6,
+    0x7f03_8992_9c87_24fe,
+    0x16da_34ba_dfd4_45eb,
+    0x74b6_8d0a_64c2_1eb3,
+    0x29fd_7ac3_3d19_d987,
+    0x4dad_9060_9788_d24d,
+    0x96f1_441f_cf09_3b9a,
+    0x0203_76be_fa4f_f9e1,
+    0xf403_ff69_9e61_9c67,
+    0x0b9c_d471_4f59_6cf2,
+    0x0f04_157e_0d2a_0329,
+    0x3f58_acb1_0483_a19d,
+    0xbb2c_8fcd_bc31_6df1,
+    0xfd99_eb6f_2171_efea,
+];
+
+/// Give-weapon candidates: (handle, scalar, scalar, scalar, scalar) = 6 slots;
+/// `GIVE_WEAPON_TO_PED`-like (ped, weapon hash, ammo, hidden, equip) should be among them. Same order.
+/// Static read of game_scarlett_master.exe 1.0.2.1 (`AnyXboxX-coord/modmenu/dev/offline/handlers.py`).
+pub const WEAPON_GIVE: &[u64] = &[
+    0x2990_3c7a_0c63_7a32,
+    0x9076_4633_1576_66d2,
+    0xbdc5_878f_83a3_a124,
+    0x004f_7197_441a_49c1,
+    0xbf12_7666_b81c_d656,
+    0x2eda_e1e0_ed4e_d0a7,
+    0x9105_b6b4_3cb6_11e1,
+    0x5eb3_47e8_7db1_e3d9,
+    0xdf49_0a53_ef4d_de7c,
+    0x322d_bcf7_d628_e999,
+    0xe4dd_7adc_a161_102b,
+    0xdc0d_9ca8_7a56_efa0,
+    0x884d_7bdb_6025_e978,
+    0x6491_aa8b_d4a6_9db8,
+    0xcc88_631c_ffbc_6758,
+    0x61cd_95df_d9f4_170f,
+    0xcb8c_91aa_3cbc_b939,
+    0x04c3_bbd9_f967_b74c,
+    0xaab1_da03_8e5c_18c0,
+    0xa301_e31a_de02_065d,
+    0x40ba_b5b3_bf4a_5426,
+    0x5808_8992_beeb_1557,
+    0x56f4_844d_f08d_fd65,
+    0x9666_e63c_9af2_39fb,
+    0x26dc_e7a7_ffb4_efe4,
+    0x14ce_d5c3_f907_5dfd,
+    0x13ef_4b1e_67ae_2185,
+    0x10bb_3cfc_3250_a9d5,
+    0x9f01_f96a_8c7d_8e49,
+    0xa88b_a18b_05af_086d,
+    0xfbaf_c777_947c_9e81,
+    0x068f_2e6f_0acc_2970,
+    0xc805_f4d4_fabb_1b87,
+    0x71af_d792_2c6d_05a4,
+    0xcac9_2f6c_1426_5773,
+    0x0679_36c0_c47a_72c9,
+    0x590a_808d_dabe_ee4a,
+    0x42df_04cf_8f2d_2b40,
+    0x0302_9916_c19a_e4b1,
 ];
