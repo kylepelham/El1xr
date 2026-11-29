@@ -233,7 +233,7 @@ fn main() -> Result<()> {
     // The file's values (also when the launcher copied them) give way to the plan.
     let from_file = victory_core::settings::from_file();
     let render_plan = victory_core::render_plan::derive_env(&from_file, victory_gpu::menu::primary_display_size);
-    // `VICTORY_HEAP_COUNT=1`: the Rust heap's live bytes for the resident line (off: it slowed loading).
+    // `VICTORY_HEAP_COUNT=1`: the Rust heap's live bytes for the resident line (sharded per thread).
     victory_core::heapcount::enable(std::env::var_os("VICTORY_HEAP_COUNT").is_some_and(|v| v == "1"));
     // (Neptune) Discord Rich Presence while a title runs (`discord.rs`).
     if std::env::args().nth(1).as_deref() == Some("run") {

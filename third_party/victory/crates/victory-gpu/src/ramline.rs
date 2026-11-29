@@ -249,8 +249,8 @@ fn sampler() {
                 mb(s.1),
                 mb(c.WorkingSetSize as u64),
                 started.elapsed().as_millis(),
-                mb(victory_core::heapcount::RUST_HEAP[0].load(Relaxed)),
-                mb(victory_core::heapcount::RUST_HEAP[1].load(Relaxed)),
+                mb(victory_core::heapcount::live()),
+                mb(victory_core::heapcount::peak()),
             );
             crate::commit_rest::log(&regions, c.PagefileUsage as u64, by_kind[3].0);
         });
@@ -304,7 +304,7 @@ pub(crate) fn log() {
         idle,
         mb(idle_bytes),
         crate::list::TRIMMED_LISTS.load(Relaxed),
-        mb(victory_core::heapcount::RUST_HEAP[0].load(Relaxed)),
+        mb(victory_core::heapcount::live()),
         mb(crate::watch::NOTIFIED.swap(0, Relaxed)),
         allocators.0,
         allocators.2,

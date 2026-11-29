@@ -124,7 +124,7 @@ pub(crate) fn log(regions: &[Region], private: u64, title_heap_committed: u64) {
     let (desc_heaps, desc_shadow_bytes) = crate::descriptor::heap_shadow_stats();
     let views = crate::descriptor::views_count();
     let cmd_allocs = crate::alloc_count::counts().0;
-    let rust_heap = victory_core::heapcount::RUST_HEAP[0].load(Relaxed);
+    let rust_heap = victory_core::heapcount::live();
     let (alias_count, alias_bytes) = crate::inplace::aliases_stats();
 
     let vq = census(regions);

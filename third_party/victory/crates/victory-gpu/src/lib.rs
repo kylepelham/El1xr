@@ -197,6 +197,8 @@ mod screenshot;
 #[cfg(windows)]
 mod snap;
 #[cfg(windows)]
+pub mod serve;
+#[cfg(windows)]
 mod scratch_spare;
 #[cfg(windows)]
 mod indirect;
@@ -258,6 +260,8 @@ mod table_null;
 #[cfg(windows)]
 mod readable_once;
 #[cfg(windows)]
+mod reap_idle;
+#[cfg(windows)]
 mod dlss;
 #[cfg(windows)]
 pub mod framegen;
@@ -316,6 +320,8 @@ mod memory;
 pub mod bvh_premap;
 #[cfg(windows)]
 mod bvh_declare;
+#[cfg(windows)]
+mod bvh_refresh_once;
 #[cfg(windows)]
 mod skin_fill;
 #[cfg(windows)]
@@ -387,6 +393,9 @@ mod texture;
 pub mod titlemem;
 #[cfg(windows)]
 mod ccd_place;
+/// `VICTORY_CCD_SPLIT`: our threads placed by die, live.
+#[cfg(windows)]
+mod ccd_split;
 #[cfg(windows)]
 pub mod topology;
 #[cfg(windows)]
