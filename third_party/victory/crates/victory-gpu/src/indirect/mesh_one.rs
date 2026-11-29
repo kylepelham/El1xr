@@ -40,14 +40,16 @@ const CLAMP_ONE: &str = "        // (VICTORY_MESH_DISPATCH_ONE) The console take
 
 /// The budget buffer's word the count goes to (words 0-9 are taken).
 pub(crate) const ONE_WORD: usize = 10;
+/// Budget word 11 (byte 44): plausible indirect mesh records with g.x > 65535.
+pub(crate) const OVER_COUNT_WORD: usize = 11;
+/// Budget word 12 (byte 48): largest plausible g.x > 65535 seen on mesh records.
+pub(crate) const OVER_MAX_WORD: usize = 12;
 /// The sanitizer's mesh record as [`super::SANITIZE`] has it.
-const SANITIZE_LINES: &str = "        uint3 g = args.Load3(e.x);
-        bad = g.x > 65535u || g.y > 65535u || g.z > 65535u;
+const SANITIZE_LINES: &str = "        bad = g.x > 65535u || g.y > 65535u || g.z > 65535u;
         if (!bad && g.z != 0) bad = g.x * g.y > (1u << 22) / g.z;
         if (bad) args.Store3(e.x, uint3(0, 0, 0));
 ";
 const SANITIZE_ONE: &str = "        // (VICTORY_MESH_DISPATCH_ONE) The console takes only x.
-        uint3 g = args.Load3(e.x);
         bad = g.x > 65535u;
         if (bad) args.Store3(e.x, uint3(0, 0, 0));
         else if (g.y != 1u || g.z != 1u) args.Store3(e.x, uint3(g.x, 1u, 1u));
@@ -91,21 +93,44 @@ pub(crate) fn short(w: [u32; 3]) -> bool {
 
 /// Records of x alone the clamp ran (y or z 0: nothing before).
 static RAN: AtomicU64 = AtomicU64::new(0);
+/// Plausible indirect mesh records asking for g.x > 65535 since start.
+static OVER_65535: AtomicU64 = AtomicU64::new(0);
+/// Largest plausible g.x > 65535 seen on an indirect mesh record since start.
+static OVER_65535_MAX: AtomicU64 = AtomicU64::new(0);
+
+/// Records a plausible CPU-visible raw indirect mesh record with `x > 65535`.
+pub(super) fn note_over_65535(x: u32) {
+    OVER_65535.fetch_add(1, Ordering::Relaxed);
+    OVER_65535_MAX.fetch_max(u64::from(x), Ordering::Relaxed);
+}
 
 /// Takes the count from a list's budget words (`words`: the mapped buffer,
-/// at least [`ONE_WORD`] + 1 words) and zeroes it.
+/// at least [`OVER_MAX_WORD`] + 1 words) and zeroes them.
 ///
 /// # Safety
 /// `words` points at the list's mapped budget buffer, which nothing runs on.
 pub(crate) unsafe fn take(words: *mut u32) {
     // SAFETY: as the caller promises.
-    let n = unsafe {
-        let at = words.add(ONE_WORD);
-        let n = at.read_volatile();
-        at.write_volatile(0);
-        n
+    let (n, over_n, over_max) = unsafe {
+        let take_word = |idx: usize| {
+            let at = words.add(idx);
+            let v = at.read_volatile();
+            at.write_volatile(0);
+            v
+        };
+        (
+            take_word(ONE_WORD),
+            take_word(OVER_COUNT_WORD),
+            take_word(OVER_MAX_WORD),
+        )
     };
     RAN.fetch_add(u64::from(n), Ordering::Relaxed);
+    if over_n > 0 {
+        OVER_65535.fetch_add(u64::from(over_n), Ordering::Relaxed);
+    }
+    if over_max > 0 {
+        OVER_65535_MAX.fetch_max(u64::from(over_max), Ordering::Relaxed);
+    }
 }
 
 /// Raw mesh executions sent to the clamp for their y or z since the last
@@ -123,4 +148,10 @@ pub(crate) fn line(frames: f64) {
             n as f64 / frames
         );
     }
+    let over_n = OVER_65535.load(Ordering::Relaxed);
+    let over_max = OVER_65535_MAX.load(Ordering::Relaxed);
+    let (strided_srv, strided_uav) = crate::descriptor::host::strided_typed_counts();
+    tracing::info!(
+        "mesh/buffer audit: indirect mesh g.x > 65535 count={over_n} max_x={over_max}; strided_typed buffer views srv={strided_srv} uav={strided_uav}"
+    );
 }

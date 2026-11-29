@@ -4,6 +4,7 @@
 /// `(name, line)`, sorted by name.
 pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_ACTIVATE_RAYS", "Runs the screen probes' ray picking even when every ray is a miss."),
+    ("VICTORY_ADDR_TWO_TERMS", "Lowers shader addresses with two computed terms instead of refusing."),
     ("VICTORY_ALIAS_CAST", "Lighting textures read in another format share one texture: no alias copy."),
     ("VICTORY_ALIAS_DIRECT", "Copies between aliased texture formats directly, not through a buffer."),
     ("VICTORY_ALIAS_PINS", "Keeps alias copy sources alive, fixing random or specked surfaces."),
@@ -300,12 +301,14 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_TITLE_PATH", "Logs which title thread ends each frame and our time on it."),
     ("VICTORY_TITLE_TARGET_POOL_MB", "A larger pool for the title's render targets: native 4K needs 1536."),
     ("VICTORY_TITLE_WAITS", "Logs title-thread write faults and which die title and our threads ran."),
+    ("VICTORY_TREE_CULL_WIDE", "Runs the four tree instance-culling compute shaders wave-wide."),
     ("VICTORY_TRIM_IDLE_RINGS", "Trims idle upload, staging, scratch, and spare rings every 5 seconds."),
     ("VICTORY_TYPELESS_VIEW_DESC", "Fixes typeless RTV/DSV dimensions and Format=0 views on typeless copies."),
     ("VICTORY_TYPELESS_WHOLE_VIEW", "Views with no description of typeless copies show it, not null."),
     ("VICTORY_U32_CLAMP", "Clamped unsigned adds saturate as on the console, instead of a refusal."),
     ("VICTORY_UNMAP_LATER", "Calls that only unmap title pages leave the unmapping to a thread."),
     ("VICTORY_UNORDERED_NOW_KB", "Small unordered-access textures get their host copy with their view."),
+    ("VICTORY_UNORDERED_NOW_MIPS", "Sizes small view-created textures across their actual mip chain."),
     ("VICTORY_UPLOAD_BLOCKS", "Takes upload buffers from pooled blocks instead of making each."),
     ("VICTORY_UPSCALE_ALONE", "Stretch or DLSS alone renders at Quality of 3840x2160 instead of off."),
     ("VICTORY_UPSCALE_LIVE_TEST", "Steps through upscaler settings live on a timer, for testing."),

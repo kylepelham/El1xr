@@ -5165,6 +5165,18 @@ pub(super) type BufferSrvCopies = (
     Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
 );
 
+/// Buffer SRVs/UAVs received with console flag `0x2` (`STRIDED_TYPED`).
+static STRIDED_TYPED_SRV: AtomicU64 = AtomicU64::new(0);
+static STRIDED_TYPED_UAV: AtomicU64 = AtomicU64::new(0);
+
+/// Total buffer SRVs and UAVs seen with flag `0x2` (`STRIDED_TYPED`).
+pub(crate) fn strided_typed_counts() -> (u64, u64) {
+    (
+        STRIDED_TYPED_SRV.load(std::sync::atomic::Ordering::Relaxed),
+        STRIDED_TYPED_UAV.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
 /// [`buffer_srv`] on the copies [`buffer_srv_copies`] gave.
 pub(super) fn buffer_srv_on(
     whole: std::sync::Arc<crate::shadow::Shadow>,
@@ -5180,6 +5192,9 @@ pub(super) fn buffer_srv_on(
     // SAFETY: a buffer view's union member.
     let range = {
         let b = unsafe { desc.Anonymous.Buffer };
+        if (b.Flags.0 & 2) != 0 {
+            STRIDED_TYPED_SRV.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let element = element_size(&desc);
         (
             address + b.FirstElement * element,
@@ -5308,6 +5323,9 @@ fn buffer_uav(
     let range = {
         // SAFETY: a buffer view's union member.
         let b = unsafe { desc.Anonymous.Buffer };
+        if (b.Flags.0 & 2) != 0 {
+            STRIDED_TYPED_UAV.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let element = if b.StructureByteStride > 0 {
             Some(u64::from(b.StructureByteStride))
         } else if b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0 {

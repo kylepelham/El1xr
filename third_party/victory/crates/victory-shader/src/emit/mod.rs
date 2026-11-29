@@ -138,6 +138,7 @@ mod shadow_raster;
 mod store_hold;
 mod sync_full;
 mod threading;
+mod tree_cull;
 mod underwater;
 #[cfg(windows)]
 pub mod validator;
@@ -967,8 +968,11 @@ fn emit_forms(
             crate::native::StageIo::Cs(cs) => Some(cs.threads.iter().product::<u32>()),
             _ => None,
         };
-        let scene_kernel =
-            is_scene_kernel(&native.io, c.digest) || underwater::listed(threads, c.digest);
+        let tree_wide =
+            tree_cull::listed(threads, c.digest) && wide_option.as_ref().is_none_or(|v| v != "0");
+        let scene_kernel = is_scene_kernel(&native.io, c.digest)
+            || underwater::listed(threads, c.digest)
+            || tree_wide;
         let wide_on = wide_option.as_ref().map_or(scene_kernel, |v| v == "1");
         // `VICTORY_WAVE_WIDE=last`: the same form, but only for programs that every other
         // form below leaves at 64 lanes (on a 32-lane host those are refused outright), so
@@ -1103,7 +1107,7 @@ fn emit_forms(
                     break;
                 }
             }
-            if !local_on || exact_only {
+            if !local_on || exact_only || tree_wide {
                 continue;
             }
             for (name, f) in &forms {

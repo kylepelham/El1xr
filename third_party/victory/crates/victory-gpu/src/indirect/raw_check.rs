@@ -101,6 +101,9 @@ fn judge(
     let mut short = false;
     for i in 0..n.min(MOST) {
         let w = read(i);
+        if kind == MESH && w[0] > 65_535 && w[0] <= (1 << 24) && w[1] <= 1 && w[2] <= 1 {
+            super::mesh_one::note_over_65535(w[0]);
+        }
         let over = if one { w[0] > 65_535 } else { over(kind, w) };
         if over && mode != 0 {
             return (Check::Drop, Some((i, w)));

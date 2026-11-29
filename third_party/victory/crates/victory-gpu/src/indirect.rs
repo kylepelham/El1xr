@@ -106,6 +106,11 @@ void main(uint3 id : SV_DispatchThreadID) {
     } else {
         // Mesh dispatches: the console's are one-dimensional.
         uint3 g = src_args.Load3(src_at);
+        if (g.x > 65535u && g.x <= (1u << 24) && g.y <= 1u && g.z <= 1u) {
+            uint over_was;
+            budget.InterlockedAdd(44, 1u, over_was);
+            budget.InterlockedMax(48, g.x, over_was);
+        }
         // Ahead of its draw, a record over the most a dispatch runs is a
         // slot the title has not filled (the title leaves all
         // ones there): empty, and not counted below either.
@@ -447,6 +452,11 @@ void main(uint3 id : SV_DispatchThreadID) {
         if (bad) args.Store2(e.x, uint2(0, 0));
     } else {
         uint3 g = args.Load3(e.x);
+        if (g.x > 65535u && g.x <= (1u << 24) && g.y <= 1u && g.z <= 1u) {
+            uint over_was;
+            note.InterlockedAdd(44, 1u, over_was);
+            note.InterlockedMax(48, g.x, over_was);
+        }
         bad = g.x > 65535u || g.y > 65535u || g.z > 65535u;
         if (!bad && g.z != 0) bad = g.x * g.y > (1u << 22) / g.z;
         if (bad) args.Store3(e.x, uint3(0, 0, 0));

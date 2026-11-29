@@ -22,7 +22,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::{BUFFER, ResourceDesc, element, resource};
+use super::{BUFFER, ResourceDesc, TEXTURE_3D, element, mip_count, resource};
 use crate::object::This;
 
 /// Whether a texture described by `desc` is made with its view: written
@@ -50,6 +50,63 @@ pub(super) fn made_with_view(desc: &ResourceDesc, most: u64) -> bool {
     all <= most
 }
 
+/// Like [`made_with_view`], but sums the actual mip chain using each level's
+/// halved width, height, (3D) depth, array layers, samples, and block geometry,
+/// stopping as soon as `most` bytes is exceeded (`VICTORY_UNORDERED_NOW_MIPS=1`,
+/// trustno1-coder/VIctory-NVIDIA #1466).
+pub(super) fn made_with_view_mips(desc: &ResourceDesc, most: u64) -> bool {
+    const TARGET_DEPTH_UNORDERED: u32 = 0x7;
+    const UNORDERED: u32 = 0x4;
+    if desc.dimension == BUFFER || desc.flags & TARGET_DEPTH_UNORDERED != UNORDERED {
+        return false;
+    }
+    let Some((bytes, block)) = element(desc.format) else {
+        return false;
+    };
+    let mips = mip_count(desc);
+    if mips > u64::BITS {
+        return false;
+    }
+    let (width, height) = (desc.width, u64::from(desc.height));
+    let layers = u64::from(desc.depth_or_array_size.max(1));
+    let samples = u64::from(desc.sample_count.max(1));
+    let mut remaining = most;
+    for mip in 0..mips {
+        let depth = if desc.dimension == TEXTURE_3D {
+            (layers >> mip).max(1)
+        } else {
+            layers
+        };
+        let size = (width >> mip)
+            .max(1)
+            .div_ceil(block)
+            .saturating_mul((height >> mip).max(1).div_ceil(block))
+            .saturating_mul(bytes)
+            .saturating_mul(depth)
+            .saturating_mul(samples);
+        let Some(after) = remaining.checked_sub(size) else {
+            return false;
+        };
+        remaining = after;
+    }
+    true
+}
+
+/// `VICTORY_UNORDERED_NOW_MIPS=1` (off by default): size unordered-access
+/// textures across their actual mip chain instead of the 4/3 first-mip estimate.
+fn mips_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_UNORDERED_NOW_MIPS").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!(
+                "unordered-access early-copy sizing sums actual mip chain (VICTORY_UNORDERED_NOW_MIPS)"
+            );
+        }
+        on
+    })
+}
+
 /// The most bytes for a setting in KiB; 0 (none) when unset.
 fn most_of(kb: Option<u64>) -> u64 {
     kb.unwrap_or(0).min(1 << 20) << 10
@@ -75,18 +132,51 @@ fn most() -> u64 {
 
 /// Host copies made with their views since the start.
 static MADE: AtomicU64 = AtomicU64::new(0);
+/// Textures where actual mip-chain sizing disagreed with the 4/3 estimate:
+/// `[0]` rejected by mip chain (accepted by 4/3), `[1]` accepted by mip chain
+/// (rejected by 4/3).
+static MIPS_DIFF: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Whether texture `this` gets its host copy now that a view of it was
-/// written into a view heap ([`made_with_view`]); counted, the count logged
-/// at powers of two.
+/// written into a view heap ([`made_with_view`], or [`made_with_view_mips`]
+/// when `VICTORY_UNORDERED_NOW_MIPS=1`); counted, the count logged at powers
+/// of two.
 pub(crate) fn made_with_its_view(this: This) -> bool {
     let most = most();
-    if this.is_null() || most == 0 || !made_with_view(&resource(this).desc, most) {
+    if this.is_null() || most == 0 {
+        return false;
+    }
+    let d = &resource(this).desc;
+    let use_mips = mips_on();
+    let ok = if use_mips {
+        let exact = made_with_view_mips(d, most);
+        let approx = made_with_view(d, most);
+        if exact != approx {
+            let slot = usize::from(exact);
+            let k = MIPS_DIFF[slot].fetch_add(1, Ordering::Relaxed) + 1;
+            if k.is_power_of_two() {
+                tracing::info!(
+                    "unordered now mips: verdict changed ({} -> {}, count={k}) for {}x{}x{} dim={} format={} levels={}",
+                    approx,
+                    exact,
+                    d.width,
+                    d.height,
+                    d.depth_or_array_size,
+                    d.dimension,
+                    d.format,
+                    d.mip_levels
+                );
+            }
+        }
+        exact
+    } else {
+        made_with_view(d, most)
+    };
+    if !ok {
         return false;
     }
     let n = MADE.fetch_add(1, Ordering::Relaxed) + 1;
     if n.is_power_of_two() {
-        let d = &resource(this).desc;
         tracing::info!(
             "unordered now: {n} host copies made for small unordered-access textures when their views were written, since the start (last {}x{}x{} format {} levels {})",
             d.width,
@@ -162,5 +252,34 @@ mod tests {
             &desc(R16_UINT, 256, 256, 6, 0x4),
             most_of(None)
         ));
+    }
+
+    #[test]
+    fn mip_chain_sizing_handles_long_thin_and_3d_textures() {
+        const R8G8B8A8_UNORM: u32 = 28;
+        const R16_UINT: u32 = 57;
+        // 256x256 R16_UINT, 6 levels: 128K + 32K + 8K + 2K + 512 + 128 = 174,720 B <= 1 MiB
+        assert!(made_with_view_mips(
+            &desc(R16_UINT, 256, 256, 6, 0x4),
+            1 << 20
+        ));
+        // Long thin texture: 2048x1 R8G8B8A8 (8192 B mip 0).
+        // 4/3 estimate = 8192 + 2730 = 10922 B (<= 12 KiB).
+        // Actual full 12-mip chain = 8192 + 4096 + 2048 + ... + 4 = 16380 B (> 12 KiB).
+        let thin = desc(R8G8B8A8_UNORM, 2048, 1, 0, 0x4);
+        assert!(made_with_view(&thin, 12 * 1024));
+        assert!(!made_with_view_mips(&thin, 12 * 1024));
+        assert!(made_with_view_mips(&thin, 16380));
+        assert!(!made_with_view_mips(&thin, 16379));
+
+        // 3D texture: 64x64x64 R8G8B8A8 (1 MiB mip 0, 128 KiB mip 1 -> 1.125 MiB for 2 mips).
+        // Depth halves per mip in 3D, whereas 4/3 estimate would charge 1.33 MiB.
+        let mut vol = desc(R8G8B8A8_UNORM, 64, 64, 2, 0x4);
+        vol.dimension = TEXTURE_3D;
+        vol.depth_or_array_size = 64;
+        let limit_3d = (1 << 20) + (128 << 10);
+        assert!(!made_with_view(&vol, limit_3d));
+        assert!(made_with_view_mips(&vol, limit_3d));
+        assert!(!made_with_view_mips(&vol, limit_3d - 1));
     }
 }
