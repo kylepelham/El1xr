@@ -50,6 +50,8 @@ mod sweep_fast;
 pub(crate) mod view_ages;
 mod view_addresses;
 pub(crate) mod buffer_ranges;
+/// (faultcut, #435) `VICTORY_SYNC_SHADOW=1`: heap-sync compares records against their last bytes.
+pub(crate) mod copied_shadow;
 pub(crate) mod view_cache;
 /// (watchcut, #448) `VICTORY_HEAP_SYNC_4K=1`: slots looked at and not compared whose record may be new.
 pub(crate) mod sync_4k_prints;
@@ -220,6 +222,8 @@ pub(crate) struct HostHeap {
     /// records copied in as bytes last looked at it
     /// ([`HostHeap::mirror_copied`]; 0: never looked at). Made on first use.
     copied: Mutex<Vec<u64>>,
+    /// (#435) `VICTORY_SYNC_SHADOW=1`: the bytes behind `copied`'s prints; locked inside it.
+    copied_shadow: Mutex<Vec<u8>>,
     /// The host resource each slot views, held while the slot does: shaders
     /// index heaps directly, so a slot the title has not rewritten since it
     /// released the resource may still be read, and a freed host resource
@@ -2102,6 +2106,7 @@ impl HostHeap {
             sampler,
             made: Mutex::new(vec![0; count as usize]),
             copied: Mutex::new(Vec::new()),
+            copied_shadow: Mutex::new(Vec::new()),
             made_too: (0..count)
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
@@ -4286,34 +4291,20 @@ impl HostHeap {
         changed: &mut Vec<(u32, u64)>,
     ) -> u64 {
         changed.clear();
-        let step_usize = step as usize;
         {
             let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-            if copied.is_empty() {
-                copied.resize(self.count as usize, 0);
-            }
-            for &index in asked {
-                if index >= self.count {
-                    continue;
-                }
-                let handle = start + u64::from(index) * step;
-                let Some(at) = (handle as usize).checked_sub(from) else {
-                    continue;
-                };
-                let Some(record) = page_bytes.get(at..at + step_usize) else {
-                    continue;
-                };
-                let last = &mut copied[index as usize];
-                if *last == 0 && record_is_zero(record) {
-                    continue;
-                }
-                let print = record_print(record) | 1;
-                if *last == print {
-                    continue;
-                }
-                *last = print;
-                changed.push((index, handle));
-            }
+            let mut shadow = self.copied_shadow.lock().unwrap_or_else(|e| e.into_inner());
+            copied_shadow::find_new(
+                &mut copied,
+                &mut shadow,
+                self.count,
+                start,
+                step,
+                from,
+                page_bytes,
+                asked,
+                changed,
+            );
         }
         let compared = super::sync_in_place::now();
         let mirrored = self.mirror_changed(changed);
@@ -4388,6 +4379,8 @@ impl HostHeap {
             if copied.is_empty() {
                 copied.resize(self.count as usize, 0);
             }
+            let mut shadow = self.copied_shadow.lock().unwrap_or_else(|e| e.into_inner());
+            copied_shadow::noted(&mut shadow, index, u64::from(self.step), record);
             let Some(last) = copied.get_mut(index as usize) else {
                 return false;
             };

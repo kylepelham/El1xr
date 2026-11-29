@@ -669,6 +669,7 @@ pub(crate) fn sync_line(frames: f64) {
     );
     sync_in_place::line(frames);
     sync_4k::line(frames);
+    host::copied_shadow::line(frames);
     busy_later::line(frames);
 }
 
