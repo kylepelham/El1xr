@@ -129,11 +129,19 @@ def parse_overrides(items: list[str]) -> dict[str, str]:
     return parsed
 
 
+def bug_phase() -> bool:
+    """Temporary (Kyle, 2026-11-29): with `locks/bug_phase` present, game runs leave builds and tests
+    alone (no killed card tests, no waits for room, no idle/aside/suspend, no preempted builds):
+    rendering fixes first, fps later. Delete the file to restore the throttling."""
+    return (LOCKS_DIR / "bug_phase").exists()
+
+
 @contextlib.contextmanager
 def acquire_gpu_lock(tag: str, timeout_s: float = 4 * 3600.0) -> Iterator[None]:
     ensure_coord_dirs()
     with dev_throttle.hold_first_free([LOCKS_DIR / GPU_LOCK.name], tag, timeout_s):
-        dev_throttle.clear_card_tests(LOCKS_DIR, tag, out=lambda line: print(line, flush=True))
+        if not bug_phase():
+            dev_throttle.clear_card_tests(LOCKS_DIR, tag, out=lambda line: print(line, flush=True))
         yield
 
 
@@ -187,6 +195,8 @@ def card_tests(name: str):
 
 def wait_for_game_room(name: str) -> float:
     """Builds, tests and gates wait while a game run holds the gpu lock and commit is short."""
+    if bug_phase():
+        return 0.0
     return dev_throttle.wait_for_game_room(LOCKS_DIR / GPU_LOCK.name, name, out=lambda line: print(line, flush=True))
 
 
@@ -198,7 +208,7 @@ def _slot_with_room(name: str) -> Iterator[None]:
     while True:
         wait_for_game_room(name)
         with dev_throttle.build_slot(LOCKS_DIR, tag):
-            if dev_throttle.room_short(LOCKS_DIR / GPU_LOCK.name) is None:
+            if bug_phase() or dev_throttle.room_short(LOCKS_DIR / GPU_LOCK.name) is None:
                 yield
                 return
         time.sleep(dev_throttle.COMMIT_POLL_S)
@@ -296,6 +306,22 @@ def normalize_argv(argv: list[str]) -> list[str]:
 
 
 FAST_BOOT_SAVE = "default_checkpoint"
+
+
+BUG_PHASE_SAVE = "house_spawn"
+
+
+def refuse_intro_in_bug_phase(args: argparse.Namespace) -> None:
+    """Bug phase (`locks/bug_phase`): a game run boots fast onto a save; `--no-fast-boot` (the intro,
+    no save) is refused unless ANYXBOXX_ALLOW_INTRO=1 says the intro itself is under test, and a fast boot
+    with no --save loads Kyle's open-world save `house_spawn` instead of the prison checkpoint (Kyle, 2026-11-29)."""
+    if getattr(args, "fast_boot", True) is False and bug_phase() and os.environ.get("ANYXBOXX_ALLOW_INTRO") != "1":
+        raise SystemExit("DEV refused: --no-fast-boot in the bug phase boots the intro with no save. Use the "
+                         "default fast boot with --save house_spawn (or a trainer teleport), or set "
+                         "ANYXBOXX_ALLOW_INTRO=1 if the intro is what you test.")
+    if getattr(args, "fast_boot", False) and not getattr(args, "save", None) and bug_phase() \
+            and (COORD_DIR / "saves" / BUG_PHASE_SAVE).is_dir():
+        args.save = BUG_PHASE_SAVE
 
 
 def apply_fast_boot(args: argparse.Namespace, overrides: dict[str, str]) -> dict[str, str]:
@@ -522,8 +548,8 @@ class RoomRefused(ValueError):
 def _room(what: str) -> Iterator[None]:
     """Commit headroom for a game launch (`dev_throttle.make_room`), inside the gpu lock; refuses
     (`RoomRefused`) with under `game_phys_gb()` of physical RAM free (`ANYXBOXX_GAME_PHYS_GB=0` forces)."""
-    room = dev_throttle.make_room(LOCKS_DIR, what, out=lambda line: print(line, flush=True))
-    if room.free_gb is not None:
+    room = None if bug_phase() else dev_throttle.make_room(LOCKS_DIR, what, out=lambda line: print(line, flush=True))
+    if room is not None and room.free_gb is not None:
         short = f" SHORT of {room.need_gb:g} GB" if room.free_gb < room.need_gb else ""
         print(f"DEV {what}: commit free {room.free_gb:.1f} GB before launch (waited {room.waited_s:.0f}s, "
               f"preempted {room.preempted} builds){short}", flush=True)
@@ -867,6 +893,7 @@ def run_bench(
     user = sorted(f"{k}={v}" for k, v in overrides.items())
     if getattr(args, "longrun", False):
         overrides = {**overrides, dev_longrun.FRAME_TIMES: "1"}
+    refuse_intro_in_bug_phase(args)
     overrides = apply_fast_boot(args, overrides)
     title_args = parse_title_args(args.title_args)
     if args.save:
@@ -1106,6 +1133,10 @@ def _quiet(args: argparse.Namespace, what: str) -> Iterator[None]:
                   f"{paused} build/tool processes suspended for the run", flush=True)
             yield
         return
+    if bug_phase():
+        print(f"DEV {what}: bug phase: builds and tests left running beside the game", flush=True)
+        yield
+        return
     # Worktree test programs are suspended for loud runs too: about 29 victory_shader tests beside a
     # launch failed its D3D12 device (0x8007000E). Builds go on at idle priority.
     with dev_throttle.free_build_slots(LOCKS_DIR, tag) as held, dev_throttle.builds_idle() as idled, \
@@ -1141,6 +1172,7 @@ def cmd_capture(args: argparse.Namespace) -> int:
     try:
         game_dir = resolve_game_dir(args.game_dir)
         skip_build = should_skip_build(args, diag=True, profile="release")
+        refuse_intro_in_bug_phase(args)
         user_overrides = apply_fast_boot(args, parse_overrides(args.override))
         title_args = parse_title_args(args.title_args)
         if args.save:
@@ -1873,13 +1905,20 @@ def add_trainer_args(p: argparse.ArgumentParser) -> None:
         help="Start where a run's 'trainer state:' line was (the latest, or the one nearest AT_S): "
         "its position, time and weather, before --trainer's steps.",
     )
+    p.add_argument(
+        "--spot", metavar="N|last|LINE",
+        help="Start at a spot saved with the trainer's Save this spot (%%LOCALAPPDATA%%\\victory\\spots.txt): "
+        "its number (1 the first, -1 or last the latest) or the line itself. Teleports and turns the player "
+        "(the spot's heading, else its camera yaw); the camera itself is not set.",
+    )
 
 
 def apply_trainer(args: argparse.Namespace) -> None:
     """--trainer and --trainer-from as one VICTORY_TRAINER_SCRIPT override."""
     script = getattr(args, "trainer", None)
     ref = getattr(args, "trainer_from", None)
-    if not script and not ref:
+    spot = getattr(args, "spot", None)
+    if not script and not ref and not spot:
         return
     if any(o.split("=", 1)[0].strip() == dev_trainer.VAR for o in args.override):
         raise SystemExit(f"--trainer/--trainer-from and --override {dev_trainer.VAR}=...: give one")
@@ -1890,7 +1929,15 @@ def apply_trainer(args: argparse.Namespace) -> None:
             start = dev_trainer.script_from_state(dev_trainer.state_from_log(log, at_s))
         except (OSError, ValueError) as exc:
             raise SystemExit(f"--trainer-from {ref}: {exc}") from exc
-    args.override.append(f"{dev_trainer.VAR}={dev_trainer.join_scripts(start, script)}")
+    go = None
+    if spot:
+        path = dev_trainer.spots_file()
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace") if "pos=" not in spot else None
+            go = dev_trainer.spot_script(spot, text)
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"--spot {spot} ({path}): {exc}") from exc
+    args.override.append(f"{dev_trainer.VAR}={dev_trainer.join_scripts(start, go, script)}")
 
 
 def cmd_trainer_state(args: argparse.Namespace) -> int:

@@ -14,6 +14,9 @@
 //! `vehicle=<name, 0x hash or found>` (spawned 4 m away, the player put in it), `heading=<deg>`,
 //! `weapon=<name, 0x hash or all>`, `invincible=0|1`, `wanted=<0..5>`, `health=full`, `where`,
 //! `state`; `camera=` parses but fails until the trainer has a camera native ([`NO_CAMERA`]).
+//! `spot` saves the spot ([`super::spot`]: position, heading, the renderer's camera) to the spots
+//! file; `spot=<number, last or a spot line>` goes back: a teleport with the spot's heading (else
+//! its camera yaw). The camera itself is not set.
 //! Heading, weapons and the seat come from [`super::ped`]'s finders.
 //!
 //! Before the first step the script runs the finders its actions need that the finds cache
@@ -28,7 +31,7 @@ use std::sync::{LazyLock, Mutex};
 use super::model::parse_hhmm;
 use super::stats::{NATIVE_HEALTH, NATIVE_MAX_HEALTH};
 use super::teleport::{self, Native, coords, dist, parse_xyz, player};
-use super::{clock, finder, found, god, ped, places, stats, vehicle, weather};
+use super::{clock, finder, found, god, ped, places, spot, stats, vehicle, weather};
 use crate::menu::model::MenuModel;
 
 pub const VAR: &str = "VICTORY_TRAINER_SCRIPT";
@@ -62,6 +65,8 @@ pub enum Action {
     HealthFull,
     Heading(f32),
     Camera(String),
+    /// Save this spot.
+    SpotSave,
     Where,
     State,
 }
@@ -231,6 +236,16 @@ fn action(name: &str, value: Option<&str>) -> Result<Action, String> {
             Action::Heading(v.parse().map_err(|_| format!("{v}: want degrees"))?)
         }
         "camera" => Action::Camera(need()?.to_string()),
+        "spot" => match value {
+            None => Action::SpotSave,
+            Some(_) => {
+                let s = spot::resolve(need()?, spot::read_file)?;
+                Action::Teleport {
+                    to: s.pos,
+                    heading: s.go_heading(),
+                }
+            }
+        },
         "where" => none(Action::Where)?,
         "state" => none(Action::State)?,
         _ => return Err(format!("{name}: no such action")),
@@ -302,6 +317,7 @@ pub fn rows(action: &Action) -> Result<Vec<(&'static str, String)>, String> {
         Action::Weapon(w) => vec![("MOD_WEAPON_GIVE", w.clone())],
         Action::Heading(h) => vec![("MOD_HEADING", h.to_string())],
         Action::Camera(_) => return Err(NO_CAMERA.into()),
+        Action::SpotSave => vec![("MOD_SPOT_SAVE", "save".into())],
     })
 }
 
@@ -336,6 +352,7 @@ fn settle(action: &Action) -> u32 {
         Action::Weapon(_) | Action::Heading(_) => 10,
         Action::Teleport { .. } => 10,
         Action::Invincible(_) => 15,
+        Action::SpotSave => spot::WAIT_TICKS + 5,
         _ => 5,
     }
 }
@@ -365,6 +382,10 @@ pub trait World {
     fn weapon(&self, call: &mut Native) -> Option<u32>;
     /// The trainer's spawned vehicle when the player sits in it: its name and position.
     fn in_vehicle(&self, call: &mut Native) -> Option<(String, [f32; 3])>;
+    /// The line the last Save this spot wrote, or why it did not (taken).
+    fn spot_written(&mut self) -> Option<Result<String, String>> {
+        None
+    }
 }
 
 /// The live trainer.
@@ -405,6 +426,9 @@ impl World for Live {
     fn in_vehicle(&self, call: &mut Native) -> Option<(String, [f32; 3])> {
         let p = player(call)?;
         ped::in_spawned(call, p).map(|(m, at)| (vehicle::label(m), at))
+    }
+    fn spot_written(&mut self) -> Option<Result<String, String>> {
+        spot::take_written()
     }
     fn save_finds(&mut self) -> String {
         let line = found::format();
@@ -1052,6 +1076,11 @@ fn check(action: &Action, call: &mut Native, world: &mut dyn World) -> Result<St
                 .ok_or("no player position")?;
             Ok(format!("pos={}", xyz(at)))
         }
+        Action::SpotSave => match world.spot_written() {
+            Some(Ok(line)) => Ok(line),
+            Some(Err(e)) => Err(e),
+            None => Err("no spot written in time".into()),
+        },
         Action::State | Action::Placeholder(_) | Action::Camera(_) => {
             Err("nothing to check".into())
         }
@@ -1070,6 +1099,14 @@ pub fn init() {
     match parse(&v) {
         Ok(steps) => {
             tracing::info!("trainer script: {} steps from {VAR}", steps.len());
+            for s in steps.iter().filter(|s| s.text.starts_with("spot=")) {
+                if let Action::Teleport { to, heading } = &s.action {
+                    tracing::info!(
+                        "trainer script: {} -> teleport to {to:?} heading {heading:?} (the spot's heading, else its camera yaw; the camera itself is not set: no camera native)",
+                        s.text
+                    );
+                }
+            }
             let t = super::model::Trainer::new(super::model::OPTIONS, &super::QUEUE);
             let mut runner = Runner::new(steps);
             runner.probe = std::env::var(PROBE_VAR).is_ok_and(|v| v.trim() == "1");
