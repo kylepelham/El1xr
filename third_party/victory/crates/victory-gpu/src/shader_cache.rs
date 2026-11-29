@@ -412,7 +412,7 @@ fn wave_pairs_list() -> &'static [String] {
     WAVE_PAIRS.get_or_init(|| {
         let list = parse_wave_pairs_only(std::env::var("VICTORY_WAVE_PAIRS_ONLY").ok().as_deref());
         let more = crate::wave_more::pairs(std::env::var("VICTORY_WAVE_PAIRS_MORE").ok().as_deref());
-        crate::wave_more::extend(list, &more)
+        crate::wave_more::extend(crate::wave_more::extend(list, &more), &crate::wave_pairs_nv::pairs())
     })
 }
 
