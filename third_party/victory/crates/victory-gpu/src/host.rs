@@ -6476,6 +6476,7 @@ impl HostList {
                 // And its records over the budget (`VICTORY_INDIRECT_REST`).
                 crate::indirect::rest::take(words, crate::indirect::budget::log2().unwrap_or(27));
                 crate::indirect::wide::take(words);
+                crate::indirect::mesh_one::take(words);
                 for k in 0..9 {
                     words.add(k).write_volatile(0);
                 }

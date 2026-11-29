@@ -28,10 +28,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const CLAMP_LINES: &str = "        g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));
         cost = g.x * g.y * g.z * 128u;
 ";
+/// With [`ONE_WORD`] (40): records of x alone that the line before ran as
+/// nothing, counted.
 const CLAMP_ONE: &str = "        // (VICTORY_MESH_DISPATCH_ONE) The console takes only x.
+        if (g.x != 0 && g.x <= 65535u && (g.y == 0 || g.z == 0)) {
+            budget.InterlockedAdd(40, 1u, was);
+        }
         g = g.x != 0 ? uint3(min(g.x, 65535u), 1u, 1u) : uint3(0, 0, 0);
         cost = g.x * 128u;
 ";
+
+/// The budget buffer's word the count goes to (words 0-9 are taken).
+pub(crate) const ONE_WORD: usize = 10;
 /// The sanitizer's mesh record as [`super::SANITIZE`] has it.
 const SANITIZE_LINES: &str = "        uint3 g = args.Load3(e.x);
         bad = g.x > 65535u || g.y > 65535u || g.z > 65535u;
@@ -81,6 +89,25 @@ pub(crate) fn short(w: [u32; 3]) -> bool {
     w[0] <= 65_535 && (w[1] != 1 || w[2] != 1)
 }
 
+/// Records of x alone the clamp ran (y or z 0: nothing before).
+static RAN: AtomicU64 = AtomicU64::new(0);
+
+/// Takes the count from a list's budget words (`words`: the mapped buffer,
+/// at least [`ONE_WORD`] + 1 words) and zeroes it.
+///
+/// # Safety
+/// `words` points at the list's mapped budget buffer, which nothing runs on.
+pub(crate) unsafe fn take(words: *mut u32) {
+    // SAFETY: as the caller promises.
+    let n = unsafe {
+        let at = words.add(ONE_WORD);
+        let n = at.read_volatile();
+        at.write_volatile(0);
+        n
+    };
+    RAN.fetch_add(u64::from(n), Ordering::Relaxed);
+}
+
 /// Raw mesh executions sent to the clamp for their y or z since the last
 /// frame line.
 pub(super) static TO_CLAMP: AtomicU64 = AtomicU64::new(0);
@@ -88,9 +115,11 @@ pub(super) static TO_CLAMP: AtomicU64 = AtomicU64::new(0);
 /// The frame line, with the switch on.
 pub(crate) fn line(frames: f64) {
     let n = TO_CLAMP.swap(0, Ordering::Relaxed);
+    let ran = RAN.swap(0, Ordering::Relaxed);
     if on() {
         tracing::info!(
-            "mesh dispatch one: {:.2} raw mesh executions a frame sent to the clamp for y or z other than 1, {n} in all",
+            "mesh dispatch one: {:.1} mesh records a frame of x alone (y or z 0, nothing before) run as (x, 1, 1) by the clamp, {ran} in all; {:.2} raw mesh executions a frame sent to the clamp for y or z other than 1, {n} in all",
+            ran as f64 / frames,
             n as f64 / frames
         );
     }

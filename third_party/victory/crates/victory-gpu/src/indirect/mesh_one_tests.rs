@@ -122,6 +122,9 @@ fn warp_clamp_runs_x_alone_as_x_1_1() {
                 );
             }
             assert_eq!(spent, charged_filled, "unfilled slots charge nothing");
+            // SAFETY: the work is done; mapped words.
+            let ran = unsafe { (budget_ptr as *const u32).add(mesh_one::ONE_WORD).read_volatile() };
+            assert_eq!(ran, 2, "(1593, 0, 0) and (519, ~0, 0) ran as nothing before");
         } else {
             for i in filled.len()..RECORDS as usize {
                 assert_eq!(out[i * 8..i * 8 + 3], [65_535, 1, 1], "slot {i} one by one");
