@@ -17,7 +17,6 @@ pub(super) const EXPERT: &[(&str, Apply)] = &[
     ("VICTORY_AMBIENT_SPECULAR_BOUND", Apply::Restart),
     ("VICTORY_AMBIENT_VARIANTS", Apply::Live),
     ("VICTORY_ASK_END_FAST", Apply::Live),
-    ("VICTORY_ASK_GAP_COST", Apply::Live),
     ("VICTORY_ASK_OUTSIDE", Apply::Live),
     ("VICTORY_ASK_QUIET_GAP_MB", Apply::Restart),
     ("VICTORY_ASK_SPANS_KEPT", Apply::Live),
