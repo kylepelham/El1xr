@@ -6505,6 +6505,11 @@ impl HostList {
         Some(crate::indirect::card_budget::card(*gpu).unwrap_or(*gpu))
     }
 
+    /// The list's own budget buffer, once [`HostList::budget`] made it.
+    pub(crate) fn budget_buffer(&self) -> Option<&ID3D12Resource> {
+        self.budget.get()?.as_ref().map(|b| &b.0)
+    }
+
     /// A device-local unordered-access buffer of at least `size` bytes for
     /// clamped indirect arguments, reused across executions and resets of the
     /// list, and the state it is in: common, or indirect argument as the
