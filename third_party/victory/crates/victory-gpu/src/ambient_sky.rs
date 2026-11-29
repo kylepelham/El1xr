@@ -69,6 +69,13 @@ pub(crate) fn once() -> bool {
     SET.get_bool()
 }
 
+/// `VICTORY_AMBIENT_ONCE_SUB=1`: subtractive one-bounce instead of the
+/// multiplicative `was / now` share (which oscillates period-2 indoors).
+pub(crate) fn once_sub() -> bool {
+    static SET: Live = Live::flag("VICTORY_AMBIENT_ONCE_SUB");
+    SET.get_bool()
+}
+
 /// `VICTORY_AMBIENT_CHROMA_SCRUB=1`.
 pub(crate) fn chroma() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -135,6 +142,7 @@ mod tests {
             true,
         );
         check_live("VICTORY_AMBIENT_ONCE", "1", once, false, true);
+        check_live("VICTORY_AMBIENT_ONCE_SUB", "1", once_sub, false, true);
     }
 
     #[test]
@@ -206,5 +214,67 @@ mod tests {
             assert!(fed > 1.3 * once);
         }
         assert_eq!(settle(0.8, 0.6, &[1.0, 1.0], true), vec![1.0, 1.0]);
+    }
+
+    /// Simulates the real indoor `keep` + `raise` loop for a set of surfaces
+    /// `(direct, albedo, probe)` where `radiance = direct + albedo * light`
+    /// and `raise` caps `probe` by `most * found`. Returns the last 16 frames'
+    /// `found` values.
+    fn indoor_trace(cells: &[(f32, f32, f32)], level: f32, most: f32, mode: u8) -> Vec<f32> {
+        let mut light: Vec<f32> = cells.iter().map(|c| c.2).collect();
+        let mut share = vec![1.0f32; cells.len()];
+        let mut added = vec![0.0f32; cells.len()];
+        let mut out = Vec::new();
+        for step in 0..64 {
+            let sent: f32 = cells
+                .iter()
+                .enumerate()
+                .map(|(i, &(direct, a, _))| {
+                    let rad = direct + a * light[i];
+                    match mode {
+                        0 => rad,
+                        1 => rad * share[i],
+                        _ => (rad - 0.5 * added[i]).max(0.0),
+                    }
+                })
+                .sum::<f32>()
+                / cells.len() as f32;
+            let found = level * sent;
+            for (i, &(_, _, probe)) in cells.iter().enumerate() {
+                let was = probe.min(most * found);
+                let now = was.max(found);
+                light[i] = now;
+                share[i] = was / now.max(1e-6);
+                added[i] = (now - was).max(0.0);
+            }
+            if step >= 48 {
+                out.push(found);
+            }
+        }
+        out
+    }
+
+    /// Indoors with a bright window/lamp (`direct > 0`, small sky `probe`) and
+    /// unlit walls (`probe = 0`), multiplicative `ONCE` (`share = was / now`)
+    /// enters a rail-to-rail period-2 strobe, while `ONCE_SUB` converges cleanly
+    /// without oscillation and stays below multi-bounce (`ONCE=0`).
+    #[test]
+    fn once_sub_stops_indoor_period2_oscillation() {
+        for a in [0.0f32, 0.5, 0.9] {
+            let room = [(20.0, 0.0, 0.3), (0.0, a, 0.0), (0.0, a, 0.0), (0.0, a, 0.0)];
+            let old = indoor_trace(&room, 0.8, 1.2, 1);
+            let old_hi = old.iter().copied().fold(0.0f32, f32::max);
+            let old_lo = old.iter().copied().fold(f32::INFINITY, f32::min);
+            assert!(old_hi > 10.0 * old_lo, "a={a}: multiplicative ONCE should strobe: {old:?}");
+
+            let sub = indoor_trace(&room, 0.8, 1.2, 2);
+            let hi = sub.iter().copied().fold(0.0f32, f32::max);
+            let lo = sub.iter().copied().fold(f32::INFINITY, f32::min);
+            assert!(hi - lo < 1e-4, "a={a}: ONCE_SUB oscillated: {sub:?}");
+
+            let plain = indoor_trace(&room, 0.8, 1.2, 0);
+            assert!(sub[0] > 3.0, "a={a}: ONCE_SUB should keep direct window light: {}", sub[0]);
+            assert!(sub[0] < plain[0], "a={a}: ONCE_SUB should stay below multi-bounce ({} vs {})", sub[0], plain[0]);
+        }
     }
 }

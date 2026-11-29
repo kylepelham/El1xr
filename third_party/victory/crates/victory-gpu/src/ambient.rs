@@ -452,7 +452,14 @@ void keep(uint3 at : SV_DispatchThreadID) {
         float3 c = max(radiance[p], 0.0);
         c = any(isnan(c)) || any(isinf(c)) ? 0.0 : c;
         // Lamps and glints count, but not for everything.
-#ifdef ONCE
+#ifdef ONCE_SUB
+        // Subtractive one-bounce (#96): remove only our added indirect bounce
+        // (half-weighted for surface albedo) so direct sun, windows and lamps
+        // stay intact and the loop gain stays strictly below 1.
+        float4 added = cells[SHARES + (at.y * CX + at.x) * 25 + y * 5 + x];
+        if (added.a > 0.0) c = max(c - 0.5 * added.rgb, 0.0);
+        sum += c / max(1.0, dot(c, LUMA) / 20.0);
+#elif defined(ONCE)
         // (readmet3xt-lab 8cf0a75) Not the stand-in's own light, reflected:
         // counted by the share of the title's own light the raise noted there.
         c /= max(1.0, dot(c, LUMA) / 20.0);
@@ -731,7 +738,17 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float3 now = max(was, found);
 #endif
     light[p] = pack(now);
-#ifdef ONCE
+#ifdef ONCE_SUB
+    // At the places the next keep reads, the indirect light our stand-in added.
+    float2 gc = (float2(p) + 0.5) / size * float2(CX, CY);
+    uint2 cell = min(uint2(gc), uint2(CX - 1, CY - 1));
+    uint2 place = min(uint2((gc - float2(cell)) * 5.0), uint2(4, 4));
+    uint2 spot = uint2((float2(cell) + (float2(place) + 0.5) / 5.0) * size / float2(CX, CY));
+    if (spot.x == uint(p.x) && spot.y == uint(p.y)) {
+        float3 added = max(now - was, 0.0);
+        cells[SHARES + (cell.y * CX + cell.x) * 25 + place.y * 5 + place.x] = float4(added, 1.0);
+    }
+#elif defined(ONCE)
     // (readmet3xt-lab 8cf0a75) At the places the next keep reads, the share
     // of the light that is the title's own.
     float2 gc = (float2(p) + 0.5) / size * float2(CX, CY);
@@ -1035,6 +1052,17 @@ fn raise_once(pass: &Pass) -> Option<&'static ID3D12PipelineState> {
     late(&CELL, pass, "#define RAISE\n#define ONCE\n", s!("raise"))
 }
 
+/// `VICTORY_AMBIENT_ONCE_SUB=1` forms of the keep and the raise.
+fn keep_once_sub(pass: &Pass) -> Option<&'static ID3D12PipelineState> {
+    static CELL: OnceLock<Late> = OnceLock::new();
+    late(&CELL, pass, "#define KEEP\n#define ONCE_SUB\n", s!("keep"))
+}
+
+fn raise_once_sub(pass: &Pass) -> Option<&'static ID3D12PipelineState> {
+    static CELL: OnceLock<Late> = OnceLock::new();
+    late(&CELL, pass, "#define RAISE\n#define ONCE_SUB\n", s!("raise"))
+}
+
 /// `VICTORY_AMBIENT_SKY_BOUND`'s geometric mean and bound.
 fn geo_mean(pass: &Pass) -> Option<&'static ID3D12PipelineState> {
     static CELL: OnceLock<Late> = OnceLock::new();
@@ -1267,7 +1295,11 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         };
         match role {
             Role::Radiance => {
-                let keep = if crate::ambient_sky::once() { keep_once(pass) } else { None };
+                let keep = if crate::ambient_sky::once() {
+                    if crate::ambient_sky::once_sub() { keep_once_sub(pass) } else { keep_once(pass) }
+                } else {
+                    None
+                };
                 run(keep.unwrap_or(&pass.keep), 8, 9, 1);
                 run(&pass.mean, 1, 1, 1);
                 if crate::ambient_sky::sky_bound().is_some()
@@ -1284,7 +1316,11 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     run(&pass.gather, gather.0, gather.1, 1);
                     GATHERED.store(true, Ordering::Relaxed);
                 }
-                let raise = if crate::ambient_sky::once() { raise_once(pass) } else { None };
+                let raise = if crate::ambient_sky::once() {
+                    if crate::ambient_sky::once_sub() { raise_once_sub(pass) } else { raise_once(pass) }
+                } else {
+                    None
+                };
                 run(raise.unwrap_or(&pass.raise), views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
             Role::Miss => {
@@ -1479,7 +1515,7 @@ mod tests {
         }
         // `crate::ambient_sky`'s parts of the keep and the raise: what is
         // left without their defines (an `#else`'s text, else nothing).
-        for block in ["#ifdef ONCE\n", "#ifdef CHROMA\n"] {
+        for block in ["#ifdef ONCE_SUB\n", "#ifdef CHROMA\n"] {
             while let Some(from) = source.find(block) {
                 let end = from + source[from..].find("#endif\n").expect("its end");
                 let inner = &source[from + block.len()..end];
@@ -1620,14 +1656,19 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{defines}: {e}"))
         };
         assert_ne!(made("#define KEEP\n", s!("keep")), made("#define KEEP\n#define ONCE\n", s!("keep")));
+        assert_ne!(made("#define KEEP\n", s!("keep")), made("#define KEEP\n#define ONCE_SUB\n", s!("keep")));
+        assert_ne!(made("#define KEEP\n#define ONCE\n", s!("keep")), made("#define KEEP\n#define ONCE_SUB\n", s!("keep")));
         assert_ne!(made("#define RAISE\n", s!("raise")), made("#define RAISE\n#define ONCE\n", s!("raise")));
+        assert_ne!(made("#define RAISE\n", s!("raise")), made("#define RAISE\n#define ONCE_SUB\n", s!("raise")));
         assert_ne!(made("#define RAISE\n", s!("raise")), made("#define RAISE\n#define CHROMA\n", s!("raise")));
         made("#define RAISE\n#define ONCE\n#define CHROMA\n#define VIOLET\n", s!("raise"));
+        made("#define RAISE\n#define ONCE_SUB\n#define CHROMA\n#define VIOLET\n", s!("raise"));
         made("#define SKY\n", s!("geo_mean"));
         let Some(pass) = pass() else {
             return;
         };
         assert!(keep_once(pass).is_some() && raise_once(pass).is_some());
+        assert!(keep_once_sub(pass).is_some() && raise_once_sub(pass).is_some());
         assert!(geo_mean(pass).is_some() && bound_sky(pass).is_some());
     }
 
