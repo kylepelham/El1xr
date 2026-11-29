@@ -4382,14 +4382,14 @@ impl State {
             .unwrap_or(u32::MAX)
     }
 
-    /// (`VICTORY_RAYMISS_LEAVE_OUT=1`, trustno1 #428) Skip `CS_RayMiss` for opaque and
-    /// transparent surfaces so missed reflection rays under `BVH_NO_HIT=1` keep screen-space
-    /// reflections instead of injecting sky white grain indoors. Water's layer is kept.
+    /// (`VICTORY_RAYMISS_LEAVE_OUT`, trustno1 #428) Skip `CS_RayMiss` for the layers it names
+    /// (`1`: opaque and alpha, `opaque`: opaque only, trustno1 #2534) so missed reflection rays
+    /// under `BVH_NO_HIT=1` keep screen-space reflections instead of injecting sky white grain
+    /// indoors. Water's layer is kept.
     fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
-        crate::ambient_day::raymiss_leave_out()
-            && !crate::ambient::reflections_traced()
+        !crate::ambient::reflections_traced()
             && p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
-            && matches!(self.miss_layer(p), crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
+            && crate::ambient_day::raymiss_leave_out(self.miss_layer(p))
     }
 
     /// The stand-in for the indirect light after a dispatch of `p`
@@ -4514,7 +4514,7 @@ impl State {
             return;
         }
         if self.sky_miss_left_out(p) {
-            once!("reflections' miss program left out for opaque and transparent surfaces (VICTORY_RAYMISS_LEAVE_OUT=1)");
+            once!("reflections' miss program left out (VICTORY_RAYMISS_LEAVE_OUT)");
             return;
         }
         if self.zero_out(list, p) {
@@ -6269,7 +6269,7 @@ impl State {
             return false;
         }
         if kind == DISPATCH && self.sky_miss_left_out(p) {
-            once!("reflections' miss program left out for opaque and transparent surfaces (VICTORY_RAYMISS_LEAVE_OUT=1)");
+            once!("reflections' miss program left out (VICTORY_RAYMISS_LEAVE_OUT)");
             return true;
         }
         if kind == DISPATCH && self.zero_out(list, p) {

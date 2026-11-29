@@ -277,13 +277,18 @@ impl<'a> Lower<'a> {
     /// history (seen on NVIDIA as black blobs on faces and in the air).
     /// Supersedes `nan_guard` on those sites when enabled; part of the shader
     /// cache key. `VICTORY_NAN_SCRUB_INF=1`: an infinity is held at ±65504
-    /// instead ([`Lower::scrub_holding_infinity`]).
+    /// instead ([`Lower::scrub_holding_infinity`]); `VICTORY_NAN_SCRUB_BITS`: tested on the
+    /// bits, infinities kept with `nan` ([`Lower::scrub_on_bits`]).
     pub(super) fn scrub_nan(&mut self, f: V) -> V {
         if !nan_scrub() {
             return f;
         }
         if super::hdr_hold::scrub_holds_infinity() {
             return self.scrub_holding_infinity(f);
+        }
+        let bits = super::hdr_hold::scrub_bits();
+        if bits != super::hdr_hold::ScrubBits::Off {
+            return self.scrub_on_bits(f, bits);
         }
         // NaN or an infinity: |f| >= inf, unordered (true for NaN too).
         let c = self.cur;
