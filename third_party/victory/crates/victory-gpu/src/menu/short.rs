@@ -191,6 +191,8 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_HOST_ALONE", "Host steps that need no texture check stop waiting for pending ones."),
     ("VICTORY_HOST_SIDE_FAST", "Texture reads come from a per-thread cache, not the texture's lock."),
     ("VICTORY_HOST_WRITTEN_SHARED", "Texture lookups of host-written textures share a reader lock."),
+    ("VICTORY_HOT_SHADERS", "Five translator switches change while the game runs; pipelines swap when ready."),
+    ("VICTORY_HOT_SWITCHES", "Thirty restart-only switches change while the game runs, as Live ones."),
     ("VICTORY_HUD_LAYOUT_4K", "Below 4K output, the HUD, menus and maps are scaled down to fit, as at 4K."),
     ("VICTORY_IDLE_EVICT_MB", "Idle texture eviction acts only under this much free commit, in MB."),
     ("VICTORY_IDLE_EVICT_S", "Lets go of slot-held textures unread this long when commit runs low."),

@@ -194,8 +194,8 @@ const ALIAS_PARTS: u32 = 54;
 /// `VICTORY_ALIAS_AFTER_UPLOAD=1`: an alias copy is due the first time in a
 /// list from each source (off: only at the view's first use, as before).
 fn alias_after_upload() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_AFTER_UPLOAD").is_some_and(|v| v == "1"))
+    static ON: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_ALIAS_AFTER_UPLOAD");
+    ON.get_bool()
 }
 
 /// The list's key for "the copy from `source` into the view `placed` was
@@ -493,8 +493,8 @@ pub(crate) fn alias_pins() -> bool {
     if let Some(on) = TEST_ALIAS_PINS.get() {
         return on;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_PINS").is_some_and(|v| v == "1"))
+    static ON: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_ALIAS_PINS");
+    ON.get_bool()
 }
 
 #[cfg(test)]
@@ -1299,8 +1299,8 @@ pub(crate) struct PreludeUpload {
 /// submission for a host write made after its list was recorded (off: not
 /// checked, as before).
 fn prelude_recheck() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PRELUDE_RECHECK").is_some_and(|v| v == "1"))
+    static ON: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_PRELUDE_RECHECK");
+    ON.get_bool()
 }
 
 impl PreludeUpload {
@@ -1536,8 +1536,8 @@ enum Prefilled {
 /// `VICTORY_PREFILL_RETRY=1`: cached levels a prelude had no upload memory
 /// for go back for the next list (off: dropped, as before).
 fn prefill_retry() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PREFILL_RETRY").is_some_and(|v| v == "1"))
+    static ON: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_PREFILL_RETRY");
+    ON.get_bool()
 }
 
 /// Cached levels a prelude took but could not record go back to the host

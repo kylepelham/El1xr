@@ -23,8 +23,9 @@ use super::{HostHeap, Kept, View, make};
 
 /// The switch (`VICTORY_LIST_VIEWS`; on only when `1`).
 pub(crate) fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| switch(std::env::var_os("VICTORY_LIST_VIEWS").as_deref()))
+    static ON: victory_core::settings::Live =
+        victory_core::settings::Live::new("VICTORY_LIST_VIEWS", |v| u64::from(switch(v.map(std::ffi::OsStr::new))));
+    ON.get_bool()
 }
 
 fn switch(value: Option<&std::ffi::OsStr>) -> bool {
