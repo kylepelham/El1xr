@@ -430,6 +430,25 @@ RWStructuredBuffer<float4> cells : register(u1);
 // Three a point: red, green and blue, each a mean and a direction.
 RWStructuredBuffer<float4> points : register(u2);
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+// What of a kept texel's light counts as the title's own (`ONCE`): `share`
+// is what the raise noted there (x: the share of the indirect light that is
+// the title's, y: written, z: the luminance the stand-in added).
+#if defined(ONCE_DIRECT)
+// (`VICTORY_AMBIENT_ONCE_DIRECT`) The texel's light holds the lamps' and
+// the sun's light too, all of it the title's: only what the stand-in added,
+// as a surface of albedo ONCE_ALBEDO sends it back, is taken off, and never
+// more than the share form takes.
+#define ONCE_ALBEDO 0.5
+float once_kept(float3 c, float4 share) {
+    if (share.y <= 0.0) return 1.0;
+    float l = max(dot(c, LUMA), 1e-6);
+    return clamp(1.0 - ONCE_ALBEDO * max(share.z, 0.0) / l, saturate(share.x), 1.0);
+}
+#else
+float once_kept(float3 c, float4 share) {
+    return share.y > 0.0 ? saturate(share.x) : 1.0;
+}
+#endif
 
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
 float3 seen(int2 p, float2 size) {
@@ -455,9 +474,10 @@ void keep(uint3 at : SV_DispatchThreadID) {
 #ifdef ONCE
         // (readmet3xt-lab 8cf0a75) Not the stand-in's own light, reflected:
         // counted by the share of the title's own light the raise noted there.
-        c /= max(1.0, dot(c, LUMA) / 20.0);
         float4 share = cells[SHARES + (at.y * CX + at.x) * 25 + y * 5 + x];
-        sum += share.y > 0.0 ? c * saturate(share.x) : c;
+        float kept = once_kept(c, share);
+        c /= max(1.0, dot(c, LUMA) / 20.0);
+        sum += c * kept;
 #else
         sum += c / max(1.0, dot(c, LUMA) / 20.0);
 #endif
@@ -740,7 +760,8 @@ void raise(uint3 at : SV_DispatchThreadID) {
     uint2 spot = uint2((float2(cell) + (float2(place) + 0.5) / 5.0) * size / float2(CX, CY));
     if (spot.x == uint(p.x) && spot.y == uint(p.y)) {
         float share = dot(was, LUMA) / max(dot(now, LUMA), 1e-6);
-        cells[SHARES + (cell.y * CX + cell.x) * 25 + place.y * 5 + place.x] = float4(share, 1.0, 0.0, 0.0);
+        float added = max(dot(now - was, LUMA), 0.0);
+        cells[SHARES + (cell.y * CX + cell.x) * 25 + place.y * 5 + place.x] = float4(share, 1.0, added, 0.0);
     }
 #endif
 }
@@ -1030,6 +1051,12 @@ fn keep_once(pass: &Pass) -> Option<&'static ID3D12PipelineState> {
     late(&CELL, pass, "#define KEEP\n#define ONCE\n", s!("keep"))
 }
 
+/// `VICTORY_AMBIENT_ONCE_DIRECT`'s form of the keep (the raise is `ONCE`'s).
+fn keep_once_direct(pass: &Pass) -> Option<&'static ID3D12PipelineState> {
+    static CELL: OnceLock<Late> = OnceLock::new();
+    late(&CELL, pass, "#define KEEP\n#define ONCE\n#define ONCE_DIRECT\n", s!("keep"))
+}
+
 fn raise_once(pass: &Pass) -> Option<&'static ID3D12PipelineState> {
     static CELL: OnceLock<Late> = OnceLock::new();
     late(&CELL, pass, "#define RAISE\n#define ONCE\n", s!("raise"))
@@ -1267,7 +1294,11 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         };
         match role {
             Role::Radiance => {
-                let keep = if crate::ambient_sky::once() { keep_once(pass) } else { None };
+                let keep = match crate::ambient_sky::once_form() {
+                    crate::ambient_sky::Once::Direct => keep_once_direct(pass),
+                    crate::ambient_sky::Once::Share => keep_once(pass),
+                    crate::ambient_sky::Once::Off => None,
+                };
                 run(keep.unwrap_or(&pass.keep), 8, 9, 1);
                 run(&pass.mean, 1, 1, 1);
                 if crate::ambient_sky::sky_bound().is_some()
@@ -1284,7 +1315,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     run(&pass.gather, gather.0, gather.1, 1);
                     GATHERED.store(true, Ordering::Relaxed);
                 }
-                let raise = if crate::ambient_sky::once() { raise_once(pass) } else { None };
+                let raise = if crate::ambient_sky::once_form() != crate::ambient_sky::Once::Off { raise_once(pass) } else { None };
                 run(raise.unwrap_or(&pass.raise), views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
             Role::Miss => {
@@ -1622,12 +1653,15 @@ mod tests {
         assert_ne!(made("#define KEEP\n", s!("keep")), made("#define KEEP\n#define ONCE\n", s!("keep")));
         assert_ne!(made("#define RAISE\n", s!("raise")), made("#define RAISE\n#define ONCE\n", s!("raise")));
         assert_ne!(made("#define RAISE\n", s!("raise")), made("#define RAISE\n#define CHROMA\n", s!("raise")));
+        let direct = made("#define KEEP\n#define ONCE\n#define ONCE_DIRECT\n", s!("keep"));
+        assert_ne!(direct, made("#define KEEP\n#define ONCE\n", s!("keep")));
+        assert_ne!(direct, made("#define KEEP\n", s!("keep")));
         made("#define RAISE\n#define ONCE\n#define CHROMA\n#define VIOLET\n", s!("raise"));
         made("#define SKY\n", s!("geo_mean"));
         let Some(pass) = pass() else {
             return;
         };
-        assert!(keep_once(pass).is_some() && raise_once(pass).is_some());
+        assert!(keep_once(pass).is_some() && raise_once(pass).is_some() && keep_once_direct(pass).is_some());
         assert!(geo_mean(pass).is_some() && bound_sky(pass).is_some());
     }
 

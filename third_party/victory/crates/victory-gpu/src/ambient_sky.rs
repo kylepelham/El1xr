@@ -17,6 +17,18 @@
 //!   comes back to it through the next frame's keep and settles at
 //!   `level e / (1 - level a)` instead of one bounce (1.3x at walls that send
 //!   out 0.6, 1.75x at 0.9). Live.
+//! - `VICTORY_AMBIENT_ONCE_DIRECT=1` (ours, shadowlight #387; with or
+//!   without `VICTORY_AMBIENT_ONCE`): `ONCE`'s keep scales a whole kept texel
+//!   by the share of the *indirect* light that is the title's, but the texel
+//!   holds the sun's and the lamps' light too. Where the title leaves no
+//!   indirect light (every place its rays found nothing: indoors, shade) the
+//!   share is 0, so the sunlit floor counts for nothing and the estimate
+//!   falls to black; where it leaves a little, a bright estimate makes the
+//!   share small, the next estimate dark, the share 1 and the next one
+//!   bright again: lit and dark frames in turn (flicker1 F0 at Kyle's house:
+//!   dark on every odd frame 589-625). This form takes off only what the
+//!   stand-in added there, as a surface of albedo 0.5 sends it back,
+//!   bounded by the share form below and the whole texel above. Live.
 //! - `VICTORY_AMBIENT_CHROMA_SCRUB=1` (Vladimir-Human,
 //!   trustno1-coder/VIctory-NVIDIA#48): the raise drops acid-green and
 //!   electric-cyan leftovers of the probes, as it drops the magenta ones. Read
@@ -64,9 +76,38 @@ fn bound_of(layer: u32, multiple: Option<f32>, opaque: bool) -> Option<f32> {
 }
 
 /// `VICTORY_AMBIENT_ONCE=1`.
-pub(crate) fn once() -> bool {
+fn once() -> bool {
     static SET: Live = Live::flag("VICTORY_AMBIENT_ONCE");
     SET.get_bool()
+}
+
+/// `VICTORY_AMBIENT_ONCE_DIRECT=1`.
+fn once_direct() -> bool {
+    static SET: Live = Live::flag("VICTORY_AMBIENT_ONCE_DIRECT");
+    SET.get_bool()
+}
+
+/// Which keep counts the title's own light.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Once {
+    /// All of the kept light (the stand-in's own fed back).
+    Off,
+    /// `VICTORY_AMBIENT_ONCE`: by the share of the indirect light that is the title's.
+    Share,
+    /// `VICTORY_AMBIENT_ONCE_DIRECT`: less what the stand-in added.
+    Direct,
+}
+
+pub(crate) fn once_form() -> Once {
+    once_of(once(), once_direct())
+}
+
+fn once_of(once: bool, direct: bool) -> Once {
+    match (once, direct) {
+        (_, true) => Once::Direct,
+        (true, false) => Once::Share,
+        (false, false) => Once::Off,
+    }
 }
 
 /// `VICTORY_AMBIENT_CHROMA_SCRUB=1`.
@@ -135,6 +176,15 @@ mod tests {
             true,
         );
         check_live("VICTORY_AMBIENT_ONCE", "1", once, false, true);
+        check_live("VICTORY_AMBIENT_ONCE_DIRECT", "1", once_direct, false, true);
+    }
+
+    #[test]
+    fn the_direct_form_wins() {
+        assert_eq!(once_of(false, false), Once::Off);
+        assert_eq!(once_of(true, false), Once::Share);
+        assert_eq!(once_of(false, true), Once::Direct);
+        assert_eq!(once_of(true, true), Once::Direct);
     }
 
     #[test]
@@ -186,6 +236,84 @@ mod tests {
             }
         }
         light
+    }
+
+    /// The keep and the raise as the passes do them, frame after frame, for
+    /// places with the sun's or the lamps' light `direct` on them, the
+    /// indirect light the title's resolve leaves `title`, albedo 0.5, the
+    /// launcher's level 0.8 and cap 1.2: the estimate of each frame. At
+    /// `kick` the estimate is doubled, as a turn of the camera changes it.
+    fn frames(form: Once, direct: &[f32], title: &[f32], kick: usize, count: usize) -> Vec<f32> {
+        let (level, most, albedo) = (0.8f32, 1.2f32, 0.5f32);
+        let n = direct.len();
+        let mut now = vec![0.0f32; n];
+        let mut share: Vec<Option<(f32, f32)>> = vec![None; n];
+        let mut out = Vec::new();
+        for frame in 0..count {
+            let kept: f32 = (0..n)
+                .map(|i| {
+                    let c = direct[i] + albedo * now[i];
+                    let k = match (form, share[i]) {
+                        (_, None) | (Once::Off, _) => 1.0,
+                        (Once::Share, Some((x, _))) => x.clamp(0.0, 1.0),
+                        (Once::Direct, Some((x, added))) => {
+                            (1.0 - 0.5 * added / c.max(1e-6)).clamp(x.clamp(0.0, 1.0), 1.0)
+                        }
+                    };
+                    c * k
+                })
+                .sum::<f32>()
+                / n as f32;
+            let mut found = level * kept;
+            if frame == kick {
+                found *= 2.0;
+            }
+            out.push(found);
+            for i in 0..n {
+                let was = title[i].min(most * found);
+                now[i] = was.max(found);
+                share[i] = Some((was / now[i].max(1e-6), (now[i] - was).max(0.0)));
+            }
+        }
+        out
+    }
+
+    /// How far the estimate goes up and down from frame to frame over the
+    /// eight frames from the second after a turn at frame 100, as a share of
+    /// its mean.
+    fn swing(light: &[f32]) -> f32 {
+        let tail = &light[102..110];
+        let mean = tail.iter().sum::<f32>() / tail.len() as f32;
+        tail.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max) / mean.max(1e-9)
+    }
+
+    /// (shadowlight #387) A sunlit floor in a room where the title leaves no
+    /// indirect light: the share form counts nothing and the room goes
+    /// black; the direct form keeps one bounce of the sun.
+    #[test]
+    fn the_share_form_goes_black_where_the_title_leaves_nothing() {
+        let direct = [1.0, 0.0, 0.0, 0.0];
+        let title = [0.0; 4];
+        let share = *frames(Once::Share, &direct, &title, usize::MAX, 200).last().unwrap();
+        let fixed = *frames(Once::Direct, &direct, &title, usize::MAX, 200).last().unwrap();
+        let fed = *frames(Once::Off, &direct, &title, usize::MAX, 200).last().unwrap();
+        assert!(share < 1e-6, "share form {share}");
+        assert!(fixed > 0.1 && fixed <= fed, "direct form {fixed}, fed back {fed}");
+    }
+
+    /// (shadowlight #387, flicker1 F0: dark on every odd frame) With a little
+    /// indirect light from the title, the share form's next estimate falls
+    /// as this one rises: after a turn of the camera it swings between lit
+    /// and dark frames (0.22, 0.07, 0.17, 0.08...), so a camera that keeps
+    /// moving keeps it swinging; the direct form settles the next frame.
+    #[test]
+    fn the_share_form_swings_after_a_turn() {
+        let direct = [1.0, 0.0, 0.0, 0.0];
+        let title = [0.05; 4];
+        let share = frames(Once::Share, &direct, &title, 100, 130);
+        let fixed = frames(Once::Direct, &direct, &title, 100, 130);
+        assert!(swing(&share) > 0.3, "share form swing {}", swing(&share));
+        assert!(swing(&fixed) < 0.01, "direct form swing {}", swing(&fixed));
     }
 
     /// Without it the stand-in's own light comes back to it: a lit wall and a
