@@ -71,6 +71,8 @@ pub enum Action {
     SpotSave,
     Where,
     State,
+    /// End the title cleanly (suspend, keep the pipeline cache, end the process), as a window close does.
+    Exit,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -255,6 +257,7 @@ fn action(name: &str, value: Option<&str>) -> Result<Action, String> {
         },
         "where" => none(Action::Where)?,
         "state" => none(Action::State)?,
+        "exit" | "quit" => none(Action::Exit)?,
         _ => return Err(format!("{name}: no such action")),
     })
 }
@@ -322,7 +325,7 @@ pub fn rows(action: &Action) -> Result<Vec<(&'static str, String)>, String> {
         Action::Wanted(n) => vec![("MOD_WANTED_LEVEL", n.to_string())],
         Action::HealthFull => vec![("MOD_HEALTH_REFILL", "refill".into())],
         Action::Where => vec![("MOD_TP_WHERE", "log".into())],
-        Action::State => Vec::new(),
+        Action::State | Action::Exit => Vec::new(),
         Action::Weapon(w) => vec![("MOD_WEAPON_GIVE", w.clone())],
         Action::Heading(h) => vec![("MOD_HEADING", h.to_string())],
         Action::Camera(_) => return Err(NO_CAMERA.into()),
@@ -665,6 +668,8 @@ pub struct Runner {
     /// Whether the probing finders ([`PROBING`]) may run ([`PROBE_VAR`]).
     pub probe: bool,
     job: Option<Job>,
+    /// Set once an `exit` step ran: the title should end ([`exit_requested`]).
+    pub exit: bool,
 }
 
 impl Runner {
@@ -689,12 +694,32 @@ impl Runner {
             tried: Vec::new(),
             probe: false,
             job: None,
+            exit: false,
         }
     }
 
     /// Whether every one-off step has run.
     pub fn done(&self) -> bool {
         self.next >= self.steps.len() && self.job.is_none()
+    }
+
+    /// (serve) `steps` run after the ones left, their times counted from `now` (`@5`: five
+    /// seconds after it; repeating ones first due a period after it).
+    pub fn append(&mut self, steps: Vec<Step>, now: Now) {
+        let w = now.world.unwrap_or(0.0);
+        for mut s in steps {
+            match s.when {
+                When::Every(e) => self.every.push((s, w + e)),
+                When::World(t) => {
+                    s.when = When::World(w + t);
+                    self.steps.push(s);
+                }
+                When::Launch(t) => {
+                    s.when = When::Launch(now.launch + t);
+                    self.steps.push(s);
+                }
+            }
+        }
     }
 
     /// One game tick.
@@ -759,6 +784,16 @@ impl Runner {
         }
         if matches!(step.action, Action::State) {
             Self::read_only(step, now, call, world, log);
+            self.next += 1;
+            return;
+        }
+        if matches!(step.action, Action::Exit) {
+            log(format!(
+                "trainer script: {} ok {} (ending the title)",
+                step.text,
+                now.at()
+            ));
+            self.exit = true;
             self.next += 1;
             return;
         }
@@ -1102,7 +1137,7 @@ fn check(action: &Action, call: &mut Native, world: &mut dyn World) -> Result<St
             Some(Err(e)) => Err(e),
             None => Err("no spot written in time".into()),
         },
-        Action::State | Action::Placeholder(_) | Action::Camera(_) => {
+        Action::State | Action::Exit | Action::Placeholder(_) | Action::Camera(_) => {
             Err("nothing to check".into())
         }
     }
@@ -1110,6 +1145,29 @@ fn check(action: &Action, call: &mut Native, world: &mut dyn World) -> Result<St
 
 static RUNNER: LazyLock<Mutex<Option<(Runner, super::model::Trainer)>>> =
     LazyLock::new(|| Mutex::new(None));
+
+static EXIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// (serve) Steps given while the script runs, for the game thread to take in ([`Runner::append`]).
+static PUSHED: Mutex<Vec<Step>> = Mutex::new(Vec::new());
+
+/// (serve, `crate::serve`) Adds `script`'s steps to the running script; the number of steps.
+pub fn push(script: &str) -> Result<usize, String> {
+    let steps = parse(script)?;
+    let n = steps.len();
+    PUSHED.lock().unwrap_or_else(|e| e.into_inner()).extend(steps);
+    Ok(n)
+}
+
+/// (serve) Ends the title as an `exit` step does.
+pub fn request_exit() {
+    EXIT.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the script reached an `exit` step: the input module ends the title on its next call.
+pub fn exit_requested() -> bool {
+    EXIT.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Parses the script at start and logs it (or why it was refused).
 pub fn init() {
@@ -1153,9 +1211,16 @@ pub fn tick(call: &mut Native) {
         world: crate::load_rate::world_ms().map(|w| ms.saturating_sub(w) as f64 / 1000.0),
         launch: ms as f64 / 1000.0,
     };
+    let pushed = std::mem::take(&mut *PUSHED.lock().unwrap_or_else(|e| e.into_inner()));
+    if !pushed.is_empty() {
+        runner.append(pushed, now);
+    }
     runner.tick(now, trainer, call, &mut Live, &mut |l| {
         tracing::info!("{l}")
     });
+    if runner.exit {
+        EXIT.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 #[cfg(test)]
