@@ -267,7 +267,9 @@ fn present_paced(swap_chain: &IDXGISwapChain3, ready: Instant, ticket: Option<u6
     let ready_mode = SMOOTH_READY.get() as u8;
     // Frame generation's proxy swap chain paces its own presents.
     let paced_by_proxy = crate::framegen::active();
-    if let Some(period) = cap.filter(|_| !paced_by_proxy) {
+    // `VICTORY_PRESENT_PACE`: held to its refresh instead of the cap and the smoothing.
+    let on_grid = crate::present_pace::hold(swap_chain);
+    if let Some(period) = cap.filter(|_| !paced_by_proxy && !on_grid) {
         let now = Instant::now();
         let at = match w.turn {
             Some(turn) if turn > now => {
@@ -279,7 +281,8 @@ fn present_paced(swap_chain: &IDXGISwapChain3, ready: Instant, ticket: Option<u6
         w.turn = Some(at + period);
     }
     let loading_free = ready_mode >= 2 && !crate::load_rate::in_world();
-    if let (Some(fraction), Some(last), false, false) = (smooth, w.last, paced_by_proxy, loading_free)
+    if let (Some(fraction), Some(last), false, false, false) =
+        (smooth, w.last, paced_by_proxy, loading_free, on_grid)
     {
         let hold = last + Duration::from_micros((w.mean_us * fraction) as u64);
         let now = Instant::now();
@@ -293,8 +296,10 @@ fn present_paced(swap_chain: &IDXGISwapChain3, ready: Instant, ticket: Option<u6
             }
         }
     }
-    // Tearing goes with a sync interval of 0 only (DXGI refuses the present otherwise).
-    let flags = if CHAIN_FLAGS.load(Ordering::Relaxed) != 0 && sync == 0 {
+    // Tearing goes with a sync interval of 0 only (DXGI refuses the present otherwise); a paced
+    // present is made right after its blank and never tears.
+    let sync = if on_grid { 0 } else { sync };
+    let flags = if CHAIN_FLAGS.load(Ordering::Relaxed) != 0 && sync == 0 && !on_grid {
         DXGI_PRESENT_ALLOW_TEARING
     } else {
         DXGI_PRESENT(0)
@@ -312,6 +317,9 @@ fn present_paced(swap_chain: &IDXGISwapChain3, ready: Instant, ticket: Option<u6
     let _ = unsafe { swap_chain.Present(sync, flags) };
     if dlssg {
         crate::dlssg::after_present();
+    }
+    if on_grid {
+        crate::present_pace::returned();
     }
     let now = Instant::now();
     if let Some(last) = w.last {
@@ -354,6 +362,7 @@ fn present_paced(swap_chain: &IDXGISwapChain3, ready: Instant, ticket: Option<u6
         );
     }
     crate::present_beside::line(frames);
+    crate::present_pace::line();
     (w.held_us, w.held) = (0, 0);
     (w.since, w.drawn) = (Instant::now(), drawn);
     w.intervals.clear();

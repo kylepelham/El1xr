@@ -219,6 +219,8 @@ mod flicker_catch;
 #[cfg(windows)]
 mod present_own;
 #[cfg(windows)]
+mod present_pace;
+#[cfg(windows)]
 mod send_own;
 mod raw_except;
 #[cfg(windows)]
