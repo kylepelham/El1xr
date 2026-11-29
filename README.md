@@ -140,6 +140,14 @@ The first launch builds El1xr and translates the game's shaders before the game 
 
 The full guide (install, settings, troubleshooting) is in [docs/running-gta6.md](docs/running-gta6.md).
 
+**DLSS frame generation (NVIDIA RTX 40 and 50).** NVIDIA's licence does not let this repository ship the Streamline and DLSS DLLs, so download them yourself: `streamline-sdk-v2.14.16.zip` from the [NVIDIA-RTX/Streamline v2.14.16 release](https://github.com/NVIDIA-RTX/Streamline/releases/tag/v2.14.16), unzip it, and find the `bin\x64` folder holding `sl.interposer.dll` and `nvngx_dlssg.dll`. Then:
+
+```powershell
+tools\lancer_victory.ps1 -GameDir <game folder> -FrameGenMult 2 -StreamlineDir <unzipped folder>\bin\x64
+```
+
+`-FrameGenMult` takes 2 to 6 or `auto`; El1xr never asks for more than the card can do (an RTX 40 shows 2x, an RTX 50 up to 6x), and the F9 menu's Frame generation multiplier changes it in game. Unzipped into `vendor\streamline` next to (or above) the El1xr folder, `-StreamlineDir` can be left out. Frame generation works only while the game window has the focus; the log's `DLSS-G: multiplier` line says what the card took.
+
 > [!IMPORTANT]
 > This repository contains no game files, keys or executables, and does not explain how to get them.
 

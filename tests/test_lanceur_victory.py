@@ -700,6 +700,27 @@ def test_frame_gen_switch_adds_what_dlss_g_needs(tmp_path, faux_outil):
     assert _valeurs(fini.stdout)["VICTORY_DLSSG_EVERY_FRAME"] == "0"
 
 
+def test_frame_gen_mult_implies_frame_gen(tmp_path, faux_outil):
+    noms = ("VICTORY_FRAME_GEN", "VICTORY_FRAME_GEN_MULT", "VICTORY_CAMERA_CAPTURE", "VICTORY_STREAMLINE_DIR")
+    sl = tmp_path / "sl"
+    sl.mkdir()
+    fini, _, _, _ = _lancer(tmp_path / "fg", faux_outil, echo=noms, commande=f"-FrameGenMult 4 -StreamlineDir '{sl}'")
+    assert fini.returncode == CODE_SORTIE_VICTORY, fini.stderr
+    valeurs = _valeurs(fini.stdout)
+    assert valeurs["VICTORY_FRAME_GEN"] == "dlss" and valeurs["VICTORY_FRAME_GEN_MULT"] == "4"
+    assert valeurs["VICTORY_CAMERA_CAPTURE"] == "1" and valeurs["VICTORY_STREAMLINE_DIR"] == str(sl)
+
+    fini, _, _, _ = _lancer(
+        tmp_path / "override", faux_outil, echo=noms,
+        commande=f"-FrameGenMult auto -StreamlineDir '{sl}' -Override @{{ VICTORY_FRAME_GEN_MULT = '2' }}",
+    )
+    assert fini.returncode == CODE_SORTIE_VICTORY, fini.stderr
+    assert _valeurs(fini.stdout)["VICTORY_FRAME_GEN_MULT"] == "2"
+
+    fini, _, _, _ = _lancer(tmp_path / "bad", faux_outil, echo=noms, commande="-FrameGenMult 8")
+    assert fini.returncode != CODE_SORTIE_VICTORY
+
+
 def test_skip_intro_data_dir_and_title_args(tmp_path, faux_outil):
     texte = _lanceur()
     assert "[switch]$SkipIntro" in texte
