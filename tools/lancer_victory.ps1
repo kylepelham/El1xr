@@ -443,6 +443,8 @@ if (-not $NoTunedSettings) {
         VICTORY_STAGING_ZERO_SKIP        = '1'         # batch 10 KEEP: zeroing a taken buffer 0.6-0.76 -> 0 ms/frame
         VICTORY_ASK_GAP_COST             = '1'         # batch 10 KEEP: ask_once 5.4 -> 5.0 ms, pages walked -3.5%
         VICTORY_READ_BACK_POOL           = '1'         # batch 10 KEEP: committed creations on title threads 172 -> 0 per window
+        VICTORY_MERGE_SUBMISSIONS        = '1'         # batch 10 KEEP: batch_flush -1.2..-1.7 ms in four OFF/ON pairs, no visual change
+        VICTORY_ALIAS_DIRECT             = '1'         # batch 10 KEEP (picked at boot): alias copies 1.45-1.61 -> 0.50-0.61 ms card time
         VICTORY_MENU                     = '1'         # in-game settings menu: F9 (or View+Menu held 1 s); inert while closed
         VICTORY_MENU_PLAYER              = '1'         # F9 opens the player menu (Display/Performance/Game); the full menu is under Advanced
     }
