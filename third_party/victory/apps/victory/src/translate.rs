@@ -369,6 +369,9 @@ pub fn run(
         "             {} emitted of {} mesh programs; {} validated, {} pipelines",
         t.ms_emitted, t.ms_programs, t.ms_validated, t.ms_pipelines
     );
+    if emit::uav_ordered_programs() > 0 {
+        println!("uav order    {} wave64 programs ordered (VICTORY_UAV_ORDER=1)", emit::uav_ordered_programs());
+    }
     if !pairs.is_empty() {
         let host = Host::new(false).map_err(anyhow::Error::msg)?;
         let kept = lock(&kept);
@@ -780,6 +783,10 @@ fn check(
     checks: &mut Checks,
     label: impl Fn() -> String,
 ) {
+    // (`VICTORY_UAV_ORDER=1`) the programs whose cross-half UAV write-then-read it ordered
+    if emit::uav_take_ordered() && t.list {
+        t.lines.push(format!("{}  uav order", label()));
+    }
     if let Some(keep) = &checks.keep {
         lock(keep).push((label(), shader.clone(), bytes.to_vec()));
     }
