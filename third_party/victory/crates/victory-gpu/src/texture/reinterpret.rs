@@ -10,9 +10,32 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 
 /// `VICTORY_ALIAS_DIRECT=1`: alias copies between such formats are direct
 /// (default: through a buffer, as before).
-pub(super) fn on() -> bool {
+pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_DIRECT").is_some_and(|v| v == "1"))
+}
+
+/// Alias copies recorded since the last [`line`]: direct, through a buffer.
+static COPIES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Counts one alias copy recorded, `direct` or through a buffer.
+pub(crate) fn count(direct: bool) {
+    COPIES[usize::from(!direct)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// One line a frame window: the alias copies recorded, by path (the card's
+/// time is `ours: alias copy` in `VICTORY_GPU_COST`).
+pub(crate) fn line(frames: f64) {
+    let [direct, through] = COPIES.each_ref().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed));
+    if frames <= 0.0 || direct + through == 0 {
+        return;
+    }
+    tracing::info!(
+        "alias copies per frame (VICTORY_ALIAS_DIRECT={}): {:.1} direct, {:.1} through a buffer",
+        u8::from(on()),
+        direct as f64 / frames,
+        through as f64 / frames,
+    );
 }
 
 /// Whether texels of `written` copy as they stand into a texture of `read`
@@ -270,3 +293,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(test, windows))]
+#[path = "reinterpret_hw_tests.rs"]
+mod hw_tests;

@@ -2734,6 +2734,8 @@ struct CardPlan {
     /// (`VICTORY_CARD_SYNC_UPLOAD`) Upload-heap chunks staged during `SyncRec::record`,
     /// kept alive until `Host::card_done` after the submission fence completes.
     _staged: Option<std::sync::Arc<std::sync::Mutex<Vec<crate::windowup::Chunk>>>>,
+    /// (`VICTORY_CARD_COMPARE_BATCH`) The compare batch's heaps and tables.
+    _batch: Option<std::sync::Arc<crate::card_compare_batch::Held>>,
     /// The lists of ours the plan recorded (whether the compare, the
     /// list), given back by `Host::card_done`.
     lists: Vec<(bool, Prelude)>,
