@@ -81,6 +81,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_CCD_PLACE", "Places the game on V-Cache CCD0 with a dedicated submit core and CCD1 offload."),
     ("VICTORY_CHAR_KEEP_STRICT", "Character texture slots never show another texture while they load."),
     ("VICTORY_CLAMP_NO_GLOBAL_UAV", "Drops redundant global UAV barrier after indirect argument clamps."),
+    ("VICTORY_CLAMP_SCOPED_UAV", "Waits before indirect clamps only on the buffers they read."),
     ("VICTORY_CLEAN_LOCKFREE", "Clean checks read atomic page stamps with no lock on the host copy."),
     ("VICTORY_COMPARE_APART", "Runs the card copy compare in its own submission after the game's lists."),
     ("VICTORY_COMPUTE_QUAD_LOD", "Compute texture samples pick their mip from lane quads, not level 0."),

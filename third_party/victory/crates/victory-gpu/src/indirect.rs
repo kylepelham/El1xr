@@ -302,7 +302,16 @@ pub(crate) fn bound(
     let (c, budget, (dst, from)) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
     recorded(
         list,
-        record_clamp_as(c, &list.list, (&dst, from), budget, src, count, spec, 0),
+        record_clamp_with(
+            c,
+            &list.list,
+            (&dst, from),
+            (scoped_uav::wanted(list, budget), budget),
+            src,
+            count,
+            spec,
+            0,
+        ),
         dst,
     )
 }
@@ -335,7 +344,16 @@ pub(crate) fn bound_ahead(
     let (c, budget, (dst, from)) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
     recorded(
         list,
-        record_clamp_as(c, &list.list, (&dst, from), budget, src, None, spec, AHEAD),
+        record_clamp_with(
+            c,
+            &list.list,
+            (&dst, from),
+            (scoped_uav::wanted(list, budget), budget),
+            src,
+            None,
+            spec,
+            AHEAD,
+        ),
         dst,
     )
 }
@@ -658,11 +676,11 @@ pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Optio
     let (dst, from) = list.indirect_scratch(u64::from(SPLIT) * PART_BYTES)?;
     recorded(
         list,
-        record_clamp_as(
+        record_clamp_with(
             c,
             &list.list,
             (&dst, from),
-            budget,
+            (scoped_uav::wanted(list, budget), budget),
             src,
             None,
             spec,
@@ -730,7 +748,7 @@ pub(crate) fn execute_parts(
 const AHEAD: u32 = 2;
 const IN_PARTS: u32 = 4;
 
-/// [`record_clamp_as`] of a scratch buffer in the common state.
+/// [`record_clamp_with`] of a scratch buffer in the common state.
 #[cfg(test)]
 fn record_clamp(
     c: &Clamp,
@@ -753,18 +771,36 @@ fn record_clamp(
     )
 }
 
+/// [`record_clamp_with`] with the budget buffer unknown (the null wait).
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn record_clamp_as(
+    c: &Clamp,
+    l: &ID3D12GraphicsCommandList,
+    dst: (&ID3D12Resource, D3D12_RESOURCE_STATES),
+    budget: u64,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    spec: (u32, u32, u32),
+    how: u32,
+) -> bool {
+    record_clamp_with(c, l, dst, (None, budget), src, count, spec, how)
+}
+
 /// Records the clamp into `dst`, in state `from` (common, or indirect
 /// argument as the clamp before left it: the executions since have read
 /// it), and leaves it in the indirect-argument state. `how`: 0, records as
 /// given ([`bound`]); [`AHEAD`], the records are a window clamped ahead of
 /// their draws ([`bound_ahead`]); [`IN_PARTS`], one dispatch in parts
 /// ([`bound_split`]).
+/// `budget_buf`: the buffer the budget words lie in when the wait before
+/// the clamp is to be scoped ([`scoped_uav::wanted`]).
 #[allow(clippy::too_many_arguments)]
-fn record_clamp_as(
+fn record_clamp_with(
     c: &Clamp,
     l: &ID3D12GraphicsCommandList,
     (dst, from): (&ID3D12Resource, D3D12_RESOURCE_STATES),
-    budget: u64,
+    (budget_buf, budget): (Option<&ID3D12Resource>, u64),
     (src, src_offset): (&ID3D12Resource, u64),
     count: Option<(&ID3D12Resource, u64)>,
     (kind, stride, records): (u32, u32, u32),
@@ -835,10 +871,17 @@ fn record_clamp_as(
     let waits = crate::copystat::barrier_test() & 2 == 0;
     #[cfg(not(feature = "diagnostics"))]
     let waits = true;
-    let first = [
-        uav_barrier(),
-        transition(dst, from, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-    ];
+    // (trustno1 #2360) `VICTORY_CLAMP_SCOPED_UAV=1`: the wait before is on
+    // the buffers the clamp reads and charges only ([`scoped_uav`]).
+    let scoped = budget_buf
+        .filter(|_| waits)
+        .and_then(|budget_buf| scoped_uav::buffers(src, count.map(|(b, _)| b), budget_buf));
+    let (first, first_len) = scoped_uav::entry(
+        waits,
+        scoped.as_ref().map(|(b, n)| &b[..*n]),
+        dst,
+        from,
+    );
     let second = [
         uav_barrier(),
         transition(
@@ -847,7 +890,6 @@ fn record_clamp_as(
             D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
         ),
     ];
-    let skip = usize::from(!waits);
     // (Androtim/MiniVI #64, 92959cd6) After the clamp, transitioning `dst`
     // `UNORDERED_ACCESS -> INDIRECT_ARGUMENT` already orders the clamp's writes
     // to `dst` before `ExecuteIndirect`, and `budget` is ordered by the next
@@ -858,7 +900,7 @@ fn record_clamp_as(
     let skip_after = clamp_after_skip(waits, clamp_no_global_uav());
     unsafe {
         // Earlier shader writes (the title's argument and count passes) first.
-        l.ResourceBarrier(&first[skip..]);
+        l.ResourceBarrier(&first[..first_len]);
         if records > 0 {
             l.SetComputeRootSignature(&c.root);
             l.SetPipelineState(&c.pso);
@@ -883,7 +925,7 @@ pub(super) fn clamp_no_global_uav() -> bool {
     ON.get_bool()
 }
 
-/// Index into `second = [uav_barrier(), transition(dst)]` in [`record_clamp_as`].
+/// Index into `second = [uav_barrier(), transition(dst)]` in [`record_clamp_with`].
 #[inline]
 const fn clamp_after_skip(waits: bool, no_global_uav: bool) -> usize {
     if !waits || no_global_uav { 1 } else { 0 }
@@ -940,6 +982,8 @@ pub(crate) fn record_ahead(
 }
 
 pub(crate) mod card_budget;
+
+pub(crate) mod scoped_uav;
 
 /// [`record_ahead`] with the clamp `c`.
 fn record_ahead_with(
@@ -1107,6 +1151,9 @@ void main() {
 
     #[path = "../card_budget_tests.rs"]
     mod card_budget_tests;
+
+    #[path = "../scoped_uav_tests.rs"]
+    mod scoped_uav_tests;
 
     #[path = "../send_own_warp_tests.rs"]
     mod send_own_warp_tests;

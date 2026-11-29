@@ -243,6 +243,18 @@ pub(crate) fn card(mirror: u64) -> Option<u64> {
     slots(|s| s.used(mirror)).map(|slot| base + u64::from(slot) * SLOT)
 }
 
+/// The card buffer of the slots, if `gpu` (a clamp's budget address) lies
+/// in it.
+pub(super) fn buffer_at(gpu: u64) -> Option<&'static ID3D12Resource> {
+    if !on() {
+        return None;
+    }
+    let (buffer, base) = buffer()?;
+    (base..base + u64::from(SLOTS) * SLOT)
+        .contains(&gpu)
+        .then_some(buffer)
+}
+
 /// Records, at the end of `list` (about to close), the move of the run's
 /// words from the card to the mirror at `mirror`, and their zeroing.
 /// `open`: a pass of the run wrote the words with no wait after it.
