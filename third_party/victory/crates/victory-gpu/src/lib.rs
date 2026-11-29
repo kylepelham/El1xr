@@ -267,6 +267,7 @@ mod dlss;
 pub mod framegen;
 #[cfg(windows)]
 mod dlssg;
+mod dlssg_aside;
 mod dlssg_status;
 #[cfg(windows)]
 mod streamline;

@@ -109,6 +109,11 @@ struct Session {
     st_generating: u64,
     st_since: Instant,
     last_fpp: u32,
+    /// The title's window (as an address), for the window line's `focused`.
+    hwnd: isize,
+    /// Presents of this window whose history was reset for the menu blur
+    /// (`VICTORY_FG_BLUR_RESET=1`).
+    blur_resets: u64,
     reset_next: bool,
     last: Option<Upscaled>,
     /// An upscale tagged this frame's depth and motion.
@@ -183,6 +188,39 @@ fn signs() -> (f32, f32) {
         };
         (sign("VICTORY_DLSS_MV_SIGN"), sign("VICTORY_DLSS_JITTER_SIGN"))
     })
+}
+
+/// `VICTORY_FG_BLUR_RESET=1` (live, off by default): DLSS-G's history is
+/// reset on every present while the title's full-screen menu blur
+/// (`PS_GaussianAberrativePrePass`: weapon wheel, pause menus) drew in the
+/// last two frames. The title still hands over the sharp scene's depth and
+/// motion under the blurred picture, so generated frames moved the blur
+/// along the hidden edges (black cracks). Ported from trustno1-coder/VIctory-NVIDIA
+/// PR #2746 (nick0451, GPL-3.0-or-later; FSR 3 there, 11/53 damaged captures
+/// -> 0/74).
+fn blur_reset_on() -> bool {
+    static ON: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_FG_BLUR_RESET");
+    ON.get_bool()
+}
+
+/// `crate::camera::frame()` the menu blur last drew in, plus one (0: never).
+static SCREEN_BLUR_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A draw of the title's full-screen menu blur (`draw::camera_tap`).
+pub(crate) fn note_screen_blur() {
+    SCREEN_BLUR_FRAME.store(crate::camera::frame() + 1, Ordering::Relaxed);
+}
+
+/// Whether the blur drew in frame `now` or the two before (`seen`: its
+/// frame plus one, 0 never); the present can come either side of the count.
+fn blur_recent(seen: u64, now: u64) -> bool {
+    seen != 0 && now < seen + 2
+}
+
+/// Whether the title's window has the keyboard focus (DLSS-G generates only then).
+fn focused(hwnd: isize) -> bool {
+    // SAFETY: a plain query.
+    unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as isize == hwnd }
 }
 
 fn sleep_on() -> bool {
@@ -482,6 +520,8 @@ fn start_after_init(
             st_generating: 0,
             st_since: Instant::now(),
             last_fpp: 0,
+            hwnd: hwnd.0 as isize,
+            blur_resets: 0,
             reset_next: true,
             last: None,
             upscaled_now: false,
@@ -872,6 +912,10 @@ fn before_present_with(latest: Option<std::sync::Arc<FrameCamera>>) {
             c.reset = sl::TRUE;
             s.reset_next = false;
         }
+        if blur_reset_on() && blur_recent(SCREEN_BLUR_FRAME.load(Ordering::Relaxed), crate::camera::frame()) {
+            c.reset = sl::TRUE;
+            s.blur_resets += 1;
+        }
         let (mv, jit) = signs();
         c.mvec_scale = c.mvec_scale.map(|v| v * mv);
         c.jitter_offset = c.jitter_offset.map(|v| v * jit);
@@ -970,8 +1014,13 @@ pub(crate) fn after_present() {
         }
         if s.since.elapsed() >= WINDOW {
             let mut state = sl::DlssgState::new();
-            // SAFETY: on the presenting thread; an out structure.
-            let r = unsafe { (s.get_state)(&viewport(), &mut state, std::ptr::null()) };
+            // The options as set, asking for the VRAM estimate (the line's
+            // `vram_mb`); the flag is not kept for `slDLSSGSetOptions`.
+            let flags = s.options.flags;
+            s.options.flags |= sl::DLSSG_FLAG_REQUEST_VRAM_ESTIMATE;
+            // SAFETY: on the presenting thread; an out structure and our options.
+            let r = unsafe { (s.get_state)(&viewport(), &mut state, &s.options) };
+            s.options.flags = flags;
             if r == sl::OK {
                 s.max_generated = state.num_frames_to_generate_max;
                 s.dynamic_ok = state.is_dynamic_mfg_supported == sl::TRUE;
@@ -979,6 +1028,7 @@ pub(crate) fn after_present() {
                 crate::dlssg_status::set_caps(s.max_generated, s.dynamic_ok);
             }
             let secs = s.since.elapsed().as_secs_f64();
+            let (aside_calls, aside_skipped, aside_ms) = crate::dlssg_aside::take_counts();
             tracing::info!(
                 result = sl::result_name(r),
                 real = s.real,
@@ -996,8 +1046,15 @@ pub(crate) fn after_present() {
                 max_generated = state.num_frames_to_generate_max,
                 multiplier = %mult_name(s.options.mode, s.options.num_frames_to_generate),
                 vram_mb = state.estimated_vram_usage_in_bytes >> 20,
+                focused = focused(s.hwnd),
+                blur_resets = s.blur_resets,
+                aside = crate::dlssg_aside::on(),
+                aside_calls,
+                aside_skipped,
+                aside_sleep_ms = format_args!("{aside_ms:.0}"),
                 "DLSS-G: window"
             );
+            s.blur_resets = 0;
             (s.real, s.generating, s.since) = (0, 0, Instant::now());
             (s.upscale_tags, s.camera_tags) = (0, 0);
             (s.held_tags, s.held_cameras) = (0, 0);
@@ -1013,10 +1070,11 @@ pub(crate) fn after_present() {
         }
         (s.reflex_sleep, s.set_marker, s.token, next_frame)
     };
-    // Outside the lock: the sleep may hold this thread for a while.
+    // Outside the lock: the sleep may hold this thread for a while
+    // (`VICTORY_REFLEX_ASIDE=1`: on a thread of its own instead).
     // SAFETY: Streamline calls with its token.
     unsafe {
-        if sleep_on() {
+        if sleep_on() && !(crate::dlssg_aside::on() && crate::dlssg_aside::hand(sleep, token)) {
             let _ = sleep(token);
         }
         let _ = marker(sl::MARKER_SIMULATION_START, token);
