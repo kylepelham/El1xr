@@ -81,6 +81,7 @@ mod ambient_reflect;
 mod ambient_sky;
 #[cfg(windows)]
 mod reflect_fallback;
+mod query_guard;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod bake_ahead;
 mod boot_prof;
