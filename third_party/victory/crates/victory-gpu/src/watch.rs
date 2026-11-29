@@ -72,6 +72,8 @@ pub(crate) mod alias_skip;
 mod claim_narrow;
 /// (feedcard, #88) `VICTORY_FAULT_UNLOCKED=1`: a write fault opens its 4 KiB page beside a walk closing its block.
 mod fault_unlocked;
+/// (faultcut, #435) `VICTORY_FAULT_TRUST=1`: a fault on a page already open is let go without a `VirtualQuery`.
+mod fault_trust;
 mod hole_marks;
 mod holes;
 pub(crate) mod ask_split;
@@ -5128,7 +5130,7 @@ fn open_faulted_untimed(at: usize) -> (usize, bool) {
         && let Some(_shared) = claim_narrow::SharedClaim::wait(block, || BUSY.any(block, block + 1))
     {
         if !g.protected.contains(block) {
-            return (0, writable(at));
+            return (0, fault_trust::unguarded_writable(at));
         }
         if !g.aliased.contains(block)
             && let Some(answer) = guard4k::fault(&g, block, at)
@@ -5141,7 +5143,7 @@ fn open_faulted_untimed(at: usize) -> (usize, bool) {
     {
         let _claim = ClaimOne::wait(block);
         if !g.protected.contains(block) {
-            return (0, writable(at));
+            return (0, fault_trust::unguarded_writable(at));
         }
         if !g.aliased.contains(block) {
             // (feedcard) `VICTORY_GUARD_4K=1`: the 4 KiB page alone.
@@ -5151,7 +5153,7 @@ fn open_faulted_untimed(at: usize) -> (usize, bool) {
                 return answer;
             }
             if !g.protected.remove(block) {
-                return (0, writable(at));
+                return (0, fault_trust::unguarded_writable(at));
             }
             PROTECTED.clear(block);
             g.clean.remove(block);
@@ -5172,7 +5174,7 @@ fn open_faulted_untimed(at: usize) -> (usize, bool) {
     loop {
         let _claims = Claims::wait_for(&views);
         if !g.protected.contains(block) {
-            return (0, writable(at));
+            return (0, fault_trust::unguarded_writable(at));
         }
         let given = if g.aliased.contains(block) {
             let mut now: Vec<usize> = crate::inplace::pages_of(block * BLOCK)
@@ -5195,7 +5197,7 @@ fn open_faulted_untimed(at: usize) -> (usize, bool) {
             port6_count(P6_FAULTS, 1);
             return (opened, true);
         }
-        return (0, writable(at));
+        return (0, fault_trust::unguarded_writable(at));
     }
 }
 

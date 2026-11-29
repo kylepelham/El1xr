@@ -49,6 +49,7 @@ impl Drop for Reset {
         super::super::alias_skip::FORCED.set(None);
         super::super::claim_narrow::FORCED.set(None);
         super::super::fault_unlocked::FORCED.set(None);
+        super::super::fault_trust::FORCED.set(None);
         super::super::guard4k::RUNS_FORCED.set(None);
         NOTE_ONCE_FORCED.set(None);
         PUBLISH_TRY_FORCED.set(None);
@@ -446,6 +447,18 @@ fn racing_refreshes_lose_nothing_all(
     walk_cuts: bool,
     unlocked: bool,
 ) -> usize {
+    racing_refreshes_lose_nothing_trust(publish_try, guard_4k, stamp_fresh, walk_cuts, unlocked, false)
+}
+
+/// [`racing_refreshes_lose_nothing_all`]; `trust`: (#435) `VICTORY_FAULT_TRUST`.
+fn racing_refreshes_lose_nothing_trust(
+    publish_try: bool,
+    guard_4k: bool,
+    stamp_fresh: bool,
+    walk_cuts: bool,
+    unlocked: bool,
+    trust: bool,
+) -> usize {
     use std::sync::Barrier;
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     const BLOCKS: usize = 8;
@@ -463,6 +476,7 @@ fn racing_refreshes_lose_nothing_all(
         super::super::claim_narrow::FORCED.set(Some(walk_cuts));
         super::super::guard4k::RUNS_FORCED.set(Some(walk_cuts));
         super::super::fault_unlocked::FORCED.set(Some(unlocked));
+        super::super::fault_trust::FORCED.set(Some(trust));
     };
     setup();
     let view = View::new(BLOCKS);
@@ -866,3 +880,6 @@ mod walk_cuts;
 
 #[path = "fault_unlocked_tests.rs"]
 mod fault_unlocked_t;
+
+#[path = "fault_trust_tests.rs"]
+mod fault_trust_t;

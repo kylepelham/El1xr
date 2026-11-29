@@ -116,6 +116,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_F16_ROUND_MODE", "Rounds 16-bit float results as the console's MODE register says."),
     ("VICTORY_FACE_WATCH", "Logs bad texture reads by the character material shaders."),
     ("VICTORY_FAULT_PREDICT", "A write fault opens the block's usual pages too: fewer faults."),
+    ("VICTORY_FAULT_TRUST", "Write faults on pages already open skip asking Windows."),
     ("VICTORY_FAULT_UNLOCKED", "Write faults stop waiting for a guard walk closing their block."),
     ("VICTORY_FENCE_TIMELINE", "Logs where each stretch of card idle time comes from."),
     ("VICTORY_FETCH_CHECK", "Relay fetches are hashed and fetched again if torn (black skin)."),
