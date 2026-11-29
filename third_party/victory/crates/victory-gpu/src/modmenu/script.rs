@@ -13,7 +13,8 @@
 //! `time=<hh:mm>` (sets the clock and freezes it there), `freeze=0|1`, `weather=<name>`,
 //! `vehicle=<name, 0x hash or found>` (spawned 4 m away, the player put in it), `heading=<deg>`,
 //! `weapon=<name, 0x hash or all>`, `invincible=0|1`, `wanted=<0..5>`, `health=full`, `where`,
-//! `state`; `camera=` parses but fails until the trainer has a camera native ([`NO_CAMERA`]).
+//! `state`, `fps=<30|40|45|60|unlocked>` (the frame-rate cap, [`super::fps`]; the check reads
+//! the title's frame-rate native back); `camera=` parses but fails until the trainer has a camera native ([`NO_CAMERA`]).
 //! `spot` saves the spot ([`super::spot`]: position, heading, the renderer's camera) to the spots
 //! file; `spot=<number, last or a spot line>` goes back: a teleport with the spot's heading (else
 //! its camera yaw). The camera itself is not set.
@@ -31,7 +32,7 @@ use std::sync::{LazyLock, Mutex};
 use super::model::parse_hhmm;
 use super::stats::{NATIVE_HEALTH, NATIVE_MAX_HEALTH};
 use super::teleport::{self, Native, coords, dist, parse_xyz, player};
-use super::{clock, finder, found, god, ped, places, spot, stats, vehicle, weather};
+use super::{clock, finder, found, fps, god, ped, places, spot, stats, vehicle, weather};
 use crate::menu::model::MenuModel;
 
 pub const VAR: &str = "VICTORY_TRAINER_SCRIPT";
@@ -65,6 +66,8 @@ pub enum Action {
     HealthFull,
     Heading(f32),
     Camera(String),
+    /// The frame-rate cap ([`super::fps`]), as the rate the title takes.
+    Fps(u32),
     /// Save this spot.
     SpotSave,
     Where,
@@ -236,6 +239,10 @@ fn action(name: &str, value: Option<&str>) -> Result<Action, String> {
             Action::Heading(v.parse().map_err(|_| format!("{v}: want degrees"))?)
         }
         "camera" => Action::Camera(need()?.to_string()),
+        "fps" => {
+            let v = need()?;
+            Action::Fps(fps::parse(v).ok_or(format!("{v}: want {}", fps::CHOICES.join(", ")))?)
+        }
         "spot" => match value {
             None => Action::SpotSave,
             Some(_) => {
@@ -318,6 +325,7 @@ pub fn rows(action: &Action) -> Result<Vec<(&'static str, String)>, String> {
         Action::Heading(h) => vec![("MOD_HEADING", h.to_string())],
         Action::Camera(_) => return Err(NO_CAMERA.into()),
         Action::SpotSave => vec![("MOD_SPOT_SAVE", "save".into())],
+        Action::Fps(r) => vec![(fps::ROW, fps::name(*r))],
     })
 }
 
@@ -1075,6 +1083,16 @@ fn check(action: &Action, call: &mut Native, world: &mut dyn World) -> Result<St
                 .and_then(|p| coords(call, p))
                 .ok_or("no player position")?;
             Ok(format!("pos={}", xyz(at)))
+        }
+        Action::Fps(want) => {
+            let read = call(super::model::NATIVE_TITLE_FPS, &[])
+                .ok_or("frame rate native not in this build")?[0] as u32 as i32;
+            let line = format!("title frame rate reads {read}, clock {:?}", crate::modmenu::fps::interval());
+            if i64::from(read) == i64::from(*want) {
+                Ok(line)
+            } else {
+                Err(line)
+            }
         }
         Action::SpotSave => match world.spot_written() {
             Some(Ok(line)) => Ok(line),

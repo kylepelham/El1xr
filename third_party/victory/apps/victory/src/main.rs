@@ -4,6 +4,8 @@
 //! the user's cache directory (outside the repository).
 
 mod census;
+#[cfg(windows)]
+mod fps_cap;
 mod inspect;
 #[cfg(windows)]
 mod live_hooks;

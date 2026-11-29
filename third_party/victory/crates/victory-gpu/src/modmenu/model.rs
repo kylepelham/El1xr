@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use super::queue::{Call, Outcome, Queue, Script};
-use super::{clock, finder, ped, spot, stats, teleport, vehicle, weather};
+use super::{clock, finder, fps, ped, spot, stats, teleport, vehicle, weather};
 use crate::menu::model::{Applied, Apply, Info, Kind, MenuModel, SetError};
 
 /// What an option does.
@@ -145,7 +145,7 @@ fn natives_status() -> String {
 fn working_status() -> String {
     let natives = OPTIONS
         .iter()
-        .filter(|o| !matches!(o.effect, Effect::Status(_)));
+        .filter(|o| shown(o) && !matches!(o.effect, Effect::Status(_)));
     let (ok, all) = natives.fold((0, 0), |(ok, all), o| {
         (ok + usize::from(o.verified), all + 1)
     });
@@ -354,6 +354,20 @@ pub const OPTIONS: &[Opt] = &[
         effect: Effect::Own {
             get: finder::weather_get,
             set: finder::weather_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            fps::ROW,
+            "World",
+            "Frame-rate cap (unverified)",
+            "The title's own frame rate, changed live: its frame time, its timers' shortest step and our frame clock follow, so game time keeps real time.",
+            Kind::Choice(fps::CHOICES),
+        ),
+        effect: Effect::Own {
+            get: fps::row_get,
+            set: fps::row_set,
         },
         verified: false,
     },
@@ -974,6 +988,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("MOD_CLOCK_SET_HOUR", "Sets the clock to this hour once; scripts may set their own again."),
     ("MOD_FIND_ALL", "Runs every finder in turn and saves what they found for next launch."),
     ("MOD_FIND_STATS", "Finds the health, armour and wanted setters by reading values back."),
+    ("MOD_FPS_CAP", "The game's frame rate, changed live; game time keeps real time."),
     ("MOD_GET_SWEEP", "Logs every candidate getter, then those that changed 60 s later."),
     ("MOD_GOD_FIND", "Finds the invincible flag: a short fall does not hurt under it."),
     ("MOD_GOD_MODE", "Invincible flag (once found) and a health refill every 10 ticks."),
@@ -998,6 +1013,11 @@ pub const SHORT: &[(&str, &str)] = &[
     ("MOD_WEATHER_FIND", "Finds the weather setter by reading the weather back, then restores."),
 ];
 
+/// Whether a row shows: the frame-rate cap only with its switch ([`fps::enabled`]).
+pub fn shown(o: &Opt) -> bool {
+    o.info.name != fps::ROW || fps::enabled()
+}
+
 /// The trainer's options behind [`MenuModel`].
 pub struct Trainer {
     options: &'static [Opt],
@@ -1012,7 +1032,7 @@ impl Trainer {
     pub fn new(options: &'static [Opt], queue: &'static Queue) -> Self {
         Trainer {
             options,
-            infos: options.iter().map(|o| o.info).collect(),
+            infos: options.iter().filter(|o| shown(o)).map(|o| o.info).collect(),
             queue,
             chosen: HashMap::new(),
             asked: Mutex::new(HashMap::new()),

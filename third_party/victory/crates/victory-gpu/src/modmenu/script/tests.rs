@@ -103,6 +103,7 @@ impl Fake {
             NATIVE_CLOCK_MINUTES => Some([self.time % 60, 0, 0, 0]),
             weather::NATIVE_WEATHER_NEXT => Some([u64::from(self.weather), 0, 0, 0]),
             NATIVE_HEALTH | NATIVE_MAX_HEALTH => Some([130, 0, 0, 0]),
+            crate::modmenu::model::NATIVE_TITLE_FPS => Some([30, 0, 0, 0]),
             _ => None,
         }
     }
@@ -329,6 +330,8 @@ fn every_action_sets_shipped_rows_or_says_what_is_missing() {
         "weapon=pistol",
         "heading=90",
         "teleport=1,2,3,180",
+        "fps=60",
+        "fps=unlocked",
     ];
     for a in actions {
         let step = &parse(a).unwrap()[0];
@@ -759,4 +762,24 @@ fn spot_saves_and_spot_lines_go_back_with_the_heading_or_the_camera_yaw() {
     );
     assert!(parse("spot=pos=1,2").is_err(), "a bad line is refused at start");
     assert!(parse("spot=").is_err());
+}
+
+/// `fps=` parses only the cap's values, sets the cap row, and its check reads the title's frame
+/// rate back: here it stays 30, so `fps=60` fails and `fps=30` passes.
+#[test]
+fn fps_sets_the_cap_row_and_reads_the_title_rate_back() {
+    assert_eq!(parse("fps=45").unwrap()[0].action, Action::Fps(45));
+    assert_eq!(parse("fps=unlocked").unwrap()[0].action, Action::Fps(fps::UNLOCKED));
+    assert!(parse("fps=50").unwrap_err().contains("want 30, 40"));
+    let mut fake = Fake::new([true; 9]);
+    let (log, sets) = run("fps=60@1; fps=30@2", &mut fake, 40);
+    assert_eq!(
+        sets,
+        [
+            (fps::ROW.to_string(), "60".to_string()),
+            (fps::ROW.to_string(), "30".to_string())
+        ]
+    );
+    assert!(log.iter().any(|l| l.contains("fps=60 failed") && l.contains("reads 30")), "{log:?}");
+    assert!(log.iter().any(|l| l.contains("fps=30 ok")), "{log:?}");
 }
