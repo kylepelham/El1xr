@@ -302,6 +302,8 @@ mod exposure_reset_skip;
 #[cfg(windows)]
 mod exposure_watch;
 #[cfg(windows)]
+mod record_dump;
+#[cfg(windows)]
 mod target_reuse;
 #[cfg(windows)]
 mod skin_watch;
