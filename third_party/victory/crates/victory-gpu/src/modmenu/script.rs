@@ -69,6 +69,8 @@ pub enum Action {
     SpotSave,
     Where,
     State,
+    /// End the title cleanly (suspend, keep the pipeline cache, end the process), as a window close does.
+    Exit,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -248,6 +250,7 @@ fn action(name: &str, value: Option<&str>) -> Result<Action, String> {
         },
         "where" => none(Action::Where)?,
         "state" => none(Action::State)?,
+        "exit" | "quit" => none(Action::Exit)?,
         _ => return Err(format!("{name}: no such action")),
     })
 }
@@ -313,7 +316,7 @@ pub fn rows(action: &Action) -> Result<Vec<(&'static str, String)>, String> {
         Action::Wanted(n) => vec![("MOD_WANTED_LEVEL", n.to_string())],
         Action::HealthFull => vec![("MOD_HEALTH_REFILL", "refill".into())],
         Action::Where => vec![("MOD_TP_WHERE", "log".into())],
-        Action::State => Vec::new(),
+        Action::State | Action::Exit => Vec::new(),
         Action::Weapon(w) => vec![("MOD_WEAPON_GIVE", w.clone())],
         Action::Heading(h) => vec![("MOD_HEADING", h.to_string())],
         Action::Camera(_) => return Err(NO_CAMERA.into()),
@@ -653,6 +656,8 @@ pub struct Runner {
     /// Whether the probing finders ([`PROBING`]) may run ([`PROBE_VAR`]).
     pub probe: bool,
     job: Option<Job>,
+    /// Set once an `exit` step ran: the title should end ([`exit_requested`]).
+    pub exit: bool,
 }
 
 impl Runner {
@@ -677,6 +682,7 @@ impl Runner {
             tried: Vec::new(),
             probe: false,
             job: None,
+            exit: false,
         }
     }
 
@@ -747,6 +753,16 @@ impl Runner {
         }
         if matches!(step.action, Action::State) {
             Self::read_only(step, now, call, world, log);
+            self.next += 1;
+            return;
+        }
+        if matches!(step.action, Action::Exit) {
+            log(format!(
+                "trainer script: {} ok {} (ending the title)",
+                step.text,
+                now.at()
+            ));
+            self.exit = true;
             self.next += 1;
             return;
         }
@@ -1081,7 +1097,7 @@ fn check(action: &Action, call: &mut Native, world: &mut dyn World) -> Result<St
             Some(Err(e)) => Err(e),
             None => Err("no spot written in time".into()),
         },
-        Action::State | Action::Placeholder(_) | Action::Camera(_) => {
+        Action::State | Action::Exit | Action::Placeholder(_) | Action::Camera(_) => {
             Err("nothing to check".into())
         }
     }
@@ -1089,6 +1105,13 @@ fn check(action: &Action, call: &mut Native, world: &mut dyn World) -> Result<St
 
 static RUNNER: LazyLock<Mutex<Option<(Runner, super::model::Trainer)>>> =
     LazyLock::new(|| Mutex::new(None));
+
+static EXIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the script reached an `exit` step: the input module ends the title on its next call.
+pub fn exit_requested() -> bool {
+    EXIT.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Parses the script at start and logs it (or why it was refused).
 pub fn init() {
@@ -1135,6 +1158,9 @@ pub fn tick(call: &mut Native) {
     runner.tick(now, trainer, call, &mut Live, &mut |l| {
         tracing::info!("{l}")
     });
+    if runner.exit {
+        EXIT.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 #[cfg(test)]

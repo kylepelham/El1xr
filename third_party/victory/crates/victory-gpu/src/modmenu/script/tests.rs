@@ -302,6 +302,8 @@ fn scripts_parse_into_steps_with_their_times() {
         ("state@-3", "want seconds"),
         ("state=1", "takes no value"),
         ("health=half", "want full"),
+        ("exit@every=5", "only state and where repeat"),
+        ("exit=1", "takes no value"),
     ] {
         let e = parse(bad).unwrap_err();
         assert!(e.contains(says), "{bad}: {e}");
@@ -759,4 +761,27 @@ fn spot_saves_and_spot_lines_go_back_with_the_heading_or_the_camera_yaw() {
     );
     assert!(parse("spot=pos=1,2").is_err(), "a bad line is refused at start");
     assert!(parse("spot=").is_err());
+}
+
+#[test]
+fn exit_runs_after_the_steps_before_it_and_asks_the_title_to_end() {
+    let mut fake = Fake::new([true; 9]);
+    let mut runner = Runner::new(parse("where@1;exit@2").unwrap());
+    let mut rows = Rows::default();
+    let mut log = Vec::new();
+    for t in 0..40 {
+        let now = Now {
+            world: Some(t as f64 * 0.1),
+            launch: 30.0 + t as f64 * 0.1,
+        };
+        assert!(!runner.exit || t as f64 * 0.1 >= 2.0, "exit before its time");
+        let snapshot = Fake::new(fake.has);
+        let mut call = |h: u64, a: &[u64]| snapshot.call(h, a);
+        runner.tick(now, &mut rows, &mut call, &mut fake, &mut |l| log.push(l));
+    }
+    assert!(runner.exit && runner.done());
+    let at = log.iter().position(|l| l.starts_with("trainer script: exit ok")).unwrap();
+    assert!(log[..at].iter().any(|l| l.starts_with("trainer script: where ok")), "{log:?}");
+    assert!(log[at].ends_with("(ending the title)"), "{}", log[at]);
+    assert!(rows.sets.iter().all(|(r, _)| r == "MOD_TP_WHERE"), "exit sets no row");
 }

@@ -521,9 +521,11 @@ def death_reason(text: str) -> str | None:
 
 
 def game_death(end: RunEnd, text: str) -> tuple[float, str] | None:
-    """(seconds, reason) when the game died before the planned end: the launcher exited by itself,
-    or the log holds a fatal report (DEATH_ALWAYS) though the timer ended the run. None otherwise."""
+    """(seconds, reason) when the game died before the planned end: the launcher exited by itself (not after a
+    trainer script `exit` step), or the log holds a fatal report (DEATH_ALWAYS) though the timer ended the run. None otherwise."""
     why = death_reason(text)
+    if not end.timed_out and why is None and dev_until.EXIT_RE.search(text):
+        return None
     if not end.timed_out:
         code = end.returncode & 0xFFFFFFFF
         return end.ran_s, why or (f"exit_0x{code:08x}" if code > 0xFFFF else f"exit_{code}")
@@ -1052,6 +1054,8 @@ def until_field(args: argparse.Namespace, log_path: Path, what: str) -> str:
         return ""
     if monitor.ended:
         append_log_line(log_path, f"dev.py {what}: {monitor.summary()}")
+    elif monitor.exit_at is None and dev_until.EXIT_RE.search(read_log_text(log_path)):
+        return " ended=exit"
     return dev_until.ended_field(monitor)
 
 
@@ -1643,6 +1647,14 @@ def train_arm(
     monitor = dev_early.Monitor(
         early=dev_train.step_early_stop(plan, name, quiet), min_s=plan.min_seconds, steady_s=plan.steady_seconds,
     )
+    until_spec = dev_train.step_until(plan, name, getattr(args, "until", None))
+    if until_spec:
+        try:
+            until = dev_until.Until(dev_until.parse_spec(until_spec), overrides.get(dev_trainer.VAR))
+        except dev_until.UntilError as exc:
+            print(f"error: {exc}")
+            return None, "setup"
+        monitor = dev_until.Either(monitor, until)
     bench_args = argparse.Namespace(
         game_dir=args.game_dir, fast_boot=plan.fast_boot, save=plan.save, skip_intro=False, title_args=[],
         unmute=plan.unmute, diag=False, seconds=seconds, quiet=quiet, snap_every=dev_train.step_snap_every(plan, name),
@@ -2206,6 +2218,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="--all: start no arm that would end more than N minutes after the call started.",
     )
     p_train.add_argument("--seconds", type=int, metavar="S", help="This call's runs last at most S seconds (default: the plan's).")
+    p_train.add_argument(
+        "--until", metavar="EVENT[+S][,...]",
+        help="This call's runs also end once these events happened (as bench --until; default: the set's or plan's "
+        "`until`; \"\" for none). Whichever of it and the early stop comes first ends a run.",
+    )
     p_train.add_argument("--game-dir", help="Game folder containing game_scarlett_master.exe.")
     p_train.set_defaults(func=cmd_train)
 

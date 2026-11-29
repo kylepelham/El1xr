@@ -16,6 +16,10 @@ happened and S more seconds have passed since it:
 
 A fatal line (`dev_early.fatal_line`: device removed, DEVICE_HUNG, a hang watch stall) ends the
 run FATAL_GRACE_S after it, whatever the spec.
+
+A trainer script may end with `exit` (victory-gpu `modmenu/script.rs`): the game ends itself cleanly once that
+step runs (`trainer script: exit ok`), and dev.py counts that as a planned end, not a death. It composes with
+`--until trainer`: `exit` is a step like any other, so `trainer+S` waits for it.
 """
 
 from __future__ import annotations
@@ -25,11 +29,14 @@ from dataclasses import dataclass, field
 
 import dev_early
 import dev_stats
+from dev_early import Monitor
 
 EVENTS = ("world", "trainer", "steady")
 SPEC_RE = re.compile(r"^(world|trainer|steady)(?:\+([0-9]+(?:\.[0-9]+)?)s?)?$")
 FRAME_DRAWS_RE = re.compile(r"ms/frame \(.*?\), ([0-9.]+) draws/frame, dropped")
 REFUSED_RE = re.compile(r"trainer script: VICTORY_TRAINER_SCRIPT refused")
+# A trainer script's `exit` step ran: the game ends itself (suspend, pipeline cache saved, process end).
+EXIT_RE = re.compile(r"trainer script: (?:exit|quit) ok\b")
 
 
 class UntilError(ValueError):
@@ -103,6 +110,7 @@ class Until:
     steady_at: dict[float, float] = field(default_factory=dict)
     fatal: str | None = None
     fatal_at: float | None = None
+    exit_at: float | None = None
     ended: dict[str, object] | None = None
     _steps: list[TrainerStep] = field(default_factory=list)
     _next: int = 0
@@ -158,6 +166,8 @@ class Until:
     def _line(self, line: str, elapsed: float) -> None:
         if self.fatal is None:
             self.fatal = dev_early.fatal_line(line)
+        if self.exit_at is None and EXIT_RE.search(line):
+            self.exit_at = elapsed
         m = FRAME_DRAWS_RE.search(line)
         if m and float(m.group(1)) >= dev_stats.WORLD_DRAWS_MIN and self.world_at is None:
             self.world_at = elapsed
@@ -224,11 +234,38 @@ class Until:
         return ""
 
 
+@dataclass
+class Either:
+    """A train arm's monitor with both an early stop (`dev_early.Monitor`) and an `--until`: the first to end the
+    run ends it; `ended` and `summary` are that one's."""
+
+    early: Monitor
+    until: Until
+    winner: Monitor | Until | None = None
+
+    def feed(self, text: str, elapsed: float) -> str | None:
+        a = self.early.feed(text, elapsed)
+        b = self.until.feed(text, elapsed)
+        if self.winner is None and (a or b):
+            self.winner = self.early if a else self.until
+        return a or b
+
+    @property
+    def ended(self) -> dict[str, object] | None:
+        return self.winner.ended if self.winner is not None else None
+
+    def summary(self) -> str:
+        return self.winner.summary() if self.winner is not None else ""
+
+
 def ended_field(monitor: Until | None) -> str:
-    """` ended=until:<s>s` / ` ended=fatal:<s>s reason=...` / ` ended=time` for a run with --until, else nothing."""
+    """` ended=until:<s>s` / ` ended=fatal:<s>s reason=...` / ` ended=exit:<s>s` (the script's `exit` step) /
+    ` ended=time` for a run with --until, else nothing."""
     if monitor is None:
         return ""
     e = monitor.ended
+    if not e and monitor.exit_at is not None:
+        return f" ended=exit:{monitor.exit_at:.0f}s"
     if not e:
         return " ended=time"
     why = f" reason={str(e['why']).replace(' ', '_')}" if e["how"] == "fatal" else ""
