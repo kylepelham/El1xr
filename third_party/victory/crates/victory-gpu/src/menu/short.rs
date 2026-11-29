@@ -273,6 +273,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_QUAD_HELPERS", "Pixel quad reads include helper lanes, fixing lines along edges."),
     ("VICTORY_RAW_CHECK", "Skips indirect draws whose records exceed the limits."),
     ("VICTORY_RAW_INDIRECT_BARRIER", "Flushes compute-written indirect arguments before raw draws."),
+    ("VICTORY_RAYMISS_CLEAR", "Clear the skipped sky ray-miss image: no coloured blocks on glass."),
     ("VICTORY_RAYMISS_LEAVE_OUT", "Skip sky ray-miss (1: opaque+glass, opaque: opaque only); removes indoor white grain."),
     ("VICTORY_READ_BACK_POOL", "Reuses read-back buffers across lists instead of making new ones."),
     ("VICTORY_REAL_OCCLUSION_QUERIES", "Runs real GPU occlusion queries instead of always reporting visible."),

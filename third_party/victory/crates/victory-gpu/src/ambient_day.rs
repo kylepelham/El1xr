@@ -253,6 +253,11 @@ mod tests {
     }
 
     #[test]
+    fn raymiss_clear_is_live_and_off_by_default() {
+        check_live("VICTORY_RAYMISS_CLEAR", "1", crate::draw::miss_clear_on, false, true);
+    }
+
+    #[test]
     fn raymiss_opaque_keeps_glass_and_water() {
         use crate::ambient::{MISS_ALPHA, MISS_OPAQUE};
         let of = |v: Option<&str>, layer| raymiss_left_out_of(raymiss_bits(v), layer);
