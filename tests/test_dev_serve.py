@@ -448,8 +448,8 @@ def test_with_the_nudge_a_letterboxed_teleport_snap_is_a_cutscene(tmp_path):
 
 def test_the_nudge_turns_the_camera_a_little_and_back_every_ten_seconds():
     spans = dev_serve.nudge_script(45).split(";")
-    assert spans == ["RX=0.35@20+0.1", "RX=-0.35@20.1+0.1", "RX=0.35@30+0.1", "RX=-0.35@30.1+0.1",
-                     "RX=0.35@40+0.1", "RX=-0.35@40.1+0.1"]
+    assert spans == ["RX+@20+0.05", "RX-@20.05+0.05", "RX+@30+0.05", "RX-@30.05+0.05",
+                     "RX+@40+0.05", "RX-@40.05+0.05"]
     assert len(dev_serve.nudge_script(1800 + 120)) < 16000, "fits the launcher's command line"
 
 
@@ -467,6 +467,6 @@ def test_dev_py_serve_nudges_unless_told_not_to(tmp_path, monkeypatch):
 
     monkeypatch.setattr(dev, "run_bench", fake_bench)
     assert dev.main(["serve", "--override", "VICTORY_PAD_SCRIPT=LT@5+1"]) == 0
-    assert seen[-1]["VICTORY_PAD_SCRIPT"].startswith("LT@5+1;RX=0.35@20+0.1;")
+    assert seen[-1]["VICTORY_PAD_SCRIPT"].startswith("LT@5+1;RX+@20+0.05;")
     assert dev.main(["serve", "--no-nudge"]) == 0
     assert "VICTORY_PAD_SCRIPT" not in seen[-1]
