@@ -90,6 +90,8 @@ pub(crate) use reservation::line as reservation_line;
 mod page_ask;
 /// (feedcard, #88) `VICTORY_SUBPAGES_SKIP=1`: skips dead `SUB_PAGES` lock/table when `VICTORY_WATCH_4K=1`.
 pub(crate) mod subpages_skip;
+/// (watchcut, #448) `VICTORY_HEAP_SYNC_4K=1`: the heap-sync pass takes written 4 KiB pages only.
+pub(crate) mod heap_4k;
 
 struct Journal {
     /// Room for the kernel's answer.
