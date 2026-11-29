@@ -52,6 +52,23 @@ fn level() -> u8 {
     })
 }
 
+/// `VICTORY_GPU_COST_TOP`: lines of the top tables (`gpu cost top`, `gpu pass top`); unset
+/// or 0 keeps each table's own `default`.
+pub(crate) fn top(default: usize) -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    match *N.get_or_init(|| parse_top(std::env::var("VICTORY_GPU_COST_TOP").ok().as_deref())) {
+        0 => default,
+        n => n,
+    }
+}
+
+/// At most 500 lines; anything unreadable is 0 (the default).
+fn parse_top(value: Option<&str>) -> usize {
+    value
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(0, |n| n.min(500))
+}
+
 /// Whether the breakdown is on (or the table by pipeline).
 pub(crate) fn on() -> bool {
     level() > 0 || crate::gpucost_pass::on()
@@ -504,7 +521,7 @@ pub(crate) fn log(frames: f64, frame_ms: f64) {
             .collect::<Vec<_>>()
             .join(", ")
     );
-    for (i, (label, (n, ticks, most))) in rows.iter().take(TOP).enumerate() {
+    for (i, (label, (n, ticks, most))) in rows.iter().take(top(TOP)).enumerate() {
         tracing::info!(
             "gpu cost top {:>2}: {:6.2} ms/frame {:5.1}% in {:7.1}/frame (longest {:.2} ms): {}",
             i + 1,
@@ -573,4 +590,18 @@ fn gaps() -> (HashMap<Label, (u64, u64, u64)>, u64, u64, u64) {
         }
     }
     (out, long, span, busy)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn top_lines_unset_or_zero_or_junk_keep_the_default_and_are_capped() {
+        assert_eq!(parse_top(None), 0);
+        assert_eq!(parse_top(Some("0")), 0);
+        assert_eq!(parse_top(Some("x")), 0);
+        assert_eq!(parse_top(Some(" 40 ")), 40);
+        assert_eq!(parse_top(Some("9999")), 500);
+    }
 }
