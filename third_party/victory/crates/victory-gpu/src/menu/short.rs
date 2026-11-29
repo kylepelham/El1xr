@@ -177,6 +177,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_IDLE_EVICT_MB", "Idle texture eviction acts only under this much free commit, in MB."),
     ("VICTORY_IDLE_EVICT_S", "Lets go of slot-held textures unread this long when commit runs low."),
     ("VICTORY_IDLE_EVICT_WIDE", "Idle eviction also takes textures a table read only long ago."),
+    ("VICTORY_INDIRECT_WIDE", "Runs indirect compute dispatches over 65,535 groups in full."),
     ("VICTORY_INPLACE_FREE_HOOK", "Evicts standing in-place heaps before title VirtualFree to avoid err 87."),
     ("VICTORY_JOINED_APART", "Returns changed ranges as they are when already in order and apart."),
     ("VICTORY_KEEP_AHEAD", "Title-memory copies keep non-overlapping refreshed buffer ranges on the list."),
