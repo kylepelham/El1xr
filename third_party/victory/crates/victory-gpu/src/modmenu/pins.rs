@@ -72,7 +72,8 @@ pub fn active() -> bool {
 
 /// Whether `hash` builds an entity and so runs with a lent script thread ([`super::scriptctx`]).
 /// With the switch on (build known or not: [`super::scriptctx`] checks the code it relies on
-/// first), and never called without a thread to lend.
+/// first), and never called without a thread to lend. Not the weapon gives: three faulted the same
+/// with a lent thread as without (`write 0xfa`, parts 21g/h), so their argument shape is wrong.
 pub fn lends(hash: u64) -> bool {
     on() && vehicle::CREATE.iter().any(|c| c.0 == hash) || pedspawn::CREATE.iter().any(|c| c.0 == hash)
 }

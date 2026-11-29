@@ -539,6 +539,76 @@ pub const MODELS: &[&str] = &[
 pub const LOAD_TICKS: u32 = 60;
 pub const AHEAD: [f32; 3] = [4.0, 0.0, 0.5];
 pub const NEAR: f32 = 5.0;
+/// With the camera read (`VICTORY_TRAINER_CAMERA=1`), Spawn puts the vehicle this far from the
+/// player along where the camera looks, level: in view.
+pub const VIEW_AHEAD_M: f32 = 6.0;
+/// The game ticks after a create at which the new entity's position is logged again.
+pub const FOLLOW_TICKS: [u32; 5] = [1, 5, 30, 90, 300];
+static FOLLOW: Mutex<Option<([u64; 2], u32)>> = Mutex::new(None);
+
+/// `at` moved [`VIEW_AHEAD_M`] along `forward` made level (none, or straight up: [`AHEAD`]).
+pub fn in_view(at: [f32; 3], forward: Option<[f32; 3]>) -> [f32; 3] {
+    match forward {
+        Some([x, y, _]) if (x * x + y * y).sqrt() > 1e-3 => {
+            let n = (x * x + y * y).sqrt();
+            [at[0] + x / n * VIEW_AHEAD_M, at[1] + y / n * VIEW_AHEAD_M, at[2] + AHEAD[2]]
+        }
+        _ => [at[0] + AHEAD[0], at[1] + AHEAD[1], at[2] + AHEAD[2]],
+    }
+}
+
+fn camera_forward() -> Option<[f32; 3]> {
+    if !crate::camera::on() {
+        return None;
+    }
+    crate::camera::latest().and_then(|c| c.camera).map(|c| c.forward)
+}
+
+/// Logs the last created entity's position at [`FOLLOW_TICKS`] after its create.
+fn follow(call: &mut Native) {
+    let mut f = lock(&FOLLOW);
+    let Some((h, t)) = f.as_mut() else { return };
+    *t += 1;
+    if FOLLOW_TICKS.contains(t) {
+        let pos = coords(call, *h).map_or_else(|| "no position".into(), show);
+        tracing::info!("mod menu: vehicle follow: tick {t}: {:016x}{:016x} at {pos}", h[1], h[0]);
+    }
+    if *t >= FOLLOW_TICKS[FOLLOW_TICKS.len() - 1] {
+        *f = None;
+    }
+}
+
+/// The loaded archetype store entries grouped by their model's vtable: (vtable rva, count, first
+/// hash), most first; `model`'s vtable rva.
+pub fn store_kinds(read: Read, base: usize, model: u32) -> Option<(Vec<(usize, usize, u32)>, Option<usize>)> {
+    let hdr = le(read, base + STORE_RVA, 8)? as usize;
+    let count = (le(read, hdr + 0x14, 4)? as usize).min(MAX_REGISTRY * 8);
+    let offs = le(read, hdr + 0x18, 8)? as usize;
+    let b = le(read, base + STORE_BASE_RVA, 8)? as usize;
+    let raw = read(offs, count * 4)?;
+    let mut groups: Vec<(usize, usize, u32)> = Vec::new();
+    let mut mine = None;
+    for o in raw.chunks_exact(4) {
+        let o = u32::from_le_bytes(o.try_into().ok()?) as usize;
+        let Some(e) = (o != 0).then(|| read(b + o + 0x10, 0x14)).flatten() else { continue };
+        let m = u64::from_le_bytes(e[0..8].try_into().ok()?) as usize;
+        let hash = u32::from_le_bytes(e[0x10..0x14].try_into().ok()?);
+        if e[9] != 1 || m == 0 {
+            continue;
+        }
+        let Some(vt) = le(read, m, 8) else { continue };
+        let vt = (vt as usize).wrapping_sub(base);
+        if hash == model {
+            mine = Some(vt);
+        }
+        match groups.iter_mut().find(|g| g.0 == vt) {
+            Some(g) => g.1 += 1,
+            None => groups.push((vt, 1, hash)),
+        }
+    }
+    groups.sort_by(|a, b| b.1.cmp(&a.1));
+    Some((groups, mine))
+}
 
 /// A name or a hash in hex (`0x...`).
 pub fn model_hash(v: &str) -> Option<u32> {
@@ -645,6 +715,7 @@ fn try_create(
     if lo | hi == 0 {
         return Err("no entity".into());
     }
+    *lock(&FOLLOW) = Some(([lo, hi], 0));
     let Some(pos) = coords(call, [lo, hi]) else {
         return Err("no position".into());
     };
@@ -886,6 +957,7 @@ pub fn spawn_get() -> String {
 
 /// The game-thread step of the Spawn row; one atomic load while idle.
 pub fn spawn_tick(call: &mut Native) {
+    follow(call);
     if !SPAWNING.load(Relaxed) {
         return;
     }
@@ -916,7 +988,18 @@ pub fn spawn_tick(call: &mut Native) {
     if !ready && s.wait < LOAD_TICKS {
         return;
     }
-    let line = match player(call).and_then(|p| coords(call, p)).map(ahead) {
+    if let Some(base) = super::image_base()
+        && let Some((kinds, mine)) = store_kinds(&live_read, base, pick)
+    {
+        let top: Vec<String> =
+            kinds.iter().take(8).map(|(v, n, h)| format!("{v:#x}x{n}({h:#010x})")).collect();
+        tracing::info!(
+            "mod menu: vehicle spawn: model {pick:#010x} vtable {mine:#x?}; loaded store by vtable: {}",
+            top.join(" ")
+        );
+    }
+    let fwd = camera_forward();
+    let line = match player(call).and_then(|p| coords(call, p)).map(|p| in_view(p, fwd)) {
         Some(at) => match try_create(call, f.create, f.slots, pick, at) {
             Ok((h, pos)) => {
                 *lock(&SPAWNED) = Some((pick, h));
@@ -943,6 +1026,14 @@ pub fn spawn_tick(call: &mut Native) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn in_view_goes_level_along_the_camera() {
+        let at = in_view([10.0, 20.0, 1.0], Some([0.0, 3.0, -4.0]));
+        assert_eq!(at, [10.0, 20.0 + VIEW_AHEAD_M, 1.0 + AHEAD[2]]);
+        assert_eq!(in_view([1.0, 1.0, 1.0], None), [5.0, 1.0, 1.5]);
+        assert_eq!(in_view([1.0, 1.0, 1.0], Some([0.0, 0.0, 1.0])), [5.0, 1.0, 1.5]);
+    }
     use crate::modmenu::model::{NATIVE_GET_ENTITY_COORDS, NATIVE_PLAYER_PED_ID};
     use crate::modmenu::teleport::unpack;
 
