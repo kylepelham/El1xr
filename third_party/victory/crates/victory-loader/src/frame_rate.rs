@@ -44,6 +44,10 @@
 //! itself is left as it is. Each site's bytes, from the load to the store of the frame time, are
 //! compared before anything is written; a site whose bytes differ is left
 //! alone and said so (another build of the title).
+//!
+//! The trainer's frame-rate cap (`VICTORY_TRAINER_FPS_CAP`, `victory-gpu`'s
+//! `modmenu::fps`) patches the same sites at the title's own 30 and
+//! [`change`]s them on from the rate there ([`loads`]) at each pick.
 
 /// `VICTORY_LOAD_FPS=<rate>`: the title's rate while it loads, 1 to 999;
 /// `None` unset or malformed.
@@ -211,6 +215,23 @@ pub unsafe fn apply(base: usize, size: usize, rate: u32, sites: &[Site]) -> Vec<
             done
         })
         .collect()
+}
+
+/// How many sites of `sites` in the image of `size` bytes at `base` load
+/// `rate` now (as [`apply`] or [`change`] left them).
+///
+/// # Safety
+/// The image at `base` is the title's, `size` bytes, mapped.
+pub unsafe fn loads(base: usize, size: usize, rate: u32, sites: &[Site]) -> usize {
+    sites
+        .iter()
+        .filter(|site| {
+            let code = replacement(site.kind, rate);
+            site.at.checked_add(code.len()).is_some_and(|end| end <= size)
+                // SAFETY: inside the mapped image (checked first).
+                && unsafe { std::slice::from_raw_parts((base + site.at) as *const u8, code.len()) } == code.as_slice()
+        })
+        .count()
 }
 
 /// The rate a frame rate stands for in the title's code (0: its "no
@@ -405,7 +426,14 @@ mod tests {
             let done = apply(place as usize, 0x10000, 5, &mine);
             assert_eq!(done, [Patched::Done, Patched::Done, Patched::Differs]);
             // The image is smaller than FRAME_US and MIN_STEP: only the sites.
+            assert_eq!(loads(place as usize, 0x10000, 5, &mine), 2);
             assert_eq!(change(place as usize, 0x10000, 5, 30, &mine), 2);
+            assert_eq!(loads(place as usize, 0x10000, 5, &mine), 0);
+            assert_eq!(loads(place as usize, 0x10000, 30, &mine), 2);
+            // The trainer's cap changes it on from the rate there, to no limit and back.
+            assert_eq!(change(place as usize, 0x10000, 30, 1000, &mine), 2);
+            assert_eq!(loads(place as usize, 0x10000, 1000, &mine), 2);
+            assert_eq!(change(place as usize, 0x10000, 1000, 30, &mine), 2);
             assert_eq!(std::slice::from_raw_parts(place.add(0x100), 6), &replacement(Kind::Load, 30)[..]);
             assert_eq!(std::slice::from_raw_parts(place.add(0x200), 7), &replacement(Kind::SimRate, 30)[..]);
             assert_eq!(std::slice::from_raw_parts(place.add(0x300), other.len()), &other[..]);

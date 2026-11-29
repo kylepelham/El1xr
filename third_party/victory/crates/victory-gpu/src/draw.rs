@@ -2210,6 +2210,10 @@ impl State {
             crate::drop_why::set("exposure reset skipped (VICTORY_EXPOSURE_RESET_SKIP, a hack)");
             return false;
         }
+        if crate::look::drops(p.stages.iter().map(|s| s.shader.hash.as_str())) {
+            crate::drop_why::set("an effect the trainer took out (VICTORY_NO_LENS_FLARE, _DOF, _VIGNETTE)");
+            return false;
+        }
         // `VICTORY_SKIN_FILL=1`: skin's probe inputs before its first draw of a frame.
         if crate::skin_fill::on() {
             self.skin_fill(list, p);

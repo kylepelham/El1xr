@@ -235,6 +235,30 @@ spot_fns!(1: spot_1 saved_1, 2: spot_2 saved_2, 3: spot_3 saved_3);
 
 const TP: &[&str] = &["MOD_TP_NATIVE"];
 
+/// The frame-rate cap row shows with `VICTORY_TRAINER_FPS_CAP=1`.
+fn fps_cap_shown(_: &dyn MenuModel) -> bool {
+    crate::modmenu::fps::enabled()
+}
+
+/// The cap as a player reads it: `30 fps`, `Unlocked`.
+fn fps_cap_value(model: &dyn MenuModel) -> String {
+    match model.get(crate::modmenu::fps::ROW).as_deref().map(str::trim) {
+        Some("unlocked") => "Unlocked".into(),
+        Some(v) if crate::modmenu::fps::parse(v).is_some() => format!("{v} fps"),
+        _ => "-".into(),
+    }
+}
+
+/// The next cap up or down, stopping at the ends.
+fn fps_cap_next(model: &dyn MenuModel, dir: i32) -> Option<(String, String)> {
+    let list = crate::modmenu::fps::CHOICES;
+    let now = model.get(crate::modmenu::fps::ROW).unwrap_or_default();
+    let at = list.iter().position(|c| *c == now.trim()).unwrap_or(0) as i32;
+    let next = *list.get(usize::try_from(at + dir).ok()?)?;
+    let shown = if next == "unlocked" { "unlocked".to_string() } else { format!("{next} fps") };
+    Some((next.to_string(), format!("Frame-rate cap: {shown}")))
+}
+
 /// Every row, in order per tab. Rows whose trainer rows are not set up stay hidden.
 pub const ENTRIES: &[Entry] = &[
     Entry {
@@ -341,6 +365,53 @@ pub const ENTRIES: &[Entry] = &[
         },
         &["MOD_WEATHER"],
     ),
+    Entry {
+        when: Some(fps_cap_shown),
+        help: Some("The game's frame rate. Game time keeps real time at every cap."),
+        ..entry(
+            WORLD,
+            "Frame-rate cap",
+            fps_cap_value,
+            Do::Step {
+                set: crate::modmenu::fps::ROW,
+                next: fps_cap_next,
+            },
+            &[],
+        )
+    },
+    Entry {
+        when: Some(|_| crate::look::enabled(crate::look::Effect::Flare)),
+        help: Some("Glare streaks and ghosts around bright lights."),
+        ..entry(
+            WORLD,
+            "Lens flare",
+            |m| on_off(m, crate::look::Effect::Flare.row()),
+            Do::Toggle(crate::look::Effect::Flare.row()),
+            &[],
+        )
+    },
+    Entry {
+        when: Some(|_| crate::look::enabled(crate::look::Effect::Dof)),
+        help: Some("Focus blur in cutscenes and when aiming."),
+        ..entry(
+            WORLD,
+            "Depth of field",
+            |m| on_off(m, crate::look::Effect::Dof.row()),
+            Do::Toggle(crate::look::Effect::Dof.row()),
+            &[],
+        )
+    },
+    Entry {
+        when: Some(|_| crate::look::enabled(crate::look::Effect::Vignette)),
+        help: Some("The darkened edges of the picture."),
+        ..entry(
+            WORLD,
+            "Vignette",
+            |m| on_off(m, crate::look::Effect::Vignette.row()),
+            Do::Toggle(crate::look::Effect::Vignette.row()),
+            &[],
+        )
+    },
     entry(TELEPORT, "Position", position_value, Do::Show, &[]),
     entry(
         TELEPORT,

@@ -279,6 +279,26 @@ pub const COPY: &[(&str, &str, &str)] = &[
         "Moves the player to spot 3.",
     ),
     (
+        "MOD_LENS_FLARE",
+        "Lens flare",
+        "The glare streaks and ghosts around bright lights. Off takes them out.",
+    ),
+    (
+        "MOD_DOF",
+        "Depth of field",
+        "The focus blur in cutscenes and when aiming. Off takes it out.",
+    ),
+    (
+        "MOD_VIGNETTE",
+        "Vignette",
+        "The darkened edges of the picture. Off takes them out.",
+    ),
+    (
+        "MOD_FPS_CAP",
+        "Frame-rate cap",
+        "The game's frame rate, changed while you play. Game time keeps real time.",
+    ),
+    (
         "MOD_WORKING",
         "Working options",
         "How many options a game run has confirmed.",
@@ -580,7 +600,8 @@ mod tests {
     fn finders_group_under_set_up_and_nothing_else_moves() {
         let _lock = super::super::model::registry_lock();
         let mut m = model();
-        assert_eq!(m.infos().len(), OPTIONS.len());
+        let shown = OPTIONS.iter().filter(|o| crate::modmenu::model::shown(o)).count();
+        assert_eq!(m.infos().len(), shown);
         assert!(
             m.infos().iter().all(|i| i.group != SET_UP),
             "off: the trainer's own tabs"

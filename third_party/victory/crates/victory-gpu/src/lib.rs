@@ -297,6 +297,7 @@ mod shadow_idle;
 #[cfg(windows)]
 mod face_watch;
 mod exposure_reset_skip;
+pub mod look;
 #[cfg(windows)]
 mod exposure_watch;
 #[cfg(windows)]

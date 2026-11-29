@@ -236,6 +236,7 @@ pub fn run(
             SITES.len()
         );
         if patched > 0 {
+            crate::fps_cap::hand_over(base, size);
             std::thread::spawn(move || {
                 while !victory_core::LOADING_OVER.load(std::sync::atomic::Ordering::Relaxed) {
                     std::thread::sleep(std::time::Duration::from_millis(250));
@@ -243,8 +244,11 @@ pub fn run(
                 // SAFETY: the title's image, mapped for the run.
                 let changed = unsafe { change(base, size, load, PLAYING_RATE, &SITES) };
                 println!("frame rate: loading over, the title's rate {PLAYING_RATE} from now ({changed} sites)");
+                victory_gpu::modmenu::fps::ready();
             });
         }
+    } else if execute {
+        crate::fps_cap::patch(image.base(), image.info().size_of_image as usize);
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");

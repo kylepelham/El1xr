@@ -34,6 +34,8 @@
 //! `VICTORY_TRAINER_SCRIPT` ([`script`]) drives the rows without keys, at times from world entry,
 //! and logs `trainer script:` and `trainer state:` lines; it turns the trainer on by itself.
 //!
+//! Frame-rate cap ([`fps`], `VICTORY_TRAINER_FPS_CAP=1`) changes the title's frame rate live.
+//!
 //! Save this spot ([`spot`]) appends the player's position and heading and the renderer's camera
 //! to `%LOCALAPPDATA%\victory\spots.txt`; the script's `spot=` goes back to one.
 
@@ -41,6 +43,7 @@ pub mod candidates;
 pub mod census;
 pub mod clock;
 pub mod finder;
+pub mod fps;
 pub mod found;
 pub mod god;
 pub mod guard;
