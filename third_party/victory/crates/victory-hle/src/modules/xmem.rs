@@ -37,6 +37,7 @@ mod alias_later;
 mod lock_runs;
 pub use alias_later::map_aliases_later;
 mod probe;
+mod refused;
 mod section_mb;
 mod side_by_side;
 mod tell_joined;
@@ -166,6 +167,9 @@ pub extern "system" fn XMemVirtualAlloc(
             constrained.into(),
         )
     };
+    if constrained && at.is_null() {
+        refused::said(size, kind, flags, lowest, highest);
+    }
     if base.is_null() && !at.is_null() {
         victory_gpu::title_memory_reserved(at as usize, size, asked_protect);
     }

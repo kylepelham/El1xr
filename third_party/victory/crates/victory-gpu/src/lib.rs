@@ -436,6 +436,7 @@ mod wc_skip;
 mod default_back;
 #[cfg(windows)]
 mod machine_load;
+mod stall_test;
 
 #[cfg(windows)]
 pub fn place_process() {
