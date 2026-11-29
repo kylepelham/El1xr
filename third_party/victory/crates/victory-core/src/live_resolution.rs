@@ -45,7 +45,7 @@ pub const ROWS: [&str; 3] = [
 /// path has run with (its targets fit the title's memory at 4K).
 pub const START_QUALITY: &str = "quality";
 
-/// The switch that enlarges the title's graphics heap (`victory_loader::title_heap`).
+/// The switch that enlarges the title's render target heap, arena 2 (`victory_loader::title_heap`).
 pub const HEAP_SWITCH: &str = "VICTORY_TITLE_HEAP_EXTRA_MB";
 
 /// The heap extra from which the title starts at its whole output (scale 1.0)
