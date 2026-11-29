@@ -21,7 +21,11 @@ pub const VAR: &str = "VICTORY_TRAINER_RAW";
 pub enum Arg {
     Player,
     Last,
+    /// The first slot the last call returned (a hash), one slot.
+    Last1,
     Ahead,
+    /// Twice as far as `ahead`, so two spawns do not overlap.
+    Far,
     Int(u64),
     Float(f32),
 }
@@ -47,8 +51,10 @@ pub fn parse(v: &str) -> Result<Spec, String> {
         args.push(match t {
             "player" => Arg::Player,
             "last" => Arg::Last,
+            "last1" => Arg::Last1,
             "ahead" => Arg::Ahead,
-            _ if t.ends_with('f') => Arg::Float(
+            "far" => Arg::Far,
+            _ if t.ends_with('f') && !t.starts_with("0x") => Arg::Float(
                 t[..t.len() - 1]
                     .parse()
                     .map_err(|_| format!("{t}: not a float"))?,
@@ -107,13 +113,16 @@ pub fn slots(
     player: Option<[u64; 2]>,
     last: [u64; 2],
     ahead: Option<[f32; 3]>,
+    far: Option<[f32; 3]>,
 ) -> Option<Vec<u64>> {
     let mut out = Vec::new();
     for a in &spec.args {
         match a {
             Arg::Player => out.extend(player?),
             Arg::Last => out.extend(last),
+            Arg::Last1 => out.push(last[0]),
             Arg::Ahead => out.extend(pack(ahead?)),
+            Arg::Far => out.extend(pack(far?)),
             Arg::Int(n) => out.push(*n),
             Arg::Float(f) => out.push(u64::from(f.to_bits())),
         }
@@ -134,10 +143,10 @@ pub fn tick(call: &mut Native) {
         return;
     };
     let me = player(call);
-    let ahead = me
-        .and_then(|p| coords(call, p))
-        .map(|p| vehicle::in_view(p, vehicle::camera_forward()));
-    let line = match slots(&spec, me, *lock(&LAST), ahead) {
+    let at = me.and_then(|p| coords(call, p));
+    let ahead = at.map(|p| vehicle::in_view(p, vehicle::camera_forward()));
+    let far = at.zip(ahead).map(|(p, a)| [2.0 * a[0] - p[0], 2.0 * a[1] - p[1], a[2]]);
+    let line = match slots(&spec, me, *lock(&LAST), ahead, far) {
         None => format!(
             "call {:#018x}: an argument has no value now (no player?)",
             spec.hash
@@ -249,16 +258,17 @@ mod tests {
         let s = parse("!a301e31ade02065d:player,250,0x1fe1a8d2,0,1").unwrap();
         assert!(s.lend);
         assert_eq!(s.hash, 0xa301_e31a_de02_065d);
-        let a = slots(&s, Some([7, 8]), [0; 2], None).unwrap();
+        let a = slots(&s, Some([7, 8]), [0; 2], None, None).unwrap();
         assert_eq!(a, vec![7, 8, 250, 0x1fe1_a8d2, 0, 1]);
-        assert_eq!(slots(&s, None, [0; 2], None), None);
+        assert_eq!(slots(&s, None, [0; 2], None, None), None);
         let s = parse("c22a05a7045f73af:0x10,ahead,1.5f,-1").unwrap();
         assert!(!s.lend);
-        let a = slots(&s, None, [0; 2], Some([1.0, 2.0, 3.0])).unwrap();
+        let a = slots(&s, None, [9, 5], Some([1.0, 2.0, 3.0]), None).unwrap();
         assert_eq!(a[0], 0x10);
         assert_eq!(&a[1..3], &pack([1.0, 2.0, 3.0]));
         assert_eq!(a[3], u64::from(1.5f32.to_bits()));
         assert_eq!(a[4], u64::MAX);
+        assert_eq!(parse("1:0xc703db5f").unwrap().args, vec![Arg::Int(0xc703_db5f)]);
         assert!(parse("zz:1").is_err());
         assert!(parse("12:what").is_err());
     }
