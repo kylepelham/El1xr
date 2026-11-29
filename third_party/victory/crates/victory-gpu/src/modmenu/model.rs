@@ -373,6 +373,48 @@ pub const OPTIONS: &[Opt] = &[
     },
     Opt {
         info: info(
+            "MOD_LENS_FLARE",
+            "World",
+            "Lens flare (unverified)",
+            "The title's glare streaks and ghosts around bright lights: on, or taken out (off).",
+            Kind::Choice(crate::look::CHOICES),
+        ),
+        effect: Effect::Own {
+            get: crate::look::rows::flare_get,
+            set: crate::look::rows::flare_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_DOF",
+            "World",
+            "Depth of field (unverified)",
+            "The title's focus blur in cutscenes and when aiming: on, or taken out (off).",
+            Kind::Choice(crate::look::CHOICES),
+        ),
+        effect: Effect::Own {
+            get: crate::look::rows::dof_get,
+            set: crate::look::rows::dof_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_VIGNETTE",
+            "World",
+            "Vignette (unverified)",
+            "The title's darkened picture edges: on, or taken out (off).",
+            Kind::Choice(crate::look::CHOICES),
+        ),
+        effect: Effect::Own {
+            get: crate::look::rows::vignette_get,
+            set: crate::look::rows::vignette_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
             "MOD_PLAYER_COORDS",
             "Player",
             "Position",
@@ -986,6 +1028,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("MOD_CLOCK_FREEZE", "Stops the clock at the time it reads, so the sun stands still."),
     ("MOD_CLOCK_HOLD", "Sets the clock to this hour on every game tick; off lets it run."),
     ("MOD_CLOCK_SET_HOUR", "Sets the clock to this hour once; scripts may set their own again."),
+    ("MOD_DOF", "Takes the focus blur out of cutscenes and aiming; on puts it back."),
     ("MOD_FIND_ALL", "Runs every finder in turn and saves what they found for next launch."),
     ("MOD_FIND_STATS", "Finds the health, armour and wanted setters by reading values back."),
     ("MOD_FPS_CAP", "The game's frame rate, changed live; game time keeps real time."),
@@ -994,6 +1037,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("MOD_GOD_MODE", "Invincible flag (once found) and a health refill every 10 ticks."),
     ("MOD_HEADING", "Turns the player to this many degrees through the found setter."),
     ("MOD_HEADING_FIND", "Finds the heading setter and getter: a set of 400 reads back 40."),
+    ("MOD_LENS_FLARE", "Takes the glare streaks and ghosts of lights out; on puts them back."),
     ("MOD_SEAT", "Puts the player in the last spawned vehicle through the found seat native."),
     ("MOD_SEAT_FIND", "Finds the native that seats the player in a vehicle; may spawn one."),
     ("MOD_TITLE_FPS", "The title's frame rate read through its own native (30 in game)."),
@@ -1007,14 +1051,19 @@ pub const SHORT: &[(&str, &str)] = &[
     ("MOD_VEHICLE_MODEL", "Steps through the title's vehicle registry for Spawn vehicle."),
     ("MOD_VEHICLE_NAME", "Picks the model Spawn vehicle spawns by name or 0x hash."),
     ("MOD_VEHICLE_SPAWN", "Spawns the picked (else found) model 4 m ahead of the player."),
+    ("MOD_VIGNETTE", "Takes the darkened picture edges out; on puts them back."),
     ("MOD_WEAPON_FIND", "Finds the give-weapon native: a getter reads the pistol in hand."),
     ("MOD_WEAPON_GIVE", "Gives a weapon by name or 0x hash, or all of them."),
     ("MOD_WEATHER", "Sets the weather to a type the title has, through the found setter."),
     ("MOD_WEATHER_FIND", "Finds the weather setter by reading the weather back, then restores."),
 ];
 
-/// Whether a row shows: the frame-rate cap only with its switch ([`fps::enabled`]).
+/// Whether a row shows: the frame-rate cap and the picture rows only with their switches
+/// ([`fps::enabled`], [`crate::look::enabled`]).
 pub fn shown(o: &Opt) -> bool {
+    if let Some(&e) = crate::look::EFFECTS.iter().find(|e| e.row() == o.info.name) {
+        return crate::look::enabled(e);
+    }
     o.info.name != fps::ROW || fps::enabled()
 }
 

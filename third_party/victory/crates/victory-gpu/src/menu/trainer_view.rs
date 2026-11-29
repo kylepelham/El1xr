@@ -279,6 +279,21 @@ pub const COPY: &[(&str, &str, &str)] = &[
         "Moves the player to spot 3.",
     ),
     (
+        "MOD_LENS_FLARE",
+        "Lens flare",
+        "The glare streaks and ghosts around bright lights. Off takes them out.",
+    ),
+    (
+        "MOD_DOF",
+        "Depth of field",
+        "The focus blur in cutscenes and when aiming. Off takes it out.",
+    ),
+    (
+        "MOD_VIGNETTE",
+        "Vignette",
+        "The darkened edges of the picture. Off takes them out.",
+    ),
+    (
         "MOD_FPS_CAP",
         "Frame-rate cap",
         "The game's frame rate, changed while you play. Game time keeps real time.",

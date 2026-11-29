@@ -14,7 +14,11 @@ impl State {
         let Some(stage) = p.stages.first() else {
             return false;
         };
-        let Some(zero) = stage.shader.zeroed() else {
+        let Some(zero) = stage
+            .shader
+            .zeroed()
+            .or_else(|| crate::look::zeroes(&stage.shader.hash).then_some(Zero::Plain))
+        else {
             return false;
         };
         if zero == Zero::Inject && !crate::ambient::probes_blind() {

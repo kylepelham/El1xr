@@ -379,6 +379,39 @@ pub const ENTRIES: &[Entry] = &[
             &[],
         )
     },
+    Entry {
+        when: Some(|_| crate::look::enabled(crate::look::Effect::Flare)),
+        help: Some("Glare streaks and ghosts around bright lights."),
+        ..entry(
+            WORLD,
+            "Lens flare",
+            |m| on_off(m, crate::look::Effect::Flare.row()),
+            Do::Toggle(crate::look::Effect::Flare.row()),
+            &[],
+        )
+    },
+    Entry {
+        when: Some(|_| crate::look::enabled(crate::look::Effect::Dof)),
+        help: Some("Focus blur in cutscenes and when aiming."),
+        ..entry(
+            WORLD,
+            "Depth of field",
+            |m| on_off(m, crate::look::Effect::Dof.row()),
+            Do::Toggle(crate::look::Effect::Dof.row()),
+            &[],
+        )
+    },
+    Entry {
+        when: Some(|_| crate::look::enabled(crate::look::Effect::Vignette)),
+        help: Some("The darkened edges of the picture."),
+        ..entry(
+            WORLD,
+            "Vignette",
+            |m| on_off(m, crate::look::Effect::Vignette.row()),
+            Do::Toggle(crate::look::Effect::Vignette.row()),
+            &[],
+        )
+    },
     entry(TELEPORT, "Position", position_value, Do::Show, &[]),
     entry(
         TELEPORT,
