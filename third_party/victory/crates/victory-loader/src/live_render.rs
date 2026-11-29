@@ -191,10 +191,13 @@ pub fn allocation(output: (u32, u32), ffx_scale: Option<f32>) -> (u32, u32) {
     title_render_size(output, ffx_scale.unwrap_or(1.0))
 }
 
-/// `VICTORY_TITLE_HEAP_EXTRA_MB` >= 1024.
+/// `VICTORY_TITLE_HEAP_EXTRA_MB` >= 1024 and `VICTORY_TITLE_TARGET_POOL_MB`
+/// >= 1344.
 pub fn heap_full() -> bool {
-    victory_core::live_resolution::full_allocation(
-        std::env::var(victory_core::live_resolution::HEAP_SWITCH).ok().as_deref(),
+    use victory_core::live_resolution::{HEAP_SWITCH, POOL_SWITCH, full_allocation};
+    full_allocation(
+        std::env::var(HEAP_SWITCH).ok().as_deref(),
+        std::env::var(POOL_SWITCH).ok().as_deref(),
     )
 }
 
@@ -241,6 +244,13 @@ pub unsafe fn keep_native_upscale(base: usize, size: usize, dispatch_ours: bool)
 /// the title's loads read it for the life of the process.
 #[cfg(windows)]
 fn near_page(base: usize, size: usize) -> Option<usize> {
+    near_alloc(base, size, 4096)
+}
+
+/// `bytes` of zeroed, writable memory within `rel32` reach of the image
+/// (`[base, base + size)`), never freed.
+#[cfg(windows)]
+pub(crate) fn near_alloc(base: usize, size: usize, bytes: usize) -> Option<usize> {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
     };
@@ -254,7 +264,7 @@ fn near_page(base: usize, size: usize) -> Option<usize> {
             let Some(hint) = hint else { continue };
             // SAFETY: a fresh allocation at a free address, or null.
             let p = unsafe {
-                VirtualAlloc(hint as *const _, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+                VirtualAlloc(hint as *const _, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
             };
             if !p.is_null() {
                 return Some(p as usize);

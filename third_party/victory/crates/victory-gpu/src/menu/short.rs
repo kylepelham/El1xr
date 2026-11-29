@@ -297,6 +297,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_TITLE_BOOST", "Keeps the priority boost on when the title asks to turn it off."),
     ("VICTORY_TITLE_HEAP_EXTRA_MB", "A larger title render target heap: room for DLAA at the whole 4K output."),
     ("VICTORY_TITLE_PATH", "Logs which title thread ends each frame and our time on it."),
+    ("VICTORY_TITLE_TARGET_POOL_MB", "A larger pool for the title's render targets: native 4K needs 1536."),
     ("VICTORY_TITLE_WAITS", "Logs title-thread write faults and which die title and our threads ran."),
     ("VICTORY_TRIM_IDLE_RINGS", "Trims idle upload, staging, scratch, and spare rings every 5 seconds."),
     ("VICTORY_TYPELESS_VIEW_DESC", "Fixes typeless RTV/DSV dimensions and Format=0 views on typeless copies."),

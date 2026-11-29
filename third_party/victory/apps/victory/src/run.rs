@@ -189,6 +189,7 @@ pub fn run(
         // SAFETY: as above.
         unsafe {
             victory_loader::title_heap::apply(image.base(), size);
+            victory_loader::target_pool::apply(image.base(), size);
             victory_loader::live_render::keep_native_upscale(
                 image.base(),
                 size,
