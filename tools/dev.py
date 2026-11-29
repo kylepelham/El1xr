@@ -152,6 +152,8 @@ def builds_free() -> bool:
 
 def gpud_owns_card() -> dict | None:
     """gpud's status while it runs (planning/workflow_v2.md): it is then the only thing that starts the game."""
+    if os.environ.get("ANYXBOXX_GPUD_CHECK") == "0":
+        return None
     st = dev_serve.server_alive(SERVE_DIR)
     return st if st is not None and st.get("daemon") == "gpud" and st.get("pid") != os.getpid() else None
 
