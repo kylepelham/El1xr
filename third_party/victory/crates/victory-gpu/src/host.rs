@@ -8899,7 +8899,7 @@ impl Host {
             let snap = crate::snap::record(&self.device, list, texture, frame);
             let report = crate::report::record(&self.device, list, texture, frame);
             #[cfg(feature = "diagnostics")]
-            let capture = crate::capture::wanted(frame)
+            let capture = (over.is_none() && crate::capture::wanted(frame))
                 .then(|| crate::capture::read_back(&self.device, list, texture))
                 .flatten();
             #[cfg(feature = "diagnostics")]
@@ -8925,6 +8925,14 @@ impl Host {
                     D3D12_RESOURCE_STATES(before as i32),
                 )
             });
+            // With a second plane: the frame as shown, both planes.
+            #[cfg(feature = "diagnostics")]
+            let capture = match capture {
+                None if over.is_some() && crate::capture::wanted(frame) => {
+                    crate::capture::read_back_shown(&self.device, list, if composed { &back } else { texture }, composed)
+                }
+                kept => kept,
+            };
             list.ResourceBarrier(&[
                 transition(texture, read, state),
                 transition(
@@ -9207,6 +9215,7 @@ impl Host {
                 .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared)
                 .ok()?;
         }
+        (own.Budget, own.CurrentUsage) = crate::vram_cap::seen(&self.device, own.Budget, own.CurrentUsage);
         // The card's budget moved by 256 MB or more since the last look:
         // said at once, with what was in use at the last look, so the log
         // has the moment. (It fell from 11,242 MB to some 10,300 MB with
@@ -9253,6 +9262,7 @@ impl Host {
                 .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared)
                 .ok()?;
         }
+        (own.Budget, own.CurrentUsage) = crate::vram_cap::seen(&self.device, own.Budget, own.CurrentUsage);
         let all = |m: &DXGI_QUERY_VIDEO_MEMORY_INFO| {
             [
                 m.Budget,

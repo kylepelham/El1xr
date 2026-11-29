@@ -174,6 +174,8 @@ impl State {
                         size: [of.Width as u32, of.Height],
                         slices: 1,
                         depth_size: [of.Width as u32, of.Height],
+                        exposure: None,
+                        lux: None,
                     },
                     multiple,
                 );
@@ -214,6 +216,8 @@ impl State {
                         size: [of.Width as u32, of.Height],
                         slices: 1,
                         depth_size: [of.Width as u32, of.Height],
+                        exposure: None,
+                        lux: None,
                     },
                 );
             if ran {
@@ -249,6 +253,8 @@ impl State {
                 size: [of.Width as u32, of.Height],
                 slices: u32::from(of.DepthOrArraySize),
                 depth_size: [seen.Width as u32, seen.Height],
+                exposure: None,
+                lux: None,
             },
         );
         if ran {

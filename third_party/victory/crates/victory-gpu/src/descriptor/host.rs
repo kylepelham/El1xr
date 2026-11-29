@@ -27,6 +27,7 @@ mod keep_shown;
 mod levels_wait;
 mod list_views;
 mod next_start_fix;
+mod null_neutral;
 pub(crate) mod mirror_known;
 /// (feedcard, #88) `VICTORY_HEAP_SLOT_SAME`: heap-buffers pass slots found as they were.
 pub(crate) mod slot_same;
@@ -6182,13 +6183,13 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         // Textures: a null view of the title's dimension (1D, arrays, 3D,
         // cubes), not always 2D.
         View::Shader(r, Some(desc)) => {
-            if *r != 0 && magenta_for(desc, at) {
+            if *r != 0 && (magenta_for(desc, at) || null_neutral::stand_in(desc, at)) {
                 return;
             }
             return null_like(desc, at);
         }
         View::Placed(false, _, desc) => {
-            if magenta_for(desc, at) {
+            if magenta_for(desc, at) || (!view_ages::title_null(view) && null_neutral::stand_in(desc, at)) {
                 return;
             }
             return null_like(desc[..10].try_into().unwrap_or(&[0; 10]), at);
