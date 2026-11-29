@@ -2245,7 +2245,7 @@ pub(crate) fn targets_room_kept() -> u64 {
     let targets = HOST_TEXTURES[1]
         .load(Relaxed)
         .saturating_sub(KINDS[1].load(Relaxed));
-    most.saturating_sub(targets)
+    crate::targets_settle::kept(most, targets) // VICTORY_CARD_ROOM_FOR_TARGETS_SETTLE_MS
 }
 
 /// [`room`] as it was at most a tenth of a second ago, for a question
