@@ -196,6 +196,7 @@ fn make(taking: rest::Rest) -> windows::core::Result<Clamp> {
 fn make_for(device: &ID3D12Device, taking: rest::Rest) -> windows::core::Result<Clamp> {
     let source = budget::clamp_source(SOURCE, budget::log2());
     let source = wide::clamp_source(&source, wide::on());
+    let source = mesh_one::clamp_source(&source, mesh_one::on());
     make_from(device, &rest::clamp_source(&source, taking), s!("clamp"))
 }
 
@@ -461,7 +462,8 @@ fn sanitizer() -> Option<&'static Clamp> {
     static S: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
     S.get_or_init(|| {
         let device = &host()?.device;
-        make_from(device, SANITIZE, s!("sanitize"))
+        let source = mesh_one::sanitize_source(SANITIZE, mesh_one::on());
+        make_from(device, &source, s!("sanitize"))
             .map_err(|e| tracing::warn!(error = %e, "no argument sanitizer"))
             .ok()
     })
@@ -636,6 +638,8 @@ pub(crate) fn split_ahead() -> bool {
 pub(crate) mod split_ahead;
 
 pub(crate) mod wide;
+
+pub(crate) mod mesh_one;
 
 /// (El1xr) `VICTORY_SPLIT_RAW=1` (off by default): a dispatch that would be split into parts
 /// ([`bound_split`]) runs in one piece from the title's own record, as the other indirect
@@ -1005,6 +1009,9 @@ void main() {
 
     #[path = "../wide_tests.rs"]
     mod wide_tests;
+
+    #[path = "../mesh_one_tests.rs"]
+    mod mesh_one_tests;
 
     #[path = "../card_budget_tests.rs"]
     mod card_budget_tests;
