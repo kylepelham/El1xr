@@ -13,6 +13,9 @@ use super::player::{self, ACCENT, Item, LABEL, ROW_SEL, RULE, SECONDARY};
 use super::state::Menu;
 use crate::pixels::Bitmap;
 
+/// Beside the label of a row that applies at the next start.
+pub(super) const RESTART_NEEDED: &str = "restart needed";
+
 /// Where a row's label and sentence start, from the row's left edge (1080-line pixels).
 pub(super) const INSET: f32 = 20.0;
 /// The gap kept between a row's text and its value control.
@@ -142,6 +145,11 @@ impl Painter {
             let (lh, bh) = (t.measure(P_LABEL, "Ag").1, t.measure(P_BODY, "Ag").1);
             let top = r.y + (r.h - lh - px(4.0) - bh) / 2;
             t.draw(&mut bm, P_LABEL, item.label(), x, top, LABEL);
+            if player::waits(model, item) {
+                let lx = x + t.measure(P_LABEL, item.label()).0 + px(12.0);
+                let ly = top + t.ascent[P_LABEL] - t.ascent[P_BODY];
+                t.draw(&mut bm, P_BODY, RESTART_NEEDED, lx, ly, SECONDARY);
+            }
             t.draw(
                 &mut bm,
                 P_BODY,

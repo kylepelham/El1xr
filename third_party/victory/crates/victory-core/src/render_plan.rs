@@ -224,7 +224,10 @@ pub fn plan(
     // the mode; the mode's size is written live inside those targets.
     let live = get(crate::live_resolution::SWITCH).as_deref().map(str::trim) == Some("1");
     // `VICTORY_TITLE_HEAP_EXTRA_MB` >= 1024: the targets fit at the whole output.
-    let full = crate::live_resolution::full_allocation(get(crate::live_resolution::HEAP_SWITCH).as_deref());
+    let full = crate::live_resolution::full_allocation(
+        get(crate::live_resolution::HEAP_SWITCH).as_deref(),
+        get(crate::live_resolution::POOL_SWITCH).as_deref(),
+    );
     let upscale = upscale_of(&get);
     let alone = matches!(upscale.as_str(), "stretch" | "dlss")
         && get(UPSCALE_ALONE).as_deref().map(str::trim) == Some("1");
@@ -637,6 +640,7 @@ mod tests {
             env(&[
                 ("VICTORY_LIVE_RESOLUTION", "1"),
                 ("VICTORY_TITLE_HEAP_EXTRA_MB", "1024"),
+                ("VICTORY_TITLE_TARGET_POOL_MB", "1536"),
                 ("VICTORY_UPSCALE", "dlss"),
                 ("VICTORY_UPSCALE_QUALITY", "dlaa"),
             ]),

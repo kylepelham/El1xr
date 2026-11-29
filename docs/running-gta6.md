@@ -391,7 +391,9 @@ Hold each key for a moment: the game reads its input at 30 Hz, so a very short t
 
 ## Scripted runs and diagnostics
 
-These need the `diag` build.
+The F8 trainer can be scripted (teleport, time, weather, vehicle, state readback) with `VICTORY_TRAINER_SCRIPT` or `dev.py bench|capture --trainer`; see [Scripted trainer](trainer-script.md).
+
+The variables below need the `diag` build.
 
 | Variable | Effect |
 | --- | --- |

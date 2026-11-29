@@ -1012,6 +1012,14 @@ mod tests {
                             cut.push(format!("{w}x{h} player {item:?} +{}px: {s}", px - room));
                         }
                     }
+                    // The label with "restart needed" beside it, as a restart-only row shows it.
+                    if item != Item::Readout {
+                        let px = t.measure(P_LABEL, item.label()).0 + l.px(12.0)
+                            + t.measure(P_BODY, super::super::player_draw::RESTART_NEEDED).0;
+                        if px > room {
+                            cut.push(format!("{w}x{h} player {item:?} label + restart needed +{}px", px - room));
+                        }
+                    }
                     if r.h < t.measure(P_LABEL, "Ag").1 + t.measure(P_BODY, "Ag").1 + l.px(8.0) && item != Item::Readout {
                         cut.push(format!("{w}x{h} player {item:?} row too short"));
                     }
