@@ -6068,6 +6068,7 @@ pub(crate) fn make(
         &View::Constant(address, size) => {
             let shadow = crate::shadow::find(address, u64::from(size))?;
             let gpu = shadow.gpu(address);
+            crate::gpu_audit::note_cbv_make(gpu, crate::port_cbv::on());
             if crate::port_cbv::on() {
                 if constant_raw_view(&shadow.buffer, gpu, size, at) {
                     crate::port_cbv::twinned();
@@ -6257,6 +6258,7 @@ pub(crate) fn make(
             Some((Some(texture.clone()), None))
         }
         View::Sampler(words) => {
+            crate::gpu_audit::note_sampler_pc();
             // SAFETY: 13 words in the host's layout.
             let desc = unsafe {
                 std::ptr::from_ref(words)

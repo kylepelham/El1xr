@@ -457,6 +457,7 @@ fn cut(this: This, wait: ValueWait) {
     if crate::pixel_watch::on() {
         list.state.lock().unwrap_or_else(|e| e.into_inner()).pixel_watch_close(current);
     }
+    crate::query_real::before_close(current);
     current.close();
     static CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
@@ -770,6 +771,7 @@ extern "system" fn close(this: This) -> HRESULT {
         }
         crate::timeline::closed(std::ptr::from_ref(host) as usize);
         crate::watch::look_skip::closed(std::ptr::from_ref(host) as usize);
+        crate::query_real::before_close(host);
         host.close();
     }
     S_OK
@@ -901,6 +903,15 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     {
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
+        if crate::gpu_audit::on() {
+            crate::gpu_audit::note_rb_call();
+            for b in barriers {
+                let is_null = b.first.is_null();
+                let is_buf = !is_null && crate::resource::buffer_bytes(b.first).is_some();
+                let is_tex = !is_null && !is_buf && crate::resource::host_resource(b.first).is_some();
+                crate::gpu_audit::note_rb_entry(b.kind, b.flags, b.second as u32, is_null, is_buf, is_tex);
+            }
+        }
         #[cfg(feature = "diagnostics")]
         crate::trace_va::list_op("barrier", list as *const crate::host::HostList as usize, u64::from(count));
         let mut host: Vec<Barrier> = barriers
@@ -1786,9 +1797,36 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
     }
 }
 
-/// `BeginQuery`/`EndQuery(heap, type, index)`: queries are answered when
-/// resolved.
-extern "system" fn query_mark(_: This, _heap: This, _kind: u32, _index: u32) {}
+/// `BeginQuery(heap, type, index)`: queries are answered when resolved.
+extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
+    crate::gpu_audit::note_query_begin(kind);
+    #[cfg(windows)]
+    if crate::query_real::on()
+        && let Some(list) = host_list(this)
+    {
+        crate::query_real::begin(list, list_type(this), heap, kind, index);
+    }
+    #[cfg(not(windows))]
+    let _ = (this, heap, index);
+}
+
+/// `EndQuery(heap, type, index)`: queries are answered when resolved.
+extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
+    crate::gpu_audit::note_query_end(kind);
+    #[cfg(windows)]
+    if crate::query_real::on()
+        && let Some(list) = host_list(this)
+    {
+        crate::query_real::end(list, list_type(this), heap, kind, index);
+    }
+    #[cfg(not(windows))]
+    let _ = (this, heap, index);
+}
+
+/// `SetPredication(buffer, aligned_offset, op)` (slot 31 / 0xf8).
+extern "system" fn set_predication(_: This, buffer: This, _offset: u64, op: u32) {
+    crate::gpu_audit::note_predication(!buffer.is_null(), op);
+}
 
 /// `ResolveQueryData(heap, type, first, count, buffer, offset)`: writes
 /// each query's result into the buffer once the list has run. Timestamps
@@ -1799,9 +1837,9 @@ extern "system" fn query_mark(_: This, _heap: This, _kind: u32, _index: u32) {}
 /// not measured ones (time spans come out as the submission's length).
 extern "system" fn resolve_queries(
     this: This,
-    _heap: This,
+    heap: This,
     kind: u32,
-    _first: u32,
+    first: u32,
     count: u32,
     buffer: This,
     offset: u64,
@@ -1820,9 +1858,24 @@ extern "system" fn resolve_queries(
         PIPELINE_STATISTICS => (Written::Value(0), 88),
         _ => (Written::Value(0), 16),
     };
-    if offset + u64::from(count) * bytes > size {
+    let oob = offset + u64::from(count) * bytes > size;
+    crate::gpu_audit::note_query_resolve(kind, count, oob);
+    if oob {
         return;
     }
+    #[cfg(windows)]
+    if kind == OCCLUSION
+        && crate::query_real::on()
+        && let Some(list) = host_list(this)
+    {
+        // SAFETY: `offset + count * 8 <= size` checked above.
+        let dst = unsafe { data.add(offset as usize) };
+        if crate::query_real::resolve(list, list_type(this), heap, kind, first, count, dst) {
+            return;
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (heap, first);
     for i in 0..u64::from(count) {
         // Wider results are written as 8-byte pieces.
         for piece in 0..bytes / 8 {
@@ -2428,6 +2481,10 @@ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, refer
 /// first, so only their ordering matters: one barrier on every shader
 /// write (the title's buffer barriers order compute passes).
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    if count > 0 && crate::gpu_audit::on() {
+        // SAFETY: the title passes `count` barrier groups.
+        unsafe { crate::gpu_audit::note_barrier_groups(count, groups) };
+    }
     // Diagnostics: counted, and left out under `VICTORY_BARRIER_TEST=groups`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if count > 0 {
@@ -2521,6 +2578,7 @@ fn value_written(this: This, address: u64, value: u64) {
         if crate::pixel_watch::on() {
             list.state.lock().unwrap_or_else(|e| e.into_inner()).pixel_watch_close(current);
         }
+        crate::query_real::before_close(current);
         current.close();
         if let Some(done) = list.host.replace(fresh) {
             // The part so far keeps its waits; nothing stands before the
@@ -2612,10 +2670,11 @@ const METHODS: [(usize, *const ()); 52] = [
     (127, state::dispatch_mesh as *const ()),     // 0x3f8 mesh dispatch
 ];
 /// The rest of [`METHODS`], kept apart only to stay readable.
-const MORE_METHODS: [(usize, *const ()); 9] = [
-    (28, query_mark as *const ()),             // 0xe0 BeginQuery
-    (29, query_mark as *const ()),             // 0xe8 EndQuery
+const MORE_METHODS: [(usize, *const ()); 10] = [
+    (28, begin_query as *const ()),            // 0xe0 BeginQuery
+    (29, end_query as *const ()),              // 0xe8 EndQuery
     (30, resolve_queries as *const ()),        // 0xf0
+    (31, set_predication as *const ()),        // 0xf8 SetPredication
     (78, dispatch_x as *const ()),             // 0x270
     (98, state::dispatch_mesh_x as *const ()), // 0x310
     (99, driver_hint as *const ()),            // 0x318

@@ -319,6 +319,8 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
     let (at, size) = (target.ticket.at, target.ticket.end - target.ticket.at);
     // SAFETY: a live texture.
     let desc = unsafe { texture.GetDesc() };
+    let is_3d = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    crate::gpu_audit::note_texback_record(is_3d, layout.addressable() && modes_allowed().contains(&mode));
     if !layout.addressable() {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {

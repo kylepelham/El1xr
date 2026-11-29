@@ -25,6 +25,7 @@ use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
 
+mod audit;
 mod convolve;
 
 /// Whether mono convolutions are computed (`VICTORY_DSP_CONVOLVE=1`; off by
@@ -82,8 +83,11 @@ pub struct Status {
 
 pub struct Stream {
     dsp: *mut Dsp,
+    kind: u32,
+    options: u32,
     frames: u32,
     channels: u32,
+    ir_floats: u32,
     status: Box<Status>,
     /// Set for a stream whose convolution is computed.
     convolver: Option<convolve::Convolver>,
@@ -185,6 +189,7 @@ pub extern "system" fn XDspActivate(
     let (kind, options, frames, channels) = (desc.kind, desc.options, desc.frames, desc.channels);
     let ir_floats = desc.ir_floats;
     let convolver = convolver_for(desc, convolve_on());
+    audit::note_activate(kind, options, channels, frames, ir_floats, convolver.is_some());
     tracing::debug!(
         kind,
         options,
@@ -205,8 +210,11 @@ pub extern "system" fn XDspActivate(
     }
     let new = Box::new(Stream {
         dsp,
+        kind,
+        options,
         frames: desc.frames,
         channels: desc.channels,
+        ir_floats,
         status: Box::new(Status {
             submitted: 0,
             completed: 0,
@@ -248,12 +256,31 @@ pub extern "system" fn XDspSubmitCommand(
     // SAFETY: a stream from `XDspActivate`, the title's command.
     let (stream, command) = unsafe { (&mut *stream, &*command) };
     let samples = (stream.frames * stream.channels) as usize;
+    if audit::on() {
+        let nonzero = !command.input.is_null()
+            && unsafe { std::slice::from_raw_parts(command.input, samples) }
+                .iter()
+                .any(|&v| v != 0.0 && v.is_finite());
+        audit::note_submit(
+            stream.kind,
+            stream.options,
+            stream.channels,
+            stream.frames,
+            stream.ir_floats,
+            nonzero,
+            stream.convolver.is_some(),
+        );
+    }
     if !command.output.is_null() && !command.input.is_null() && let Some(convolver) = stream.convolver.as_mut() {
         // SAFETY: the title's input and output buffers each hold one block of the stream.
         let (input, output) = unsafe {
             (std::slice::from_raw_parts(command.input, samples), std::slice::from_raw_parts_mut(command.output, samples))
         };
+        let t0 = audit::on().then(std::time::Instant::now);
         convolver.process(input, output, command.gains[0] * gain());
+        if let Some(t0) = t0 {
+            audit::note_convolve_result(t0.elapsed().as_micros() as u64, output);
+        }
     } else if !command.output.is_null() {
         // SAFETY: the title's output buffer holds one block of the stream.
         unsafe { std::ptr::write_bytes(command.output, 0, samples) };

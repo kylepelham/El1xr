@@ -8352,6 +8352,8 @@ impl Meter {
         crate::port::log(frames);
         crate::port_cbv::log(frames);
         crate::tex_check::log(frames);
+        crate::gpu_audit::log(frames);
+        crate::query_real::log();
         crate::tex_early::log(frames);
         crate::shadow::exact_line(frames);
         crate::descriptor::sync_line(frames);

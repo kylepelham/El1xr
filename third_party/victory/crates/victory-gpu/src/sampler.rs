@@ -195,6 +195,7 @@ pub(crate) fn aniso_point_mip(device: &ID3D12Device) -> bool {
 /// and threshold, comparison, border color, then tuning words.
 /// `aniso_point_mip`: as [`aniso_point_mip`] says.
 pub(crate) fn console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER_DESC {
+    crate::gpu_audit::note_sampler_console(words);
     let f = |i: usize| f32::from_bits(words[i]);
     Fields {
         mag: words[1],
