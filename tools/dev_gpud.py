@@ -14,8 +14,10 @@ Order. Every request has a priority (PRIORITIES, default visual; the coordinator
 FIFO within it. The base session serves live requests in that order and ends when the first queued request is a
 session request. A group session takes only its own group's requests.
 
-Binaries. The game runs from a snapshot: `serve/bin/<label>-<hash>/target/release/victory.exe` (+ pdb) and
-`tools/lancer_victory.ps1` of the same build, so `dev.py build` in train or a worktree never meets a locked exe. A
+Binaries. The game runs from a snapshot: `serve/bin/<label>-<hash>/target/release/victory.exe` (+ pdb; the launcher
+runs it with CARGO_TARGET_DIR=<snapshot>/target and -SkipBuild), so `dev.py build` in train or a worktree never meets a
+locked exe. The build's own launcher runs in place (it needs its repo around it; a script is not locked by a run); a
+copy of it is kept in the snapshot for the record. A
 newer train build (its exe unchanged for STABLE_S) is taken at the next session boundary, or after `swap_idle_s` of an
 idle base session; status says when one is waiting.
 
@@ -642,7 +644,7 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
             cap = args.recycle_s + 300
         run = argparse.Namespace(**vars(args))
         run.save, run.seconds, run.monitor = key[1], int(cap), Monitor(server, group)
-        run.launcher = bin_dir / "tools" / "lancer_victory.ps1"
+        run.launcher = Path(key[0]) / "tools" / "lancer_victory.ps1"
         run.snap_every, run.diag, run.build, run.fast_boot, run.longrun = (
             dev_serve.SNAP_EVERY_NEVER, False, False, True, False)
         out(f"DEV gpud: launch {launches}: {kind} session, {bin_dir.name}, save {key[1]}, "

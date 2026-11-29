@@ -323,7 +323,8 @@ def test_gpud_serves_base_then_a_group_then_stops_holding_one_lock(tmp_path, mon
     assert base[0]["VICTORY_KEEP"] == "1" and "VICTORY_R" not in base[0]
     assert base[0]["VICTORY_SERVE_DIR"].endswith("inbox") and "RX+@20" in base[0]["VICTORY_PAD_SCRIPT"]
     assert group[0]["VICTORY_R"] == "1" and group[0]["VICTORY_KEEP"] == "1"
-    assert base[2].endswith("target") and "bin" in base[2] and base[3].endswith("lancer_victory.ps1")
+    assert base[2].endswith("target") and "bin" in base[2]
+    assert Path(base[3]).resolve() == (train / "tools" / "lancer_victory.ps1").resolve(), "the build's own launcher"
     live_id, sess_id = base[4], base[5]
     live = json.loads((root / "results" / f"{live_id}.json").read_text())
     sess = json.loads((root / "results" / f"{sess_id}.json").read_text())
