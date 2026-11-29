@@ -198,6 +198,17 @@ if ($useDiag) {
 # Always ask cargo unless -SkipBuild is passed: cargo does nothing when victory.exe is current, and rebuilds it after
 # a pull that changes third_party/victory (an old victory.exe would ignore the settings the new tree reads).
 Write-Host 'El1xr by Bone/Nevaa, running on VIctory (Marvisak and contributors).'
+# Windows resets the GPU after 2 s without a response (TDR); some of the title's GPU work (shader warm-up, the BVH
+# builder, long compute chains) can run longer on the first frames, which ends the run with DXGI_ERROR_DEVICE_HUNG
+# (0x887A0006). 10 s is what the maintainers run with.
+$tdrKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers'
+$tdr = (Get-ItemProperty -LiteralPath $tdrKey -Name TdrDelay -ErrorAction SilentlyContinue).TdrDelay
+if ($null -eq $tdr -or $tdr -lt 10) {
+    Write-Warning ("GPU timeout (TdrDelay) is $(if ($null -eq $tdr) { 'the Windows default of 2 s' } else { "$tdr s" }): " +
+        'a long GPU stall can end the game with DXGI_ERROR_DEVICE_HUNG (0x887A0006). To raise it to 10 s, run in an ' +
+        'administrator PowerShell, then reboot: ' +
+        "Set-ItemProperty '$tdrKey' TdrDelay 10 -Type DWord; Set-ItemProperty '$tdrKey' TdrDdiDelay 10 -Type DWord")
+}
 if ($SkipBuild) {
     if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
         throw "-SkipBuild requested but '$exe' does not exist (build it first with dev.py build or cargo build)."
@@ -403,6 +414,14 @@ if (-not $NoTunedSettings) {
         VICTORY_SCC_SIGNED_ADD           = '1'         # bug phase (#398): signed overflow SCC on s_add_i32/s_sub_i32/s_addk_i32 (tn1 #1421, 7 shaders)
         VICTORY_WAVE_PROVENANCE          = '1'         # bug phase (#398): track VGPR source-lane provenance in whole-wave symbolic simulation (tn1 #1885)
         VICTORY_WATER_VBUFFER_MISS       = '1'         # bug phase (#385 r2): run CS_RaytraceVBuffer clean miss after CS_RayPrePass_Water* (fixes water blotches & restores near-water sky reflections)
+        VICTORY_SAMPLE_MASK_X            = '1'         # bug phase (#404): honor OMSetSampleMaskX 2x2 quad dithering + PSO reset (565-850 calls/f; fixes foliage/LOD cross-fade)
+        VICTORY_COPY_DEST_KEEP           = '1'         # bug phase (#404): keep GPU copy destinations from late CPU uploads (33,942 blocked; fixes printed shirt / BC3 decals)
+        VICTORY_FILTER_3D                = '1'         # bug phase (#404): 8-tap trilinear 3D LUT in PS_CompositeNMB (sky colors 1.6k-3.7k -> 12.2k; fixes green/magenta banding)
+        VICTORY_AMBIENT_ALPHA            = '1'         # bug phase (#404): bound 32x16x64 transparent/particle frustum volume (eliminates indoor floating white particle specks)
+        VICTORY_CLAMP_NO_GLOBAL_UAV      = '1'         # batch 6 (#405): drop redundant global NULL UAV barrier after record_clamp_as (-1.2 to -2.6 ms gpu_busy, -9 ms cw_p99)
+        VICTORY_INDIRECT_WIDE            = '1'         # batch 7 (r15 #3, trustno1 #2045): indirect dispatches over 65,535 groups run in full (dark blocks at 1440p/4K on NVIDIA; dock pair clean, gpu_busy -2.8 ms)
+        VICTORY_BCPACK_BC7_FIX           = '1'         # batch 7 (#415, tn1 f9de61c5 / mandy b589e0fe): BCPack BC7 dictionary indices read in order (73% of BC7 blocks wrong upstream; dock pair clean)
+        VICTORY_PRESENT_SMOOTH_READY     = '2'         # no smoothing hold before the first world frame: boot ~4.6 s shorter (itspeed r3)
         VICTORY_MENU                     = '1'         # in-game settings menu: F9 (or View+Menu held 1 s); inert while closed
         VICTORY_MENU_PLAYER              = '1'         # F9 opens the player menu (Display/Performance/Game); the full menu is under Advanced
     }
