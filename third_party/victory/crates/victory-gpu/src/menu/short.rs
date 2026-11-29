@@ -92,6 +92,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_DOT2_ACC_NEG", "Fixes a dot product instruction negating its accumulator twice."),
     ("VICTORY_DROP_DXIL_AHEAD", "Drops translated-ahead shader DXIL from RAM; reloads from disk on miss."),
     ("VICTORY_DROP_REASONS", "Logs per frame why draws and dispatches were dropped."),
+    ("VICTORY_DSP_CONVOLVE", "Runs XDSP audio convolution (fixes silent phone calls and TVs)."),
     ("VICTORY_DSTORAGE_AUTO_SUBMIT", "title: DirectStorage reads start at the title's Submit, as on console."),
     ("VICTORY_DSTORAGE_FILE_REF", "A DirectStorage read keeps its file open until the read is done."),
     ("VICTORY_DSTORAGE_HOLD_BARRIER", "Auto-submits keep reads behind a held DirectStorage status in order."),
