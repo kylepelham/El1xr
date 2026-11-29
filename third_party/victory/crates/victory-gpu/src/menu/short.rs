@@ -251,6 +251,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_PORT_CBV_WRITTEN", "Small shader-written buffers are read in place for constants."),
     ("VICTORY_PRELUDE_AHEAD", "Resets a list's prelude when the list resets, off the submitting thread."),
     ("VICTORY_PRELUDE_OWN_COPY", "A list's own copy no longer drops the game-memory upload made before it."),
+    ("VICTORY_PRELUDE_SEND", "Records list preludes on the send thread while the next submission is prepared."),
     ("VICTORY_PREPARE_FENCED", "Frees staging buffers only after earlier submissions have finished."),
     ("VICTORY_PREPARE_PRUNE_SAFE", "Keeps uploaded textures bound and frees prepared ones later."),
     ("VICTORY_PRESENT_BESIDE", "Presents on a thread of their own so the next frame prepares meanwhile."),
