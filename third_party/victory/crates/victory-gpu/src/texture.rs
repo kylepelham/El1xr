@@ -29,6 +29,7 @@ pub(crate) mod blind_hash;
 pub(crate) mod card_mips;
 mod detile_fixed;
 mod gpu_detile;
+mod hash_backoff;
 mod hash_behind;
 mod inside_copy;
 mod mapped_holes;
@@ -53,6 +54,7 @@ mod staging_flight;
 pub(crate) mod stream_ahead;
 pub(crate) mod take_by_table;
 pub(crate) mod written_shared;
+pub(crate) mod zero_skip;
 
 macro_rules! once {
     ($($arg:tt)*) => {{
@@ -109,6 +111,9 @@ pub(crate) struct Staging {
     /// buffer of its own), given back with this.
     base: u64,
     piece: Option<crate::texpool::StagingPiece>,
+    /// Its own buffer was taken again and left unzeroed
+    /// (`VICTORY_STAGING_ZERO_SKIP`, [`zero_skip`]).
+    unzeroed: zero_skip::Mark,
     /// Detiled on the card (`VICTORY_GPU_DETILE=1`, [`gpu_detile`]): the
     /// buffer then holds the title's bytes as laid out, and the prelude
     /// detiles them into this one's buffer, which its copies read.
@@ -139,6 +144,8 @@ struct Last {
     /// Its look for an unseen write taken behind the submitting thread
     /// (`VICTORY_TEXTURE_HASH_BEHIND`, [`hash_behind`]).
     behind: hash_behind::Behind,
+    /// Its record of quiet looks (`VICTORY_TEXTURE_HASH_BACKOFF`, [`hash_backoff`]).
+    quiet: hash_backoff::Quiet,
 }
 
 // SAFETY: the staging mapping is written only at submission, under
@@ -710,10 +717,12 @@ fn stage_class(bytes: u64) -> (usize, u64) {
 
 /// An upload buffer for a staging buffer of `bytes` bytes, mapped: one of the pool's of its
 /// class, or a new one of the class's size.
-fn stage_buffer(host: &crate::host::Host, bytes: u64) -> Option<(ID3D12Resource, *mut u8)> {
+/// `lazy`: one of the pool's is left unzeroed (`VICTORY_STAGING_ZERO_SKIP`, [`zero_skip`]),
+/// and the third value says so.
+fn stage_buffer(host: &crate::host::Host, bytes: u64, lazy: bool) -> Option<(ID3D12Resource, *mut u8, bool)> {
     use std::sync::atomic::Ordering::Relaxed;
     if stage_pool_most() == 0 {
-        return host.upload_buffer(bytes);
+        return host.upload_buffer(bytes).map(|(b, d)| (b, d, false));
     }
     let (class, size) = stage_class(bytes);
     let pooled = {
@@ -732,9 +741,13 @@ fn stage_buffer(host: &crate::host::Host, bytes: u64) -> Option<(ID3D12Resource,
             // moment, or its read left for the next refresh). From a new buffer that was a
             // black texture for some frames; from one of the pool's it was the texture the
             // buffer held before, as coloured noise on a character's arms or face.
+            if lazy {
+                zero_skip::skipped(size);
+                return Some((buffer, data as *mut u8, true));
+            }
             // SAFETY: the buffer's mapping, `size` bytes, which nothing else names now.
-            unsafe { std::ptr::write_bytes(data as *mut u8, 0, size as usize) };
-            Some((buffer, data as *mut u8))
+            unsafe { zero_skip::zero(data as *mut u8, size as usize, false) };
+            Some((buffer, data as *mut u8, false))
         }
         None => {
             STAGE_POOLED[1].fetch_add(1, Relaxed);
@@ -747,7 +760,7 @@ fn stage_buffer(host: &crate::host::Host, bytes: u64) -> Option<(ID3D12Resource,
                 now[3] += us;
                 s.set(now);
             });
-            made
+            made.map(|(b, d)| (b, d, false))
         }
     }
 }
@@ -1362,6 +1375,13 @@ impl PreludeUpload {
             }
             return None;
         };
+        if self.staging.unzeroed.is_set() {
+            // `VICTORY_STAGING_ZERO_SKIP`: nothing detiled whole into it yet; zeros, as when taken.
+            let _last = self.staging.last.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: its own buffer's mapping of `bytes`; detilings write it under `last`, and
+            // no copy read it while marked.
+            unsafe { self.staging.unzeroed.before_upload(self.staging.data, self.staging.bytes as usize) };
+        }
         // (texflicker) The host copy holds the title's texture from here on.
         self.copy
             .uploaded_from
@@ -1998,7 +2018,8 @@ impl Staging {
         };
         let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
         let last = &mut *last;
-        hash_behind::landed(&mut last.behind, last.hash, expect, seen);
+        let stood = hash_behind::landed(&mut last.behind, last.hash, expect, seen);
+        hash_backoff::landed(&mut last.quiet, stood, seen);
     }
 
     /// `blind` says whether the texture was read although no write to it was
@@ -2076,7 +2097,9 @@ impl Staging {
             // way) skips exactly when unwritten, not the turn, not a film
             // and past its window.
             let can_behind = blind_hash::full_every().is_none() && !through_copy();
-            match hash_behind::look(
+            match hash_backoff::look(
+                &mut last.quiet,
+                hash_backoff::backoff(),
                 &mut last.behind,
                 hash_behind::on(),
                 unwritten,
@@ -2084,6 +2107,7 @@ impl Staging {
                 film || frame < last.unguarded,
                 can_behind,
                 last.hash,
+                size,
             ) {
                 hash_behind::Look::Skip => return 0,
                 hash_behind::Look::Behind(expect) => {
@@ -2309,7 +2333,7 @@ impl Staging {
         staging_flight::detiled(self.resource, &self.flight, tiled.len());
         // `VICTORY_STAGING_FLIGHT_WAIT`: a spare when a copy may still read it.
         let (slot, data) = self.flight.target(self.data, || {
-            let (buffer, data) = stage_buffer(host()?, self.bytes)?;
+            let (buffer, data, _) = stage_buffer(host()?, self.bytes, false)?;
             if let Some(gpu) = &self.gpu {
                 // SAFETY: a new spare's mapping of `raw.bytes`, ours alone.
                 unsafe { gpu_detile::prepare(gpu, &self.layout, data) };
@@ -2375,11 +2399,19 @@ impl Staging {
                     .detile(tiled, mip, slice, linear, pitch, pitch * rows as usize)
             {
                 tracing::warn!(?e, mip, slice, "texture not detiled");
+                if data == self.data {
+                    // SAFETY: our own buffer's mapping of `bytes`, under `last`.
+                    unsafe { self.unzeroed.detiled(data, self.bytes as usize, Some(footprint.Offset as usize)) };
+                }
                 return;
             }
         }
         if let Some(started) = started {
             gpu_detile::detiled_on_pc(started.elapsed().as_micros() as u64);
+        }
+        if data == self.data {
+            // SAFETY: as above.
+            unsafe { self.unzeroed.detiled(data, self.bytes as usize, None) };
         }
         self.written(slot);
     }
@@ -3037,6 +3069,7 @@ fn build_staging_untimed(
     };
     let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); count as usize];
     let mut rows = vec![0u32; count as usize];
+    let mut row_bytes = vec![0u64; count as usize];
     let mut total = 0;
     // SAFETY: outputs for `count` subresources.
     unsafe {
@@ -3047,7 +3080,7 @@ fn build_staging_untimed(
             0,
             Some(footprints.as_mut_ptr()),
             Some(rows.as_mut_ptr()),
-            None,
+            Some(row_bytes.as_mut_ptr()),
             Some(&mut total),
         );
     }
@@ -3065,17 +3098,23 @@ fn build_staging_untimed(
         total,
     );
     let total = gpu.as_ref().map_or(total, |g| g.raw.bytes);
-    let (piece, buffer, base, data) = match crate::texpool::staging(host, total) {
-        Some((piece, buffer, base, data)) => (Some(piece), buffer, base, data),
+    let lazy = zero_skip::on()
+        && gpu.is_none()
+        && zero_skip::covered(&layout, &footprints, &rows, &row_bytes, |i| {
+            let mips = u32::from(d.MipLevels) - first;
+            (first + i as u32 % mips, i as u32 / mips)
+        });
+    let (piece, buffer, base, data, unzeroed) = match crate::texpool::staging(host, total, lazy) {
+        Some((piece, buffer, base, data, unzeroed)) => (Some(piece), buffer, base, data, unzeroed),
         None => {
-            let (buffer, data) = stage_buffer(host, total)?;
+            let (buffer, data, unzeroed) = stage_buffer(host, total, lazy)?;
             crate::host::name(&buffer, || {
                 format!(
                     "staging of {resource:?} {}x{}x{} f{}",
                     d.Width, d.Height, d.DepthOrArraySize, d.Format.0
                 )
             });
-            (None, buffer, 0, data)
+            (None, buffer, 0, data, unzeroed)
         }
     };
     if let Some(gpu) = &gpu {
@@ -3108,6 +3147,7 @@ fn build_staging_untimed(
         waiting: std::sync::atomic::AtomicU64::new(0),
         base,
         piece,
+        unzeroed: zero_skip::Mark::new(unzeroed),
         gpu,
         flight: staging_flight::Flight::new(),
     });
