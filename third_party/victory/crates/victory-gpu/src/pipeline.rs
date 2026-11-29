@@ -1930,6 +1930,12 @@ mod library_beside;
 pub(crate) mod samplers;
 #[cfg(windows)]
 mod make;
+/// A shader of the pipeline this thread makes is translated afresh: a
+/// compile (`make::compile_begins`).
+#[cfg(windows)]
+pub(crate) fn compile_begins() {
+    make::compile_begins();
+}
 #[cfg(windows)]
 mod eager;
 #[cfg(windows)]

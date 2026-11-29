@@ -33,6 +33,7 @@ use std::time::{Duration, Instant};
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
+mod compile_wait;
 mod compute_wait;
 mod exposure_early;
 #[cfg(windows)]
@@ -41,6 +42,8 @@ mod head_map;
 mod scene_said;
 mod screen_wait;
 mod siblings;
+
+pub(super) use compile_wait::compile_begins;
 
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
@@ -81,6 +84,10 @@ pub(crate) struct Pending {
     screen: bool,
     /// The head blend-shape map's ([`head_map`]).
     head_map: bool,
+    /// Its build went past the library to a compile, and when that began
+    /// (`crate::host::now_ms`) ([`compile_wait`]).
+    compiling: AtomicBool,
+    compile_at: AtomicU64,
 }
 
 /// Why a pipeline with these shaders is not made, if it is not.
@@ -313,6 +320,8 @@ impl Pending {
             building: AtomicBool::new(false),
             maker: Mutex::new(0),
             rescued: AtomicBool::new(false),
+            compiling: AtomicBool::new(false),
+            compile_at: AtomicU64::new(0),
         }
     }
 
@@ -341,6 +350,7 @@ impl Pending {
 
     fn make_with(&self, build: impl FnOnce() -> Option<HostPipeline>) {
         let _ = self.begun.set(Instant::now());
+        let _building = compile_wait::Building::begin(self);
         #[cfg(windows)]
         if rescue::on() {
             rescue::make_with(self, build);
@@ -533,6 +543,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let scene_first = scene_said::first(p, first_use);
     if p.made.get().is_none() {
         start(p, REQUESTED, 0);
+        compile_wait::first_ask(p);
         // `VICTORY_LIBRARY_BESIDE`: while the library opens, made here.
         if super::library_beside::on() && super::library::opening() {
             super::library_beside::needed(true, || p.make());
@@ -564,6 +575,7 @@ pub(crate) fn note_dropped(p: &Pending) {
 /// At present `frame` ([`screen_wait::presented`]).
 pub(crate) fn presented(frame: u64) {
     screen_wait::presented(frame);
+    compile_wait::presented(frame);
 }
 
 /// How `p` came to be queued, at its first draw or dispatch
@@ -843,7 +855,8 @@ fn wait_scene_input(p: &Pending, frame: u64) {
 fn wait(p: &Pending, frame: u64) {
     let compute = p.computes();
     let base = wait_budget(compute);
-    if base.is_zero() || p.slow() {
+    let grace = compile_wait::grace_for(p);
+    if base.is_zero() || p.slow() || compile_wait::over(p, grace) {
         return;
     }
     // What was waited past the base budget since the start, in
@@ -878,13 +891,17 @@ fn wait(p: &Pending, frame: u64) {
             break;
         }
         // Woken now and then to see whether it has become a slow one.
-        let rest = rest.min(Duration::from_millis(250));
+        let rest = compile_wait::cut(p, grace, rest.min(Duration::from_millis(250)));
+        if rest.is_zero() {
+            break;
+        }
         held = done
             .wait_timeout(held, rest)
             .unwrap_or_else(|e| e.into_inner())
             .0;
     }
     drop(held);
+    compile_wait::after_wait(p, grace);
     let waited = started.elapsed().min(left);
     past.fetch_add(
         waited.saturating_sub(base).as_millis() as u64,

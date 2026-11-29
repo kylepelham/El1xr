@@ -565,6 +565,9 @@ fn host_shader_as(container: &[u8], mask: Option<PixelMask>) -> Result<HostShade
     let vt = allow_wave_pairs_vt(container);
     let strict = allow_uniform_strict(container);
     let translate = |c: &[u8]| {
+        // Not in the translations on disk: a compile for what waits for it.
+        #[cfg(windows)]
+        crate::pipeline::compile_begins();
         let run = || victory_shader::emit::with_uniform_strict(strict, || translate_vt(c, wide, pairs, vt));
         match mask {
             Some(mask) => victory_shader::emit::with_pixel_mask(mask, run),
