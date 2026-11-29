@@ -70,7 +70,6 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_CARD_AWAKE", "Sends small jobs while the card is idle to keep its clocks up."),
     ("VICTORY_CARD_BATCH", "Fetches card-compared changes of settled submissions in one wait."),
     ("VICTORY_CARD_BLOCK_REUSE", "Zeroes and reuses returned card buffer pieces, keeping blocks smaller."),
-    ("VICTORY_CARD_COMPARE_BATCH", "One card compare dispatch per list instead of one per range."),
     ("VICTORY_CARD_COMPARE_SHARE", "Hashes each shared piece once in the card's write compare."),
     ("VICTORY_CARD_COPY_CONSTANTS", "Constants read after a card copy in a list see what the copy wrote."),
     ("VICTORY_CARD_DECL_JOIN", "Joins a submission's declared shader writes in one sort per copy."),

@@ -479,8 +479,6 @@ impl Host {
         let mut own: Vec<crate::windowup::Chunk> = Vec::new();
         // (`VICTORY_CARD_SYNC_UPLOAD`) Chunks staged during `SyncRec::record`.
         let mut staged: Option<Arc<std::sync::Mutex<Vec<crate::windowup::Chunk>>>> = None;
-        // (`VICTORY_CARD_COMPARE_BATCH`) The batch's heaps and tables, kept by the plan.
-        let batch = crate::card_compare_batch::on().then(Arc::default);
         if !dirty.is_empty() || !uploads.is_empty() {
             let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!(
@@ -553,8 +551,7 @@ impl Host {
                 sends.resize_with(dirty.len(), || (None, Vec::new()));
             }
             lap.mark(P::Masks);
-            let mut rec =
-                SyncRec::new(work, &mut dirty, sends, &uploads, masks.as_ref(), &whole, batch.clone());
+            let mut rec = SyncRec::new(work, &mut dirty, sends, &uploads, masks.as_ref(), &whole);
             own = std::mem::take(&mut rec.own);
             staged = Some(rec.staged.clone());
             // SAFETY (both recordings): the list's last run finished (it ran
@@ -567,7 +564,7 @@ impl Host {
                 }
                 Some((ranges, Some(check))) => {
                     crate::prep_cut::add(crate::prep_cut::F::Aside, 1);
-                    let check_rec = CheckRec::new(work, ranges, early_keep, flown, batch.clone());
+                    let check_rec = CheckRec::new(work, ranges, early_keep, flown);
                     let inflight = check_rec.inflight();
                     let (recorded, check) = crate::prep_cut::both_out(
                         || unsafe { rec.record(&sync) },
@@ -602,7 +599,6 @@ impl Host {
                 .chain(own)
                 .collect(),
             _staged: staged,
-            _batch: batch.clone(),
             lists: used,
             sent_as,
             snap: None,
@@ -641,7 +637,7 @@ impl Host {
             let (recorded, inflight) = match checked {
                 Some(done) => done,
                 None => {
-                    let rec = CheckRec::new(work, &plan.ranges, keep, flown, batch.clone());
+                    let rec = CheckRec::new(work, &plan.ranges, keep, flown);
                     let inflight = rec.inflight();
                     if defer {
                         pending_check = Some((rec, check.clone()));
