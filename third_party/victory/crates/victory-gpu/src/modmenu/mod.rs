@@ -47,6 +47,9 @@ pub mod guard;
 pub mod model;
 pub mod natives;
 pub mod ped;
+pub mod pedspawn;
+pub mod pins;
+pub mod scriptctx;
 pub mod places;
 pub mod probe;
 pub mod queue;
@@ -183,6 +186,9 @@ pub unsafe fn init(base: usize, size: usize) {
                     ),
                 }
             }
+            for line in pins::apply(image) {
+                tracing::info!("mod menu: {line}");
+            }
             if let Some((v, from)) = found::load() {
                 tracing::info!("mod menu: finds from {from}");
                 for line in found::apply(&v) {
@@ -204,6 +210,14 @@ pub unsafe fn init(base: usize, size: usize) {
         }
     };
     let _ = TABLE.set(table);
+}
+
+/// Where the title image is mapped, once the native table is built.
+pub fn image_base() -> Option<usize> {
+    match TABLE.get() {
+        Some(Ok(t)) => Some(t.base),
+        _ => None,
+    }
 }
 
 /// The table's state for the menu.
@@ -240,7 +254,20 @@ pub fn game_tick() {
         }
         // SAFETY: a handler the scan found in the mapped image, on the title's thread; the
         // options, scripts and finders pass each native the slots its shape takes.
-        match unsafe { natives::invoke(table.base + rva as usize, args) } {
+        let run = || unsafe { natives::invoke(table.base + rva as usize, args) };
+        let r = if pins::lends(hash) {
+            // SAFETY: the game-thread hook runs on a title thread.
+            match unsafe { scriptctx::with(table.base, run) } {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::info!("mod menu: native {hash:#018x} not called: {e}");
+                    return None;
+                }
+            }
+        } else {
+            run()
+        };
+        match r {
             Ok(r) => Some(r),
             Err(f) => {
                 tracing::warn!(
@@ -263,12 +290,14 @@ pub fn game_tick() {
     if vehicle::real_wanted() && TICKS.load(Relaxed) % vehicle::refresh_every() == 0 {
         vehicle::refresh_real(|| vehicle::real_models(&vehicle::live_read, table.base));
     }
+    pedspawn::tick_read(TICKS.load(Relaxed), table.base);
     script::tick(&mut native);
     spot::tick(&mut native);
     ped::tick(&mut native);
     clock::tick(&mut native);
     god::hold(TICKS.load(Relaxed), stats::god_on(), &mut native);
     vehicle::spawn_tick(&mut native);
+    pedspawn::tick(&mut native);
     finder::tick(&mut native);
     if QUEUE.idle() {
         return;
