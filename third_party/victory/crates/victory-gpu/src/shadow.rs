@@ -5379,7 +5379,7 @@ impl Shadow {
         let len = len.min(self.left(address));
         #[cfg(feature = "diagnostics")]
         crate::trace_va::event("gpu writes asked", address, len, list as *const HostList as u64);
-        list.defer_gpu_write(self, address as usize, len as usize);
+        crate::gpu_ro::defer(list, self, address, len);
     }
 
     /// At submission, after the range's refresh: a submitted list's shaders
@@ -5635,6 +5635,7 @@ impl Shadow {
                     continue;
                 };
                 let at = at + first;
+                crate::gpu_ro::checked(start + at, &runs);
                 crate::watch::writing(start + at, n);
                 // Only the GPU's bytes (upstream #2009): the rest of the
                 // stretch is the title's as read, and a title write landing

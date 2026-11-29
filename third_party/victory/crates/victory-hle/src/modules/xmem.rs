@@ -126,6 +126,7 @@ pub extern "system" fn XMemVirtualAlloc(
     if placeholder {
         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
             // Part of a placeholder the title split: it stays one.
+            victory_gpu::gpu_ro::title_memory_protected(base as usize, size, asked_protect);
             return base;
         }
         protect = PAGE_NOACCESS;
@@ -167,6 +168,9 @@ pub extern "system" fn XMemVirtualAlloc(
     };
     if base.is_null() && !at.is_null() {
         victory_gpu::title_memory_reserved(at as usize, size, asked_protect);
+    }
+    if !at.is_null() {
+        victory_gpu::gpu_ro::title_memory_protected(at as usize, size, asked_protect);
     }
     if !at.is_null() && kind & MEM_COMMIT != 0 {
         victory_gpu::title_pages_committed(at as usize, size);

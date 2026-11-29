@@ -135,6 +135,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_FP32_DENORM", "Sets 32-bit denormals to flush, as the console does, or to keep."),
     ("VICTORY_FRESH_OPEN", "Leaves new host lists open for the game's next reset."),
     ("VICTORY_GPU_PASS_TIMES", "Logs the card's time per pipeline, top 25, in one frame of every 8."),
+    ("VICTORY_GPU_RO_NO_BACK", "Skips copying back title memory the console lets the GPU only read."),
     ("VICTORY_GUARD_4K", "A write to guarded memory opens only its 4 KB page, not the 64 KB block."),
     ("VICTORY_GUARD_4K_JOIN", "Re-protects a block's open 4 KB pages in one system call."),
     ("VICTORY_GUARD_4K_KEEP", "Leaves 4 KB pages written every frame open for this many checks."),

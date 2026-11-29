@@ -448,6 +448,30 @@ pub extern "system" fn VirtualFreeEx(
     host::virtual_free_ex(process, address, size, free_type)
 }
 
+/// Title `VirtualProtect`: the host's, after `VICTORY_GPU_RO_NO_BACK` forgets the range
+/// (`victory_gpu::gpu_ro`).
+pub extern "system" fn VirtualProtect(
+    address: *const c_void,
+    size: usize,
+    protect: u32,
+    old: *mut u32,
+) -> i32 {
+    #[cfg(windows)]
+    victory_gpu::gpu_ro::title_memory_reprotected(address as usize, size, protect);
+    host::virtual_protect(address, size, protect, old)
+}
+
+/// Title `VirtualProtectEx`: as `VirtualProtect`, for the current process.
+pub extern "system" fn VirtualProtectEx(
+    process: *mut c_void,
+    address: *const c_void,
+    size: usize,
+    protect: u32,
+    old: *mut u32,
+) -> i32 {
+    host::virtual_protect_ex(process, address, size, protect, old)
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "kernel",
@@ -464,6 +488,8 @@ pub(crate) fn module() -> HleModule {
         exports: vec![
             hle_export!(VirtualFree),
             hle_export!(VirtualFreeEx),
+            hle_export!(VirtualProtect),
+            hle_export!(VirtualProtectEx),
             hle_export!(GetModuleHandleW),
             hle_export!(GetModuleHandleA),
             hle_export!(GetModuleFileNameW),
@@ -614,6 +640,27 @@ mod host {
         }
     }
 
+    pub(super) fn virtual_protect(address: *const c_void, size: usize, protect: u32, old: *mut u32) -> i32 {
+        // SAFETY: forwarding the title's own arguments to host VirtualProtect.
+        unsafe { windows_sys::Win32::System::Memory::VirtualProtect(address, size, protect, old) }
+    }
+
+    pub(super) fn virtual_protect_ex(
+        process: *mut c_void,
+        address: *const c_void,
+        size: usize,
+        protect: u32,
+        old: *mut u32,
+    ) -> i32 {
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        // SAFETY: pseudo-handle, no side effects.
+        if process == unsafe { GetCurrentProcess() } {
+            victory_gpu::gpu_ro::title_memory_reprotected(address as usize, size, protect);
+        }
+        // SAFETY: forwarding the title's own arguments to host VirtualProtectEx.
+        unsafe { windows_sys::Win32::System::Memory::VirtualProtectEx(process, address, size, protect, old) }
+    }
+
     pub(super) fn terminate_process(process: *mut c_void, code: u32) -> i32 {
         // SAFETY: see above.
         unsafe { TerminateProcess(process, code) }
@@ -719,6 +766,14 @@ mod host {
     }
 
     pub(super) fn virtual_free_ex(_: *mut c_void, _: *mut c_void, _: usize, _: u32) -> i32 {
+        0
+    }
+
+    pub(super) fn virtual_protect(_: *const c_void, _: usize, _: u32, _: *mut u32) -> i32 {
+        0
+    }
+
+    pub(super) fn virtual_protect_ex(_: *mut c_void, _: *const c_void, _: usize, _: u32, _: *mut u32) -> i32 {
         0
     }
 
