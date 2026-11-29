@@ -57,9 +57,20 @@ pub fn heap_extra_mb(value: Option<&str>) -> Option<u64> {
     value?.trim().parse().ok().filter(|&n| n > 0)
 }
 
-/// Whether the heap is large enough for targets at the whole output.
-pub fn full_allocation(heap_value: Option<&str>) -> bool {
+/// The switch that enlarges the title's pool of pages for aliased render
+/// targets (`victory_loader::target_pool`).
+pub const POOL_SWITCH: &str = "VICTORY_TITLE_TARGET_POOL_MB";
+
+/// The pool from which a 3840x2160 render's largest group of targets fits
+/// (1293 MiB, rounded up to the next 64 MiB).
+pub const POOL_MIN_MB: u64 = 1344;
+
+/// Whether the heap and the target pool are large enough for targets at the
+/// whole output (both switches set).
+pub fn full_allocation(heap_value: Option<&str>, pool_value: Option<&str>) -> bool {
+    let pool = pool_value.and_then(|v| v.trim().parse::<u64>().ok());
     heap_extra_mb(heap_value).is_some_and(|mb| mb >= FULL_MIN_MB)
+        && pool.is_some_and(|mb| mb >= POOL_MIN_MB)
 }
 
 /// The FidelityFX scale the title starts at for `output`, and the size its
@@ -643,9 +654,11 @@ mod tests {
     /// the whole output: DLAA and Off are no longer capped.
     #[test]
     fn a_large_heap_starts_at_the_whole_output() {
-        assert!(!full_allocation(None));
-        assert!(!full_allocation(Some("512")));
-        assert!(full_allocation(Some("1024")));
+        assert!(!full_allocation(None, None));
+        assert!(!full_allocation(Some("512"), Some("1536")));
+        assert!(!full_allocation(Some("1024"), None), "02_n4k: the target pool too");
+        assert!(!full_allocation(Some("1024"), Some("710")));
+        assert!(full_allocation(Some("1024"), Some("1536")));
         assert_eq!(start_scale((3840, 2160), true), (1.0, (3840, 2160)));
         let alloc = start_scale((3840, 2160), true).1;
         let dlaa = choice((3840, 2160), Upscaler::Dlss, "dlaa");
