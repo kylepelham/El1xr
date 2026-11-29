@@ -150,6 +150,8 @@ pub(crate) const MISS_DEPTH: (u8, u32) = (0, 1000);
 /// The miss program's first root constant: which surfaces its rays are of.
 pub(crate) const MISS_OPAQUE: u32 = 0;
 pub(crate) const MISS_ALPHA: u32 = 1;
+/// Water's (`crate::ambient_sky::sky_bound_water`).
+pub(crate) const MISS_WATER: u32 = 2;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Set {
@@ -1533,7 +1535,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 };
                 run(keep.unwrap_or(&pass.keep), 8, 9, 1);
                 run(&pass.mean, 1, 1, 1);
-                if crate::ambient_sky::sky_bound().is_some()
+                if crate::ambient_sky::any_bound()
                     && let Some(geo) = geo_mean(pass)
                 {
                     run(geo, 1, 1, 1);

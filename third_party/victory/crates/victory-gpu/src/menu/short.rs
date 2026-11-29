@@ -23,6 +23,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_AMBIENT_ONCE_SUB", "Subtracts our added indirect bounce instead of scaling radiance (stops strobe)."),
     ("VICTORY_AMBIENT_REFLECT", "Caps temporal reflections at a multiple of local ambient light."),
     ("VICTORY_AMBIENT_SKY_BOUND", "Caps alpha-layer sky reflections at a multiple of mean scene light."),
+    ("VICTORY_AMBIENT_SKY_BOUND_WATER", "Caps water sky reflections at a multiple of mean scene light."),
     ("VICTORY_AMBIENT_SPECULAR_ALPHA", "Glass and foam use the ambient estimate too (0: keep the game's sky)."),
     ("VICTORY_AMBIENT_TILED", "Ambient stand-in sums its cells in group memory: same light, faster."),
     ("VICTORY_APU_ASYNC", "Decodes XApu Opus audio on a worker thread off command-list threads."),

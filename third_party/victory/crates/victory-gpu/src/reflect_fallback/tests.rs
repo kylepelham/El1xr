@@ -18,6 +18,9 @@ fn settings() {
     assert_eq!(parse(" Both "), set(true, true, true));
     assert_eq!(parse("alpha"), set(true, true, false));
     assert_eq!(parse("water"), set(true, false, true));
+    for s in ["", "log", "1", "alpha", "water"] {
+        assert_eq!(Set::from_bits(parse(s).bits()), parse(s));
+    }
 }
 
 /// The made word passes the title's own test of that layer, keeps the normal and the flags
