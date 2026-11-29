@@ -501,7 +501,7 @@ void keep(uint3 at : SV_DispatchThreadID) {
         // stay intact and the loop gain stays strictly below 1.
         float4 added = cells[SHARES + (at.y * CX + at.x) * 25 + y * 5 + x];
         if (added.a > 0.0) c = max(c - 0.5 * added.rgb, 0.0);
-        sum += c / max(1.0, dot(c, LUMA) / 20.0);
+        sum += c / max(1.0, dot(c, LUMA) / most_l);
 #elif defined(ONCE)
         // (readmet3xt-lab 8cf0a75) Not the stand-in's own light, reflected:
         // counted by the share of the title's own light the raise noted there.
@@ -1482,17 +1482,11 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         };
         match role {
             Role::Radiance => {
-<<<<<<< HEAD
                 let keep = match crate::ambient_sky::once_form() {
                     crate::ambient_sky::Once::Direct => keep_once_direct(pass),
+                    crate::ambient_sky::Once::Sub => keep_once_sub(pass),
                     crate::ambient_sky::Once::Share => keep_once(pass),
                     crate::ambient_sky::Once::Off => None,
-=======
-                let keep = if crate::ambient_sky::once() {
-                    if crate::ambient_sky::once_sub() { keep_once_sub(pass) } else { keep_once(pass) }
-                } else {
-                    None
->>>>>>> exp/next
                 };
                 run(keep.unwrap_or(&pass.keep), 8, 9, 1);
                 run(&pass.mean, 1, 1, 1);
@@ -1521,15 +1515,11 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     run(&pass.gather, gather.0, gather.1, 1);
                     GATHERED.store(true, Ordering::Relaxed);
                 }
-<<<<<<< HEAD
-                let raise = if crate::ambient_sky::once_form() != crate::ambient_sky::Once::Off { raise_once(pass) } else { None };
-=======
-                let raise = if crate::ambient_sky::once() {
-                    if crate::ambient_sky::once_sub() { raise_once_sub(pass) } else { raise_once(pass) }
-                } else {
-                    None
+                let raise = match crate::ambient_sky::once_form() {
+                    crate::ambient_sky::Once::Direct | crate::ambient_sky::Once::Share => raise_once(pass),
+                    crate::ambient_sky::Once::Sub => raise_once_sub(pass),
+                    crate::ambient_sky::Once::Off => None,
                 };
->>>>>>> exp/next
                 run(raise.unwrap_or(&pass.raise), views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
             Role::Miss => {
@@ -1874,21 +1864,14 @@ mod tests {
         assert_ne!(direct, made("#define KEEP\n#define ONCE\n", s!("keep")));
         assert_ne!(direct, made("#define KEEP\n", s!("keep")));
         made("#define RAISE\n#define ONCE\n#define CHROMA\n#define VIOLET\n", s!("raise"));
-<<<<<<< HEAD
         made("#define EXPOSE\n", s!("expose"));
-=======
         made("#define RAISE\n#define ONCE_SUB\n#define CHROMA\n#define VIOLET\n", s!("raise"));
->>>>>>> exp/next
         made("#define SKY\n", s!("geo_mean"));
         let Some(pass) = pass() else {
             return;
         };
-<<<<<<< HEAD
         assert!(keep_once(pass).is_some() && raise_once(pass).is_some() && keep_once_direct(pass).is_some());
-=======
-        assert!(keep_once(pass).is_some() && raise_once(pass).is_some());
         assert!(keep_once_sub(pass).is_some() && raise_once_sub(pass).is_some());
->>>>>>> exp/next
         assert!(geo_mean(pass).is_some() && bound_sky(pass).is_some());
     }
 

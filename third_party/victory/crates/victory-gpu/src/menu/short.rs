@@ -11,15 +11,12 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_ALIAS_SKIP", "Skips alias copies whose source and target are unchanged since last copy."),
     ("VICTORY_ALIAS_STALE_SKIP", "Fills light views from a newer writer when their target sits idle."),
     ("VICTORY_ALLOC", "Memory allocator: system uses the process heap instead of mimalloc."),
-<<<<<<< HEAD
     ("VICTORY_AMBIENT_AIR_LOCAL", "Bound near-field air haze by local room light; fixes milky interiors."),
     ("VICTORY_AMBIENT_COLOR_BOUND", "Per-channel cap on dark-scene ambient light; stops blue outliers."),
     ("VICTORY_AMBIENT_DAY", "Exposure-calibrated daylight ambient cap and sun-following shadow floor."),
     ("VICTORY_AMBIENT_FLOOR", "Minimum exposure-calibrated diffuse light for deep shadows and nights."),
     ("VICTORY_AMBIENT_ONCE_DIRECT", "Ambient one bounce keeps sun and lamp light; no black rooms or flicker."),
-=======
     ("VICTORY_AMBIENT_ONCE_SUB", "Subtracts our added indirect bounce instead of scaling radiance (stops strobe)."),
->>>>>>> exp/next
     ("VICTORY_AMBIENT_SPECULAR_ALPHA", "Glass and foam use the ambient estimate too (0: keep the game's sky)."),
     ("VICTORY_AMBIENT_TILED", "Ambient stand-in sums its cells in group memory: same light, faster."),
     ("VICTORY_ASK_ASIDE", "Asks which memory the title wrote on a thread of its own, beside the walk."),

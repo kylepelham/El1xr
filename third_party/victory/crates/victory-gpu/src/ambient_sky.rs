@@ -81,10 +81,16 @@ fn once() -> bool {
     SET.get_bool()
 }
 
-<<<<<<< HEAD
 /// `VICTORY_AMBIENT_ONCE_DIRECT=1`.
 fn once_direct() -> bool {
     static SET: Live = Live::flag("VICTORY_AMBIENT_ONCE_DIRECT");
+    SET.get_bool()
+}
+
+/// `VICTORY_AMBIENT_ONCE_SUB=1`: subtractive one-bounce instead of the
+/// multiplicative `was / now` share (which oscillates period-2 indoors).
+pub(crate) fn once_sub() -> bool {
+    static SET: Live = Live::flag("VICTORY_AMBIENT_ONCE_SUB");
     SET.get_bool()
 }
 
@@ -95,31 +101,25 @@ pub(crate) enum Once {
     Off,
     /// `VICTORY_AMBIENT_ONCE`: by the share of the indirect light that is the title's.
     Share,
-    /// `VICTORY_AMBIENT_ONCE_DIRECT`: less what the stand-in added.
+    /// `VICTORY_AMBIENT_ONCE_DIRECT`: less what the stand-in added (luminance ratio).
     Direct,
+    /// `VICTORY_AMBIENT_ONCE_SUB`: less what the stand-in added (RGB subtraction).
+    Sub,
 }
 
 pub(crate) fn once_form() -> Once {
-    once_of(once(), once_direct())
+    once_of(once(), once_direct(), once_sub())
 }
 
-fn once_of(once: bool, direct: bool) -> Once {
-    match (once, direct) {
-        (_, true) => Once::Direct,
-        (true, false) => Once::Share,
-        (false, false) => Once::Off,
+fn once_of(once: bool, direct: bool, sub: bool) -> Once {
+    match (once, direct, sub) {
+        (_, true, _) => Once::Direct,
+        (true, false, true) => Once::Sub,
+        (true, false, false) => Once::Share,
+        (false, false, _) => Once::Off,
     }
 }
 
-=======
-/// `VICTORY_AMBIENT_ONCE_SUB=1`: subtractive one-bounce instead of the
-/// multiplicative `was / now` share (which oscillates period-2 indoors).
-pub(crate) fn once_sub() -> bool {
-    static SET: Live = Live::flag("VICTORY_AMBIENT_ONCE_SUB");
-    SET.get_bool()
-}
-
->>>>>>> exp/next
 /// `VICTORY_AMBIENT_CHROMA_SCRUB=1`.
 pub(crate) fn chroma() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -186,19 +186,17 @@ mod tests {
             true,
         );
         check_live("VICTORY_AMBIENT_ONCE", "1", once, false, true);
-<<<<<<< HEAD
         check_live("VICTORY_AMBIENT_ONCE_DIRECT", "1", once_direct, false, true);
+        check_live("VICTORY_AMBIENT_ONCE_SUB", "1", once_sub, false, true);
     }
 
     #[test]
     fn the_direct_form_wins() {
-        assert_eq!(once_of(false, false), Once::Off);
-        assert_eq!(once_of(true, false), Once::Share);
-        assert_eq!(once_of(false, true), Once::Direct);
-        assert_eq!(once_of(true, true), Once::Direct);
-=======
-        check_live("VICTORY_AMBIENT_ONCE_SUB", "1", once_sub, false, true);
->>>>>>> exp/next
+        assert_eq!(once_of(false, false, false), Once::Off);
+        assert_eq!(once_of(true, false, false), Once::Share);
+        assert_eq!(once_of(true, false, true), Once::Sub);
+        assert_eq!(once_of(false, true, false), Once::Direct);
+        assert_eq!(once_of(true, true, true), Once::Direct);
     }
 
     #[test]
@@ -268,7 +266,7 @@ mod tests {
                 .map(|i| {
                     let c = direct[i] + albedo * now[i];
                     let k = match (form, share[i]) {
-                        (_, None) | (Once::Off, _) => 1.0,
+                        (_, None) | (Once::Off | Once::Sub, _) => 1.0,
                         (Once::Share, Some((x, _))) => x.clamp(0.0, 1.0),
                         (Once::Direct, Some((x, added))) => {
                             (1.0 - 0.5 * added / c.max(1e-6)).clamp(x.clamp(0.0, 1.0), 1.0)
