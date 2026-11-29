@@ -1386,6 +1386,8 @@ pub(crate) mod card_kept;
 mod cast_adopt;
 #[cfg(windows)]
 pub(crate) mod alias_stale;
+#[cfg(windows)]
+pub(crate) mod unordered_now;
 mod first_mip_array;
 #[cfg(all(test, windows))]
 mod class_depth_tests;

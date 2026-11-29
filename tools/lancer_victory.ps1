@@ -459,6 +459,8 @@ foreach ($name in $Override.Keys) {
 }
 if ($AutoA) {
     $env:VICTORY_AUTO_A = '150'
+    # A is jump in the world: stop the taps at the world's first frame (a fast boot gets there in ~30 s).
+    if (-not $env:VICTORY_AUTO_A_UNTIL_WORLD) { $env:VICTORY_AUTO_A_UNTIL_WORLD = '1' }
 }
 if ($FrametimeDump) {
     $env:VICTORY_FRAMETIME_DUMP = '1'

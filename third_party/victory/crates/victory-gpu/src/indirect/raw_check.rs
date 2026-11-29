@@ -81,26 +81,33 @@ static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// The verdict for `n` records read with `read` (record index to its first
 /// words), where `visible` says title memory holds what the card reads.
+/// `one` (`VICTORY_MESH_DISPATCH_ONE`, mesh records only): a record the
+/// clamp runs as `(x, 1, 1)` and the card would not goes to the clamp (with
+/// the switch unset too), and only x decides whether a record is over.
 fn judge(
     mode: u64,
     kind: u32,
     n: u32,
     visible: bool,
+    one: bool,
     read: impl Fn(u32) -> [u32; 3],
 ) -> (Check, Option<(u32, [u32; 3])>) {
-    if mode == 0 {
+    if mode == 0 && !one {
         return (Check::Run, None);
     }
     if !visible {
         return (if mode == 2 { Check::Clamp } else { Check::Run }, None);
     }
+    let mut short = false;
     for i in 0..n.min(MOST) {
         let w = read(i);
-        if over(kind, w) {
+        let over = if one { w[0] > 65_535 } else { over(kind, w) };
+        if over && mode != 0 {
             return (Check::Drop, Some((i, w)));
         }
+        short |= one && super::mesh_one::short(w);
     }
-    (Check::Run, None)
+    (if short { Check::Clamp } else { Check::Run }, None)
 }
 
 /// Reads the raw execution of `kind` with `max` records of `stride` bytes at
@@ -114,7 +121,8 @@ pub(crate) fn check(
     name: impl FnOnce() -> String,
 ) -> Check {
     let mode = mode();
-    if mode == 0 {
+    let one = kind == MESH && super::mesh_one::on();
+    if mode == 0 && !one {
         return Check::Run;
     }
     let unwritten = |at: u64, len: u64| {
@@ -132,7 +140,7 @@ pub(crate) fn check(
         Some(_) => (0, false),
     };
     let visible = visible && unwritten(arguments, u64::from(stride) * u64::from(n.min(MOST)));
-    let (verdict, bad) = judge(mode, kind, n, visible, |i| {
+    let (verdict, bad) = judge(mode, kind, n, visible, one, |i| {
         let at = arguments + u64::from(i) * u64::from(stride);
         // SAFETY: inside the title buffer of `max` records the caller found.
         unsafe { (at as *const [u32; 3]).read_unaligned() }
@@ -144,6 +152,9 @@ pub(crate) fn check(
         Check::Clamp => 3,
     };
     COUNTS[slot].fetch_add(1, Ordering::Relaxed);
+    if one && visible && verdict == Check::Clamp {
+        super::mesh_one::TO_CLAMP.fetch_add(1, Ordering::Relaxed);
+    }
     if let Some((i, w)) = bad {
         static SHOWN: AtomicU64 = AtomicU64::new(0);
         if SHOWN.fetch_add(1, Ordering::Relaxed) < 16 {
@@ -205,19 +216,19 @@ mod tests {
     #[test]
     fn off_runs_everything_unread() {
         let read = |_| panic!("read with the switch off");
-        assert_eq!(judge(0, DRAW, 1, true, read), (Check::Run, None));
+        assert_eq!(judge(0, DRAW, 1, true, false, read), (Check::Run, None));
     }
 
     #[test]
     fn a_garbage_record_in_title_memory_is_dropped() {
         let records = [[3, 1, 0], [u32::MAX, u32::MAX, 0]];
         for mode in [1, 2] {
-            let (verdict, bad) = judge(mode, DRAW, 2, true, |i| records[i as usize]);
+            let (verdict, bad) = judge(mode, DRAW, 2, true, false, |i| records[i as usize]);
             assert_eq!(verdict, Check::Drop);
             assert_eq!(bad, Some((1, [u32::MAX, u32::MAX, 0])));
         }
         assert_eq!(
-            judge(1, DRAW, 1, true, |i| records[i as usize]).0,
+            judge(1, DRAW, 1, true, false, |i| records[i as usize]).0,
             Check::Run
         );
     }
@@ -225,18 +236,45 @@ mod tests {
     #[test]
     fn a_record_shaders_wrote_runs_unchecked_or_goes_to_the_clamp() {
         let read = |_| panic!("title memory read where shaders wrote");
-        assert_eq!(judge(1, DRAW, 1, false, read), (Check::Run, None));
-        assert_eq!(judge(2, DRAW, 1, false, read), (Check::Clamp, None));
+        assert_eq!(judge(1, DRAW, 1, false, false, read), (Check::Run, None));
+        assert_eq!(judge(2, DRAW, 1, false, false, read), (Check::Clamp, None));
     }
 
     #[test]
     fn at_most_256_records_are_read() {
         let n = std::cell::Cell::new(0);
-        let (verdict, _) = judge(1, DRAW, 100_000, true, |_| {
+        let (verdict, _) = judge(1, DRAW, 100_000, true, false, |_| {
             n.set(n.get() + 1);
             [3, 1, 0]
         });
         assert_eq!((verdict, n.get()), (Check::Run, MOST));
+    }
+
+    /// `VICTORY_MESH_DISPATCH_ONE`: a mesh record of x alone (the console's
+    /// `(1593, 0, 0)`) goes to the clamp, with or without the check; one of
+    /// `(x, 1, 1)` runs raw; only x decides whether a record is over.
+    #[test]
+    fn mesh_records_of_x_alone_go_to_the_clamp() {
+        let records = [[64, 1, 1], [1593, 0, 0]];
+        for mode in [0, 1, 2] {
+            let (verdict, bad) = judge(mode, MESH, 2, true, true, |i| records[i as usize]);
+            assert_eq!((verdict, bad), (Check::Clamp, None), "mode {mode}");
+            let fine = judge(mode, MESH, 1, true, true, |i| records[i as usize]);
+            assert_eq!(fine, (Check::Run, None), "mode {mode}");
+        }
+        let garbage = [[519, u32::MAX, 0], [u32::MAX, 1, 1]];
+        assert_eq!(judge(1, MESH, 1, true, true, |i| garbage[i as usize]).0, Check::Clamp);
+        assert_eq!(
+            judge(1, MESH, 2, true, true, |i| garbage[i as usize]),
+            (Check::Drop, Some((1, [u32::MAX, 1, 1])))
+        );
+        // Off, as before: (x, 0, 0) is not over and runs raw.
+        assert_eq!(judge(1, MESH, 2, true, false, |i| records[i as usize]).0, Check::Run);
+        assert_eq!(judge(0, MESH, 2, true, false, |_| panic!("read off")).0, Check::Run);
+        // Written by shaders: as the check says (mode 0 runs them raw).
+        let read = |_| panic!("title memory read where shaders wrote");
+        assert_eq!(judge(0, MESH, 1, false, true, read), (Check::Run, None));
+        assert_eq!(judge(2, MESH, 1, false, true, read), (Check::Clamp, None));
     }
 
     #[test]
