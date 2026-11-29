@@ -40,11 +40,7 @@ pub(super) fn buffer_key(
     address: u64,
     end: u64,
 ) -> Option<(u64, usize)> {
-    map.range(..=(address, usize::MAX))
-        .rev()
-        .take(64)
-        .find(|(_, e)| e.end >= end)
-        .map(|(k, _)| *k)
+    super::lookup_span::holding(map, address, end)
 }
 
 /// Whether `key` is still what the ask selects, with `ticket` on it.
