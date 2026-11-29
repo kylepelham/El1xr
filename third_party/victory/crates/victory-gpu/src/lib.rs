@@ -48,6 +48,8 @@ mod staging_hold;
 mod idle_evict;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
+pub(crate) mod gpu_audit;
+pub(crate) mod query_real;
 #[cfg(windows)]
 mod gpucost;
 mod gpucost_pass;

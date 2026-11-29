@@ -246,6 +246,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_RAW_INDIRECT_BARRIER", "Flushes compute-written indirect arguments before raw draws."),
     ("VICTORY_RAYMISS_LEAVE_OUT", "Skip sky ray-miss on opaque/alpha layers; removes indoor white grain."),
     ("VICTORY_READ_BACK_POOL", "Reuses read-back buffers across lists instead of making new ones."),
+    ("VICTORY_REAL_OCCLUSION_QUERIES", "Runs real GPU occlusion queries instead of always reporting visible."),
     ("VICTORY_REFRESH_STAMP", "Skips refreshing a range already refreshed whole in the submission."),
     ("VICTORY_REMAP_GPU_SPLIT", "Logs where the GPU-side time of game memory remaps goes."),
     ("VICTORY_REMAP_LOCK_RUNS", "Takes the remap lock per run of pages, not for a whole title call."),
