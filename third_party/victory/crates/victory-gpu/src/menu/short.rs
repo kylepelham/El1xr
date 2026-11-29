@@ -190,6 +190,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_LIBRARY_BESIDE", "Opens the pipeline library early; boot draws do not wait for it."),
     ("VICTORY_LIBRARY_SAVE_BATCH", "Batches full pipeline library disk writes to 64 pipelines or 10 min."),
     ("VICTORY_LIMIT_EXITS", "Plain-jump compute loops test their limit at their exits."),
+    ("VICTORY_LIST_VIEWS_KEEP_REF", "List-made views take no extra reference when the slot holds it."),
     ("VICTORY_LIVE_RESOLUTION", "Resolution, upscaler and quality change in game, without a restart."),
     ("VICTORY_LOG", "Log filter, such as info or debug."),
     ("VICTORY_LOOPS_WAVE", "Translates wave64 compute loops so each host wave branches together."),
