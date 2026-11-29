@@ -1,20 +1,26 @@
 //! (watchcut, #448) `VICTORY_HEAP_SYNC_4K=1` (read at start; off by default): the pass over
 //! records the title copies into its placed descriptor heaps as bytes ([`super::sync_heaps`])
-//! reads, of each changed 64 KiB heap page, only the 4 KiB pages written since its last look
-//! (`crate::watch::heap_4k`), where the journal knows them; other pages whole, as before.
+//! looks, of each changed 64 KiB heap page, only at the slots of the 4 KiB pages written since
+//! its last look (`crate::watch::heap_4k`, where the journal knows them; other pages whole),
+//! plus the slots still pending on that page ([`poll`]).
 //!
-//! The whole-page pass also compared, on every changed page, the records it had left to their
-//! draws earlier and that changed meanwhile (a record's print is only updated when it is
-//! compared). To mirror the same records, a slot looked at and not compared whose record is
-//! not the one of its print stays pending ([`super::host::sync_4k_prints`]), and its 4 KiB
-//! page is read again whenever its 64 KiB page is ([`widen`]). Retries of pages left by
-//! `VICTORY_TABLED_ALL` keep the earliest frame when only part of a page was read.
+//! The whole-page pass compared, on every changed page, every slot not left to its draws, so
+//! a record that changed while its slot was left to its draws was compared at the first change
+//! of its page after the slot stopped being left. Here such a slot stays pending (a bit per
+//! slot, set whenever it is looked at and left, cleared when compared) and is looked at with
+//! every change of its 64 KiB page until it is compared: the same records are mirrored.
 //!
-//! Only for heaps whose records do not straddle 4 KiB pages (`start` and 4096 multiples of the
-//! record size), and not with `VICTORY_SYNC_IN_PLACE=1` (that path keeps its own bytes).
+//! Round 2 (batch 10: 66-85% fewer slots looked at, no fall in `sync_heaps`): a page part
+//! whose slots are all left to their draws is not read (as the whole-page pass), slots are
+//! asked about once (candidates, then pending), no fingerprint of left slots, and reads are
+//! batched up to 256 KiB with one compare call per batch, as the whole-page pass does.
+//!
+//! Only for heaps whose records do not straddle 4 KiB pages, and not with
+//! `VICTORY_SYNC_IN_PLACE=1` (that path keeps its own bytes). A page that cannot be read is
+//! skipped, as the whole-page pass skips it.
 
 use super::host::HostHeap;
-use super::{Heap, changed_slots};
+use super::{Heap, flush_sync_batch, sync_parts};
 use crate::watch::{PAGE, Tracked};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -31,105 +37,171 @@ pub(super) fn fits(start: u64, step: u64) -> bool {
     on() && step > 0 && KERNEL_PAGE as u64 % step == 0 && start % step == 0
 }
 
-/// Per host heap (its id): a bit per slot, the slot pending ([`widen`]).
+/// Per host heap (its id): a bit per slot, the slot pending.
 static PENDING: std::sync::Mutex<Option<std::collections::HashMap<u64, Vec<u64>>>> =
     std::sync::Mutex::new(None);
 
-/// Since the last line: pages read in part, bytes read, 4 KiB pages added for pending slots,
+/// Since the last line: pages looked at in part, bytes read, pending slots looked at,
 /// microseconds of the pass's heaps.
 static TOLD: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-/// Adds to `ranges` (sorted, of the heap `[start, end)` with `step`-byte records) the 4 KiB
-/// pages holding a pending slot of every 64 KiB page they touch that the pass would compare
-/// now (`asked`: of a run of slots, those not left to their draws, as
-/// `HostHeap::not_left_to_draws` gives them), and merges them. A pending slot left to its
-/// draws is not compared by either pass. Returns how many 4 KiB pages it added.
-pub(super) fn widen(
-    ranges: &mut Vec<(usize, usize)>,
-    pending: &[u64],
+fn set_range(bits: &mut [u64], a: usize, b: usize) {
+    let mut i = a;
+    while i < b {
+        let w = i / 64;
+        let lo = i % 64;
+        let hi = (b - w * 64).min(64);
+        let mask = if hi - lo == 64 {
+            u64::MAX
+        } else {
+            ((1u64 << (hi - lo)) - 1) << lo
+        };
+        if let Some(word) = bits.get_mut(w) {
+            *word |= mask;
+        }
+        i = w * 64 + hi;
+    }
+}
+
+/// One 64 KiB page part of the heap `[start, end)` (`step`-byte records, slots below
+/// `count`): the slots of the 4 KiB pages `mask` of `page` and the pending slots of the page,
+/// asked about by runs (`asked`: of a run, the slots not left to their draws, ascending).
+/// Appends the slots asked to `out` (ascending), sets the pending bit of every slot looked at
+/// and left, clears it for those asked. Returns how many slots were looked at and how many of
+/// them only for being pending.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn poll(
+    pending: &mut [u64],
+    cand: &mut Vec<u64>,
+    page: usize,
+    mask: u16,
     start: usize,
     end: usize,
     step: usize,
+    count: usize,
     asked: &mut dyn FnMut(std::ops::Range<usize>, &mut Vec<u32>),
-) -> u64 {
-    let mut now: Vec<u32> = Vec::new();
-    let mut pages: Vec<usize> = Vec::new();
-    for &(a, b) in ranges.iter() {
-        for page in a / PAGE..b.div_ceil(PAGE) {
-            if pages.last() != Some(&page) {
-                pages.push(page);
-            }
-        }
+    run_out: &mut Vec<u32>,
+    out: &mut Vec<u32>,
+) -> (u64, u64) {
+    let (lo, hi) = ((page * PAGE).max(start), ((page + 1) * PAGE).min(end));
+    if lo >= hi {
+        return (0, 0);
     }
-    pages.sort_unstable();
-    pages.dedup();
-    let mut added = 0;
-    for page in pages {
-        let (lo, hi) = ((page * PAGE).max(start), ((page + 1) * PAGE).min(end));
-        if lo >= hi {
+    let first = (lo - start) / step;
+    let last = (hi - start).div_ceil(step).min(count);
+    if first >= last {
+        return (0, 0);
+    }
+    let (w0, w1) = (first / 64, last.div_ceil(64));
+    cand.clear();
+    cand.resize(w1 - w0, 0);
+    // The written 4 KiB pages' slots, in words from `w0`.
+    for k in 0..PAGE / KERNEL_PAGE {
+        if mask & (1 << k) == 0 {
             continue;
         }
-        let (first, last) = ((lo - start) / step, (hi - start).div_ceil(step));
-        let mut mask = 0u16;
-        let mut slot = first;
-        while slot < last {
-            let word = pending.get(slot / 64).copied().unwrap_or(0) >> (slot % 64);
-            if word == 0 {
-                slot = (slot / 64 + 1) * 64;
+        let (a, b) = (
+            (page * PAGE + k * KERNEL_PAGE).max(lo),
+            (page * PAGE + (k + 1) * KERNEL_PAGE).min(hi),
+        );
+        if a < b {
+            set_range(
+                cand,
+                (a - start) / step - w0 * 64,
+                ((b - start).div_ceil(step)).min(last) - w0 * 64,
+            );
+        }
+    }
+    let (mut looked, mut for_pending) = (0u64, 0u64);
+    for (i, word) in cand.iter_mut().enumerate() {
+        let w = w0 + i;
+        let mut range = u64::MAX;
+        if w * 64 < first {
+            range &= u64::MAX << (first - w * 64);
+        }
+        if (w + 1) * 64 > last {
+            range &= u64::MAX >> ((w + 1) * 64 - last);
+        }
+        let p = pending.get(w).copied().unwrap_or(0) & range;
+        *word &= range;
+        for_pending += u64::from((p & !*word).count_ones());
+        *word |= p;
+    }
+    for (i, &word) in cand.iter().enumerate() {
+        let w = w0 + i;
+        let mut rest = word;
+        while rest != 0 {
+            let s = rest.trailing_zeros() as usize;
+            let run = (rest >> s).trailing_ones() as usize;
+            rest &= if s + run >= 64 {
+                0
+            } else {
+                u64::MAX << (s + run)
+            };
+            let (a, b) = (w * 64 + s, w * 64 + s + run);
+            looked += run as u64;
+            asked(a..b, run_out);
+            if let Some(p) = pending.get_mut(w) {
+                let bits = if run == 64 {
+                    u64::MAX
+                } else {
+                    ((1u64 << run) - 1) << s
+                };
+                *p |= bits;
+                for &slot in run_out.iter() {
+                    *p &= !(1u64 << (slot as usize % 64));
+                }
+            }
+            out.extend_from_slice(run_out);
+        }
+    }
+    (looked, for_pending)
+}
+
+/// Batches the 4 KiB pages of `asked` (ascending, all in `page` cut to `[lo, hi)`) into
+/// `batch` (page parts with their slots' span in `batch_asked`), touching parts joined.
+#[allow(clippy::too_many_arguments)]
+fn batch_reads(
+    asked: &[u32],
+    start: usize,
+    step: usize,
+    lo: usize,
+    hi: usize,
+    batch: &mut Vec<(usize, usize, usize, usize)>,
+    batch_asked: &mut Vec<u32>,
+    flush: &mut dyn FnMut(&mut Vec<(usize, usize, usize, usize)>, &mut Vec<u32>),
+) {
+    let mut i = 0;
+    while i < asked.len() {
+        let at = start + asked[i] as usize * step;
+        let sub = at / KERNEL_PAGE;
+        let from = (sub * KERNEL_PAGE).max(lo);
+        let mut to = ((sub + 1) * KERNEL_PAGE).min(hi);
+        let mut j = i + 1;
+        loop {
+            while j < asked.len() && start + (asked[j] as usize) * step < to {
+                j += 1;
+            }
+            // The next 4 KiB page holds an asked slot too: one part.
+            if j < asked.len()
+                && (start + asked[j] as usize * step) / KERNEL_PAGE == to / KERNEL_PAGE
+                && to < hi
+            {
+                to = (to + KERNEL_PAGE).min(hi);
                 continue;
             }
-            let s = slot + word.trailing_zeros() as usize;
-            if s >= last {
-                break;
-            }
-            // The run of pending slots from `s`, within this word.
-            let run = (word >> (s - slot)).trailing_ones() as usize;
-            let run_end = (s + run).min(last).min((s / 64 + 1) * 64);
-            asked(s..run_end, &mut now);
-            for &slot in &now {
-                mask |= 1 << ((start + slot as usize * step) % PAGE / KERNEL_PAGE);
-            }
-            slot = run_end;
+            break;
         }
-        if mask != 0 {
-            added += u64::from(mask.count_ones());
-            crate::watch::heap_4k::push_mask(ranges, page, mask, lo, hi);
+        if let Some(&(first_from, _, _, _)) = batch.first()
+            && (batch.last().unwrap().1 != from || to - first_from > MAX_BATCH)
+        {
+            flush(batch, batch_asked);
         }
+        let a = batch_asked.len();
+        batch_asked.extend_from_slice(&asked[i..j]);
+        batch.push((from, to, a, batch_asked.len()));
+        i = j;
     }
-    merge(ranges);
-    added
-}
-
-/// Sorts `ranges` and merges those that touch or overlap.
-pub(super) fn merge(ranges: &mut Vec<(usize, usize)>) {
-    ranges.sort_unstable();
-    let mut kept = 0;
-    for i in 0..ranges.len() {
-        let (a, b) = ranges[i];
-        if kept > 0 && a <= ranges[kept - 1].1 {
-            ranges[kept - 1].1 = ranges[kept - 1].1.max(b);
-        } else {
-            ranges[kept] = (a, b);
-            kept += 1;
-        }
-    }
-    ranges.truncate(kept);
-}
-
-/// The 64 KiB pages `ranges` touch, cut to `[start, end)`, merged.
-fn page_cover(ranges: &[(usize, usize)], start: usize, end: usize) -> Vec<(usize, usize)> {
-    let mut cover: Vec<(usize, usize)> = ranges
-        .iter()
-        .map(|&(a, b)| {
-            (
-                (a / PAGE * PAGE).max(start),
-                (b.div_ceil(PAGE) * PAGE).min(end),
-            )
-        })
-        .filter(|&(a, b)| a < b)
-        .collect();
-    merge(&mut cover);
-    cover
 }
 
 /// The pass's scratch.
@@ -137,9 +209,11 @@ fn page_cover(ranges: &[(usize, usize)], start: usize, end: usize) -> Vec<(usize
 pub(super) struct Scratch {
     bytes: Vec<u8>,
     asked: Vec<u32>,
+    run: Vec<u32>,
+    cand: Vec<u64>,
+    batch: Vec<(usize, usize, usize, usize)>,
+    batch_asked: Vec<u32>,
     changed: Vec<(u32, u64)>,
-    /// Per page read: the earliest retry, and the bytes of it read.
-    pages: std::collections::BTreeMap<usize, (u64, usize)>,
 }
 
 /// [`super::sync_heaps`] for one heap with the switch: `(pages, slots looked at, mirrored)`.
@@ -156,14 +230,47 @@ pub(super) fn heap(
 ) -> (u64, u64, u64) {
     let began = std::time::Instant::now();
     let (s, e, st) = (start as usize, end as usize, step as usize);
-    let mut ranges = written.take_4k(s, e);
+    let mut pages = written.take_4k_pages(s, e);
     let mut retries = heap
         .table_retries
         .as_ref()
         .map(|r| r.lock().unwrap_or_else(|e| e.into_inner()));
     if let Some(retries) = &mut retries {
-        retries.include_due(crate::frame::current(), s, e, &mut ranges);
+        let mut due = Vec::new();
+        retries.include_due(crate::frame::current(), s, e, &mut due);
+        for (a, b) in due {
+            for page in a / PAGE..b.div_ceil(PAGE) {
+                pages.push((page, crate::watch::heap_4k::ALL));
+            }
+        }
+        pages.sort_unstable_by_key(|&(p, _)| p);
+        let mut kept: Vec<(usize, u16)> = Vec::with_capacity(pages.len());
+        for (p, m) in pages.drain(..) {
+            match kept.last_mut() {
+                Some(last) if last.0 == p => last.1 |= m,
+                _ => kept.push((p, m)),
+            }
+        }
+        pages = kept;
     }
+    sync_parts::since(sync_parts::TAKE, began);
+    if pages.is_empty() {
+        return (0, 0, 0);
+    }
+    let noting = std::time::Instant::now();
+    let mut cover: Vec<(usize, usize)> = Vec::with_capacity(pages.len());
+    for &(page, _) in &pages {
+        let (a, b) = ((page * PAGE).max(s), ((page + 1) * PAGE).min(e));
+        match cover.last_mut() {
+            Some(last) if last.1 == a => last.1 = b,
+            _ if a < b => cover.push((a, b)),
+            _ => {}
+        }
+    }
+    super::host::heap_cap::note_writes(&cover, start, step, host.count(), heap.desc.count);
+    super::host::buffer_ranges::note_writes(host, &cover, start, step, heap.desc.count);
+    super::host::buffer_ranges::refresh(start, step, host, heap.desc.count);
+    sync_parts::since(sync_parts::NOTES, noting);
     let mut all = PENDING.lock().unwrap_or_else(|e| e.into_inner());
     let pending = all
         .get_or_insert_with(Default::default)
@@ -173,89 +280,77 @@ pub(super) fn heap(
     if pending.len() < words {
         pending.resize(words, 0);
     }
-    let added = widen(&mut ranges, pending, s, e, st, &mut |run, out| {
-        host.not_left_to_draws(run.start as u64..run.end as u64, out, None)
-    });
-    let cover = page_cover(&ranges, s, e);
-    super::host::heap_cap::note_writes(&cover, start, step, host.count(), heap.desc.count);
-    super::host::buffer_ranges::note_writes(host, &cover, start, step, heap.desc.count);
-    super::host::buffer_ranges::refresh(start, step, host, heap.desc.count);
-    let (mut looked, mut mirrored, mut read) = (0u64, 0u64, 0u64);
-    scratch.pages.clear();
-    for &(from, to) in &ranges {
-        let mut a = from;
-        while a < to {
-            let b = to.min(a + MAX_BATCH);
-            let len = b - a;
-            if scratch.bytes.len() < len {
-                scratch.bytes.resize(len, 0);
-            }
-            let ok = crate::host::read_into(a as *const u8, &mut scratch.bytes[..len]);
-            read += len as u64;
-            let mut p = a;
-            while p < b {
-                let page = p / PAGE;
-                let q = b.min((page + 1) * PAGE);
-                let slots = changed_slots(p, q, s, step, count);
-                looked += slots.end - slots.start;
-                let mut retry_at = u64::MAX;
-                host.not_left_to_draws(
-                    slots.clone(),
-                    &mut scratch.asked,
-                    retries.is_some().then_some(&mut retry_at),
-                );
-                let seen = scratch.pages.entry(page).or_insert((u64::MAX, 0));
-                seen.0 = seen.0.min(retry_at);
-                seen.1 += q - p;
-                let slots = slots.start as usize..slots.end as usize;
-                if ok {
-                    let bytes = &scratch.bytes[..len];
-                    if !scratch.asked.is_empty() {
-                        mirrored += host.mirror_copied_page(
-                            start,
-                            step,
-                            a,
-                            bytes,
-                            &scratch.asked,
-                            &mut scratch.changed,
-                        );
-                    }
-                    host.note_looked_4k(pending, s, st, a, bytes, slots, &scratch.asked);
-                } else {
-                    // Not read: looked at again with its page, as the whole-page pass would.
-                    for slot in slots {
-                        if let Some(w) = pending.get_mut(slot / 64) {
-                            *w |= 1 << (slot % 64);
-                        }
-                    }
-                }
-                p = q;
-            }
-            a = b;
+    let (mut looked, mut mirrored, mut read, mut part, mut for_pending) =
+        (0u64, 0u64, 0u64, 0u64, 0u64);
+    let Scratch {
+        bytes,
+        asked,
+        run,
+        cand,
+        batch,
+        batch_asked,
+        changed,
+    } = scratch;
+    let mut flush = |batch: &mut Vec<(usize, usize, usize, usize)>, batch_asked: &mut Vec<u32>| {
+        if let (Some(f), Some(l)) = (batch.first(), batch.last()) {
+            read += (l.1 - f.0) as u64;
         }
-    }
-    drop(all);
-    let mut part = 0u64;
-    for (&page, &(retry_at, bytes)) in &scratch.pages {
-        let whole = ((page + 1) * PAGE).min(e) - (page * PAGE).max(s);
-        if bytes < whole {
+        flush_sync_batch(host, start, step, batch, batch_asked, bytes, changed)
+    };
+    for &(page, mask) in &pages {
+        let leaving = std::time::Instant::now();
+        let mut retry_at = u64::MAX;
+        asked.clear();
+        let has_retries = retries.is_some();
+        let (l, p) = poll(
+            pending,
+            cand,
+            page,
+            mask,
+            s,
+            e,
+            st,
+            count as usize,
+            &mut |r, o| {
+                host.not_left_to_draws(
+                    r.start as u64..r.end as u64,
+                    o,
+                    has_retries.then_some(&mut retry_at),
+                )
+            },
+            run,
+            asked,
+        );
+        sync_parts::since(sync_parts::NOT_LEFT, leaving);
+        looked += l;
+        for_pending += p;
+        let whole = mask == crate::watch::heap_4k::ALL;
+        if !whole {
             part += 1;
         }
         if let Some(retries) = &mut retries {
-            if bytes >= whole {
+            if whole {
                 retries.after_read(page * PAGE, retry_at);
             } else {
                 retries.after_read_part(page * PAGE, retry_at);
             }
         }
+        let (lo, hi) = ((page * PAGE).max(s), ((page + 1) * PAGE).min(e));
+        let mut flushed = 0u64;
+        batch_reads(asked, s, st, lo, hi, batch, batch_asked, &mut |b, ba| {
+            flushed += flush(b, ba);
+        });
+        mirrored += flushed;
     }
+    mirrored += flush(batch, batch_asked);
+    drop(all);
     for (cell, n) in TOLD
         .iter()
-        .zip([part, read, added, began.elapsed().as_micros() as u64])
+        .zip([part, read, for_pending, began.elapsed().as_micros() as u64])
     {
         cell.fetch_add(n, Relaxed);
     }
-    (scratch.pages.len() as u64, looked, mirrored)
+    (pages.len() as u64, looked, mirrored)
 }
 
 /// Lets go of the pending slots of heaps that are gone (ids not in `live`).
@@ -271,10 +366,10 @@ pub(super) fn line(frames: f64) {
         return;
     }
     crate::watch::heap_4k::line(frames);
-    let [part, read, added, us] = TOLD.each_ref().map(|n| n.swap(0, Relaxed) as f64 / frames);
+    let [part, read, pending, us] = TOLD.each_ref().map(|n| n.swap(0, Relaxed) as f64 / frames);
     tracing::info!(
-        "heap-sync pass by 4 KiB pages per frame (VICTORY_HEAP_SYNC_4K=1): {part:.1} pages read in part, \
-         {:.2} MB read, {added:.1} 4 KiB pages added for slots pending, {:.2} ms",
+        "heap-sync pass by 4 KiB pages per frame (VICTORY_HEAP_SYNC_4K=1): {part:.1} pages looked at in part, \
+         {:.2} MB read, {pending:.0} slots looked at for being pending, {:.2} ms",
         read / 1e6,
         us / 1000.0
     );

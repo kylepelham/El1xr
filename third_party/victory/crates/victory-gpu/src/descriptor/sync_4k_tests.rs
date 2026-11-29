@@ -1,10 +1,10 @@
 //! `VICTORY_HEAP_SYNC_4K` against the whole-page pass, on a model heap: the same journal
-//! stamps (4 KiB, whole page, page), the same pure parts as the pass (`pick`, `push_mask`,
-//! `widen`, `note_looked`) and the prints `HostHeap::mirror_copied_page` keeps.
+//! stamps (4 KiB, whole page, page), the same pure parts as the pass (`pick`, `poll`,
+//! `batch_reads`) and the prints `HostHeap::mirror_copied_page` keeps.
 
 use super::*;
-use crate::descriptor::host::sync_4k_prints::{is_new, note_looked, print_of};
-use crate::watch::heap_4k::{Part4k, pick, push_mask};
+use crate::descriptor::host::sync_4k_prints::{is_new, print_of};
+use crate::watch::heap_4k::{Part4k, pick};
 use std::sync::atomic::{
     AtomicBool, AtomicU64,
     Ordering::{AcqRel, Acquire, Relaxed},
@@ -148,7 +148,10 @@ impl Narrow {
     }
 
     fn pass(&mut self, w: &World, asked: &dyn Fn(usize) -> bool) -> Mirrored {
-        let mut ranges = Vec::new();
+        let mut out = Vec::new();
+        let (mut cand, mut run, mut list) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut batch, mut batch_asked) = (Vec::new(), Vec::new());
+        let mut parts: Vec<(usize, usize, Vec<u32>)> = Vec::new();
         for p in 0..PAGES {
             let stamp = w.page[p].load(Acquire);
             if stamp == 0 {
@@ -167,39 +170,53 @@ impl Narrow {
             if newer {
                 self.seen[p] = Some(stamp);
             }
-            push_mask(&mut ranges, START / PAGE + p, mask, START, END);
-        }
-        if self.pending_on {
-            widen(&mut ranges, &self.pending, START, END, REC, &mut |run, out| {
-                out.clear();
-                out.extend(run.filter(|&s| asked(s)).map(|s| s as u32));
-            });
-        } else {
-            merge(&mut ranges);
-        }
-        let mut out = Vec::new();
-        for (a, b) in ranges {
-            let slots = (a - START) / REC..(b - START) / REC;
-            let bytes = w.bytes(slots.clone());
-            let list: Vec<u32> = slots
-                .clone()
-                .filter(|&s| asked(s))
-                .map(|s| s as u32)
-                .collect();
-            compare(&mut self.prints, &bytes, slots.clone(), &list, &mut out);
-            if self.pending_on {
-                let from = START + slots.start * REC;
-                note_looked(
-                    &self.prints,
-                    &mut self.pending,
-                    START,
-                    REC,
-                    from,
-                    &bytes,
-                    slots,
-                    &list,
-                );
+            if mask == 0 {
+                continue;
             }
+            if !self.pending_on {
+                self.pending.fill(0);
+            }
+            list.clear();
+            let page = START / PAGE + p;
+            poll(
+                &mut self.pending,
+                &mut cand,
+                page,
+                mask,
+                START,
+                END,
+                REC,
+                SLOTS,
+                &mut |r, o| {
+                    o.clear();
+                    o.extend(r.filter(|&s| asked(s)).map(|s| s as u32));
+                },
+                &mut run,
+                &mut list,
+            );
+            let (lo, hi) = ((page * PAGE).max(START), ((page + 1) * PAGE).min(END));
+            let mut take = |b: &mut Vec<(usize, usize, usize, usize)>, ba: &mut Vec<u32>| {
+                for &(from, to, a, z) in b.iter() {
+                    parts.push((from, to, ba[a..z].to_vec()));
+                }
+                b.clear();
+                ba.clear();
+            };
+            batch_reads(&list, START, REC, lo, hi, &mut batch, &mut batch_asked, &mut take);
+        }
+        let mut take = |b: &mut Vec<(usize, usize, usize, usize)>, ba: &mut Vec<u32>| {
+            for &(from, to, a, z) in b.iter() {
+                parts.push((from, to, ba[a..z].to_vec()));
+            }
+            b.clear();
+            ba.clear();
+        };
+        take(&mut batch, &mut batch_asked);
+        for (from, to, list) in parts {
+            let slots = (from - START) / REC..(to - START) / REC;
+            assert!(list.iter().all(|&s| slots.contains(&(s as usize))), "a part misses its slots");
+            let bytes = w.bytes(slots.clone());
+            compare(&mut self.prints, &bytes, slots, &list, &mut out);
         }
         out.sort();
         out
@@ -356,33 +373,61 @@ fn concurrent_writes_are_all_mirrored() {
     }
 }
 
+/// Written 4 KiB page 3 of page 0 and pending slots 130 (4 KiB page 1) and 2048 + 5 (page 1):
+/// the page-0 poll looks at 4 KiB page 3's slots and slot 130 only, asks each once, and the
+/// reads cover the 4 KiB pages of the slots asked; a slot left stays pending.
 #[test]
-fn pending_slots_widen_only_the_pages_read() {
+fn a_poll_looks_at_written_and_pending_slots_once() {
     let mut pending = vec![0u64; SLOTS.div_ceil(64)];
-    // Slot 130 (4 KiB page 1 of page 0) and slot 2048 + 5 (page 1).
     for slot in [130usize, 2048 + 5] {
         pending[slot / 64] |= 1 << (slot % 64);
     }
-    let mut ranges = vec![(START + 3 * KERNEL_PAGE, START + 4 * KERNEL_PAGE)];
-    let mut all = |run: std::ops::Range<usize>, out: &mut Vec<u32>| {
-        out.clear();
-        out.extend(run.map(|s| s as u32));
-    };
-    assert_eq!(widen(&mut ranges, &pending, START, END, REC, &mut all), 1);
+    let (mut cand, mut run, mut out) = (Vec::new(), Vec::new(), Vec::new());
+    let mut seen: Vec<usize> = Vec::new();
+    let (looked, for_pending) = poll(
+        &mut pending,
+        &mut cand,
+        START / PAGE,
+        1 << 3,
+        START,
+        END,
+        REC,
+        SLOTS,
+        &mut |r, o| {
+            seen.extend(r.clone());
+            o.clear();
+            // Slot 400 (in 4 KiB page 3) is left to its draws.
+            o.extend(r.filter(|&s| s != 400).map(|s| s as u32));
+        },
+        &mut run,
+        &mut out,
+    );
+    let mut want: Vec<usize> = (384..512).collect();
+    want.insert(0, 130);
+    assert_eq!(seen, want);
+    assert_eq!((looked, for_pending), (129, 1));
+    assert_eq!(out.len(), 128);
+    assert!(pending[400 / 64] & (1 << (400 % 64)) != 0, "left slot not pending");
+    assert!(pending[130 / 64] & (1 << (130 % 64)) == 0, "asked slot still pending");
+    assert!(pending[(2048 + 5) / 64] & (1 << 5) != 0, "another page's slot touched");
+    let (mut batch, mut batch_asked) = (Vec::new(), Vec::new());
+    let mut flushed = Vec::new();
+    batch_reads(&out, START, REC, START, START + PAGE, &mut batch, &mut batch_asked, &mut |b, ba| {
+        flushed.extend(b.drain(..).map(|(f, t, a, z)| (f, t, ba[a..z].len())));
+        ba.clear();
+    });
+    flushed.extend(batch.drain(..).map(|(f, t, a, z)| (f, t, batch_asked[a..z].len())));
     assert_eq!(
-        ranges,
+        flushed,
         vec![
-            (START + KERNEL_PAGE, START + 2 * KERNEL_PAGE),
-            (START + 3 * KERNEL_PAGE, START + 4 * KERNEL_PAGE)
+            (START + KERNEL_PAGE, START + 2 * KERNEL_PAGE, 1),
+            (START + 3 * KERNEL_PAGE, START + 4 * KERNEL_PAGE, 127)
         ]
     );
-    let mut ranges = vec![(START + 2 * KERNEL_PAGE, START + 3 * KERNEL_PAGE)];
-    widen(&mut ranges, &pending, START, END, REC, &mut all);
-    assert_eq!(ranges, vec![(START + KERNEL_PAGE, START + 3 * KERNEL_PAGE)]);
-    // Left to its draws now: not read for it.
-    let mut ranges = vec![(START + 2 * KERNEL_PAGE, START + 3 * KERNEL_PAGE)];
-    widen(&mut ranges, &pending, START, END, REC, &mut |_, out| out.clear());
-    assert_eq!(ranges, vec![(START + 2 * KERNEL_PAGE, START + 3 * KERNEL_PAGE)]);
+    // Nothing asked: nothing read.
+    let mut none = 0;
+    batch_reads(&[], START, REC, START, START + PAGE, &mut batch, &mut batch_asked, &mut |_, _| none += 1);
+    assert!(batch.is_empty() && none == 0);
 }
 
 #[test]

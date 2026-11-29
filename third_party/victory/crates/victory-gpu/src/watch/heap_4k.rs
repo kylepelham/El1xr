@@ -1,7 +1,7 @@
 //! (watchcut, #448) `VICTORY_HEAP_SYNC_4K=1` (read at start; off by default): the pass over
 //! records the title copies into its descriptor heaps as bytes (`descriptor::sync_heaps`)
 //! takes, of a changed 64 KiB heap page, only the 4 KiB pages written since it last took the
-//! page ([`Tracked::take_4k`]), where the journal knows them (`VICTORY_WATCH_4K=1`: the
+//! page ([`Tracked::take_4k_pages`]), where the journal knows them (`VICTORY_WATCH_4K=1`: the
 //! kernel's and the 4 KiB guards' answers). A page it does not know them of is taken whole,
 //! as before.
 //!
@@ -117,42 +117,12 @@ fn stamps(page: usize) -> ([u64; SUBS_PER_PAGE], u64) {
     (subs, whole)
 }
 
-/// Appends the 4 KiB pages `mask` of `page` cut to `[from, to)` to `out`, joining touching
-/// ranges.
-pub(crate) fn push_mask(
-    out: &mut Vec<(usize, usize)>,
-    page: usize,
-    mask: u16,
-    from: usize,
-    to: usize,
-) {
-    let mut k = 0;
-    while k < SUBS_PER_PAGE {
-        if mask & (1 << k) == 0 {
-            k += 1;
-            continue;
-        }
-        let first = k;
-        while k < SUBS_PER_PAGE && mask & (1 << k) != 0 {
-            k += 1;
-        }
-        let a = (page * PAGE + first * KERNEL_PAGE).max(from);
-        let b = (page * PAGE + k * KERNEL_PAGE).min(to);
-        if a >= b {
-            continue;
-        }
-        match out.last_mut() {
-            Some((_, last)) if *last == a => *last = b,
-            _ => out.push((a, b)),
-        }
-    }
-}
-
 impl Tracked {
-    /// [`Tracked::take`], with the pages narrowed to their 4 KiB pages written since the last
-    /// take ([`pick`]): the ranges are 4 KiB-aligned within the page. Pages not wholly inside
-    /// `[from, to)` are taken whole and stay changed, as `take` leaves them.
-    pub(crate) fn take_4k(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
+    /// [`Tracked::take`], with each page narrowed to its 4 KiB pages written since the last
+    /// take ([`pick`]): the changed pages and their 4 KiB pages (bit k: the k-th; [`ALL`]:
+    /// whole). Pages not wholly inside `[from, to)` are taken whole and stay changed, as `take`
+    /// leaves them.
+    pub(crate) fn take_4k_pages(&self, from: usize, to: usize) -> Vec<(usize, u16)> {
         let (from, to) = (from.max(self.start), to.min(self.end));
         if from >= to {
             return Vec::new();
@@ -166,7 +136,7 @@ impl Tracked {
             .get_or_insert_with(Default::default)
             .entry(self.start)
             .or_default();
-        let mut out: Vec<(usize, usize)> = Vec::new();
+        let mut out: Vec<(usize, u16)> = Vec::new();
         let mut told = [0u64; 4];
         for (page, write) in pages {
             let last = seen.get(&page).copied();
@@ -201,7 +171,9 @@ impl Tracked {
             } else {
                 told[3] += u64::from(mask.count_ones());
             }
-            push_mask(&mut out, page, mask, from, to);
+            if mask != 0 {
+                out.push((page, mask));
+            }
         }
         for (cell, n) in TOLD.iter().zip(told) {
             if n > 0 {
@@ -294,19 +266,5 @@ mod tests {
         assert_eq!(keep, Some(Part4k { at: 9, taken: 1 << 7 }));
         assert_eq!(pick(Some(9), 9, keep, &subs(&[(7, 9)]), 9), (ALL & !(1 << 7), None));
         assert_eq!(pick(Some(8), 8, None, &subs(&[(2, 8), (7, 8)]), 0).0, 0);
-    }
-
-    #[test]
-    fn masks_become_4k_ranges_cut_and_joined() {
-        let mut out = Vec::new();
-        push_mask(&mut out, 1, 0b1000_0000_0000_0111, PAGE + 100, 2 * PAGE);
-        push_mask(&mut out, 2, 0b1, 0, usize::MAX);
-        assert_eq!(
-            out,
-            vec![
-                (PAGE + 100, PAGE + 3 * KERNEL_PAGE),
-                (PAGE + 15 * KERNEL_PAGE, 2 * PAGE + KERNEL_PAGE),
-            ]
-        );
     }
 }
