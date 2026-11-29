@@ -96,6 +96,7 @@ fn switches_in_the_shader_cache_key_are_retranslate() {
         "VICTORY_NATIVE_SHADOW",
         "VICTORY_NATIVE_SHADOW_AUTO",
         "VICTORY_NATIVE_VBUFFER",
+        "VICTORY_NATIVE_VBUFFER_NEAR",
         "VICTORY_HEAP_VIEW_ADDRESS",
         "VICTORY_MASK_ELSEWHERE",
         "VICTORY_LOOP_CAP_WATCH",
@@ -405,6 +406,42 @@ fn a_menu_choice_survives_the_next_play_launch_and_resets_to_the_monitor() {
     assert!(cleared.is_empty());
     let plan = crate::render_plan::plan(|n| launcher.get(n).cloned(), monitor).unwrap();
     assert!(plan.defaulted);
+}
+
+/// The player menu's rows chosen in one run reach the next play launch: written to the file,
+/// read back without problems, taken into the environment (the launcher's copy and `init`'s),
+/// and read there as the values chosen, restart-only ones (skip intro, mute, trainer) included.
+#[test]
+fn player_menu_choices_round_trip_to_the_next_launch() {
+    let chosen = map(&[
+        ("VICTORY_WINDOW_MODE", "borderless"),
+        ("VICTORY_SKIP_INTRO", "1"),
+        ("VICTORY_MUTE", "1"),
+        ("VICTORY_MOD_MENU", "0"),
+        ("VICTORY_PRESENT_TEARING", "1"),
+        ("VICTORY_PRESENT_CAP", "60"),
+        ("VICTORY_PRESENT_SYNC", "1"),
+        ("VICTORY_OVERLAY", "0"),
+        ("VICTORY_REPORT_KEY", "1"),
+    ]);
+    for (name, value) in &chosen {
+        let info = info(name).unwrap_or_else(|| panic!("{name}"));
+        assert!(valid(info.kind, value), "{name}={value}");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.toml");
+    write_file(&path, &merged(&BTreeMap::new(), &BTreeMap::new(), &chosen)).unwrap();
+    let (file, problems) = parse_file(&std::fs::read_to_string(&path).unwrap());
+    assert!(problems.is_empty(), "{problems:?}");
+    assert_eq!(file, chosen);
+    // The launcher's tuned set turns the trainer on; the file's value wins over it.
+    let mut env = map(&[("VICTORY_NATIVE_DEFAULT", "1")]);
+    env.extend(file.clone());
+    let from_file = file_values_in_env(&file, |n| env.get(n).cloned());
+    assert_eq!(from_file.len(), chosen.len(), "{from_file:?}");
+    for (name, value) in &chosen {
+        assert_eq!(env.get(name), Some(value), "{name}");
+    }
 }
 
 #[test]

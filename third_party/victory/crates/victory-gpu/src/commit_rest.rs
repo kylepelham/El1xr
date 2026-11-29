@@ -185,6 +185,7 @@ pub(crate) fn log(regions: &[Region], private: u64, title_heap_committed: u64) {
         top.join(", "),
         crate::heap_trim::frag_line(),
     );
+    crate::texpool::log_pieces();
 }
 
 #[cfg(test)]

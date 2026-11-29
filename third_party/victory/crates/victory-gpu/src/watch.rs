@@ -54,6 +54,7 @@ pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
     })
 }
 
+mod fault_predict;
 mod guard4k;
 
 /// (feedcard, #88) `VICTORY_GUARD_4K_JOIN`, for the flush profile's line.
@@ -807,6 +808,7 @@ fn port6_count(what: usize, n: u64) {
 /// Renderer port #6's line of the frame lines, per frame.
 pub(crate) fn port_guard_line(frames: f64) {
     guard4k::line(frames);
+    fault_predict::line(frames);
     if frames <= 0.0 {
         return;
     }
@@ -2409,7 +2411,11 @@ fn ask_once_quiet(ranges: &[(usize, usize)]) {
                 c[7]
             );
         }
-        if guard_hot() > 0 && frame % 512 == 0 {
+        // (racefix #57) Once a window: this block already runs every 512 frames, so `frame % 512`
+        // here almost never held and the line never printed (Part AF box 2). Under
+        // `VICTORY_GUARD_4K=1` a fault opens its 4 KiB page and the block stays in `protected`, so
+        // the checks never reach `stays_open`: expect 0 then.
+        if guard_hot() > 0 {
             tracing::info!(
                 "blocks of view memory left without their guard so far (VICTORY_GUARD_HOT={}): {}",
                 guard_hot(),
@@ -5629,12 +5635,43 @@ pub fn title_memory_reading() -> Reading {
 /// [`title_memory_reading`] for `[at, at + len)` only: changes of mapping
 /// elsewhere go on meanwhile.
 pub fn title_memory_reading_range(at: usize, len: usize) -> Reading {
-    Reading(
+    use std::sync::atomic::Ordering::Relaxed;
+    let asked = std::time::Instant::now();
+    let reading = Reading(
         shards(at, len)
             .into_iter()
-            .map(|s| MAPPING[s].read().unwrap_or_else(|e| e.into_inner()))
+            .map(|s| match MAPPING[s].try_read() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    READERS_WAITING[s].fetch_add(1, Relaxed);
+                    let guard = MAPPING[s].read().unwrap_or_else(|e| e.into_inner());
+                    READERS_WAITING[s].fetch_sub(1, Relaxed);
+                    guard
+                }
+            })
             .collect(),
-    )
+    );
+    READ_WAIT_US.fetch_max(asked.elapsed().as_micros() as u64, Relaxed);
+    reading
+}
+
+/// Reads in place waiting for each shard of [`MAPPING`] (`VICTORY_REMAP_LOCK_RUNS` yields to them
+/// between runs).
+static READERS_WAITING: [std::sync::atomic::AtomicU32; SHARDS] = [const { std::sync::atomic::AtomicU32::new(0) }; SHARDS];
+
+/// Whether a read in place waits for a shard of `[at, at + len)`.
+pub fn title_memory_readers_waiting(at: usize, len: usize) -> bool {
+    shards(at, len).into_iter().any(|s| READERS_WAITING[s].load(std::sync::atomic::Ordering::Relaxed) != 0)
+}
+
+/// The longest wait of a read in place for the remapping lock since the last asking, in
+/// microseconds (the remap calls split line; `VICTORY_REMAP_LOCK_RUNS` shortens it).
+static READ_WAIT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`READ_WAIT_US`], taken.
+pub fn title_memory_reading_longest_wait_us() -> u64 {
+    READ_WAIT_US.swap(0, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// [`title_memory_reading_range`] if it can be had at once: `None` while
@@ -5749,10 +5786,12 @@ fn install() {
     };
     unsafe extern "system" fn on_write(info: *mut EXCEPTION_POINTERS) -> i32 {
         let began = crate::title_waits::fault_start();
+        let path = crate::title_path::fault_start();
         // SAFETY: as for `on_write_untimed`.
         let answer = unsafe { on_write_untimed(info) };
         if answer == EXCEPTION_CONTINUE_EXECUTION {
             crate::title_waits::fault_end(began);
+            crate::title_path::fault_end(path);
         }
         answer
     }

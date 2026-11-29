@@ -567,8 +567,8 @@ impl Selftest {
         steps.push(Step::Grab(format!("menu-{at}s-player-live-{}.png", file_part(name))));
         steps.push(Step::Press(back));
         steps.push(Step::Restored { name, from });
-        // Advanced: its entry, the full menu, Esc back to the entry.
-        steps.push(Step::Press(Key::NextTab));
+        // Advanced: its entry (the last tab), the full menu, Esc back to the entry.
+        steps.extend((2..player::ADVANCED).map(|_| Step::Press(Key::NextTab)));
         steps.push(Step::Press(Key::Enter));
         steps.push(Step::AdvancedOpen);
         steps.push(Step::Settle);
@@ -763,7 +763,7 @@ mod tests {
         let logs: Vec<&str> = out.iter().filter_map(|o| match o { Out::Log(s) => Some(s.as_str()), _ => None }).collect();
         let count = |s: &str| logs.iter().filter(|l| l.contains(s)).count();
         for (i, title) in super::super::player::TITLES.iter().enumerate() {
-            assert_eq!(count(&format!("tab {}/4 {title} drawn", i + 1)), 2, "{logs:#?}");
+            assert_eq!(count(&format!("tab {}/5 {title} drawn", i + 1)), 2, "{logs:#?}");
         }
         assert_eq!(count("value set VICTORY_OVERLAY \"1\" -> \"0\""), 2, "{logs:#?}");
         assert_eq!(count("value restored VICTORY_OVERLAY -> \"1\""), 2);
@@ -773,7 +773,8 @@ mod tests {
         assert!(count("hints for the Pad: D-pad select") == 1, "{logs:#?}");
         let grabs: Vec<&str> = out.iter().filter_map(|o| match o { Out::Grab(s) => Some(s.as_str()), _ => None }).collect();
         assert_eq!(grabs[0], "menu-1s-player-01-display.png");
-        assert_eq!(grabs[3], "menu-1s-player-04-advanced.png");
+        assert_eq!(grabs[3], "menu-1s-player-04-game.png");
+        assert_eq!(grabs[4], "menu-1s-player-05-advanced.png");
         assert!(grabs.contains(&"menu-1s-player-advanced.png"));
         assert!(!d.menu.open && !d.blocked());
         assert!(d.model.pending_restart().is_empty());

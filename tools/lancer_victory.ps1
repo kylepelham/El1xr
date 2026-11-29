@@ -96,6 +96,11 @@
   equivalent to prepending -skipToIIS to the title arguments) without affecting story cutscenes. Set before -Override
   so -Override @{ VICTORY_SKIP_INTRO = '0' } still wins.
 
+.PARAMETER WindowMode
+  Optional. windowed or borderless (VICTORY_WINDOW_MODE): borderless covers the whole monitor the game window is on,
+  with no frame. Without it the choice saved from the in-game menu's Display tab (Window mode) applies, else windowed.
+  Set after the settings file and before -Override, so -Override @{ VICTORY_WINDOW_MODE = 'windowed' } still wins.
+
 .PARAMETER DataDir
   Optional. Isolated data directory for saves and persistent local storage (VICTORY_DATA_DIR). Set before -Override so
   -Override @{ VICTORY_DATA_DIR = '...' } still wins.
@@ -152,6 +157,7 @@ param(
     [switch]$Quality,
     [switch]$Mute,
     [switch]$SkipIntro,
+    [ValidateSet('windowed', 'borderless')][string]$WindowMode,
     [switch]$FrameGen,
     [string]$StreamlineDir,
     [string]$DataDir,
@@ -353,7 +359,26 @@ if (-not $NoTunedSettings) {
         VICTORY_SWEEP_FAST               = '1'         # batch 5AB streaming bundle: texture sweep resumes faster (p99 137 vs 156-196 ms, worst frame 802 vs 958-2168 ms)
         VICTORY_PLACED_FIRST_MIP_ARRAY   = '1'         # batch 5AB streaming bundle: placed array textures described from their first mip
         VICTORY_POOL_FENCE_REST          = '1'         # batch 5AB streaming bundle: pool pieces rest on their fence before reuse (held 0)
+        VICTORY_BAKE_WORLD_OWN           = '1'         # batch 5AB: world bake draws make only their own textures (world bake stalls 0 vs 93-98, >250 ms frames 4 vs 7-10)
+        VICTORY_HEAP_VIEW_ADDRESS        = '1'         # batch 5AC: descriptors read as data by address (with MASK_ELSEWHERE + VOLUMETRICS_WIDE=2: refused=0, refused_ahead=0)
+        VICTORY_MASK_ELSEWHERE           = '1'         # batch 5AC: lane masks holding lanes elsewhere translate (zero refused pipelines)
+        VICTORY_VOLUMETRICS_WIDE         = '2'         # batch 5AC: all three water volumetrics shaders in 32-lane waves (zero refused pipelines)
+        VICTORY_HEAP_POOL_TRIM           = '1'         # batch 5AC: empty heap pool blocks released after 10 s idle (private -0.72 GB)
+        VICTORY_DROP_DXIL_AHEAD          = '1'         # batch 5AC: translated DXIL dropped after translate-ahead too (585 MB -> 0)
+        VICTORY_TRIM_IDLE_RINGS          = '1'         # batch 5AC: idle upload/staging rings trimmed (private -0.99 GB)
+        VICTORY_CLEAN_LOCKFREE           = '1'         # batch 5AC: clean checks read page stamps without the lock (clean 2.2 -> 0.7 ms)
+        VICTORY_DETILE_FIXED_RUNS        = '1'         # batch 5AC: detiler copies fixed-size runs (detiling 7.6 -> 5.5 ms, byte-exact)
+        VICTORY_MOD_MENU                 = '1'         # Kyle 2026-11-28: El1xr ships with the F8 trainer on (finds the title's script natives at start)
+        VICTORY_LAND_BEFORE_REMAP        = '1'         # batch 5AF: card writes land before a title remap (with BUDGET_END_NO_WAIT: cw_fps +2.3/+1.8 ABBA, p99 66 -> 59 ms)
+        VICTORY_BUDGET_END_NO_WAIT       = '1'         # batch 5AF: budget end pass drops its redundant wait (~42 waits/frame, 0 slots lost)
+        VICTORY_SUBPAGES_SKIP            = '1'         # batch 5AC/AF: 4 KiB guard refreshes skip the sub-page table (subpages 1.1 -> 0.05 ms)
+        VICTORY_HEAP_KEEP_BATCH          = '1'         # batch 5AF: heap buffer keeps applied after the view makes (-7% per slot, identical state)
+        VICTORY_HEAP_NET_SPREAD          = '1'         # batch 5AF: safety-net heap pass spread over 8192-slot parts (hitches 7 -> 1, fps neutral)
+        VICTORY_AMBIENT_TILED            = '1'         # batch 5AF: ambient cover pass tiled (identical image)
+        VICTORY_SCRUB_KEEP_INT           = '1'         # batch 5AF: NaN scrub keeps integer outputs (110 pipelines, 0 refused, no specks)
+        VICTORY_FIXED_TRIPS_CHAIN        = '1'         # batch 5AF: fixed-trip loops chained, no loop cap on a467d848/8992ac65/f9b6e272 (fuller cell lighting)
         VICTORY_MENU                     = '1'         # in-game settings menu: F9 (or View+Menu held 1 s); inert while closed
+        VICTORY_MENU_PLAYER              = '1'         # F9 opens the player menu (Display/Performance/Game); the full menu is under Advanced
     }
     foreach ($name in $tuned.Keys) {
         Set-Item -Path "Env:$name" -Value $tuned[$name]
@@ -422,6 +447,9 @@ if ($env:VICTORY_FRAME_GEN -eq 'dlss') {
 if ($SkipIntro) {
     $env:VICTORY_SKIP_INTRO = '1'
 }
+if ($WindowMode) {
+    $env:VICTORY_WINDOW_MODE = $WindowMode
+}
 if ($PSBoundParameters.ContainsKey('DataDir') -and $DataDir) {
     $env:VICTORY_DATA_DIR = $DataDir
 }
@@ -431,6 +459,8 @@ foreach ($name in $Override.Keys) {
 }
 if ($AutoA) {
     $env:VICTORY_AUTO_A = '150'
+    # A is jump in the world: stop the taps at the world's first frame (a fast boot gets there in ~30 s).
+    if (-not $env:VICTORY_AUTO_A_UNTIL_WORLD) { $env:VICTORY_AUTO_A_UNTIL_WORLD = '1' }
 }
 if ($FrametimeDump) {
     $env:VICTORY_FRAMETIME_DUMP = '1'

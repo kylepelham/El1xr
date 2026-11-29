@@ -768,8 +768,10 @@ fn cvt_norm16_reference(bits: u16, signed: bool) -> u16 {
     p.round_ties_even() as i32 as u16
 }
 
-#[test]
-fn v_cvt_norm_i16_and_u16_f16_round_the_exact_product() {
+/// `v_cvt_norm_*16_f16` against the exact product, rounded once. One test per instruction: each
+/// is ~1,200 one-dispatch cases on two devices (100 s under load), so the gate's shards can run
+/// them side by side.
+fn cvt_norm16_rounds_the_exact_product(op: u16, signed: bool, what: &str) {
     // Every 251st f16 pattern, plus the values where an f32 product would
     // round before the rounding to an integer, ties, and the edges.
     let mut bits: Vec<u16> = (0..=u16::MAX).step_by(251).collect();
@@ -778,23 +780,28 @@ fn v_cvt_norm_i16_and_u16_f16_round_the_exact_product() {
         0x3BFF, 0xBBFF, 0x3C00, 0xBC00, 0x3C01, 0x7BFF, 0x7C00, 0xFC00, 0x7E00, 0xFE00, 0x7C01,
         0x3A9B, 0xBA9B, 0x2E66, 0x1400,
     ]);
-    for (op, signed, what) in [
-        (0x063u16, true, "v_cvt_norm_i16_f16"),
-        (0x064, false, "v_cvt_norm_u16_f16"),
-    ] {
-        // v_cvt_norm_*16_f16 v0, v1 (VOP1); v0's high half starts at 0.
-        let shader = build_valu_cs(&[vop1(0x001, 0, 128), vop1(op, 0, vgpr(1))]);
-        let inputs: Vec<[u32; 4]> = bits.iter().map(|&b| [u32::from(b), 0, 0, 0]).collect();
-        run_cases(&shader, &inputs, |backend, i, _, got| {
-            let want = cvt_norm16_reference(bits[i], signed);
-            assert_eq!(
-                got,
-                u32::from(want),
-                "{backend}: {what}({:#06x}) = {got:#010x}, want {want:#06x}",
-                bits[i],
-            );
-        });
-    }
+    // v_cvt_norm_*16_f16 v0, v1 (VOP1); v0's high half starts at 0.
+    let shader = build_valu_cs(&[vop1(0x001, 0, 128), vop1(op, 0, vgpr(1))]);
+    let inputs: Vec<[u32; 4]> = bits.iter().map(|&b| [u32::from(b), 0, 0, 0]).collect();
+    run_cases(&shader, &inputs, |backend, i, _, got| {
+        let want = cvt_norm16_reference(bits[i], signed);
+        assert_eq!(
+            got,
+            u32::from(want),
+            "{backend}: {what}({:#06x}) = {got:#010x}, want {want:#06x}",
+            bits[i],
+        );
+    });
+}
+
+#[test]
+fn v_cvt_norm_i16_f16_rounds_the_exact_product() {
+    cvt_norm16_rounds_the_exact_product(0x063, true, "v_cvt_norm_i16_f16");
+}
+
+#[test]
+fn v_cvt_norm_u16_f16_rounds_the_exact_product() {
+    cvt_norm16_rounds_the_exact_product(0x064, false, "v_cvt_norm_u16_f16");
 }
 
 #[test]
@@ -3023,13 +3030,11 @@ fn normalized_reference(code: u32, bits: u32, signed: bool) -> u32 {
     }
 }
 
-#[test]
-fn normalized_buffer_fields_load_the_nearest_float() {
+/// Normalized buffer fields of `formats` (format, bits, signed) load the nearest float. Split by
+/// format family into tests the gate's shards can run side by side (all eight took 113 s in one).
+fn normalized_buffer_fields_load_the_nearest_float(formats: &[(u8, u32, bool)]) {
     use lower::isa_fixes::Fix;
-    // (format, bits, signed): 8_UNORM, 8_SNORM, 16_UNORM, 16_SNORM, 2_10_10_10_UNORM and
-    // _SNORM (x: 10 bits), 10_10_10_2_UNORM and _SNORM (x: 2 bits).
-    let formats = [(1u8, 8u32, false), (2, 8, true), (7, 16, false), (8, 16, true), (50, 10, false), (51, 10, true), (44, 2, false), (45, 2, true)];
-    for (format, bits, signed) in formats {
+    for &(format, bits, signed) in formats {
         let mut body = buffer_store_dword(1, 8, 0).to_vec();
         body.extend(mtbuf(0, 0, 8, format));
         let shader = build_cs_with(Fix::NormNearest, true, &body, 1);
@@ -3039,6 +3044,30 @@ fn normalized_buffer_fields_load_the_nearest_float() {
             assert_eq!(got, want, "{backend}: format {format} code {a:#x} = {got:#010x}, want {want:#010x}");
         });
     }
+}
+
+/// 8_UNORM and 8_SNORM.
+#[test]
+fn normalized_8_bit_buffer_fields_load_the_nearest_float() {
+    normalized_buffer_fields_load_the_nearest_float(&[(1, 8, false), (2, 8, true)]);
+}
+
+/// 16_UNORM and 16_SNORM.
+#[test]
+fn normalized_16_bit_buffer_fields_load_the_nearest_float() {
+    normalized_buffer_fields_load_the_nearest_float(&[(7, 16, false), (8, 16, true)]);
+}
+
+/// 2_10_10_10_UNORM and _SNORM (x: 10 bits).
+#[test]
+fn normalized_10_bit_buffer_fields_load_the_nearest_float() {
+    normalized_buffer_fields_load_the_nearest_float(&[(50, 10, false), (51, 10, true)]);
+}
+
+/// 10_10_10_2_UNORM and _SNORM (x: 2 bits).
+#[test]
+fn normalized_2_bit_buffer_fields_load_the_nearest_float() {
+    normalized_buffer_fields_load_the_nearest_float(&[(44, 2, false), (45, 2, true)]);
 }
 
 /// `VICTORY_F16_ROUND_MODE=1`: `v_cvt_f16_f32` rounds as MODE's 16/64-bit field says.

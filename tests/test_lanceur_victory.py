@@ -95,7 +95,26 @@ REGLAGES = {
     "VICTORY_SWEEP_FAST": "1",
     "VICTORY_PLACED_FIRST_MIP_ARRAY": "1",
     "VICTORY_POOL_FENCE_REST": "1",
+    "VICTORY_BAKE_WORLD_OWN": "1",
+    "VICTORY_HEAP_VIEW_ADDRESS": "1",
+    "VICTORY_MASK_ELSEWHERE": "1",
+    "VICTORY_VOLUMETRICS_WIDE": "2",
+    "VICTORY_HEAP_POOL_TRIM": "1",
+    "VICTORY_DROP_DXIL_AHEAD": "1",
+    "VICTORY_TRIM_IDLE_RINGS": "1",
+    "VICTORY_CLEAN_LOCKFREE": "1",
+    "VICTORY_DETILE_FIXED_RUNS": "1",
+    "VICTORY_MOD_MENU": "1",
+    "VICTORY_LAND_BEFORE_REMAP": "1",
+    "VICTORY_BUDGET_END_NO_WAIT": "1",
+    "VICTORY_SUBPAGES_SKIP": "1",
+    "VICTORY_HEAP_KEEP_BATCH": "1",
+    "VICTORY_HEAP_NET_SPREAD": "1",
+    "VICTORY_AMBIENT_TILED": "1",
+    "VICTORY_SCRUB_KEEP_INT": "1",
+    "VICTORY_FIXED_TRIPS_CHAIN": "1",
     "VICTORY_MENU": "1",
+    "VICTORY_MENU_PLAYER": "1",
     "VICTORY_ASYNC_SUBMIT": "1",
 }
 # -Quality, par-dessus la table (lu dans le bloc `if ($Quality)` du lanceur).
@@ -586,6 +605,28 @@ def test_mute_switch_sets_victory_mute_and_allows_override(tmp_path, faux_outil)
     )
     assert fini.returncode == CODE_SORTIE_VICTORY, fini.stderr
     assert _valeurs(fini.stdout)["VICTORY_MUTE"] == "0"
+
+
+def test_window_mode_sets_victory_window_mode_and_allows_override(tmp_path, faux_outil):
+    texte = _lanceur()
+    assert "[ValidateSet('windowed', 'borderless')][string]$WindowMode" in texte
+
+    fini, _, _, _ = _lancer(tmp_path / "default", faux_outil, echo=("VICTORY_WINDOW_MODE",))
+    assert fini.returncode == CODE_SORTIE_VICTORY, fini.stderr
+    assert _valeurs(fini.stdout)["VICTORY_WINDOW_MODE"] == "unset"
+
+    fini, _, _, _ = _lancer(
+        tmp_path / "borderless", faux_outil, echo=("VICTORY_WINDOW_MODE",), commande="-WindowMode borderless"
+    )
+    assert fini.returncode == CODE_SORTIE_VICTORY, fini.stderr
+    assert _valeurs(fini.stdout)["VICTORY_WINDOW_MODE"] == "borderless"
+
+    fini, _, _, _ = _lancer(
+        tmp_path / "override", faux_outil, echo=("VICTORY_WINDOW_MODE",),
+        commande="-WindowMode borderless -Override @{ VICTORY_WINDOW_MODE = 'windowed' }",
+    )
+    assert fini.returncode == CODE_SORTIE_VICTORY, fini.stderr
+    assert _valeurs(fini.stdout)["VICTORY_WINDOW_MODE"] == "windowed"
 
 
 def test_frame_gen_switch_adds_what_dlss_g_needs(tmp_path, faux_outil):

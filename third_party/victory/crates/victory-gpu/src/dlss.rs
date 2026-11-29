@@ -299,8 +299,14 @@ pub(crate) fn record(
         },
     ];
     // The feature's input size is the largest the colour texture holds, so
-    // that a dynamic render size inside it needs no new feature.
-    let (in_w, in_h) = (colour.Width as u32, colour.Height);
+    // that a dynamic render size inside it needs no new feature; with
+    // VICTORY_LIVE_RES_FIT=1 the size drawn (a new feature at each live
+    // size, as the restart path makes it).
+    let (in_w, in_h) = if victory_core::live_resolution::fit_active() {
+        (render[0].min(colour.Width as u32), render[1].min(colour.Height))
+    } else {
+        (colour.Width as u32, colour.Height)
+    };
     let flags = dlss_create_flags(
         colour.Format.0,
         inputs.near,

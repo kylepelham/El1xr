@@ -70,7 +70,9 @@ fn warp_card_words_reach_the_mirror_and_start_from_zero() {
     let slot = card_gpu + 2 * card_budget::SLOT;
     let chunk_bytes = AHEAD_SLOTS * AHEAD_SLOT;
     let mut runs = Vec::new();
-    for on_card in [false, true, true] {
+    // The last run: the end pass without its wait (`VICTORY_BUDGET_END_NO_WAIT`):
+    // the clamps ahead ended with one.
+    for (on_card, wait) in [(false, true), (true, true), (true, true), (true, false)] {
         let (_mirror, mirror_ptr, mirror_gpu) = warp.shared_buffer(256);
         let (back, back_ptr, _) = warp.shared_buffer(chunk_bytes + 256);
         let chunk = warp.default_uav(chunk_bytes);
@@ -83,7 +85,7 @@ fn warp_card_words_reach_the_mirror_and_start_from_zero() {
         let mut chunks = [(chunk.clone(), false)];
         record_ahead_with(&warp.clamp, &warp.list, budget, &mut chunks, &jobs);
         if on_card {
-            card_budget::record_end(&warp.list, &pass, slot, mirror_gpu);
+            card_budget::record_end(&warp.list, &pass, slot, mirror_gpu, wait);
         }
         done_on(&warp.list, &chunk);
         // SAFETY: an open list and live buffers.
@@ -213,7 +215,7 @@ fn bench_budget_on_the_card() {
                     &jobs,
                 );
                 if on_card {
-                    card_budget::record_end(l, &pass, slot, mirror);
+                    card_budget::record_end(l, &pass, slot, mirror, true);
                 }
             }
             // SAFETY: an open list, our heap and a buffer the resolve may write.

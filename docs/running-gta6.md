@@ -8,7 +8,7 @@ The launch goes through [VIctory](https://github.com/Marvisak/VIctory) (Marvisak
 
 ## Quick start (El1xr, November 2026)
 
-1. Install [Git](https://git-scm.com/), Rust through [rustup](https://rustup.rs/) (the pinned toolchain installs itself on the first build), and Visual Studio 2022 or 2026 Build Tools with the "Desktop development with C++" workload.
+1. Install [Git](https://git-scm.com/), Rust through [rustup](https://rustup.rs/) (the pinned toolchain installs itself on the first build), and Visual Studio 2022 or 2026 Build Tools with the "Desktop development with C++" workload, keeping its Windows 11 SDK (10.0.26100): El1xr validates the shaders it translates with the SDK's `dxil.dll`.
 2. Set the Windows page file to a fixed 64 GB on a drive with room for it. The game commits 33-35 GB; with too small a page file it stops with Windows error 1455 in `crashes.log`.
 3. Get the code:
 
@@ -17,13 +17,13 @@ The launch goes through [VIctory](https://github.com/Marvisak/VIctory) (Marvisak
    cd El1xr
    ```
 
-4. First launch: builds El1xr (several minutes the first time), translates the game's shaders and makes its pipelines ahead (several minutes, about 13 GB of cache), then starts the game:
+4. First launch: builds El1xr (several minutes the first time), translates the game's shaders and makes its compute pipelines ahead, then starts the game. Translating the shaders alone took about 8 minutes on the test PC with 12 threads while other work ran, and wrote about 1 GB to `%LOCALAPPDATA%\victory\cache`; the compute pipelines add to that, and the GPU driver keeps a cache of its own (on the test PC, after many runs, NVIDIA's had grown to 12 GB plus 26 GB). Graphics pipelines are made while the game plays, the first time each one is needed.
 
    ```powershell
    .\tools\lancer_victory.ps1 -GameDir <game folder> -Precompile -Warm
    ```
 
-5. After that, start it with `.\tools\lancer_victory.ps1 -GameDir <game folder>`. In the game, F9 opens the settings menu and F12 saves a screenshot.
+5. After that, start it with `.\tools\lancer_victory.ps1 -GameDir <game folder>`. In the game, F9 opens the settings menu, F8 opens the trainer (teleport, time, weather, vehicles; run its Set up tab once first) and F12 saves a screenshot.
 
 The game folder is your own copy of the Xbox Series 1.0.2.1 build (the folder that holds `game_scarlett_master.exe`); it is not provided and must stay outside the repository. Every setting the launcher turns on has been measured on one machine, an RTX 5090 with a Ryzen 9 9950X3D; other GPUs have not been measured with the current build. The rest of this page is the project's history and reference.
 
@@ -391,7 +391,9 @@ Hold each key for a moment: the game reads its input at 30 Hz, so a very short t
 
 ## Scripted runs and diagnostics
 
-These need the `diag` build.
+The F8 trainer can be scripted (teleport, time, weather, vehicle, state readback) with `VICTORY_TRAINER_SCRIPT` or `dev.py bench|capture --trainer`; see [Scripted trainer](trainer-script.md).
+
+The variables below need the `diag` build.
 
 | Variable | Effect |
 | --- | --- |

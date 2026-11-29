@@ -16,19 +16,24 @@
 //! kind over its own model, with its own hotkey and press counters; either one open blocks the
 //! title's input.
 
+pub mod compact;
 pub mod display;
 pub mod input;
 pub mod layout;
 pub mod model;
 pub mod player;
+pub mod trainer_view;
 pub mod selftest;
 pub mod short;
 pub mod state;
+pub mod trainer_quick;
 
+#[cfg(windows)]
+mod compact_draw;
 #[cfg(windows)]
 mod draw;
 #[cfg(windows)]
-mod player_draw;
+mod trainer_draw;
 #[cfg(windows)]
 mod window;
 
@@ -92,7 +97,7 @@ static TRAINER: Spec = Spec {
     class: "El1xrModMenu",
     what: "mod menu: trainer window on (VICTORY_MOD_MENU=1)",
     hotkey: crate::modmenu::hotkey,
-    model: crate::modmenu::trainer,
+    model: || Box::new(trainer_view::Plain::new(crate::modmenu::trainer())),
     blocked: &TRAINER_BLOCKED,
     pressed: &TRAINER_PRESSED,
     wheel: &TRAINER_WHEEL,
@@ -242,7 +247,16 @@ pub struct Driver {
     inputs: Inputs,
     /// Closed, but a key or button that was held is not yet let go.
     draining: bool,
+    /// The toast shown and when it came (ms), so it goes after [`TOAST_MS`].
+    toast: (Option<String>, u64),
+    /// When the trainer's live values were last drawn (ms).
+    refreshed: u64,
 }
+
+/// How long a compact view's toast stays.
+pub const TOAST_MS: u64 = 2500;
+/// How often an open trainer redraws its live values (the game time, the position).
+pub const REFRESH_MS: u64 = 500;
 
 impl Driver {
     pub fn new(model: Box<dyn MenuModel>) -> Self {
@@ -251,6 +265,8 @@ impl Driver {
             model,
             inputs: Inputs::default(),
             draining: false,
+            toast: (None, 0),
+            refreshed: 0,
         };
         d.sync_filter();
         d.sync_player();
@@ -271,6 +287,19 @@ impl Driver {
         d
     }
 
+    /// Follows `VICTORY_MOD_MENU_PLAYER` (the plain trainer regroups its tabs): back to the first
+    /// tab when it flips; whether an open menu changed.
+    fn sync_plain(&mut self) -> bool {
+        let on = self.model.plain();
+        if self.menu.plain == on {
+            return false;
+        }
+        self.menu.plain = on;
+        let first = state::tabs(&*self.model, self.menu.expert).first().copied().unwrap_or(state::Tab::DISPLAY);
+        self.menu.select_tab(&*self.model, first);
+        self.menu.open
+    }
+
     /// Follows `VICTORY_MENU_PLAYER`; whether an open menu changed.
     fn sync_player(&mut self) -> bool {
         let on = self.model.supports_player() && player::enabled();
@@ -280,7 +309,7 @@ impl Driver {
     }
 
     fn sync_filter(&mut self) -> bool {
-        let player = self.sync_player();
+        let player = self.sync_player() | self.sync_plain();
         let on = self.model.supports_filter() && filter_enabled();
         let changed = self.menu.filter_on != on;
         self.menu.filter_on = on;
@@ -298,10 +327,17 @@ impl Driver {
     /// Lays the menu out for a `w` x `h` game picture.
     pub fn layout(&mut self, w: i32, h: i32) -> layout::Layout {
         self.sync_filter();
-        if self.menu.player_view() {
-            let rows = self.menu.player_rows(&*self.model);
-            let pending = !player::waiting(&*self.model).is_empty();
-            return layout::player_layout(w, h, &mut self.menu, &rows, pending);
+        if self.menu.compact_view() {
+            let tabs = self.menu.tabs(&*self.model);
+            let n = self.menu.compact_lines(&*self.model).len();
+            let last = tabs.last().copied().filter(|t| matches!(t, state::Tab::Player(player::ADVANCED) | state::Tab::Trainer(trainer_quick::ADVANCED)));
+            return compact::layout(w, h, &mut self.menu, &tabs, last, n);
+        }
+        if self.model.plain() {
+            let tabs = self.menu.tabs(&*self.model);
+            let n = self.menu.rows(&*self.model).len();
+            let intro = self.menu.tab == state::Tab::Group(trainer_view::SET_UP);
+            return layout::trainer_layout(w, h, &mut self.menu, &tabs, n, intro);
         }
         let tabs = self.menu.tabs(&*self.model);
         let rows = self.menu.rows(&*self.model);
@@ -345,23 +381,57 @@ impl Driver {
         if self.draining && keys.is_empty() && pad == 0 {
             self.draining = false;
         }
+        if self.menu.status != self.toast.0 {
+            self.toast = (self.menu.status.clone(), now);
+        }
+        if self.menu.compact_view() && self.menu.status.is_some() && now >= self.toast.1 + TOAST_MS {
+            self.menu.status = None;
+            changed |= self.menu.open;
+        }
+        if self.menu.open && self.menu.quick_view() && now >= self.refreshed + REFRESH_MS {
+            self.refreshed = now;
+            changed = true;
+        }
         changed
+    }
+
+    /// The mouse moved onto `hit`: the row under it is selected.
+    pub fn hover(&mut self, hit: Option<Hit>) -> bool {
+        match hit {
+            Some(Hit::Row(i) | Hit::ValueLeft(i) | Hit::ValueRight(i)) if self.menu.open => self.act(Action::SelectRow(i)),
+            _ => false,
+        }
+    }
+
+    /// A left click on `hit`, or `outside` the panel (over the game: it closes the menu).
+    pub fn click_at(&mut self, hit: Option<Hit>, outside: bool) -> bool {
+        if outside {
+            return self.menu.open && self.act(Action::Close);
+        }
+        self.click(hit)
     }
 
     /// A left click on `hit`.
     pub fn click(&mut self, hit: Option<Hit>) -> bool {
         self.sync_filter();
         let Some(hit) = hit else { return false };
-        if self.menu.player_view() {
-            let open_advanced = |i: usize, d: &Self| d.menu.player_rows(&*d.model).get(i) == Some(&player::Item::OpenAdvanced);
+        if self.menu.compact_view() {
+            let lines = self.menu.compact_lines(&*self.model);
+            let line = |i: usize| lines.get(i);
+            let press = |i: usize| line(i).is_some_and(|l| l.control == compact::Control::Press);
+            // A click on a value steps it the way its arrow on that side shows, else the other
+            // way (an On / Off value flips wherever it is clicked).
+            let side = |i: usize, left: bool| {
+                let (l, r) = line(i).map_or((false, false), |l| (l.left, l.right));
+                if (left && l) || (!left && !r && l) { Action::Left } else { Action::Right }
+            };
             let actions: Vec<Action> = match hit {
                 Hit::Close => vec![Action::Close],
                 Hit::Tab(t) => vec![Action::SelectTab(t)],
-                Hit::Row(i) if open_advanced(i, self) => vec![Action::SelectRow(i), Action::Activate],
+                Hit::Row(i) | Hit::ValueLeft(i) | Hit::ValueRight(i) if press(i) => vec![Action::SelectRow(i), Action::Activate],
                 Hit::Row(i) => vec![Action::SelectRow(i)],
-                Hit::ValueLeft(i) | Hit::ValueRight(i) if open_advanced(i, self) => vec![Action::SelectRow(i), Action::Activate],
-                Hit::ValueLeft(i) => vec![Action::SelectRow(i), Action::Left],
-                Hit::ValueRight(i) => vec![Action::SelectRow(i), Action::Right],
+                Hit::ValueLeft(i) => vec![Action::SelectRow(i), side(i, true)],
+                Hit::ValueRight(i) => vec![Action::SelectRow(i), side(i, false)],
                 _ => Vec::new(),
             };
             let changed = actions.into_iter().fold(false, |c, a| self.act(a) | c);
@@ -518,6 +588,55 @@ mod tests {
         );
         d.tick(120, &[], 0, 0);
         assert!(!d.blocked());
+    }
+
+    /// The mouse in the trainer at 1080p, 1440p and 4K, through the layout's hit test as the
+    /// window polls it: moving onto a row selects it, a click on a toggle's value flips it, a
+    /// click on an action row runs it, a click on a tab switches, the wheel moves down the list,
+    /// a click on the game outside the panel closes, as does the close button.
+    #[test]
+    fn mouse_hover_click_wheel_and_outside_work_at_1080_1440_and_4k() {
+        use super::trainer_quick::tests::Fake;
+        let _lock = registry_lock();
+        for (w, h) in [(1920, 1080), (2560, 1440), (3840, 2160)] {
+            let mut d = Driver::new(Box::new(Fake::new(true)));
+            d.tick(0, &[Key::Hotkey], 0, 0);
+            d.tick(30, &[], 0, 0);
+            assert_eq!(d.menu.tab, state::Tab::Trainer(0), "opens on Player");
+            let l = d.layout(w, h);
+            let centre = |r: layout::Rect| (r.x + r.w / 2, r.y + r.h / 2);
+            let (x, y) = centre(l.rows[3].1);
+            assert!(d.hover(l.hit(x - l.list.w / 4, y)), "{h}: hover selects");
+            assert_eq!(d.menu.selected, 3);
+            // God mode is row 0: its value reads Off; a click on either half turns it on.
+            let v = l.value(l.rows[0].1);
+            assert!(d.click_at(l.hit(v.x + 4, v.y + v.h / 2), false), "{h}");
+            assert_eq!((d.menu.selected, d.model.get("MOD_GOD_MODE").as_deref()), (0, Some("on")));
+            assert!(d.click_at(l.hit(v.right() - 4, v.y + v.h / 2), false));
+            assert_eq!(d.model.get("MOD_GOD_MODE").as_deref(), Some("off"));
+            // Refill armour (row 2) is an action: a click on its label runs it.
+            let (x, y) = centre(l.rows[2].1);
+            assert!(d.click_at(l.hit(x - l.list.w / 4, y), false));
+            assert_eq!(d.menu.status.as_deref(), Some("Armour refilled"));
+            // The wheel: two notches down.
+            d.tick(60, &[], 0, -240);
+            assert_eq!(d.menu.selected, 4);
+            // The World tab by its title.
+            let world = l.tabs.iter().find(|(t, _)| t.title() == "World").unwrap().1;
+            let (x, y) = centre(world);
+            assert!(d.click_at(l.hit(x, y), false));
+            assert_eq!(d.menu.tab, state::Tab::Trainer(1));
+            // Outside the panel, over the game: closes.
+            assert!(d.click_at(l.hit(2, 2), compact::outside(&l, 2, 2)));
+            assert!(!d.menu.open);
+            d.tick(90, &[], 0, 0);
+            d.tick(120, &[Key::Hotkey], 0, 0);
+            d.tick(150, &[], 0, 0);
+            let l = d.layout(w, h);
+            let (x, y) = centre(l.close);
+            assert!(d.click_at(l.hit(x, y), false));
+            assert!(!d.menu.open, "{h}: close button");
+        }
     }
 
     /// The menu has no hold on the GPU: nothing in it names D3D12 or DXGI, and the present path

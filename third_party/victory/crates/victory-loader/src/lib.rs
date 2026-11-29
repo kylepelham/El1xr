@@ -30,6 +30,8 @@ pub mod no_watchdog;
 pub mod prepare;
 pub mod resolution;
 pub mod resolve;
+pub mod target_pool;
+pub mod title_heap;
 #[cfg(windows)]
 pub mod sample_profile;
 #[cfg(all(windows, feature = "diagnostics"))]

@@ -821,7 +821,7 @@ pub(crate) struct Shadow {
     /// the title's own bytes and nothing is copied either way. The heap,
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
-    place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64, crate::inplace_free::LiveGuard)>,
+    place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
     /// Per-64 KiB page state for opt-in lazy GPU-resident write-back
     /// (`VICTORY_LAZY_COPYBACK=1`). Zero overhead when unused.
     lazy_state: Vec<AtomicU8>,
@@ -5190,12 +5190,13 @@ impl Shadow {
         LIVE[1].fetch_sub(len, Ordering::Relaxed);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
-        let guard = crate::inplace_free::register(
+        crate::inplace_free::register(
             start,
             len,
             windows::core::Interface::as_raw(&shadow.buffer) as usize,
+            &placed.heap,
         );
-        shadow.place = Some((placed.heap, placed.bias, guard));
+        shadow.place = Some((placed.heap, placed.bias));
         IN_PLACE_LIVE.fetch_add(1, Ordering::Relaxed);
         shadow
     }
@@ -6483,7 +6484,10 @@ impl Shadow {
                 self.watched.store(1, Ordering::Relaxed);
                 let stale = crate::refresh_prof::start();
                 // With `VICTORY_DIRTY_4K`: the 4 KiB pages the kernel found, read before the copy's lock.
-                let prof_sub = crate::refresh_prof::start();
+                // Counted only when the table is read (not with `VICTORY_SUBPAGES_SKIP` acting).
+                let prof_sub = crate::watch::dirty4k_kept()
+                    .then(crate::refresh_prof::start)
+                    .flatten();
                 let subs = crate::watch::subpages(from, to);
                 if prof_sub.is_some() {
                     crate::refresh_prof::add(crate::refresh_prof::P::SubpagesCalls, 1);
@@ -7885,7 +7889,8 @@ fn copied_buffer(key: (u64, usize), len: u64, size: u64) -> Option<Arc<Shadow>> 
             crate::host::name(&on_card, || {
                 format!("title buffer {:#x}+{len:#x} on the card", key.0)
             });
-            tracing::info!(
+            // About 30 a second in the world on the submission thread (RipcuBAN 963be18).
+            tracing::debug!(
                 start = format_args!("{:#x}", key.0),
                 len,
                 "a buffer's host copy is in the card's memory"

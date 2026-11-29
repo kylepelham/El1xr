@@ -1,7 +1,9 @@
 //! (El1xr) The menu's window: a layered, topmost tool window over the game window's client area,
-//! on a thread of its own. Hidden while the menu is closed; open, it takes the mouse over the
-//! panel, and the keys and the pad are polled every 30 ms. It shows only while a window of the
-//! game's process is in front, selftest or not.
+//! on a thread of its own. Hidden while the menu is closed; open, the keys, the pad, the pointer
+//! and the left button are polled every 30 ms, so a click works wherever Windows routes its
+//! message (the game window's procedure swallows the ones it gets while the menu is open). The
+//! wheel comes as a message, to this window when the pointer is over it, else to the game's. It
+//! shows only while a window of the game's process is in front, selftest or not.
 
 use std::cell::RefCell;
 use std::sync::Once;
@@ -14,6 +16,8 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+
+use super::compact;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::draw::Painter;
@@ -28,6 +32,8 @@ const TICK_MS: u32 = 30;
 /// How long a selftest picture waits for a presented frame before it is skipped.
 const SHOT_WAIT: Duration = Duration::from_secs(5);
 
+const VK_LBUTTON: i32 = 0x01;
+const VK_RBUTTON: i32 = 0x02;
 const VK_ESCAPE: i32 = 0x1B;
 const VK_RETURN: i32 = 0x0D;
 const VK_SPACE: i32 = 0x20;
@@ -71,7 +77,11 @@ struct Ctx {
     layout: Option<Layout>,
     /// Where the window sits on the screen.
     at: POINT,
-    hover: Option<usize>,
+    /// The pointer in window pixels at the last poll (`None` until the first poll after showing,
+    /// so a pointer resting over a row does not move the selection when the menu opens).
+    pointer: Option<(i32, i32)>,
+    /// The primary button was down at the last poll.
+    button: bool,
     dirty: bool,
     shown: bool,
     /// `VICTORY_MENU_SELFTEST`.
@@ -228,8 +238,41 @@ impl Ctx {
         super::while_other_open(other, &mut keys, &mut pad);
         let wheel = self.spec.wheel.swap(0, Relaxed);
         self.dirty |= self.driver.tick(now, &keys, pad, wheel);
+        self.dirty |= self.poll_mouse(front);
         self.spec.blocked.store(self.driver.blocked(), Relaxed);
         self.show(front);
+    }
+
+    /// The pointer and the primary button: a move onto a row selects it, a press clicks what is
+    /// under it, a press over the game outside the panel closes the menu.
+    fn poll_mouse(&mut self, front: bool) -> bool {
+        // SAFETY: plain queries.
+        let (swapped, at) = unsafe {
+            let mut p = POINT { x: 0, y: 0 };
+            (GetSystemMetrics(SM_SWAPBUTTON) != 0, (GetCursorPos(&mut p) != 0).then_some(p))
+        };
+        let button = down(if swapped { VK_RBUTTON } else { VK_LBUTTON });
+        let pressed = button && !self.button;
+        self.button = button;
+        let (Some(p), Some(l)) = (at.filter(|_| front && self.shown && self.driver.menu.open), self.layout.as_ref()) else {
+            self.pointer = None;
+            return false;
+        };
+        let (x, y) = compact::to_window((p.x, p.y), (self.at.x, self.at.y));
+        let hit = l.hit(x, y);
+        let outside = compact::outside(l, x, y);
+        let first = self.pointer.is_none();
+        let moved = self.pointer != Some((x, y));
+        self.pointer = Some((x, y));
+        let mut changed = false;
+        if moved && !first {
+            changed |= self.driver.hover(hit);
+        }
+        if pressed {
+            let over_game = client(self.game).is_some_and(|(w, h, o)| p.x >= o.x && p.y >= o.y && p.x < o.x + w && p.y < o.y + h);
+            changed |= self.driver.click_at(hit, outside && over_game);
+        }
+        changed
     }
 
     /// Asks the present for its next frame with the menu, drawn as it is now, laid over it
@@ -279,7 +322,7 @@ impl Ctx {
         let picture = self
             .painter
             .as_ref()
-            .and_then(|p| p.paint(&l, &self.driver.menu, &*self.driver.model, self.hover));
+            .and_then(|p| p.paint(&l, &self.driver.menu, &*self.driver.model, None));
         if let Some(bm) = picture {
             // SAFETY: our own layered window, on this thread.
             unsafe {
@@ -301,13 +344,6 @@ impl Ctx {
         (self.at, self.dirty, self.layout) = (at, false, Some(l));
     }
 
-    fn hit(&self, lp: isize) -> Option<super::layout::Hit> {
-        let (x, y) = (
-            (lp & 0xffff) as i16 as i32,
-            ((lp >> 16) & 0xffff) as i16 as i32,
-        );
-        self.layout.as_ref()?.hit(x, y)
-    }
 }
 
 /// Sets the layered window's picture and position in one go.
@@ -391,16 +427,6 @@ fn match_dpi(game: HWND) -> (i32, u32) {
 }
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> isize {
-    // Mouse messages only borrow the context: the window calls that `show` makes send others.
-    let with = |f: &mut dyn FnMut(&mut Ctx)| {
-        CTX.with(|c| {
-            if let Ok(mut c) = c.try_borrow_mut()
-                && let Some(ctx) = c.as_mut()
-            {
-                f(ctx);
-            }
-        })
-    };
     // SAFETY: the standard handlers; the picture is set by `present`, not by painting.
     unsafe {
         match msg {
@@ -409,32 +435,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> is
                 SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_ARROW));
                 1
             }
-            WM_MOUSEMOVE => {
-                with(&mut |ctx| {
-                    let hover = match ctx.hit(lp) {
-                        Some(
-                            super::layout::Hit::Row(i)
-                            | super::layout::Hit::ValueLeft(i)
-                            | super::layout::Hit::ValueRight(i),
-                        ) => Some(i),
-                        _ => None,
-                    };
-                    if hover != ctx.hover {
-                        (ctx.hover, ctx.dirty) = (hover, true);
-                        ctx.show(true);
-                    }
-                });
-                0
-            }
-            WM_LBUTTONDOWN => {
-                with(&mut |ctx| {
-                    let hit = ctx.hit(lp);
-                    if ctx.driver.click(hit) {
-                        ctx.dirty = true;
-                        ctx.spec.blocked.store(ctx.driver.blocked(), Relaxed);
-                        ctx.show(true);
-                    }
-                });
+            // Windows sends the wheel to the window under the pointer (Settings > Scroll inactive
+            // windows): over the panel that is this one, and the default procedure drops it.
+            WM_MOUSEWHEEL => {
+                super::wheel(i32::from((wp >> 16) as u16 as i16));
                 0
             }
             _ => DefWindowProcW(hwnd, msg, wp, lp),
@@ -499,7 +503,8 @@ fn run(game: HWND, spec: &'static Spec) {
                 painter: None,
                 layout: None,
                 at: POINT { x: 0, y: 0 },
-                hover: None,
+                pointer: None,
+                button: false,
                 dirty: true,
                 shown: false,
                 selftest,
@@ -696,8 +701,8 @@ mod tests {
     }
 
     /// The player view (`VICTORY_MENU_PLAYER=1`): each tab at 1080p, 1440p and 4K, Display with
-    /// DLSS on and a change waiting for the restart, the Advanced entry page and the full menu it
-    /// opens. With `VICTORY_MENU_PNG_DIR` set, PNGs there (`player_*`).
+    /// DLSS on and changes waiting for a restart, the Advanced entry and the full menu it opens.
+    /// With `VICTORY_MENU_PNG_DIR` set, PNGs there (`player_*`).
     #[test]
     fn player_view_renders_every_tab_at_1080_1440_and_4k() {
         struct Clear(&'static [&'static str]);
@@ -709,8 +714,7 @@ mod tests {
             }
         }
         let _lock = super::super::model::registry_lock();
-        hook_display();
-        let _clear = Clear(&["VICTORY_MENU_PLAYER", "VICTORY_UPSCALE", "VICTORY_UPSCALE_QUALITY", "VICTORY_RAY_TRACING"]);
+        let _clear = Clear(&["VICTORY_MENU_PLAYER", "VICTORY_UPSCALE", "VICTORY_UPSCALE_QUALITY", "VICTORY_RESOLUTION", "VICTORY_RAY_TRACING", "VICTORY_WINDOW_MODE"]);
         victory_core::settings::set("VICTORY_MENU_PLAYER", "1").unwrap();
         let mut d = Driver::new(Box::new(Registry::default()));
         d.tick(0, &[Key::Hotkey], 0, 0);
@@ -718,9 +722,9 @@ mod tests {
         assert!(d.menu.open && d.menu.player_view());
         let sizes = [(1920, 1080, "1080"), (2560, 1440, "1440"), (3840, 2160, "4k")];
         let mut first = None;
-        for (i, title) in ["display", "graphics", "performance", "advanced"].iter().enumerate() {
+        for (i, title) in super::super::player::TITLES.iter().map(|t| t.to_ascii_lowercase()).enumerate() {
             d.menu.tab = Tab::Player(i as u8);
-            d.menu.selected = super::super::player::first_selectable(&d.menu.player_rows(&*d.model));
+            d.menu.selected = 0;
             for (w, h, tag) in sizes {
                 let bm = save(&format!("player_{}_{title}_{tag}.png", i + 1), &mut d, w, h);
                 let mid = (bm.h / 2 * bm.w + bm.w / 2) * 4 + 3;
@@ -731,18 +735,34 @@ mod tests {
                 }
             }
         }
-        // Display with DLSS on (Quality and Sharpness show) and ray tracing waiting for a restart.
+        // Display with DLSS Quality at 2560x1440 chosen: each waits for a restart, the help line
+        // says what renders now and after it.
+        d.menu.tab = Tab::Player(0);
+        d.menu.selected = 1;
+        d.tick(40, &[Key::Right], 0, 0);
+        d.tick(50, &[], 0, 0);
         victory_core::settings::set("VICTORY_UPSCALE", "dlss").unwrap();
         victory_core::settings::set("VICTORY_UPSCALE_QUALITY", "quality").unwrap();
         victory_core::settings::set("VICTORY_RAY_TRACING", "on").unwrap();
-        d.menu.tab = Tab::Player(0);
-        d.menu.selected = 2;
+        d.menu.selected = 3;
+        let lines = d.menu.compact_lines(&*d.model);
+        assert_eq!(lines[3].label, "Upscaling quality");
+        assert!(lines[1].restart && lines[3].restart, "{lines:?}");
+        assert!(d.menu.compact_help(&*d.model).is_some_and(|h| h.contains("After restart")));
         for (w, h, tag) in sizes {
             save(&format!("player_1_display_dlss_{tag}.png"), &mut d, w, h);
         }
+        // Window mode set to Borderless by a click on its value: live, so no restart marker.
+        d.menu.selected = 0;
+        let l = d.layout(1920, 1080);
+        let v = l.value(l.rows[0].1);
+        assert!(d.click(l.hit(v.right() - 4, v.y + v.h / 2)));
+        assert_eq!(d.model.get("VICTORY_WINDOW_MODE").as_deref(), Some("borderless"));
+        assert!(!d.menu.compact_lines(&*d.model)[0].restart);
+        save("player_1_display_window_mode_1440.png", &mut d, 2560, 1440);
         // The Advanced entry opens the full menu.
         d.menu.tab = Tab::Player(super::super::player::ADVANCED);
-        d.menu.selected = 1;
+        d.menu.selected = 0;
         d.tick(60, &[Key::Enter], 0, 0);
         d.tick(90, &[], 0, 0);
         assert!(d.menu.advanced);
@@ -771,8 +791,8 @@ mod tests {
         d.tick(0, &[Key::Hotkey], 0, 0);
         d.tick(30, &[], 0, 0);
         assert!(d.menu.open && d.menu.player_view());
-        d.menu.selected = 2;
-        assert_eq!(d.menu.player_rows(&*d.model)[2], super::super::player::Item::Quality);
+        d.menu.selected = 3;
+        assert_eq!(d.menu.player_rows(&*d.model)[3], super::super::player::Item::Quality);
         d.tick(60, &[Key::Right], 0, 0);
         d.tick(90, &[], 0, 0);
         assert_eq!(d.model.get("VICTORY_UPSCALE_QUALITY").as_deref(), Some("balanced"));
@@ -780,6 +800,71 @@ mod tests {
         for (w, h, tag) in [(1920, 1080, "1080"), (2560, 1440, "1440"), (3840, 2160, "4k")] {
             save(&format!("player_6_display_live_{tag}.png"), &mut d, w, h);
         }
+    }
+
+    /// The trainer (F8) with every row set up, then with nothing set up: every tab at 1080p,
+    /// 1440p and 4K, a toast after an action, and the full trainer behind Advanced. No debug text
+    /// in any row. With `VICTORY_MENU_PNG_DIR` set, PNGs there (`trainer_*`).
+    #[test]
+    fn trainer_renders_every_tab_at_1080_1440_and_4k() {
+        use super::super::trainer_quick::tests::Fake;
+        use crate::modmenu::model::{OPTIONS, Trainer};
+        let _lock = super::super::model::registry_lock();
+        let sizes = [(1920, 1080, "1080"), (2560, 1440, "1440"), (3840, 2160, "4k")];
+        for found in [true, false] {
+            let mut d = Driver::new(Box::new(Fake::new(found)));
+            d.menu.hints.hotkey = "F8".into();
+            d.tick(0, &[Key::Hotkey], 0, 0);
+            d.tick(30, &[], 0, 0);
+            assert!(d.menu.open && d.menu.quick_view());
+            let tabs = d.menu.tabs(&*d.model);
+            let mut first = None;
+            for &tab in &tabs {
+                d.menu.tab = tab;
+                d.menu.selected = d.menu.compact_lines(&*d.model).iter().position(|l| l.selectable()).unwrap_or(0);
+                for line in d.menu.compact_lines(&*d.model) {
+                    for text in [&line.label, &line.value] {
+                        assert_eq!(super::super::compact::debug_word(text), None, "{text}");
+                    }
+                }
+                for (w, h, tag) in sizes {
+                    let name = tab.title().to_ascii_lowercase();
+                    let set = if found { "" } else { "_not_set_up" };
+                    let bm = save(&format!("trainer_{}_{name}{set}_{tag}.png", tabs.iter().position(|&t| t == tab).unwrap() + 1), &mut d, w, h);
+                    if tag == "1080" {
+                        assert_eq!(*first.get_or_insert((bm.w, bm.h)), (bm.w, bm.h), "every tab the same size");
+                    }
+                }
+            }
+        }
+        // A press with its toast, on the Player tab.
+        let mut d = Driver::new(Box::new(Fake::new(true)));
+        d.menu.hints.hotkey = "F8".into();
+        d.tick(0, &[Key::Hotkey], 0, 0);
+        d.tick(30, &[], 0, 0);
+        d.menu.tab = Tab::Trainer(0);
+        d.menu.selected = 1;
+        d.tick(60, &[Key::Enter], 0, 0);
+        d.tick(90, &[], 0, 0);
+        assert_eq!(d.menu.status.as_deref(), Some("Health refilled"));
+        save("trainer_1_player_toast_1440.png", &mut d, 2560, 1440);
+        d.tick(90 + super::super::TOAST_MS, &[], 0, 0);
+        assert_eq!(d.menu.status, None, "the toast goes");
+        // The full trainer behind Advanced, as before.
+        let trainer = Trainer::new(OPTIONS, Box::leak(Box::default()));
+        let mut d = Driver::new(Box::new(super::super::trainer_view::Plain::new(Box::new(trainer))));
+        d.tick(0, &[Key::Hotkey], 0, 0);
+        d.tick(30, &[], 0, 0);
+        assert_eq!(d.menu.tab, d.menu.tabs(&*d.model)[0], "opens on its first tab");
+        d.menu.tab = Tab::Trainer(super::super::trainer_quick::ADVANCED);
+        d.menu.selected = 0;
+        d.tick(60, &[Key::Enter], 0, 0);
+        d.tick(90, &[], 0, 0);
+        assert!(d.menu.advanced && !d.menu.quick_view());
+        save("trainer_5_advanced_opened_1080.png", &mut d, 1920, 1080);
+        d.tick(120, &[Key::Esc], 0, 0);
+        d.tick(150, &[], 0, 0);
+        assert!(d.menu.open && d.menu.quick_view() && d.menu.tab == Tab::Trainer(super::super::trainer_quick::ADVANCED));
     }
 
     /// Renders the filter bar (search, Changed only, Reset all confirm) and Display RT Native
