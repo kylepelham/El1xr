@@ -5354,7 +5354,7 @@ impl Shadow {
         }
         // (Neptune) Every declaration, before the cases below that return: the sanitizer must see
         // them all (`VICTORY_CLAMP_AFTER_WRITER`).
-        if crate::indirect::after_writer() {
+        if crate::indirect::after_writer() || crate::indirect::raw_barrier() {
             let end = address.saturating_add(len.min(self.left(address)));
             list.with_san(|s| s.wrote(address as usize, end as usize));
         }

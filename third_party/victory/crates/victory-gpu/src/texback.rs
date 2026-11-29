@@ -69,11 +69,17 @@ fn kinds() -> &'static [(u64, u32, u32)] {
 fn modes_allowed() -> &'static [u32] {
     static MODES: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
     MODES.get_or_init(|| {
-        std::env::var("VICTORY_TEXTURE_BACK_MODES")
+        let mut modes: Vec<u32> = std::env::var("VICTORY_TEXTURE_BACK_MODES")
             .unwrap_or_else(|_| "0".into())
             .split(',')
             .filter_map(|m| m.trim().parse().ok())
-            .collect()
+            .collect();
+        if std::env::var_os("VICTORY_OCEAN_BACK_TILED").is_some_and(|v| v == "1")
+            && !modes.contains(&27)
+        {
+            modes.push(27);
+        }
+        modes
     })
 }
 
