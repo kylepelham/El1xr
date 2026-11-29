@@ -66,7 +66,11 @@ impl Mode {
 /// the windows' own total a card side also needs the card under eight
 /// tenths and the PC's commit above a floor (`VICTORY_BVH_COMMIT_FLOOR_MB`).
 /// The texture prepare threads commit their first MiB of stack at start
-/// (part I's stack overflow on a PC out of commit).
+/// (part I's stack overflow on a PC out of commit). 400,000 dynamic
+/// descriptor slots, not 262,144: a frame with the builder asks for about
+/// 205,000 while the lists not yet submitted hold theirs, and a builder
+/// dispatch that found none turned the builder off for the run (#396:
+/// r3_rt_base and r5 on frame 331; r6 with 400,000 kept it on 110 s).
 pub const ON: &[(&str, &str)] = &[
     ("VICTORY_BVH_BUILDER", "1"),
     ("VICTORY_BVH_BUILDER_EARLY", "1"),
@@ -75,6 +79,7 @@ pub const ON: &[(&str, &str)] = &[
     ("VICTORY_BVH_PREMAP", "1"),
     ("VICTORY_DISPATCHX_MASK", "1"),
     ("VICTORY_DISPATCHX_THREADS", "1"),
+    ("VICTORY_DYNAMIC_SLOTS", "400000"),
     ("VICTORY_PREPARE_STACK_COMMIT", "1"),
     ("VICTORY_RT_HIT_ONLY", "6d7fe7745ab9c6d8"),
 ];
@@ -269,7 +274,7 @@ mod tests {
                 .all(|(n, _)| *n != "VICTORY_BVH_PREMAP" && *n != "VICTORY_RT_HIT_ONLY")
         );
         let line = line(Some("on"), &added).unwrap();
-        assert!(line.contains("added 7 (VICTORY_BVH_BUILDER=1 "), "{line}");
+        assert!(line.contains("added 8 (VICTORY_BVH_BUILDER=1 "), "{line}");
         assert!(
             line.ends_with("2 kept as set (VICTORY_BVH_PREMAP VICTORY_RT_HIT_ONLY)"),
             "{line}"

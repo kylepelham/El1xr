@@ -106,6 +106,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_DSTORAGE_STAGING_MB", "More DirectStorage reads in flight at once, for faster loading."),
     ("VICTORY_DSTORAGE_WORLD_BOOST", "Disk reads run at normal priority for a while after world entry."),
     ("VICTORY_DUE_INDEX", "Indexes due texture slots by frame and orders them outside the queue lock."),
+    ("VICTORY_DYNAMIC_SLOTS", "More per-draw descriptor slots; ray tracing needs them for its builder."),
     ("VICTORY_EARLY_TEXTURES_MS", "Time budget per frame for early placed textures, in ms."),
     ("VICTORY_EXPOSURE_EARLY", "Makes the auto-exposure pipelines early, so the world is not black."),
     ("VICTORY_EXPOSURE_RESET_SKIP", "Hack: camera changes keep the exposure (black photo inspect)."),
