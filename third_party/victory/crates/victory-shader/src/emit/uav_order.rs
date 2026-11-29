@@ -34,6 +34,32 @@ pub(super) fn on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_UAV_ORDER").is_ok_and(|v| v.trim() == "1"))
 }
 
+/// Programs the switch ordered since the start (a census: `victory translate` prints it).
+static ORDERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+thread_local! {
+    /// Whether this thread's last planned program was ordered ([`take_ordered`]).
+    static LAST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// How many programs `VICTORY_UAV_ORDER=1` ordered (a barrier, a fence or `WaveSize(64)`) since
+/// the start.
+pub fn ordered_programs() -> u64 {
+    ORDERED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether the last program this thread translated was ordered; clears it.
+pub fn take_ordered() -> bool {
+    LAST.replace(false)
+}
+
+fn note(needed: bool) {
+    if needed {
+        ORDERED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        LAST.set(true);
+    }
+}
+
 /// Where the cross-half write-then-read ordering goes.
 #[derive(Default)]
 pub(super) struct UavOrder {
@@ -80,6 +106,7 @@ pub(super) fn plan(
         Vec::new()
     };
     let order = uav_order(p, st, native, res, &conv, fence_only);
+    note(order.needed);
     if host >= 64 {
         return (UavOrder::default(), order.needed);
     }
