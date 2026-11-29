@@ -63,6 +63,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_BVH_DESC_BOUNDS", "BVH node tests honor descriptor box growing ULPs and size bounds."),
     ("VICTORY_BVH_NAN_INACTIVE", "BVH node tests miss inactive lanes with NaN rays or Inf origin."),
     ("VICTORY_BVH_NO_HIT", "Ray tests return a clean miss when the BVH builder is off."),
+    ("VICTORY_BVH_OUTPUT_WINDOWS", "Ray-tracing builder writes land in game memory, not only on the card."),
     ("VICTORY_BVH_RESIDENT_BOXES", "BVH box tests ignore children whose head or tail page is not resident."),
     ("VICTORY_CARD_AWAKE", "Sends small jobs while the card is idle to keep its clocks up."),
     ("VICTORY_CARD_BATCH", "Fetches card-compared changes of settled submissions in one wait."),
