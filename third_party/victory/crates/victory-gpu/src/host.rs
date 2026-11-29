@@ -305,8 +305,10 @@ fn sweep() {
     crate::flicker_catch::periodic::ran(crate::flicker_catch::periodic::Task::Sweep);
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
-    crate::texture::let_go_idle();
-    crate::resource::let_go_idle();
+    crate::reap_idle::timed(|| {
+        crate::texture::let_go_idle();
+        crate::resource::let_go_idle();
+    });
 }
 
 /// Drops `object` once every submission running now has finished: at once
@@ -743,6 +745,7 @@ fn card_clock_line(frames: f64, ms: f64) {
     readcopy::frame_line(frames);
     keep_ahead::line(frames);
     sweep_aside::line(frames);
+    crate::reap_idle::line(frames);
     let [idle, behind, stood] =
         [0, 1, 2].map(|i| CARD_CLOCK_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
     tracing::info!(
