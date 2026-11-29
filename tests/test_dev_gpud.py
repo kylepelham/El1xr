@@ -447,6 +447,7 @@ def test_gpud_lets_waiting_card_tests_run_then_takes_the_card_back(tmp_path, mon
 
 def test_direct_game_runs_are_refused_while_gpud_owns_the_card(monkeypatch, capsys):
     dev = load_dev()
+    monkeypatch.setenv("ANYXBOXX_GPUD_CHECK", "1")
     monkeypatch.setattr(dev.dev_serve, "server_alive", lambda root: {"daemon": "gpud", "pid": os.getpid() + 1})
     with pytest.raises(SystemExit) as stop:
         with dev.acquire_gpu_lock("bench"):
@@ -458,3 +459,260 @@ def test_direct_game_runs_are_refused_while_gpud_owns_the_card(monkeypatch, caps
     monkeypatch.setattr(dev.dev_serve, "server_alive", lambda root: {"daemon": "gpud", "pid": os.getpid()})
     assert dev.gpud_owns_card() is None
 
+
+# Round 5: crashes that are not the card's, live fairness, launch caps -----------------------------------------------
+
+SESSION = {"build": "train", "save": "house_spawn", "restart": {"VICTORY_R": "1"}, "until": "", "seconds": 0.0}
+
+
+def submit_at(root, at, **kw):
+    req = dev_serve.make_request(kw.pop("job", "j"), kw.pop("script", None), kw.pop("sets", {}), 0.0,
+                                 kw.pop("snap", False), kw.pop("measure", 0.0), 600.0, now=at, **kw)
+    dev_serve.queue_request(root, req)
+    return req
+
+
+def result(root, rid):
+    return json.loads((root / "results" / f"{rid}.json").read_text())
+
+
+def test_only_a_reset_hang_or_device_removed_stops_gpud():
+    assert dev_gpud.classify_end(True, None, "unhandled_exception_0xc0000005")[0] == "gpu"
+    assert dev_gpud.classify_end(False, "hang watch stall 12.0 s", None) == ("gpu", "game ended: hang watch stall 12.0 s")
+    assert dev_gpud.classify_end(False, None, "device_removed")[0] == "gpu"
+    assert dev_gpud.classify_end(False, None, "host_gpu_failure")[0] == "gpu"
+    assert dev_gpud.classify_end(False, None, "unhandled_exception_0xc0000005") == (
+        "crash", "game died: unhandled_exception_0xc0000005")
+    assert dev_gpud.classify_end(False, None, "exit_1")[0] == "crash"
+    assert dev_gpud.classify_end(False, None, "0x8007000E_out_of_memory")[0] == "crash"
+    assert dev_gpud.classify_end(False, None, None) == (None, None)
+
+
+def daemon(tmp_path, monkeypatch, script):
+    """dev.main(["gpud"]) with run_bench played by `script(n, mon, game) -> stats` for launch n (1-based)."""
+    import contextlib
+    dev = load_dev()
+    root = tmp_path / "serve"
+    monkeypatch.setattr(dev, "SERVE_DIR", root)
+    monkeypatch.setattr(dev, "DEV_DIR", tmp_path / "dev")
+    monkeypatch.setattr(dev, "LOCKS_DIR", tmp_path / "locks")
+    monkeypatch.setattr(dev, "acquire_gpu_lock", lambda tag, timeout_s=0.0: contextlib.nullcontext())
+    train = worktree(tmp_path / "train")
+    launches = []
+
+    def fake_bench(args, overrides, log_path, snap_dir, what):
+        launches.append({"restart": overrides.get("VICTORY_R"), "cap": args.seconds})
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text("x", encoding="utf-8")
+        mon = args.monitor
+        mon.server.ready = True
+        stats = script(len(launches), mon, Game(root))
+        if len(launches) >= 12:
+            (root / "stop").write_text("stop")
+        return stats, 51, 51, 0
+
+    monkeypatch.setattr(dev, "run_bench", fake_bench)
+    rc = dev.main(["gpud", "--train", str(train)])
+    return rc, root, launches
+
+
+def serve_some(mon, game, t=30.0, n=6):
+    mon.feed(window(), t)
+    for _ in range(n):
+        t += 1
+        mon.feed(game.answer(), t)
+        if mon.ended:
+            break
+    return t
+
+
+def test_a_crash_in_a_group_fails_that_group_once_retries_the_rest_once_and_gpud_carries_on(
+        tmp_path, monkeypatch, capsys):
+    reqs = {}
+
+    def script(n, mon, game):
+        root = mon.server.root
+        if n == 1:
+            # Three requests of one restart set and a live one; the base serves the live one first.
+            reqs["live"] = submit_at(root, time.time(), sets={"VICTORY_A": "1"}, settle="none")
+            for name in ("a", "b", "c"):
+                reqs[name] = submit_at(root, time.time(), session=SESSION, sets={"VICTORY_A": name}, settle="none")
+            serve_some(mon, game)
+            return {"boot_s": 28.0}
+        if n == 2:
+            # Group launch: a is served, b is in hand when the game crashes.
+            serve_some(mon, game, n=2)
+            assert mon.server.job is not None and mon.server.job.req["id"] == reqs["b"]["id"]
+            return {"boot_s": 27.0, "died_why": "unhandled_exception_0xc0000005"}
+        if n == 3:
+            # The retry launch of the same set: c is in hand when it crashes again.
+            reqs["d"] = submit_at(root, time.time(), session=SESSION, measure=5)
+            mon.feed(window(), 30.0)
+            mon.feed("", 31.0)
+            assert mon.server.job.req["id"] == reqs["c"]["id"]
+            return {"boot_s": 27.0, "died_why": "unhandled_exception_0xc0000005"}
+        # Base session again; then stop.
+        (root / "stop").write_text("stop")
+        serve_some(mon, game, n=2)
+        return {"boot_s": 26.0}
+
+    rc, root, launches = daemon(tmp_path, monkeypatch, script)
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert [x["restart"] for x in launches] == [None, "1", "1", None], "one retry of the crashed set, then base"
+    assert result(root, reqs["live"]["id"])["ok"]
+    a, b, c, d = (result(root, reqs[k]["id"]) for k in "abcd")
+    assert "unhandled_exception_0xc0000005" in b["error"] and "group with" not in b["error"]
+    assert not a["ok"] and f"game died in group with {reqs['b']['id']}" in a["error"]
+    assert not c["ok"] and "unhandled_exception" in c["error"]
+    assert not d["ok"] and "crashed in two launches" in d["error"], "not launched a third time"
+    st = json.loads((root / "status.json").read_text())
+    assert st["state"] == "stopped" and "--stop" in st["stopped"]
+    assert "crashed 1x: carrying on" in out and "crashed 2x: carrying on" in out
+
+
+def test_the_base_session_crashing_three_times_in_a_row_stops_gpud(tmp_path, monkeypatch, capsys):
+    def script(n, mon, game):
+        mon.feed(window(), 30.0)
+        return {"boot_s": 28.0, "died_why": "exit_1"}
+
+    rc, root, launches = daemon(tmp_path, monkeypatch, script)
+    assert rc == 1 and len(launches) == 3
+    assert "crashed 3 times in a row" in json.loads((root / "status.json").read_text())["stopped"]
+
+
+def test_a_reset_still_stops_gpud(tmp_path, monkeypatch):
+    import contextlib
+    dev = load_dev()
+    root = tmp_path / "serve"
+    monkeypatch.setattr(dev, "SERVE_DIR", root)
+    monkeypatch.setattr(dev, "DEV_DIR", tmp_path / "dev")
+    monkeypatch.setattr(dev, "LOCKS_DIR", tmp_path / "locks")
+    monkeypatch.setattr(dev, "acquire_gpu_lock", lambda tag, timeout_s=0.0: contextlib.nullcontext())
+    train = worktree(tmp_path / "train")
+    n = []
+
+    def fake_bench(args, overrides, log_path, snap_dir, what):
+        n.append(1)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text("x", encoding="utf-8")
+        return {"boot_s": 28.0, "died_why": "unhandled_exception_0xc0000005"}, 51, 52, 0
+
+    monkeypatch.setattr(dev, "run_bench", fake_bench)
+    assert dev.main(["gpud", "--train", str(train)]) == 1 and len(n) == 1
+    assert "driver reset (resets 51 -> 52)" in json.loads((root / "status.json").read_text())["stopped"]
+
+
+def test_a_waiting_live_request_gets_a_base_launch_within_bounds(tmp_path):
+    root = tmp_path / "serve"
+    train = worktree(tmp_path / "train")
+    dev_serve.dirs(root)
+    ledger = dev_gpud.Ledger()
+    now = 10_000.0
+    s1 = submit_at(root, now - 100, session=SESSION, priority="fps")
+    live = submit_at(root, now - 50, sets={"VICTORY_A": "1"})
+    assert dev_gpud.choose(root, train, ledger, now) == dev_gpud.group_key(s1, train), "fps session first"
+    assert dev_gpud.choose(root, train, ledger, now + dev_gpud.LIVE_MAX_WAIT_S) is None, "waited 10 min: base"
+    ledger.groups_in_row = dev_gpud.MAX_GROUPS_IN_ROW
+    assert dev_gpud.choose(root, train, ledger, now) is None, "3 group launches in a row: base"
+    ledger.groups_in_row = 0
+    (root / "queue" / f"{live['id']}.json").unlink()
+    assert dev_gpud.choose(root, train, ledger, now + 9999) == dev_gpud.group_key(s1, train), "no live waits"
+    first = submit_at(root, now - 500, sets={"VICTORY_A": "1"}, priority="fps")
+    assert dev_gpud.choose(root, train, ledger, now) is None, "a live request first in order: base"
+    assert dev_gpud.oldest_live_wait(root, now) == 500 and first
+
+
+def test_session_requests_streaming_in_do_not_starve_a_live_one(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(dev_gpud, "LIVE_MAX_WAIT_S", 1e9)
+    reqs = {}
+
+    def script(n, mon, game):
+        root = mon.server.root
+        if n == 1:
+            reqs["s1"] = submit_at(root, time.time(), session={**SESSION, "restart": {"VICTORY_R": "1"}}, settle="none")
+        elif n == 2:
+            # In the first group launch: a live request (diag) and another set's session request (visual) arrive.
+            reqs["live"] = submit_at(root, time.time(), sets={"VICTORY_A": "1"}, settle="none", priority="diag")
+            reqs["s2"] = submit_at(root, time.time(), session={**SESSION, "restart": {"VICTORY_R": "2"}}, settle="none")
+        elif n in (3, 4):
+            # Each group launch brings another set's session request, ahead of the live one in serving order.
+            reqs[f"s{n}"] = submit_at(root, time.time(), session={**SESSION, "restart": {"VICTORY_R": str(n)}},
+                                      settle="none")
+        elif n >= 6:
+            (root / "stop").write_text("stop")
+        serve_some(mon, game)
+        return {"boot_s": 28.0}
+
+    rc, root, launches = daemon(tmp_path, monkeypatch, script)
+    assert rc == 0, capsys.readouterr().out
+    assert [x["restart"] for x in launches] == [None, "1", "2", "3", None, "4"], "3 groups in a row, then the base"
+    live = result(root, reqs["live"]["id"])
+    assert live["ok"] and live["log"].endswith("gpud_5.log")
+
+
+def test_worst_case_and_fit():
+    live = {"measure_s": 20, "settle": "none", "snap": True}
+    assert dev_gpud.worst_s(live) == dev_serve.SEND_WAIT_S + 20 + 10 + dev_serve.SNAP_WAIT_S
+    tp = {"script": "teleport=1,2,3", "settle": "streaming", "measure_s": 20, "snaps": 3}
+    assert dev_gpud.worst_s(tp) == (dev_serve.SEND_WAIT_S + 30 + dev_serve.TRAINER_WAIT_S + dev_serve.SETTLE_WAIT_S
+                                    + 3 * dev_serve.SNAP_WAIT_S)
+    assert dev_gpud.fits(live, 100, 100 + dev_gpud.worst_s(live) + dev_gpud.EXIT_MARGIN_S)
+    assert not dev_gpud.fits(live, 101, 100 + dev_gpud.worst_s(live) + dev_gpud.EXIT_MARGIN_S)
+    cap = dev_gpud.group_cap(30, [live, tp], 900)
+    assert cap == 30 + 900 + 2 * dev_gpud.BOOT_EST_S + dev_gpud.EXIT_MARGIN_S + dev_gpud.worst_s(live) + dev_gpud.worst_s(tp)
+
+
+def test_a_request_that_would_not_finish_before_the_cap_waits_for_the_next_launch(tmp_path, monkeypatch, capsys):
+    reqs = {}
+    caps = []
+
+    def script(n, mon, game):
+        root = mon.server.root
+        if n == 1:
+            reqs["a"] = submit_at(root, time.time(), session=SESSION, settle="none", measure=5)
+            reqs["b"] = submit_at(root, time.time(), session=SESSION, settle="none", measure=600)
+            serve_some(mon, game, n=1)
+            return {"boot_s": 28.0}
+        if n == 2:
+            caps.append(launches_cap[0])
+            # The world comes up so late that b no longer fits this launch's cap after a.
+            t = launches_cap[0] - dev_gpud.worst_s(reqs["b"]) - dev_gpud.EXIT_MARGIN_S - 5
+            mon.feed(window(), t)
+            for _ in range(8):
+                t += 1
+                mon.feed(game.answer(), t)
+            assert mon.ended and mon.ended["why"] == "group served"
+            assert (root / "queue" / f"{reqs['b']['id']}.json").exists(), "b not taken: it would hit the cap"
+            return {"boot_s": 28.0}
+        if n == 3:
+            assert mon.server.job is None
+            t = serve_some(mon, game, n=2)
+            assert mon.server.job.req["id"] == reqs["b"]["id"]
+            for t in range(int(t) + 1, int(t) + 620, 5):
+                mon.feed(game.answer(), float(t))
+                if mon.ended:
+                    break
+            assert mon.ended and mon.ended["why"] == "group served"
+            return {"boot_s": 28.0}
+        (root / "stop").write_text("stop")
+        serve_some(mon, game, n=1)
+        return {"boot_s": 28.0}
+
+    launches_cap = []
+    real = dev_gpud.group_cap
+    monkeypatch.setattr(dev_gpud, "group_cap", lambda *a: launches_cap.insert(0, real(*a)) or launches_cap[0])
+    rc, root, launches = daemon(tmp_path, monkeypatch, script)
+    assert rc == 0, capsys.readouterr().out
+    assert result(root, reqs["a"]["id"])["ok"]
+    rb = result(root, reqs["b"]["id"])
+    assert rb["ok"] and rb["log"].endswith("gpud_3.log"), rb
+    assert [x["restart"] for x in launches][:3] == [None, "1", "1"]
+
+
+def test_a_live_request_too_long_for_any_base_launch_is_refused_not_left_waiting(tmp_path):
+    root = tmp_path / "serve"
+    dev_serve.dirs(root)
+    long = submit_at(root, 1.0, sets={"VICTORY_A": "1"}, settle="none", measure=4000)
+    ok = submit_at(root, 2.0, sets={"VICTORY_A": "1"}, settle="none", measure=20)
+    assert [r["id"] for _, r in dev_gpud.too_long(root, 3600 + 300)] == [long["id"]] and ok

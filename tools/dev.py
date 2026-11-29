@@ -152,6 +152,8 @@ def builds_free() -> bool:
 
 def gpud_owns_card() -> dict | None:
     """gpud's status while it runs (planning/workflow_v2.md): it is then the only thing that starts the game."""
+    if os.environ.get("ANYXBOXX_GPUD_CHECK") == "0":
+        return None
     st = dev_serve.server_alive(SERVE_DIR)
     return st if st is not None and st.get("daemon") == "gpud" and st.get("pid") != os.getpid() else None
 
@@ -1246,7 +1248,8 @@ def cmd_ask(args: argparse.Namespace) -> int:
             text = dev_trainer.spots_file().read_text(encoding="utf-8") if dev_trainer.spots_file().is_file() else None
             script = dev_trainer.join_scripts(dev_trainer.spot_script(args.spot, text, at=0.0), script)
         sets = parse_overrides(args.set)
-        req = dev_serve.make_request(JOB or "main", script, sets, args.steady, args.snap, args.measure, args.timeout,
+        snap = args.snap or (not args.no_snap and not args.snaps)
+        req = dev_serve.make_request(JOB or "main", script, sets, args.steady, snap, args.measure, args.timeout,
                                      settle=args.settle, priority=args.priority, unset=args.unset, snaps=args.snaps,
                                      grep=args.grep, session=_ask_session(args))
     except (ValueError, OSError) as exc:
@@ -2366,7 +2369,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="How to wait after the steps: streaming (reads fell off; default when the request moves the player), "
         "steady (needs --steady S; default with it), none (default otherwise).",
     )
-    p_ask.add_argument("--snap", action="store_true", help="One PNG once steady.")
+    p_ask.add_argument("--snap", action="store_true", help="One PNG once steady (the default; --no-snap for none).")
+    p_ask.add_argument("--no-snap", action="store_true", help="No PNG: every request answers with one as proof unless this is given.")
     p_ask.add_argument("--measure", type=float, default=0.0, metavar="S", help="Measure S s of pacing windows.")
     p_ask.add_argument("--timeout", type=float, default=900.0, help="Give up after this long (queue wait included).")
     p_ask.add_argument("--submit", action="store_true", help="Queue it and print its id at once (no waiting).")
