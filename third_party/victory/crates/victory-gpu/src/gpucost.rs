@@ -429,7 +429,10 @@ pub(crate) fn log(frames: f64, frame_ms: f64) {
     let all: u64 = rows.iter().map(|r| r.1.1).sum();
     let (gaps, long, span, busy) = gaps();
     // The gaps are of the runs up to a second before the last one seen (a
-    // list's stamps are read at its next reset): per frame of that span.
+    // list's stamps are read at its next reset): per frame of that span,
+    // less the gaps over 100 ms left out. A list reset again only seconds
+    // later brings a run that old: counting the span from it put the union
+    // at a third of the card's busy time (perfaudit, #422).
     let per_span = |ticks: u64| {
         let f = span as f64 * 1e3 / frequency() as f64 / frame_ms.max(1.0);
         ticks as f64 * frames / f.max(1.0)
@@ -543,7 +546,7 @@ pub(crate) fn log(frames: f64, frame_ms: f64) {
 /// many gaps of over 100 ms were left out (lists counted late, or the title
 /// not submitting).
 fn gaps() -> (HashMap<Label, (u64, u64, u64)>, u64, u64, u64) {
-    let mut runs = {
+    let runs = {
         let mut all = INTERVALS.lock().unwrap_or_else(|e| e.into_inner());
         let Some(cut) = all.iter().map(|r| r.1).max().map(|m| m.saturating_sub(frequency()))
         else {
@@ -553,13 +556,20 @@ fn gaps() -> (HashMap<Label, (u64, u64, u64)>, u64, u64, u64) {
         *all = keep;
         old
     };
+    fold(runs, frequency() / 10)
+}
+
+/// [`gaps`] of `runs` (start, end, label), gaps over `most` ticks left out:
+/// the idle by kinds, how many were left out, the span without them, the
+/// busy union.
+fn fold(mut runs: Vec<(u64, u64, Label)>, most: u64) -> (HashMap<Label, (u64, u64, u64)>, u64, u64, u64) {
     runs.sort_by_key(|r| r.0);
     let span = match (runs.first(), runs.iter().map(|r| r.1).max()) {
         (Some(f), Some(l)) => l - f.0,
         _ => 0,
     };
+    let mut left_out = 0u64;
     let mut busy = 0u64;
-    let most = frequency() / 10;
     let kind = |l: &Label| l.split(" (").next().unwrap_or(l).to_owned();
     let mut out: HashMap<Label, (u64, u64, u64)> = HashMap::new();
     let mut long = 0;
@@ -570,6 +580,7 @@ fn gaps() -> (HashMap<Label, (u64, u64, u64)>, u64, u64, u64) {
                 let gap = from - last;
                 if gap > most {
                     long += 1;
+                    left_out += gap;
                 } else {
                     let key = Cow::Owned(format!(
                         "idle: after {} before {}",
@@ -589,12 +600,26 @@ fn gaps() -> (HashMap<Label, (u64, u64, u64)>, u64, u64, u64) {
             end = Some((*to, label));
         }
     }
-    (out, long, span, busy)
+    (out, long, span - left_out, busy)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stale_run_read_late_does_not_stretch_the_span() {
+        let l = |s: &'static str| Cow::Borrowed(s);
+        // A run seconds old (0-10), then 1000-1040 and 1050-1100 with a 10 tick gap.
+        let (idle, long, span, busy) = fold(vec![(1050, 1100, l("b")), (0, 10, l("old")), (1000, 1040, l("a"))], 100);
+        assert_eq!(long, 1);
+        assert_eq!(busy, 100);
+        assert_eq!(span, 110);
+        assert_eq!(idle.values().map(|v| v.1).sum::<u64>(), 10);
+        // Overlapping runs count once.
+        let (_, _, span, busy) = fold(vec![(0, 50, l("a")), (20, 60, l("b"))], 100);
+        assert_eq!((span, busy), (60, 60));
+    }
 
     #[test]
     fn top_lines_unset_or_zero_or_junk_keep_the_default_and_are_capped() {

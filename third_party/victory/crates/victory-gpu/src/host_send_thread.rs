@@ -278,6 +278,8 @@ pub(super) struct Job {
     apart: Option<ID3D12CommandList>,
     fence: u64,
     signalled: bool,
+    /// The preparing thread's idle-split marks (`VICTORY_FENCE_TIMELINE`).
+    timeline: Option<crate::timeline::Handed>,
 }
 
 /// A job's steps in order: `record` (the card's lists), then `send` (lists,
@@ -321,6 +323,7 @@ impl Work for Job {
                     host.queue.Signal(&host.fence, fence)
                 };
                 signalled.set(true);
+                crate::timeline::adopt(self.timeline.take());
                 host.card_sent();
                 sent.map_err(|e| format!("a submission sent ahead could not be followed by a signal ({e})"))
             },
@@ -455,6 +458,7 @@ pub(super) fn send_ahead(
         apart: apart.take(),
         fence,
         signalled: false,
+        timeline: crate::timeline::hand(),
     };
     let carded = job.card.is_some();
     match SEND.hand_over(SendItem::Submit(job)) {
