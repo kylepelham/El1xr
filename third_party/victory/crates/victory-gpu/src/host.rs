@@ -1040,6 +1040,7 @@ struct IndirectArgs {
 pub(crate) struct HostList {
     allocator: ID3D12CommandAllocator,
     pub(crate) list: ID3D12GraphicsCommandList,
+    pub(crate) list7: Option<windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList7>,
     /// (Neptune) Counts what changes a texture's state in this list, and its resets: a
     /// draw's table that was made ready when the count stood where it stands now needs
     /// nothing again (`crate::draw`, the tables made afresh).
@@ -3839,9 +3840,11 @@ impl Host {
             }
             let ops = crate::dred::Ops::new();
             name(&list, || format!("victory list #{}", ops.id()));
+            let list7 = list.cast().ok();
             Ok(HostList {
                 allocator,
                 list,
+                list7,
                 changes: std::sync::atomic::AtomicU64::new(1),
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),

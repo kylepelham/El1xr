@@ -2493,6 +2493,32 @@ fn legacy_multiply_adds_fuse_their_product_and_flush_their_sources() {
 /// `v_mad_legacy_f32` preserve `+0.0`, `-0.0`, subnormals, `±inf`, and `NaN`
 /// with the plain product/fma fast paths.
 #[test]
+fn fast_legacy_mul_drops_guard_chains_and_validates() {
+    use crate::emit::lower::halves::TEST_FAST_LEGACY_MUL;
+    let off_mul = build_valu_cs(&[vop2(0x07, 0, vgpr(1), 2)]);
+    let off_mad = build_valu_cs(&vop3(0x140, 0, vgpr(1), vgpr(2), vgpr(3)));
+
+    TEST_FAST_LEGACY_MUL.with(|c| c.set(Some(true)));
+    let on_mul = build_valu_cs(&[vop2(0x07, 0, vgpr(1), 2)]);
+    let on_mad = build_valu_cs(&vop3(0x140, 0, vgpr(1), vgpr(2), vgpr(3)));
+    TEST_FAST_LEGACY_MUL.with(|c| c.set(None));
+
+    // Fast path strips the denorm-flush & zero-guard select chains (build_valu_cs already runs Validator).
+    assert!(
+        on_mul.dxil.len() < off_mul.dxil.len(),
+        "fast legacy mul should shrink DXIL: {} vs {}",
+        on_mul.dxil.len(),
+        off_mul.dxil.len()
+    );
+    assert!(
+        on_mad.dxil.len() < off_mad.dxil.len(),
+        "fast legacy mad should shrink DXIL: {} vs {}",
+        on_mad.dxil.len(),
+        off_mad.dxil.len()
+    );
+}
+
+#[test]
 fn legacy_square_and_zero_fastpaths_match_full_semantics() {
     let mul_sq = build_valu_cs(&[vop2(0x07, 0, vgpr(1), 1)]);
     let mad_sq = build_valu_cs(&vop3(0x140, 0, vgpr(1), vgpr(1), vgpr(2)));
