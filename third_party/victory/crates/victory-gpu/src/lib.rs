@@ -197,6 +197,8 @@ mod screenshot;
 #[cfg(windows)]
 mod snap;
 #[cfg(windows)]
+pub mod serve;
+#[cfg(windows)]
 mod scratch_spare;
 #[cfg(windows)]
 mod indirect;
@@ -257,6 +259,8 @@ mod table_defer;
 mod table_null;
 #[cfg(windows)]
 mod readable_once;
+#[cfg(windows)]
+mod reap_idle;
 #[cfg(windows)]
 mod dlss;
 #[cfg(windows)]
