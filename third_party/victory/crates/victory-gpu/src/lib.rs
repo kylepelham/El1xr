@@ -62,6 +62,7 @@ mod buffer_ahead;
 mod ambient;
 #[cfg(windows)]
 mod ambient_cover;
+mod ambient_day;
 #[cfg(windows)]
 mod ambient_miss;
 #[cfg(windows)]
