@@ -199,6 +199,8 @@ mod screenshot;
 #[cfg(windows)]
 mod snap;
 #[cfg(windows)]
+pub mod serve;
+#[cfg(windows)]
 mod scratch_spare;
 #[cfg(windows)]
 mod indirect;
