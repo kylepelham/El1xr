@@ -74,6 +74,8 @@ mod claim_narrow;
 mod fault_unlocked;
 /// (faultcut, #435) `VICTORY_FAULT_TRUST=1`: a fault on a page already open is let go without a `VirtualQuery`.
 mod fault_trust;
+/// (faultcut, #435) `VICTORY_DS_MARK=1`: writes beside the guards noted without opening them.
+mod ds_mark;
 mod hole_marks;
 mod holes;
 pub(crate) mod ask_split;
@@ -811,6 +813,9 @@ fn port6_count(what: usize, n: u64) {
 pub(crate) fn port_guard_line(frames: f64) {
     guard4k::line(frames);
     fault_predict::line(frames);
+    if frames > 0.0 {
+        ds_mark::line(frames);
+    }
     if frames <= 0.0 {
         return;
     }
@@ -5424,6 +5429,16 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
             crate::descriptor::host::page_written(at, len);
             return;
         }
+    }
+    if mode & 1 != 0
+        && ds_mark::on()
+        && let Some(guarded) = ds_mark::mark(at, end)
+    {
+        if pages {
+            WRITTEN[2].fetch_add(guarded, Relaxed);
+        }
+        crate::descriptor::host::page_written(at, len);
+        return;
     }
     {
         let g = guards_by(guard_split::Who::DsWrite);

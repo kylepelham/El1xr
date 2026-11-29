@@ -44,12 +44,14 @@ struct Reset;
 impl Drop for Reset {
     fn drop(&mut self) {
         DIRTY4K_IN_TEST.set(u8::MAX);
+        super::super::WATCH_4K_IN_TEST.set(u8::MAX);
         super::super::holes::KEPT_FORCED.set(None);
         super::super::hole_marks::FORCED.set(None);
         super::super::alias_skip::FORCED.set(None);
         super::super::claim_narrow::FORCED.set(None);
         super::super::fault_unlocked::FORCED.set(None);
         super::super::fault_trust::FORCED.set(None);
+        super::super::ds_mark::FORCED.set(None);
         super::super::guard4k::RUNS_FORCED.set(None);
         NOTE_ONCE_FORCED.set(None);
         PUBLISH_TRY_FORCED.set(None);
@@ -883,3 +885,6 @@ mod fault_unlocked_t;
 
 #[path = "fault_trust_tests.rs"]
 mod fault_trust_t;
+
+#[path = "ds_mark_tests.rs"]
+mod ds_mark_t;
