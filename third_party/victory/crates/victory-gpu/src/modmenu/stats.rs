@@ -113,6 +113,14 @@ pub enum Target {
     Player,
 }
 
+/// The natives of `list` the trainer may call ([`super::may_call`]).
+fn callable(list: &[u64]) -> Vec<u64> {
+    list.iter()
+        .copied()
+        .filter(|&h| super::may_call(h))
+        .collect()
+}
+
 /// The pair finder: one setter per game tick, every getter read before and after it.
 pub struct PairFind {
     target: Target,
@@ -145,12 +153,13 @@ impl PairFind {
     pub fn ped() -> Self {
         let setters = candidates::ENTITY_SETTERS
             .iter()
+            .filter(|c| super::may_call(c.0))
             .map(|&(h, s, f)| (h, usize::from(s), f))
             .collect();
         Self::new(
             Target::Ped,
             setters,
-            candidates::ENTITY_GETTERS.to_vec(),
+            callable(candidates::ENTITY_GETTERS),
             VALUE,
         )
     }
@@ -158,9 +167,10 @@ impl PairFind {
     pub fn player() -> Self {
         let setters = candidates::PLAYER_SETTERS
             .iter()
+            .filter(|c| super::may_call(c.0))
             .map(|&(h, s)| (h, usize::from(s), false))
             .collect();
-        let mut getters = candidates::PLAYER_GETTERS.to_vec();
+        let mut getters = callable(candidates::PLAYER_GETTERS);
         getters.push(NATIVE_WANTED_BY_KEY);
         Self::new(Target::Player, setters, getters, WANTED_VALUE)
     }
@@ -195,6 +205,7 @@ impl PairFind {
                 self.target,
                 self.pairs.len()
             ));
+            super::found::trying(None);
             self.done = true;
             return;
         };
@@ -206,6 +217,7 @@ impl PairFind {
             Target::Player => vec![0],
         };
         let before = self.read_all(call, &target);
+        super::found::trying(Some(hash));
         log(format!(
             "pair find {:?} try {}/{} {hash:#018x} = {}",
             self.target,

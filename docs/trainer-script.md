@@ -18,7 +18,7 @@ python tools/dev.py capture --trainer "state@every=15" --trainer-from E:/Gta6/An
 | `time=<hh:mm>` | Sets the clock and freezes it there; reads the time back. | `MOD_CLOCK_FREEZE`, `MOD_CLOCK_SET_TIME`, `MOD_CLOCK_FREEZE` |
 | `freeze=0` or `freeze=1` | Lets the clock run, or stops it. | `MOD_CLOCK_FREEZE` |
 | `weather=<name>` | One of the trainer's weathers (`EXTRASUNNY`, `CLEAR`, `CLOUDS`, `OVERCAST`, `RAIN`, `THUNDER`, `CLEARING`, `SMOG`, `FOGGY`, `NEUTRAL`, `SNOW`, `BLIZZARD`, `SUNNY`, `STORM`, `FOG`, or `next`); reads the weather back. | `MOD_WEATHER` |
-| `vehicle=<name, 0x hash or found>` | `found` is the model Find vehicle proved. Spawns that model 4 m from the player (along x, 0.5 m up), puts the player in the driver's seat and checks that the player is within 2.5 m of it. Without Find seat's result the vehicle still spawns, and the step fails with "not seated". | `MOD_VEHICLE_NAME`, `MOD_VEHICLE_SPAWN`, `MOD_SEAT` |
+| `vehicle=<name, 0x hash or found>` | `found` is the model Find vehicle proved. Seating needs Find seat, a probing finder. Spawns that model 4 m from the player (along x, 0.5 m up), puts the player in the driver's seat and checks that the player is within 2.5 m of it. Without Find seat's result the vehicle still spawns, and the step fails with "not seated". | `MOD_VEHICLE_NAME`, `MOD_VEHICLE_SPAWN`, `MOD_SEAT` |
 | `heading=<deg>` | Turns the player; reads the heading back. | `MOD_HEADING` |
 | `weapon=<name, 0x hash or all>` | Gives the weapon with 250 rounds, in hand (`pistol` and `WEAPON_PISTOL` both work; `all` is the list in `ped.rs`, GTA V's names, which the title may not all have), then logs the weapon in hand. | `MOD_WEAPON_GIVE` |
 | `invincible=0` or `invincible=1` | God mode; reads the flag back. | `MOD_GOD_MODE` |
@@ -32,19 +32,27 @@ Every step logs one line: `trainer script: <action> ok at_s=<s> (<what it read b
 
 ## Finders and their cache
 
-The rows need natives that the trainer's finders look for in the running game. At world entry the script runs the finders its actions need and that the finds cache lacks, one after another, before its first step, and logs them: `trainer script: finders at_s=...: cached ...; to run ...`, then `finder <name> started`, `done in <s> s (found | found nothing)`, or `failed (not done after 300 s)`. A step whose finder found nothing fails with `not found: <what>`. Find invincible lifts the player 8 m and then 14 m and lets them fall, to test the flag; because finders run before any step, the first teleport puts the player back.
+The rows need natives that the trainer's finders look for in the running game. The script runs a finder just before the first step that needs it, if the finds cache lacks it, so a finder runs where the script has taken the player (weather and vehicles need the open world: in the prison start of the fast-boot save, the title has no weather types or vehicle models loaded). The first line says what is cached and what will run: `trainer script: finders at_s=...: cached ...; to run ...`. Each finder then logs `finder <name> started at_s=... (for <step>)`, followed by `done in <s> s (found | found nothing)` or `failed (not done after 300 s)`. What a finder found is saved right after it. A step whose finder found nothing fails with `not found: <what>`. Each finder runs at most once per launch.
 
-Find heading, Find weapon and Find seat (`crates/victory-gpu/src/modmenu/ped.rs`) work the same way:
+**Probing finders.** Find stats, Find invincible, Find heading, Find weapon and Find seat call unknown setters, gives or seat natives on the player. In batch 5 part AF box 6, one of the stats setters (`0xcb597bc119fc3bce`) corrupted the game, and the game crashed seconds later on its own thread, where the guard cannot catch it. The script therefore runs these finders only with `VICTORY_TRAINER_PROBE=1`. Without it, a step that needs one fails and says so. One probing launch is enough: what it finds is cached for every later run.
 
-- **Find heading** sets 137 through each float entity setter on the player and keeps the pairs whose getter reads 137 back. It then sets 400 through each pair and keeps the one that reads 40, because a heading wraps at 360.
-- **Find weapon** gives `WEAPON_PISTOL` through each of 39 candidates picked offline by shape (`candidates::WEAPON_GIVE`). It keeps the first under which an entity getter reads the pistol in hand.
-- **Find seat** spawns a vehicle if the trainer has none. It then calls each of 22 candidates picked offline by shape (`candidates::SEAT`) with the player, the vehicle and the driver's seat. It keeps the first after which the player stands within 2.5 m of the vehicle, and after each miss it teleports the player back.
+**Crash safety:**
+- No row or finder calls a native listed in `candidates::FAULTS`: part T's getter, the four natives that faulted under the guard in part AF box 6, and part AF's corrupting setter.
+- A native that faults under the guard is never called again, and it is written to the finds cache's `faults=` part at once.
+- Before each setter try, a probing finder writes that candidate's hash to `trainer_found.trying` next to the cache, and removes the file when its pass ends. If the game dies mid-pass, the next start finds the file, adds that native to the faults (`native ... was being tried when the last run ended ...; not called again`) and deletes it. A probing launch that crashes therefore makes the next one skip the culprit. A run stopped mid-pass marks its last candidate the same way.
+
+**Find heading, Find weapon and Find seat** (`crates/victory-gpu/src/modmenu/ped.rs`):
+- Find heading sets 137 through each float entity setter on the player and keeps the pairs whose getter reads 137 back. It then sets 400 through each pair and keeps the one that reads 40, because a heading wraps at 360.
+- Find weapon gives `WEAPON_PISTOL` through each of 39 candidates picked offline by shape (`candidates::WEAPON_GIVE`), and keeps the first under which an entity getter reads the pistol in hand.
+- Find seat spawns a vehicle if the trainer has none. It then calls each of 22 candidates picked offline by shape (`candidates::SEAT`) with the player, the vehicle and the driver's seat, and keeps the first after which the player stands within 2.5 m of the vehicle. After each miss it teleports the player back.
 
 The candidate lists come from a static read of the game's executable (`AnyXboxX-coord/modmenu/dev/offline/handlers.py`).
 
-No row or finder calls a native listed in `candidates::FAULTS`, the list of natives known to crash. That list is kept in code and holds batch 5 part T's faulting getter. A native that faults later is caught by the guard and never called again. It is also saved in the finds cache's `faults=` part, so later runs skip it too.
+**Find weather and Find vehicle** read title tables:
+- When the weather type table is empty, Find weather waits 150 ticks (about 5 s) and stops. Its stop line gives the raw count and table pointer it read.
+- When the vehicle registry is empty, Find vehicle tries only 3 GTA V model guesses, instead of 18 (part AF box 6 spent 135 s on them). Its "registry not read" line also says what the title's primary archetype store holds.
 
-What the finders found is saved to `%LOCALAPPDATA%\victory\trainer_found.txt` (or `VICTORY_MOD_MENU_FOUND_FILE`), and to the settings file when there is one. At start, the settings file's `VICTORY_MOD_MENU_FOUND` wins; otherwise the file is used. `dev.py`'s runs have no settings file and a fresh save data folder each run, but they share `%LOCALAPPDATA%`, so only the first scripted run pays for the finders. Give that first run more time (`--seconds 500`).
+**Cache.** Finds are saved to `%LOCALAPPDATA%\victory\trainer_found.txt` (or `VICTORY_MOD_MENU_FOUND_FILE`), and to the settings file when there is one. At start, the settings file's `VICTORY_MOD_MENU_FOUND` wins; otherwise the file is used. `dev.py`'s runs have no settings file and a fresh save data folder each run, but they share `%LOCALAPPDATA%`. A run whose actions are all cached runs no finder: its first step runs at its own time, and is read back one settle later (10 game ticks for a teleport).
 
 ## Named places
 
