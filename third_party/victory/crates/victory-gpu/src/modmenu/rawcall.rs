@@ -26,6 +26,9 @@ pub enum Arg {
     Ahead,
     /// Twice as far as `ahead`, so two spawns do not overlap.
     Far,
+    /// The Nth vehicle / ped model key the `models` step found (64-bit, one slot).
+    Veh(usize),
+    PedKey(usize),
     Int(u64),
     Float(f32),
 }
@@ -54,6 +57,10 @@ pub fn parse(v: &str) -> Result<Spec, String> {
             "last1" => Arg::Last1,
             "ahead" => Arg::Ahead,
             "far" => Arg::Far,
+            _ if t.starts_with("veh") && t[3..].parse::<usize>().is_ok() => Arg::Veh(t[3..].parse().expect("checked")),
+            _ if t.starts_with("pedkey") && t[6..].parse::<usize>().is_ok() => {
+                Arg::PedKey(t[6..].parse().expect("checked"))
+            }
             _ if t.ends_with('f') && !t.starts_with("0x") => Arg::Float(
                 t[..t.len() - 1]
                     .parse()
@@ -76,6 +83,74 @@ static WANT: Mutex<Option<Spec>> = Mutex::new(None);
 static LINE: Mutex<Option<String>> = Mutex::new(None);
 static LAST: Mutex<[u64; 2]> = Mutex::new([0; 2]);
 static DUMP: AtomicBool = AtomicBool::new(false);
+static MODELS: AtomicBool = AtomicBool::new(false);
+static VEH_KEYS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+static PED_KEYS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// The model table (1.0.2.1): 64-bit model keys in buckets (`+0xbf810` looks a key up: bucket
+/// `key % count`, the bucket count a u32 at [`MODEL_BUCKETS_RVA`] + 4, 0x58-byte buckets from
+/// [`MODEL_BUCKETS_RVA`] with a u32 key count at +0xc and a key array at +0x10). Script model
+/// names are these 64-bit keys, not 32-bit joaat: every 32-bit key gave no vehicle (parts 20-25).
+pub const MODEL_BUCKETS_RVA: usize = 0x76d_5cd0;
+pub const BUCKET: usize = 0x58;
+pub const IS_MODEL_A_VEHICLE: u64 = 0xd218_24f5_cab0_9d98;
+pub const IS_MODEL_A_PED: u64 = 0x292e_8225_3c0f_6216;
+pub const MAX_KEYS: usize = 200_000;
+
+pub fn queue_models() {
+    *lock(&LINE) = None;
+    MODELS.store(true, Relaxed);
+}
+
+/// Every key of the model table.
+pub fn model_keys(read: Read, base: usize) -> Result<Vec<u64>, String> {
+    let at = base + MODEL_BUCKETS_RVA;
+    let n = le(read, at + 4, 4).ok_or("bucket count not readable")? as usize;
+    if n == 0 || n > MAX_KEYS {
+        return Err(format!("bucket count {n} out of range"));
+    }
+    let mut keys = Vec::new();
+    for i in 0..n {
+        let b = at + i * BUCKET;
+        let (Some(c), Some(p)) = (le(read, b + 0xc, 4), le(read, b + 0x10, 8)) else { continue };
+        if c == 0 || p == 0 || keys.len() + c as usize > MAX_KEYS {
+            continue;
+        }
+        if let Some(raw) = read(p as usize, c as usize * 8) {
+            keys.extend(raw.chunks_exact(8).map(|k| u64::from_le_bytes(k.try_into().expect("8 bytes"))));
+        }
+    }
+    Ok(keys)
+}
+
+/// Sorts the table's keys into vehicles and peds with the title's own checks; a summary line.
+fn classify(call: &mut Native) -> String {
+    let Some(base) = super::image_base() else { return "models: no title image".into() };
+    let keys = match model_keys(&live_read, base) {
+        Ok(k) => k,
+        Err(e) => return format!("models: {e}"),
+    };
+    let (mut veh, mut peds) = (Vec::new(), Vec::new());
+    for &k in &keys {
+        if call(IS_MODEL_A_VEHICLE, &[k]).is_some_and(|r| r[0] & 0xff == 1) {
+            veh.push(k);
+        } else if call(IS_MODEL_A_PED, &[k]).is_some_and(|r| r[0] & 0xff == 1) {
+            peds.push(k);
+        }
+    }
+    let show = |v: &[u64]| v.iter().take(12).map(|k| format!("{k:#018x}")).collect::<Vec<_>>().join(" ");
+    let line = format!(
+        "models: {} keys, {} vehicles ({} ...), {} peds ({} ...)",
+        keys.len(),
+        veh.len(),
+        show(&veh),
+        peds.len(),
+        show(&peds)
+    );
+    *lock(&VEH_KEYS) = veh;
+    *lock(&PED_KEYS) = peds;
+    line
+}
 /// The native a call in progress lends a script thread to (0: none).
 static LENDING: AtomicU64 = AtomicU64::new(0);
 
@@ -123,6 +198,8 @@ pub fn slots(
             Arg::Last1 => out.push(last[0]),
             Arg::Ahead => out.extend(pack(ahead?)),
             Arg::Far => out.extend(pack(far?)),
+            Arg::Veh(n) => out.push(*lock(&VEH_KEYS).get(*n)?),
+            Arg::PedKey(n) => out.push(*lock(&PED_KEYS).get(*n)?),
             Arg::Int(n) => out.push(*n),
             Arg::Float(f) => out.push(u64::from(f.to_bits())),
         }
@@ -137,6 +214,11 @@ pub fn tick(call: &mut Native) {
             Some(base) => dump(&live_read, base),
             None => "dump: no title image".into(),
         };
+        *lock(&LINE) = Some(line);
+    }
+    if MODELS.swap(false, Relaxed) {
+        let line = classify(call);
+        tracing::info!("mod menu: {line}");
         *lock(&LINE) = Some(line);
     }
     let Some(spec) = lock(&WANT).take() else {
@@ -269,6 +351,7 @@ mod tests {
         assert_eq!(a[3], u64::from(1.5f32.to_bits()));
         assert_eq!(a[4], u64::MAX);
         assert_eq!(parse("1:0xc703db5f").unwrap().args, vec![Arg::Int(0xc703_db5f)]);
+        assert_eq!(parse("1:veh3,pedkey0").unwrap().args, vec![Arg::Veh(3), Arg::PedKey(0)]);
         assert!(parse("zz:1").is_err());
         assert!(parse("12:what").is_err());
     }

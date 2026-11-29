@@ -1197,6 +1197,8 @@ fn rawcall_set(v: &str) {
     }
     if v.trim() == "dump" {
         rawcall::queue_dump();
+    } else if v.trim() == "models" {
+        rawcall::queue_models();
     } else if let Ok(spec) = rawcall::parse(v) {
         rawcall::queue(spec);
     }
