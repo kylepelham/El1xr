@@ -41,6 +41,8 @@ mod targets_settle;
 #[cfg(windows)]
 mod heap_trim;
 #[cfg(windows)]
+mod resalloc;
+#[cfg(windows)]
 mod inplace_free;
 #[cfg(windows)]
 mod poolslack;

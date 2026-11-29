@@ -586,14 +586,14 @@ fn twin_texture(
     // SAFETY: the description has the host layout, as in `host_texture`;
     // the out pointer is ours.
     let made = unsafe {
-        host.device.CreateCommittedResource(
+        crate::resalloc::timed(crate::resalloc::Site::Twin, || host.device.CreateCommittedResource(
             &heap,
             D3D12_HEAP_FLAG_NONE,
             (&raw const d).cast(),
             D3D12_RESOURCE_STATES(UNORDERED_ACCESS as i32),
             None,
             &mut texture,
-        )
+        ))
     };
     if let Err(e) = made {
         tracing::warn!(error = %e, desc = ?d, "no colour twin for a depth texture");
@@ -649,14 +649,14 @@ fn twin_texture(
         let mut texture: Option<ID3D12Resource> = None;
         // SAFETY: as for the first twin.
         let made = unsafe {
-            host.device.CreateCommittedResource(
+            crate::resalloc::timed(crate::resalloc::Site::Twin, || host.device.CreateCommittedResource(
                 &heap,
                 D3D12_HEAP_FLAG_NONE,
                 (&raw const d).cast(),
                 D3D12_RESOURCE_STATES(UNORDERED_ACCESS as i32),
                 None,
                 &mut texture,
-            )
+            ))
         };
         if let Err(e) = made {
             tracing::warn!(error = %e, desc = ?d, "no twin for a depth plane");
@@ -3509,7 +3509,7 @@ fn host_texture_as(
         // SAFETY: the description has the host layout (checked size, same
         // fields); the out pointer is ours.
         unsafe {
-            host.device.CreateCommittedResource(
+            crate::resalloc::within(crate::resalloc::texture_why(d.flags, clear_value.is_some(), d.sample_count, blockable), || crate::resalloc::timed(crate::resalloc::Site::HostTexture, || host.device.CreateCommittedResource(
                 &heap,
                 D3D12_HEAP_FLAG_NONE,
                 (&raw const d).cast(),
@@ -3520,7 +3520,7 @@ fn host_texture_as(
                 // The same layout: format, then color or depth and stencil.
                 clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
                 &mut texture,
-            )
+            )))
         }
     };
     if let Err(e) = made {

@@ -1554,7 +1554,7 @@ fn prefill_levels(
     if total as usize > bytes.len() {
         return Prefilled::Never;
     }
-    let Some((buffer, data)) = host.upload_buffer(total) else {
+    let Some((buffer, data)) = crate::resalloc::within("prefill", || host.upload_buffer(total)) else {
         return Prefilled::NoRoom;
     };
     // SAFETY: the mapping holds `total` bytes.
@@ -1639,7 +1639,7 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
     if bytes == 0 || bytes == u64::MAX {
         return;
     }
-    let Some((buffer, data)) = list.upload(host, bytes) else {
+    let Some((buffer, data)) = crate::resalloc::within("zeros", || list.upload(host, bytes)) else {
         return;
     };
     // SAFETY: a mapped buffer of `bytes` bytes, just made.
@@ -1730,7 +1730,7 @@ pub(crate) fn card_writes(
                     Some(&mut bytes),
                 );
             }
-            let Some((buffer, data)) = list.upload(host, bytes) else {
+            let Some((buffer, data)) = crate::resalloc::within("zeros for new levels", || list.upload(host, bytes)) else {
                 // (With the levels that share its tiles, if it is one of
                 // the small ones.)
                 unzeroed |= tiled.with_level(level);
@@ -2289,7 +2289,7 @@ impl Staging {
         staging_flight::detiled(self.resource, &self.flight, tiled.len());
         // `VICTORY_STAGING_FLIGHT_WAIT`: a spare when a copy may still read it.
         let (slot, data) = self.flight.target(self.data, || {
-            let (buffer, data) = stage_buffer(host()?, self.bytes)?;
+            let (buffer, data) = crate::resalloc::within("staging", || stage_buffer(host()?, self.bytes))?;
             if let Some(gpu) = &self.gpu {
                 // SAFETY: a new spare's mapping of `raw.bytes`, ours alone.
                 unsafe { gpu_detile::prepare(gpu, &self.layout, data) };
@@ -3047,7 +3047,7 @@ fn build_staging_untimed(
     let (piece, buffer, base, data) = match crate::texpool::staging(host, total) {
         Some((piece, buffer, base, data)) => (Some(piece), buffer, base, data),
         None => {
-            let (buffer, data) = stage_buffer(host, total)?;
+            let (buffer, data) = crate::resalloc::within("staging", || stage_buffer(host, total))?;
             crate::host::name(&buffer, || {
                 format!(
                     "staging of {resource:?} {}x{}x{} f{}",

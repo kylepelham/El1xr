@@ -6307,7 +6307,7 @@ impl HostList {
     ///
     /// shortcut: one buffer per copy; pool them once uploads are frequent.
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        let (buffer, data) = host.upload_buffer(size)?;
+        let (buffer, data) = crate::resalloc::within("list upload", || host.upload_buffer(size))?;
         name(&buffer, || format!("list upload {size:#x}"));
         self.deferred().hold_upload(buffer.clone(), size);
         Some((buffer, data))
@@ -8061,14 +8061,14 @@ impl Host {
         let mut buffer: Option<ID3D12Resource> = None;
         // SAFETY: plain creation of a read-back buffer.
         let made = unsafe {
-            self.device.CreateCommittedResource(
+            crate::resalloc::timed(crate::resalloc::Site::ReadBack, || self.device.CreateCommittedResource(
                 &heap,
                 D3D12_HEAP_FLAG_NONE,
                 &desc,
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 None,
                 &mut buffer,
-            )
+            ))
         };
         match made {
             Ok(()) => buffer,
@@ -8107,7 +8107,7 @@ impl Host {
         let mut data = std::ptr::null_mut();
         // SAFETY: plain creation and mapping of an upload buffer.
         let made = unsafe {
-            self.device
+            crate::resalloc::timed(crate::resalloc::Site::Upload, || self.device
                 .CreateCommittedResource(
                     &heap,
                     D3D12_HEAP_FLAG_NONE,
@@ -8115,7 +8115,7 @@ impl Host {
                     D3D12_RESOURCE_STATE_GENERIC_READ,
                     None,
                     &mut buffer,
-                )
+                ))
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                     b.Map(0, None, Some(&mut data))
@@ -9395,7 +9395,7 @@ impl Host {
         let mut data = std::ptr::null_mut();
         // SAFETY: plain creation and mapping of a CPU-visible buffer.
         let made = unsafe {
-            self.device
+            crate::resalloc::timed(crate::resalloc::Site::Shared, || self.device
                 .CreateCommittedResource(
                     &heap,
                     D3D12_HEAP_FLAG_NONE,
@@ -9403,7 +9403,7 @@ impl Host {
                     D3D12_RESOURCE_STATE_COMMON,
                     None,
                     &mut buffer,
-                )
+                ))
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                     b.Map(0, None, Some(&mut data))
@@ -9468,7 +9468,7 @@ impl Host {
         let mut data = std::ptr::null_mut();
         // SAFETY: plain creation and mapping of a buffer.
         let made = unsafe {
-            self.device
+            crate::resalloc::timed(crate::resalloc::Site::GpuUpload, || self.device
                 .CreateCommittedResource(
                     &heap,
                     D3D12_HEAP_FLAG_NONE,
@@ -9476,7 +9476,7 @@ impl Host {
                     D3D12_RESOURCE_STATE_COMMON,
                     None,
                     &mut buffer,
-                )
+                ))
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                     // An empty read range: the CPU reads none of it.
@@ -9520,14 +9520,14 @@ impl Host {
         let mut buffer: Option<ID3D12Resource> = None;
         // SAFETY: plain creation of a device-local buffer.
         let made = unsafe {
-            self.device.CreateCommittedResource(
+            crate::resalloc::timed(crate::resalloc::Site::Card, || self.device.CreateCommittedResource(
                 &heap,
                 D3D12_HEAP_FLAG_NONE,
                 &desc,
                 D3D12_RESOURCE_STATE_COMMON,
                 None,
                 &mut buffer,
-            )
+            ))
         };
         match made {
             Ok(()) => buffer,
