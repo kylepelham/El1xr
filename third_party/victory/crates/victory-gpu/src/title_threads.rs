@@ -22,6 +22,15 @@
 //!   turns it off for its own fixed scheduling; on a desktop it also takes the wake-up boost from
 //!   every thread of ours and every title thread woken by an event, which then waits for a
 //!   running thread's quantum when its processors are busy.
+//! - `VICTORY_TITLE_PRIORITY_MOST=<-2..2>` (Live, unset by default: as the title sets them): no
+//!   title thread runs above that priority. The title gives about twenty of its threads
+//!   "highest" (2) or "time critical" (15): on the console they own their cores, here they share
+//!   them with our submitting thread and helpers (above normal, `VICTORY_HELPER_PRIORITY=1`) and
+//!   take their processor whenever both want it. A higher priority asked for is given as this
+//!   value; lower ones and the background modes pass unchanged. Every thread the title set is
+//!   kept (an open handle), so a live change sets them all again, back to the title's own
+//!   values when cleared. Idea from ReZOnGithub/VIctory-lap `62820dba` (`1`: the frame's median
+//!   -0.69 and -0.95 ms on a Ryzen 7 3700X), written here for our interception of the call.
 //!
 //! Not in the cache key: no shader or pipeline output.
 
@@ -35,6 +44,26 @@ use victory_core::settings::Live;
 
 static OWN: Live = Live::new("VICTORY_OWN_CPUS", parse_own);
 static BOOST: Live = Live::flag("VICTORY_TITLE_BOOST");
+static MOST: Live = Live::new("VICTORY_TITLE_PRIORITY_MOST", parse_most);
+
+/// `VICTORY_TITLE_PRIORITY_MOST` as bits: 0 unset (as the title sets them), else 3 + the
+/// priority (-2..2; values beyond are taken as the nearest).
+fn parse_most(v: Option<&str>) -> u64 {
+    v.and_then(|v| v.trim().parse::<i32>().ok())
+        .map_or(0, |p| (p.clamp(-2, 2) + 3) as u64)
+}
+
+/// The priority a title thread that asked for `set` is given under [`parse_most`]'s `bits`.
+fn given(set: i32, bits: u64) -> i32 {
+    use windows_sys::Win32::System::Threading::{THREAD_PRIORITY_IDLE, THREAD_PRIORITY_TIME_CRITICAL};
+    let most = bits as i32 - 3;
+    // Levels only: the background-mode requests (0x10000, 0x20000) pass unchanged.
+    if bits != 0 && (THREAD_PRIORITY_IDLE..=THREAD_PRIORITY_TIME_CRITICAL).contains(&set) && set > most {
+        most
+    } else {
+        set
+    }
+}
 
 /// How many of the title's placement calls are logged one by one.
 const LOGGED: u32 = 96;
@@ -76,9 +105,11 @@ fn own_of(bits: u64, all: &[crate::cores::CpuRecord]) -> Option<Vec<u32>> {
     (!chosen.is_empty() && chosen.len() < all.len()).then_some(chosen)
 }
 
-/// What [`settle`] last applied: `VICTORY_OWN_CPUS` bits, and the boost (0 untouched, 1 kept on).
+/// What [`settle`] last applied: `VICTORY_OWN_CPUS` bits, the boost (0 untouched, 1 kept on),
+/// and `VICTORY_TITLE_PRIORITY_MOST` bits.
 static APPLIED_OWN: AtomicU64 = AtomicU64::new(0);
 static APPLIED_BOOST: AtomicU8 = AtomicU8::new(0);
+static APPLIED_MOST: AtomicU64 = AtomicU64::new(0);
 /// Whether process default sets of ours are in place.
 static OWN_ACTIVE: AtomicU8 = AtomicU8::new(0);
 
@@ -87,8 +118,8 @@ pub(crate) fn own_active() -> bool {
     OWN_ACTIVE.load(Relaxed) != 0
 }
 
-/// At every submission (cheap: two live loads): applies a changed `VICTORY_OWN_CPUS` or
-/// `VICTORY_TITLE_BOOST`.
+/// At every submission (cheap: three live loads): applies a changed `VICTORY_OWN_CPUS`,
+/// `VICTORY_TITLE_BOOST` or `VICTORY_TITLE_PRIORITY_MOST`.
 pub(crate) fn settle() {
     let own = OWN.get();
     if APPLIED_OWN.load(Relaxed) != own {
@@ -105,6 +136,57 @@ pub(crate) fn settle() {
     if APPLIED_BOOST.load(Relaxed) != boost {
         APPLIED_BOOST.store(boost, Relaxed);
         apply_boost(boost != 0);
+    }
+    let most = MOST.get();
+    if APPLIED_MOST.swap(most, Relaxed) != most {
+        apply_most(most);
+    }
+    crate::ccd_place::settle_submit_core();
+}
+
+/// Each title thread the title set a priority of: its id, a handle kept open (so the id is not
+/// reused while it is listed) as `usize`, and the priority the title asked for last.
+static SET_BY_TITLE: Mutex<Vec<(u32, usize, i32)>> = Mutex::new(Vec::new());
+
+/// Sets every listed title thread again under `bits` ([`parse_most`]).
+fn apply_most(bits: u64) {
+    use windows_sys::Win32::System::Threading::SetThreadPriority;
+    let list = SET_BY_TITLE.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut lowered, mut ok) = (0usize, 0usize);
+    let mut by: std::collections::BTreeMap<i32, usize> = std::collections::BTreeMap::new();
+    for &(_, handle, set) in list.iter() {
+        let want = given(set, bits);
+        lowered += usize::from(want != set);
+        *by.entry(set).or_default() += 1;
+        // SAFETY: a thread handle opened by `keep_title_thread` and never closed.
+        ok += usize::from(unsafe { SetThreadPriority(handle as _, want) } != 0);
+    }
+    tracing::info!(
+        most = (bits != 0).then(|| bits as i32 - 3),
+        threads = list.len(),
+        lowered,
+        ok,
+        as_the_title_set_them = ?by,
+        "the title's threads' priorities (VICTORY_TITLE_PRIORITY_MOST)"
+    );
+}
+
+/// Lists the title's thread `id` with the priority `set` it asked for (a level, not a mode).
+fn keep_title_thread(id: u32, set: i32) {
+    use windows_sys::Win32::System::Threading::{
+        OpenThread, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_LIMITED_INFORMATION,
+    };
+    let mut list = SET_BY_TITLE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(t) = list.iter_mut().find(|t| t.0 == id) {
+        t.2 = set;
+        return;
+    }
+    // SAFETY: a thread id of this process; the handle stays open while listed.
+    let handle = unsafe {
+        OpenThread(THREAD_SET_LIMITED_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION, 0, id)
+    };
+    if !handle.is_null() {
+        list.push((id, handle as usize, set));
     }
 }
 
@@ -185,13 +267,19 @@ pub fn set_process_priority_boost(process: *mut core::ffi::c_void, disable: i32)
     ok
 }
 
-/// The title's `SetThreadPriority`.
+/// The title's `SetThreadPriority` (no higher than `VICTORY_TITLE_PRIORITY_MOST` says).
 pub fn set_thread_priority(thread: *mut core::ffi::c_void, priority: i32) -> i32 {
-    use windows_sys::Win32::System::Threading::{GetThreadId, SetThreadPriority};
-    // SAFETY: the title's own arguments.
-    let ok = unsafe { SetThreadPriority(thread, priority) };
+    use windows_sys::Win32::System::Threading::{
+        GetThreadId, SetThreadPriority, THREAD_PRIORITY_IDLE, THREAD_PRIORITY_TIME_CRITICAL,
+    };
+    let given = given(priority, MOST.get());
+    // SAFETY: the title's own arguments (the priority perhaps lowered).
+    let ok = unsafe { SetThreadPriority(thread, given) };
     // SAFETY: the title's handle; 0 if it is not a thread's.
     let id = unsafe { GetThreadId(thread) };
+    if ok != 0 && id != 0 && (THREAD_PRIORITY_IDLE..=THREAD_PRIORITY_TIME_CRITICAL).contains(&priority) {
+        keep_title_thread(id, priority);
+    }
     if crate::boot_cpu::on() && id != 0 {
         let mut placed = PRIORITIZED.lock().unwrap_or_else(|e| e.into_inner());
         if !placed.contains(&id) {
@@ -199,7 +287,7 @@ pub fn set_thread_priority(thread: *mut core::ffi::c_void, priority: i32) -> i32
         }
     }
     note(format_args!(
-        "SetThreadPriority thread={id} priority={priority} ok={ok}"
+        "SetThreadPriority thread={id} priority={priority} given={given} ok={ok}"
     ));
     ok
 }
@@ -238,6 +326,7 @@ pub fn set_thread_group_affinity(
             Some(p) => p.1 = mask,
             None => pinned.push((id, mask)),
         }
+        PINNED_GENERATION.fetch_add(1, Relaxed);
     }
     note(format_args!(
         "SetThreadGroupAffinity thread={id} group={group} mask={mask:#x} ok={ok}"
@@ -249,6 +338,25 @@ fn note(what: std::fmt::Arguments) {
     if CALLS.fetch_add(1, Relaxed) < LOGGED {
         tracing::info!("title thread placement: {what}");
     }
+}
+
+/// Counts the title's affinity changes (`VICTORY_CCD_PLACE=split` chooses the submit core again).
+static PINNED_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn pinned_generation() -> u64 {
+    PINNED_GENERATION.load(Relaxed)
+}
+
+/// Per logical processor of group 0: how many of the title's pinned threads may run there.
+pub(crate) fn pinned_per_processor() -> [u32; 64] {
+    let pinned = PINNED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut at = [0u32; 64];
+    for &(_, mask) in pinned.iter() {
+        for (lp, n) in at.iter_mut().enumerate() {
+            *n += u32::from(mask >> lp & 1 != 0);
+        }
+    }
+    at
 }
 
 /// For [`crate::title_waits`]'s line: the title's pinned threads, how many of them only on the
@@ -321,6 +429,64 @@ mod tests {
         // Unset again: settling leaves the default sets.
         settle();
         assert!(!own_active());
+    }
+
+    #[test]
+    fn no_title_thread_above_the_most_asked_for() {
+        assert_eq!(parse_most(None), 0);
+        assert_eq!(parse_most(Some("")), 0);
+        assert_eq!(parse_most(Some("set")), 0);
+        assert_eq!(parse_most(Some(" 1 ")), 4);
+        assert_eq!(parse_most(Some("0")), 3);
+        assert_eq!(parse_most(Some("15")), 5);
+        assert_eq!(parse_most(Some("-9")), 1);
+        // Unset: as the title sets them.
+        for p in [-15, -2, 0, 2, 15, 0x10000] {
+            assert_eq!(given(p, 0), p);
+        }
+        // Above normal at most: highest and time critical lowered, the rest and modes as set.
+        let one = parse_most(Some("1"));
+        assert_eq!(given(15, one), 1);
+        assert_eq!(given(2, one), 1);
+        assert_eq!(given(1, one), 1);
+        assert_eq!(given(0, one), 0);
+        assert_eq!(given(-15, one), -15);
+        assert_eq!(given(0x10000, one), 0x10000);
+        assert_eq!(given(0x20000, one), 0x20000);
+        assert_eq!(given(2, parse_most(Some("0"))), 0);
+    }
+
+    #[test]
+    fn title_priorities_are_kept_and_set_again_live() {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
+        if std::env::var_os("VICTORY_TITLE_PRIORITY_MOST").is_some() {
+            return;
+        }
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (back, seen) = std::sync::mpsc::channel::<i32>();
+        let thread = std::thread::spawn(move || {
+            // SAFETY: the calling thread's pseudo handle.
+            let now = || unsafe { GetThreadPriority(GetCurrentThread()) };
+            // SAFETY: as above.
+            assert_ne!(set_thread_priority(unsafe { GetCurrentThread() }, 2), 0);
+            back.send(now()).unwrap();
+            wait.recv().unwrap();
+            back.send(now()).unwrap();
+            wait.recv().unwrap();
+            back.send(now()).unwrap();
+        });
+        assert_eq!(seen.recv().unwrap(), 2, "unset: as the title asked");
+        let read = || MOST.get();
+        let live = victory_core::settings::check_live("VICTORY_TITLE_PRIORITY_MOST", "1", read, 0, 4);
+        assert!(live);
+        // Lowered while the switch is on, back to the title's value once it is cleared.
+        apply_most(parse_most(Some("1")));
+        go.send(()).unwrap();
+        assert_eq!(seen.recv().unwrap(), 1);
+        apply_most(0);
+        go.send(()).unwrap();
+        assert_eq!(seen.recv().unwrap(), 2);
+        thread.join().unwrap();
     }
 
     #[test]
