@@ -38,6 +38,8 @@ pub(crate) mod plan_split;
 pub(crate) mod plan_snapshot;
 #[path = "shadow_copied_shared.rs"]
 pub(crate) mod copied_shared;
+#[path = "shadow_fast.rs"]
+pub(crate) mod fast;
 #[path = "shadow_pending_shared.rs"]
 pub(crate) mod pending_shared;
 #[path = "shadow_clean_lockfree.rs"]
@@ -4664,6 +4666,9 @@ fn stale_pages_in(
     e: usize,
     written: &[(usize, u64)],
 ) -> Vec<usize> {
+    if fast::on() {
+        return fast::stale_pages_in_linear(base, copied, a, e, written);
+    }
     (a / PAGE..e.div_ceil(PAGE))
         .filter(|&page| page >= base)
         .filter(|&page| match copied.get(page - base) {
@@ -6177,28 +6182,37 @@ impl Shadow {
                         // SAFETY: inside the mapping of the copy's CPU side,
                         // which only the submitting thread writes.
                         let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
-                        let runs = changed_runs(title, held);
-                        // (Neptune) As whole 32-bit words of title memory, joined
-                        // where they touch (`under_writes_words`).
-                        let runs = if under_writes_words() {
-                            widen_to_words(lo, n, runs)
+                        if fast::on() && under_writes_words() && *runs_left >= n / 8 + 2 {
+                            let runs = fast::word_runs_and_update(lo, title, held);
+                            *runs_left -= runs.len();
+                            let bytes: usize = runs.iter().map(|&(_, m)| m).sum();
+                            MERGED[1].fetch_add(runs.len() as u64, Ordering::Relaxed);
+                            MERGED[2].fetch_add(bytes as u64, Ordering::Relaxed);
+                            self.card_changed_runs(at, &runs, false);
                         } else {
-                            runs
-                        };
-                        if runs.len() > *runs_left {
-                            MERGED[5].fetch_add(1, Ordering::Relaxed);
-                            return true;
+                            let runs = changed_runs(title, held);
+                            // (Neptune) As whole 32-bit words of title memory, joined
+                            // where they touch (`under_writes_words`).
+                            let runs = if under_writes_words() {
+                                widen_to_words(lo, n, runs)
+                            } else {
+                                runs
+                            };
+                            if runs.len() > *runs_left {
+                                MERGED[5].fetch_add(1, Ordering::Relaxed);
+                                return true;
+                            }
+                            *runs_left -= runs.len();
+                            for &(r, m) in &runs {
+                                held[r..r + m].copy_from_slice(&title[r..r + m]);
+                                MERGED[2].fetch_add(m as u64, Ordering::Relaxed);
+                            }
+                            MERGED[1].fetch_add(runs.len() as u64, Ordering::Relaxed);
+                            // (Neptune) One taking of the lock for the page's runs:
+                            // there are hundreds to a page. Never coalesce here: the
+                            // gaps between changed runs may hold live shader writes.
+                            self.card_changed_runs(at, &runs, false);
                         }
-                        *runs_left -= runs.len();
-                        for &(r, m) in &runs {
-                            held[r..r + m].copy_from_slice(&title[r..r + m]);
-                            MERGED[2].fetch_add(m as u64, Ordering::Relaxed);
-                        }
-                        MERGED[1].fetch_add(runs.len() as u64, Ordering::Relaxed);
-                        // (Neptune) One taking of the lock for the page's runs:
-                        // there are hundreds to a page. Never coalesce here: the
-                        // gaps between changed runs may hold live shader writes.
-                        self.card_changed_runs(at, &runs, false);
                     } else {
                         let Some(snapshot) = before.as_mut().and_then(|g| g.as_mut()) else {
                             MERGED[6].fetch_add(1, Ordering::Relaxed);

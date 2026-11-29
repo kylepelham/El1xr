@@ -391,6 +391,8 @@ if (-not $NoTunedSettings) {
         VICTORY_RAW_INDIRECT_BARRIER     = '1'         # bug phase (#385): transition UAV->INDIRECT_ARGUMENT around raw ExecuteIndirect (restores entire missing ocean surface)
         VICTORY_WAVE_PAIRS_VT            = '1'         # bug phase (#385): paired Wave64 form for water volumetrics + shadow masks (eliminates horizontal black block bands on water, keeps turquoise water light)
         VICTORY_OCEAN_BACK_TILED         = '1'         # bug phase (#385): copy back SW_64KB_R_X (mode 27) ocean heightmap into title memory (boats float properly, XCL-verified)
+        VICTORY_DSP_CONVOLVE             = '1'         # bug phase (#399): run XDSP audio convolution (fixes silent phone calls/TVs; 100% mono 1024-frame, 0 NaN/Inf, ~3.9% of 1 core)
+        VICTORY_REAL_OCCLUSION_QUERIES   = '1'         # bug phase (#399): real host D3D12 occlusion queries instead of hardcoded 1<<20 visible (66.6% of ~30 queries/frame accurately occluded)
         VICTORY_MENU                     = '1'         # in-game settings menu: F9 (or View+Menu held 1 s); inert while closed
         VICTORY_MENU_PLAYER              = '1'         # F9 opens the player menu (Display/Performance/Game); the full menu is under Advanced
     }

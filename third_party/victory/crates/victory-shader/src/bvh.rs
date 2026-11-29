@@ -77,12 +77,93 @@ pub const TRIANGLE_VERTICES: [[u32; 3]; 4] = [[0, 1, 2], [1, 3, 2], [2, 3, 4], [
 
 /// Descriptor dword 1: boxes are returned nearest first.
 pub const BOX_SORT: u32 = 1 << 31;
+/// Descriptor dword 1, bits 30:23 (bits 62:55): 8-bit unsigned ULP count for
+/// AABB box growing during ray-box intersection.
+pub const BOX_GROW_SHIFT: u32 = 23;
+pub const BOX_GROW_MASK: u32 = 0xff << BOX_GROW_SHIFT;
+/// Descriptor dword 3, bits 9:0 (bits 105:96): high 10 bits of the 42-bit
+/// node-count-minus-1 size field.
+pub const SIZE_HIGH_MASK: u32 = 0x3ff;
 /// Descriptor dword 3: triangles return the numerators of I and J (clear:
 /// a triangle id and a hit status, which nothing here produces).
 pub const RETURN_BARYCENTRICS: u32 = 1 << 24;
 /// Descriptor dword 3, bits 31:28: the descriptor's type, a ray-tracing
 /// structure.
 pub const DESCRIPTOR_TYPE: u32 = 8;
+
+/// The descriptor's 8-bit ULP box growing amount (bits 62:55).
+pub fn box_grow(word1: u32) -> u32 {
+    (word1 >> BOX_GROW_SHIFT) & 0xff
+}
+
+/// The descriptor's 42-bit size field (bits 105:64): 64-byte node count minus 1.
+pub fn desc_size(word2: u32, word3: u32) -> u64 {
+    (u64::from(word3 & SIZE_HIGH_MASK) << 32) | u64::from(word2)
+}
+
+/// Whether `pointer` is within the descriptor's `size` (64-byte node count minus 1):
+/// a 128-byte box32 node (kind 5) spans two 64-byte slots (`idx < size`), while
+/// 64-byte nodes (kinds 0..=4) need `idx <= size`.
+pub fn in_bounds(pointer: u64, size: u64) -> bool {
+    let idx = pointer >> 3;
+    if (pointer & 7) == 5 {
+        idx < size
+    } else {
+        idx <= size
+    }
+}
+
+/// Whether `ray` is inactive per RDNA2 BVH spec: any component of extent,
+/// origin, direction or inverse direction is NaN, or any component of origin
+/// is infinite. (An infinite inverse direction is valid for axis-aligned rays.)
+pub fn ray_inactive(ray: &Ray) -> bool {
+    ray.extent.is_nan()
+        || ray.origin.iter().any(|x| !x.is_finite())
+        || ray.direction.iter().any(|x| x.is_nan())
+        || ray.inverse.iter().any(|x| x.is_nan())
+}
+
+fn f32_to_ordered(u: u32) -> u32 {
+    let u = if u == 0x8000_0000 { 0 } else { u };
+    if (u & 0x8000_0000) != 0 {
+        0x8000_0000u32.wrapping_sub(u & 0x7fff_ffff)
+    } else {
+        0x8000_0000u32.wrapping_add(u)
+    }
+}
+
+fn ordered_to_f32(k: u32) -> u32 {
+    if k >= 0x8000_0000 {
+        k.wrapping_sub(0x8000_0000)
+    } else {
+        0x8000_0000 | 0x8000_0000u32.wrapping_sub(k)
+    }
+}
+
+/// Expands a box minimum bound toward `-inf` by `ulps` ULPs, preserving
+/// non-finite values (including NaN disabled boxes) and clamping finite results
+/// at `-f32::MAX`.
+pub fn grow_min(x: f32, ulps: u32) -> f32 {
+    if ulps == 0 || !x.is_finite() {
+        return x;
+    }
+    let k = f32_to_ordered(x.to_bits())
+        .saturating_sub(ulps)
+        .max(0x0080_0001);
+    f32::from_bits(ordered_to_f32(k))
+}
+
+/// Expands a box maximum bound toward `+inf` by `ulps` ULPs, preserving
+/// non-finite values and clamping finite results at `+f32::MAX`.
+pub fn grow_max(x: f32, ulps: u32) -> f32 {
+    if ulps == 0 || !x.is_finite() {
+        return x;
+    }
+    let k = f32_to_ordered(x.to_bits())
+        .saturating_add(ulps)
+        .min(0xff7f_ffff);
+    f32::from_bits(ordered_to_f32(k))
+}
 
 /// The ray as the instruction takes it.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -123,9 +204,28 @@ pub fn node_address(word0: u32, word1: u32, pointer: u64) -> u64 {
 /// of this `kind`, with box sorting as `sort` says and the triangle return
 /// mode set.
 pub fn intersect(words: &[u32; 28], kind: u32, ray: &Ray, sort: bool) -> [u32; 4] {
+    intersect_with(words, kind, ray, sort, 0, false)
+}
+
+/// [`intersect`] with optional RDNA2 `box_grow` ULP expansion and NaN/Inf
+/// ray-lane deactivation (`VICTORY_BVH_DESC_BOUNDS`, `VICTORY_BVH_NAN_INACTIVE`).
+pub fn intersect_with(
+    words: &[u32; 28],
+    kind: u32,
+    ray: &Ray,
+    sort: bool,
+    grow: u32,
+    nan_inactive: bool,
+) -> [u32; 4] {
+    if nan_inactive && ray_inactive(ray) {
+        return match kind & 7 {
+            4 | 5 => [NONE; 4],
+            _ => MISS.map(f32::to_bits),
+        };
+    }
     match kind & 7 {
-        4 => boxes(&children(words), &boxes16(words), ray, sort),
-        5 => boxes(&children(words), &boxes32(words), ray, sort),
+        4 => boxes_grown(&children(words), &boxes16(words), ray, sort, grow),
+        5 => boxes_grown(&children(words), &boxes32(words), ray, sort, grow),
         k @ 0..=3 => triangle(&triangle_vertices(words, k), ray).map(f32::to_bits),
         _ => MISS.map(f32::to_bits),
     }
@@ -178,6 +278,17 @@ pub fn triangle_vertices(words: &[u32; 28], k: u32) -> [[f32; 3]; 3] {
 /// the others; sorted by entry distance when `sort`, in child order
 /// otherwise.
 pub fn boxes(children: &[u32; 4], boxes: &[[f32; 6]; 4], ray: &Ray, sort: bool) -> [u32; 4] {
+    boxes_grown(children, boxes, ray, sort, 0)
+}
+
+/// [`boxes`] with `grow` ULPs of outward AABB expansion (`VICTORY_BVH_DESC_BOUNDS`).
+pub fn boxes_grown(
+    children: &[u32; 4],
+    boxes: &[[f32; 6]; 4],
+    ray: &Ray,
+    sort: bool,
+    grow: u32,
+) -> [u32; 4] {
     // An infinite inverse (a direction component of 0) would turn an
     // origin exactly on a box's face into a NaN. (Maximum then minimum, as
     // the emitted code: a NaN becomes the lower bound, where `clamp` would
@@ -189,8 +300,10 @@ pub fn boxes(children: &[u32; 4], boxes: &[[f32; 6]; 4], ray: &Ray, sort: bool) 
     for (n, b) in boxes.iter().enumerate() {
         let (mut near, mut far) = ([0f32; 3], [0f32; 3]);
         for a in 0..3 {
-            let low = (b[a] - ray.origin[a]) * inverse[a];
-            let high = (b[3 + a] - ray.origin[a]) * inverse[a];
+            let bmin = grow_min(b[a], grow);
+            let bmax = grow_max(b[3 + a], grow);
+            let low = (bmin - ray.origin[a]) * inverse[a];
+            let high = (bmax - ray.origin[a]) * inverse[a];
             near[a] = low.min(high);
             far[a] = low.max(high);
         }
@@ -692,5 +805,44 @@ pub(crate) mod tests {
                 assert_eq!(h.3, base.3, "facing, axis {axis} flip {flip}");
             }
         }
+    }
+
+    #[test]
+    fn ray_inactive_and_descriptor_grow_and_bounds_match_spec() {
+        let good = Ray::new([0.0; 3], [1.0, 0.0, 0.0], 100.0);
+        assert!(!ray_inactive(&good), "axis-aligned +Inf inverse stays active");
+        assert!(ray_inactive(&Ray { extent: f32::NAN, ..good }));
+        assert!(ray_inactive(&Ray { origin: [f32::INFINITY, 0.0, 0.0], ..good }));
+        assert!(ray_inactive(&Ray { origin: [0.0, f32::NEG_INFINITY, 0.0], ..good }));
+        assert!(ray_inactive(&Ray { origin: [0.0, 0.0, f32::NAN], ..good }));
+        assert!(ray_inactive(&Ray { direction: [0.0, f32::NAN, 0.0], ..good }));
+        assert!(ray_inactive(&Ray { inverse: [1.0, f32::NAN, 1.0], ..good }));
+
+        // Descriptor bit extraction.
+        assert_eq!(box_grow(BOX_SORT | (6 << BOX_GROW_SHIFT)), 6);
+        assert_eq!(desc_size(0xffff_ffff, 0x8900_03ff), 0x3ff_ffff_ffff);
+        assert_eq!(desc_size(2, 0x8900_0000), 2);
+        // Bounds: 64B nodes (kinds 0..=4) need idx <= size; 128B box32 (kind 5) needs idx < size.
+        assert!(in_bounds((2 << 3) | 0, 2));
+        assert!(in_bounds((2 << 3) | 4, 2));
+        assert!(!in_bounds((2 << 3) | 5, 2));
+        assert!(in_bounds((1 << 3) | 5, 2));
+        assert!(!in_bounds((3 << 3) | 0, 2));
+
+        // ULP box growing across sign, zero, extremes and non-finite.
+        assert_eq!(grow_max(1.0, 6).to_bits(), 1.0f32.to_bits() + 6);
+        assert_eq!(grow_min(1.0, 6).to_bits(), 1.0f32.to_bits() - 6);
+        assert_eq!(grow_min(-1.0, 6).to_bits(), (-1.0f32).to_bits() + 6);
+        assert_eq!(grow_max(-1.0, 6).to_bits(), (-1.0f32).to_bits() - 6);
+        assert_eq!(grow_max(0.0, 6).to_bits(), 6);
+        assert_eq!(grow_max(-0.0, 6).to_bits(), 6);
+        assert_eq!(grow_min(0.0, 6).to_bits(), 0x8000_0006);
+        assert_eq!(grow_min(-0.0, 6).to_bits(), 0x8000_0006);
+        assert_eq!(grow_max(f32::MAX, 255), f32::MAX);
+        assert_eq!(grow_min(-f32::MAX, 255), -f32::MAX);
+        assert!(grow_min(f32::NAN, 6).is_nan());
+        assert!(grow_max(f32::NAN, 6).is_nan());
+        assert_eq!(grow_max(f32::INFINITY, 6), f32::INFINITY);
+        assert_eq!(grow_min(f32::NEG_INFINITY, 6), f32::NEG_INFINITY);
     }
 }

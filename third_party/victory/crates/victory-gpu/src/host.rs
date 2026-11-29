@@ -741,6 +741,7 @@ fn card_clock_line(frames: f64, ms: f64) {
     ask_aside::line(frames);
     crate::merge_runs::line(frames);
     readcopy::frame_line(frames);
+    keep_ahead::line(frames);
     sweep_aside::line(frames);
     let [idle, behind, stood] =
         [0, 1, 2].map(|i| CARD_CLOCK_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
@@ -6063,7 +6064,7 @@ impl HostList {
         self.changes.fetch_add(1, Ordering::Relaxed);
         self.card_constants.overwritten(dst as usize, len);
         let mut deferred = self.deferred();
-        deferred.title_write();
+        deferred.title_write_range(dst as usize, len);
         self.cbv_epoch.fetch_add(1, Ordering::Relaxed);
         COPIES_JOINED[0].fetch_add(1, Ordering::Relaxed);
         // A copy that goes on where the one recorded just before it ended,
@@ -8351,6 +8352,8 @@ impl Meter {
         crate::port::log(frames);
         crate::port_cbv::log(frames);
         crate::tex_check::log(frames);
+        crate::gpu_audit::log(frames);
+        crate::query_real::log();
         crate::tex_early::log(frames);
         crate::shadow::exact_line(frames);
         crate::descriptor::sync_line(frames);
@@ -9661,6 +9664,8 @@ mod step_reads;
 mod run_split;
 #[path = "host_scoped_flush.rs"]
 mod scoped_flush;
+#[path = "host_keep_ahead.rs"]
+mod keep_ahead;
 #[path = "host_run_wait.rs"]
 mod run_wait;
 #[path = "host_ask.rs"]

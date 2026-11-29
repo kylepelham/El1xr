@@ -249,7 +249,7 @@ impl HostList {
         // As `defer_copy`: title memory may change at this place in the list.
         self.cbv_epoch.fetch_add(1, Relaxed);
         let mut deferred = self.deferred();
-        deferred.title_write();
+        deferred.title_write_range(dst, len);
         deferred.copies.push(Step::CardCopy(
             dst,
             src,

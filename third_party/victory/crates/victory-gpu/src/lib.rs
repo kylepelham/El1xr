@@ -48,6 +48,8 @@ mod staging_hold;
 mod idle_evict;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
+pub(crate) mod gpu_audit;
+pub(crate) mod query_real;
 #[cfg(windows)]
 mod gpucost;
 mod gpucost_pass;
@@ -380,6 +382,8 @@ mod texture;
 #[cfg(windows)]
 pub mod titlemem;
 #[cfg(windows)]
+mod ccd_place;
+#[cfg(windows)]
 pub mod topology;
 #[cfg(windows)]
 pub mod priority;
@@ -395,6 +399,26 @@ mod wc_skip;
 mod default_back;
 #[cfg(windows)]
 mod machine_load;
+
+#[cfg(windows)]
+pub fn place_process() {
+    ccd_place::place_process();
+}
+
+#[cfg(windows)]
+pub fn ccd_place_active() -> bool {
+    ccd_place::is_placed()
+}
+
+#[cfg(windows)]
+pub fn keep_off_the_frames_cores(what: &str) {
+    ccd_place::keep_off_the_frames_cores(what);
+}
+
+#[cfg(windows)]
+pub fn off_the_frames_cores() -> usize {
+    ccd_place::off_the_frames_cores()
+}
 
 #[cfg(windows)]
 pub use defrag::log_defrag_counters;

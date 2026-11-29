@@ -209,6 +209,7 @@ pub fn use_console_timers() {
         );
         timeBeginPeriod(1);
     }
+    victory_gpu::place_process();
 }
 
 #[cfg(test)]

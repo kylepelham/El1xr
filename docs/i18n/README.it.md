@@ -1,6 +1,6 @@
 <div align="center">
 
-![El1xr: Grand Theft Auto VI per Xbox Series, su un PC Windows. Circa 16 fps nella scena del diner con uscita a 3840x2160 (renderizzata a 2560x1440 dall'upscaler del gioco stesso) su una RTX 5090 (pesati sui fotogrammi, due sessioni), 1 pipeline rifiutata, 24,6 s dall'avvio al mondo, giocabile al 28 novembre 2026](../images/hero.svg)
+![El1xr: Grand Theft Auto VI per Xbox Series, su un PC Windows. Circa 24 fps a 1440p nel mondo aperto in una sessione di 30 minuti su una RTX 5090 senza alcun crash, 0 pipeline rifiutate, 24,6 s dall'avvio al mondo, giocabile al 29 novembre 2026](../images/hero.svg)
 
 [English](../../README.md) · [Français](README.fr.md) · [Español](README.es.md) · [Deutsch](README.de.md) · **Italiano** · [Português](README.pt-BR.md) · [日本語](README.ja.md) · [中文](README.zh-CN.md) · [Русский](README.ru.md)
 
@@ -11,9 +11,9 @@ El1xr esegue la versione Xbox Series di Grand Theft Auto VI (build 1.0.2.1) su u
 ## Stato
 
 > [!NOTE]
-> **Al 28 novembre 2026, GTA VI (Xbox Series, build 1.0.2.1) si avvia, raggiunge i menu ed è giocabile nel mondo aperto su Windows.** Nell'ultima coppia di sessioni a riposo (batch 5, RTX 5090, uscita 3840x2160, renderizzata a 2560x1440 dall'upscaler del gioco stesso) la scena del diner gira a circa 16 fps: 15,5 e 17,0 fps, pesati sui fotogrammi nel minuto che va da 20 a 80 s dopo la comparsa del mondo. È circa metà del prossimo obiettivo, 30 fps stabili. Poi verranno l'assenza di scatti e di difetti visivi. I valori precedenti di 21,6-26,0 fps venivano da una misura più vecchia che dà valori più alti (vedi Prestazioni).
+> **Al 29 novembre 2026, GTA VI (Xbox Series, build 1.0.2.1) si avvia, raggiunge i menu ed è giocabile nel mondo aperto su Windows.** Nel mondo aperto su una RTX 5090 + Ryzen 9 9950X3D a 2560x1440 (1440p), il gioco gira a **circa 24 fps in una sessione di 30 minuti, stabile con zero crash e zero reset del driver GPU**. Acqua dell'oceano, esterni e interni ombreggiati, scalatura dell'HUD a 1440p e stabilità dell'illuminazione interna sono tutti corretti nel profilo predefinito del launcher, con **0 pipeline GPU rifiutate**. La precedente coppia di benchmark a riposo del batch 5 nella scena del diner (28 novembre, prima delle correzioni del 29 novembre) aveva misurato 15,5-17,0 fps con uscita a 3840x2160 renderizzata a 2560x1440. Il prossimo obiettivo sono 30 fps stabili, seguiti dalle restanti rifiniture visive (come specchi e riflessi con il ray tracing disattivato).
 
-![Traguardi: avvio, menu principale e in gioco entro il 24 novembre 2026; giocabile il 27 novembre 2026, ora circa 16 fps nella scena del diner; poi 30 fps; stabilità in corso](../images/milestones.svg)
+![Traguardi: avvio, menu principale e in gioco entro il 24 novembre 2026; giocabile il 27 novembre 2026, ora circa 24 fps a 1440p per 30 minuti senza crash; poi 30 fps; stabilità in corso](../images/milestones.svg)
 
 | Traguardo | Stato | Riscontro | Data |
 |---|---|---|---|
@@ -21,29 +21,29 @@ El1xr esegue la versione Xbox Series di Grand Theft Auto VI (build 1.0.2.1) su u
 | Primo fotogramma | Fatto | L'animazione iniziale e le schermate legali vengono visualizzate senza sfarfallio. | entro il 24 nov 2026 |
 | Menu principale | Fatto | Schermata del profilo, impostazioni del primo avvio, schermate legali, schermata di caricamento e menu di pausa funzionano tutti. I menu girano a 30 fps (RTX 4070 SUPER). | entro il 24 nov 2026 |
 | In gioco | Fatto | Il gioco raggiunge il mondo aperto e il personaggio si muove sotto il controllo del giocatore. Una sessione di 13 minuti nella prigione è girata a circa 4 fps (RTX 4070 SUPER). | entro il 24 nov 2026 |
-| Giocabile | Fatto, sotto la velocità obiettivo | Il gioco gira a circa 16 fps nella scena del diner con uscita a 3840x2160, renderizzata a 2560x1440 dall'upscaler del gioco stesso (RTX 5090; due sessioni a riposo del batch 5, pesate sui fotogrammi). Una misura più vecchia che dà valori più alti indicava 21,6-26,0 fps in sessioni da 110 a 460 secondi. | 28 nov 2026 |
+| Giocabile | Fatto, vicino ai 30 fps | Nel mondo aperto il gioco gira a circa 24 fps a 2560x1440 (1440p) in una sessione di 30 minuti con zero crash (RTX 5090 + Ryzen 9 9950X3D). Una precedente coppia a riposo del batch 5 nel diner aveva misurato 15,5-17,0 fps (pesati sui fotogrammi, 28 nov). | 29 nov 2026 |
 | Avanzamento della storia | Prime due missioni completate | Un collaboratore ha completato le prime due missioni in una sessione di 45 minuti a circa 2 fps (RTX 4070 SUPER; riferito, non misurato dai log). Tutte le cutscene vengono riprodotte per intero. Su Linux (Proton, RX 9070 XT) una sessione di 23 minuti ha superato il prologo ed è arrivata al capitolo 1. | 25 nov 2026 |
-| 30 fps | Non ancora | Circa 16 fps, ovvero circa 62 ms per fotogramma, contro l'obiettivo di 33,3 ms (RTX 5090, uscita 3840x2160 renderizzata a 2560x1440, scena del diner). | 28 nov 2026 |
-| Stabile | In corso | Con le impostazioni predefinite, le sessioni di prova del batch 5 non hanno avuto reset del driver GPU né perdite del dispositivo. Il blocco di 8-9 s all'ingresso nel mondo, visto in 5 sessioni su 5 all'inizio del batch 5, non si è ripresentato nei 47 avvii controllati da quando i record indiretti grezzi vengono verificati. Il gioco può ancora andare in crash quando Windows esaurisce la memoria di commit, e i difetti visivi cambiano ancora da una sessione all'altra (vedi Problemi noti). | 28 nov 2026 |
+| 30 fps | Vicino (~80%) | Circa 24 fps (~42 ms/fotogramma) nel mondo aperto a 1440p, contro l'obiettivo di 33,3 ms (RTX 5090 + Ryzen 9 9950X3D). | 29 nov 2026 |
+| Stabile | 30 min nel mondo aperto, 0 crash | Una sessione di 30 minuti nel mondo aperto a 1440p è girata in modo stabile con zero crash e zero reset del driver GPU; la prova lunga automatizzata di 15 minuti ha mantenuto piatta la memoria privata dopo il minuto 5. Il blocco di 8-9 s all'ingresso nel mondo non si è ripresentato in oltre 47 avvii, e i principali bug di rendering (oceano mancante, ombre nere, effetto strobo negli interni, scala dell'HUD a 1440p) sono risolti. Resta consigliato un file di paging da 64 GB per il picco di commit, e specchi/riflessi con RT spento restano aperti (vedi Problemi noti). | 29 nov 2026 |
 
 ## Prestazioni
 
-![In breve: circa 16 fps nella scena del diner (15,5-17,0, pesati sui fotogrammi, due sessioni), 24,6 s dall'avvio al primo fotogramma del mondo (prima 26,7 s), 0 oscuramenti di un fotogramma nel diner (prima 12-19 a sessione), 2,9 GB di memoria dei buffer GPU dopo 180 s (prima 4,5 GB)](../images/stats.svg)
+![In breve: circa 24 fps a 1440p nel mondo aperto per 30 minuti con zero crash, 0 pipeline GPU rifiutate, 0 sfarfallii di illuminazione negli interni e nel diner, 2,9 GB di memoria dei buffer GPU dopo 180 s (prima 4,5 GB)](../images/stats.svg)
 
-| Misura (RTX 5090, uscita 3840x2160 renderizzata a 2560x1440) | Ora | Obiettivo |
+| Misura (RTX 5090 + Ryzen 9 9950X3D) | Ora | Obiettivo |
 |---|---|---|
-| Frame rate, scena del diner, da 20 a 80 s dopo la comparsa del mondo (pesato sui fotogrammi, due sessioni) | **15,5-17,0 fps** | 30+ fps |
-| Fotogramma al 99° percentile in quel minuto (mediana delle finestre di 5 secondi) | 174-190 ms | |
-| Frame rate, misura più vecchia che dà valori più alti (sessioni da 110 s; sessioni da 180 s e 460 s) | 21,6-22,4; 25,8-26,0 fps | |
-| Tempo CPU per preparare un fotogramma | 15,7-21,2 ms | sotto il tempo della GPU |
-| Pipeline GPU rifiutate | 1 | 0 |
+| Frame rate nel mondo aperto a 2560x1440 (1440p), sessione di 30 minuti | **~24 fps (0 crash)** | 30+ fps |
+| Benchmark scena del diner, da 20 a 80 s dall'ingresso nel mondo (pesato sui fotogrammi, coppia parte AC del batch 5, da 2560x1440 a 3840x2160) | 15,5-17,0 fps | 30+ fps |
+| Fotogramma al 99° percentile in quel minuto nel diner (mediana delle finestre di 5 secondi) | 174-190 ms | |
+| Tempo CPU per preparare un fotogramma (base del batch 5) | 15,7-21,2 ms | sotto il tempo della GPU |
+| Pipeline GPU rifiutate | **0** (prima 1-7) | 0 |
 | Dall'avvio al primo fotogramma del mondo | 23,1-24,6 s | |
-| Blocco all'ingresso nel mondo | nessuno in 47 avvii; fotogramma peggiore di una sessione 771-832 ms | nessuno scatto |
-| Fotogrammi oltre 250 ms nel mondo | 3-6 per sessione di 110 s | nessuno |
-| Lampi scuri di un fotogramma nel diner | 0 (prima 12-19 per sessione) | nessuno |
+| Blocco all'ingresso nel mondo | nessuno in oltre 47 avvii; fotogramma peggiore di una sessione 771-832 ms | nessuno scatto |
+| Sfarfallio di illuminazione di periodo 2 negli interni e nell'intro | **0** (prima 349 per sessione) | nessuno |
+| Lampi scuri di un fotogramma nel diner | **0** (prima 12-19 per sessione) | nessuno |
 | Memoria buffer GPU dopo 180 s | 2,9 GB (prima 4,5 GB) | |
 
-Le prime due righe vengono dall'ultima coppia di base a riposo del batch 5 (parte AC, sessioni 04_s0 e 07_s0b), misurata come i test più recenti: fotogrammi diviso secondi nel minuto che va da 20 a 80 s dopo la comparsa del mondo, nella scena del diner, all'uscita 3840x2160 del gioco (il gioco renderizza a 2560x1440 e fa da sé l'upscaling), con la diagnostica del costo GPU disattivata. In quelle sessioni erano attivi un profiler delle tabelle dei descrittori e un log del carico della macchina, e altri programmi occupavano 5,6-8,2 core. La scena da sola sposta il frame rate di circa 1,5 fps, quindi considera rumore le differenze sotto i 2 fps. Gli altri valori vengono da sessioni precedenti del batch 5, con gli switch che il launcher attivava allora (le modifiche tenute più avanti nel batch 5, sotto, sono venute dopo), ciascuno da una o due coppie di sessioni: i valori su 110 secondi da due coppie di sessioni di caricamento consecutive, quello su 180 secondi dalla coppia di `CARD_BLOCK_REUSE` e quello su 460 secondi da un avvio di prova della CPU. Il loro frame rate è la mediana delle finestre di 5 secondi sulla seconda metà dei fotogrammi di una sessione nel mondo, una misura più vecchia che dà valori più alti (24,3 contro 18,6 fps in una sessione). Le compilazioni erano sospese in ogni sessione, ma l'uso della CPU degli altri programmi viene registrato solo dalla parte AC. In ogni sessione era attiva una parte dei log diagnostici.
+La prima riga viene da una sessione di gioco di 30 minuti nel mondo aperto sulla build del 29 novembre (RTX 5090 + Ryzen 9 9950X3D, 2560x1440): circa 24 fps, stabile con zero crash e zero reset del driver GPU. Le righe 2 e 3 vengono dall'ultima coppia di base a riposo del batch 5 (parte AC, sessioni 04_s0 e 07_s0b, 28 novembre, prima delle correzioni del 29 novembre): fotogrammi diviso secondi nel minuto che va da 20 a 80 s dopo la comparsa del mondo, nella scena del diner, all'uscita 3840x2160 del gioco (renderizzata a 2560x1440 dall'upscaler del gioco stesso), con la diagnostica del costo GPU disattivata. In quelle sessioni erano attivi un profiler delle tabelle dei descrittori e un log del carico della macchina, e altri programmi occupavano 5,6-8,2 core. La scena da sola sposta il frame rate di circa 1,5 fps, quindi considera rumore le differenze sotto i 2 fps. Gli altri valori del batch 5 vengono da coppie precedenti del batch 5 con gli switch allora attivi.
 
 ![Dove va un fotogramma: passate del gioco 22,8 ms, lavoro GPU di El1xr 7,0 ms, non misurato 3,8 ms, GPU inattiva 6,2 ms, rispetto alla soglia di 33,3 ms per i 30 fps](../images/frame-budget.svg)
 
@@ -72,7 +72,15 @@ Nelle ultime parti del batch 5 (28 novembre) sono state tenute anche queste modi
 - **Meno memoria** (`VICTORY_HEAP_POOL_TRIM=1`, `VICTORY_DROP_DXIL_AHEAD=1`, `VICTORY_TRIM_IDLE_RINGS=1`), attivati uno dopo l'altro in un solo avvio nel diner: i blocchi vuoti dei pool di heap vengono restituiti (832 MB rilasciati, memoria del processo più bassa di 0,72 GB), il codice shader tradotto viene liberato dalla memoria anche dopo la traduzione anticipata (da 585 MB a 0) e gli anelli di upload e di staging inattivi vengono ridotti (memoria del processo più bassa di 0,99 GB). Nessun nuovo fotogramma lento.
 - **Attivi anche, senza effetto misurato sul frame rate:** il gruppo streaming (`VICTORY_SWEEP_FAST=1`, `VICTORY_PLACED_FIRST_MIP_ARRAY=1`, `VICTORY_POOL_FENCE_REST=1`), tabelle dei descrittori più veloci (`VICTORY_TABLE_FAST_ALLOC=1`, `VICTORY_TABLE_CBV_FAST=1`), budget dei draw indiretti nella memoria della scheda (`VICTORY_BUDGET_ON_CARD=1`), pipeline mesh create da programmi tradotti insieme (`VICTORY_MESH_LINK=1`), shader a wave tradotti sotto un lock (`VICTORY_WIDE_LOCK=1`), controlli di pulizia senza lock (`VICTORY_CLEAN_LOCKFREE=1`) e copie di detiling a dimensione fissa (`VICTORY_DETILE_FIXED_RUNS=1`).
 
-L'upscaling verso un'uscita a 3840x2160 non va più in crash: tre avvii con upscaling si sono svolti senza divisione per zero (0xc0000094). L'upscaling DLSS ha un aspetto nitido ma non aumenta il frame rate rispetto all'upscaler del gioco stesso, che renderizza gli stessi 2560x1440. La generazione di fotogrammi DLSS (`-FrameGen`, oppure Frame generation = dlss nel menu F9) presenta circa due fotogrammi per ogni fotogramma reale; resta disattivata per impostazione predefinita finché i fotogrammi generati non saranno stati controllati a occhio. Il batch 5 ha anche scartato switch che rompevano qualcosa, tra cui `PIPELINE_PIECES` (schermo nero) e `GUARD_PUBLISH_TRY` (un crash). Il builder di ray tracing del gioco funziona se attivato, ma gira a 0,6-1,1 fps, quindi resta disattivato.
+Il 29 novembre 2026 è arrivata una serie di correzioni di rendering e stabilità nel mondo aperto, attive per impostazione predefinita nel launcher:
+
+- **Superficie dell'oceano, bande d'acqua e fisica delle barche ripristinate** (`VICTORY_RAW_INDIRECT_BARRIER=1`, `VICTORY_WAVE_PAIRS_VT=1`, `VICTORY_OCEAN_BACK_TILED=1`): la transizione dei buffer di argomenti indiretti scritti via compute (`UNORDERED_ACCESS -> INDIRECT_ARGUMENT`) prima di `ExecuteIndirect` grezzo ha ripristinato la superficie mancante dell'oceano; i volumetrici dell'acqua accoppiati Wave64 hanno rimosso le bande nere orizzontali a blocchi preservando l'illuminazione turchese dell'acqua; e la ricopia in modalità 27 (`SW_64KB_R_X`) della mappa di altezza dell'oceano ha ripristinato il corretto galleggiamento delle barche.
+- **Ombre nere, interni bui, vetri bruciati e puntini negli interni corretti** (`VICTORY_AMBIENT_DAY=0.25`, `VICTORY_AMBIENT_FLOOR=0.05`, `VICTORY_AMBIENT_AIR_LOCAL=1`, `VICTORY_AMBIENT_COLOR_BOUND=1`, `VICTORY_AMBIENT_REFLECT=2`, `VICTORY_AMBIENT_SKY_BOUND=1`, `VICTORY_AMBIENT_CHROMA_SCRUB=1`, `VICTORY_AMBIENT_DEPTH_CHECK=1`, `VICTORY_RAYMISS_LEAVE_OUT=1`): la luce ambientale diurna calibrata sull'esposizione e il pavimento indiretto hanno sostituito le sagome esterne completamente nere e gli interni bui con dettagli ombreggiati completi, eliminato i vetri bianchi bruciati e il luccichio plastico sui pavimenti, e ridotto i puntini bianchi negli interni dell'83-89% (0 negli interni bui).
+- **Effetto strobo dell'illuminazione negli interni e nell'intro corretto** (`VICTORY_AMBIENT_ONCE_SUB=1`): il feedback sottrattivo a un rimbalzo ha sostituito l'oscillazione moltiplicativa che faceva lampeggiare l'illuminazione interna tra chiaro e scuro ogni due fotogrammi (349 sfarfallii nel mondo azzerati a 0).
+- **Scalatura di HUD e menu a 1440p corretta** (`VICTORY_HUD_LAYOUT_4K=1`): sotto l'uscita 4K, il gioco impagina HUD, minimappa e mappa di pausa a 3840x2160 e poi scala verso il basso, mantenendo le proporzioni del 4K invece di un'interfaccia ingrandita di 1,5x.
+- **Altre modifiche tenute dal batch 5AF**: `VICTORY_LAND_BEFORE_REMAP=1`, `VICTORY_BUDGET_END_NO_WAIT=1`, `VICTORY_SUBPAGES_SKIP=1`, `VICTORY_HEAP_KEEP_BATCH=1`, `VICTORY_HEAP_NET_SPREAD=1` (scatti ridotti da 7 a 1), `VICTORY_AMBIENT_TILED=1`, `VICTORY_SCRUB_KEEP_INT=1`, `VICTORY_FIXED_TRIPS_CHAIN=1` (illuminazione interna più piena), oltre al menu giocatore F9 compatto (`VICTORY_MENU_PLAYER=1`), alla modalità senza bordi/finestra a caldo (`VICTORY_WINDOW_MODE`) e al trainer F8 (`VICTORY_MOD_MENU=1`).
+
+L'upscaling verso un'uscita a 3840x2160 non va più in crash: tre avvii con upscaling si sono svolti senza divisione per zero (0xc0000094). L'upscaling DLSS ha un aspetto nitido ma non aumenta il frame rate rispetto all'upscaler del gioco stesso, che renderizza gli stessi 2560x1440. La generazione di fotogrammi DLSS (`-FrameGen`, oppure Frame generation = dlss nel menu F9) presenta circa due fotogrammi per ogni fotogramma reale; resta disattivata per impostazione predefinita finché i fotogrammi generati non saranno stati controllati a occhio. Il batch 5 ha anche scartato switch che rompevano qualcosa, tra cui `PIPELINE_PIECES` (schermo nero), `GUARD_PUBLISH_TRY` (un crash) e `SPLIT_RAW` (blocco). Il builder di ray tracing del gioco funziona se attivato, ma gira a 0,6-1,1 fps, quindi resta disattivato.
 
 ### Prova lunga
 
@@ -91,7 +99,7 @@ Dall'avvio al primo fotogramma del mondo sono passati 37,1 s. Pipeline rifiutate
 
 Calcolato da `tools/dev.py report` dal log della prova (18068 fotogrammi dal primo fotogramma del mondo in poi, caricamento compreso). Gli 1% e 0,1% low sono il frame rate medio dell'1% e dello 0,1% dei fotogrammi più lenti.
 
-È una sola prova di 15 minuti, e misura la stabilità e la memoria più del frame rate in gioco: è partita nel diner e, senza alcun comando, è rimasta alla finestra della prigione dal secondo minuto in poi. Nei primi 9 minuti il test di un altro programma usava circa 11 core della CPU; i minuti da 10 a 15, senza di esso, hanno girato a 20,6-25,0 fps con un fotogramma al 99° percentile di 64-81 ms. La memoria del gioco è cresciuta di 6,9 GB nei primi 5 minuti e poi è rimasta stabile (91 MB in più negli ultimi 10). I valori del diner qui sopra restano il riferimento per il frame rate finché una prova lunga pulita, in gioco, non li sostituirà.
+Questa è una prova lunga automatizzata di 15 minuti che misura la stabilità e la memoria accanto alla sessione di 30 minuti nel mondo aperto sopra: è partita nel diner e, senza alcun comando, è rimasta alla finestra della prigione dal secondo minuto in poi. Nei primi 9 minuti il test di un altro programma usava circa 11 core della CPU; i minuti da 10 a 15, senza di esso, hanno girato a 20,6-25,0 fps con un fotogramma al 99° percentile di 64-81 ms. La memoria del gioco è cresciuta di 6,9 GB nei primi 5 minuti e poi è rimasta stabile (91 MB in più negli ultimi 10).
 
 ### Macchina di prova
 
@@ -149,6 +157,7 @@ python tools/dev.py gate       # tutti i test, fallisce a ogni avviso
 
 ## Problemi noti
 
+- **Specchi e riflessi lucidi con il ray tracing disattivato.** Poiché il ray tracing è disattivato per impostazione predefinita (`VICTORY_BVH_NO_HIT=1`), gli specchi dei bagni e gli specchietti laterali dei veicoli vengono renderizzati in nero e i riflessi restano limitati finché non arriveranno percorsi di riflessione SSR/probe o RT hardware.
 - **La pelle può diventare nera.** In alcune sessioni la pelle di un personaggio, più spesso nel diner, diventa completamente nera per qualche secondo e poi torna normale ([#35](https://github.com/kylepelham/El1xr/issues/35)).
 - **Quadrati scuri su una finestra.** Nella cutscene iniziale, a circa 44 s, dei quadrati scuri disposti a gradini coprono la finestra dietro Jason. Il batch 5 ha escluso due cause sospette; la ricerca continua.
 - **Limite dell'heap di descrittori.** Il gioco indirizza fino a 1.245.184 slot di descrittori, ma l'heap host sulla RTX 5090 ne contiene circa 1.000.000. Nelle sessioni del batch 5, da 313.000 a 504.000 view attive del gioco si trovavano oltre la parte che l'heap host può contenere. Finora non è stato tenuto alcun modo per farle entrare.
@@ -175,10 +184,10 @@ L'obiettivo sono 30 fps stabili con uscita a 3840x2160 (renderizzata a 2560x1440
 
 | Dato | Cosa |
 |---|---|
-| 4000+ test superati | crate Rust (`cargo test`) e strumenti Python (`pytest`), eseguiti da `dev.py gate` |
+| 4700+ test superati | crate Rust (`cargo test`) e strumenti Python (`pytest`), eseguiti da `dev.py gate` (4.712 superati, 0 avvisi) |
 | 26.148 programmi shader | tradotti da RDNA 2 a DXIL e messi in cache su disco; 6 non vengono ancora tradotti |
 | 25.751 pipeline GPU | costruite prima del gioco da `dev.py prewarm` |
-| 1 pipeline rifiutata | sulla RTX 5090, nelle ultime sessioni |
+| 0 pipeline rifiutate | sulla RTX 5090, in sessioni preriscaldate con il profilo predefinito del launcher |
 
 ## Contribuire
 

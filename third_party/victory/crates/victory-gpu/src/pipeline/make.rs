@@ -1061,7 +1061,11 @@ fn workers() -> bool {
                 // address space; committed only as used).
                 .stack_size(WORKER_STACK_BYTES)
                 .spawn(|| {
-                    crate::topology::pin_background("victory-pipelines");
+                    if crate::ccd_place::is_placed() {
+                        crate::ccd_place::keep_off_the_frames_cores("victory-pipelines");
+                    } else {
+                        crate::topology::pin_background("victory-pipelines");
+                    }
                     // Below the title's own threads (loading, recording),
                     // unless `VICTORY_PIPELINE_PRIORITY` says otherwise.
                     // SAFETY: a plain call on our own thread.
