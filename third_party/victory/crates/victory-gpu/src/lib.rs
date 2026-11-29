@@ -269,6 +269,7 @@ mod dlss;
 pub mod framegen;
 #[cfg(windows)]
 mod dlssg;
+mod dlssg_status;
 #[cfg(windows)]
 mod streamline;
 #[cfg(windows)]
@@ -322,6 +323,8 @@ mod memory;
 pub mod bvh_premap;
 #[cfg(windows)]
 mod bvh_declare;
+#[cfg(windows)]
+mod bvh_refresh_once;
 #[cfg(windows)]
 mod skin_fill;
 #[cfg(windows)]
