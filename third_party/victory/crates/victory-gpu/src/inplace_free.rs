@@ -7,12 +7,16 @@
 //! until the last COM reference to both the placed `ID3D12Resource` and its `ID3D12Heap` is
 //! released.
 //!
-//! This module tracks every live in-place heap with a drop guard (`LiveGuard`) that unregisters
-//! only *after* both `ID3D12Resource::Release()` and `ID3D12Heap::Release()` return. When the
-//! title calls `VirtualFree` on an overlapping range, `before_virtual_free` removes the in-place
+//! Every in-place heap is tracked in [`LIVE`] from the moment it is opened until the heap object
+//! itself is destroyed: a notifier in its private data (`texpool::when_heap_gone`) unregisters
+//! it, and the runtime releases that only after every resource placed in the heap is gone. (A
+//! guard dropped with the `Shadow` was not enough: a clone of the placed buffer in `RETIRED`, a
+//! reaper batch, a descriptor slot or a list, dropped late by another thread, kept the heap
+//! alive after the guard said it was gone, and `VirtualFree` failed with 87.) When the title
+//! calls `VirtualFree` on an overlapping range, `before_virtual_free` removes the in-place
 //! shadows from `shadow::{LOOSE,BUFFERS}`, waits for in-flight GPU work, clears any descriptor
-//! heap slots holding those buffers, and synchronously drains `host::RETIRED` and the reaper
-//! queue so `VirtualFree` succeeds cleanly.
+//! heap slots holding those buffers, drains `host::RETIRED` and the reaper queue, and waits
+//! (briefly) until the heaps are destroyed.
 
 use std::collections::HashSet;
 use std::sync::Mutex;
@@ -29,7 +33,11 @@ struct LiveHeap {
     start: u64,
     end: u64,
     buffer_raw: usize,
+    /// Given to the heap's notifier ([`heap_gone`]).
+    tag: u64,
 }
+
+static NEXT_TAG: AtomicU64 = AtomicU64::new(1);
 
 static LIVE: Mutex<Vec<LiveHeap>> = Mutex::new(Vec::new());
 /// Lock-free count of entries in [`LIVE`] for the zero-cost fast path.
@@ -38,38 +46,42 @@ static LIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
 /// Stats since start: `[hits, heaps_evicted, elapsed_us, timeouts, virtual_free_err87, frees_retried, retry_us]`.
 static STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
-/// Drop guard stored *after* `ID3D12Resource` and `ID3D12Heap` inside `Shadow::place`:
-/// Rust drops struct/tuple fields in declaration order, so `LiveGuard::drop` runs only after
-/// both D3D12 COM objects have finished `Release()`.
-pub(crate) struct LiveGuard {
-    buffer_raw: usize,
-}
-
-impl Drop for LiveGuard {
-    fn drop(&mut self) {
-        let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = live.iter().rposition(|h| h.buffer_raw == self.buffer_raw) {
-            live.swap_remove(pos);
-            LIVE_COUNT.fetch_sub(1, Ordering::Release);
-        }
+/// The heap `tag` names was destroyed: it no longer pins its title memory.
+pub(crate) fn heap_gone(tag: u64) {
+    let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pos) = live.iter().position(|h| h.tag == tag) {
+        live.swap_remove(pos);
+        LIVE_COUNT.fetch_sub(1, Ordering::Release);
     }
 }
 
-/// Registers a newly opened in-place heap covering `[start, start + len)` (rounded to 64 KiB
-/// pages, matching `inplace::place_part`) with placed buffer pointer `buffer_raw`.
-pub(crate) fn register(start: u64, len: u64, buffer_raw: usize) -> LiveGuard {
-    let aligned_start = start & !(K64 - 1);
-    let aligned_end = start.saturating_add(len.max(1)).next_multiple_of(K64);
+/// Registers a newly opened in-place `heap` covering `[start, start + len)` (rounded to 64 KiB
+/// pages, matching `inplace::place_part`) with placed buffer pointer `buffer_raw`, until the heap
+/// is destroyed. False (and not tracked) when the heap takes no notifier.
+pub(crate) fn register(
+    start: u64,
+    len: u64,
+    buffer_raw: usize,
+    heap: &windows::Win32::Graphics::Direct3D12::ID3D12Heap,
+) -> bool {
+    let tag = NEXT_TAG.fetch_add(1, Ordering::Relaxed);
     {
         let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
         live.push(LiveHeap {
-            start: aligned_start,
-            end: aligned_end,
+            start: start & !(K64 - 1),
+            end: start.saturating_add(len.max(1)).next_multiple_of(K64),
             buffer_raw,
+            tag,
         });
         LIVE_COUNT.fetch_add(1, Ordering::Release);
     }
-    LiveGuard { buffer_raw }
+    if crate::texpool::when_heap_gone(heap, tag) {
+        return true;
+    }
+    heap_gone(tag);
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| tracing::warn!("an in-place heap took no notifier: VirtualFree over it is not evicted first"));
+    false
 }
 
 /// Whether the title `VirtualFree` in-place eviction hook is active (`VICTORY_INPLACE_FREE_HOOK=1`).
@@ -203,8 +215,8 @@ pub(crate) fn evict_range(at: usize, len: usize) -> u64 {
     drop(taken);
     crate::host::drain_retired_and_reaper_sync();
 
-    // 5. If the reaper thread was already mid-drop on a batch (or another thread held a brief
-    //    Arc<Shadow>), wait briefly until every overlapping `LiveGuard` has dropped.
+    // 5. Another thread may still be dropping a clone (a reaper batch, a `bury` on another
+    //    submitting thread, a brief Arc<Shadow>): wait briefly until the heaps are destroyed.
     let deadline = began + std::time::Duration::from_millis(50);
     loop {
         let still = overlapping_raws(start, end);
@@ -219,7 +231,7 @@ pub(crate) fn evict_range(at: usize, len: usize) -> u64 {
                     end = format_args!("{end:#x}"),
                     remaining = still.len(),
                     timeouts = t,
-                    "in-place heap still held after 50 ms before VirtualFree"
+                    "in-place heap not destroyed after 50 ms before VirtualFree"
                 );
             }
             break;
@@ -251,33 +263,52 @@ pub fn before_virtual_free(at: usize, len: usize, _free_type: u32) {
     let _ = evict_range(at, len);
 }
 
+/// Whether a tracked in-place heap still stands over what `VirtualFree(at, len)` frees.
+fn standing(at: usize, len: usize) -> bool {
+    LIVE_COUNT.load(Ordering::Acquire) != 0
+        && free_range(at, len).is_some_and(|(s, e)| !overlapping_raws(s, e).is_empty())
+}
+
+/// How long a free that says 87 is tried again: while a heap stands over it (a holder we
+/// cannot let go of), and once every heap over it was destroyed. Destroying the heap does not
+/// unlock the title's pages at once: the kernel does that a little later, much later under
+/// load (the tests measured it), and the free says 87 until then.
+const RETRY_STANDING: std::time::Duration = std::time::Duration::from_millis(250);
+const RETRY_DESTROYED: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Runs the title's free (`free`, which calls host `VirtualFree`/`VirtualFreeEx` and returns its
 /// result) with `VICTORY_INPLACE_FREE_HOOK=1`: evicts standing in-place heaps over the range
-/// first; when it evicted one and the free still says 87 (a drop finishing on another thread, or
-/// the driver unlocking the pages a moment after the last release), evicts again and retries with
-/// backoff for at most 250 ms. A free that evicted nothing is never retried.
+/// first. When an in-place heap was over the range and the free still says 87, it tries again
+/// with backoff ([`RETRY_STANDING`], evicting again, while a heap stands; [`RETRY_DESTROYED`]
+/// once all are destroyed). A free over no in-place heap is never retried.
 pub fn free_with_eviction(at: usize, len: usize, free_type: u32, free: impl Fn() -> i32) -> i32 {
     use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, GetLastError};
     if !free_hook_on() || at == 0 {
         return free();
     }
-    let evicted = evict_range(at, len);
+    let ours = evict_range(at, len) > 0 || standing(at, len);
     let mut ok = free();
     // SAFETY: plain thread error query right after the free.
     let mut err = if ok == 0 { unsafe { GetLastError() } } else { 0 };
-    if ok == 0 && err == ERROR_INVALID_PARAMETER && evicted > 0 {
+    if ok == 0 && err == ERROR_INVALID_PARAMETER && ours {
         let began = std::time::Instant::now();
         let mut pause = std::time::Duration::from_micros(50);
-        while ok == 0
-            && err == ERROR_INVALID_PARAMETER
-            && began.elapsed() < std::time::Duration::from_millis(250)
-        {
+        loop {
+            let still = standing(at, len);
+            if began.elapsed() >= if still { RETRY_STANDING } else { RETRY_DESTROYED } {
+                break;
+            }
             std::thread::sleep(pause);
             pause = (pause * 2).min(std::time::Duration::from_millis(4));
-            let _ = evict_range(at, len);
+            if still {
+                let _ = evict_range(at, len);
+            }
             ok = free();
             // SAFETY: as above.
             err = if ok == 0 { unsafe { GetLastError() } } else { 0 };
+            if ok != 0 || err != ERROR_INVALID_PARAMETER {
+                break;
+            }
         }
         STATS[5].fetch_add(1, Ordering::Relaxed);
         STATS[6].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -325,128 +356,132 @@ mod tests {
         );
     }
 
-    /// Proves:
-    /// 1) A standing in-place window (`OpenExistingHeapFromAddress1`) causes raw `VirtualFree`
-    ///    to fail with `ERROR_INVALID_PARAMETER` (87) — reproducing the r8 blocker.
-    /// 2) Even when the placed buffer is also held in `host::RETIRED` (simulating a deferred
-    ///    drop under an in-flight submission or reaper), `evict_range` synchronously evicts the
-    ///    shadow and drains `RETIRED`/reaper so `VirtualFree(..., 0, MEM_RELEASE)` succeeds cleanly.
+    /// A private 256 KiB reservation with an in-place heap opened over it and put in `LOOSE`
+    /// (None when the host has no `OpenExistingHeapFromAddress1`). Each test has its own
+    /// reservation, so tests running at once never share a range.
+    fn standing() -> Option<(*mut std::ffi::c_void, usize, windows::Win32::Graphics::Direct3D12::ID3D12Resource)> {
+        let host = crate::host::host()?;
+        let bytes = 256usize << 10;
+        // SAFETY: a private reservation of our own.
+        let ptr = unsafe { VirtualAlloc(null_mut(), bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!ptr.is_null(), "VirtualAlloc failed");
+        let Ok(placed) = crate::inplace::place_part(&host.device, ptr as u64, bytes as u64) else {
+            // SAFETY: ours, nothing over it.
+            unsafe { VirtualFree(ptr, 0, MEM_RELEASE) };
+            return None;
+        };
+        let buffer = placed.buffer.clone();
+        crate::shadow::insert_placed_for_test(placed, ptr as u64, bytes as u64);
+        assert!(live_over(ptr as usize, bytes), "tracked from the start");
+        Some((ptr, bytes, buffer))
+    }
+
+    fn live_over(at: usize, len: usize) -> bool {
+        !overlapping_raws(at as u64, (at + len) as u64).is_empty()
+    }
+
+    /// Waits for the heap over `[at, at + len)` to be destroyed (an event, not a time: bounded
+    /// only so that a regression fails instead of hanging).
+    fn wait_destroyed(at: usize, len: usize) {
+        let began = std::time::Instant::now();
+        while live_over(at, len) {
+            assert!(began.elapsed() < std::time::Duration::from_secs(30), "the in-place heap was never destroyed");
+            crate::host::drain_retired_and_reaper_sync();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    /// `free` once the heap is destroyed: it may say 87 only until the kernel has unlocked the
+    /// pages (later than the heap's destruction, much later under load); never once the heap
+    /// is gone for 10 s. How long it waited goes to stderr.
+    fn free_once_destroyed(what: &str, at: usize, len: usize, free: impl Fn() -> i32) {
+        assert!(!live_over(at, len), "the heap is destroyed first");
+        let began = std::time::Instant::now();
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            if free() != 0 {
+                break;
+            }
+            let err = unsafe { GetLastError() };
+            assert_eq!(err, ERROR_INVALID_PARAMETER, "{what}: only the pages' unlock may be pending");
+            assert!(
+                began.elapsed() < std::time::Duration::from_secs(10),
+                "{what}: still refused 10 s after the heap was destroyed"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        if tries > 1 {
+            eprintln!("{what}: the kernel unlocked the pages {:?} after the heap was destroyed ({tries} tries)", began.elapsed());
+        }
+    }
+
+    fn release(ptr: *mut std::ffi::c_void) {
+        // SAFETY: our reservation; the heap over it was destroyed.
+        free_once_destroyed("VirtualFree(MEM_RELEASE)", ptr as usize, 256 << 10, || unsafe {
+            VirtualFree(ptr, 0, MEM_RELEASE)
+        });
+    }
+
+    /// A standing in-place heap blocks `VirtualFree` (87); after eviction, with a clone of the
+    /// placed buffer retired as well, the heap is destroyed and `VirtualFree(MEM_RELEASE)`
+    /// succeeds on the first call.
     #[test]
     fn virtual_free_succeeds_after_evicting_standing_inplace_window_and_retired_ref() {
-        let Some(host) = crate::host::host() else {
+        let Some((ptr, bytes, buffer)) = standing() else {
             return;
         };
-        let bytes = 256usize << 10;
-        // SAFETY: allocates a private 256 KiB RW reservation for this test.
-        let ptr =
-            unsafe { VirtualAlloc(null_mut(), bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
-        assert!(!ptr.is_null(), "VirtualAlloc failed");
-        let addr = ptr as u64;
-
-        let Ok(placed) = crate::inplace::place_part(&host.device, addr, bytes as u64) else {
-            // Host adapter (e.g. older WARP without ID3D12Device13) does not support
-            // OpenExistingHeapFromAddress1: clean up and skip.
-            unsafe { VirtualFree(ptr, 0, MEM_RELEASE) };
-            return;
-        };
-
-        // Insert into `shadow::LOOSE` as a real in-place window and also retire a clone of its
-        // placed buffer so both LOOSE and RETIRED/reaper must be drained.
-        let extra_ref = placed.buffer.clone();
-        crate::shadow::insert_placed_for_test(placed, addr, bytes as u64);
-        crate::host::retire(extra_ref);
-        assert!(
-            !overlapping_raws(addr, addr + bytes as u64).is_empty(),
-            "in-place heap must be tracked in LIVE"
-        );
-
-        // Reproduce the r8 failure: raw VirtualFree fails with error 87 while heap stands.
+        crate::host::retire(buffer);
+        // The r8 blocker: VirtualFree under the standing heap fails with 87.
+        // SAFETY: our reservation.
         let raw_ok = unsafe { VirtualFree(ptr, 64 << 10, MEM_DECOMMIT) };
-        let raw_err = unsafe { GetLastError() };
         if raw_ok == 0 {
-            assert_eq!(
-                raw_err, ERROR_INVALID_PARAMETER,
-                "standing OpenExistingHeapFromAddress1 fails VirtualFree with error 87"
-            );
+            assert_eq!(unsafe { GetLastError() }, ERROR_INVALID_PARAMETER);
         }
-
-        // Now run our eviction hook for MEM_RELEASE (len == 0) and verify VirtualFree succeeds!
-        let evicted = evict_range(ptr as usize, 0);
-        assert!(evicted >= 1, "must evict the standing in-place heap");
-        assert!(
-            overlapping_raws(addr, addr + bytes as u64).is_empty(),
-            "no live in-place heap may remain after evict_range"
-        );
-        // SAFETY: `ptr` was returned by VirtualAlloc and all D3D12 heaps over it are now dropped.
-        let ok = free_retrying(ptr as usize, 0, || unsafe { VirtualFree(ptr, 0, MEM_RELEASE) });
-        assert_ne!(
-            ok,
-            0,
-            "VirtualFree(MEM_RELEASE) must succeed after eviction (err={})",
-            unsafe { GetLastError() }
-        );
+        evict_range(ptr as usize, 0);
+        wait_destroyed(ptr as usize, bytes);
+        release(ptr);
     }
 
-    /// The retry half of [`free_with_eviction`] (its switch is off in tests).
-    fn free_retrying(at: usize, len: usize, free: impl Fn() -> i32) -> i32 {
-        let began = std::time::Instant::now();
-        let mut ok = free();
-        while ok == 0
-            && unsafe { GetLastError() } == ERROR_INVALID_PARAMETER
-            && began.elapsed() < std::time::Duration::from_millis(250)
-        {
-            std::thread::sleep(std::time::Duration::from_millis(1));
-            let _ = evict_range(at, len);
-            ok = free();
-        }
-        if began.elapsed() > std::time::Duration::from_millis(1) {
-            eprintln!("VirtualFree succeeded={} after {:?} of retries", ok != 0, began.elapsed());
-        }
-        ok
-    }
-
-    /// Proves partial `VirtualFree(sub_ptr, 64 KiB, MEM_DECOMMIT)` evicts an overlapping in-place
-    /// heap cleanly and succeeds, followed by `MEM_RELEASE`.
+    /// A sub-range `MEM_DECOMMIT` evicts the overlapping heap; once it is destroyed the
+    /// decommit and then the release succeed on the first call.
     #[test]
     fn virtual_free_decommit_subrange_evicts_overlapping_inplace_heap() {
-        let Some(host) = crate::host::host() else {
+        let Some((ptr, bytes, buffer)) = standing() else {
             return;
         };
-        let bytes = 256usize << 10;
-        // SAFETY: allocates a private 256 KiB RW reservation for this test.
-        let ptr =
-            unsafe { VirtualAlloc(null_mut(), bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
-        assert!(!ptr.is_null(), "VirtualAlloc failed");
-        let addr = ptr as u64;
+        drop(buffer);
+        let sub = (ptr as usize + (64 << 10)) as *mut std::ffi::c_void;
+        evict_range(sub as usize, 64 << 10);
+        wait_destroyed(ptr as usize, bytes);
+        // SAFETY: 64 KiB inside our reservation.
+        free_once_destroyed("VirtualFree(MEM_DECOMMIT)", ptr as usize, bytes, || unsafe {
+            VirtualFree(sub, 64 << 10, MEM_DECOMMIT)
+        });
+        release(ptr);
+    }
 
-        let Ok(placed) = crate::inplace::place_part(&host.device, addr, bytes as u64) else {
-            unsafe { VirtualFree(ptr, 0, MEM_RELEASE) };
+    /// The flake's cause: another thread still holding a clone of the placed buffer keeps the
+    /// heap alive after its shadow is gone. The heap stays tracked (and `VirtualFree` refused)
+    /// until that thread lets go, then it is destroyed and the free succeeds.
+    #[test]
+    fn a_clone_held_elsewhere_keeps_the_heap_tracked_until_it_goes() {
+        let Some((ptr, bytes, buffer)) = standing() else {
             return;
         };
-        crate::shadow::insert_placed_for_test(placed, addr, bytes as u64);
-
-        let sub_ptr = (ptr as usize + (64 << 10)) as *mut std::ffi::c_void;
-        let evicted = evict_range(sub_ptr as usize, 64 << 10);
-        assert!(
-            evicted >= 1,
-            "subrange decommit must evict overlapping in-place heap"
-        );
-        // SAFETY: decommitting 64 KiB inside our VirtualAlloc reservation.
-        let decommit_ok =
-            free_retrying(sub_ptr as usize, 64 << 10, || unsafe { VirtualFree(sub_ptr, 64 << 10, MEM_DECOMMIT) });
-        assert_ne!(
-            decommit_ok,
-            0,
-            "VirtualFree(MEM_DECOMMIT) must succeed after eviction (err={})",
-            unsafe { GetLastError() }
-        );
-        // SAFETY: releasing the whole reservation.
-        let release_ok = unsafe { VirtualFree(ptr, 0, MEM_RELEASE) };
-        assert_ne!(
-            release_ok,
-            0,
-            "VirtualFree(MEM_RELEASE) must succeed after decommit (err={})",
-            unsafe { GetLastError() }
-        );
+        let (hand, held) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _ = held.recv();
+            drop(buffer);
+        });
+        evict_range(ptr as usize, 0);
+        assert!(live_over(ptr as usize, bytes), "a clone elsewhere keeps the heap alive");
+        // SAFETY: our reservation, the heap still over it.
+        assert_eq!(unsafe { VirtualFree(ptr, 0, MEM_RELEASE) }, 0, "refused while the heap stands");
+        assert_eq!(unsafe { GetLastError() }, ERROR_INVALID_PARAMETER);
+        hand.send(()).unwrap();
+        holder.join().unwrap();
+        wait_destroyed(ptr as usize, bytes);
+        release(ptr);
     }
 }

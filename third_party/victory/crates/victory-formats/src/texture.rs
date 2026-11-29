@@ -297,7 +297,34 @@ pub struct Layout {
     /// The base swizzle (addrlib's `pipeBankXor`) as it lands in a block's
     /// offset: pipe bits, then bank bits, XORed in from address bit 8.
     xor: u32,
+    /// The runs of each mip's rows of a swizzle with flips, once found
+    /// (`VICTORY_DETILE_RUN_CACHE`, [`set_run_cache`]).
+    runs: RunCache,
 }
+
+/// A row's runs: (tiled offset, linear offset, bytes) ([`Layout::walk`]).
+type Runs = Vec<(u64, usize, usize)>;
+
+/// Per mip, the runs [`Layout::walk`] finds for a swizzle with flips: they
+/// depend on the mip alone (not the slice, the row or what is copied), so a
+/// texture refreshed again, or one with many slices, finds them once. Derived
+/// from the layout, so no part of its equality; clones share it.
+#[derive(Debug, Clone, Default)]
+struct RunCache(std::sync::Arc<[std::sync::OnceLock<Runs>]>);
+
+impl RunCache {
+    fn new(mips: usize) -> RunCache {
+        RunCache((0..mips).map(|_| std::sync::OnceLock::new()).collect())
+    }
+}
+
+impl PartialEq for RunCache {
+    fn eq(&self, _: &RunCache) -> bool {
+        true
+    }
+}
+
+impl Eq for RunCache {}
 
 /// Micro tile (256 bytes) patterns by log2 of the element size: for each
 /// address bit, the element coordinate bit it takes (`x0`, `y1`, `z0`...),
@@ -481,6 +508,7 @@ impl Layout {
             pattern: Default::default(),
             flips: None,
             xor: 0,
+            runs: RunCache::default(),
         }
     }
 
@@ -682,6 +710,7 @@ impl Layout {
             size: slice_size * u64::from(slices),
             alignment: block_bytes,
             first_tail_mip,
+            runs: RunCache::new(if flips.is_some() { mips.len() } else { 0 }),
             mips,
             pattern,
             flips,
@@ -1003,19 +1032,16 @@ impl Layout {
             // every row, including mip tails: no run reaches the lowest bit a
             // row may flip, since that bit is the row's own, which no column
             // sets (XTP checks that for every pattern; see the test here).
-            let mut runs = Vec::new();
-            let mut first_linear = 0;
-            let mut first_tiled = self.column_xor(flips, m, 0);
-            for x in 1..m.width {
-                let offset = self.column_xor(flips, m, x);
-                let at = x as usize * n;
-                if offset != first_tiled + (at - first_linear) as u64 {
-                    runs.push((first_tiled, first_linear, at - first_linear));
-                    first_tiled = offset;
-                    first_linear = at;
+            let found;
+            let runs: &Runs = match self.runs.0.get(mip as usize) {
+                Some(cell) if run_cache() => {
+                    cell.get_or_init(|| self.flip_runs(flips, m, n))
                 }
-            }
-            runs.push((first_tiled, first_linear, bytes - first_linear));
+                _ => {
+                    found = self.flip_runs(flips, m, n);
+                    &found
+                }
+            };
             let width = if FIXED_RUNS.load(std::sync::atomic::Ordering::Relaxed) {
                 fixed_width(&runs)
             } else {
@@ -1024,17 +1050,17 @@ impl Layout {
             match width {
                 Some(16) => {
                     return self.walk_flip_runs::<16, DETILE>(
-                        src, dst, flips, m, first, row_pitch, depth_pitch, &runs,
+                        src, dst, flips, m, first, row_pitch, depth_pitch, runs,
                     );
                 }
                 Some(32) => {
                     return self.walk_flip_runs::<32, DETILE>(
-                        src, dst, flips, m, first, row_pitch, depth_pitch, &runs,
+                        src, dst, flips, m, first, row_pitch, depth_pitch, runs,
                     );
                 }
                 Some(64) => {
                     return self.walk_flip_runs::<64, DETILE>(
-                        src, dst, flips, m, first, row_pitch, depth_pitch, &runs,
+                        src, dst, flips, m, first, row_pitch, depth_pitch, runs,
                     );
                 }
                 _ => {}
@@ -1045,7 +1071,7 @@ impl Layout {
                 for y in 0..m.height {
                     let linear_row = z as usize * depth_pitch + y as usize * row_pitch;
                     let (row, xor) = self.row_xor(flips, m, y, first + z);
-                    for &(tiled, linear, len) in &runs {
+                    for &(tiled, linear, len) in runs {
                         let at = base + row + (tiled ^ u64::from(xor));
                         copy_run::<DETILE>(src, dst, at as usize, linear_row + linear, len);
                     }
@@ -1122,6 +1148,46 @@ impl Layout {
             ),
         }
         Ok(())
+    }
+
+    /// [`Layout::walk`] with the kept runs on or off for this call alone.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    fn walk_with_cache<const DETILE: bool>(
+        &self,
+        cache: bool,
+        src: &[u8],
+        dst: &mut [u8],
+        mip: u32,
+        slice: u32,
+        row_pitch: usize,
+        depth_pitch: usize,
+    ) {
+        RUN_CACHE_TEST.set(Some(cache));
+        let r = self.walk::<DETILE>(src, dst, mip, slice, row_pitch, depth_pitch);
+        RUN_CACHE_TEST.set(None);
+        r.unwrap();
+    }
+
+    /// The runs of mip `m`'s rows of a swizzle with flips, `n` bytes an
+    /// element: the row and slice add whole blocks to every column and XOR the
+    /// same bits into each block offset, so the same runs repeat on every row.
+    fn flip_runs(&self, flips: &Flips, m: &Mip, n: usize) -> Runs {
+        let bytes = m.width as usize * n;
+        let mut runs = Vec::new();
+        let mut first_linear = 0;
+        let mut first_tiled = self.column_xor(flips, m, 0);
+        for x in 1..m.width {
+            let offset = self.column_xor(flips, m, x);
+            let at = x as usize * n;
+            if offset != first_tiled + (at - first_linear) as u64 {
+                runs.push((first_tiled, first_linear, at - first_linear));
+                first_tiled = offset;
+                first_linear = at;
+            }
+        }
+        runs.push((first_tiled, first_linear, bytes - first_linear));
+        runs
     }
 
     /// The rows of a swizzle with flips ([`Layout::walk`]) when every run is
@@ -1307,6 +1373,32 @@ static FIXED_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 /// Turns [`FIXED_RUNS`] on or off; the bytes copied are the same either way.
 pub fn set_fixed_runs(on: bool) {
     FIXED_RUNS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `VICTORY_DETILE_RUN_CACHE` (set by the GPU crate, [`set_run_cache`]): a
+/// layout keeps the runs it finds for each mip of a swizzle with flips
+/// ([`RunCache`]) instead of finding them again for every slice and upload.
+/// From the idea of TaynanGT/Vice-Tay `5636d87` (its proof of micro-tile
+/// offsets kept per swizzle pattern), for this detiler's runs.
+static RUN_CACHE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice of [`RUN_CACHE`] for its own thread.
+    static RUN_CACHE_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+fn run_cache() -> bool {
+    #[cfg(test)]
+    if let Some(on) = RUN_CACHE_TEST.get() {
+        return on;
+    }
+    RUN_CACHE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Turns [`RUN_CACHE`] on or off; the bytes copied are the same either way.
+pub fn set_run_cache(on: bool) {
+    RUN_CACHE.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The length of every run of a row when they are all one of the widths
@@ -1821,6 +1913,129 @@ mod tests {
         }
     }
 
+    /// `VICTORY_DETILE_RUN_CACHE`: detiling and tiling with the runs a layout
+    /// kept give the same bytes as finding them on each call, for every swizzle
+    /// with flips, element size, odd sizes, mips, array slices and 3D, with odd
+    /// pitches, called twice so the second call takes the kept runs; a clone
+    /// shares them and stays equal.
+    #[test]
+    fn kept_runs_are_byte_exact() {
+        let swizzles = [
+            Swizzle::SW_4KB_S_X,
+            Swizzle::SW_4KB_D_X,
+            Swizzle::SW_64KB_Z_X,
+            Swizzle::SW_64KB_S_X,
+            Swizzle::SW_64KB_D_X,
+            Swizzle::SW_64KB_R_X,
+            Swizzle::SW_64KB_S_T,
+            Swizzle::SW_64KB_D_T,
+        ];
+        let mut compared = 0;
+        for swizzle in swizzles {
+            for (bpe, block) in [(16, 4), (8, 4), (4, 1), (16, 1), (1, 1)] {
+                for (w, h, mips, depth, dim) in [
+                    (1024, 512, 4, 1, Dimension::Tex2d),
+                    (300, 172, 9, 6, Dimension::Tex2d),
+                    (128, 64, 3, 8, Dimension::Tex3d),
+                ] {
+                    let d = Desc { block, depth, dimension: dim, ..desc(w, h, mips, bpe, swizzle) };
+                    let Ok(plain) = Layout::for_gpu(&d, Pipes::SERIES_X, 0x55) else { continue };
+                    if plain.flips.is_none() {
+                        continue;
+                    }
+                    let kept = plain.clone();
+                    assert_eq!(kept, plain);
+                    let tiled: Vec<u8> =
+                        (0..plain.size as usize).map(|i| (i * 37 + i / 241) as u8).collect();
+                    let slices = if dim == Dimension::Tex3d { 1 } else { depth };
+                    for slice in 0..slices {
+                        for mip in 0..mips {
+                            let m = plain.mips[mip as usize];
+                            let row = m.width as usize * bpe as usize + 48;
+                            let plane = row * m.height as usize + 16;
+                            let len = plane * m.depth as usize;
+                            let mut want = vec![0xa5u8; len];
+                            let mut want_back = vec![0x5au8; tiled.len()];
+                            // The plain path: the layout's cache is never filled when off,
+                            // and `plain` is only ever walked with it off.
+                            let fresh = Layout::for_gpu(&d, Pipes::SERIES_X, 0x55).unwrap();
+                            fresh.walk_with_cache::<true>(false, &tiled, &mut want, mip, slice, row, plane);
+                            fresh.walk_with_cache::<false>(false, &want, &mut want_back, mip, slice, row, plane);
+                            for _ in 0..2 {
+                                let mut out = vec![0xa5u8; len];
+                                let mut back = vec![0x5au8; tiled.len()];
+                                kept.walk_with_cache::<true>(true, &tiled, &mut out, mip, slice, row, plane);
+                                kept.walk_with_cache::<false>(true, &out, &mut back, mip, slice, row, plane);
+                                assert!(out == want, "{d:?} mip {mip} slice {slice} detile");
+                                assert!(back == want_back, "{d:?} mip {mip} slice {slice} tile");
+                            }
+                            assert!(kept.runs.0[mip as usize].get().is_some(), "kept");
+                            assert!(fresh.runs.0[mip as usize].get().is_none(), "not kept when off");
+                            compared += 1;
+                        }
+                    }
+                    assert_eq!(kept, plain);
+                }
+            }
+        }
+        assert!(compared > 100, "{compared}");
+    }
+
+    /// `cargo test --release -p victory-formats --lib detile_run_cache_bench
+    /// -- --ignored --nocapture`: a whole mip chain detiled again (as a texture
+    /// refreshed again is), with and without the kept runs.
+    #[test]
+    #[ignore]
+    fn detile_run_cache_bench() {
+        set_fixed_runs(true);
+        for (name, w, bpe, block, slices, swizzle) in [
+            ("bc7 2048 64KB_S_X", 2048u32, 16u32, 4u32, 1u32, Swizzle::SW_64KB_S_X),
+            ("bc1 1024 64KB_S_X", 1024, 8, 4, 1, Swizzle::SW_64KB_S_X),
+            ("bc7 512 cube 64KB_S_X", 512, 16, 4, 6, Swizzle::SW_64KB_S_X),
+            ("bc7 256 4KB_S_X", 256, 16, 4, 1, Swizzle::SW_4KB_S_X),
+            ("bc1 128 4KB_S_X", 128, 8, 4, 1, Swizzle::SW_4KB_S_X),
+            ("rgba8 512 64KB_R_X", 512, 4, 1, 1, Swizzle::SW_64KB_R_X),
+        ] {
+            let mips = (w / block).trailing_zeros() + 1;
+            let d = Desc { block, depth: slices, ..desc(w, w, mips, bpe, swizzle) };
+            let l = Layout::for_gpu(&d, Pipes::SERIES_X, 0x55).unwrap();
+            let tiled: Vec<u8> = (0..l.size as usize).map(|i| i as u8).collect();
+            let bufs: Vec<(usize, Vec<u8>)> = l
+                .mips
+                .iter()
+                .map(|m| {
+                    let row = m.width as usize * bpe as usize;
+                    (row, vec![0u8; row * m.height as usize])
+                })
+                .collect();
+            let mut best = [f64::MAX; 2];
+            for _ in 0..5 {
+                for (on, best) in best.iter_mut().enumerate() {
+                    set_run_cache(on == 1);
+                    let mut bufs = bufs.clone();
+                    let t = std::time::Instant::now();
+                    for _ in 0..40 {
+                        for slice in 0..slices {
+                            for (mip, (row, lin)) in bufs.iter_mut().enumerate() {
+                                let len = lin.len();
+                                l.detile(&tiled, mip as u32, slice, lin, *row, len).unwrap();
+                            }
+                        }
+                    }
+                    *best = best.min(t.elapsed().as_secs_f64() / 40.0);
+                }
+            }
+            set_run_cache(false);
+            println!(
+                "{name}: {mips} mips x {slices}: {:.1} us found each time, {:.1} us kept ({:.1}% less)",
+                best[0] * 1e6,
+                best[1] * 1e6,
+                100.0 * (1.0 - best[1] / best[0])
+            );
+        }
+        set_fixed_runs(false);
+    }
+
     #[test]
     fn addresses_are_a_bijection_and_copies_round_trip() {
         let cases = [
@@ -2159,6 +2374,46 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// trustno1-coder/VIctory-NVIDIA PR #892/#932: 256x256, 4-byte, 1-mip
+    /// `SW_64KB_R_X` ocean map tiled from padded linear rows (pitch 1040)
+    /// matches XCL's golden FNV-1a 64 digest on both Series S and Series X.
+    #[test]
+    fn render_xor_water_matches_both_consoles_with_padded_rows() {
+        let d = desc(256, 256, 1, 4, Swizzle::SW_64KB_R_X);
+        let pitch = 1040usize;
+        let mut linear = vec![0xfe_u8; 256 * pitch];
+        for y in 0..256usize {
+            for x in 0..256usize {
+                let v = (y * 256 + x) as u32;
+                linear[y * pitch + x * 4..][..4].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        for (pipes, want_fnv) in [
+            (Pipes::SERIES_S, 0xc0e9_4c4e_1b16_af25_u64),
+            (Pipes::SERIES_X, 0x4952_7ce7_01b6_e325_u64),
+        ] {
+            let l = Layout::for_gpu(&d, pipes, 0).unwrap();
+            let mut tiled = vec![0xbc_u8; l.size as usize];
+            l.tile(&mut tiled, 0, 0, &linear, pitch, 256 * pitch).unwrap();
+            let mut h = 0xcbf2_9ce4_8422_2325_u64;
+            for &b in &tiled {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            assert_eq!(h, want_fnv, "XCL SW_64KB_R_X digest mismatch for {pipes:?}");
+            for y in 0..256u32 {
+                for x in 0..256u32 {
+                    let at = l.offset(0, x, y, 0).unwrap() as usize;
+                    let got = u32::from_le_bytes(tiled[at..at + 4].try_into().unwrap());
+                    assert_eq!(got, y * 256 + x);
+                }
+            }
+            let mut back = vec![0xfe_u8; 256 * pitch];
+            l.detile(&tiled, 0, 0, &mut back, pitch, 256 * pitch).unwrap();
+            assert_eq!(back, linear);
         }
     }
 

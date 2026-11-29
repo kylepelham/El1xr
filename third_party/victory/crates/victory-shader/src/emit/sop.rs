@@ -371,6 +371,13 @@ impl Lower<'_> {
                 let r = self.s.m.bin(c, Bin::Add, a, b);
                 let carry = if name == "s_add_u32" {
                     Some(self.s.m.cmp(c, pred::IULT, r, a))
+                } else if super::isa_fixes::Fix::SccSignedAdd.on() {
+                    // Signed overflow: the sum's sign differs from both inputs (tn1 #1421).
+                    let ar = self.s.m.bin(c, Bin::Xor, a, r);
+                    let br = self.s.m.bin(c, Bin::Xor, b, r);
+                    let signs = self.s.m.bin(c, Bin::And, ar, br);
+                    let zero = self.s.m.i32(0);
+                    Some(self.s.m.cmp(c, pred::SLT, signs, zero))
                 } else {
                     None
                 };
@@ -379,7 +386,18 @@ impl Lower<'_> {
             "s_sub_u32" | "s_sub_i32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
                 let r = self.s.m.bin(c, Bin::Sub, a, b);
-                let carry = (name == "s_sub_u32").then(|| self.s.m.cmp(c, pred::IULT, a, b));
+                let carry = if name == "s_sub_u32" {
+                    Some(self.s.m.cmp(c, pred::IULT, a, b))
+                } else if super::isa_fixes::Fix::SccSignedAdd.on() {
+                    // Signed overflow: operands differ in sign and result flips a's (tn1 #1421).
+                    let ab = self.s.m.bin(c, Bin::Xor, a, b);
+                    let ar = self.s.m.bin(c, Bin::Xor, a, r);
+                    let signs = self.s.m.bin(c, Bin::And, ab, ar);
+                    let zero = self.s.m.i32(0);
+                    Some(self.s.m.cmp(c, pred::SLT, signs, zero))
+                } else {
+                    None
+                };
                 (r, carry)
             }
             "s_addc_u32" | "s_subb_u32" => {

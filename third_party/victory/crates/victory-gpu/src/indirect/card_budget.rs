@@ -36,6 +36,34 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_BUDGET_ON_CARD").is_some_and(|v| v == "1"))
 }
 
+/// (critpath, #88) `VICTORY_BUDGET_END_NO_WAIT=1` (restart, off by default;
+/// with `VICTORY_BUDGET_ON_CARD=1`): a run's end pass ([`end_run`]) goes
+/// without its wait for every earlier shader write when every pass of the
+/// run that wrote the words already ended with one (the clamps in place and
+/// ahead, the sanitizer); a run that launched mesh draws through the
+/// amplification stage (`crate::launch`, whose draws charge the words with no
+/// wait after) keeps it. On the RTX 5090 (`indirect::barrier_cost`) a wait
+/// between busy work and a one-group pass of ours costs 1.7-2.7 us of the
+/// card a time (any UAV barrier, null or on one buffer); without it the pass
+/// rides along the work in flight. One a list run that clamped (49 a frame
+/// in the batch 5 Part AA base runs).
+pub(crate) fn end_no_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_BUDGET_END_NO_WAIT").is_some_and(|v| v == "1")
+            && !barrier_test_drops_waits()
+    })
+}
+
+/// (Diagnostics) `VICTORY_BARRIER_TEST=indirect` leaves the clamps' waits
+/// out: the end pass keeps its own then.
+fn barrier_test_drops_waits() -> bool {
+    #[cfg(feature = "diagnostics")]
+    return crate::copystat::barrier_test() & 2 != 0;
+    #[cfg(not(feature = "diagnostics"))]
+    false
+}
+
 /// Bytes of one list's words (the clamp notes up to word 9).
 pub(super) const SLOT: u64 = 64;
 /// Slots of the card buffer (1 MiB).
@@ -217,7 +245,8 @@ pub(crate) fn card(mirror: u64) -> Option<u64> {
 
 /// Records, at the end of `list` (about to close), the move of the run's
 /// words from the card to the mirror at `mirror`, and their zeroing.
-pub(crate) fn end_run(list: &ID3D12GraphicsCommandList, mirror: u64) {
+/// `open`: a pass of the run wrote the words with no wait after it.
+pub(crate) fn end_run(list: &ID3D12GraphicsCommandList, mirror: u64, open: bool) {
     if !on() {
         return;
     }
@@ -227,16 +256,33 @@ pub(crate) fn end_run(list: &ID3D12GraphicsCommandList, mirror: u64) {
     let Some(slot) = slots(|s| s.end(mirror)) else {
         return;
     };
-    record_end(list, pass, base + u64::from(slot) * SLOT, mirror);
+    let wait = open || !end_no_wait() || super::clamp_no_global_uav();
+    if !wait {
+        END_NO_WAIT.fetch_add(1, Relaxed);
+    }
+    record_end(list, pass, base + u64::from(slot) * SLOT, mirror, wait);
 }
 
-/// [`end_run`] with the pass `pass`, the words at `card`.
-pub(super) fn record_end(list: &ID3D12GraphicsCommandList, pass: &Clamp, card: u64, mirror: u64) {
+/// End passes recorded without their wait (`VICTORY_BUDGET_END_NO_WAIT`).
+pub(crate) static END_NO_WAIT: AtomicU64 = AtomicU64::new(0);
+
+/// [`end_run`] with the pass `pass`, the words at `card`; `wait`: after a
+/// wait for every earlier shader write (else every pass that wrote the words
+/// ended with one).
+pub(super) fn record_end(
+    list: &ID3D12GraphicsCommandList,
+    pass: &Clamp,
+    card: u64,
+    mirror: u64,
+    wait: bool,
+) {
     // SAFETY: an open list; our root signature and pipeline; the card
     // buffer and the list's own budget buffer, live.
     unsafe {
         // Every clamp of the run first.
-        list.ResourceBarrier(&[uav_barrier()]);
+        if wait {
+            list.ResourceBarrier(&[uav_barrier()]);
+        }
         list.SetComputeRootSignature(&pass.root);
         list.SetPipelineState(&pass.pso);
         list.SetComputeRootUnorderedAccessView(0, card);
@@ -253,7 +299,8 @@ pub(crate) fn line(frames: f64) {
     let [used, lost, none] = COUNTS
         .each_ref()
         .map(|c| c.swap(0, Relaxed) as f64 / frames);
+    let no_wait = END_NO_WAIT.swap(0, Relaxed) as f64 / frames;
     tracing::info!(
-        "indirect budgets on the card per frame (VICTORY_BUDGET_ON_CARD=1): {used:.0} runs used the card's words, {lost:.2} slots lost (closed without the end pass), {none:.2} runs on the PC's words (no slot left, or lost)"
+        "indirect budgets on the card per frame (VICTORY_BUDGET_ON_CARD=1): {used:.0} runs used the card's words, {lost:.2} slots lost (closed without the end pass), {none:.2} runs on the PC's words (no slot left, or lost); {no_wait:.0} end passes without their wait (VICTORY_BUDGET_END_NO_WAIT)"
     );
 }

@@ -21,8 +21,10 @@ use crate::structure::{Bool, LaneExit, Meets, Structured};
 /// An instruction: block and index in [`crate::ir::Block::insts`].
 pub type Site = (usize, usize);
 
-/// A byte address: a root parameter's, plus a constant and at most one
-/// value the program computes (an index times a stride, say).
+/// A byte address: a root parameter's, plus a constant and up to two
+/// values the program computes (a base index and an instruction offset,
+/// say). `dynamic2` is `Some` only when `dynamic` is `Some` and
+/// `VICTORY_ADDR_TWO_TERMS=1`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Address {
     /// Index into the layout, or [`CODE`].
@@ -31,6 +33,23 @@ pub struct Address {
     /// descriptor's address).
     pub offset: u32,
     pub dynamic: Option<Value>,
+    pub dynamic2: Option<Value>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_ADDR_TWO_TERMS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_ADDR_TWO_TERMS=1` (off by default, shader cache key): lower
+/// addresses that combine a computed base index and a computed instruction
+/// offset instead of refusing them (trustno1-coder/VIctory-NVIDIA #809).
+fn addr_two_terms() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_ADDR_TWO_TERMS.with(std::cell::Cell::get) {
+        return v;
+    }
+    std::env::var("VICTORY_ADDR_TWO_TERMS").is_ok_and(|v| v.trim() == "1")
 }
 
 /// [`Address::param`] of the program's own code: a constant table the
@@ -264,7 +283,7 @@ pub fn track(
                 Ok(())
             };
             match &inst.fields {
-                Fields::Image { rsrc, .. } if inst.name().starts_with("image_bvh") => {
+                Fields::Image { rsrc, cache, .. } if inst.name().starts_with("image_bvh") => {
                     // The ray and node test names no texture. A descriptor
                     // whose flag dwords the code sets as numbers and whose
                     // type is a ray-tracing structure is a range of title
@@ -280,6 +299,7 @@ pub fn track(
                     };
                     match (word(1), word(3)) {
                         _ if let Some(m) = crate::emit::glass_splice::marker(rsrc) => {
+                            let m = crate::emit::glass_splice::Marker { front: cache.slc, ..m };
                             out.bvh.push((site, BvhNodes::Native(m)));
                         }
                         (Some(Term::Const(word1)), Some(Term::Const(word3)))
@@ -630,7 +650,7 @@ impl<'a> Tracer<'a> {
         let i = scalar.binary_search_by_key(&load, |(site, _)| *site).ok()?;
         let address = scalar[i].1;
         let base = self.layout.get(address.param)?;
-        if base.root != RootType::Table {
+        if base.root != RootType::Table || address.dynamic2.is_some() {
             return None;
         }
         let dynamic = address.dynamic?;
@@ -898,6 +918,7 @@ impl<'a> Tracer<'a> {
                 param: MEMORY,
                 offset: 0,
                 dynamic: None,
+                dynamic2: None,
             })
         } else {
             Err(why)
@@ -962,11 +983,20 @@ impl<'a> Tracer<'a> {
             _ => hi,
         };
         let s = self.sum(lo);
-        if s.dynamic.is_some() && extra.dynamic.is_some() {
-            return Err("an address with two computed terms");
-        }
+        let (dynamic, dynamic2) = match (s.dynamic, extra.dynamic) {
+            (Some(a), Some(b)) => {
+                if !addr_two_terms() {
+                    return Err("an address with two computed terms");
+                }
+                (Some(a), Some(b))
+            }
+            (a, b) => (a.or(b), None),
+        };
         let base = s.base.ok_or_else(|| self.why_no_base(s.dynamic))?;
         if let Some(pc) = self.getpc(base) {
+            if dynamic2.is_some() {
+                return Err("an address with two computed terms");
+            }
             // A table in the code: the base is the next instruction's offset.
             let high = pc.writes.get(1).map(|w| w.1);
             if !self.high_half(hi, high) && !high.is_some_and(|h| self.carried(hi, h)) {
@@ -983,7 +1013,8 @@ impl<'a> Tracer<'a> {
             return Ok(Address {
                 param: CODE,
                 offset: first.wrapping_add(s.offset).wrapping_add(extra.offset),
-                dynamic: s.dynamic.or(extra.dynamic),
+                dynamic,
+                dynamic2: None,
             });
         }
         let reg = self.inputs[base.0 as usize].ok_or("an address not from a root parameter")?;
@@ -1013,6 +1044,7 @@ impl<'a> Tracer<'a> {
                     param,
                     offset: s.offset.wrapping_add(extra.offset),
                     dynamic: None,
+                    dynamic2: None,
                 });
             }
             RootType::Descriptor => {
@@ -1024,7 +1056,6 @@ impl<'a> Tracer<'a> {
         };
         // shortcut: with a computed term, a high half that adds anything to the
         // base's is taken as the carry of that term (offsets below 4 GB).
-        let dynamic = s.dynamic.or(extra.dynamic);
         if !self.high_half(hi, high)
             && !(dynamic.is_some() && high.is_some_and(|h| self.carried(hi, h)))
         {
@@ -1033,7 +1064,8 @@ impl<'a> Tracer<'a> {
         Ok(Address {
             param,
             offset: s.offset.wrapping_add(extra.offset),
-            dynamic: s.dynamic.or(extra.dynamic),
+            dynamic,
+            dynamic2,
         })
     }
 
@@ -1548,7 +1580,11 @@ impl<'a> Tracer<'a> {
         self.read_first_lane.set(true);
         let address = self.smem_address(inst, base, *offset, soffset);
         self.read_first_lane.set(false);
-        match self.origin(address.ok()?.dynamic?) {
+        let address = address.ok()?;
+        if address.dynamic2.is_some() {
+            return None;
+        }
+        match self.origin(address.dynamic?) {
             Term::Value(v) if self.first_lane_source(v).is_some() => Some(v),
             _ => None,
         }
@@ -1758,7 +1794,7 @@ impl<'a> Tracer<'a> {
             self.runs(site, known)?;
             let a = address(site)?;
             let want = a0.offset.wrapping_add(4 * (first + k) as u32);
-            if (a.param, a.dynamic) != (a0.param, a0.dynamic)
+            if (a.param, a.dynamic, a.dynamic2) != (a0.param, a0.dynamic, a0.dynamic2)
                 || a.offset.wrapping_add(4 * dword as u32) != want
             {
                 return Err("a descriptor read from the first lane of loads that do not line up");
@@ -2517,6 +2553,7 @@ pub(crate) mod tests {
             param,
             offset,
             dynamic: None,
+            dynamic2: None,
         }
     }
 
@@ -4066,5 +4103,56 @@ pub(crate) mod tests {
             "guarded join should resolve the immediate sampler from the live arm: {:?}",
             r.descriptors
         );
+    }
+
+    fn with_addr_two_terms<R>(on: bool, f: impl FnOnce() -> R) -> R {
+        let prev = TEST_ADDR_TWO_TERMS.with(|c| c.replace(Some(on)));
+        let r = f();
+        TEST_ADDR_TWO_TERMS.with(|c| c.set(prev));
+        r
+    }
+
+    #[test]
+    fn address_with_two_computed_terms_is_gated_by_switch() {
+        // s_lshl_b32 s4, s1, 5        (computed base index from root const s1)
+        // s_add_u32 s2, s0, s4        (table base s0 + computed index)
+        // s_mov_b32 s3, 0
+        // s_lshl_b32 s5, s6, 2        (second computed offset from root const s6)
+        // s_load_dwordx4 s[8:11], s[2:3], s5 offset:0x10
+        // s_endpgm
+        let words: &[u32] = &[
+            0x8E84_8501, // s_lshl_b32 s4, s1, 5
+            0x8002_0400, // s_add_u32 s2, s0, s4
+            0xBE83_0380, // s_mov_b32 s3, 0
+            0x8E85_8206, // s_lshl_b32 s5, s6, 2
+            0xF408_0201,
+            0x0A00_0010, // s_load_dwordx4 s[8:11], s[2:3], s5 offset:0x10
+            S_ENDPGM,
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&code, false, 256).unwrap();
+        let layout = [
+            param(Table, 0, 1),
+            param(Constants, 1, 1),
+            param(Constants, 6, 1),
+        ];
+        // OFF: refused with exact message.
+        let err = with_addr_two_terms(false, || track(&p, &layout, HwStage::Cs, None))
+            .expect_err("default off must refuse two computed terms");
+        assert!(
+            matches!(err, ShaderError::Unsupported { what, .. } if what == "an address with two computed terms"),
+            "unexpected error: {err:?}"
+        );
+        // ON: tracked with both dynamic and dynamic2, and root_indexed_view stays empty.
+        let r = with_addr_two_terms(true, || track(&p, &layout, HwStage::Cs, None))
+            .expect("VICTORY_ADDR_TWO_TERMS=1 must accept two computed terms");
+        assert_eq!(r.scalar.len(), 1);
+        let a = r.scalar[0].1;
+        assert_eq!(a.param, 0);
+        assert_eq!(a.offset, 0x10);
+        assert!(a.dynamic.is_some());
+        assert!(a.dynamic2.is_some());
+        assert_ne!(a.dynamic, a.dynamic2);
+        assert!(r.root_indexed_views.is_empty());
     }
 }

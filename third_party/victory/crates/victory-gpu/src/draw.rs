@@ -520,6 +520,9 @@ fn opt_f32_array_eq<const N: usize>(a: Option<[f32; N]>, b: Option<[f32; N]>) ->
 #[derive(Default)]
 pub(crate) struct State {
     pipeline: usize,
+    /// Pixels of each 2x2 quad kept by `OMSetSampleMaskX` (`VICTORY_SAMPLE_MASK_X=1`), when
+    /// some pixels are masked out; draws then take their pipeline's masked twin. `None`: all 4.
+    pixel_mask: Option<u32>,
     /// Set at the leaf that refused preparation, including table and root views.
     #[cfg(feature = "diagnostics")]
     prepare_failure: crate::pipeline::PrepareFailure,
@@ -633,9 +636,9 @@ pub(crate) struct State {
     bake_check: Option<bake_check::Pending>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
-    /// The last `CS_RayPrePass*` this list dispatched was the alpha one: its
-    /// `CS_RaytraceVBuffer*` serves the glass (`crate::pipeline::skips_rt_skin`).
-    alpha_rays: bool,
+    /// Which `CS_RayPrePass*` this list last dispatched (`Alpha` for glass,
+    /// `Water` for water reflections, `Other` otherwise; `crate::pipeline::skips_rt_skin`).
+    ray_pre_pass: crate::pipeline::RayPrePass,
     /// The host top levels of the glass dispatch being made
     /// (`crate::rt_bind::dispatch`), for its root SRVs.
     glass_tlas: Option<crate::rt_bind::Bound>,
@@ -1326,6 +1329,7 @@ impl State {
         // heap capacities of per-list containers across frames.
         let Self {
             pipeline,
+            pixel_mask,
             #[cfg(feature = "diagnostics")]
             prepare_failure,
             #[cfg(feature = "diagnostics")]
@@ -1385,7 +1389,7 @@ impl State {
             pending_shows,
             bake_check,
             tables_gone,
-            alpha_rays,
+            ray_pre_pass,
             glass_tlas,
             pixel_watch,
             dyn_chunk,
@@ -1393,6 +1397,7 @@ impl State {
             root_bindings,
         } = self;
         *pipeline = new_pipeline as usize;
+        *pixel_mask = None;
         #[cfg(feature = "diagnostics")]
         {
             *prepare_failure = crate::pipeline::PrepareFailure::default();
@@ -1469,7 +1474,7 @@ impl State {
         pending_shows.clear();
         *bake_check = None;
         *tables_gone = false;
-        *alpha_rays = false;
+        *ray_pre_pass = crate::pipeline::RayPrePass::Other;
         *glass_tlas = None;
         pixel_watch.reset();
     }
@@ -1500,6 +1505,42 @@ impl State {
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
         self.pipeline = pipeline as usize;
+        // ProjectLeonida/mandy `599ea355`: setting a graphics PSO resets `OMSetSampleMaskX` so
+        // subsequent draws do not inherit a dither mask and lose 25-75% of their pixels.
+        if self.pixel_mask.is_some() && crate::pipeline::is_graphics(pipeline) {
+            self.pixel_mask = None;
+        }
+    }
+
+    /// `OMSetSampleMaskX(mask)`: sets the 2x2 quad pixel mask for subsequent draws until the
+    /// next graphics pipeline or list reset (`VICTORY_SAMPLE_MASK_X=1`).
+    pub(crate) fn set_sample_mask(&mut self, mask: u64) {
+        self.pixel_mask = victory_shader::emit::quad_pixels(mask);
+    }
+
+    /// Host pipeline for a graphics draw: the plain pipeline normally, or its masked twin when
+    /// `OMSetSampleMaskX` masks out pixels (falling back to plain until the twin is ready).
+    fn graphics_pipeline<'a>(&self) -> Option<&'a HostPipeline> {
+        let p = crate::pipeline::host_pipeline(self.pipeline as This)?;
+        if self.pixel_mask.is_none() {
+            return Some(p);
+        }
+        match crate::pipeline::host_pipeline_masked(self.pipeline as This) {
+            Some(masked) => {
+                crate::list::note_sample_mask_draw(true);
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::info!(
+                        "a draw under OMSetSampleMaskX is using its masked pixel shader (VICTORY_SAMPLE_MASK_X=1)"
+                    );
+                });
+                Some(masked)
+            }
+            None => {
+                crate::list::note_sample_mask_draw(false);
+                Some(p)
+            }
+        }
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
@@ -1997,6 +2038,9 @@ impl State {
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);
         }
+        if kind == victory_shader::emit::USER_PIXEL_MASK {
+            return self.pixel_mask.unwrap_or(0xf);
+        }
         if kind == USER_VIEW_BIAS {
             // The view begins on 16 bytes of the copy the address finds
             // (`root_uav`, `root_srv_table`).
@@ -2145,7 +2189,7 @@ impl State {
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return prepare_failed!(self, SkippedPipeline);
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = self.graphics_pipeline() else {
             return prepare_failed!(self, MissingHostPipeline);
         };
         if p.compute || p.mesh != mesh {
@@ -2158,6 +2202,13 @@ impl State {
         if p.rects && self.topology != RECTANGLES {
             // Its geometry stage would turn each triangle into a rectangle.
             once!("a rectangle pipeline drawn with another topology");
+        }
+        if crate::exposure_reset_skip::on()
+            && crate::exposure_reset_skip::skips(p.stages.iter().map(|s| s.shader.hash.as_str()))
+        {
+            crate::exposure_reset_skip::skipped();
+            crate::drop_why::set("exposure reset skipped (VICTORY_EXPOSURE_RESET_SKIP, a hack)");
+            return false;
         }
         // `VICTORY_SKIN_FILL=1`: skin's probe inputs before its first draw of a frame.
         if crate::skin_fill::on() {
@@ -2957,6 +3008,9 @@ impl State {
         if !list.first_use(ONCE) {
             return Some(gpu);
         }
+        if crate::copykeep::on() {
+            crate::copykeep::restore_due(list);
+        }
         // The list may outlive the title's heap object, which owns the table.
         if let Some(buffer) = host.strides_buffer() {
             list.keep(buffer);
@@ -2994,6 +3048,8 @@ impl State {
             .or_insert_with(|| PickedRanges::new(crate::heap_pass::full_pass()));
         // `VICTORY_HEAP_NET_IN_PLACE`: a look at every slot keeps what is known.
         ranges.set_net_in_place(crate::heap_pass_split::net_in_place());
+        // `VICTORY_HEAP_NET_SPREAD`: that look spread over the passes after it.
+        ranges.set_net_spread(crate::heap_pass::net_spread());
         let changed = host.buffer_changes();
         let record = |index: u32| heap.handle(index).map(crate::descriptor::record_at);
         // Always take dirty pages (including on pass 0) so `buffer_written`
@@ -3048,6 +3104,7 @@ impl State {
             ..Default::default()
         };
         let all = ranges.last_all();
+        let net = ranges.net_part();
         use crate::heap_pass_split::Look;
         // `VICTORY_HEAP_PASS_SPLIT`: the slots that show their view already are
         // looked at on helper threads first (`heap_pass_split`), and taken in
@@ -3093,6 +3150,8 @@ impl State {
         if same.is_some() {
             crate::descriptor::host::slot_same::pass(slots.len(), epoch);
         }
+        // `VICTORY_HEAP_KEEP_BATCH`: what each slot's look found, applied after the makes.
+        let mut ops = crate::heap_pass::batch::Ops::new(crate::heap_pass::batch::on(), slots.len());
         let counts = crate::heap_pass_split::run(
             &slots,
             pre,
@@ -3160,14 +3219,15 @@ impl State {
                     );
                     crate::host::log_removal_context();
                 }
+                use crate::heap_pass::batch::Op;
                 let Some(record) = seen.take() else {
-                    ranges.forget(index);
+                    ops.note(Op::Forget(index), ranges);
                     return;
                 };
                 let entry = crate::descriptor::record_entry(record);
                 match look {
-                    Look::Forget => ranges.forget(index),
-                    Look::Orphan => ranges.orphan(index, record, entry),
+                    Look::Forget => ops.note(Op::Forget(index), ranges),
+                    Look::Orphan => ops.note(Op::Orphan(index, record, entry), ranges),
                     Look::Keep { copy: (copy, stride), from, to, made } => {
                         // Whether making the view just resolved the copy the
                         // slot reads: the slot then shows that copy.
@@ -3181,11 +3241,13 @@ impl State {
                             host.write_buffer_range_shadow(index, &copy, from, to - from, stride);
                         }
                         let key = std::sync::Arc::as_ptr(&copy) as usize;
-                        ranges.keep(index, key, &copy, [from, to], record, entry);
+                        let range = [from, to];
+                        ops.note(Op::Keep { slot: index, key, copy, range, record, entry }, ranges);
                     }
                 }
             },
         );
+        ops.finish(ranges);
         times.keep = keeping.elapsed().as_micros() as u64;
         if same.is_some() {
             crate::descriptor::host::slot_same::taken(counts[1]);
@@ -3237,7 +3299,7 @@ impl State {
         }
         drop(kept);
         times.spans = spanning.elapsed().as_micros() as u64;
-        crate::heap_pass_split::line(slots.len(), all, threads, counts, copies, times);
+        crate::heap_pass_split::line(slots.len(), all, net, threads, counts, copies, times);
         let textures_began = std::time::Instant::now();
         {
             let _hitch = crate::hitch::span(crate::hitch::Phase::HeapTextures);
@@ -3653,6 +3715,9 @@ impl State {
         let none_left = load_left.is_some_and(|left| left.is_zero());
         let (mut due, census) =
             host.texture_slots_due(frame, if only || none_left { 0 } else { slot_limit });
+        for stuck in host.texture_slots_stuck(frame) {
+            stuck.log(frame, &crate::descriptor::host::stuck_slots::describe(heap, stuck.index));
+        }
         // (`VICTORY_BAKE_INPUTS`) A bake draw's own textures go first, outside the budgets, in a
         // pass whose uploads must be there now.
         let pinned = if PASS_BUDGET.get().is_some_and(|(_, _, now)| now) {
@@ -4258,6 +4323,30 @@ impl State {
         });
     }
 
+    /// Which surfaces a dispatch of the reflections' miss program (`CS_RayMiss`) is of:
+    /// its first root constant (`MISS_OPAQUE`, `MISS_ALPHA`, then water's); `u32::MAX` if unknown.
+    fn miss_layer(&self, p: &HostPipeline) -> u32 {
+        p.stages
+            .first()
+            .map(|s| s.translated())
+            .and_then(|t| t.used.iter().find(|u| u.root == RootType::Constants))
+            .and_then(|u| match self.roots_ref(true).get(usize::from(u.slot)) {
+                Some(Root::Constants(c)) => c.first().copied(),
+                _ => None,
+            })
+            .unwrap_or(u32::MAX)
+    }
+
+    /// (`VICTORY_RAYMISS_LEAVE_OUT=1`, trustno1 #428) Skip `CS_RayMiss` for opaque and
+    /// transparent surfaces so missed reflection rays under `BVH_NO_HIT=1` keep screen-space
+    /// reflections instead of injecting sky white grain indoors. Water's layer is kept.
+    fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
+        crate::ambient_day::raymiss_leave_out()
+            && !crate::ambient::reflections_traced()
+            && p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
+            && matches!(self.miss_layer(p), crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
+    }
+
     /// The stand-in for the indirect light after a dispatch of `p`
     /// (`crate::ambient`). Whether it recorded anything.
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
@@ -4328,11 +4417,12 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return;
         }
-        if let Some(alpha) = crate::pipeline::ray_pre_pass(self.pipeline as This) {
-            self.alpha_rays = alpha;
+        if let Some(pre) = crate::pipeline::ray_pre_pass(self.pipeline as This) {
+            self.ray_pre_pass = pre;
         }
-        self.glass_tlas = crate::rt_bind::dispatch(self.pipeline as This, self.alpha_rays, |slot| match self.compute.get(usize::from(slot)) { Some(&Root::Table(t)) => Some(t), _ => None });
-        if crate::pipeline::skips_rt_skin(self.pipeline as This, self.alpha_rays) {
+        let alpha_rays = self.ray_pre_pass == crate::pipeline::RayPrePass::Alpha;
+        self.glass_tlas = crate::rt_bind::dispatch(self.pipeline as This, alpha_rays, |slot| match self.compute.get(usize::from(slot)) { Some(&Root::Table(t)) => Some(t), _ => None });
+        if crate::pipeline::skips_rt_skin(self.pipeline as This, self.ray_pre_pass) {
             once!(
                 "passes that only serve rays are left out (VICTORY_BVH_NO_HIT=1, builder off; VICTORY_RT_RESOLVE, VICTORY_ACTIVATE_RAYS, VICTORY_RT_TRACE =1 run them; VICTORY_SKIP_RT_SKIN=1 skips skinning; the alpha CS_RaytraceVBuffer runs unless VICTORY_SKIP_RT_VBUFFER=1)"
             );
@@ -4376,6 +4466,10 @@ impl State {
         };
         if !p.compute {
             once!("a dispatch with a graphics pipeline");
+            return;
+        }
+        if self.sky_miss_left_out(p) {
+            once!("reflections' miss program left out for opaque and transparent surfaces (VICTORY_RAYMISS_LEAVE_OUT=1)");
             return;
         }
         if self.zero_out(list, p) {
@@ -5961,6 +6055,7 @@ impl State {
             && let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && match role {
                 crate::ambient::Role::Miss => crate::ambient::specular().is_some() || crate::ambient_sky::sky_bound().is_some(),
+                crate::ambient::Role::Alpha => crate::ambient::alpha() > 0.0,
                 role => role.holds_image() && crate::ambient_reflect::follows(None, count.is_some()),
             }
             && crate::ambient::on(role)
@@ -6053,11 +6148,12 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
         }
-        if let Some(alpha) = crate::pipeline::ray_pre_pass(self.pipeline as This) {
-            self.alpha_rays = alpha;
+        if let Some(pre) = crate::pipeline::ray_pre_pass(self.pipeline as This) {
+            self.ray_pre_pass = pre;
         }
-        self.glass_tlas = crate::rt_bind::dispatch(self.pipeline as This, self.alpha_rays, |slot| match self.compute.get(usize::from(slot)) { Some(&Root::Table(t)) => Some(t), _ => None });
-        if crate::pipeline::skips_rt_skin(self.pipeline as This, self.alpha_rays) {
+        let alpha_rays = self.ray_pre_pass == crate::pipeline::RayPrePass::Alpha;
+        self.glass_tlas = crate::rt_bind::dispatch(self.pipeline as This, alpha_rays, |slot| match self.compute.get(usize::from(slot)) { Some(&Root::Table(t)) => Some(t), _ => None });
+        if crate::pipeline::skips_rt_skin(self.pipeline as This, self.ray_pre_pass) {
             once!(
                 "passes that only serve rays are left out (VICTORY_BVH_NO_HIT=1, builder off; VICTORY_RT_RESOLVE, VICTORY_ACTIVATE_RAYS =1 run them; VICTORY_SKIP_RT_SKIN=1 skips skinning; the alpha CS_RaytraceVBuffer runs unless VICTORY_SKIP_RT_VBUFFER=1)"
             );
@@ -6083,7 +6179,12 @@ impl State {
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let p = if kind == DISPATCH {
+            crate::pipeline::host_pipeline(self.pipeline as This)
+        } else {
+            self.graphics_pipeline()
+        };
+        let Some(p) = p else {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             crate::drop_why::set("MissingHostPipeline");
@@ -6119,6 +6220,10 @@ impl State {
                 p.compute, p.mesh, self.topology
             ));
             return false;
+        }
+        if kind == DISPATCH && self.sky_miss_left_out(p) {
+            once!("reflections' miss program left out for opaque and transparent surfaces (VICTORY_RAYMISS_LEAVE_OUT=1)");
+            return true;
         }
         if kind == DISPATCH && self.zero_out(list, p) {
             crate::flicker_catch::path(self.pipeline, crate::flicker_catch::Path::Zeroed);
@@ -6233,7 +6338,9 @@ impl State {
         // (Neptune) `VICTORY_CLAMP_AFTER_WRITER=1`: a single record that shaders of the list write
         // runs raw once a pass of ours has made it safe in place (`crate::indirect::sanitized`);
         // when none can, it is clamped as before.
+        let excepted = crate::raw_except::excepted(self.pipeline);
         let shape = crate::indirect::after_writer()
+            && !excepted
             && matches!(kind, DRAW | INDEXED | MESH)
             && max == 1
             && count.is_none();
@@ -6270,7 +6377,7 @@ impl State {
         let raw = raw_all()
             && matches!(kind, DRAW | INDEXED | MESH | DISPATCH)
             && !split
-            && !crate::raw_except::excepted(self.pipeline);
+            && !excepted;
         // (El1xr) `VICTORY_RAW_CHECK`: a raw record is read first (`crate::indirect::raw_check`).
         let checked = if raw && !after_writer && !split_raw {
             crate::indirect::raw_check::check(list, (kind, stride, max), arguments, count, || {
@@ -6351,6 +6458,52 @@ impl State {
                 self.tile_args_watch(list, p, read, &args, count, (kind, stride, max), arguments);
             }
             if !idle {
+                let (args_flush, count_flush) = if crate::indirect::raw_barrier() {
+                    list.with_san(|s| {
+                        let af = s.flush_seq(
+                            args.id(),
+                            arguments as usize,
+                            arguments.saturating_add(len) as usize,
+                        );
+                        let cf = counter.as_ref().and_then(|(c, at)| {
+                            (c.id() != args.id())
+                                .then(|| {
+                                    s.flush_seq(
+                                        c.id(),
+                                        *at as usize,
+                                        at.saturating_add(4) as usize,
+                                    )
+                                })
+                                .flatten()
+                        });
+                        (af, cf)
+                    })
+                } else {
+                    (None, None)
+                };
+                if args_flush.is_some() || count_flush.is_some() {
+                    let mut pre: [Option<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER>; 3] =
+                        [None, None, None];
+                    let mut n = 0;
+                    if !after_writer {
+                        pre[n] = Some(crate::indirect::uav_barrier());
+                        n += 1;
+                    }
+                    if args_flush.is_some() {
+                        pre[n] = Some(crate::indirect::transition_indirect(&args.buffer, true));
+                        n += 1;
+                    }
+                    if let (Some(_), Some((c, _))) = (count_flush, counter.as_ref()) {
+                        pre[n] = Some(crate::indirect::transition_indirect(&c.buffer, true));
+                        n += 1;
+                    }
+                    let mut raw_pre = Vec::with_capacity(n);
+                    for b in pre.into_iter().take(n).flatten() {
+                        raw_pre.push(b);
+                    }
+                    // SAFETY: an open list and live host copies whose latest use on this list was UAV.
+                    unsafe { list.list.ResourceBarrier(&raw_pre) };
+                }
                 // SAFETY: an open list with everything set; the list keeps the host copies
                 // alive, and the signature is cached.
                 unsafe {
@@ -6363,6 +6516,25 @@ impl State {
                         counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
                     )
                 };
+                if args_flush.is_some() || count_flush.is_some() {
+                    let mut post = Vec::with_capacity(2);
+                    if args_flush.is_some() {
+                        post.push(crate::indirect::transition_indirect(&args.buffer, false));
+                    }
+                    if let (Some(_), Some((c, _))) = (count_flush, counter.as_ref()) {
+                        post.push(crate::indirect::transition_indirect(&c.buffer, false));
+                    }
+                    // SAFETY: an open list and live host copies left in INDIRECT_ARGUMENT above.
+                    unsafe { list.list.ResourceBarrier(&post) };
+                    list.with_san(|s| {
+                        if let Some(seq) = args_flush {
+                            s.mark_flushed(args.id(), seq);
+                        }
+                        if let (Some(seq), Some((c, _))) = (count_flush, counter.as_ref()) {
+                            s.mark_flushed(c.id(), seq);
+                        }
+                    });
+                }
             }
             if kind == MESH {
                 self.mesh_scissor(list, false);
@@ -7614,5 +7786,28 @@ mod tests {
         list.close();
         list.reset();
         assert_eq!(list.cbv_epoch(), 0);
+    }
+
+    #[test]
+    fn sample_mask_reaches_host_word_and_resets_on_list_reset() {
+        let word = |s: &State| s.host_word(false, victory_shader::emit::USER_PIXEL_MASK, 0, 0, None);
+        let mut s = State::default();
+        assert_eq!((s.pixel_mask, word(&s)), (None, 0xf));
+        s.set_sample_mask(0x0000_ffff_ffff_0000);
+        assert_eq!((s.pixel_mask, word(&s)), (Some(0b0110), 0b0110));
+        s.set_sample_mask(0xffff_0000_0000_ffff);
+        assert_eq!((s.pixel_mask, word(&s)), (Some(0b1001), 0b1001));
+        s.set_sample_mask(0x0000_0000_0000_ffff);
+        assert_eq!(word(&s), 0b0001);
+        s.set_sample_mask(0);
+        assert_eq!((s.pixel_mask, word(&s)), (Some(0), 0));
+        s.set_sample_mask(0x0001_0001_0001_0001);
+        assert_eq!((s.pixel_mask, word(&s)), (None, 0xf));
+        s.set_sample_mask(0x0000_ffff_ffff_0000);
+        s.set_sample_mask(u64::MAX);
+        assert_eq!((s.pixel_mask, word(&s)), (None, 0xf));
+        s.set_sample_mask(0x0000_ffff_ffff_0000);
+        s.reset(std::ptr::null());
+        assert_eq!((s.pixel_mask, word(&s)), (None, 0xf));
     }
 }

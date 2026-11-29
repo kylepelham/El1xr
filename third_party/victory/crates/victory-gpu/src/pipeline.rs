@@ -85,6 +85,13 @@ pub(crate) struct Shader {
     /// Its number in the loop cap buffer (`crate::loop_cap`), given on first asking.
     #[cfg(windows)]
     loop_cap: OnceLock<u32>,
+    /// A pixel shader translated for draws under the console's sample mask ([`Shader::masked`]);
+    /// `None` for the title's own plain shader.
+    #[cfg(windows)]
+    pub(crate) mask: Option<victory_shader::emit::PixelMask>,
+    /// This shader's masked twins, one for each `SV_Position` row form requested.
+    #[cfg(windows)]
+    masked_twins: Mutex<Vec<Arc<Shader>>>,
 }
 
 impl Shader {
@@ -131,6 +138,10 @@ impl Shader {
 impl std::fmt::Debug for Shader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{} {}", self.stage, self.hash)?;
+        #[cfg(windows)]
+        if self.mask.is_some() {
+            write!(f, " masked")?;
+        }
         match program_name(&self.container) {
             Some(name) => write!(f, " {name}"),
             None => Ok(()),
@@ -243,6 +254,10 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 chain: OnceLock::new(),
                 #[cfg(windows)]
                 loop_cap: OnceLock::new(),
+                #[cfg(windows)]
+                mask: None,
+                #[cfg(windows)]
+                masked_twins: Mutex::new(Vec::new()),
             })
         })
         .clone()
@@ -270,6 +285,8 @@ pub fn warm(stage: &'static str, container: &[u8], compute: bool) -> (bool, Opti
         bake: OnceLock::new(),
         chain: OnceLock::new(),
         loop_cap: OnceLock::new(),
+        mask: None,
+        masked_twins: Mutex::new(Vec::new()),
     });
     let translated = shader.translated().is_some();
     let made = (translated && compute)
@@ -331,6 +348,13 @@ pub(crate) fn dxil_ahead_dropped() -> u64 {
     DXIL_AHEAD_DROPPED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// `VICTORY_LIBRARY_BESIDE`: opens the pipeline library on a thread of its
+/// own, as the host device is made.
+#[cfg(windows)]
+pub(crate) fn open_library_soon() {
+    library::open_soon();
+}
+
 #[cfg(windows)]
 pub(crate) fn library_is_mapped() -> bool {
     library::is_mapped()
@@ -375,7 +399,46 @@ impl Shader {
     /// The host DXIL of a translated shader: kept, or translated again from the container
     /// (a hit in the shader cache) after [`Shader::release_dxil`].
     pub(crate) fn dxil(&self) -> Option<Arc<Vec<u8>>> {
-        self.dxil_with(|c| crate::shader_cache::host_shader(c).ok().map(|h| h.dxil))
+        let mask = self.mask;
+        self.dxil_with(|c| {
+            match mask {
+                Some(mask) => crate::shader_cache::host_shader_masked(c, mask),
+                None => crate::shader_cache::host_shader(c),
+            }
+            .ok()
+            .map(|h| h.dxil)
+        })
+    }
+
+    /// The translation if it is already made, without triggering translation on this thread.
+    fn translation_made(&self) -> Option<&Translated> {
+        self.translated.get()?.as_ref()
+    }
+
+    /// This pixel shader as translated for draws under the console's sample mask
+    /// (`victory_shader::emit::with_pixel_mask`), made once per `PixelMask` form.
+    pub(crate) fn masked(&self, mask: victory_shader::emit::PixelMask) -> Arc<Shader> {
+        let mut twins = self.masked_twins.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(twin) = twins.iter().find(|t| t.mask == Some(mask)) {
+            return twin.clone();
+        }
+        let twin = Arc::new(Shader {
+            stage: self.stage,
+            hash: self.hash.clone(),
+            container: self.container.clone(),
+            ambient: None,
+            hdr: None,
+            translated: OnceLock::new(),
+            skin: OnceLock::new(),
+            zero: OnceLock::new(),
+            bake: OnceLock::new(),
+            chain: OnceLock::new(),
+            loop_cap: OnceLock::new(),
+            mask: Some(mask),
+            masked_twins: Mutex::new(Vec::new()),
+        });
+        twins.push(twin.clone());
+        twin
     }
 
     /// Like [`Shader::dxil`], taking the reloader (for disk-cache reload tests).
@@ -436,13 +499,17 @@ impl Shader {
         let done = self.translated
             .get_or_init(|| {
                 let _hitch = crate::hitch::span(crate::hitch::Phase::ShaderTranslate);
-                let done = translate(&self.container);
+                let done = translate(&self.container, self.mask);
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
                 if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
                     let dir = std::path::PathBuf::from(dir);
                     let _ = std::fs::create_dir_all(&dir);
-                    let stem = format!("{}.{}", self.hash, self.stage);
+                    let masked = match self.mask {
+                        Some(m) => format!(".mask{}", m.position_row.map_or_else(String::new, |r| r.to_string())),
+                        None => String::new(),
+                    };
+                    let stem = format!("{}.{}{masked}", self.hash, self.stage);
                     let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
                     if let Ok(t) = &done {
                         let _ = std::fs::write(
@@ -470,9 +537,15 @@ impl Shader {
                     Ok(t) => tracing::info!(
                         stage = self.stage,
                         hash = %self.hash,
+                        masked = self.mask.is_some(),
                         user_data = t.host.user_data.len(),
                         samplers = t.host.samplers.len(),
                         "shader translated"
+                    ),
+                    Err(e) if self.mask.is_some() => tracing::warn!(
+                        hash = %self.hash,
+                        error = %e,
+                        "a pixel shader does not translate for draws under a sample mask: those draws draw every pixel"
                     ),
                     #[cfg(windows)]
                     Err(e) if translate_ahead::on_ahead_thread() => translate_ahead::refused_ahead(
@@ -518,7 +591,10 @@ impl Shader {
 }
 
 #[cfg(windows)]
-fn translate(container: &[u8]) -> Result<Translated, String> {
+fn translate(
+    container: &[u8],
+    mask: Option<victory_shader::emit::PixelMask>,
+) -> Result<Translated, String> {
     use victory_shader::{Container, HwStage};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
@@ -527,7 +603,10 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let mut host = crate::shader_cache::host_shader(container)?;
+    let mut host = match mask {
+        Some(mask) => crate::shader_cache::host_shader_masked(container, mask)?,
+        None => crate::shader_cache::host_shader(container)?,
+    };
     let dxil = Mutex::new(Some(Arc::new(std::mem::take(&mut host.dxil))));
     let stores = programs.is_empty() || programs.iter().any(stores);
     let memory_stores = programs.is_empty() || programs.iter().any(memory_stores);
@@ -743,6 +822,16 @@ fn ray_programs_are_known_by_name() {
     );
 }
 
+/// Which reflection ray pre-pass (`CS_RayPrePass_*`) last ran on a list.
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) enum RayPrePass {
+    #[default]
+    Other,
+    Alpha,
+    Water,
+}
+
 /// Whether a dispatch of `this` is left out because it only serves rays,
 /// and nothing they could hit is there: every ray is a miss
 /// (`VICTORY_BVH_NO_HIT=1` / `VICTORY_RT_MISS=1`) and the structure builder
@@ -754,18 +843,20 @@ fn ray_programs_are_known_by_name() {
 /// deterministic `0x887A0006` GPU hang at world entry on Series X); opt-in
 /// skip only via `VICTORY_SKIP_RT_SKIN=1`.
 #[cfg(windows)]
-pub(crate) fn skips_rt_skin(this: This, alpha_rays: bool) -> bool {
-    static SKIPS: [[OnceLock<bool>; 2]; 7] = [const { [const { OnceLock::new() }; 2] }; 7];
+pub(crate) fn skips_rt_skin(this: This, pre_pass: RayPrePass) -> bool {
+    static SKIPS: [[OnceLock<bool>; 3]; 7] = [const { [const { OnceLock::new() }; 3] }; 7];
     if this.is_null() {
         return false;
     }
     let kind = pipeline(this).rt_only;
-    *SKIPS[kind as usize][alpha_rays as usize].get_or_init(|| {
-        let skip = ray_kind_skipped(kind, alpha_rays, |name| {
+    *SKIPS[kind as usize][pre_pass as usize].get_or_init(|| {
+        let skip = ray_kind_skipped(kind, pre_pass, |name| {
             std::env::var_os(name).is_some_and(|v| v == "1")
         });
         if !skip && matches!(kind, RayOnly::Activate | RayOnly::ProbeTrace) {
-            tracing::info!(?kind, alpha_rays, "ray-only pass runs (VICTORY_ACTIVATE_RAYS, VICTORY_PROBE_TRACE)");
+            tracing::info!(?kind, ?pre_pass, "ray-only pass runs (VICTORY_ACTIVATE_RAYS, VICTORY_PROBE_TRACE)");
+        } else if !skip && kind == RayOnly::VBuffer && pre_pass == RayPrePass::Water {
+            tracing::info!("water reflection VBuffer trace runs as clean miss (VICTORY_WATER_VBUFFER_MISS=1)");
         }
         skip
     })
@@ -778,10 +869,10 @@ pub(crate) fn shadow_idle(this: This) -> bool {
     !this.is_null() && pipeline(this).shadow_idle
 }
 
-/// Whether `this` is a `CS_RayPrePass*`: `Some(true)` for the alpha one,
-/// `Some(false)` for the others (see [`for_rays`]).
+/// Whether `this` is a `CS_RayPrePass*`, and which layer it serves
+/// (`Alpha`, `Water`, or `Other`; see [`for_rays`]).
 #[cfg(windows)]
-pub(crate) fn ray_pre_pass(this: This) -> Option<bool> {
+pub(crate) fn ray_pre_pass(this: This) -> Option<RayPrePass> {
     if this.is_null() {
         return None;
     }
@@ -839,9 +930,18 @@ pub(crate) const GLASS_TRACE: &str = "6d7fe7745ab9c6d8";
 
 /// [`ray_pre_pass`] of a compute program's container.
 #[cfg(windows)]
-fn pre_pass_of(bytes: &[u8]) -> Option<bool> {
+fn pre_pass_of(bytes: &[u8]) -> Option<RayPrePass> {
     let has = |name: &[u8]| bytes.windows(name.len()).any(|w| w == name);
-    has(b"CS_RayPrePass_").then(|| has(b"CS_RayPrePass_Alpha"))
+    if !has(b"CS_RayPrePass_") {
+        return None;
+    }
+    Some(if has(b"CS_RayPrePass_Alpha") {
+        RayPrePass::Alpha
+    } else if has(b"CS_RayPrePass_Water") {
+        RayPrePass::Water
+    } else {
+        RayPrePass::Other
+    })
 }
 
 /// Whether `VICTORY_PROBE_TRACE=1` is running screen-probe BVH traces as clean
@@ -855,11 +955,11 @@ pub(crate) fn probe_trace_active() -> bool {
     })
 }
 
-/// Whether dispatches of `kind` are left out, `alpha_rays` telling whether
-/// the list last ran the alpha ray pre-pass and `on(name)` whether the
+/// Whether dispatches of `kind` are left out, `pre_pass` telling which
+/// `CS_RayPrePass*` the list last ran and `on(name)` whether the
 /// switch `name` is `1` ([`skips_rt_skin`]).
 #[cfg(windows)]
-fn ray_kind_skipped(kind: RayOnly, alpha_rays: bool, on: impl Fn(&str) -> bool) -> bool {
+fn ray_kind_skipped(kind: RayOnly, pre_pass: RayPrePass, on: impl Fn(&str) -> bool) -> bool {
     let off = |switch: &str| {
         (on("VICTORY_BVH_NO_HIT") || on("VICTORY_RT_MISS"))
             && !on("VICTORY_BVH_BUILDER")
@@ -878,7 +978,12 @@ fn ray_kind_skipped(kind: RayOnly, alpha_rays: bool, on: impl Fn(&str) -> bool) 
             off("VICTORY_RT_TRACE") && !((on("VICTORY_PROBE_TRACE") || vbuffer) && on("VICTORY_BVH_NO_HIT"))
         }
         RayOnly::VBuffer => {
-            off("VICTORY_RT_TRACE") && (!alpha_rays || on("VICTORY_SKIP_RT_VBUFFER"))
+            let runs_miss = match pre_pass {
+                RayPrePass::Alpha => true,
+                RayPrePass::Water => on("VICTORY_WATER_VBUFFER_MISS"),
+                RayPrePass::Other => false,
+            };
+            off("VICTORY_RT_TRACE") && (!runs_miss || on("VICTORY_SKIP_RT_VBUFFER"))
         }
     }
 }
@@ -888,26 +993,37 @@ fn ray_kind_skipped(kind: RayOnly, alpha_rays: bool, on: impl Fn(&str) -> bool) 
 fn the_alpha_vbuffer_trace_runs_when_every_ray_misses() {
     let with = |set: &'static [&'static str]| move |name: &str| set.contains(&name);
     let no_hit = with(&["VICTORY_BVH_NO_HIT"]);
-    assert!(!ray_kind_skipped(RayOnly::VBuffer, true, no_hit));
-    assert!(ray_kind_skipped(RayOnly::VBuffer, false, no_hit));
-    for alpha in [false, true] {
-        assert!(ray_kind_skipped(RayOnly::Trace, alpha, no_hit));
-        assert!(ray_kind_skipped(RayOnly::Resolve, alpha, no_hit));
-        assert!(ray_kind_skipped(RayOnly::Activate, alpha, no_hit));
-        assert!(!ray_kind_skipped(RayOnly::Skin, alpha, no_hit));
+    assert!(!ray_kind_skipped(RayOnly::VBuffer, RayPrePass::Alpha, no_hit));
+    assert!(ray_kind_skipped(RayOnly::VBuffer, RayPrePass::Other, no_hit));
+    assert!(ray_kind_skipped(RayOnly::VBuffer, RayPrePass::Water, no_hit));
+    // With VICTORY_WATER_VBUFFER_MISS=1, water runs clean misses while opaque stays skipped.
+    let water_miss = with(&["VICTORY_BVH_NO_HIT", "VICTORY_WATER_VBUFFER_MISS"]);
+    assert!(!ray_kind_skipped(RayOnly::VBuffer, RayPrePass::Water, water_miss));
+    assert!(!ray_kind_skipped(RayOnly::VBuffer, RayPrePass::Alpha, water_miss));
+    assert!(ray_kind_skipped(RayOnly::VBuffer, RayPrePass::Other, water_miss));
+    assert!(ray_kind_skipped(
+        RayOnly::VBuffer,
+        RayPrePass::Water,
+        with(&["VICTORY_BVH_NO_HIT", "VICTORY_WATER_VBUFFER_MISS", "VICTORY_SKIP_RT_VBUFFER"])
+    ));
+    for pre in [RayPrePass::Other, RayPrePass::Alpha, RayPrePass::Water] {
+        assert!(ray_kind_skipped(RayOnly::Trace, pre, no_hit));
+        assert!(ray_kind_skipped(RayOnly::Resolve, pre, no_hit));
+        assert!(ray_kind_skipped(RayOnly::Activate, pre, no_hit));
+        assert!(!ray_kind_skipped(RayOnly::Skin, pre, no_hit));
     }
     assert!(ray_kind_skipped(
         RayOnly::VBuffer,
-        true,
+        RayPrePass::Alpha,
         with(&["VICTORY_BVH_NO_HIT", "VICTORY_SKIP_RT_VBUFFER"])
     ));
-    for alpha in [false, true] {
+    for pre in [RayPrePass::Other, RayPrePass::Alpha, RayPrePass::Water] {
         assert!(!ray_kind_skipped(
             RayOnly::VBuffer,
-            alpha,
+            pre,
             with(&["VICTORY_BVH_NO_HIT", "VICTORY_SKIP_RT_VBUFFER", "VICTORY_RT_TRACE"])
         ));
-        assert!(!ray_kind_skipped(RayOnly::VBuffer, alpha, with(&[])));
+        assert!(!ray_kind_skipped(RayOnly::VBuffer, pre, with(&[])));
     }
 }
 
@@ -915,44 +1031,44 @@ fn the_alpha_vbuffer_trace_runs_when_every_ray_misses() {
 #[test]
 fn activate_rays_and_probe_traces_run_on_their_own_switches() {
     let with = |set: &'static [&'static str]| move |name: &str| set.contains(&name);
-    for alpha in [false, true] {
-        assert!(ray_kind_skipped(RayOnly::ProbeTrace, alpha, with(&["VICTORY_BVH_NO_HIT"])));
+    for pre in [RayPrePass::Other, RayPrePass::Alpha, RayPrePass::Water] {
+        assert!(ray_kind_skipped(RayOnly::ProbeTrace, pre, with(&["VICTORY_BVH_NO_HIT"])));
         assert!(!ray_kind_skipped(
             RayOnly::Activate,
-            alpha,
+            pre,
             with(&["VICTORY_BVH_NO_HIT", "VICTORY_ACTIVATE_RAYS"])
         ));
         // Without the miss translation a probe trace would walk unbuilt bytes.
         assert!(ray_kind_skipped(
             RayOnly::ProbeTrace,
-            alpha,
+            pre,
             with(&["VICTORY_RT_MISS", "VICTORY_PROBE_TRACE"])
         ));
         let probe = with(&["VICTORY_BVH_NO_HIT", "VICTORY_PROBE_TRACE"]);
-        assert!(!ray_kind_skipped(RayOnly::ProbeTrace, alpha, probe));
+        assert!(!ray_kind_skipped(RayOnly::ProbeTrace, pre, probe));
         // The other ray-only passes stay out.
-        assert!(ray_kind_skipped(RayOnly::Trace, alpha, probe));
-        assert!(ray_kind_skipped(RayOnly::Activate, alpha, probe));
-        assert!(ray_kind_skipped(RayOnly::Resolve, alpha, probe));
-        assert!(ray_kind_skipped(RayOnly::VBuffer, false, probe));
+        assert!(ray_kind_skipped(RayOnly::Trace, pre, probe));
+        assert!(ray_kind_skipped(RayOnly::Activate, pre, probe));
+        assert!(ray_kind_skipped(RayOnly::Resolve, pre, probe));
+        assert!(ray_kind_skipped(RayOnly::VBuffer, RayPrePass::Other, probe));
         assert!(!ray_kind_skipped(
             RayOnly::ProbeTrace,
-            alpha,
+            pre,
             with(&["VICTORY_BVH_NO_HIT", "VICTORY_RT_TRACE"])
         ));
-        assert!(!ray_kind_skipped(RayOnly::ProbeTrace, alpha, with(&[])));
+        assert!(!ray_kind_skipped(RayOnly::ProbeTrace, pre, with(&[])));
         assert!(!ray_kind_skipped(
             RayOnly::ProbeTrace,
-            alpha,
+            pre,
             with(&["VICTORY_BVH_NO_HIT", "VICTORY_BVH_BUILDER"])
         ));
         // The native VBuffer splice runs the screen probes' trace (its far walk spliced).
         let vbuffer = with(&["VICTORY_BVH_NO_HIT", "VICTORY_NATIVE_VBUFFER", "VICTORY_NATIVE_BVH"]);
-        assert!(!ray_kind_skipped(RayOnly::ProbeTrace, alpha, vbuffer));
-        assert!(ray_kind_skipped(RayOnly::Trace, alpha, vbuffer));
+        assert!(!ray_kind_skipped(RayOnly::ProbeTrace, pre, vbuffer));
+        assert!(ray_kind_skipped(RayOnly::Trace, pre, vbuffer));
         assert!(ray_kind_skipped(
             RayOnly::ProbeTrace,
-            alpha,
+            pre,
             with(&["VICTORY_BVH_NO_HIT", "VICTORY_NATIVE_VBUFFER"])
         ));
     }
@@ -961,8 +1077,9 @@ fn activate_rays_and_probe_traces_run_on_their_own_switches() {
 #[cfg(all(test, windows))]
 #[test]
 fn ray_pre_passes_are_known_by_name() {
-    assert_eq!(pre_pass_of(b"..\0CS_RayPrePass_Alpha_a80bdf75_Wrapped\0.."), Some(true));
-    assert_eq!(pre_pass_of(b"..\0CS_RayPrePass_Opaque_SSR_a80bdf75_Wrapped\0.."), Some(false));
+    assert_eq!(pre_pass_of(b"..\0CS_RayPrePass_Alpha_a80bdf75_Wrapped\0.."), Some(RayPrePass::Alpha));
+    assert_eq!(pre_pass_of(b"..\0CS_RayPrePass_Water_SSR_11276d0c_Wrapped\0.."), Some(RayPrePass::Water));
+    assert_eq!(pre_pass_of(b"..\0CS_RayPrePass_Opaque_SSR_a80bdf75_Wrapped\0.."), Some(RayPrePass::Other));
     assert_eq!(pre_pass_of(b"..\0CS_RaytraceVBuffer_Mixed_WithFar\0.."), None);
 }
 
@@ -1000,6 +1117,12 @@ pub(crate) fn compute_group(this: This, group: bool) -> Option<(String, Option<[
         StageIo::Cs(cs) => Some((shader.hash.clone(), Some(cs.threads))),
         _ => None,
     })
+}
+
+/// Whether the title's pipeline `this` is a graphics pipeline (it has a graphics state).
+#[cfg(windows)]
+pub(crate) fn is_graphics(this: This) -> bool {
+    !this.is_null() && pipeline(this).host.graphics.is_some()
 }
 
 /// Whether the title's pipeline `this` is one of the structure builder's.
@@ -1178,6 +1301,10 @@ struct Pipeline {
     /// (by a worker: the title may release the pipeline meanwhile).
     #[cfg(windows)]
     host: Arc<make::Pending>,
+    /// The host pipeline with its pixel shader translated for `OMSetSampleMaskX`
+    /// ([`host_pipeline_masked`]); `None` without a pixel shader.
+    #[cfg(windows)]
+    masked: OnceLock<Option<Arc<make::Pending>>>,
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
@@ -1187,7 +1314,7 @@ struct Pipeline {
     rt_only: RayOnly,
     /// [`ray_pre_pass`].
     #[cfg(windows)]
-    pre_pass: Option<bool>,
+    pre_pass: Option<RayPrePass>,
     /// [`shadow_idle`].
     #[cfg(windows)]
     shadow_idle: bool,
@@ -1280,6 +1407,43 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
         return None;
     }
     make::ready(&pipeline(this).host)
+}
+
+/// The host pipeline of a title pipeline for a draw under `OMSetSampleMaskX`: its pixel shader
+/// discards the pixels of each 2x2 quad the mask leaves out (`victory_shader::emit::with_pixel_mask`).
+/// Returns `None` while being built, without a pixel shader, or if refused (the draw uses the plain
+/// pipeline meanwhile). Ported from ProjectLeonida/mandy `0807f9cb`.
+#[cfg(windows)]
+pub(crate) fn host_pipeline_masked<'a>(this: This) -> Option<&'a host::HostPipeline> {
+    if this.is_null() {
+        return None;
+    }
+    let p = pipeline(this);
+    let masked = match p.masked.get() {
+        Some(masked) => masked.as_ref()?,
+        None => {
+            let ps = p.shaders.iter().position(|s| s.stage == "pixel");
+            let before = p.shaders.iter().find(|s| matches!(s.stage, "vertex" | "mesh"));
+            // Wait until the stage before is already translated so we do not translate on this thread.
+            let position_row = match (ps, before) {
+                (Some(_), Some(before)) => {
+                    before.translation_made()?;
+                    let dxil = before.dxil()?;
+                    victory_shader::emit::position_row(&dxil)
+                }
+                _ => None,
+            };
+            p.masked
+                .get_or_init(|| {
+                    let mut shaders = p.shaders.clone();
+                    shaders[ps?] = shaders[ps?].masked(victory_shader::emit::PixelMask { position_row });
+                    let graphics = p.host.graphics.as_deref().map(|g| Box::new(g.clone()));
+                    Some(Arc::new(make::Pending::new(shaders, graphics)))
+                })
+                .as_ref()?
+        }
+    };
+    make::made_or_start(masked)
 }
 
 /// At present `frame`: the line for a frame that dropped passes over the
@@ -1536,6 +1700,8 @@ fn hand_out(
         #[cfg(windows)]
         host,
         #[cfg(windows)]
+        masked: OnceLock::new(),
+        #[cfg(windows)]
         builder,
         #[cfg(windows)]
         rt_only: shaders
@@ -1758,6 +1924,8 @@ pub(crate) mod pieces;
 mod early;
 #[cfg(windows)]
 mod library;
+#[cfg(windows)]
+mod library_beside;
 #[cfg(windows)]
 pub(crate) mod samplers;
 #[cfg(windows)]
@@ -2096,6 +2264,8 @@ mod tests {
             bake: OnceLock::new(),
             chain: OnceLock::new(),
             loop_cap: OnceLock::new(),
+            mask: None,
+            masked_twins: Mutex::new(Vec::new()),
         };
 
         // 3. Dropping DXIL frees the resident bytes and updates KEPT[3].

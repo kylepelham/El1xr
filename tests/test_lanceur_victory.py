@@ -95,7 +95,69 @@ REGLAGES = {
     "VICTORY_SWEEP_FAST": "1",
     "VICTORY_PLACED_FIRST_MIP_ARRAY": "1",
     "VICTORY_POOL_FENCE_REST": "1",
+    "VICTORY_BAKE_WORLD_OWN": "1",
+    "VICTORY_HEAP_VIEW_ADDRESS": "1",
+    "VICTORY_MASK_ELSEWHERE": "1",
+    "VICTORY_VOLUMETRICS_WIDE": "2",
+    "VICTORY_HEAP_POOL_TRIM": "1",
+    "VICTORY_DROP_DXIL_AHEAD": "1",
+    "VICTORY_TRIM_IDLE_RINGS": "1",
+    "VICTORY_CLEAN_LOCKFREE": "1",
+    "VICTORY_DETILE_FIXED_RUNS": "1",
+    "VICTORY_MOD_MENU": "1",
+    "VICTORY_LAND_BEFORE_REMAP": "1",
+    "VICTORY_BUDGET_END_NO_WAIT": "1",
+    "VICTORY_SUBPAGES_SKIP": "1",
+    "VICTORY_HEAP_KEEP_BATCH": "1",
+    "VICTORY_HEAP_NET_SPREAD": "1",
+    "VICTORY_AMBIENT_TILED": "1",
+    "VICTORY_SCRUB_KEEP_INT": "1",
+    "VICTORY_FIXED_TRIPS_CHAIN": "1",
+    "VICTORY_HUD_LAYOUT_4K": "1",
+    "VICTORY_AMBIENT_ONCE_SUB": "1",
+    "VICTORY_AMBIENT_DAY": "0.25",
+    "VICTORY_AMBIENT_FLOOR": "0.05",
+    "VICTORY_AMBIENT_AIR_LOCAL": "1",
+    "VICTORY_AMBIENT_COLOR_BOUND": "1",
+    "VICTORY_AMBIENT_REFLECT": "2",
+    "VICTORY_AMBIENT_SKY_BOUND": "1",
+    "VICTORY_AMBIENT_CHROMA_SCRUB": "1",
+    "VICTORY_AMBIENT_DEPTH_CHECK": "1",
+    "VICTORY_RAYMISS_LEAVE_OUT": "1",
+    "VICTORY_RAW_INDIRECT_BARRIER": "1",
+    "VICTORY_WAVE_PAIRS_VT": "1",
+    "VICTORY_OCEAN_BACK_TILED": "1",
+    "VICTORY_DSP_CONVOLVE": "1",
+    "VICTORY_REAL_OCCLUSION_QUERIES": "1",
+    "VICTORY_CONST_TABLE_TRIM": "1",
+    "VICTORY_CBV_SUBWORD": "1",
+    "VICTORY_SWIZZLE_EXEC": "1",
+    "VICTORY_QUAD_HELPERS": "1",
+    "VICTORY_QUAD_GUARD": "1",
+    "VICTORY_D16_INT": "1",
+    "VICTORY_LDS_SUBWORD_CAS": "1",
+    "VICTORY_SCC_SIGNED_ADD": "1",
+    "VICTORY_WAVE_PROVENANCE": "1",
+    "VICTORY_WATER_VBUFFER_MISS": "1",
+    "VICTORY_SAMPLE_MASK_X": "1",
+    "VICTORY_COPY_DEST_KEEP": "1",
+    "VICTORY_FILTER_3D": "1",
+    "VICTORY_AMBIENT_ALPHA": "1",
+    "VICTORY_CLAMP_NO_GLOBAL_UAV": "1",
+    "VICTORY_INDIRECT_WIDE": "1",
+    "VICTORY_BCPACK_BC7_FIX": "1",
+    "VICTORY_PRESENT_SMOOTH_READY": "2",
+    "VICTORY_FAULT_TRUST": "1",
+    "VICTORY_DS_MARK": "1",
+    "VICTORY_REFRESH_GAPS": "1",
+    "VICTORY_TABLE_VIEW_CACHE": "1",
+    "VICTORY_TABLE_VIEW_CACHE_BUFFERS": "1",
+    "VICTORY_TABLE_VIEW_MEMO": "1",
+    "VICTORY_TABLE_VIEW_MEMO_KEEP": "1",
+    "VICTORY_PRELUDE_SEND": "1",
+    "VICTORY_REAP_IDLE": "1",
     "VICTORY_MENU": "1",
+    "VICTORY_MENU_PLAYER": "1",
     "VICTORY_ASYNC_SUBMIT": "1",
 }
 # -Quality, par-dessus la table (lu dans le bloc `if ($Quality)` du lanceur).
@@ -586,6 +648,28 @@ def test_mute_switch_sets_victory_mute_and_allows_override(tmp_path, faux_outil)
     )
     assert fini.returncode == CODE_SORTIE_VICTORY, fini.stderr
     assert _valeurs(fini.stdout)["VICTORY_MUTE"] == "0"
+
+
+def test_window_mode_sets_victory_window_mode_and_allows_override(tmp_path, faux_outil):
+    texte = _lanceur()
+    assert "[ValidateSet('windowed', 'borderless')][string]$WindowMode" in texte
+
+    fini, _, _, _ = _lancer(tmp_path / "default", faux_outil, echo=("VICTORY_WINDOW_MODE",))
+    assert fini.returncode == CODE_SORTIE_VICTORY, fini.stderr
+    assert _valeurs(fini.stdout)["VICTORY_WINDOW_MODE"] == "unset"
+
+    fini, _, _, _ = _lancer(
+        tmp_path / "borderless", faux_outil, echo=("VICTORY_WINDOW_MODE",), commande="-WindowMode borderless"
+    )
+    assert fini.returncode == CODE_SORTIE_VICTORY, fini.stderr
+    assert _valeurs(fini.stdout)["VICTORY_WINDOW_MODE"] == "borderless"
+
+    fini, _, _, _ = _lancer(
+        tmp_path / "override", faux_outil, echo=("VICTORY_WINDOW_MODE",),
+        commande="-WindowMode borderless -Override @{ VICTORY_WINDOW_MODE = 'windowed' }",
+    )
+    assert fini.returncode == CODE_SORTIE_VICTORY, fini.stderr
+    assert _valeurs(fini.stdout)["VICTORY_WINDOW_MODE"] == "windowed"
 
 
 def test_frame_gen_switch_adds_what_dlss_g_needs(tmp_path, faux_outil):

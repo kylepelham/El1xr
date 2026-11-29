@@ -23,7 +23,7 @@
 //! lock. Upstream measured 33-44 s of other threads' waits for this lock in a
 //! 150 s run. Unset: the lock is taken every time, as before.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use victory_core::settings::Live;
 
@@ -47,17 +47,23 @@ thread_local! {
 /// Which title slots the queue's `slots` hold: for each the write number of
 /// its entry (0: none). Changed only by the queue, under its lock.
 #[derive(Default)]
-pub(crate) struct QueueMarks(Box<[AtomicU64]>);
+pub(crate) struct QueueMarks {
+    slots: Box<[AtomicU64]>,
+    has_held: AtomicBool,
+}
 
 impl QueueMarks {
     pub(super) fn new(count: usize) -> Self {
-        QueueMarks((0..count).map(|_| AtomicU64::new(0)).collect())
+        QueueMarks {
+            slots: (0..count).map(|_| AtomicU64::new(0)).collect(),
+            has_held: AtomicBool::new(false),
+        }
     }
 
     /// Under the queue's lock: slot `index` holds the entry of write `write`
     /// (0: none).
     pub(super) fn set(&self, index: u32, write: u64) {
-        if let Some(mark) = self.0.get(index as usize) {
+        if let Some(mark) = self.slots.get(index as usize) {
             mark.store(write, Ordering::Release);
         }
     }
@@ -65,7 +71,17 @@ impl QueueMarks {
     /// The write of slot `index`'s entry (0: none); `None`: past the marks,
     /// ask the queue.
     pub(super) fn get(&self, index: u32) -> Option<u64> {
-        Some(self.0.get(index as usize)?.load(Ordering::Acquire))
+        Some(self.slots.get(index as usize)?.load(Ordering::Acquire))
+    }
+
+    /// Under the queue's lock: records whether any slots are held for card room.
+    pub(super) fn set_held(&self, held: bool) {
+        self.has_held.store(held, Ordering::Release);
+    }
+
+    /// Whether any slots are currently held for lack of card room.
+    pub(super) fn has_held(&self) -> bool {
+        self.has_held.load(Ordering::Acquire)
     }
 }
 

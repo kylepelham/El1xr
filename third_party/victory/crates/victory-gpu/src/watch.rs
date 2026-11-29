@@ -54,6 +54,7 @@ pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
     })
 }
 
+mod fault_predict;
 mod guard4k;
 
 /// (feedcard, #88) `VICTORY_GUARD_4K_JOIN`, for the flush profile's line.
@@ -71,6 +72,10 @@ pub(crate) mod alias_skip;
 mod claim_narrow;
 /// (feedcard, #88) `VICTORY_FAULT_UNLOCKED=1`: a write fault opens its 4 KiB page beside a walk closing its block.
 mod fault_unlocked;
+/// (faultcut, #435) `VICTORY_FAULT_TRUST=1`: a fault on a page already open is let go without a `VirtualQuery`.
+mod fault_trust;
+/// (faultcut, #435) `VICTORY_DS_MARK=1`: writes beside the guards noted without opening them.
+mod ds_mark;
 mod hole_marks;
 mod holes;
 pub(crate) mod ask_split;
@@ -807,6 +812,10 @@ fn port6_count(what: usize, n: u64) {
 /// Renderer port #6's line of the frame lines, per frame.
 pub(crate) fn port_guard_line(frames: f64) {
     guard4k::line(frames);
+    fault_predict::line(frames);
+    if frames > 0.0 {
+        ds_mark::line(frames);
+    }
     if frames <= 0.0 {
         return;
     }
@@ -1968,6 +1977,10 @@ pub(crate) fn ask_ahead(ranges: impl IntoIterator<Item = (usize, usize)>) {
         ask_run(j, &pieces[i..k]);
         i = k;
     }
+    if crate::shadow::fast::on() {
+        crate::shadow::fast::merge_ahead(&mut j.ahead);
+        j.ordered = true;
+    }
 }
 
 /// Since the last frame line: the kernel askings that took a millisecond
@@ -2245,7 +2258,12 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     j.kept = !asked.is_empty();
     KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
     j.ahead = asked;
-    j.ordered = false;
+    if crate::shadow::fast::on() {
+        crate::shadow::fast::merge_ahead(&mut j.ahead);
+        j.ordered = true;
+    } else {
+        j.ordered = false;
+    }
 }
 
 /// (Neptune) `VICTORY_ASK_QUIET=<frames>` (0 or unset: off): memory nothing was found written
@@ -2409,7 +2427,11 @@ fn ask_once_quiet(ranges: &[(usize, usize)]) {
                 c[7]
             );
         }
-        if guard_hot() > 0 && frame % 512 == 0 {
+        // (racefix #57) Once a window: this block already runs every 512 frames, so `frame % 512`
+        // here almost never held and the line never printed (Part AF box 2). Under
+        // `VICTORY_GUARD_4K=1` a fault opens its 4 KiB page and the block stays in `protected`, so
+        // the checks never reach `stays_open`: expect 0 then.
+        if guard_hot() > 0 {
             tracing::info!(
                 "blocks of view memory left without their guard so far (VICTORY_GUARD_HOT={}): {}",
                 guard_hot(),
@@ -2507,6 +2529,10 @@ fn ask_once_quiet(ranges: &[(usize, usize)]) {
             state.told[4] += 1;
             j.ahead.push((first, last));
         }
+    }
+    if crate::shadow::fast::on() {
+        crate::shadow::fast::merge_ahead(&mut j.ahead);
+        j.ordered = true;
     }
     j.kept = !j.ahead.is_empty();
     KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
@@ -5109,7 +5135,7 @@ fn open_faulted_untimed(at: usize) -> (usize, bool) {
         && let Some(_shared) = claim_narrow::SharedClaim::wait(block, || BUSY.any(block, block + 1))
     {
         if !g.protected.contains(block) {
-            return (0, writable(at));
+            return (0, fault_trust::unguarded_writable(at));
         }
         if !g.aliased.contains(block)
             && let Some(answer) = guard4k::fault(&g, block, at)
@@ -5122,7 +5148,7 @@ fn open_faulted_untimed(at: usize) -> (usize, bool) {
     {
         let _claim = ClaimOne::wait(block);
         if !g.protected.contains(block) {
-            return (0, writable(at));
+            return (0, fault_trust::unguarded_writable(at));
         }
         if !g.aliased.contains(block) {
             // (feedcard) `VICTORY_GUARD_4K=1`: the 4 KiB page alone.
@@ -5132,7 +5158,7 @@ fn open_faulted_untimed(at: usize) -> (usize, bool) {
                 return answer;
             }
             if !g.protected.remove(block) {
-                return (0, writable(at));
+                return (0, fault_trust::unguarded_writable(at));
             }
             PROTECTED.clear(block);
             g.clean.remove(block);
@@ -5153,7 +5179,7 @@ fn open_faulted_untimed(at: usize) -> (usize, bool) {
     loop {
         let _claims = Claims::wait_for(&views);
         if !g.protected.contains(block) {
-            return (0, writable(at));
+            return (0, fault_trust::unguarded_writable(at));
         }
         let given = if g.aliased.contains(block) {
             let mut now: Vec<usize> = crate::inplace::pages_of(block * BLOCK)
@@ -5176,7 +5202,7 @@ fn open_faulted_untimed(at: usize) -> (usize, bool) {
             port6_count(P6_FAULTS, 1);
             return (opened, true);
         }
-        return (0, writable(at));
+        return (0, fault_trust::unguarded_writable(at));
     }
 }
 
@@ -5404,6 +5430,16 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
             return;
         }
     }
+    if mode & 1 != 0
+        && ds_mark::on()
+        && let Some(guarded) = ds_mark::mark(at, end)
+    {
+        if pages {
+            WRITTEN[2].fetch_add(guarded, Relaxed);
+        }
+        crate::descriptor::host::page_written(at, len);
+        return;
+    }
     {
         let g = guards_by(guard_split::Who::DsWrite);
         let guarded = g.protected.count_in(at / BLOCK, end.div_ceil(BLOCK)) as u64;
@@ -5629,12 +5665,43 @@ pub fn title_memory_reading() -> Reading {
 /// [`title_memory_reading`] for `[at, at + len)` only: changes of mapping
 /// elsewhere go on meanwhile.
 pub fn title_memory_reading_range(at: usize, len: usize) -> Reading {
-    Reading(
+    use std::sync::atomic::Ordering::Relaxed;
+    let asked = std::time::Instant::now();
+    let reading = Reading(
         shards(at, len)
             .into_iter()
-            .map(|s| MAPPING[s].read().unwrap_or_else(|e| e.into_inner()))
+            .map(|s| match MAPPING[s].try_read() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    READERS_WAITING[s].fetch_add(1, Relaxed);
+                    let guard = MAPPING[s].read().unwrap_or_else(|e| e.into_inner());
+                    READERS_WAITING[s].fetch_sub(1, Relaxed);
+                    guard
+                }
+            })
             .collect(),
-    )
+    );
+    READ_WAIT_US.fetch_max(asked.elapsed().as_micros() as u64, Relaxed);
+    reading
+}
+
+/// Reads in place waiting for each shard of [`MAPPING`] (`VICTORY_REMAP_LOCK_RUNS` yields to them
+/// between runs).
+static READERS_WAITING: [std::sync::atomic::AtomicU32; SHARDS] = [const { std::sync::atomic::AtomicU32::new(0) }; SHARDS];
+
+/// Whether a read in place waits for a shard of `[at, at + len)`.
+pub fn title_memory_readers_waiting(at: usize, len: usize) -> bool {
+    shards(at, len).into_iter().any(|s| READERS_WAITING[s].load(std::sync::atomic::Ordering::Relaxed) != 0)
+}
+
+/// The longest wait of a read in place for the remapping lock since the last asking, in
+/// microseconds (the remap calls split line; `VICTORY_REMAP_LOCK_RUNS` shortens it).
+static READ_WAIT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`READ_WAIT_US`], taken.
+pub fn title_memory_reading_longest_wait_us() -> u64 {
+    READ_WAIT_US.swap(0, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// [`title_memory_reading_range`] if it can be had at once: `None` while
@@ -5749,10 +5816,12 @@ fn install() {
     };
     unsafe extern "system" fn on_write(info: *mut EXCEPTION_POINTERS) -> i32 {
         let began = crate::title_waits::fault_start();
+        let path = crate::title_path::fault_start();
         // SAFETY: as for `on_write_untimed`.
         let answer = unsafe { on_write_untimed(info) };
         if answer == EXCEPTION_CONTINUE_EXECUTION {
             crate::title_waits::fault_end(began);
+            crate::title_path::fault_end(path);
         }
         answer
     }

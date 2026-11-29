@@ -177,7 +177,11 @@ fn wake_releaser() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         let made = std::thread::Builder::new().name("victory-submit".into()).spawn(|| {
-            crate::topology::pin_hot("victory-submit");
+            if crate::ccd_place::is_placed() {
+                crate::ccd_place::keep_submit_core("victory-submit");
+            } else {
+                crate::topology::pin_hot("victory-submit");
+            }
             RELEASER.with(|mine| mine.set(true));
             loop {
                 {
@@ -878,6 +882,8 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     }
     #[cfg(windows)]
     crate::timeline::title_submit();
+    #[cfg(windows)]
+    crate::title_path::submit();
     let _hitch = crate::hitch::span(crate::hitch::Phase::Submit);
     #[cfg(windows)]
     if let Some(host) = crate::host::host() {
@@ -1425,6 +1431,18 @@ extern "system" fn copy_page_mappings(
     if later.is_none() {
         // What was asked for behind earlier calls lands first.
         crate::alias_later::drain();
+        // With `VICTORY_LAND_BEFORE_REMAP=1`: and the flights sent ahead whose shaders may write
+        // the pages (`crate::host::land_before_remap`).
+        #[cfg(windows)]
+        for b in batches.into_iter().flatten() {
+            if b.ranges.is_null() {
+                continue;
+            }
+            // SAFETY: each batch holds `count` ranges.
+            let ranges = unsafe { std::slice::from_raw_parts(b.ranges, b.count as usize) };
+            let len: u64 = ranges.iter().map(|r| u64::from(r.count) * PAGE).sum();
+            crate::host::land_before_remap(b.destination, len);
+        }
     }
     let mut ops: Vec<crate::alias_later::AliasOp> = Vec::new();
     let mut op = |to: u64, from: u64, len: u64, constant: bool| match (later, map_const) {

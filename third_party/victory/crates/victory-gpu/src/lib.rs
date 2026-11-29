@@ -27,11 +27,17 @@ mod card_sync_upload;
 mod cold_skip;
 pub mod console;
 #[cfg(windows)]
+mod copykeep;
+#[cfg(windows)]
 mod commitline;
 #[cfg(windows)]
 mod commit_rest;
 #[cfg(windows)]
 mod idle_rings;
+#[cfg(windows)]
+mod vram_cap;
+#[cfg(windows)]
+mod targets_settle;
 #[cfg(windows)]
 mod heap_trim;
 #[cfg(windows)]
@@ -44,6 +50,8 @@ mod staging_hold;
 mod idle_evict;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
+pub(crate) mod gpu_audit;
+pub(crate) mod query_real;
 #[cfg(windows)]
 mod gpucost;
 mod gpucost_pass;
@@ -62,6 +70,7 @@ mod buffer_ahead;
 mod ambient;
 #[cfg(windows)]
 mod ambient_cover;
+mod ambient_day;
 #[cfg(windows)]
 mod ambient_miss;
 #[cfg(windows)]
@@ -93,6 +102,8 @@ mod bake_spread;
 mod bake_world_own;
 #[cfg(windows)]
 mod boot_cpu;
+#[cfg(windows)]
+mod bg_proc;
 #[cfg(windows)]
 mod bind_hash;
 #[cfg(windows)]
@@ -186,6 +197,8 @@ mod screenshot;
 #[cfg(windows)]
 mod snap;
 #[cfg(windows)]
+pub mod serve;
+#[cfg(windows)]
 mod scratch_spare;
 #[cfg(windows)]
 mod indirect;
@@ -247,6 +260,8 @@ mod table_null;
 #[cfg(windows)]
 mod readable_once;
 #[cfg(windows)]
+mod reap_idle;
+#[cfg(windows)]
 mod dlss;
 #[cfg(windows)]
 pub mod framegen;
@@ -260,6 +275,7 @@ pub mod upscale;
 pub mod upscale_live;
 pub mod camera;
 pub mod camera_diag;
+pub mod camera_raw;
 pub mod camera_tag;
 mod draw_dump;
 #[cfg(windows)]
@@ -284,6 +300,7 @@ mod zero_fill;
 mod shadow_idle;
 #[cfg(windows)]
 mod face_watch;
+mod exposure_reset_skip;
 #[cfg(windows)]
 mod exposure_watch;
 #[cfg(windows)]
@@ -347,6 +364,9 @@ mod timeline;
 pub mod title_threads;
 /// (critpath #88) `VICTORY_TITLE_WAITS=1`: the title's threads' time in our faults, and their die.
 mod title_waits;
+/// (racefix #57) `VICTORY_TITLE_PATH=1`: the title's critical path per frame, thread by thread.
+#[cfg(windows)]
+mod title_path;
 #[cfg(windows)]
 mod merge_runs;
 #[cfg(windows)]
@@ -370,6 +390,8 @@ mod texture;
 #[cfg(windows)]
 pub mod titlemem;
 #[cfg(windows)]
+mod ccd_place;
+#[cfg(windows)]
 pub mod topology;
 #[cfg(windows)]
 pub mod priority;
@@ -387,6 +409,26 @@ mod default_back;
 mod machine_load;
 
 #[cfg(windows)]
+pub fn place_process() {
+    ccd_place::place_process();
+}
+
+#[cfg(windows)]
+pub fn ccd_place_active() -> bool {
+    ccd_place::is_placed()
+}
+
+#[cfg(windows)]
+pub fn keep_off_the_frames_cores(what: &str) {
+    ccd_place::keep_off_the_frames_cores(what);
+}
+
+#[cfg(windows)]
+pub fn off_the_frames_cores() -> usize {
+    ccd_place::off_the_frames_cores()
+}
+
+#[cfg(windows)]
 pub use defrag::log_defrag_counters;
 #[cfg(windows)]
 pub use host::on_failure;
@@ -399,7 +441,7 @@ pub use shadow::LazyAccessHold;
 #[cfg(windows)]
 pub use watch::remap_split::line as remap_split_line;
 pub use watch::{
-    Remapping, notify_view_writes, title_memory_reading, title_memory_reading_range, title_memory_remapped,
+    Remapping, notify_view_writes, title_memory_reading, title_memory_reading_longest_wait_us, title_memory_reading_range, title_memory_readers_waiting, title_memory_remapped,
     title_pages_committed,
     title_memory_remapping, title_memory_remapping_range, title_memory_remapping_try, title_memory_written, writing as kernel_will_write,
     writing_hold as kernel_will_write_hold, written_through_view,

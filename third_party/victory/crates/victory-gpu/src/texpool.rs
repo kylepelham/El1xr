@@ -37,6 +37,7 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 mod buffers;
 mod fence_rest;
 mod maker;
+mod pool_classes;
 mod pool_trim;
 mod reuse;
 pub(crate) use pool_trim::{Frag, Trimmed};
@@ -188,11 +189,12 @@ impl Resting {
 }
 
 /// The free ranges of a block: start and length, never two that touch.
-struct Ranges(BTreeMap<u64, u64>);
+/// Free ranges by start, and (El1xr) their bytes in all.
+struct Ranges(BTreeMap<u64, u64>, u64);
 
 impl Ranges {
     fn new(size: u64) -> Ranges {
-        Ranges(BTreeMap::from([(0, size)]))
+        Ranges(BTreeMap::from([(0, size)]), size)
     }
 
     /// The lowest place for `len` bytes at a multiple of `align`, from
@@ -209,10 +211,12 @@ impl Ranges {
         if at + len < start + size {
             self.0.insert(at + len, start + size - at - len);
         }
+        self.1 -= len;
         Some(at)
     }
 
     fn give(&mut self, mut start: u64, mut len: u64) {
+        self.1 += len;
         if let Some((&before, &size)) = self.0.range(..start).next_back()
             && before + size == start
         {
@@ -251,6 +255,9 @@ struct Block<B> {
     empty_since: u64,
     drain: u64,
     pinned_until: u64,
+    /// (El1xr) `VICTORY_HEAP_POOL_CLASSES`: the size class of the pieces cut from it since it
+    /// was last empty (`pool_classes`; 0: none).
+    class: u8,
 }
 
 struct Pool<B> {
@@ -280,6 +287,12 @@ struct Pool<B> {
     reuse: bool,
     dirty: Vec<Piece>,
     clearing: VecDeque<(u64, Piece)>,
+    /// (entryhitch, `VICTORY_BUFFER_BLOCK_THREAD`) Rings the thread that makes this pool's
+    /// blocks ahead; with it a taker never makes a block ahead itself.
+    aside: Option<fn()>,
+    /// (El1xr) `VICTORY_HEAP_POOL_CLASSES`: pieces of a size class are cut from blocks of that
+    /// class only, the fullest first (`pool_classes`).
+    classed: bool,
 }
 
 impl<B: Clone> Pool<B> {
@@ -296,6 +309,8 @@ impl<B: Clone> Pool<B> {
             reuse: false,
             dirty: Vec::new(),
             clearing: VecDeque::new(),
+            aside: None,
+            classed: false,
         }
     }
 
@@ -328,6 +343,8 @@ impl<B: Clone> Pool<B> {
             reuse: false,
             dirty: Vec::new(),
             clearing: VecDeque::new(),
+            aside: None,
+            classed: false,
         }
     }
 
@@ -423,7 +440,14 @@ impl<B: Clone> Pool<B> {
         freed.extend(self.reclaim_at(now, started, finished, self.spares()));
         let mut found = None;
         let fresh = self.only_unused();
+        let class = if self.classed { pool_classes::class_of(len) } else { 0 };
+        if class != 0 {
+            found = self.cut_classed(len, align, ripe, class);
+        }
         for (i, block) in self.blocks.iter_mut().enumerate() {
+            if class != 0 {
+                break;
+            }
             if let Some(block) = block
                 && block.drain == 0
                 && ripe.is(block)
@@ -438,7 +462,11 @@ impl<B: Clone> Pool<B> {
                 self.blocks.iter().enumerate().filter_map(|(i, b)| Some((b.as_ref()?.made, i))).collect();
             unripe.sort_unstable();
             found = unripe.into_iter().find_map(|(_, i)| {
-                let least = self.least(self.blocks[i].as_ref().filter(|b| b.drain == 0)?);
+                let least = self.least(
+                    self.blocks[i]
+                        .as_ref()
+                        .filter(|b| b.drain == 0 && pool_classes::fits(b, class))?,
+                );
                 Some((i, self.blocks[i].as_mut()?.free.take(len, align, least)?))
             });
         }
@@ -453,6 +481,7 @@ impl<B: Clone> Pool<B> {
         let again = start < block.used_to;
         block.used_to = block.used_to.max(start + len);
         block.empty_since = 0;
+        block.class = class;
         Some((Piece { block: i, start, len }, block.memory.clone(), again))
     }
 
@@ -513,6 +542,7 @@ impl<B: Clone> Pool<B> {
             empty_since: 0,
             drain: 0,
             pinned_until: 0,
+            class: 0,
         });
         self.alive.fetch_add(1, Ordering::Relaxed);
         i
@@ -842,11 +872,18 @@ fn take_from<B: Clone + 'static>(
         time(which, T_WAIT_US, us(waited));
         if let Some(taken) = p.cut(len, align, at, ripe, &mut freed) {
             let ahead = p.wants_ahead(ripe) && !p.making && !p.held_back(at);
-            p.making |= ahead;
+            let aside = p.aside;
+            // With a thread of its own the pool's blocks ahead are its (it sets `making`).
+            p.making |= ahead && aside.is_none();
             drop(p);
             let_go(which, std::mem::take(&mut freed));
             if ahead {
-                make_into(pool, which, ripe.started, &make);
+                match aside {
+                    Some(ring) => ring(),
+                    None => {
+                        make_into(pool, which, ripe.started, &make);
+                    }
+                }
             }
             break Some(taken);
         }
@@ -948,6 +985,11 @@ pub(crate) fn heap_pool_trim(idle_ms: u64, reserve: [usize; 5], drain: bool) -> 
     let b = buffers::heap_pool_trim(at, finished, idle_ms, [reserve[2], reserve[3], reserve[4]], drain);
     done[2..].copy_from_slice(&b);
     done
+}
+
+/// (El1xr) The texture pool's piece census line (`pool_classes`), with `commit rest:`.
+pub(crate) fn log_pieces() {
+    pool_classes::log();
 }
 
 /// (El1xr) How full every pool's blocks are, as [`blocks_alive`] names them.
@@ -1132,6 +1174,7 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
 /// A texture's piece back in its pool.
 fn give_texture(piece: Piece) {
     HELD.fetch_sub(piece.len, Ordering::Relaxed);
+    pool_classes::note_give(piece, now());
     lock(&TEXTURES).give(piece, now());
 }
 
@@ -1167,6 +1210,25 @@ fn attach(texture: &ID3D12Resource, key: &GUID, piece: Piece, give: fn(Piece)) {
             // under a texture that may be alive.
             std::mem::forget(object);
         }
+    }
+}
+
+/// (El1xr) Calls `crate::inplace_free::heap_gone(tag)` when the last reference to `heap` goes
+/// (the runtime releases its private data as it destroys the heap, after every resource placed
+/// in it). False when the heap would not take it.
+pub(crate) fn when_heap_gone(heap: &ID3D12Heap, tag: u64) -> bool {
+    const KEY: GUID = GUID::from_u128(0x3b8e_61d2_7c4f_4a0e_9d15_c2a7_f04e_b913);
+    let made = Box::into_raw(Box::new(Reclaim {
+        methods: &RECLAIM.0,
+        references: AtomicU32::new(1),
+        piece: Piece { block: 0, start: tag, len: 0 },
+        give: |piece| crate::inplace_free::heap_gone(piece.start),
+    }));
+    // SAFETY: a COM object of ours with one reference, which `object` drops at the end; the
+    // heap takes its own.
+    unsafe {
+        let object = IUnknown::from_raw(made.cast());
+        heap.SetPrivateDataInterface(&KEY, &object).is_ok()
     }
 }
 
@@ -1335,6 +1397,7 @@ pub(crate) unsafe fn texture(
     let started = std::time::Instant::now();
     let at = now();
     refresh_spares(at);
+    pool_classes::configure();
     // Small textures lie at multiples of 4 KiB where the host allows it
     // (the largest level 64 KiB at most), 64 KiB each otherwise.
     // SAFETY: the caller's description.
@@ -1376,6 +1439,7 @@ pub(crate) unsafe fn texture(
     match (result, made) {
         (Ok(()), Some(made)) => {
             HELD.fetch_add(piece.len, Ordering::Relaxed);
+            pool_classes::note_cut(piece, info.Alignment.max(1), at);
             give_back_with(&made, piece, give_texture);
             let us = started.elapsed().as_micros() as u64;
             let n = STATS[0].fetch_add(1, Ordering::Relaxed) + 1;

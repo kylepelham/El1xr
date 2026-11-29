@@ -81,6 +81,9 @@ pub extern "system" fn CreateWindowExW(
         )
     };
     hook(hwnd);
+    if parent.is_null() {
+        super::window_mode::created(hwnd);
+    }
     hwnd
 }
 
@@ -107,6 +110,9 @@ pub extern "system" fn CreateWindowExA(
         )
     };
     hook(hwnd);
+    if parent.is_null() {
+        super::window_mode::created(hwnd);
+    }
     hwnd
 }
 
@@ -211,6 +217,9 @@ extern "system" fn window_proc(
     // menu. The mouse still opens it from the title bar.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
         return 0;
+    }
+    if let Some(result) = super::window_mode::message(hwnd, message, wparam, lparam) {
+        return result;
     }
     if victory_gpu::menu::blocked()
         && let Some(result) = menu_has_input(hwnd, message, wparam, lparam)

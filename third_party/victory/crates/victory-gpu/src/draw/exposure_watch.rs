@@ -11,7 +11,7 @@ impl State {
     pub(super) fn exposure_watch(&self, list: &HostList, p: &HostPipeline, compute: bool) {
         use crate::exposure_watch::{
             OFFSETS, base_dwords, first_this_frame, registers, slot, texel, user_data_words,
-            watched,
+            vectors, watched,
         };
         let named: Vec<String> = p
             .stages
@@ -98,13 +98,29 @@ impl State {
                             )
                             .unwrap_or_default();
                             let (xs, zero) = registers(&w);
-                            format!("cbv {a:#x}+{size:#x} r54-56,r63-66.x={xs:x?} all_zero={zero}")
+                            let all = vectors(&w);
+                            format!(
+                                "cbv {a:#x}+{size:#x} r54-56,r63-66.x={xs:x?} all_zero={zero} regs=[{all}]"
+                            )
                         }
                         Some(View::Shader(r, _)) => {
-                            format!(
+                            let r = r as This;
+                            let mut text = format!(
                                 "srv {}",
-                                crate::resource::find_facts::object_text(r as This)
-                            )
+                                crate::resource::find_facts::object_text(r)
+                            );
+                            // (#337) A small texture's first texel as title memory
+                            // holds it (the luminance at +32, the previous exposure
+                            // at +64; GPU writes reach it with the copy-back).
+                            if let Some((start, size)) = crate::resource::find_facts::object_span(r)
+                                && size <= 64 * 1024
+                                && let Some(v) = crate::heap_find::entry::read_words(start, 16)
+                                    .as_deref()
+                                    .and_then(texel)
+                            {
+                                text.push_str(&format!(" texel={v:?}"));
+                            }
+                            text
                         }
                         Some(_) => "other view".into(),
                         None => "no view".into(),

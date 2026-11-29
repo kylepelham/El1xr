@@ -40,8 +40,14 @@ pub(super) const P_TAB: usize = 8;
 pub(super) const P_LABEL: usize = 9;
 pub(super) const P_BODY: usize = 10;
 pub(super) const P_VALUE: usize = 11;
+/// The compact list's slots (`super::compact_draw`).
+pub(super) const C_TITLE: usize = 12;
+pub(super) const C_TAB: usize = 13;
+pub(super) const C_LABEL: usize = 14;
+pub(super) const C_VALUE: usize = 15;
+pub(super) const C_SMALL: usize = 16;
 /// Face, size at 1080 lines, weight.
-pub(super) const FONTS: [(&str, f32, i32); 12] = [
+pub(super) const FONTS: [(&str, f32, i32); 17] = [
     ("Segoe UI", 26.0, 600),
     ("Segoe UI", 15.5, 600),
     ("Segoe UI", 16.5, 600),
@@ -54,6 +60,11 @@ pub(super) const FONTS: [(&str, f32, i32); 12] = [
     ("Segoe UI", 26.0, 600),
     ("Segoe UI", 22.0, 400),
     ("Segoe UI", 25.0, 600),
+    ("Segoe UI", 28.0, 600),
+    ("Segoe UI", 20.0, 600),
+    ("Segoe UI", 21.0, 400),
+    ("Segoe UI", 21.0, 600),
+    ("Segoe UI", 17.0, 400),
 ];
 
 /// Signed distance from (x, y) to a `w` x `h` rectangle with corner radius `r` at the origin.
@@ -407,8 +418,11 @@ impl Painter {
         if !menu.open {
             return None;
         }
-        if menu.player_view() {
-            return Some(self.paint_player(l, menu, model, hover));
+        if menu.compact_view() {
+            return Some(self.paint_compact(l, menu, model));
+        }
+        if model.plain() {
+            return Some(self.paint_trainer(l, menu, model, hover));
         }
         let mut bm = Bitmap {
             w: self.base.w,
@@ -946,118 +960,98 @@ mod tests {
         cut
     }
 
-    /// The player view at `w` x `h`: every tab in one screen with no scrolling, and every label,
-    /// sentence, value, readout, tab title, the restart line and the hints within their room.
-    fn player_cut(w: i32, h: i32) -> Vec<String> {
-        use super::super::player::{self, Item};
-        use super::super::player_draw::{ARROW_ROOM, INSET, hints_width, text_room, value_room};
+    /// The compact views (the F9 player menu, the F8 trainer) at `w` x `h`: every label, value
+    /// (between its arrows), restart marker, help line, tab title, the hints with a toast, and the
+    /// header within their room, for every row either can show.
+    fn compact_cut(w: i32, h: i32) -> Vec<String> {
+        use super::super::compact::{Control, Line, RESTART, size};
+        use super::super::player;
+        use super::super::trainer_quick::{self, ENTRIES};
         let mut cut = Vec::new();
         let mut menu = Menu { open: true, player: true, ..Menu::default() };
-        let get_of = |upscale: &'static str| move |n: &str| (n == "VICTORY_UPSCALE").then(|| upscale.to_string());
-        let mut text: Option<Text> = None;
+        let tabs = player::tabs();
+        let l = super::super::compact::layout(w, h, &mut menu, &tabs, tabs.last().copied(), 6);
+        let t = Text::new(l.s).expect("fonts");
         let natives = [Some((1920, 1080)), Some((2560, 1440)), Some((3840, 2160)), None];
-        for tab in 0..player::TITLES.len() as u8 {
-            for upscale in ["off", "stretch", "dlss"] {
-                let get = get_of(upscale);
-                let rows = player::rows(tab, &get);
-                let l = super::super::layout::player_layout(w, h, &mut menu, &rows, true);
-                let t = text.get_or_insert_with(|| Text::new(l.s).expect("fonts"));
-                let size = |font: usize| (FONTS[font].1 * l.s).round() as i32;
-                if size(P_BODY) < (22.0 * h as f32 / 1080.0).floor() as i32 {
-                    cut.push(format!("{w}x{h} player body text {} px", size(P_BODY)));
-                }
-                if l.window.w > w || l.window.h > h {
-                    cut.push(format!("{w}x{h} player window {}x{}", l.window.w, l.window.h));
-                }
-                if let Some(&(_, last)) = l.rows.last()
-                    && last.bottom() > l.list.bottom()
-                {
-                    cut.push(format!("{w}x{h} player tab {tab} ({upscale}) scrolls by {}px", last.bottom() - l.list.bottom()));
-                }
-                for &(i, r) in &l.rows {
-                    let item = rows[i];
-                    let room = text_room(&l, r, item);
-                    let texts: Vec<String> = if item == Item::Readout {
-                        let mut v = Vec::new();
-                        for native in natives {
-                            for &res in std::iter::once(&"").chain(victory_core::render_plan::RESOLUTIONS) {
-                                for &q in std::iter::once(&"").chain(victory_core::render_plan::QUALITIES) {
-                                    for nd in ["0", "1"] {
-                                        let get = |n: &str| match n {
-                                            "VICTORY_UPSCALE" => Some(upscale.to_string()),
-                                            "VICTORY_RESOLUTION" => Some(res.to_string()),
-                                            "VICTORY_UPSCALE_QUALITY" => Some(q.to_string()),
-                                            "VICTORY_NATIVE_DEFAULT" => Some(nd.to_string()),
-                                            _ => None,
-                                        };
-                                        v.push(player::readout(&get, native, None));
-                                        for started in natives.into_iter().flatten() {
-                                            v.push(player::readout(&get, native, Some(started)));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        v
-                    } else {
-                        std::iter::once(item.label()).chain(item.sentences()).map(str::to_string).collect()
-                    };
-                    for (k, s) in texts.iter().enumerate() {
-                        let font = if item != Item::Readout && k == 0 { P_LABEL } else { P_BODY };
-                        let px = t.measure(font, s).0;
-                        if px > room {
-                            cut.push(format!("{w}x{h} player {item:?} +{}px: {s}", px - room));
-                        }
-                    }
-                    if r.h < t.measure(P_LABEL, "Ag").1 + t.measure(P_BODY, "Ag").1 + l.px(8.0) && item != Item::Readout {
-                        cut.push(format!("{w}x{h} player {item:?} row too short"));
-                    }
-                    let vroom = value_room(&l, r);
+        let row = l.rows[0].1;
+        let v = l.value(row);
+        let label_room = |restart: bool| {
+            let marker = if restart { t.measure(C_SMALL, RESTART).0 + l.px(14.0) } else { 0 };
+            v.x - marker - l.px(16.0) - (row.x + l.px(size::INSET))
+        };
+        let value_room = v.w - 2 * l.px(size::ARROW_ROOM);
+        let mut lines: Vec<Line> = Vec::new();
+        let get_of = |upscale: &'static str| move |n: &str| (n == "VICTORY_UPSCALE").then(|| upscale.to_string());
+        for upscale in ["off", "stretch", "dlss"] {
+            let get = get_of(upscale);
+            for tab in 0..player::TITLES.len() as u8 {
+                for item in player::rows(tab, &get) {
                     for native in natives {
-                        for v in player::all_values(item, native) {
-                            let px = t.measure(P_VALUE, &v).0;
-                            if px > vroom {
-                                cut.push(format!("{w}x{h} player {item:?} value +{}px: {v}", px - vroom));
-                            }
+                        for value in player::all_values(item, native) {
+                            lines.push(Line { label: item.label().into(), value, control: Control::Step, left: true, right: true, restart: true });
                         }
                     }
-                    if t.measure(P_VALUE, "\u{203a}").0 > l.px(ARROW_ROOM) {
-                        cut.push(format!("{w}x{h} player arrows wider than their room"));
+                    if let Some(help) = item.help() {
+                        let room = l.about.w - 2 * l.px(size::INSET);
+                        if t.measure(C_SMALL, help).0 > room {
+                            cut.push(format!("{w}x{h} help +{}px: {help}", t.measure(C_SMALL, help).0 - room));
+                        }
                     }
-                }
-                for pair in l.tabs.windows(2) {
-                    if pair[0].1.right() > pair[1].1.x {
-                        cut.push(format!("{w}x{h} player tabs {} and {} overlap", pair[0].0.title(), pair[1].0.title()));
-                    }
-                }
-                for &(tab, r) in &l.tabs {
-                    if t.measure(P_TAB, tab.title()).0 > r.w - l.px(8.0) {
-                        cut.push(format!("{w}x{h} player tab {}", tab.title()));
-                    }
-                }
-                let all: Vec<&str> = [Item::Resolution, Item::Upscaling, Item::Quality, Item::Sharpness, Item::RayTracing, Item::FrameGen, Item::Overlay, Item::ReportKey]
-                    .iter()
-                    .flat_map(|i| i.names().iter().copied())
-                    .chain(["VICTORY_CACHE_DIR"])
-                    .collect();
-                let line = player::restart_line(&all).unwrap();
-                let b = l.banner.expect("restart line laid out");
-                let px = t.measure(P_BODY, &line).0;
-                if px > b.w - 2 * l.px(INSET) {
-                    cut.push(format!("{w}x{h} player restart line +{}px: {line}", px - (b.w - 2 * l.px(INSET))));
-                }
-                for device in [super::super::input::Device::Keys, super::super::input::Device::Pad] {
-                    let pairs = player::hints(device, "F9");
-                    let room = l.footer.w - 2 * (l.list.x - l.panel.x) - 2 * l.px(INSET);
-                    if hints_width(t, &l, &pairs) > room {
-                        cut.push(format!("{w}x{h} player hints {device:?} +{}px", hints_width(t, &l, &pairs) - room));
-                    }
-                }
-                let header = t.measure(P_TITLE, "El1xr").0 + l.px(16.0) + t.measure(P_TAB, "Settings").0;
-                if l.panel.x + (l.list.x - l.panel.x) + header > l.close.x {
-                    cut.push(format!("{w}x{h} player header"));
                 }
             }
+        }
+        let fake = trainer_quick::tests::Fake::new(true);
+        for e in ENTRIES {
+            lines.push(trainer_quick::line(&fake, e));
+            if let Some(help) = e.help {
+                let room = l.about.w - 2 * l.px(size::INSET);
+                if t.measure(C_SMALL, help).0 > room {
+                    cut.push(format!("{w}x{h} help +{}px: {help}", t.measure(C_SMALL, help).0 - room));
+                }
+            }
+        }
+        for line in &lines {
+            let lw = t.measure(C_LABEL, &line.label).0;
+            if lw > label_room(line.restart) {
+                cut.push(format!("{w}x{h} label +{}px: {}", lw - label_room(line.restart), line.label));
+            }
+            let vw = t.measure(C_VALUE, &line.value).0;
+            let room = if line.control == Control::Step { value_room } else { v.w - l.px(size::INSET) };
+            if vw > room {
+                cut.push(format!("{w}x{h} value +{}px: {}", vw - room, line.value));
+            }
+        }
+        // The longest render help: a saved 4K choice at DLSS Ultra performance with a different start.
+        let help = "Now 3840 x 2160 upscaled to 3840 x 2160. After restart: 1280 x 720 upscaled to 3840 x 2160.";
+        let room = l.about.w - 2 * l.px(size::INSET);
+        if t.measure(C_SMALL, help).0 > room {
+            cut.push(format!("{w}x{h} render help +{}px", t.measure(C_SMALL, help).0 - room));
+        }
+        for (k, titles) in [player::TITLES.to_vec(), trainer_quick::TITLES.to_vec()].iter().enumerate() {
+            let tabs: Vec<_> = (0..titles.len() as u8).map(|i| if k == 0 { super::super::state::Tab::Player(i) } else { super::super::state::Tab::Trainer(i) }).collect();
+            let l = super::super::compact::layout(w, h, &mut menu, &tabs, tabs.last().copied(), 6);
+            for pair in l.tabs.windows(2) {
+                if pair[0].1.right() > pair[1].1.x {
+                    cut.push(format!("{w}x{h} tabs {} and {} overlap", pair[0].0.title(), pair[1].0.title()));
+                }
+            }
+            for &(tab, r) in &l.tabs {
+                if t.measure(C_TAB, tab.title()).0 > r.w - l.px(8.0) {
+                    cut.push(format!("{w}x{h} tab {}", tab.title()));
+                }
+            }
+        }
+        for device in [super::super::input::Device::Keys, super::super::input::Device::Pad] {
+            let pairs = player::hints(device, "F9");
+            let width: i32 = pairs.iter().map(|(c, w)| t.measure(C_SMALL, c).0 + l.px(6.0) + t.measure(C_SMALL, w).0 + l.px(22.0)).sum();
+            let toast = t.measure(C_LABEL, "Wanted level cleared").0 + l.px(24.0);
+            if width + toast > l.list.w - l.px(size::INSET) {
+                cut.push(format!("{w}x{h} hints {device:?} with a toast +{}px", width + toast - (l.list.w - l.px(size::INSET))));
+            }
+        }
+        let header = t.measure(C_TITLE, "El1xr").0 + l.px(14.0) + t.measure(C_TAB, "Settings").0;
+        if l.list.x + header > l.close.x {
+            cut.push(format!("{w}x{h} header"));
         }
         cut
     }
@@ -1065,9 +1059,9 @@ mod tests {
     #[test]
     fn nothing_is_cut_at_1080_or_1440() {
         let _lock = registry_lock();
-        let player: Vec<String> =
-            [(1920, 1080), (2560, 1440), (3840, 2160)].iter().flat_map(|&(w, h)| player_cut(w, h)).collect();
-        assert!(player.is_empty(), "{} cut in the player view:\n{}", player.len(), player.join("\n"));
+        let compact: Vec<String> =
+            [(1920, 1080), (2560, 1440), (3840, 2160)].iter().flat_map(|&(w, h)| compact_cut(w, h)).collect();
+        assert!(compact.is_empty(), "{} cut in the player views:\n{}", compact.len(), compact.join("\n"));
         let cut: Vec<String> = [(1920, 1080), (2560, 1440)].iter().flat_map(|&(w, h)| cut(w, h)).collect();
         assert!(
             cut.is_empty(),
@@ -1076,6 +1070,123 @@ mod tests {
             cut.len(),
             cut.join("\n")
         );
+    }
+
+    /// The plain trainer (`VICTORY_MOD_MENU_PLAYER=1`) at `w` x `h`: body text of the player
+    /// view, every label (with its untested word), sentence, value (at most two lines in its
+    /// column), tab, the Set up line and the hints within their room.
+    fn trainer_plain_cut(model: &dyn MenuModel, w: i32, h: i32) -> Vec<String> {
+        use super::super::layout::trainer_size;
+        use super::super::trainer_draw::{INSET, UNTESTED, hints, text_room, value_lines, value_of};
+        use super::super::trainer_view::{SET_UP, SET_UP_LINE, plain_value};
+        let mut cut = Vec::new();
+        let mut menu = Menu { open: true, plain: true, ..Menu::default() };
+        let all_tabs = tabs(model, false);
+        let mut text: Option<Text> = None;
+        for &tab in &all_tabs {
+            menu.tab = tab;
+            let n = rows(model, tab, false).len();
+            let l = super::super::layout::trainer_layout(w, h, &mut menu, &all_tabs, n, tab == super::super::state::Tab::Group(SET_UP));
+            let t = text.get_or_insert_with(|| Text::new(l.s).expect("fonts"));
+            if (FONTS[P_BODY].1 * l.s).round() < (22.0 * h as f32 / 1080.0).floor() {
+                cut.push(format!("{w}x{h} trainer body text"));
+            }
+            if l.window.w > w || l.window.h > h {
+                cut.push(format!("{w}x{h} trainer window {}x{}", l.window.w, l.window.h));
+            }
+            if let Some(&(_, last)) = l.tabs.last()
+                && last.right() > l.panel.right() - (l.list.x - l.panel.x)
+            {
+                cut.push(format!("{w}x{h} trainer tabs run past the panel by {}px", last.right() - l.panel.right()));
+            }
+            let Some(&(_, r)) = l.rows.first() else {
+                cut.push(format!("{w}x{h} trainer {} has no rows", tab.title()));
+                continue;
+            };
+            let room = text_room(&l, r);
+            for row in rows(model, tab, false) {
+                let Row::Setting(i) = row else { continue };
+                let info = model.infos()[i];
+                let lw = t.measure(P_LABEL, info.label).0
+                    + if model.untested(info.name) { l.px(12.0) + t.measure(P_BODY, UNTESTED).0 } else { 0 };
+                if lw > room {
+                    cut.push(format!("{w}x{h} trainer {} label +{}px", info.name, lw - room));
+                }
+                if t.measure(P_BODY, info.help).0 > room {
+                    cut.push(format!("{w}x{h} trainer {} sentence +{}px: {}", info.name, t.measure(P_BODY, info.help).0 - room, info.help));
+                }
+                let mut values = vec![value_of(model, info.name, info.kind)];
+                if let Kind::Choice(choices) = info.kind {
+                    values.extend(choices.iter().map(|c| plain_value(info.name, &shown(info.name, info.kind, c))));
+                }
+                for v in values {
+                    let lines = value_lines(t, &l, &v);
+                    let col = l.px(l.value_size.0);
+                    if lines.len() > 2 || lines.iter().any(|x| t.measure(P_VALUE, x).0 > col) {
+                        cut.push(format!("{w}x{h} trainer {} value: {v}", info.name));
+                    }
+                }
+            }
+            if tab == super::super::state::Tab::Group(SET_UP) {
+                let lines = t.wrap(P_BODY, SET_UP_LINE, l.list.w - 2 * l.px(INSET));
+                let tall = lines.len() as i32 * (t.measure(P_BODY, "Ag").1 + l.px(2.0)) + l.px(22.0);
+                if tall > l.px(trainer_size::INTRO_H) + l.px(18.0) {
+                    cut.push(format!("{w}x{h} trainer Set up line: {} lines", lines.len()));
+                }
+            }
+            for device in [super::super::input::Device::Keys, super::super::input::Device::Pad] {
+                menu.hints.device = device;
+                let pairs = hints(&menu);
+                let width: i32 = pairs.iter().map(|(c, wd)| t.measure(P_BODY, c).0 + l.px(8.0) + t.measure(P_BODY, wd).0).sum::<i32>()
+                    + l.px(28.0) * (pairs.len() as i32 - 1);
+                let room = l.footer.w - 2 * (l.list.x - l.panel.x) - 2 * l.px(INSET);
+                if width > room {
+                    cut.push(format!("{w}x{h} trainer hints {device:?} +{}px", width - room));
+                }
+            }
+        }
+        // Values the trainer prints at run time, as shown.
+        let l = super::super::layout::trainer_layout(w, h, &mut menu, &all_tabs, 1, false);
+        let t = text.as_ref().unwrap();
+        for (name, raw) in [
+            ("MOD_VEHICLE_MODEL", "0x1a2b3c4d (128/1340)"),
+            ("MOD_VEHICLE_MODEL", "1340 models: press to pick (else the found one)"),
+            ("MOD_VEHICLE_SPAWN", "vehicle spawned 0x1a2b3c4d 00000000000000010000000000000002 at 1.0 2.0 3.0 (0.4 m from the spot)"),
+            ("MOD_VEHICLE_SPAWN", "vehicle spawn failed: no entity read back after 120 ticks"),
+            ("MOD_WORKING", "17 of 38 confirmed in game; the rest say (unverified)"),
+            ("MOD_PLAYER_COORDS", "-1234.5 -2345.6 123.4"),
+            ("MOD_TP_SAVE_1", "-1234.5 -2345.6 123.4"),
+            ("MOD_FIND_ALL", "invincible (6/6)"),
+            ("MOD_FIND_STATS", "ped 12/40 0x00000000deadbeef; player 3/12 waiting for the getter to read back"),
+            ("MOD_TP_LAST", "tp goto 2: -1234.5 -2345.6 123.4 (0.3 m from the spot) through 0x00000000deadbeef"),
+        ] {
+            let v = plain_value(name, raw);
+            let lines = value_lines(t, &l, &v);
+            if lines.len() > 2 || v.contains("0x") {
+                cut.push(format!("{w}x{h} trainer {name} value: {v}"));
+            }
+        }
+        cut
+    }
+
+    #[test]
+    fn nothing_in_the_plain_trainer_is_cut_at_1080_1440_or_4k() {
+        use crate::modmenu::model::{OPTIONS, Trainer};
+        let _lock = registry_lock();
+        struct Off;
+        impl Drop for Off {
+            fn drop(&mut self) {
+                let _ = victory_core::settings::set("VICTORY_MOD_MENU_PLAYER", "");
+            }
+        }
+        let _off = Off;
+        victory_core::settings::set("VICTORY_MOD_MENU_PLAYER", "1").unwrap();
+        let model = super::super::trainer_view::Plain::new(Box::new(Trainer::new(OPTIONS, Box::leak(Box::default()))));
+        let cut: Vec<String> = [(1920, 1080), (2560, 1440), (3840, 2160)]
+            .iter()
+            .flat_map(|&(w, h)| trainer_plain_cut(&model, w, h))
+            .collect();
+        assert!(cut.is_empty(), "{} cut in the plain trainer:\n{}", cut.len(), cut.join("\n"));
     }
 
     #[test]

@@ -533,7 +533,11 @@ fn scheduler() -> Option<&'static Scheduler> {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
                     .spawn(|| {
-                        victory_gpu::topology::pin_background("dstorage");
+                        if victory_gpu::ccd_place_active() {
+                            victory_gpu::keep_off_the_frames_cores("dstorage");
+                        } else {
+                            victory_gpu::topology::pin_background("dstorage");
+                        }
                         victory_gpu::priority::dstorage_worker();
                         work(scheduler);
                     })
@@ -1254,10 +1258,15 @@ fn bcpack_tables() -> Result<&'static Tables, HRESULT> {
     }
 }
 
-/// The tables VIctory ships with.
+/// The tables VIctory ships with; `VICTORY_BCPACK_BC7_FIX=1` reads their
+/// BC7 dictionary with all 32 index slots in order.
 #[cfg(not(test))]
 fn load_bcpack_tables() -> Result<Tables, String> {
-    Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
+    let fix = bcpack::bc7_fix_from_env();
+    if fix {
+        tracing::info!("dstorage: BCPack BC7 dictionary read with all 32 index slots (VICTORY_BCPACK_BC7_FIX=1)");
+    }
+    Tables::builtin_with(fix).map_err(|e| format!("the built-in BCPack tables: {e}"))
 }
 
 /// Tests decode streams made against tables of their own, from this folder.
@@ -1273,7 +1282,7 @@ fn use_bcpack_tables(dir: std::path::PathBuf) {
 fn load_bcpack_tables() -> Result<Tables, String> {
     let dir = BCPACK_DIR.get().ok_or("no folder set for the test tables")?;
     let bytes = std::fs::read(dir.join("tables.bin")).map_err(|e| e.to_string())?;
-    Tables::parse(&bytes).map_err(|e| e.to_string())
+    Tables::parse_with(&bytes, bcpack::bc7_fix_from_env()).map_err(|e| e.to_string())
 }
 
 /// A compressed request's source: borrowed from memory, or read from the

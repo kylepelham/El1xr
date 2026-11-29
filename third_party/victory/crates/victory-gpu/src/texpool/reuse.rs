@@ -340,6 +340,7 @@ mod tests {
             empty_since: 0,
             drain: 0,
             pinned_until: 0,
+            class: 0,
         }));
         assert_eq!(pool.take_dirty(2 * K64).len(), 2);
         assert_eq!(pool.take_dirty(K64 / 2).len(), 1);

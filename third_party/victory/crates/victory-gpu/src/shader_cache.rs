@@ -14,7 +14,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use victory_pipeline::{Cache, Converter};
-use victory_shader::emit::{HostShader, StaticSampler, UserData};
+use victory_shader::emit::{HostShader, PixelMask, StaticSampler, UserData};
 use victory_shader::resource::RootIndexedView;
 use victory_shader::{HwStage, RootType};
 
@@ -132,6 +132,15 @@ fn build(wave_wide: bool, wave_pairs: bool, wave_pairs_vt: bool, strict: bool) -
     if victory_shader::emit::native_vbuffer() {
         h.update(b"VICTORY_NATIVE_VBUFFER=1");
     }
+    match victory_shader::emit::native_vbuffer_near_level() {
+        0 => {}
+        1 => {
+            h.update(b"VICTORY_NATIVE_VBUFFER_NEAR=1");
+        }
+        _ => {
+            h.update(b"VICTORY_NATIVE_VBUFFER_NEAR=2");
+        }
+    }
     if victory_shader::emit::heap_view_address() {
         h.update(b"VICTORY_HEAP_VIEW_ADDRESS=1");
     }
@@ -176,6 +185,9 @@ fn build(wave_wide: bool, wave_pairs: bool, wave_pairs_vt: bool, strict: bool) -
     }
     if victory_shader::emit::scrub_keep_int() {
         h.update(b"VICTORY_SCRUB_KEEP_INT=1");
+    }
+    if victory_shader::emit::filter_3d() {
+        h.update(b"VICTORY_FILTER_3D=1");
     }
     h.update(include_bytes!("shader_cache.rs"));
     *h.finalize().as_bytes()
@@ -260,8 +272,44 @@ fn wave_pairs_vt_on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_WAVE_PAIRS_VT").is_ok_and(|v| v.trim() == "1"))
 }
 
+/// The title's depth-of-field compute programs (wave64 on the console): the 8x8 tile
+/// classifiers, their 3x3 neighbourhood and boundary passes (with the looking-glass variants),
+/// the boundary prefilters, the blurs and the composite. Each reduces a tile's circle of
+/// confusion with wave-wide sums, prefix counts, ballots and first-lane reads. #96: the stair-step
+/// dark squares over the bright diner window in the opening cutscene (about 44 s) sit only where
+/// a strongly out-of-focus foreground silhouette meets the bright background, the halo
+/// Vice-Tay #208 saw with the other wave64 forms around dark silhouettes against the sky.
+const WAVE_PAIRS_VT_DOF: [&str; 12] = [
+    "291822a279c07067", "317f9d22d946ff2e", "6aa0d2e1c65940f3", "2b17036bf3a1d615",
+    "f83f0ca30c60c3ac", "f8a6133bfedc5759", "445c61b3089eb8f0", "44fdeb707f882b7d",
+    "2d6aa72e59ad512f", "03c01507703d7449", "71a05a51672e23a0", "8bdf68156179f2a0",
+];
+
+/// `VICTORY_WAVE_PAIRS_VT_ADD=<hash,hash,..|dof>` (none by default): more containers, by their
+/// 16-digit log hash, that take the paired form with Vice-Tay #208's rules first, as
+/// `VICTORY_WAVE_PAIRS_VT=1` does for its list (and independently of it). `dof` names
+/// [`WAVE_PAIRS_VT_DOF`]. Only these containers' cache keys change.
+static WAVE_PAIRS_VT_ADD: OnceLock<Vec<String>> = OnceLock::new();
+
+fn parse_vt_add(value: Option<&str>) -> Vec<String> {
+    parse_hash_list(value, &[])
+        .into_iter()
+        .flat_map(|h| {
+            if h == "dof" {
+                WAVE_PAIRS_VT_DOF.iter().map(|&d| d.to_owned()).collect()
+            } else {
+                vec![h]
+            }
+        })
+        .collect()
+}
+
 fn allow_wave_pairs_vt(container: &[u8]) -> bool {
-    wave_pairs_vt_on() && WAVE_PAIRS_VT.contains(&&blake3::hash(container).to_hex()[..16])
+    (wave_pairs_vt_on() && WAVE_PAIRS_VT.contains(&&blake3::hash(container).to_hex()[..16]))
+        || hash_in_list(
+            container,
+            WAVE_PAIRS_VT_ADD.get_or_init(|| parse_vt_add(std::env::var("VICTORY_WAVE_PAIRS_VT_ADD").ok().as_deref())),
+        )
 }
 
 /// Whether `VICTORY_WAVE_PAIRS_VT=1` names this container (its 16-digit log hash): for the
@@ -500,15 +548,46 @@ pub fn warm(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
+    host_shader_as(container, None)
+}
+
+/// The translation of a pixel shader container for draws under the console's sample mask
+/// (`OMSetSampleMaskX`, `victory_shader::emit::with_pixel_mask`), cached apart from its plain
+/// entry ([`mask_key`]).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn host_shader_masked(container: &[u8], mask: PixelMask) -> Result<HostShader, String> {
+    host_shader_as(container, Some(mask))
+}
+
+fn host_shader_as(container: &[u8], mask: Option<PixelMask>) -> Result<HostShader, String> {
     let wide = allow_wave_wide(container);
     let pairs = allow_wave_pairs(container);
     let vt = allow_wave_pairs_vt(container);
     let strict = allow_uniform_strict(container);
-    let translate = |c: &[u8]| victory_shader::emit::with_uniform_strict(strict, || translate_vt(c, wide, pairs, vt));
+    let translate = |c: &[u8]| {
+        let run = || victory_shader::emit::with_uniform_strict(strict, || translate_vt(c, wide, pairs, vt));
+        match mask {
+            Some(mask) => victory_shader::emit::with_pixel_mask(mask, run),
+            None => run(),
+        }
+    };
     match CACHE.get() {
-        Some(cache) => cached(cache, &build(wide, pairs, vt, strict), container, translate),
+        Some(cache) => cached(cache, &mask_key(build(wide, pairs, vt, strict), mask), container, translate),
         None => translate(container),
     }
+}
+
+/// The cache key for a masked pixel shader (`host_shader_masked`): `key` itself for the plain
+/// form (every plain entry stays valid), else a distinct key per `SV_Position` row.
+fn mask_key(key: [u8; 32], mask: Option<PixelMask>) -> [u8; 32] {
+    let Some(mask) = mask else {
+        return key;
+    };
+    let mut hash = blake3::Hasher::new();
+    hash.update(&key);
+    hash.update(b"pixel program under the console's sample mask");
+    hash.update(&mask.position_row.map_or(u64::MAX, u64::from).to_le_bytes());
+    *hash.finalize().as_bytes()
 }
 
 /// The cache entry's converter: the build and the container in, the
@@ -787,6 +866,18 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
 pub(crate) mod tests {
     use super::*;
 
+    #[test]
+    fn vt_add_names_hashes_and_the_dof_programs() {
+        assert!(parse_vt_add(None).is_empty());
+        assert!(parse_vt_add(Some("0")).is_empty());
+        assert_eq!(parse_vt_add(Some(" 0123456789ABCDEF ")), ["0123456789abcdef"]);
+        let dof = parse_vt_add(Some("dof,0123456789abcdef"));
+        assert_eq!(dof.len(), WAVE_PAIRS_VT_DOF.len() + 1);
+        assert!(WAVE_PAIRS_VT_DOF.iter().all(|h| dof.iter().any(|d| d == h)));
+        // None of them is already on Vice-Tay's list: the switch adds programs.
+        assert!(WAVE_PAIRS_VT_DOF.iter().all(|h| !WAVE_PAIRS_VT.contains(h)));
+    }
+
     pub(crate) fn shader() -> HostShader {
         HostShader {
             stage: HwStage::Ps,
@@ -947,5 +1038,23 @@ pub(crate) mod tests {
         let h = blake3::hash(b"container").to_hex()[..16].to_owned();
         assert!(hash_in_list(b"container", &parse_hash_list(Some(&h.to_uppercase()), &[])));
         assert_ne!(build(false, false, false, true), build(false, false, false, false));
+    }
+
+    /// The masked form of a pixel program (`host_shader_masked`) has keys of its own per
+    /// `SV_Position` row; the plain form keeps its key unchanged.
+    #[test]
+    fn the_masked_form_never_shares_a_key_with_the_plain_one() {
+        let rows = [None, Some(0), Some(1), Some(2)];
+        let mut seen = Vec::new();
+        for plain in [[7u8; 32], [8u8; 32]] {
+            assert_eq!(mask_key(plain, None), plain);
+            seen.push(plain);
+            for position_row in rows {
+                seen.push(mask_key(plain, Some(PixelMask { position_row })));
+            }
+        }
+        for (i, k) in seen.iter().enumerate() {
+            assert!(seen[..i].iter().all(|other| other != k), "key {i} collided");
+        }
     }
 }

@@ -100,8 +100,9 @@ fn buddies(a: u64, b: u64) -> bool {
 pub(crate) enum Sym {
     Unknown,
     K(u32),
-    /// The lane's own value of a VGPR value from before the section.
-    Own(Value),
+    /// A VGPR value from before the section and its original lane (0 when
+    /// `VICTORY_WAVE_PROVENANCE` is off).
+    Own(Value, u32),
     /// A uniform value from before the section.
     Uni(Value),
     /// `op` over `lanes` of `mask ? src : ident` (`op` none: one lane).
@@ -477,10 +478,10 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
             let one = |s: Sym| vec![s; wave as usize];
             match *op {
                 Operand::Vector { reg, .. } => match inst.read(Reg::V(reg)) {
-                    Some(x) => vec
-                        .get(&x)
-                        .cloned()
-                        .unwrap_or_else(|| (0..wave).map(|_| Sym::Own(x)).collect()),
+                    Some(x) => vec.get(&x).cloned().unwrap_or_else(|| {
+                        let prov = super::isa_fixes::Fix::WaveProvenance.on();
+                        (0..wave).map(|l| Sym::Own(x, if prov { l } else { 0 })).collect()
+                    }),
                     None => one(Sym::Unknown),
                 },
                 Operand::Scalar { code, .. } if code != NULL => match inst.read(Reg::S(code)) {
@@ -624,9 +625,12 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
                     _ => None,
                 };
                 let b = src(1).unwrap_or_default();
+                let prov = super::isa_fixes::Fix::WaveProvenance.on();
                 (0..wave as usize)
                     .map(|l| match (a[l], b.get(l).copied(), mask) {
-                        (Sym::K(ident), Some(Sym::Own(x)), Some(m)) if masked.contains(&m) => {
+                        (Sym::K(ident), Some(Sym::Own(x, src_lane)), Some(m))
+                            if (!prov || src_lane == l as u32) && masked.contains(&m) =>
+                        {
                             Sym::Red {
                                 op: None,
                                 src: x,
@@ -754,9 +758,25 @@ fn shapes(
         u64::from(u32::MAX)
     };
     let mut out = HashMap::new();
-    let single = |s: Sym| match s {
+    for (v, s) in uni {
+        if let Some(sh) = single(s, all) {
+            out.insert(v, sh);
+        }
+    }
+    for (v, lanes) in vec {
+        if let Some(sh) = per_lane(&lanes, all) {
+            out.insert(v, sh);
+        }
+    }
+    out
+}
+
+fn single(s: Sym, all: u64) -> Option<Shape> {
+    let prov = super::isa_fixes::Fix::WaveProvenance.on();
+    match s {
         Sym::K(k) => Some(Shape::K(k)),
-        Sym::Own(x) | Sym::Uni(x) => Some(Shape::Value(x)),
+        Sym::Uni(x) => Some(Shape::Value(x)),
+        Sym::Own(x, _) if !prov => Some(Shape::Value(x)),
         Sym::Red {
             op: Some(op),
             src,
@@ -772,22 +792,18 @@ fn shapes(
             lanes,
         } if lanes == all => Some(Shape::Sum64 { high, lo, hi, mask }),
         _ => None,
-    };
-    for (v, s) in uni {
-        if let Some(sh) = single(s) {
-            out.insert(v, sh);
-        }
     }
-    for (v, lanes) in vec {
-        if let Some(sh) = per_lane(&lanes, all) {
-            out.insert(v, sh);
-        }
-    }
-    out
 }
 
 fn per_lane(lanes: &[Sym], all: u64) -> Option<Shape> {
     let first = lanes[0];
+    let prov = super::isa_fixes::Fix::WaveProvenance.on();
+    if prov
+        && let Sym::Own(x, 0) = first
+        && lanes.iter().enumerate().all(|(l, &s)| s == Sym::Own(x, l as u32))
+    {
+        return Some(Shape::Value(x));
+    }
     let own = |l: usize, s: Sym| match s {
         Sym::Red {
             op: None,
@@ -806,7 +822,8 @@ fn per_lane(lanes: &[Sym], all: u64) -> Option<Shape> {
     if lanes.iter().all(|&s| s == first) {
         return match first {
             Sym::K(k) => Some(Shape::K(k)),
-            Sym::Uni(x) | Sym::Own(x) => Some(Shape::Value(x)),
+            Sym::Uni(x) => Some(Shape::Value(x)),
+            Sym::Own(x, _) if !prov => Some(Shape::Value(x)),
             Sym::Red {
                 op: Some(op),
                 src,
@@ -1344,5 +1361,66 @@ mod tests {
             let (shape, _, _) = run(c);
             assert_eq!(shape, None, "inline float const {c} was treated as identity");
         }
+    }
+
+    #[test]
+    fn wave_provenance_rejects_fixed_lane_read_and_broadcast_when_on() {
+        use super::super::isa_fixes::{Fix, set_for_test};
+
+        set_for_test(Fix::WaveProvenance, Some(true));
+        let src = Value(1);
+        for wave in [32u32, 64u32] {
+            let all = u64::MAX >> (64 - wave);
+            let identity: Vec<_> = (0..wave).map(|l| Sym::Own(src, l)).collect();
+            assert_eq!(per_lane(&identity, all), Some(Shape::Value(src)));
+
+            for lane in 0..wave {
+                assert_eq!(single(Sym::Own(src, lane), all), None);
+                let broadcast = vec![Sym::Own(src, lane); wave as usize];
+                assert_eq!(per_lane(&broadcast, all), None);
+            }
+            let shuffled: Vec<_> = (0..wave).map(|l| Sym::Own(src, l ^ 1)).collect();
+            assert_eq!(per_lane(&shuffled, all), None);
+            let mut mixed = identity.clone();
+            mixed[wave as usize - 1] = Sym::Own(src, 0);
+            assert_eq!(per_lane(&mixed, all), None);
+
+            let uniform = vec![Sym::Uni(src); wave as usize];
+            assert_eq!(per_lane(&uniform, all), Some(Shape::Value(src)));
+            assert_eq!(single(Sym::Uni(src), all), Some(Shape::Value(src)));
+            let constant = vec![Sym::K(7); wave as usize];
+            assert_eq!(per_lane(&constant, all), Some(Shape::K(7)));
+        }
+
+        // Synthetic whole-wave v_readlane_b32 of incoming VGPR must not collapse to own-lane.
+        for wave64 in [false, true] {
+            let save_op = if wave64 { 0x25 } else { 0x3D };
+            let restore_op = if wave64 { 0x04 } else { 0x03 };
+            for lane in [0u16, 15, 31, 63] {
+                if !wave64 && lane >= 32 {
+                    continue;
+                }
+                let mut words = vec![sop1(0, save_op, 193), vop1(7, 0x01, 256)];
+                words.extend(vop3(6, 0x360, 263, 128 + lane, 0));
+                words.push(sop1(EXEC, restore_op, 0));
+                words.push(vop1(8, 0x01, 6));
+                words.push(vop1(9, 0x01, 263));
+                let p = build(&words, wave64);
+                let read = p.blocks[0]
+                    .insts
+                    .iter()
+                    .find(|i| i.name() == "v_readlane_b32")
+                    .expect("readlane");
+                let value = read.write(Reg::S(6)).expect("scalar result");
+                let found = sections(&p, 0);
+                let sec = found.get(&0).expect("whole-wave section");
+                assert_eq!(
+                    sec.shapes.get(&value),
+                    None,
+                    "wave64={wave64} lane={lane} must not collapse to own-lane"
+                );
+            }
+        }
+        set_for_test(Fix::WaveProvenance, None);
     }
 }

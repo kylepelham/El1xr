@@ -86,6 +86,7 @@ pub extern "system" fn XGSuggestSwizzleMode(
     // (either may be null).
     match unsafe { (desc.as_ref(), out.as_mut()) } {
         (Some(desc), Some(out)) => {
+            super::xg_audit::note_suggest(desc, flags);
             *out = SWIZZLED | suggested(desc).0;
             if let Some(o) = oracle {
                 o.compare_suggest(desc, *out);
@@ -130,6 +131,9 @@ pub extern "system" fn XGCreateTextureComputer(
     let (Some(&desc), false) = (unsafe { desc.as_ref() }, out.is_null()) else {
         return E_INVALIDARG;
     };
+    if super::xg_audit::on() {
+        super::xg_audit::maybe_log();
+    }
     let real = oracle.map_or(std::ptr::null_mut(), |o| o.computer(&desc));
     let Some(texture) = texture(&desc) else {
         tracing::warn!(?desc, "no texture layout");
@@ -754,8 +758,10 @@ extern "system" fn element_offset(
 
 /// Slots the title does not call: size, alignment, offsets, coordinates,
 /// view descriptor, tiled-resource query.
-extern "system" fn unused(this: This) -> HRESULT {
-    tracing::warn!(desc = ?computer(this).desc, "unimplemented texture computer method");
+extern "system" fn unused_slot<const SLOT: usize>(this: This) -> HRESULT {
+    let desc = &computer(this).desc;
+    super::xg_audit::note_stub(SLOT, desc);
+    tracing::warn!(slot = format_args!("{SLOT:#x}"), ?desc, "unimplemented texture computer method");
     E_NOTIMPL
 }
 
@@ -765,19 +771,19 @@ struct Vtable([*const (); 13]);
 unsafe impl Sync for Vtable {}
 
 static VTABLE: Vtable = Vtable([
-    add_ref as *const (),        // 0x00
-    release as *const (),        // 0x08
-    layout as *const (),         // 0x10
-    unused as *const (),         // 0x18 size
-    unused as *const (),         // 0x20 alignment
-    unused as *const (),         // 0x28 mip offset
-    element_offset as *const (), // 0x30
-    unused as *const (),         // 0x38 element coordinate
-    copy_into as *const (),      // 0x40
-    copy_from as *const (),      // 0x48
-    tiling as *const (),         // 0x50
-    unused as *const (),         // 0x58 view descriptor
-    unused as *const (),         // 0x60 tiled resource?
+    add_ref as *const (),            // 0x00
+    release as *const (),            // 0x08
+    layout as *const (),             // 0x10
+    unused_slot::<0x18> as *const (), // 0x18 size
+    unused_slot::<0x20> as *const (), // 0x20 alignment
+    unused_slot::<0x28> as *const (), // 0x28 mip offset
+    element_offset as *const (),     // 0x30
+    unused_slot::<0x38> as *const (), // 0x38 element coordinate
+    copy_into as *const (),          // 0x40
+    copy_from as *const (),          // 0x48
+    tiling as *const (),             // 0x50
+    unused_slot::<0x58> as *const (), // 0x58 view descriptor
+    unused_slot::<0x60> as *const (), // 0x60 tiled resource?
 ]);
 
 pub(crate) fn module() -> HleModule {

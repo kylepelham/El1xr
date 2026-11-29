@@ -305,8 +305,7 @@ fn sweep() {
     crate::flicker_catch::periodic::ran(crate::flicker_catch::periodic::Task::Sweep);
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
-    crate::texture::let_go_idle();
-    crate::resource::let_go_idle();
+    crate::reap_idle::timed(crate::texture::let_go_idle, crate::resource::let_go_idle);
 }
 
 /// Drops `object` once every submission running now has finished: at once
@@ -737,10 +736,13 @@ fn card_clock_watch(clock: &'static CardClock) {
 fn card_clock_line(frames: f64, ms: f64) {
     crate::timeline::line(frames);
     crate::title_waits::line(frames);
+    crate::title_path::line(frames, ms);
     ask_aside::line(frames);
     crate::merge_runs::line(frames);
     readcopy::frame_line(frames);
+    keep_ahead::line(frames);
     sweep_aside::line(frames);
+    crate::reap_idle::line(frames);
     let [idle, behind, stood] =
         [0, 1, 2].map(|i| CARD_CLOCK_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
     tracing::info!(
@@ -930,7 +932,9 @@ fn create() -> windows::core::Result<Host> {
         // stopped (run 54, 08:32:01 to 08:32:06). Left as it is by default:
         // whether the card is slower with the shaders it then keeps is not
         // known.
-        if std::env::var_os("VICTORY_D3D12_BACKGROUND").is_some_and(|v| v == "0")
+        if crate::bg_proc::enabled() {
+            crate::bg_proc::apply(&device);
+        } else if std::env::var_os("VICTORY_D3D12_BACKGROUND").is_some_and(|v| v == "0")
             && let Ok(device6) = device.cast::<ID3D12Device6>()
         {
             let set = device6.SetBackgroundProcessingMode(
@@ -975,6 +979,7 @@ fn create() -> windows::core::Result<Host> {
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
         tracing::info!("host D3D12 device ready");
+        crate::pipeline::open_library_soon();
         Ok(Host {
             device,
             queue,
@@ -2979,6 +2984,9 @@ struct Deferred {
     texture_backs: Vec<crate::texback::Back>,
     /// Whether a step zeroes the indirect-work budget.
     budget_zeroed: bool,
+    /// (`VICTORY_BUDGET_END_NO_WAIT`) A pass of the run wrote the budget words
+    /// with no wait for its writes after it (`crate::launch`).
+    budget_open: bool,
     /// (Neptune) Single indirect records clamped in the list's prelude
     /// ([`HostList::clamp_ahead`]), in the order of their slots.
     ahead: Vec<crate::indirect::Ahead>,
@@ -3597,8 +3605,8 @@ mod late;
 #[cfg(test)]
 use late::Landings;
 pub(crate) use late::{
-    CARD_COPY, PREP_PARTS, land, late_met, late_signal, settle_for_fence, settle_for_present,
-    walls_landed, walls_trace,
+    CARD_COPY, PREP_PARTS, land, land_before_remap, late_met, late_signal, settle_for_fence,
+    settle_for_present, walls_landed, walls_trace,
 };
 use late::{
     COPIES_JOINED, continues, declared_writes, hand_back, heap_landed, join_copies, late_line,
@@ -5344,9 +5352,12 @@ impl HostList {
         self.twins_to_depth();
         self.textures_back();
         self.indirect_args_back();
-        let used = self.deferred().budget_zeroed;
+        let (used, open) = {
+            let deferred = self.deferred();
+            (deferred.budget_zeroed, deferred.budget_open)
+        };
         if let Some(Some((_, _, gpu))) = self.budget.get().filter(|_| used) {
-            crate::indirect::card_budget::end_run(&self.list, *gpu);
+            crate::indirect::card_budget::end_run(&self.list, *gpu, open);
         }
         crate::gpucost::end(&self.list);
         #[cfg(feature = "diagnostics")]
@@ -5759,138 +5770,7 @@ impl HostList {
         &self,
         uploads: &[(crate::texture::PreludeUpload, bool)],
     ) -> Option<ID3D12CommandList> {
-        const COPY_DEST: u32 = 0x400;
-        const COPY_SOURCE: u32 = 0x800;
-        let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
-        let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
-        // The copies (depth texture, twin, whether into the twin); the
-        // sides are then as this list leaves them.
-        let mut syncs = Vec::new();
-        let twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
-        for u in twins.values() {
-            let real = u.twin.behind.load(Ordering::Relaxed);
-            let mut behind = [real & 1 != 0, real & 2 != 0];
-            for side in [0, 1] {
-                if u.needs[side] && behind[side] {
-                    syncs.push((u.depth.clone(), u.twin.clone(), side == 1));
-                    behind = [false; 2];
-                }
-            }
-            let left = [0, 1].map(|side| u.behind[side].unwrap_or(behind[side]));
-            let left = u32::from(left[0]) | (u32::from(left[1]) << 1);
-            u.twin.behind.store(left, Ordering::Relaxed);
-        }
-        drop(twins);
-        // A copy runs with its textures in the copy states: each moves
-        // there from its real state, and from there to the state the list
-        // starts with (back to its real state if the list does not use it).
-        let mut to_copy = Vec::new();
-        let mut barriers = Vec::new();
-        let mut copying = std::collections::HashMap::new();
-        for (depth, twin, colour) in &syncs {
-            let (from, to) = if *colour {
-                (depth, &twin.colour)
-            } else {
-                (&twin.colour, depth)
-            };
-            for (texture, state) in [(from, COPY_SOURCE), (to, COPY_DEST)] {
-                let key = std::sync::Arc::as_ptr(texture) as usize;
-                let real = texture.state.load(Ordering::Relaxed);
-                copying.insert(key, state);
-                if real != state {
-                    to_copy.push(transition(
-                        &texture.texture,
-                        host_state(real),
-                        host_state(state),
-                    ));
-                    if !states.contains_key(&key) {
-                        barriers.push(transition(
-                            &texture.texture,
-                            host_state(state),
-                            host_state(real),
-                        ));
-                    }
-                }
-            }
-        }
-        for (upload, _) in uploads {
-            let copy = &upload.copy;
-            let key = std::sync::Arc::as_ptr(copy) as usize;
-            let real = copying
-                .get(&key)
-                .copied()
-                .unwrap_or_else(|| copy.state.load(Ordering::Relaxed));
-            if real != COPY_DEST {
-                to_copy.push(transition(
-                    &copy.texture,
-                    host_state(real),
-                    host_state(COPY_DEST),
-                ));
-                copying.insert(key, COPY_DEST);
-                if !states.contains_key(&key) {
-                    barriers.push(transition(
-                        &copy.texture,
-                        host_state(COPY_DEST),
-                        host_state(real),
-                    ));
-                }
-            } else {
-                copying.insert(key, COPY_DEST);
-            }
-        }
-        barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
-            let real = copy.state.swap(*last, Ordering::Relaxed);
-            let real = copying.get(key).copied().unwrap_or(real);
-            (real != *first)
-                .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
-        }));
-        // (Neptune) The records the list's draws read clamped
-        // (`HostList::clamp_ahead`).
-        let ahead: Vec<crate::indirect::Ahead> = self.deferred().ahead.clone();
-        let budget = (!ahead.is_empty()).then(|| self.budget()).flatten();
-        if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() && ahead.is_empty() {
-            return None;
-        }
-        let Some((allocator, list)) = self
-            .prelude
-            .get_or_init(|| run_split::made(|| host().and_then(|h| h.make_prelude())))
-            .as_ref()
-        else {
-            fail(format_args!("no host list for a state prelude"));
-        };
-        // SAFETY: the prelude is not executing (every submission is waited
-        // for); the textures are live.
-        let recorded = unsafe {
-            run_wait::open(self, allocator, list).and_then(|()| {
-                crate::gpucost::begin(list, crate::gpucost::PRELUDE_TWINS);
-                if !to_copy.is_empty() {
-                    list.ResourceBarrier(&to_copy);
-                }
-                for (depth, twin, colour) in &syncs {
-                    record_twin_copy(list, &depth.texture, twin, *colour);
-                }
-                crate::gpucost::at(list, crate::gpucost::PRELUDE_UPLOADS);
-                run_wait::uploads(uploads.len(), || {
-                    for (upload, _) in uploads {
-                        upload.record(self, list);
-                    }
-                });
-                if !barriers.is_empty() {
-                    list.ResourceBarrier(&barriers);
-                }
-                if let Some(budget) = budget {
-                    crate::gpucost::at(list, crate::gpucost::PRELUDE_AHEAD);
-                    let mut chunks = self.ahead_chunks.lock().unwrap_or_else(|e| e.into_inner());
-                    run_wait::ahead(|| crate::indirect::record_ahead(list, budget, &mut chunks, &ahead));
-                }
-                crate::gpucost::end(list);
-                run_wait::close(list)
-            })
-        };
-        if let Err(e) = recorded {
-            fail(format_args!("a host state prelude did not record ({e})"));
-        }
-        list.cast().ok()
+        prelude_send::prelude(self, uploads)
     }
 
     /// Notes what the command about to be recorded does, as a marker
@@ -6055,7 +5935,7 @@ impl HostList {
         self.changes.fetch_add(1, Ordering::Relaxed);
         self.card_constants.overwritten(dst as usize, len);
         let mut deferred = self.deferred();
-        deferred.title_write();
+        deferred.title_write_range(dst as usize, len);
         self.cbv_epoch.fetch_add(1, Ordering::Relaxed);
         COPIES_JOINED[0].fetch_add(1, Ordering::Relaxed);
         // A copy that goes on where the one recorded just before it ended,
@@ -6425,6 +6305,11 @@ impl HostList {
 
     /// The host address of the list's indirect-work budget, zeroed at each
     /// submission of the list from the first use after a reset on.
+    /// A pass that writes the budget words with no wait after it was recorded.
+    pub(crate) fn budget_written_open(&self) {
+        self.deferred().budget_open = true;
+    }
+
     pub(crate) fn budget(&self) -> Option<u64> {
         let (_, data, gpu) = self
             .budget
@@ -6463,6 +6348,7 @@ impl HostList {
                 // And its records over the budget (`VICTORY_INDIRECT_REST`).
                 crate::indirect::rest::take(words, crate::indirect::budget::log2().unwrap_or(27));
                 crate::indirect::wide::take(words);
+                crate::indirect::mesh_one::take(words);
                 for k in 0..9 {
                     words.add(k).write_volatile(0);
                 }
@@ -6825,8 +6711,18 @@ impl std::hash::Hasher for AddressHash {
     }
 
     fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.write_u64(u64::from(b));
+        // (PastiiJay/klbf-lab #241) Eight bytes a round instead of one byte per
+        // multiply: byte arrays and tuples hash in chunks of 8 bytes, with the
+        // remainder length folded into the top byte so trailing zeros still count.
+        let mut words = bytes.chunks_exact(8);
+        for w in &mut words {
+            self.write_u64(u64::from_le_bytes(w.try_into().unwrap_or([0; 8])));
+        }
+        let rest = words.remainder();
+        if !rest.is_empty() {
+            let mut last = [0u8; 8];
+            last[..rest.len()].copy_from_slice(rest);
+            self.write_u64(u64::from_le_bytes(last) ^ ((rest.len() as u64) << 56));
         }
     }
 
@@ -6840,6 +6736,59 @@ impl std::hash::Hasher for AddressHash {
 }
 
 type ByCopy<T> = std::collections::HashMap<usize, T, std::hash::BuildHasherDefault<AddressHash>>;
+
+#[cfg(test)]
+mod address_hash_tests {
+    use super::AddressHash;
+    use std::collections::HashSet;
+    use std::hash::{BuildHasher, BuildHasherDefault, Hasher};
+
+    fn hash_of<T: std::hash::Hash>(v: &T) -> u64 {
+        BuildHasherDefault::<AddressHash>::default().hash_one(v)
+    }
+
+    #[test]
+    fn byte_runs_hash_every_byte_and_length() {
+        let a = [0x1122_3344_5566_7788u64, 1, 2, 3];
+        assert_eq!(hash_of(&a), hash_of(&[0x1122_3344_5566_7788u64, 1, 2, 3]));
+        for word in 0..4 {
+            for byte in 0..8 {
+                let mut b = a;
+                b[word] ^= 1 << (8 * byte);
+                assert_ne!(hash_of(&a), hash_of(&b), "word {word} byte {byte}");
+            }
+        }
+        assert_ne!(hash_of(&[1u32, 2, 3]), hash_of(&[1u32, 2, 3, 0]));
+        let mut h1 = AddressHash::default();
+        h1.write(&[5, 0, 0]);
+        let mut h2 = AddressHash::default();
+        h2.write(&[5, 0]);
+        assert_ne!(h1.finish(), h2.finish());
+    }
+
+    #[test]
+    fn zero_collisions_and_spread_on_descriptor_and_address_keys() {
+        let mut desc_hashes = HashSet::with_capacity(4096);
+        for i in 0..4096u64 {
+            let mut desc = [0u8; 32];
+            desc[0..8].copy_from_slice(&(0xd_0000_0000u64 + i * 64).to_le_bytes());
+            desc[8..16].copy_from_slice(&(i * 0x1000).to_le_bytes());
+            desc[16..24].copy_from_slice(&0x0000_0000_0001_0000u64.to_le_bytes());
+            desc[24..32].copy_from_slice(&(i % 17).to_le_bytes());
+            let mut h = AddressHash::default();
+            h.write(&desc);
+            assert!(desc_hashes.insert(h.finish()), "collision at descriptor {i}");
+        }
+        let mut addr_hashes = HashSet::with_capacity(4096);
+        for i in 0..4096usize {
+            let addr = 0x0000_7ff0_0000_0000usize + i * 0x10000;
+            assert!(addr_hashes.insert(hash_of(&addr)), "collision at addr {i}");
+        }
+        // Low 8 bits spread across buckets (at least 200 of 256 buckets hit).
+        let buckets: HashSet<u8> = desc_hashes.iter().map(|&h| h as u8).collect();
+        assert!(buckets.len() >= 200, "poor low-bit spread: {} buckets", buckets.len());
+    }
+}
 
 /// One thing a flush of a [`Batch`] does to a host copy, in the order of
 /// the submission's steps for that copy.
@@ -8270,6 +8219,7 @@ impl Meter {
         crate::indirect::rest::line(frames);
         crate::indirect::raw_check::line(frames);
         crate::indirect::wide::line(frames);
+        crate::indirect::mesh_one::line(frames);
         crate::send_own::line(frames);
         {
             let [texture_us, slots] =
@@ -8336,6 +8286,8 @@ impl Meter {
         crate::port::log(frames);
         crate::port_cbv::log(frames);
         crate::tex_check::log(frames);
+        crate::gpu_audit::log(frames);
+        crate::query_real::log();
         crate::tex_early::log(frames);
         crate::shadow::exact_line(frames);
         crate::descriptor::sync_line(frames);
@@ -8412,6 +8364,7 @@ impl Meter {
             crate::port_order::line(frames);
             run_split::line(frames);
             run_wait::line(frames);
+            prelude_send::line(frames);
             let copies = CARD_COPIES.swap(0, Ordering::Relaxed) as f64 / frames;
             tracing::info!(
                 "title buffer copies run on the card per frame: {copies:.1} (they read memory shaders write; VICTORY_CARD_COPIES=0: on the CPU, after every flight has landed)"
@@ -8432,6 +8385,8 @@ impl Meter {
         crate::copy_profile::line(frames);
         crate::watch::reservation_line(frames);
         crate::alias_later::line(frames);
+        crate::list::sample_mask_line(frames);
+        crate::copykeep::line();
         crate::shadow::back_line(frames);
         let [card_passes, card_pieces, card_compares] =
             [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
@@ -8884,7 +8839,7 @@ impl Host {
             let snap = crate::snap::record(&self.device, list, texture, frame);
             let report = crate::report::record(&self.device, list, texture, frame);
             #[cfg(feature = "diagnostics")]
-            let capture = crate::capture::wanted(frame)
+            let capture = (over.is_none() && crate::capture::wanted(frame))
                 .then(|| crate::capture::read_back(&self.device, list, texture))
                 .flatten();
             #[cfg(feature = "diagnostics")]
@@ -8910,6 +8865,14 @@ impl Host {
                     D3D12_RESOURCE_STATES(before as i32),
                 )
             });
+            // With a second plane: the frame as shown, both planes.
+            #[cfg(feature = "diagnostics")]
+            let capture = match capture {
+                None if over.is_some() && crate::capture::wanted(frame) => {
+                    crate::capture::read_back_shown(&self.device, list, if composed { &back } else { texture }, composed)
+                }
+                kept => kept,
+            };
             list.ResourceBarrier(&[
                 transition(texture, read, state),
                 transition(
@@ -9192,6 +9155,7 @@ impl Host {
                 .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared)
                 .ok()?;
         }
+        (own.Budget, own.CurrentUsage) = crate::vram_cap::seen(&self.device, own.Budget, own.CurrentUsage);
         // The card's budget moved by 256 MB or more since the last look:
         // said at once, with what was in use at the last look, so the log
         // has the moment. (It fell from 11,242 MB to some 10,300 MB with
@@ -9238,6 +9202,7 @@ impl Host {
                 .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared)
                 .ok()?;
         }
+        (own.Budget, own.CurrentUsage) = crate::vram_cap::seen(&self.device, own.Budget, own.CurrentUsage);
         let all = |m: &DXGI_QUERY_VIDEO_MEMORY_INFO| {
             [
                 m.Budget,
@@ -9636,6 +9601,10 @@ mod step_reads;
 mod run_split;
 #[path = "host_scoped_flush.rs"]
 mod scoped_flush;
+#[path = "host_keep_ahead.rs"]
+mod keep_ahead;
+#[path = "host_prelude_send.rs"]
+mod prelude_send;
 #[path = "host_run_wait.rs"]
 mod run_wait;
 #[path = "host_ask.rs"]
