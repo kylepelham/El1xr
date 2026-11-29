@@ -685,3 +685,71 @@ fn kept_entries_hit_across_lists_once() {
     memo.sweep();
     assert!(memo.entries.is_empty(), "stale entries let go at the sweep");
 }
+
+/// (`VICTORY_MEMO_TEXTURE_GEN`) A texture's host copy let go between two lists: with the switch
+/// the kept entry of another texture still hits (same slot, same copy), and the entry of the
+/// texture let go is made again on its new copy, never the old one. Without the switch both are
+/// stale, as before.
+#[test]
+fn a_let_go_makes_only_its_own_texture_stale() {
+    retried(a_let_go_makes_only_its_own_texture_stale_once);
+}
+
+fn a_let_go_makes_only_its_own_texture_stale_once() {
+    let _guard = EPOCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (Some(host), Some(mut memo), Some((_dst_heap, dst_base, step))) =
+        (crate::host::host(), ViewMemo::new(), cpu_heap(16))
+    else {
+        return;
+    };
+    let device = &host.device;
+    let (a, b) = (crate::resource::test_lazy_texture(), crate::resource::test_lazy_texture());
+    let views = [View::Shader(a as usize, None), View::Shader(b as usize, None)];
+    let keys = [
+        [super::super::VIEW_TAG, 0x7d_0101, 21],
+        [super::super::VIEW_TAG, 0x7d_0102, 21],
+    ];
+    let mut batch = CopyBatch::new();
+    let mut resolve = |memo: &mut ViewMemo, recording: u64, which: usize, dst: u32| {
+        let mut kept = None;
+        assert!(memo.resolve_slot(
+            recording,
+            keys[which],
+            &views[which],
+            dst,
+            D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: dst_base + dst as usize * step
+            },
+            &mut batch,
+            true,
+            true,
+            |b, sb, ss| b.flush_raw(device, dst_base, step, sb, ss),
+            |r| kept = Some(r.as_raw() as usize),
+        ));
+        batch.flush_raw(device, dst_base, step, memo.start, memo.step);
+        kept.unwrap()
+    };
+    for on in [true, false] {
+        crate::resource::view_gen::force_for_test(Some(on));
+        memo.clear();
+        memo.set_keep(true);
+        let (made_a, made_b) = (resolve(&mut memo, 30, 0, 0), resolve(&mut memo, 30, 1, 1));
+        crate::resource::test_let_go_host_copy(a);
+        let now_a = crate::resource::host_resource(a).unwrap().as_raw() as usize;
+        assert_ne!(now_a, made_a, "a new host copy of a");
+        // The next list: a is made again on its new copy.
+        assert_eq!(resolve(&mut memo, 31, 0, 2), now_a, "on={on}: a shows its new copy");
+        assert_eq!(slot_bytes(dst_base, step, 2), made_bytes(&views[0]), "on={on}");
+        let slots = memo.next;
+        // b: kept with the switch (no slot taken), made again without.
+        let again_b = resolve(&mut memo, 31, 1, 3);
+        assert_eq!(again_b, made_b, "on={on}: b's copy did not change");
+        assert_eq!(slot_bytes(dst_base, step, 3), slot_bytes(dst_base, step, 1));
+        let stale_b = memo.next > slots;
+        assert_eq!(stale_b, !on, "on={on}: b's entry stale only without the switch");
+    }
+    crate::resource::view_gen::force_for_test(None);
+    drop(memo);
+    crate::resource::test_release_texture(a);
+    crate::resource::test_release_texture(b);
+}
