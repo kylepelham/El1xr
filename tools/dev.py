@@ -41,6 +41,7 @@ import dev_stats
 import dev_throttle
 import dev_train
 import dev_trainer
+import dev_until
 import dev_verdict
 import dev_window
 import dev_visual
@@ -1021,6 +1022,10 @@ def cmd_bench(args: argparse.Namespace) -> int:
         if args.longrun:
             check_snap_budget(args.seconds, args.snap_every)
         user_overrides = parse_overrides(args.override)
+        if args.until:
+            if args.longrun:
+                raise ValueError("--until and --longrun: give one (--longrun ends on its own window)")
+            args.monitor = dev_until.Until(dev_until.parse_spec(args.until), user_overrides.get(dev_trainer.VAR))
         stats, resets_before, resets_after, snaps = run_bench(args, user_overrides, log_path, snap_dir)
     except (FileNotFoundError, ValueError) as exc:
         ensure_coord_dirs()
@@ -1031,12 +1036,23 @@ def cmd_bench(args: argparse.Namespace) -> int:
     menu = menu_pngs_field(user_overrides, snap_dir)
     snapped = f" snaps={snaps}{menu} snap_dir={snap_dir}" if args.snap_every > 0 or menu else ""
     reports = reports_field(user_overrides, snap_dir)
-    print(f"{_dev_line('bench', ok, {})}{bench_fields(stats)}{dev_window.fields(stats)} driver_resets={_count(resets_after)}{snapped}{reports}{died_field(stats)}")
+    until = until_field(args, log_path, "bench")
+    print(f"{_dev_line('bench', ok, {})}{bench_fields(stats)}{dev_window.fields(stats)} driver_resets={_count(resets_after)}{snapped}{reports}{until}{died_field(stats)}")
     _print_driver_warning(resets_before, resets_after)
     _print_hang_lines(log_path)
     if args.longrun:
         ok = report_run(log_path, args.window) == 0 and ok
     return 0 if ok else 1
+
+
+def until_field(args: argparse.Namespace, log_path: Path, what: str) -> str:
+    """With `--until`: how the run ended for the DEV line (`dev_until.ended_field`), its summary appended to the log."""
+    monitor = getattr(args, "monitor", None) if getattr(args, "until", None) else None
+    if monitor is None:
+        return ""
+    if monitor.ended:
+        append_log_line(log_path, f"dev.py {what}: {monitor.summary()}")
+    return dev_until.ended_field(monitor)
 
 
 # `bench --longrun`: the game's time cap is the window plus this much for the boot; the run ends
@@ -1185,6 +1201,8 @@ def cmd_capture(args: argparse.Namespace) -> int:
         title_args = parse_title_args(args.title_args)
         if args.save:
             resolve_save_dir(args.save)
+        if args.until:
+            args.monitor = dev_until.Until(dev_until.parse_spec(args.until), user_overrides.get(dev_trainer.VAR))
     except (FileNotFoundError, ValueError) as exc:
         log_path.write_text(f"error: {exc}\n", encoding="utf-8")
         print(f"DEV capture FAIL boot_s=0.0 settled_s=0.0 frames=0 refused=0 dir={cap_dir}")
@@ -1214,7 +1232,8 @@ def cmd_capture(args: argparse.Namespace) -> int:
         try:
             with acquire_gpu_lock(f"capture:{safe_tag}"), _room("capture"), _quiet(args, "capture"):
                 resets_before = dev_driver.resets_since_boot()
-                end = run_timed_victory(cmd, log_path, args.seconds)
+                monitor = getattr(args, "monitor", None) if args.until else None
+                end = run_timed_victory(cmd, log_path, args.seconds, *([monitor] if monitor is not None else []))
                 resets_after = dev_driver.resets_since_boot()
         except RoomRefused as exc:
             log_path.write_text(f"error: {exc}\n", encoding="utf-8")
@@ -1222,6 +1241,7 @@ def cmd_capture(args: argparse.Namespace) -> int:
             print(f"DEV capture FAIL boot_s=0.0 settled_s=0.0 frames=0 refused=0 dir={cap_dir} reason=ram_short")
             return 1
 
+    until = until_field(args, log_path, "capture")
     text = read_log_text(log_path)
     stats = apply_death(parse_victory_log(text), end, text)
     _print_commit_min("capture", stats)
@@ -1231,7 +1251,7 @@ def cmd_capture(args: argparse.Namespace) -> int:
     print(
         f"DEV capture {status} boot_s={float(stats['boot_s']):.1f} "
         f"settled_s={float(stats['settled_s']):.1f} frames={frames} refused={int(stats['refused'])} refused_ahead={int(stats['refused_ahead'])} "
-        f"driver_resets={_count(resets_after)}{menu_pngs_field(user_overrides, menu_dir)}{reports_field(user_overrides, cap_dir)} dir={cap_dir}{died_field(stats)}"
+        f"driver_resets={_count(resets_after)}{menu_pngs_field(user_overrides, menu_dir)}{reports_field(user_overrides, cap_dir)}{until} dir={cap_dir}{died_field(stats)}"
     )
     _print_driver_warning(resets_before, resets_after)
     _print_hang_lines(log_path)
@@ -2049,6 +2069,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--window seconds of world frames are logged (cap: window + 600 s for the boot), then `report`.",
     )
     p_bench.add_argument("--window", type=float, default=dev_longrun.WINDOW_S, help="--longrun's measured seconds (default: 900).")
+    p_bench.add_argument(
+        "--until", metavar="EVENT[+S][,...]",
+        help="End the run once every event has happened and S more seconds passed (--seconds stays the cap): "
+        "world (first world frame), trainer (the trainer script's last step reported), steady (S s of steady, "
+        "non-streaming pacing windows in a row). E.g. --until trainer+10 or --until world+20,steady+15. "
+        "A device removed or hang watch stall ends it too. See tools/dev_until.py.",
+    )
     add_bench_args(p_bench)
     p_bench.set_defaults(func=cmd_bench)
 
@@ -2079,6 +2106,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_cap = sub.add_parser("capture", help="Run timed diag PNG capture under gpu.lock.")
     p_cap.add_argument("--seconds", type=int, default=90, help="Run duration in seconds (default: 90).")
     p_cap.add_argument("--tag", help="Capture folder tag (writes to AnyXboxX-coord/dev/cap_<tag>/).")
+    p_cap.add_argument(
+        "--until", metavar="EVENT[+S][,...]",
+        help="End the run once every event has happened and S more seconds passed (--seconds stays the cap): "
+        "world (first world frame), trainer (the trainer script's last step reported), steady (S s of steady, "
+        "non-streaming pacing windows in a row). E.g. --until trainer+10 or --until world+20,steady+15. "
+        "A device removed or hang watch stall ends it too. See tools/dev_until.py.",
+    )
     p_cap.add_argument("--override", action="append", default=[], metavar="K=V", help="VICTORY_* override.")
     add_trainer_args(p_cap)
     p_cap.add_argument("--game-dir", help="Game folder containing game_scarlett_master.exe.")
