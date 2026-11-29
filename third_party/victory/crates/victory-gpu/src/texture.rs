@@ -1124,6 +1124,17 @@ pub(crate) fn upload_from(list: &HostList, resource: This, texture: &ID3D12Resou
     if host_written && card_owned.is_none()
         || !list.first_use(resource as usize) && crate::resource::staged_first(resource) <= first
     {
+        if host_written && card_owned.is_none() && crate::copykeep::on() {
+            crate::copykeep::refused();
+        }
+        return;
+    }
+    // `VICTORY_COPY_DEST_KEEP=1` (b): a texture over a copy destination's unchanged title memory
+    // with the same start and shape takes its bytes from the card instead of uploading.
+    if crate::copykeep::on()
+        && card_owned.is_none()
+        && crate::copykeep::from_card(list, resource, texture).is_some()
+    {
         return;
     }
     alias_skip::uploaded(list, resource);
@@ -1180,6 +1191,14 @@ pub(crate) fn upload_from(list: &HostList, resource: This, texture: &ID3D12Resou
     } else {
         None
     };
+    let copykeep = if crate::copykeep::on() && card_owned.is_none() {
+        let Some(pending) = crate::copykeep::upload_recorded(resource) else {
+            return;
+        };
+        Some(pending)
+    } else {
+        None
+    };
     list.defer_texture(PreludeUpload {
         staging,
         copy,
@@ -1187,6 +1206,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, texture: &ID3D12Resou
         on_demand,
         card_owned,
         seen: own_copy::seen(resource as usize, std::ptr::from_ref(list) as usize),
+        copykeep,
     });
 }
 
@@ -1238,6 +1258,8 @@ pub(crate) struct PreludeUpload {
     /// (`VICTORY_PRELUDE_OWN_COPY`) The host writes of the texture the read
     /// saw: the recheck leaves out only another list's ([`own_copy`]).
     seen: Option<own_copy::Seen>,
+    /// (`VICTORY_COPY_DEST_KEEP`) Tracks this pending upload against concurrent GPU copies.
+    copykeep: Option<Arc<crate::copykeep::Pending>>,
 }
 
 /// `VICTORY_PRELUDE_RECHECK=1`: a prelude upload is checked again at
@@ -1308,11 +1330,17 @@ impl PreludeUpload {
                 );
             }
             crate::bake_watch::add(crate::bake_watch::C::PreludeSkipped, 1);
+            if let Some(pending) = &self.copykeep {
+                pending.skipped();
+            }
             return None;
         }
         let Some(first_upload) = claim_upload(&self.staging.uploaded, &self.staging.dirty) else {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexSkipped, 1);
+            if let Some(pending) = &self.copykeep {
+                pending.skipped();
+            }
             return None;
         };
         // (texflicker) The host copy holds the title's texture from here on.
@@ -1368,6 +1396,9 @@ impl PreludeUpload {
     /// Records `CopyTextureRegion` onto `cmd_list` (the prelude command list).
     /// `self.copy.texture` must already be in `D3D12_RESOURCE_STATE_COPY_DEST`.
     pub(crate) fn record(&self, host_list: &HostList, cmd_list: &ID3D12GraphicsCommandList) {
+        if let Some(pending) = &self.copykeep {
+            pending.submitted();
+        }
         crate::flicker_catch::count(crate::flicker_catch::Kind::Uploads);
         // A host copy made whole from the store (`crate::texstore`): its larger
         // levels, once, before the ones from title memory.

@@ -141,7 +141,7 @@ impl State {
         // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
         let format = if role == Role::Resolve { 42 } else { 26 };
         let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-        if of.Format.0 != format || volume != (role == Role::Air) {
+        if of.Format.0 != format || volume != matches!(role, Role::Air | Role::Alpha) {
             return Err("another image (format or dimension)");
         }
         let (exposure, lux) = if role == Role::Radiance && crate::ambient_day::exposure_wanted() {

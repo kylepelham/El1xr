@@ -1198,6 +1198,9 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
             // SAFETY: an open list and live textures.
             unsafe { list.list.CopyResource(to, from) };
+            if crate::copykeep::on() && crate::texture::title_written(to) {
+                crate::copykeep::copied(list, dst, to, None);
+            }
         } else if let (Some((to, a)), Some((from, b))) = (
             crate::resource::buffer_bytes(dst),
             crate::resource::buffer_bytes(src),
@@ -1442,6 +1445,9 @@ extern "system" fn copy_texture_region(
                 host_box,
             )
         };
+        if crate::copykeep::on() && dst.kind != FOOTPRINT && crate::texture::title_written(to) {
+            crate::copykeep::copied(list, dst.resource, to, Some(dst.footprint.offset as u32));
+        }
     }
     #[cfg(not(windows))]
     let _ = (this, dst, x, y, z, src, source_box);
@@ -1952,6 +1958,71 @@ extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mu
         .unwrap_or_else(|e| e.into_inner())
         .push(block);
     at
+}
+
+/// Newer lists' slot 142 (`0x470`) `OMSetSampleMaskX(mask)`: 16 sample bits per pixel of a
+/// 2x2 quad (`PA_SC_AA_MASK_X0Y0_X1Y0` / `_X0Y1_X1Y1`), used by GTA VI for 25/50/75% dithered
+/// LOD and foliage cross-fades. Enabled by `VICTORY_SAMPLE_MASK_X=1` (off by default).
+/// Ported from ProjectLeonida/mandy `0807f9cb` + `599ea355` (and `halfwave50` `817224d1` counters).
+extern "system" fn sample_mask_x(this: This, mask: u64) {
+    if !sample_mask_x_on() {
+        return;
+    }
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    SAMPLE_MASK_STATS[0].fetch_add(1, Relaxed);
+    let masked = victory_shader::emit::quad_pixels(mask).is_some();
+    if masked {
+        SAMPLE_MASK_STATS[1].fetch_add(1, Relaxed);
+    }
+    #[cfg(windows)]
+    with_state(this, |_, s| s.set_sample_mask(mask));
+    #[cfg(not(windows))]
+    let _ = this;
+    static SEEN: AtomicBool = AtomicBool::new(false);
+    if masked && !SEEN.swap(true, Relaxed) {
+        tracing::info!(
+            mask = format_args!("{mask:#018x}"),
+            "OMSetSampleMaskX: non-full sample mask seen (VICTORY_SAMPLE_MASK_X=1)"
+        );
+    }
+}
+
+/// Counters for `VICTORY_SAMPLE_MASK_X=1`: `[0x470 calls, non-full calls, masked draws using twin,
+/// masked draws falling back to plain]`.
+static SAMPLE_MASK_STATS: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Counts a draw recorded under a non-full `OMSetSampleMaskX` mask (`ready`: masked twin used).
+#[cfg(windows)]
+pub(crate) fn note_sample_mask_draw(ready: bool) {
+    SAMPLE_MASK_STATS[if ready { 2 } else { 3 }].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Periodic meter line for `VICTORY_SAMPLE_MASK_X=1`.
+#[cfg(windows)]
+pub(crate) fn sample_mask_line(frames: f64) {
+    if !sample_mask_x_on() {
+        return;
+    }
+    let frames = frames.max(1.0);
+    let [calls, non_full, masked, fallback] = SAMPLE_MASK_STATS
+        .each_ref()
+        .map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
+    if calls > 0.0 || masked > 0.0 || fallback > 0.0 {
+        tracing::info!(
+            "OMSetSampleMaskX (VICTORY_SAMPLE_MASK_X=1): {calls:.1} calls/frame ({non_full:.1} non-full),              {masked:.1} masked draws/frame ({fallback:.1} fallback)"
+        );
+    }
+}
+
+/// `VICTORY_SAMPLE_MASK_X=1` (off by default).
+fn sample_mask_x_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| sample_mask_x_switch(std::env::var_os("VICTORY_SAMPLE_MASK_X").as_deref()))
+}
+
+fn sample_mask_x_switch(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v == "1")
 }
 
 /// Draw state the host has no use for (root signatures: ours come with
@@ -2702,7 +2773,7 @@ const fn newer_slot(slot: usize) -> usize {
 /// shortcut: 0x470's purpose is unknown; ignored until a title shows it
 /// matters.
 const NEWER_METHODS: [(usize, *const ()); 3] = [
-    (142, ignored_state as *const ()),
+    (142, sample_mask_x as *const ()),
     (146, barrier_groups as *const ()),
     (148, allocate_upload as *const ()),
 ];
@@ -2833,5 +2904,18 @@ mod tests {
         let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
         assert_eq!(release(list), 0);
         assert_eq!(release(allocator), 0);
+    }
+
+    #[test]
+    fn sample_mask_x_is_slot_142_of_newer_lists_and_default_off() {
+        let ours = sample_mask_x as *const ();
+        assert_eq!(0x470 / 8, 142);
+        assert_eq!(NEWER_LIST_FUNCTIONS.0[142], ours);
+        assert!(LIST_FUNCTIONS.0.iter().all(|&f| f != ours));
+        assert!(!sample_mask_x_switch(None));
+        for off in ["0", "", "yes"] {
+            assert!(!sample_mask_x_switch(Some(std::ffi::OsStr::new(off))), "{off:?}");
+        }
+        assert!(sample_mask_x_switch(Some(std::ffi::OsStr::new("1"))));
     }
 }

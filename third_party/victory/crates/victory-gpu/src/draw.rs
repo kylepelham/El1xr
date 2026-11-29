@@ -520,6 +520,9 @@ fn opt_f32_array_eq<const N: usize>(a: Option<[f32; N]>, b: Option<[f32; N]>) ->
 #[derive(Default)]
 pub(crate) struct State {
     pipeline: usize,
+    /// Pixels of each 2x2 quad kept by `OMSetSampleMaskX` (`VICTORY_SAMPLE_MASK_X=1`), when
+    /// some pixels are masked out; draws then take their pipeline's masked twin. `None`: all 4.
+    pixel_mask: Option<u32>,
     /// Set at the leaf that refused preparation, including table and root views.
     #[cfg(feature = "diagnostics")]
     prepare_failure: crate::pipeline::PrepareFailure,
@@ -1326,6 +1329,7 @@ impl State {
         // heap capacities of per-list containers across frames.
         let Self {
             pipeline,
+            pixel_mask,
             #[cfg(feature = "diagnostics")]
             prepare_failure,
             #[cfg(feature = "diagnostics")]
@@ -1393,6 +1397,7 @@ impl State {
             root_bindings,
         } = self;
         *pipeline = new_pipeline as usize;
+        *pixel_mask = None;
         #[cfg(feature = "diagnostics")]
         {
             *prepare_failure = crate::pipeline::PrepareFailure::default();
@@ -1500,6 +1505,42 @@ impl State {
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
         self.pipeline = pipeline as usize;
+        // ProjectLeonida/mandy `599ea355`: setting a graphics PSO resets `OMSetSampleMaskX` so
+        // subsequent draws do not inherit a dither mask and lose 25-75% of their pixels.
+        if self.pixel_mask.is_some() && crate::pipeline::is_graphics(pipeline) {
+            self.pixel_mask = None;
+        }
+    }
+
+    /// `OMSetSampleMaskX(mask)`: sets the 2x2 quad pixel mask for subsequent draws until the
+    /// next graphics pipeline or list reset (`VICTORY_SAMPLE_MASK_X=1`).
+    pub(crate) fn set_sample_mask(&mut self, mask: u64) {
+        self.pixel_mask = victory_shader::emit::quad_pixels(mask);
+    }
+
+    /// Host pipeline for a graphics draw: the plain pipeline normally, or its masked twin when
+    /// `OMSetSampleMaskX` masks out pixels (falling back to plain until the twin is ready).
+    fn graphics_pipeline<'a>(&self) -> Option<&'a HostPipeline> {
+        let p = crate::pipeline::host_pipeline(self.pipeline as This)?;
+        if self.pixel_mask.is_none() {
+            return Some(p);
+        }
+        match crate::pipeline::host_pipeline_masked(self.pipeline as This) {
+            Some(masked) => {
+                crate::list::note_sample_mask_draw(true);
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::info!(
+                        "a draw under OMSetSampleMaskX is using its masked pixel shader (VICTORY_SAMPLE_MASK_X=1)"
+                    );
+                });
+                Some(masked)
+            }
+            None => {
+                crate::list::note_sample_mask_draw(false);
+                Some(p)
+            }
+        }
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
@@ -1997,6 +2038,9 @@ impl State {
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);
         }
+        if kind == victory_shader::emit::USER_PIXEL_MASK {
+            return self.pixel_mask.unwrap_or(0xf);
+        }
         if kind == USER_VIEW_BIAS {
             // The view begins on 16 bytes of the copy the address finds
             // (`root_uav`, `root_srv_table`).
@@ -2145,7 +2189,7 @@ impl State {
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return prepare_failed!(self, SkippedPipeline);
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = self.graphics_pipeline() else {
             return prepare_failed!(self, MissingHostPipeline);
         };
         if p.compute || p.mesh != mesh {
@@ -2963,6 +3007,9 @@ impl State {
         const ONCE: usize = usize::MAX - 0x5e;
         if !list.first_use(ONCE) {
             return Some(gpu);
+        }
+        if crate::copykeep::on() {
+            crate::copykeep::restore_due(list);
         }
         // The list may outlive the title's heap object, which owns the table.
         if let Some(buffer) = host.strides_buffer() {
@@ -6007,6 +6054,7 @@ impl State {
             && let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && match role {
                 crate::ambient::Role::Miss => crate::ambient::specular().is_some() || crate::ambient_sky::sky_bound().is_some(),
+                crate::ambient::Role::Alpha => crate::ambient::alpha() > 0.0,
                 role => role.holds_image() && crate::ambient_reflect::follows(None, count.is_some()),
             }
             && crate::ambient::on(role)
@@ -6129,7 +6177,12 @@ impl State {
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let p = if kind == DISPATCH {
+            crate::pipeline::host_pipeline(self.pipeline as This)
+        } else {
+            self.graphics_pipeline()
+        };
+        let Some(p) = p else {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             crate::drop_why::set("MissingHostPipeline");
@@ -7731,5 +7784,28 @@ mod tests {
         list.close();
         list.reset();
         assert_eq!(list.cbv_epoch(), 0);
+    }
+
+    #[test]
+    fn sample_mask_reaches_host_word_and_resets_on_list_reset() {
+        let word = |s: &State| s.host_word(false, victory_shader::emit::USER_PIXEL_MASK, 0, 0, None);
+        let mut s = State::default();
+        assert_eq!((s.pixel_mask, word(&s)), (None, 0xf));
+        s.set_sample_mask(0x0000_ffff_ffff_0000);
+        assert_eq!((s.pixel_mask, word(&s)), (Some(0b0110), 0b0110));
+        s.set_sample_mask(0xffff_0000_0000_ffff);
+        assert_eq!((s.pixel_mask, word(&s)), (Some(0b1001), 0b1001));
+        s.set_sample_mask(0x0000_0000_0000_ffff);
+        assert_eq!(word(&s), 0b0001);
+        s.set_sample_mask(0);
+        assert_eq!((s.pixel_mask, word(&s)), (Some(0), 0));
+        s.set_sample_mask(0x0001_0001_0001_0001);
+        assert_eq!((s.pixel_mask, word(&s)), (None, 0xf));
+        s.set_sample_mask(0x0000_ffff_ffff_0000);
+        s.set_sample_mask(u64::MAX);
+        assert_eq!((s.pixel_mask, word(&s)), (None, 0xf));
+        s.set_sample_mask(0x0000_ffff_ffff_0000);
+        s.reset(std::ptr::null());
+        assert_eq!((s.pixel_mask, word(&s)), (None, 0xf));
     }
 }

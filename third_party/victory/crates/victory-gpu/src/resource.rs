@@ -3311,6 +3311,15 @@ pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     hosted(this, true).map(|made| made.0)
 }
 
+/// A title texture's host copy if already made, without creating one (`crate::copykeep`).
+#[cfg(windows)]
+pub(crate) fn host_copy_now(this: This) -> Option<std::sync::Arc<HostTexture>> {
+    if this.is_null() {
+        return None;
+    }
+    hosted(this, false).map(|made| made.0)
+}
+
 /// A title texture's host copy and colour twin from one lookup (each
 /// lookup takes the texture's lock), for a draw's read, which uses both.
 #[cfg(windows)]
@@ -3759,6 +3768,7 @@ impl Drop for Resource {
         // in it, under its lock.
         if self.desc.dimension != BUFFER {
             let address = std::ptr::from_ref::<Resource>(self) as usize;
+            crate::copykeep::forget(address);
             crate::texback::released(address);
             textures().remove(&address);
             if !fills(&self.desc) {

@@ -91,6 +91,10 @@ pub(crate) enum Role {
     /// Keeps the reflections' history (`CS_UpdateHistory`): only with
     /// `VICTORY_REFLECT_KNEE` set.
     Knee,
+    /// Filters the light of transparent surfaces and particles (`CS_SpatialFilterAlpha`,
+    /// 32x16x64 frustum volume of R11G11B10_FLOAT): only with `VICTORY_AMBIENT_ALPHA` > 0.
+    /// Ported from ProjectLeonida/mandy `915f7654` (after KyleS98/VIctory-Neo `a6e85c6`).
+    Alpha,
 }
 
 impl Role {
@@ -110,6 +114,8 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
         Some(Role::Radiance)
     } else if has(b"CS_AccumulateLocalLightInscatteringVolume") {
         Some(Role::Air)
+    } else if has(b"CS_SpatialFilterAlpha") {
+        Some(Role::Alpha)
     } else if is_miss(container) {
         // Whatever the switches: the sky bound (`crate::ambient_sky`) can be
         // turned on while running; `crate::draw` `miss_views` does nothing
@@ -273,7 +279,7 @@ fn rays_find(role: Role, ray_tracing: bool, reflections: bool, probes: bool) -> 
     match role {
         _ if !ray_tracing => true,
         Role::Miss | Role::Reflect | Role::Knee => reflections,
-        Role::Resolve | Role::Radiance | Role::Air => probes,
+        Role::Resolve | Role::Radiance | Role::Air | Role::Alpha => probes,
     }
 }
 
@@ -284,8 +290,9 @@ pub(crate) fn light_asked(role: Role) -> bool {
     match (role, set()) {
         (Role::Radiance, Set::Off) => specular().is_some() || floor,
         (Role::Resolve, Set::Off) => floor,
-        (_, Set::Off) | (Role::Air, Set::Constant(_)) => false,
+        (_, Set::Off) | (Role::Air | Role::Alpha, Set::Constant(_)) => false,
         (Role::Air, _) => air() > 0.0,
+        (Role::Alpha, _) => alpha() > 0.0,
         _ => true,
     }
 }
@@ -341,6 +348,17 @@ pub(crate) fn specular_alpha() -> bool {
 /// (`VICTORY_AMBIENT_AIR=<multiple>`; unset or 0: what the title has).
 fn air() -> f32 {
     static SET: victory_core::settings::Live = victory_core::settings::Live::new("VICTORY_AMBIENT_AIR", |v| {
+        let set = v.unwrap_or_default();
+        u64::from(set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0).unwrap_or(0.0).to_bits())
+    });
+    f32::from_bits(SET.get() as u32)
+}
+
+/// The most light transparent surfaces and particles (glass, smoke, spray, dust) get from their
+/// 32x16x64 frustum volume (`CS_SpatialFilterAlpha`), as a multiple of the ambient light around
+/// (`VICTORY_AMBIENT_ALPHA=<multiple>`; unset or 0: off).
+pub(crate) fn alpha() -> f32 {
+    static SET: victory_core::settings::Live = victory_core::settings::Live::new("VICTORY_AMBIENT_ALPHA", |v| {
         let set = v.unwrap_or_default();
         u64::from(set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0).unwrap_or(0.0).to_bits())
     });
@@ -1430,6 +1448,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     if role == Role::Air && (constant > 0.0 || air() == 0.0) {
         return false;
     }
+    if role == Role::Alpha && (constant > 0.0 || alpha() == 0.0) {
+        return false;
+    }
     static SAID: Mutex<u32> = Mutex::new(0);
     {
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
@@ -1467,7 +1488,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[7] = views.depth_size[1];
     words[8] = follow.to_bits();
     words[9] = held.map_or_else(|| day.bound.unwrap_or_else(most), |h| h.1).to_bits();
-    words[10] = air().to_bits();
+    words[10] = if role == Role::Alpha { alpha() } else { air() }.to_bits();
     words[11] = jump.to_bits();
     let (floor_level, floor_mode) = match floor_set {
         crate::ambient_day::Floor::Off => (0.0f32, 0.0f32),
@@ -1530,7 +1551,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     run(epso, 1, 1, 1);
                 }
             }
-            Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
+            Role::Air | Role::Alpha => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
             Role::Resolve => {
                 if constant == 0.0 {
                     run(&pass.place, 8, 9, 1);
@@ -1660,6 +1681,7 @@ mod tests {
         use victory_core::settings::check_live;
         check_live("VICTORY_AMBIENT", "0.5", set, Set::Off, Set::Estimate(0.5));
         check_live("VICTORY_AMBIENT_AIR", "2", air, 0.0, 2.0);
+        check_live("VICTORY_AMBIENT_ALPHA", "4", alpha, 0.0, 4.0);
         check_live("VICTORY_AMBIENT_MOST", "1.5", most, 4.0, 1.5);
         check_live("VICTORY_AMBIENT_SETTLE", "100,2", settle, Some(Settle { ms: 250.0, jump: 3.0 }), Some(Settle { ms: 100.0, jump: 2.0 }));
         check_live("VICTORY_AMBIENT_SHADE", "0.5", shade, [1.0, 0.6], [0.5, 0.6]);
@@ -1671,7 +1693,7 @@ mod tests {
     /// reflection stand-ins step aside, the diffuse one stays.
     #[test]
     fn stand_ins_step_aside_where_the_rays_find_something() {
-        let all = [Role::Resolve, Role::Radiance, Role::Air, Role::Miss, Role::Reflect, Role::Knee];
+        let all = [Role::Resolve, Role::Radiance, Role::Air, Role::Alpha, Role::Miss, Role::Reflect, Role::Knee];
         for role in all {
             assert!(rays_find(role, false, false, false), "{role:?}");
             assert!(rays_find(role, true, true, true), "{role:?}");
@@ -1680,7 +1702,7 @@ mod tests {
         for role in [Role::Miss, Role::Reflect, Role::Knee] {
             assert!(rays_find(role, true, true, false), "{role:?}");
         }
-        for role in [Role::Resolve, Role::Radiance, Role::Air] {
+        for role in [Role::Resolve, Role::Radiance, Role::Air, Role::Alpha] {
             assert!(!rays_find(role, true, true, false), "{role:?}");
         }
         // RAYMISS_LEAVE_OUT steps aside whenever RT reflections are actively traced.
@@ -1827,13 +1849,15 @@ mod tests {
         assert_eq!(role(b"..CS_ScreenProbes_TemporalResolve_a911b49c_Wrapped.."), Some(Role::Resolve));
         assert_eq!(role(b"..CS_CacheScreenSpaceRadiance_eed2fc35.."), Some(Role::Radiance));
         assert_eq!(role(b"CS_AccumulateLocalLightInscatteringVolume_7e2f5eef"), Some(Role::Air));
+        assert_eq!(role(b"..indirect_light_probes:CS_SpatialFilterAlpha_08e7839f_Wrapped.."), Some(Role::Alpha));
+        assert_eq!(role(b"..CS_VarianceFilterAlpha_b92710bc_Wrapped.."), None);
         assert_eq!(role(b"CS_TemporalResolve"), None);
     }
 
     #[test]
     fn probe_no_ambient_steps_aside_only_for_diffuse_resolve() {
         assert!(probe_steps_aside(Role::Resolve, true, true));
-        for other in [Role::Radiance, Role::Air, Role::Miss, Role::Reflect, Role::Knee] {
+        for other in [Role::Radiance, Role::Air, Role::Alpha, Role::Miss, Role::Reflect, Role::Knee] {
             assert!(!probe_steps_aside(other, true, true), "{other:?} stays on");
         }
         assert!(!probe_steps_aside(Role::Resolve, false, true));

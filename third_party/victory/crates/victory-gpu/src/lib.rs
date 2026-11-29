@@ -27,6 +27,8 @@ mod card_sync_upload;
 mod cold_skip;
 pub mod console;
 #[cfg(windows)]
+mod copykeep;
+#[cfg(windows)]
 mod commitline;
 #[cfg(windows)]
 mod commit_rest;

@@ -105,6 +105,8 @@ mod uav_address_tests;
 #[cfg(all(test, windows))]
 mod diff_tests;
 #[cfg(all(test, windows))]
+mod filter3d_tests;
+#[cfg(all(test, windows))]
 mod envbrdf_tests;
 #[cfg(all(test, windows))]
 mod intersect_tests;
@@ -167,6 +169,20 @@ pub use mesh_launch::{LAUNCH_SPACE, mesh_payload_bytes};
 pub use sampler::StaticSampler;
 pub use lower::set_host_max_wave;
 pub use lower::with_uniform_strict;
+pub use lower::pixel_mask::{PixelMask, with_pixel_mask};
+
+/// The row of its output signature a translated vertex or mesh program (`dxil`, as [`translate`]
+/// makes it) writes `SV_Position` in: where a pixel program translated for the console's sample
+/// mask reads the position when its own signature has none ([`PixelMask::position_row`]).
+/// `None` when it writes none, or the container does not parse.
+pub fn position_row(dxil: &[u8]) -> Option<u32> {
+    let c = Container::parse(dxil).ok()?;
+    signature(c.part(FourCC::OSG1)?.data)
+        .ok()?
+        .into_iter()
+        .find(|e| e.kind == 3)?
+        .row
+}
 pub use rect::rect_list_gs;
 pub use glass_splice::{GLASS_TRACE, Marker, native_glass};
 pub use shadow_splice::native_shadow;
@@ -184,7 +200,7 @@ pub use shader::{
     title_remap_len, FULL_REMAP, set_title_remap_full, title_remap_full, FAULT_DWORDS, FAULT_FLAG,
     set_title_fault_slot, title_fault_slot, SLOT_VIEW_ADDRESSES, VIEW_ADDRESSES_COUNT,
     SLOT_BUFFER_RANGES, BUFFER_RANGES_COUNT, BUFFER_RANGE_DIRECT, USER_TABLE_SLOT, TABLE_SLOT_KEPT, NO_TABLE_SLOT,
-    LOOP_CAP_PROGRAMS, SLOT_LOOP_CAP, USER_LOOP_CAP_ID,
+    LOOP_CAP_PROGRAMS, SLOT_LOOP_CAP, USER_LOOP_CAP_ID, USER_PIXEL_MASK, quad_pixels, quad_place,
 };
 pub use lower::thread_limit::on as dispatchx_mask;
 pub use lower::heap_address::on as heap_view_address;
@@ -200,6 +216,7 @@ pub use bitcode::opt::arms::on as select_arms;
 pub use div_zero::on as div_inf_zero;
 pub use denorm::mode as fp32_denorm;
 pub use lower::scrub_keep_int;
+pub use lower::image::filter_3d_on as filter_3d;
 pub(crate) use lower::isa_fixes;
 
 /// The loop limit without an override: 2^20.

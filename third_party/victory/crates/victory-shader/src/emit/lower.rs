@@ -45,6 +45,8 @@ mod dpp;
 /// shares the emitter's state.
 #[path = "descriptor_data.rs"]
 mod descriptor_data;
+#[path = "pixel_mask.rs"]
+pub(super) mod pixel_mask;
 #[path = "heap_address.rs"]
 pub(super) mod heap_address;
 #[path = "buffer_address.rs"]
@@ -130,7 +132,7 @@ use resinfo::{packed_resinfo, primitive_index_mask, resinfo_sizes, window_proper
 
 /// Image sampling, loads and stores (`image_*`), a child module so it shares the emitter's state.
 #[path = "image.rs"]
-mod image;
+pub(super) mod image;
 
 /// Buffer loads, stores and atomics (`buffer_*`, `tbuffer_*`), a child module so it shares the
 /// emitter's state.
@@ -2437,6 +2439,11 @@ impl<'a> Lower<'a> {
             let r = self.inputs();
             self.swap_lanes();
             r?;
+        }
+        if self.s.pixel
+            && let Some(mask) = pixel_mask::current()
+        {
+            self.emit_pixel_mask(mask).map_err(|w| unsupported(0, w))?;
         }
         if let Some(mesh) = self.s.mesh {
             self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;

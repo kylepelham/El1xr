@@ -85,6 +85,13 @@ pub(crate) struct Shader {
     /// Its number in the loop cap buffer (`crate::loop_cap`), given on first asking.
     #[cfg(windows)]
     loop_cap: OnceLock<u32>,
+    /// A pixel shader translated for draws under the console's sample mask ([`Shader::masked`]);
+    /// `None` for the title's own plain shader.
+    #[cfg(windows)]
+    pub(crate) mask: Option<victory_shader::emit::PixelMask>,
+    /// This shader's masked twins, one for each `SV_Position` row form requested.
+    #[cfg(windows)]
+    masked_twins: Mutex<Vec<Arc<Shader>>>,
 }
 
 impl Shader {
@@ -131,6 +138,10 @@ impl Shader {
 impl std::fmt::Debug for Shader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{} {}", self.stage, self.hash)?;
+        #[cfg(windows)]
+        if self.mask.is_some() {
+            write!(f, " masked")?;
+        }
         match program_name(&self.container) {
             Some(name) => write!(f, " {name}"),
             None => Ok(()),
@@ -243,6 +254,10 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 chain: OnceLock::new(),
                 #[cfg(windows)]
                 loop_cap: OnceLock::new(),
+                #[cfg(windows)]
+                mask: None,
+                #[cfg(windows)]
+                masked_twins: Mutex::new(Vec::new()),
             })
         })
         .clone()
@@ -270,6 +285,8 @@ pub fn warm(stage: &'static str, container: &[u8], compute: bool) -> (bool, Opti
         bake: OnceLock::new(),
         chain: OnceLock::new(),
         loop_cap: OnceLock::new(),
+        mask: None,
+        masked_twins: Mutex::new(Vec::new()),
     });
     let translated = shader.translated().is_some();
     let made = (translated && compute)
@@ -382,7 +399,46 @@ impl Shader {
     /// The host DXIL of a translated shader: kept, or translated again from the container
     /// (a hit in the shader cache) after [`Shader::release_dxil`].
     pub(crate) fn dxil(&self) -> Option<Arc<Vec<u8>>> {
-        self.dxil_with(|c| crate::shader_cache::host_shader(c).ok().map(|h| h.dxil))
+        let mask = self.mask;
+        self.dxil_with(|c| {
+            match mask {
+                Some(mask) => crate::shader_cache::host_shader_masked(c, mask),
+                None => crate::shader_cache::host_shader(c),
+            }
+            .ok()
+            .map(|h| h.dxil)
+        })
+    }
+
+    /// The translation if it is already made, without triggering translation on this thread.
+    fn translation_made(&self) -> Option<&Translated> {
+        self.translated.get()?.as_ref()
+    }
+
+    /// This pixel shader as translated for draws under the console's sample mask
+    /// (`victory_shader::emit::with_pixel_mask`), made once per `PixelMask` form.
+    pub(crate) fn masked(&self, mask: victory_shader::emit::PixelMask) -> Arc<Shader> {
+        let mut twins = self.masked_twins.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(twin) = twins.iter().find(|t| t.mask == Some(mask)) {
+            return twin.clone();
+        }
+        let twin = Arc::new(Shader {
+            stage: self.stage,
+            hash: self.hash.clone(),
+            container: self.container.clone(),
+            ambient: None,
+            hdr: None,
+            translated: OnceLock::new(),
+            skin: OnceLock::new(),
+            zero: OnceLock::new(),
+            bake: OnceLock::new(),
+            chain: OnceLock::new(),
+            loop_cap: OnceLock::new(),
+            mask: Some(mask),
+            masked_twins: Mutex::new(Vec::new()),
+        });
+        twins.push(twin.clone());
+        twin
     }
 
     /// Like [`Shader::dxil`], taking the reloader (for disk-cache reload tests).
@@ -443,13 +499,17 @@ impl Shader {
         let done = self.translated
             .get_or_init(|| {
                 let _hitch = crate::hitch::span(crate::hitch::Phase::ShaderTranslate);
-                let done = translate(&self.container);
+                let done = translate(&self.container, self.mask);
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
                 if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
                     let dir = std::path::PathBuf::from(dir);
                     let _ = std::fs::create_dir_all(&dir);
-                    let stem = format!("{}.{}", self.hash, self.stage);
+                    let masked = match self.mask {
+                        Some(m) => format!(".mask{}", m.position_row.map_or_else(String::new, |r| r.to_string())),
+                        None => String::new(),
+                    };
+                    let stem = format!("{}.{}{masked}", self.hash, self.stage);
                     let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
                     if let Ok(t) = &done {
                         let _ = std::fs::write(
@@ -477,9 +537,15 @@ impl Shader {
                     Ok(t) => tracing::info!(
                         stage = self.stage,
                         hash = %self.hash,
+                        masked = self.mask.is_some(),
                         user_data = t.host.user_data.len(),
                         samplers = t.host.samplers.len(),
                         "shader translated"
+                    ),
+                    Err(e) if self.mask.is_some() => tracing::warn!(
+                        hash = %self.hash,
+                        error = %e,
+                        "a pixel shader does not translate for draws under a sample mask: those draws draw every pixel"
                     ),
                     #[cfg(windows)]
                     Err(e) if translate_ahead::on_ahead_thread() => translate_ahead::refused_ahead(
@@ -525,7 +591,10 @@ impl Shader {
 }
 
 #[cfg(windows)]
-fn translate(container: &[u8]) -> Result<Translated, String> {
+fn translate(
+    container: &[u8],
+    mask: Option<victory_shader::emit::PixelMask>,
+) -> Result<Translated, String> {
     use victory_shader::{Container, HwStage};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
@@ -534,7 +603,10 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let mut host = crate::shader_cache::host_shader(container)?;
+    let mut host = match mask {
+        Some(mask) => crate::shader_cache::host_shader_masked(container, mask)?,
+        None => crate::shader_cache::host_shader(container)?,
+    };
     let dxil = Mutex::new(Some(Arc::new(std::mem::take(&mut host.dxil))));
     let stores = programs.is_empty() || programs.iter().any(stores);
     let memory_stores = programs.is_empty() || programs.iter().any(memory_stores);
@@ -1009,6 +1081,12 @@ pub(crate) fn compute_group(this: This, group: bool) -> Option<(String, Option<[
     })
 }
 
+/// Whether the title's pipeline `this` is a graphics pipeline (it has a graphics state).
+#[cfg(windows)]
+pub(crate) fn is_graphics(this: This) -> bool {
+    !this.is_null() && pipeline(this).host.graphics.is_some()
+}
+
 /// Whether the title's pipeline `this` is one of the structure builder's.
 #[cfg(windows)]
 pub(crate) fn is_builder(this: This) -> bool {
@@ -1185,6 +1263,10 @@ struct Pipeline {
     /// (by a worker: the title may release the pipeline meanwhile).
     #[cfg(windows)]
     host: Arc<make::Pending>,
+    /// The host pipeline with its pixel shader translated for `OMSetSampleMaskX`
+    /// ([`host_pipeline_masked`]); `None` without a pixel shader.
+    #[cfg(windows)]
+    masked: OnceLock<Option<Arc<make::Pending>>>,
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
@@ -1287,6 +1369,43 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
         return None;
     }
     make::ready(&pipeline(this).host)
+}
+
+/// The host pipeline of a title pipeline for a draw under `OMSetSampleMaskX`: its pixel shader
+/// discards the pixels of each 2x2 quad the mask leaves out (`victory_shader::emit::with_pixel_mask`).
+/// Returns `None` while being built, without a pixel shader, or if refused (the draw uses the plain
+/// pipeline meanwhile). Ported from ProjectLeonida/mandy `0807f9cb`.
+#[cfg(windows)]
+pub(crate) fn host_pipeline_masked<'a>(this: This) -> Option<&'a host::HostPipeline> {
+    if this.is_null() {
+        return None;
+    }
+    let p = pipeline(this);
+    let masked = match p.masked.get() {
+        Some(masked) => masked.as_ref()?,
+        None => {
+            let ps = p.shaders.iter().position(|s| s.stage == "pixel");
+            let before = p.shaders.iter().find(|s| matches!(s.stage, "vertex" | "mesh"));
+            // Wait until the stage before is already translated so we do not translate on this thread.
+            let position_row = match (ps, before) {
+                (Some(_), Some(before)) => {
+                    before.translation_made()?;
+                    let dxil = before.dxil()?;
+                    victory_shader::emit::position_row(&dxil)
+                }
+                _ => None,
+            };
+            p.masked
+                .get_or_init(|| {
+                    let mut shaders = p.shaders.clone();
+                    shaders[ps?] = shaders[ps?].masked(victory_shader::emit::PixelMask { position_row });
+                    let graphics = p.host.graphics.as_deref().map(|g| Box::new(g.clone()));
+                    Some(Arc::new(make::Pending::new(shaders, graphics)))
+                })
+                .as_ref()?
+        }
+    };
+    make::made_or_start(masked)
 }
 
 /// At present `frame`: the line for a frame that dropped passes over the
@@ -1542,6 +1661,8 @@ fn hand_out(
         packet: [0; 8],
         #[cfg(windows)]
         host,
+        #[cfg(windows)]
+        masked: OnceLock::new(),
         #[cfg(windows)]
         builder,
         #[cfg(windows)]
@@ -2105,6 +2226,8 @@ mod tests {
             bake: OnceLock::new(),
             chain: OnceLock::new(),
             loop_cap: OnceLock::new(),
+            mask: None,
+            masked_twins: Mutex::new(Vec::new()),
         };
 
         // 3. Dropping DXIL frees the resident bytes and updates KEPT[3].
