@@ -54,6 +54,8 @@ pub(crate) mod buffer_ranges;
 /// (faultcut, #435) `VICTORY_SYNC_SHADOW=1`: heap-sync compares records against their last bytes.
 pub(crate) mod copied_shadow;
 pub(crate) mod view_cache;
+/// (watchcut, #448) `VICTORY_HEAP_SYNC_4K=1`: slots looked at and not compared whose record may be new.
+pub(crate) mod sync_4k_prints;
 pub(crate) mod fast_alloc;
 pub(crate) mod keep_per_list;
 pub(crate) mod miss_diag;
