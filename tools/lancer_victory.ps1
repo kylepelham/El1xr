@@ -198,6 +198,17 @@ if ($useDiag) {
 # Always ask cargo unless -SkipBuild is passed: cargo does nothing when victory.exe is current, and rebuilds it after
 # a pull that changes third_party/victory (an old victory.exe would ignore the settings the new tree reads).
 Write-Host 'El1xr by Bone/Nevaa, running on VIctory (Marvisak and contributors).'
+# Windows resets the GPU after 2 s without a response (TDR); some of the title's GPU work (shader warm-up, the BVH
+# builder, long compute chains) can run longer on the first frames, which ends the run with DXGI_ERROR_DEVICE_HUNG
+# (0x887A0006). 10 s is what the maintainers run with.
+$tdrKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers'
+$tdr = (Get-ItemProperty -LiteralPath $tdrKey -Name TdrDelay -ErrorAction SilentlyContinue).TdrDelay
+if ($null -eq $tdr -or $tdr -lt 10) {
+    Write-Warning ("GPU timeout (TdrDelay) is $(if ($null -eq $tdr) { 'the Windows default of 2 s' } else { "$tdr s" }): " +
+        'a long GPU stall can end the game with DXGI_ERROR_DEVICE_HUNG (0x887A0006). To raise it to 10 s, run in an ' +
+        'administrator PowerShell, then reboot: ' +
+        "Set-ItemProperty '$tdrKey' TdrDelay 10 -Type DWord; Set-ItemProperty '$tdrKey' TdrDdiDelay 10 -Type DWord")
+}
 if ($SkipBuild) {
     if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
         throw "-SkipBuild requested but '$exe' does not exist (build it first with dev.py build or cargo build)."
