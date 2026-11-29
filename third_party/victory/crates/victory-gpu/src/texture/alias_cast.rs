@@ -155,7 +155,7 @@ pub(crate) fn create_committed_castable(
     let mut resource: Option<ID3D12Resource> = None;
     // SAFETY: a valid description, castable format list and out pointer.
     let made = unsafe {
-        dev10.CreateCommittedResource3(
+        crate::resalloc::timed(crate::resalloc::Site::Castable, || dev10.CreateCommittedResource3(
             &heap,
             D3D12_HEAP_FLAG_NONE,
             &desc1,
@@ -164,7 +164,7 @@ pub(crate) fn create_committed_castable(
             None,
             Some(&castable),
             &mut resource,
-        )
+        ))
     };
     if let Err(e) = made {
         static ONCE: std::sync::Once = std::sync::Once::new();
