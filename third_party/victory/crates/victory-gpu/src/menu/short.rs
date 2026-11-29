@@ -338,6 +338,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_TITLE_BOOST", "Keeps the priority boost on when the title asks to turn it off."),
     ("VICTORY_TITLE_HEAP_EXTRA_MB", "A larger title render target heap: room for DLAA at the whole 4K output."),
     ("VICTORY_TITLE_PATH", "Logs which title thread ends each frame and our time on it."),
+    ("VICTORY_TITLE_PRIORITY_MOST", "Caps the title's thread priorities so they stop pre-empting our submit thread."),
     ("VICTORY_TITLE_TARGET_POOL_MB", "A larger pool for the title's render targets: native 4K needs 1536."),
     ("VICTORY_TITLE_WAITS", "Logs title-thread write faults and which die title and our threads ran."),
     ("VICTORY_TREE_CULL_WIDE", "Runs the four tree instance-culling compute shaders wave-wide."),
