@@ -1381,6 +1381,7 @@ pub(crate) mod find_facts;
 #[cfg(windows)]
 pub(crate) mod idle_sweep;
 pub(crate) mod host_side_fast;
+pub(crate) mod view_gen;
 pub(crate) mod console_formats;
 #[cfg(test)]
 mod format_table_tests;
@@ -1760,7 +1761,7 @@ pub(crate) fn test_let_go_host_copy(this: This) {
         crate::texture::unstage(this);
         let gone = made.take();
         r.host.made_gen.store(host_side_fast::next_gen(), std::sync::atomic::Ordering::Release);
-        bump_view_epoch();
+        view_gen::let_go(this as usize);
         gone
     };
     if gone.is_some() {
@@ -2819,7 +2820,7 @@ pub(crate) fn let_go_idle() {
                 crate::texture::unstage(at as This);
                 let gone = made.take();
                 r.host.made_gen.store(host_side_fast::next_gen(), std::sync::atomic::Ordering::Release);
-                bump_view_epoch();
+                view_gen::let_go(at);
                 gone
             } else {
                 None
@@ -3033,7 +3034,7 @@ fn slot_evict_with(all: &std::collections::BTreeSet<usize>, need: u64, idle_ms: 
                     .store(crate::host::moment().max(1), Relaxed);
                 let gone = made.take();
                 r.host.made_gen.store(host_side_fast::next_gen(), std::sync::atomic::Ordering::Release);
-                bump_view_epoch();
+                view_gen::let_go(at);
                 gone
             } else {
                 None

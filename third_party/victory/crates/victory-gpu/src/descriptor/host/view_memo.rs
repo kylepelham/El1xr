@@ -96,6 +96,8 @@ pub(crate) fn keep_on() -> bool {
 static KEPT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// The epochs at the last line (bumps per frame).
 static EPOCHS_SEEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Texture let-goes at the last line (`resource::view_gen`).
+static LET_GOES_SEEN: AtomicU64 = AtomicU64::new(0);
 
 /// Single-instruction multiply-rotate hasher for 64-bit record keys `(idx | gen << 32)`.
 #[derive(Default, Clone)]
@@ -353,6 +355,36 @@ struct MemoEntry {
     kind: Kind,
     epoch: u64,
     kept: ID3D12Resource,
+    /// (tablereuse, `VICTORY_MEMO_TEXTURE_GEN`) The title texture whose host copy the
+    /// descriptor shows (0: a buffer view) and its let-go counter (`resource::view_gen`).
+    texture: usize,
+    texture_gen: u32,
+}
+
+impl MemoEntry {
+    /// Whether nothing it shows changed since it was made: its kind's epoch, and its texture's
+    /// let-go counter.
+    #[inline]
+    fn valid(&self) -> bool {
+        self.epoch == self.kind.epoch()
+            && (self.texture == 0 || crate::resource::view_gen::of(self.texture) == self.texture_gen)
+    }
+}
+
+/// The title texture whose host copy a texture view's descriptor shows: the view's own, or the
+/// one a placed view resolves to (0: none, or a buffer).
+fn shown_texture(kind: Kind, view: &View) -> usize {
+    if kind != Kind::Texture {
+        return 0;
+    }
+    match view {
+        View::Shader(r, _) | View::Unordered(r, _, _) => *r,
+        View::Placed(..) => match placed_texture(view) {
+            Some(View::Shader(r, _) | View::Unordered(r, _, _)) => r,
+            _ => 0,
+        },
+        _ => 0,
+    }
 }
 
 /// Per-thread private CPU-only descriptor heap and record memo for one
@@ -365,8 +397,8 @@ pub(super) struct ViewMemo {
     next: u32,
     local_hits: u64,
     entries: HashMap<u64, MemoEntry, FastU64State>,
-    /// The epochs at the last sweep of stale entries.
-    swept: (u64, u64),
+    /// The epochs and texture let-goes at the last sweep of stale entries.
+    swept: (u64, u64, u64),
     /// Overrides the keep switch (tests, benches).
     force_keep: Option<bool>,
 }
@@ -397,7 +429,7 @@ impl ViewMemo {
                 next: 0,
                 local_hits: 0,
                 entries: HashMap::with_capacity_and_hasher(256, FastU64State),
-                swept: (0, 0),
+                swept: (0, 0, 0),
                 force_keep: None,
             })
         }
@@ -447,12 +479,16 @@ impl ViewMemo {
     /// Lets stale entries go (and the resources they hold), once an epoch moved since the last
     /// sweep. Their slots come back when the heap wraps.
     fn sweep(&mut self) {
-        let now = (Kind::Texture.epoch(), Kind::Buffer.epoch());
+        let now = (
+            Kind::Texture.epoch(),
+            Kind::Buffer.epoch(),
+            crate::resource::view_gen::let_goes(),
+        );
         if now == self.swept {
             return;
         }
         self.swept = now;
-        self.entries.retain(|_, e| e.epoch == e.kind.epoch());
+        self.entries.retain(|_, e| e.valid());
     }
 
     pub(super) fn clear(&mut self) {
@@ -499,7 +535,7 @@ impl ViewMemo {
         let key = record_key(words);
         // Fast path: memo hit with matching resource/shadow epoch (zero locks, zero atomic RMW).
         let hit = match self.entries.get_mut(&key) {
-            Some(e) if e.epoch == e.kind.epoch() => {
+            Some(e) if e.valid() => {
                 if e.recording == recording {
                     true
                 } else if keeps {
@@ -574,7 +610,7 @@ impl ViewMemo {
             if !batch.is_empty() {
                 flush(batch, self.start, self.step);
             }
-            if o.epoch != o.kind.epoch() {
+            if !o.valid() {
                 COUNTS[2].fetch_add(1, Relaxed);
             }
         }
@@ -585,6 +621,9 @@ impl ViewMemo {
         // *after* updating its map, so a miss that saw pre-mutation state stores
         // the old epoch and misses again on the next draw.
         let epoch_before = kind.epoch();
+        // The texture's let-go counter likewise, before its host copy is looked up.
+        let texture = shown_texture(kind, view);
+        let texture_gen = crate::resource::view_gen::of(texture);
         let local_slot = match old {
             Some(ref e) => e.slot,
             None => {
@@ -633,6 +672,8 @@ impl ViewMemo {
                 kind,
                 epoch: epoch_before,
                 kept,
+                texture,
+                texture_gen,
             },
         );
         if !batch.push_raw(dst_index, local_slot) {
@@ -760,6 +801,8 @@ pub(crate) fn line(frames: f64) {
     let k = KEPT.each_ref().map(|a| a.swap(0, Relaxed));
     let now = [Kind::Texture.epoch(), Kind::Buffer.epoch()];
     let bumps = [0, 1].map(|i| now[i].saturating_sub(EPOCHS_SEEN[i].swap(now[i], Relaxed)));
+    let let_goes = crate::resource::view_gen::let_goes();
+    let let_goes = let_goes.saturating_sub(LET_GOES_SEEN.swap(let_goes, Relaxed));
     if frames <= 0.0 || c.iter().all(|&n| n == 0) {
         return;
     }
@@ -767,7 +810,7 @@ pub(crate) fn line(frames: f64) {
         tracing::info!(
             "table view memo across lists per frame (VICTORY_TABLE_VIEW_MEMO_KEEP={}): {:.0} hits on an earlier list's entries; \
              misses (VICTORY_VIEW_MISS_DIAG): {:.0} records new to the thread, {:.0} valid from an earlier list, {:.0} stale; \
-             epoch bumps {:.1} texture, {:.1} buffer",
+             epoch bumps {:.1} texture, {:.1} buffer; {:.1} texture let-goes, each its own textures' (VICTORY_MEMO_TEXTURE_GEN={})",
             u8::from(keep_on()),
             k[0] as f64 / frames,
             k[1] as f64 / frames,
@@ -775,6 +818,8 @@ pub(crate) fn line(frames: f64) {
             k[3] as f64 / frames,
             bumps[0] as f64 / frames,
             bumps[1] as f64 / frames,
+            let_goes as f64 / frames,
+            u8::from(crate::resource::view_gen::on()),
         );
     }
     let avg = if c[3] > 0 {

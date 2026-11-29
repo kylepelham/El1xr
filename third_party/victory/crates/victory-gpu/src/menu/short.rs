@@ -229,6 +229,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_MEET_PRUNE", "Shader translator proves more loops uniform, avoiding slow fallbacks."),
     ("VICTORY_MEMORY_DIR_VRAM", "Keeps the raw-address page directory in card memory, not system RAM."),
     ("VICTORY_MEMORY_FAULT_ON_MISS", "Raw-address accesses write their fault note only on a page miss."),
+    ("VICTORY_MEMO_TEXTURE_GEN", "A texture let go makes stale only its own memoized views."),
     ("VICTORY_MENU_FILTER", "Adds search, Changed only filter, and Reset actions to the F9 menu."),
     ("VICTORY_MENU_PLAYER", "F9 opens a short player menu; everything else moves behind Advanced."),
     ("VICTORY_MENU_RENDER_INFO", "Resolution and upscaler rows show the render size; Reset goes native."),
