@@ -6251,7 +6251,9 @@ impl State {
         // (Neptune) `VICTORY_CLAMP_AFTER_WRITER=1`: a single record that shaders of the list write
         // runs raw once a pass of ours has made it safe in place (`crate::indirect::sanitized`);
         // when none can, it is clamped as before.
+        let excepted = crate::raw_except::excepted(self.pipeline);
         let shape = crate::indirect::after_writer()
+            && !excepted
             && matches!(kind, DRAW | INDEXED | MESH)
             && max == 1
             && count.is_none();
@@ -6288,7 +6290,7 @@ impl State {
         let raw = raw_all()
             && matches!(kind, DRAW | INDEXED | MESH | DISPATCH)
             && !split
-            && !crate::raw_except::excepted(self.pipeline);
+            && !excepted;
         // (El1xr) `VICTORY_RAW_CHECK`: a raw record is read first (`crate::indirect::raw_check`).
         let checked = if raw && !after_writer && !split_raw {
             crate::indirect::raw_check::check(list, (kind, stride, max), arguments, count, || {
@@ -6369,6 +6371,52 @@ impl State {
                 self.tile_args_watch(list, p, read, &args, count, (kind, stride, max), arguments);
             }
             if !idle {
+                let (args_flush, count_flush) = if crate::indirect::raw_barrier() {
+                    list.with_san(|s| {
+                        let af = s.flush_seq(
+                            args.id(),
+                            arguments as usize,
+                            arguments.saturating_add(len) as usize,
+                        );
+                        let cf = counter.as_ref().and_then(|(c, at)| {
+                            (c.id() != args.id())
+                                .then(|| {
+                                    s.flush_seq(
+                                        c.id(),
+                                        *at as usize,
+                                        at.saturating_add(4) as usize,
+                                    )
+                                })
+                                .flatten()
+                        });
+                        (af, cf)
+                    })
+                } else {
+                    (None, None)
+                };
+                if args_flush.is_some() || count_flush.is_some() {
+                    let mut pre: [Option<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER>; 3] =
+                        [None, None, None];
+                    let mut n = 0;
+                    if !after_writer {
+                        pre[n] = Some(crate::indirect::uav_barrier());
+                        n += 1;
+                    }
+                    if args_flush.is_some() {
+                        pre[n] = Some(crate::indirect::transition_indirect(&args.buffer, true));
+                        n += 1;
+                    }
+                    if let (Some(_), Some((c, _))) = (count_flush, counter.as_ref()) {
+                        pre[n] = Some(crate::indirect::transition_indirect(&c.buffer, true));
+                        n += 1;
+                    }
+                    let mut raw_pre = Vec::with_capacity(n);
+                    for b in pre.into_iter().take(n).flatten() {
+                        raw_pre.push(b);
+                    }
+                    // SAFETY: an open list and live host copies whose latest use on this list was UAV.
+                    unsafe { list.list.ResourceBarrier(&raw_pre) };
+                }
                 // SAFETY: an open list with everything set; the list keeps the host copies
                 // alive, and the signature is cached.
                 unsafe {
@@ -6381,6 +6429,25 @@ impl State {
                         counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
                     )
                 };
+                if args_flush.is_some() || count_flush.is_some() {
+                    let mut post = Vec::with_capacity(2);
+                    if args_flush.is_some() {
+                        post.push(crate::indirect::transition_indirect(&args.buffer, false));
+                    }
+                    if let (Some(_), Some((c, _))) = (count_flush, counter.as_ref()) {
+                        post.push(crate::indirect::transition_indirect(&c.buffer, false));
+                    }
+                    // SAFETY: an open list and live host copies left in INDIRECT_ARGUMENT above.
+                    unsafe { list.list.ResourceBarrier(&post) };
+                    list.with_san(|s| {
+                        if let Some(seq) = args_flush {
+                            s.mark_flushed(args.id(), seq);
+                        }
+                        if let (Some(seq), Some((c, _))) = (count_flush, counter.as_ref()) {
+                            s.mark_flushed(c.id(), seq);
+                        }
+                    });
+                }
             }
             if kind == MESH {
                 self.mesh_scissor(list, false);

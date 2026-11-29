@@ -2377,6 +2377,46 @@ mod tests {
         }
     }
 
+    /// trustno1-coder/VIctory-NVIDIA PR #892/#932: 256x256, 4-byte, 1-mip
+    /// `SW_64KB_R_X` ocean map tiled from padded linear rows (pitch 1040)
+    /// matches XCL's golden FNV-1a 64 digest on both Series S and Series X.
+    #[test]
+    fn render_xor_water_matches_both_consoles_with_padded_rows() {
+        let d = desc(256, 256, 1, 4, Swizzle::SW_64KB_R_X);
+        let pitch = 1040usize;
+        let mut linear = vec![0xfe_u8; 256 * pitch];
+        for y in 0..256usize {
+            for x in 0..256usize {
+                let v = (y * 256 + x) as u32;
+                linear[y * pitch + x * 4..][..4].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        for (pipes, want_fnv) in [
+            (Pipes::SERIES_S, 0xc0e9_4c4e_1b16_af25_u64),
+            (Pipes::SERIES_X, 0x4952_7ce7_01b6_e325_u64),
+        ] {
+            let l = Layout::for_gpu(&d, pipes, 0).unwrap();
+            let mut tiled = vec![0xbc_u8; l.size as usize];
+            l.tile(&mut tiled, 0, 0, &linear, pitch, 256 * pitch).unwrap();
+            let mut h = 0xcbf2_9ce4_8422_2325_u64;
+            for &b in &tiled {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            assert_eq!(h, want_fnv, "XCL SW_64KB_R_X digest mismatch for {pipes:?}");
+            for y in 0..256u32 {
+                for x in 0..256u32 {
+                    let at = l.offset(0, x, y, 0).unwrap() as usize;
+                    let got = u32::from_le_bytes(tiled[at..at + 4].try_into().unwrap());
+                    assert_eq!(got, y * 256 + x);
+                }
+            }
+            let mut back = vec![0xfe_u8; 256 * pitch];
+            l.detile(&tiled, 0, 0, &mut back, pitch, 256 * pitch).unwrap();
+            assert_eq!(back, linear);
+        }
+    }
+
     /// What lets copies repeat one row's runs on every row: the lowest
     /// address bit a row can flip (its y or slice bits, or the base swizzle
     /// from bit 8 up) is one no column flips.

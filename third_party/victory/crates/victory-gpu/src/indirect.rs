@@ -346,6 +346,15 @@ pub(crate) fn after_writer() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_CLAMP_AFTER_WRITER").is_some_and(|v| v == "1"))
 }
 
+/// (El1xr) `VICTORY_RAW_INDIRECT_BARRIER=1` (off by default): before a raw or post-writer
+/// `ExecuteIndirect` reads a buffer that shaders (or the sanitizer pass) wrote on the same list,
+/// transition that buffer `UNORDERED_ACCESS -> INDIRECT_ARGUMENT` (and back to `COMMON` after)
+/// so the GPU command processor sees the UAV writes on NVIDIA hardware.
+pub(crate) fn raw_barrier() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RAW_INDIRECT_BARRIER").is_some_and(|v| v == "1"))
+}
+
 /// Since the last frame line: sanitize passes, records they covered, records they made empty
 /// (counted on the card, taken at a later submission), readers run raw, readers that fell back.
 pub(crate) static SAN: [std::sync::atomic::AtomicU64; 5] =
@@ -401,6 +410,7 @@ pub(crate) struct San {
     writes: std::collections::HashMap<(usize, usize), u64>,
     passed: std::collections::HashMap<u64, u64>,
     clean: std::collections::HashMap<usize, (u32, u64)>,
+    raw_flushed: std::collections::HashMap<u64, u64>,
 }
 
 impl San {
@@ -423,6 +433,33 @@ impl San {
                     .iter()
                     .any(|(&(from, to), &w)| w > s && from < at + size && at < to)
         })
+    }
+
+    /// The write sequence that must be flushed `UNORDERED_ACCESS -> INDIRECT_ARGUMENT`
+    /// before a raw `ExecuteIndirect` reads `[from, to)` of `copy_id`, or `None` if no
+    /// shader write (overlapping `[from, to)`) or sanitizer pass touched `copy_id` since
+    /// its last flush on this list.
+    pub(crate) fn flush_seq(&self, copy_id: u64, from: usize, to: usize) -> Option<u64> {
+        let flushed = self.raw_flushed.get(&copy_id).copied().unwrap_or(0);
+        let write = self
+            .writes
+            .iter()
+            .filter(|&(&(a, b), _)| a < to && from < b)
+            .map(|(_, &w)| w)
+            .max()
+            .unwrap_or(0);
+        let san = self.passed.get(&copy_id).copied().unwrap_or(0);
+        let latest = write.max(san);
+        (latest > flushed).then_some(latest)
+    }
+
+    /// Records that `copy_id` was flushed `UNORDERED_ACCESS -> INDIRECT_ARGUMENT -> COMMON`
+    /// through sequence `seq`.
+    pub(crate) fn mark_flushed(&mut self, copy_id: u64, seq: u64) {
+        let e = self.raw_flushed.entry(copy_id).or_insert(0);
+        if seq > *e {
+            *e = seq;
+        }
     }
 }
 
@@ -577,7 +614,8 @@ fn pass(list: &HostList, args: &crate::shadow::Shadow, at: u64, kind: u32) -> Re
         l.ResourceBarrier(&[uav_barrier()]);
     }
     list.with_san(|s| {
-        s.passed.insert(args.id(), seq);
+        s.seq += 1;
+        s.passed.insert(args.id(), s.seq);
         for (a, k) in taken {
             s.clean.insert(a, (k, seq));
         }
@@ -954,6 +992,27 @@ fn done_on(list: &ID3D12GraphicsCommandList, scratch: &ID3D12Resource) {
             D3D12_RESOURCE_STATE_COMMON,
         )])
     };
+}
+
+/// Transitions a buffer between `UNORDERED_ACCESS` and `INDIRECT_ARGUMENT` (or back to `COMMON`)
+/// for raw `ExecuteIndirect` (`VICTORY_RAW_INDIRECT_BARRIER=1`).
+pub(crate) fn transition_indirect(
+    resource: &ID3D12Resource,
+    to_indirect: bool,
+) -> D3D12_RESOURCE_BARRIER {
+    if to_indirect {
+        transition(
+            resource,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+        )
+    } else {
+        transition(
+            resource,
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+            D3D12_RESOURCE_STATE_COMMON,
+        )
+    }
 }
 
 pub(crate) fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
