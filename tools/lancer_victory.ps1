@@ -373,6 +373,10 @@ if (-not $NoTunedSettings) {
         VICTORY_BUDGET_END_NO_WAIT       = '1'         # batch 5AF: budget end pass drops its redundant wait (~42 waits/frame, 0 slots lost)
         VICTORY_SUBPAGES_SKIP            = '1'         # batch 5AC/AF: 4 KiB guard refreshes skip the sub-page table (subpages 1.1 -> 0.05 ms)
         VICTORY_HEAP_KEEP_BATCH          = '1'         # batch 5AF: heap buffer keeps applied after the view makes (-7% per slot, identical state)
+        VICTORY_HEAP_NET_SPREAD          = '1'         # batch 5AF: safety-net heap pass spread over 8192-slot parts (hitches 7 -> 1, fps neutral)
+        VICTORY_AMBIENT_TILED            = '1'         # batch 5AF: ambient cover pass tiled (identical image)
+        VICTORY_SCRUB_KEEP_INT           = '1'         # batch 5AF: NaN scrub keeps integer outputs (110 pipelines, 0 refused, no specks)
+        VICTORY_FIXED_TRIPS_CHAIN        = '1'         # batch 5AF: fixed-trip loops chained, no loop cap on a467d848/8992ac65/f9b6e272 (fuller cell lighting)
         VICTORY_MENU                     = '1'         # in-game settings menu: F9 (or View+Menu held 1 s); inert while closed
     }
     foreach ($name in $tuned.Keys) {
