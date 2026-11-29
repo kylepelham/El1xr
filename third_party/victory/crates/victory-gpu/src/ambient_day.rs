@@ -254,7 +254,7 @@ mod tests {
 
     #[test]
     fn raymiss_clear_is_live_and_off_by_default() {
-        check_live("VICTORY_RAYMISS_CLEAR", "1", crate::draw::miss_clear_on, false, true);
+        check_live("VICTORY_RAYMISS_CLEAR", "1", crate::draw::miss_clear::miss_clear_on, false, true);
     }
 
     #[test]

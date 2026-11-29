@@ -6907,8 +6907,7 @@ mod skin_watch;
 mod tile_args_watch;
 mod zero_views;
 mod hdr_views;
-mod miss_clear;
-pub(crate) use miss_clear::miss_clear_on;
+pub(crate) mod miss_clear;
 
 /// The host command signature for one argument of `kind` with records
 /// `stride` bytes apart (no root arguments, so no root signature), made
