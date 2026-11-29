@@ -17,6 +17,7 @@
 
 mod expert;
 pub mod ray_tracing;
+pub mod rt_budget;
 pub mod schedule;
 mod table;
 
@@ -207,12 +208,14 @@ pub struct Loaded {
     pub problems: Vec<String>,
     /// What `VICTORY_RAY_TRACING=on` added ([`ray_tracing`]).
     pub ray_tracing: Option<String>,
+    /// What `VICTORY_RT_BUDGET_GUARD` decided ([`rt_budget`]).
+    pub rt_budget: Option<String>,
 }
 
 impl Loaded {
     /// The lines to log once logging is up; none when there was no file.
     pub fn lines(&self) -> Vec<String> {
-        let mut out: Vec<String> = self.ray_tracing.iter().cloned().collect();
+        let mut out: Vec<String> = self.rt_budget.iter().chain(&self.ray_tracing).cloned().collect();
         let Some(path) = &self.path else {
             return out;
         };
@@ -240,7 +243,26 @@ impl Loaded {
 /// `VICTORY_RAY_TRACING=on` adds ([`ray_tracing`]). Call it first in `main`,
 /// before any thread starts. Without a file and that switch nothing changes.
 pub fn init() -> Loaded {
+    init_with(|| None)
+}
+
+/// [`init`], with `card_budget_mb` (the card's memory budget in MB) for
+/// `VICTORY_RT_BUDGET_GUARD` ([`rt_budget`]): asked only with the guard on
+/// and `VICTORY_RAY_TRACING=on`; on a card too small for it ray tracing is
+/// turned off before anything reads the environment.
+pub fn init_with(card_budget_mb: impl FnOnce() -> Option<u64>) -> Loaded {
     let mut loaded = read_file();
+    let verdict = rt_budget::judge(
+        rt_budget::guard_level() > 0,
+        ray_tracing::on(),
+        rt_budget::forced(),
+        card_budget_mb,
+    );
+    if let Some(rt_budget::Verdict::TooSmall(mb)) = verdict {
+        // SAFETY: as in `read_file`: first in `main`, before any other thread.
+        unsafe { std::env::set_var(ray_tracing::NAME, "off") };
+        rt_budget::set_fell_back(mb);
+    }
     let value = std::env::var(ray_tracing::NAME).ok();
     let native_allowed = ray_tracing::native_on();
     let added = ray_tracing::expansion_with_native(value.as_deref(), native_allowed, |name| {
@@ -251,6 +273,7 @@ pub fn init() -> Loaded {
         unsafe { std::env::set_var(name, v) };
     }
     loaded.ray_tracing = ray_tracing::line_with_native(value.as_deref(), native_allowed, &added);
+    loaded.rt_budget = verdict.map(rt_budget::line);
     loaded
 }
 
@@ -283,6 +306,7 @@ fn read_file() -> Loaded {
         overridden,
         problems,
         ray_tracing: None,
+        rt_budget: None,
     };
     let mut s = store();
     s.start = file.clone();

@@ -3437,6 +3437,7 @@ pub(crate) fn take_snapshots() {
     if snaps.is_empty() {
         return;
     }
+    crate::rt_budget::note_snapshots(snaps.iter().map(|&(_, _, len)| len as u64).sum());
     wide(copy_jobs(snaps));
 }
 
