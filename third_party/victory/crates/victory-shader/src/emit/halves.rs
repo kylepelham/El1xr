@@ -362,6 +362,26 @@ impl<'a> Lower<'a> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_FAST_LEGACY_MUL: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// (`VICTORY_FAST_LEGACY_MUL=1`, XaviFortes/VIctory-RDNA `3fcc41e9`) Emits
+/// plain IEEE `fmul` / `fma` for `v_mul_legacy_f32` and `v_mad_legacy_f32`
+/// instead of the D3D9 `0 * inf = 0` + denorm-flush guard chains.
+pub(crate) fn fast_legacy_mul() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_FAST_LEGACY_MUL.with(|c| c.get()) {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_FAST_LEGACY_MUL").is_ok_and(|v| v == "1")
+    })
+}
+
 impl<'a> Lower<'a> {
     /// `0 × anything = 0`, as in D3D9. As on RDNA2, a denormal operand counts
     /// as zero, so the test is on the exponent bits rather than a float
@@ -374,7 +394,7 @@ impl<'a> Lower<'a> {
             return self.s.m.f32(0);
         }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
-        if a == b {
+        if a == b || fast_legacy_mul() {
             return m;
         }
         let exp = self.s.m.i32(0x7F80_0000);
@@ -414,6 +434,12 @@ impl<'a> Lower<'a> {
     pub(super) fn legacy_fmad(&mut self, a: V, b: V, acc: V) -> V {
         let zero_factor = self.s.m.const_f32_bits(a).is_some_and(|bits| bits & 0x7F80_0000 == 0)
             || self.s.m.const_f32_bits(b).is_some_and(|bits| bits & 0x7F80_0000 == 0);
+        if fast_legacy_mul() {
+            if zero_factor {
+                return acc;
+            }
+            return self.fmad(a, b, acc);
+        }
         let acc = self.ftz(acc);
         let c = self.cur;
         let zero = self.s.m.f32(0);

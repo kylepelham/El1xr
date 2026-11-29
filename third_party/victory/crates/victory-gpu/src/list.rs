@@ -14,6 +14,7 @@ use std::mem::offset_of;
 
 #[cfg(windows)]
 mod barrier_dedup;
+mod enhanced_barrier;
 #[cfg(windows)]
 pub(crate) mod uav_clear;
 
@@ -928,6 +929,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         }
         barrier_dedup::apply(&mut host);
+        barrier_dedup::apply_uav_dedup(&mut host);
         if !host.is_empty() {
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
             const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
@@ -2571,6 +2573,9 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     {
         #[cfg(feature = "diagnostics")]
         crate::trace_va::list_op("barrier groups", list as *const crate::host::HostList as usize, u64::from(count));
+        if enhanced_barrier::try_emit(list, count, groups) {
+            return;
+        }
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
         // SAFETY: the same layout; no resource named.
         let barrier =
