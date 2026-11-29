@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use super::queue::{Call, Outcome, Queue, Script};
-use super::{clock, finder, ped, pedspawn, spot, stats, teleport, vehicle, weather};
+use super::{clock, finder, ped, pedspawn, rawcall, spot, stats, teleport, vehicle, weather};
 use crate::menu::model::{Applied, Apply, Info, Kind, MenuModel, SetError};
 
 /// What an option does.
@@ -677,6 +677,20 @@ pub const OPTIONS: &[Opt] = &[
     },
     Opt {
         info: info(
+            "MOD_RAW_CALL",
+            "Player",
+            "Raw native call (unverified)",
+            "Calls one native as written, for testing.",
+            Kind::Text,
+        ),
+        effect: Effect::Own {
+            get: rawcall_get,
+            set: rawcall_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
             "MOD_PED_FIND",
             "Player",
             "Find ped (unverified)",
@@ -1024,6 +1038,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("MOD_PED_FIND", "Finds the ped create native: its new entity reads back at the spot."),
     ("MOD_PED_MODEL", "Steps through the title's model registry for Spawn ped."),
     ("MOD_PED_SPAWN", "Spawns the picked (else found) model 3 m from the player."),
+    ("MOD_RAW_CALL", "Calls one native as written, or dumps the model stores (testing)."),
     ("MOD_SEAT", "Puts the player in the last spawned vehicle through the found seat native."),
     ("MOD_SEAT_FIND", "Finds the native that seats the player in a vehicle; may spawn one."),
     ("MOD_TITLE_FPS", "The title's frame rate read through its own native (30 in game)."),
@@ -1169,6 +1184,21 @@ impl MenuModel for Trainer {
 
     fn title(&self) -> &'static str {
         "Trainer"
+    }
+}
+
+fn rawcall_get() -> String {
+    if rawcall::allowed() { "hash:args or dump".into() } else { format!("off: needs {}=1", rawcall::VAR) }
+}
+
+fn rawcall_set(v: &str) {
+    if !rawcall::allowed() {
+        return;
+    }
+    if v.trim() == "dump" {
+        rawcall::queue_dump();
+    } else if let Ok(spec) = rawcall::parse(v) {
+        rawcall::queue(spec);
     }
 }
 
@@ -1429,7 +1459,7 @@ mod tests {
             "no ped, no read"
         );
         assert!(
-            working_status().starts_with("7 of 52 confirmed"),
+            working_status().starts_with("7 of 53 confirmed"),
             "{}",
             working_status()
         );

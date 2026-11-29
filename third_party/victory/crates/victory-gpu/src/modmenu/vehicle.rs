@@ -624,7 +624,7 @@ pub fn in_view(at: [f32; 3], forward: Option<[f32; 3]>) -> [f32; 3] {
     }
 }
 
-fn camera_forward() -> Option<[f32; 3]> {
+pub fn camera_forward() -> Option<[f32; 3]> {
     if !crate::camera::on() {
         return None;
     }

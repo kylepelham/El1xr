@@ -49,6 +49,7 @@ pub mod natives;
 pub mod ped;
 pub mod pedspawn;
 pub mod pins;
+pub mod rawcall;
 pub mod scriptctx;
 pub mod places;
 pub mod probe;
@@ -255,7 +256,7 @@ pub fn game_tick() {
         // SAFETY: a handler the scan found in the mapped image, on the title's thread; the
         // options, scripts and finders pass each native the slots its shape takes.
         let run = || unsafe { natives::invoke(table.base + rva as usize, args) };
-        let r = if pins::lends(hash) {
+        let r = if pins::lends(hash) || rawcall::lends(hash) {
             // SAFETY: the game-thread hook runs on a title thread.
             match unsafe { scriptctx::with(table.base, run) } {
                 Ok(r) => r,
@@ -298,6 +299,9 @@ pub fn game_tick() {
     god::hold(TICKS.load(Relaxed), stats::god_on(), &mut native);
     vehicle::spawn_tick(&mut native);
     pedspawn::tick(&mut native);
+    if rawcall::allowed() {
+        rawcall::tick(&mut native);
+    }
     finder::tick(&mut native);
     if QUEUE.idle() {
         return;

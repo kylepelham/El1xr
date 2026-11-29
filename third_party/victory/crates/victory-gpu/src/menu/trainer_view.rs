@@ -150,6 +150,11 @@ pub const COPY: &[(&str, &str, &str)] = &[
         "Picks the vehicle to spawn by its name.",
     ),
     (
+        "MOD_RAW_CALL",
+        "Raw call",
+        "For testing only.",
+    ),
+    (
         "MOD_PED_SPAWN",
         "Spawn ped",
         "Puts a person a few metres from the player.",
