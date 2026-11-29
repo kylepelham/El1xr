@@ -196,7 +196,7 @@ def test_dev_py_ask_needs_a_live_server_and_prints_the_answer(tmp_path, monkeypa
     monkeypatch.setattr(dev, "SERVE_DIR", tmp_path / "serve")
     assert dev.main(["ask", "--measure", "5"]) == 1
     assert "DEV ask FAIL reason=no_server" in capsys.readouterr().out
-    assert dev.main(["ask"]) == 1
+    assert dev.main(["ask", "--no-snap"]) == 1
     assert "asks nothing" in capsys.readouterr().out
 
     def fake_wait(root, rid, timeout_s, out=print):
