@@ -1560,10 +1560,16 @@ pub(crate) fn make_waiting() {
             let Some((heap, index)) = shader_slot(handle) else {
                 continue;
             };
-            let same = match view(handle) {
+            let seen = view(handle);
+            let same = match seen {
                 Some(View::Shader(r, _) | View::Unordered(r, _, _)) => r == resource,
                 _ => false,
             };
+            // (`VICTORY_TEXTURE_SAFE_SHOW`) Lists sent earlier read the slot by index: not
+            // before the copy's first upload has run (the pass shows it after its own).
+            if same && seen.as_ref().is_some_and(host::safe_show::leaves_waiting) {
+                continue;
+            }
             if same && let Some(Some(host)) = heap.host.get() {
                 host.mirror(index, handle, true);
             }

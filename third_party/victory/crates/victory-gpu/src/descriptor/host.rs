@@ -39,6 +39,7 @@ pub(crate) mod due_index;
 pub(crate) mod queue_marks;
 mod recheck_tail;
 pub(crate) mod remade_safe;
+pub(crate) mod safe_show;
 mod shown_already;
 mod slot_wait;
 mod srgb_cast;
@@ -4581,7 +4582,9 @@ impl HostHeap {
                 super::busy_later::wait_for(texture, handle, busy);
             }
             let waiting = waiting.map(|(texture, _)| texture);
-            let later = !for_draw && (view.is_buffer() || waiting.is_some());
+            // (`VICTORY_TEXTURE_SAFE_SHOW`) Nor a texture whose copy's first upload has not run.
+            let later = !for_draw
+                && (view.is_buffer() || waiting.is_some() || (!self.sampler && safe_show::holds(&view)));
             // Another view of the placed texture the slot shows already (a
             // title that streams a texture in writes its view again with
             // more mips each time some arrive): the slot goes on showing

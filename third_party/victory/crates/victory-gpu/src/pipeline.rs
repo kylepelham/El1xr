@@ -103,6 +103,12 @@ impl Shader {
         crate::camera_diag::program_name(&self.container, &self.hash)
     }
 
+    /// Whether its container holds `name` (an entry point's name; `crate::reflect_fallback`).
+    #[cfg(windows)]
+    pub(crate) fn holds_name(&self, name: &[u8]) -> bool {
+        self.container.windows(name.len()).any(|w| w == name)
+    }
+
     /// Whether it is a skin lighting pixel stage (`crate::skin_fill`).
     #[cfg(windows)]
     pub(crate) fn skin(&self) -> bool {
