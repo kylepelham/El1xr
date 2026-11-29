@@ -447,6 +447,7 @@ def test_gpud_lets_waiting_card_tests_run_then_takes_the_card_back(tmp_path, mon
 
 def test_direct_game_runs_are_refused_while_gpud_owns_the_card(monkeypatch, capsys):
     dev = load_dev()
+    monkeypatch.setenv("ANYXBOXX_GPUD_CHECK", "1")
     monkeypatch.setattr(dev.dev_serve, "server_alive", lambda root: {"daemon": "gpud", "pid": os.getpid() + 1})
     with pytest.raises(SystemExit) as stop:
         with dev.acquire_gpu_lock("bench"):
