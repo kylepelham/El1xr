@@ -51,6 +51,8 @@ pub(crate) mod view_ages;
 mod view_addresses;
 pub(crate) mod buffer_ranges;
 pub(crate) mod view_cache;
+/// (watchcut, #448) `VICTORY_HEAP_SYNC_4K=1`: slots looked at and not compared whose record may be new.
+pub(crate) mod sync_4k_prints;
 pub(crate) mod fast_alloc;
 pub(crate) mod keep_per_list;
 pub(crate) mod miss_diag;
