@@ -1,6 +1,6 @@
 <div align="center">
 
-![El1xr: Grand Theft Auto VI para Xbox Series rodando em um PC com Windows. Cerca de 16 fps na cena da lanchonete com saída em 3840x2160 (renderizada em 2560x1440 pelo upscaler do próprio jogo) numa RTX 5090 (ponderado por quadros, duas execuções), 1 pipeline recusado, 24,6 s da inicialização até o mundo, jogável em 28 de novembro de 2026](../images/hero.svg)
+![El1xr: Grand Theft Auto VI para Xbox Series rodando em um PC com Windows. Cerca de 24 fps em 1440p no mundo aberto ao longo de uma sessão de 30 minutos numa RTX 5090 com zero travamentos, 0 pipelines recusados, 24,6 s da inicialização até o mundo, jogável em 29 de novembro de 2026](../images/hero.svg)
 
 [English](../../README.md) · [Français](README.fr.md) · [Español](README.es.md) · [Deutsch](README.de.md) · [Italiano](README.it.md) · **Português** · [日本語](README.ja.md) · [中文](README.zh-CN.md) · [Русский](README.ru.md)
 
@@ -11,9 +11,9 @@ O El1xr roda a versão de Xbox Series de Grand Theft Auto VI (build 1.0.2.1) em 
 ## Status
 
 > [!NOTE]
-> **Em 28 de novembro de 2026, GTA VI (Xbox Series, build 1.0.2.1) inicializa, chega aos menus e é jogável no mundo aberto no Windows.** No último par de execuções sem carga (lote 5, RTX 5090, saída em 3840x2160, renderizada em 2560x1440 pelo upscaler do próprio jogo) a cena da lanchonete roda a cerca de 16 fps: 15,5 e 17,0 fps, ponderados por quadros no minuto que vai de 20 a 80 s depois que o mundo aparece. Isso é cerca de metade da próxima meta, 30 fps estáveis. Depois vêm a ausência de engasgos e de falhas visuais. Os números anteriores de 21,6-26,0 fps vinham de uma medida antiga que dá valores mais altos (veja Desempenho).
+> **Em 29 de novembro de 2026, GTA VI (Xbox Series, build 1.0.2.1) inicializa, chega aos menus e é jogável no mundo aberto no Windows.** Jogando no mundo aberto em uma RTX 5090 + Ryzen 9 9950X3D em 2560x1440 (1440p), o jogo roda a **cerca de 24 fps ao longo de uma sessão de 30 minutos, estável, com zero travamentos e zero reinicializações do driver da GPU**. Água do oceano, exteriores e interiores sombreados, escala do HUD em 1440p e estabilidade da iluminação interna estão todos corrigidos no perfil padrão do inicializador, com **0 pipelines de GPU recusados**. O par de benchmark sem carga anterior do lote 5 na cena da lanchonete (28 de novembro, antes das correções de 29 de novembro) mediu 15,5-17,0 fps com saída em 3840x2160 renderizada em 2560x1440. A próxima meta é 30 fps estáveis, seguida pelo polimento visual restante (como espelhos e reflexos com ray tracing desligado).
 
-![Marcos: inicialização, menu principal e jogo até 24 de novembro de 2026; jogável em 27 de novembro de 2026, agora cerca de 16 fps na cena da lanchonete; 30 fps a seguir; estabilidade em andamento](../images/milestones.svg)
+![Marcos: inicialização, menu principal e jogo até 24 de novembro de 2026; jogável em 27 de novembro de 2026, agora cerca de 24 fps em 1440p por 30 minutos com zero travamentos; 30 fps a seguir; estabilidade em andamento](../images/milestones.svg)
 
 | Marco | Status | Evidência | Data |
 |---|---|---|---|
@@ -21,29 +21,29 @@ O El1xr roda a versão de Xbox Series de Grand Theft Auto VI (build 1.0.2.1) em 
 | Primeiro quadro | Concluído | A animação de abertura e as telas legais são renderizadas sem cintilação. | até 24/11/2026 |
 | Menu principal | Concluído | Tela de perfil, configurações da primeira execução, telas legais, tela de carregamento e menu de pausa funcionam. Os menus rodam a 30 fps (RTX 4070 SUPER). | até 24/11/2026 |
 | Jogo em andamento | Concluído | O jogo chega ao mundo aberto e o personagem se move sob o controle do jogador. Uma sessão de 13 minutos na prisão rodou a cerca de 4 fps (RTX 4070 SUPER). | até 24/11/2026 |
-| Jogável | Concluído, abaixo da velocidade-alvo | O jogo roda a cerca de 16 fps na cena da lanchonete com saída em 3840x2160, renderizada em 2560x1440 pelo upscaler do próprio jogo (RTX 5090; duas execuções sem carga do lote 5, ponderadas por quadros). Uma medida antiga que dá valores mais altos indicava 21,6-26,0 fps em execuções de 110 a 460 segundos. | 28/11/2026 |
+| Jogável | Concluído, aproximando-se de 30 fps | O jogo em mundo aberto roda a cerca de 24 fps em 2560x1440 (1440p) ao longo de uma sessão de 30 minutos com zero travamentos (RTX 5090 + Ryzen 9 9950X3D). Um par anterior sem carga do lote 5 na lanchonete mediu 15,5-17,0 fps (ponderados por quadros, 28/11). | 29/11/2026 |
 | Progresso na história | Duas primeiras missões concluídas | Um colaborador concluiu as duas primeiras missões em uma sessão de 45 minutos a cerca de 2 fps (RTX 4070 SUPER; relatado, não medido a partir dos logs). Todas as cutscenes são reproduzidas por inteiro. No Linux (Proton, RX 9070 XT), uma execução de 23 minutos passou do prólogo e chegou ao capítulo 1. | 25/11/2026 |
-| 30 fps | Ainda não | Cerca de 16 fps, ou cerca de 62 ms por quadro, contra a meta de 33,3 ms (RTX 5090, saída em 3840x2160 renderizada em 2560x1440, cena da lanchonete). | 28/11/2026 |
-| Estável | Em andamento | Com as configurações padrão, as execuções de teste do lote 5 não tiveram reset do driver de GPU nem perda do dispositivo. A parada de 8-9 s ao entrar no mundo, vista em 5 de 5 execuções no início do lote 5, não voltou nas 47 inicializações verificadas depois que os registros indiretos brutos passaram a ser verificados. O jogo ainda pode cair quando o Windows fica sem memória de commit, e as falhas visuais ainda variam de uma execução para outra (veja Problemas conhecidos). | 28/11/2026 |
+| 30 fps | Perto (~80%) | Cerca de 24 fps (~42 ms/quadro) no mundo aberto em 1440p contra a meta de 33,3 ms (RTX 5090 + Ryzen 9 9950X3D). | 29/11/2026 |
+| Estável | 30 min em mundo aberto, 0 travamentos | Uma sessão de 30 minutos no mundo aberto em 1440p rodou de forma estável com zero travamentos e zero reinicializações do driver da GPU; a execução longa automatizada de 15 minutos manteve a memória privada estável após o minuto 5. A parada de 8-9 s ao entrar no mundo não voltou em mais de 47 inicializações, e grandes bugs de renderização (oceano ausente, sombras pretas, estrobo interno, escala do HUD em 1440p) foram corrigidos. Um arquivo de paginação de 64 GB continua recomendado para picos de commit, e espelhos/reflexos com RT desligado continuam em aberto (veja Problemas conhecidos). | 29/11/2026 |
 
 ## Desempenho
 
-![Resumo: cerca de 16 fps na cena da lanchonete (15,5-17,0, ponderados por quadros, duas execuções), 24,6 s da inicialização até o primeiro quadro do mundo (antes 26,7 s), 0 escurecimentos de um quadro na lanchonete (antes 12-19 por execução), 2,9 GB de memória de buffers da GPU após 180 s (antes 4,5 GB)](../images/stats.svg)
+![Resumo: cerca de 24 fps em 1440p no mundo aberto por 30 minutos com zero travamentos, 0 pipelines de GPU recusados, 0 cintilações de iluminação em interiores e na lanchonete, 2,9 GB de memória de buffers da GPU após 180 s (antes 4,5 GB)](../images/stats.svg)
 
-| Medida (RTX 5090, saída em 3840x2160 renderizada em 2560x1440) | Agora | Meta |
+| Medida (RTX 5090 + Ryzen 9 9950X3D) | Agora | Meta |
 |---|---|---|
-| Taxa de quadros, cena da lanchonete, de 20 a 80 s depois que o mundo aparece (ponderada por quadros, duas execuções) | **15,5-17,0 fps** | 30+ fps |
-| Quadro no percentil 99 nesse minuto (mediana das janelas de 5 segundos) | 174-190 ms | |
-| Taxa de quadros, medida antiga que dá valores mais altos (execuções de 110 s; execuções de 180 s e 460 s) | 21,6-22,4; 25,8-26,0 fps | |
-| Tempo de CPU para preparar um quadro | 15,7-21,2 ms | abaixo do tempo da GPU |
-| Pipelines de GPU recusados | 1 | 0 |
+| Taxa de quadros no mundo aberto em 2560x1440 (1440p), sessão de 30 minutos | **~24 fps (0 travamentos)** | 30+ fps |
+| Benchmark da cena da lanchonete, de 20 a 80 s após entrar no mundo (ponderado por quadros, par parte AC do lote 5, 2560x1440 para 3840x2160) | 15,5-17,0 fps | 30+ fps |
+| Quadro no percentil 99 nesse minuto na lanchonete (mediana das janelas de 5 segundos) | 174-190 ms | |
+| Tempo de CPU para preparar um quadro (linha de base do lote 5) | 15,7-21,2 ms | abaixo do tempo da GPU |
+| Pipelines de GPU recusados | **0** (eram 1-7) | 0 |
 | Da inicialização ao primeiro quadro do mundo | 23,1-24,6 s | |
-| Parada ao entrar no mundo | nenhuma em 47 inicializações; pior quadro de uma execução 771-832 ms | sem engasgos |
-| Quadros acima de 250 ms no mundo | 3-6 por execução de 110 s | nenhum |
-| Escurecimentos de um quadro na lanchonete | 0 (eram 12-19 por execução) | nenhum |
+| Parada ao entrar no mundo | nenhuma em mais de 47 inicializações; pior quadro de uma execução 771-832 ms | sem engasgos |
+| Cintilação de iluminação de período 2 em interiores e introdução | **0** (eram 349 por execução) | nenhuma |
+| Escurecimentos de um quadro na lanchonete | **0** (eram 12-19 por execução) | nenhum |
 | Memória de buffers de GPU após 180 s | 2,9 GB (eram 4,5 GB) | |
 
-As duas primeiras linhas vêm do último par de base sem carga do lote 5 (parte AC, execuções 04_s0 e 07_s0b), medido como os testes mais recentes: quadros divididos por segundos no minuto que vai de 20 a 80 s depois que o mundo aparece, na cena da lanchonete, na saída de 3840x2160 do jogo (o jogo renderiza em 2560x1440 e faz o upscaling ele mesmo), com o diagnóstico de custo da GPU desligado. Nessas execuções estavam ligados um profiler das tabelas de descritores e um log da carga da máquina, e outros programas usavam 5,6-8,2 núcleos. Só a cena já move a taxa de quadros em cerca de 1,5 fps, então trate diferenças abaixo de 2 fps como ruído. Os demais números vêm de execuções anteriores do lote 5, com os switches que o inicializador ligava na época (as mudanças mantidas depois no lote 5, abaixo, vieram mais tarde), cada um de um ou dois pares de execuções: os números de 110 segundos de dois pares de execuções de carregamento seguidas, o de 180 segundos do par de `CARD_BLOCK_REUSE` e o de 460 segundos de uma inicialização de teste de CPU. A taxa de quadros deles é a mediana das janelas de 5 segundos sobre a segunda metade dos quadros de uma execução no mundo, uma medida antiga que dá valores mais altos (24,3 contra 18,6 fps em uma execução). As compilações estavam suspensas em todas as execuções, mas o uso de CPU de outros programas só é registrado a partir da parte AC. Parte do log de diagnóstico estava ligada em todas as execuções.
+A primeira linha vem de uma sessão de 30 minutos jogando no mundo aberto na build de 29 de novembro (RTX 5090 + Ryzen 9 9950X3D, 2560x1440): cerca de 24 fps, estável com zero travamentos e zero reinicializações do driver da GPU. As linhas 2 e 3 vêm do último par de base sem carga do lote 5 (parte AC, execuções 04_s0 e 07_s0b, 28 de novembro, antes das correções de 29 de novembro): quadros divididos por segundos no minuto que vai de 20 a 80 s depois que o mundo aparece, na cena da lanchonete, na saída de 3840x2160 do jogo (renderizada em 2560x1440 pelo upscaler do próprio jogo), com o diagnóstico de custo da GPU desligado. Nessas execuções estavam ligados um profiler das tabelas de descritores e um log da carga da máquina, e outros programas usavam 5,6-8,2 núcleos. Só a cena já move a taxa de quadros em cerca de 1,5 fps, então trate diferenças abaixo de 2 fps como ruído. Os demais números do lote 5 vêm de pares anteriores do lote 5 com os switches ligados na época.
 
 ![Para onde vai um quadro: passes do jogo 22,8 ms, trabalho de GPU do El1xr 7,0 ms, não medido 3,8 ms, GPU ociosa 6,2 ms, contra a linha de 33,3 ms dos 30 fps](../images/frame-budget.svg)
 
@@ -72,7 +72,15 @@ Nas últimas partes do lote 5 (28 de novembro), estas mudanças também foram ma
 - **Menos memória** (`VICTORY_HEAP_POOL_TRIM=1`, `VICTORY_DROP_DXIL_AHEAD=1`, `VICTORY_TRIM_IDLE_RINGS=1`), ligados um de cada vez numa mesma inicialização na lanchonete: blocos vazios dos pools de heap são devolvidos (832 MB liberados, memória do processo 0,72 GB menor), o código de shader traduzido também é liberado da memória depois da tradução antecipada (de 585 MB para 0) e os anéis de upload e de staging ociosos são reduzidos (memória do processo 0,99 GB menor). Nenhum quadro lento novo.
 - **Também ligados, sem efeito medido na taxa de quadros:** o conjunto de streaming (`VICTORY_SWEEP_FAST=1`, `VICTORY_PLACED_FIRST_MIP_ARRAY=1`, `VICTORY_POOL_FENCE_REST=1`), tabelas de descritores mais rápidas (`VICTORY_TABLE_FAST_ALLOC=1`, `VICTORY_TABLE_CBV_FAST=1`), orçamentos de draws indiretos na memória da placa (`VICTORY_BUDGET_ON_CARD=1`), pipelines mesh feitos de programas traduzidos juntos (`VICTORY_MESH_LINK=1`), shaders de waves traduzidos sob um lock (`VICTORY_WIDE_LOCK=1`), verificações de limpeza sem lock (`VICTORY_CLEAN_LOCKFREE=1`) e cópias de detiling de tamanho fixo (`VICTORY_DETILE_FIXED_RUNS=1`).
 
-O upscaling para uma saída em 3840x2160 não trava mais: três inicializações com upscaling rodaram sem divisão por zero (0xc0000094). O upscaling DLSS fica nítido, mas não aumenta a taxa de quadros em relação ao upscaler do próprio jogo, que renderiza os mesmos 2560x1440. A geração de quadros DLSS (`-FrameGen`, ou Frame generation = dlss no menu F9) exibe cerca de dois quadros para cada quadro real; ela fica desligada por padrão até que os quadros gerados sejam conferidos a olho. O lote 5 também descartou switches que quebravam algo, entre eles `PIPELINE_PIECES` (tela preta) e `GUARD_PUBLISH_TRY` (um travamento). O construtor de ray tracing do jogo funciona quando ligado, mas roda a 0,6-1,1 fps, por isso continua desligado.
+Em 29 de novembro de 2026, uma rodada de correções de renderização e estabilidade no mundo aberto entrou e está ligada por padrão no inicializador:
+
+- **Superfície do oceano, faixas na água e física de barcos restauradas** (`VICTORY_RAW_INDIRECT_BARRIER=1`, `VICTORY_WAVE_PAIRS_VT=1`, `VICTORY_OCEAN_BACK_TILED=1`): fazer a transição de buffers de argumentos indiretos gravados por compute (`UNORDERED_ACCESS -> INDIRECT_ARGUMENT`) antes de `ExecuteIndirect` bruto restaurou a superfície ausente do oceano; volumétricos de água emparelhados Wave64 removeram faixas horizontais em blocos pretos preservando a iluminação azul-turquesa da água; e a cópia de volta em modo 27 (`SW_64KB_R_X`) do mapa de altura do oceano restaurou a flutuabilidade adequada dos barcos.
+- **Sombras pretas, interiores escuros, vidro estourado e pontinhos em interiores corrigidos** (`VICTORY_AMBIENT_DAY=0.25`, `VICTORY_AMBIENT_FLOOR=0.05`, `VICTORY_AMBIENT_AIR_LOCAL=1`, `VICTORY_AMBIENT_COLOR_BOUND=1`, `VICTORY_AMBIENT_REFLECT=2`, `VICTORY_AMBIENT_SKY_BOUND=1`, `VICTORY_AMBIENT_CHROMA_SCRUB=1`, `VICTORY_AMBIENT_DEPTH_CHECK=1`, `VICTORY_RAYMISS_LEAVE_OUT=1`): iluminação ambiente diurna calibrada por exposição e piso indireto substituíram silhuetas externas totalmente pretas e interiores escuros por detalhes sombreados completos, eliminaram vidro branco estourado e brilho plástico no chão, e reduziram pontinhos brancos em interiores em 83-89% (0 em interiores escuros).
+- **Estrobo de iluminação em interiores e introdução corrigido** (`VICTORY_AMBIENT_ONCE_SUB=1`): realimentação subtrativa de um rebote substituiu a oscilação multiplicativa que fazia a iluminação interna piscar claro/escuro a cada dois quadros (349 cintilações no mundo reduzidas a 0).
+- **Escala de HUD e menus em 1440p corrigida** (`VICTORY_HUD_LAYOUT_4K=1`): abaixo de saída 4K, o jogo organiza o HUD, o minimapa e o mapa de pausa em 3840x2160 e reduz a escala, mantendo as proporções de 4K em vez de uma interface 1,5x superdimensionada.
+- **Mais itens mantidos do lote 5AF**: `VICTORY_LAND_BEFORE_REMAP=1`, `VICTORY_BUDGET_END_NO_WAIT=1`, `VICTORY_SUBPAGES_SKIP=1`, `VICTORY_HEAP_KEEP_BATCH=1`, `VICTORY_HEAP_NET_SPREAD=1` (engasgos de 7 para 1), `VICTORY_AMBIENT_TILED=1`, `VICTORY_SCRUB_KEEP_INT=1`, `VICTORY_FIXED_TRIPS_CHAIN=1` (iluminação interna mais cheia), além do menu F9 compacto para jogadores (`VICTORY_MENU_PLAYER=1`), modo sem bordas/janela ao vivo (`VICTORY_WINDOW_MODE`) e trainer F8 (`VICTORY_MOD_MENU=1`).
+
+O upscaling para uma saída em 3840x2160 não trava mais: três inicializações com upscaling rodaram sem divisão por zero (0xc0000094). O upscaling DLSS fica nítido, mas não aumenta a taxa de quadros em relação ao upscaler do próprio jogo, que renderiza os mesmos 2560x1440. A geração de quadros DLSS (`-FrameGen`, ou Frame generation = dlss no menu F9) exibe cerca de dois quadros para cada quadro real; ela fica desligada por padrão até que os quadros gerados sejam conferidos a olho. O lote 5 também descartou switches que quebravam algo, entre eles `PIPELINE_PIECES` (tela preta), `GUARD_PUBLISH_TRY` (um travamento) e `SPLIT_RAW` (congelamento). O construtor de ray tracing do jogo funciona quando ligado, mas roda a 0,6-1,1 fps, por isso continua desligado.
 
 ### Execução longa
 
@@ -91,7 +99,7 @@ Da inicialização ao primeiro quadro do mundo levou 37,1 s. Pipelines recusados
 
 Calculado por `tools/dev.py report` a partir do log da execução (18068 quadros a partir do primeiro quadro do mundo, carregamento incluído). Os lows de 1% e 0,1% são a taxa de quadros média dos 1% e 0,1% quadros mais lentos.
 
-É uma única execução de 15 minutos, e ela mede estabilidade e memória mais do que a taxa de quadros jogando: começou na lanchonete e, sem nenhum comando, ficou parada na janela da prisão a partir do segundo minuto. Nos 9 primeiros minutos, o teste de outro programa usava cerca de 11 núcleos da CPU; os minutos 10 a 15, sem ele, rodaram a 20,6-25,0 fps com um quadro no percentil 99 de 64-81 ms. A memória do jogo cresceu 6,9 GB nos 5 primeiros minutos e depois ficou estável (91 MB a mais nos 10 últimos). Os números da lanchonete acima continuam sendo a referência de taxa de quadros até que uma execução longa limpa, jogando, os substitua.
+Esta é uma execução longa automatizada de 15 minutos que mede estabilidade e memória ao lado da sessão de 30 minutos no mundo aberto acima: começou na lanchonete e, sem nenhum comando, ficou parada na janela da prisão a partir do segundo minuto. Nos 9 primeiros minutos, o teste de outro programa usava cerca de 11 núcleos da CPU; os minutos 10 a 15, sem ele, rodaram a 20,6-25,0 fps com um quadro no percentil 99 de 64-81 ms. A memória do jogo cresceu 6,9 GB nos 5 primeiros minutos e depois ficou estável (91 MB a mais nos 10 últimos).
 
 ### Máquina de teste
 
@@ -149,6 +157,7 @@ python tools/dev.py gate       # todos os testes, falha com qualquer aviso
 
 ## Problemas conhecidos
 
+- **Espelhos e reflexos brilhantes com ray tracing desligado.** Como o ray tracing roda desligado por padrão (`VICTORY_BVH_NO_HIT=1`), espelhos de banheiro e retrovisores laterais de veículos ficam pretos e os reflexos são limitados até chegarem caminhos de reflexão SSR/probe ou RT por hardware.
 - **A pele pode ficar preta.** Em algumas execuções, a pele de um personagem, na maioria das vezes na lanchonete, fica totalmente preta por alguns segundos e depois volta ao normal ([#35](https://github.com/kylepelham/El1xr/issues/35)).
 - **Quadrados escuros sobre uma janela.** Na cutscene de abertura, por volta dos 44 s, quadrados escuros em degraus cobrem a janela atrás de Jason. O lote 5 descartou duas causas suspeitas; a busca continua.
 - **Limite do heap de descritores.** O jogo endereça até 1.245.184 slots de descritores, mas o heap do host na RTX 5090 comporta cerca de 1.000.000. Nas execuções do lote 5, 313.000-504.000 das views ativas do jogo ficaram além da parte que o heap do host consegue comportar. Nenhuma forma de acomodá-las foi mantida até agora.
@@ -175,10 +184,10 @@ A meta é 30 fps estáveis com saída em 3840x2160 (renderizada em 2560x1440 pel
 
 | Número | O quê |
 |---|---|
-| 4000+ testes aprovados | crates em Rust (`cargo test`) e ferramentas em Python (`pytest`), executados por `dev.py gate` |
+| 4700+ testes aprovados | crates em Rust (`cargo test`) e ferramentas em Python (`pytest`), executados por `dev.py gate` (4.712 aprovados, 0 avisos) |
 | 26.148 programas de shader | traduzidos de RDNA 2 para DXIL e em cache no disco; 6 ainda não são traduzidos |
 | 25.751 pipelines de GPU | construídos antes do jogo por `dev.py prewarm` |
-| 1 pipeline recusado | na RTX 5090, nas execuções mais recentes |
+| 0 pipelines recusados | na RTX 5090, em execuções pré-aquecidas com o perfil padrão do inicializador |
 
 ## Como contribuir
 
