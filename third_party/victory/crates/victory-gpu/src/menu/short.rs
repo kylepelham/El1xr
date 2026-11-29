@@ -86,6 +86,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_CARD_WRITE_KEEP", "Bake writes into a new on-demand mip still get tiles, so they land."),
     ("VICTORY_CBV_SUBWORD", "Extract byte and 16-bit CBV buffer loads instead of full dwords."),
     ("VICTORY_CCD_PLACE", "Places the game on V-Cache CCD0 with a dedicated submit core and CCD1 offload."),
+    ("VICTORY_CCD_SPLIT", "Our threads by die, live: submit and heap-sync on V-Cache, bulk work on the other die."),
     ("VICTORY_CHAR_KEEP_STRICT", "Character texture slots never show another texture while they load."),
     ("VICTORY_CLAMP_NO_GLOBAL_UAV", "Drops redundant global UAV barrier after indirect argument clamps."),
     ("VICTORY_CLAMP_SCOPED_UAV", "Waits before indirect clamps only on the buffers they read."),

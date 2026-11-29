@@ -141,7 +141,6 @@ pub(crate) fn settle() {
     if APPLIED_MOST.swap(most, Relaxed) != most {
         apply_most(most);
     }
-    crate::ccd_place::settle_submit_core();
 }
 
 /// Each title thread the title set a priority of: its id, a handle kept open (so the id is not
@@ -340,7 +339,7 @@ fn note(what: std::fmt::Arguments) {
     }
 }
 
-/// Counts the title's affinity changes (`VICTORY_CCD_PLACE=split` chooses the submit core again).
+/// Counts the title's affinity changes (`VICTORY_CCD_SPLIT` chooses the submit core again).
 static PINNED_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn pinned_generation() -> u64 {
