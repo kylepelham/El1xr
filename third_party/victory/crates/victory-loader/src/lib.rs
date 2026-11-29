@@ -22,6 +22,8 @@
 //!    on, pass every thread start and end on to the attached images.
 
 #[cfg(windows)]
+mod alloc_fail;
+#[cfg(windows)]
 mod console_insn;
 mod crash;
 pub mod frame_rate;
@@ -48,6 +50,8 @@ mod windows;
 
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use crash::save_on_crash;
+#[cfg(windows)]
+pub use alloc_fail::{NAMED_FROM as ALLOC_NAMED_FROM, report_alloc_failure};
 #[cfg(windows)]
 pub use crash::{
     locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
