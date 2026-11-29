@@ -403,6 +403,11 @@ if (-not $NoTunedSettings) {
         VICTORY_SCC_SIGNED_ADD           = '1'         # bug phase (#398): signed overflow SCC on s_add_i32/s_sub_i32/s_addk_i32 (tn1 #1421, 7 shaders)
         VICTORY_WAVE_PROVENANCE          = '1'         # bug phase (#398): track VGPR source-lane provenance in whole-wave symbolic simulation (tn1 #1885)
         VICTORY_WATER_VBUFFER_MISS       = '1'         # bug phase (#385 r2): run CS_RaytraceVBuffer clean miss after CS_RayPrePass_Water* (fixes water blotches & restores near-water sky reflections)
+        VICTORY_SAMPLE_MASK_X            = '1'         # bug phase (#404): honor OMSetSampleMaskX 2x2 quad dithering + PSO reset (565-850 calls/f; fixes foliage/LOD cross-fade)
+        VICTORY_COPY_DEST_KEEP           = '1'         # bug phase (#404): keep GPU copy destinations from late CPU uploads (33,942 blocked; fixes printed shirt / BC3 decals)
+        VICTORY_FILTER_3D                = '1'         # bug phase (#404): 8-tap trilinear 3D LUT in PS_CompositeNMB (sky colors 1.6k-3.7k -> 12.2k; fixes green/magenta banding)
+        VICTORY_AMBIENT_ALPHA            = '1'         # bug phase (#404): bound 32x16x64 transparent/particle frustum volume (eliminates indoor floating white particle specks)
+        VICTORY_CLAMP_NO_GLOBAL_UAV      = '1'         # batch 6 (#405): drop redundant global NULL UAV barrier after record_clamp_as (-1.2 to -2.6 ms gpu_busy, -9 ms cw_p99)
         VICTORY_MENU                     = '1'         # in-game settings menu: F9 (or View+Menu held 1 s); inert while closed
         VICTORY_MENU_PLAYER              = '1'         # F9 opens the player menu (Display/Performance/Game); the full menu is under Advanced
     }
