@@ -1093,12 +1093,16 @@ def cmd_serve(args: argparse.Namespace) -> int:
         "VICTORY_SERVE_DIR": str(d["inbox"]),
         dev_trainer.VAR: user_overrides.get(dev_trainer.VAR) or dev_serve.BASE_SCRIPT,
     }
+    if not args.no_nudge:
+        pads = [user_overrides.get("VICTORY_PAD_SCRIPT"), dev_serve.nudge_script(args.max_s + 120)]
+        overrides["VICTORY_PAD_SCRIPT"] = ";".join(p for p in pads if p)
     args.snap_every = dev_serve.SNAP_EVERY_NEVER
     args.seconds = args.max_s
     args.diag = False
     snap_dir = DEV_DIR / "serve_snaps"
     facts = {"worktree": str(REPO_ROOT), "build": _git("rev-parse", "--short", "HEAD"), "save": args.save,
-             "fast_boot": bool(args.fast_boot), "overrides": sorted(f"{k}={v}" for k, v in user_overrides.items())}
+             "fast_boot": bool(args.fast_boot), "overrides": sorted(f"{k}={v}" for k, v in user_overrides.items()),
+             "nudge": not args.no_nudge}
     served: list[dict] = []
     launches = 0
     rc = 0
@@ -1148,7 +1152,8 @@ def cmd_ask(args: argparse.Namespace) -> int:
             text = dev_trainer.spots_file().read_text(encoding="utf-8") if dev_trainer.spots_file().is_file() else None
             script = dev_trainer.join_scripts(dev_trainer.spot_script(args.spot, text, at=0.0), script)
         sets = parse_overrides(args.set)
-        req = dev_serve.make_request(JOB or "main", script, sets, args.steady, args.snap, args.measure, args.timeout)
+        req = dev_serve.make_request(JOB or "main", script, sets, args.steady, args.snap, args.measure, args.timeout,
+                                     settle=args.settle)
     except (ValueError, OSError) as exc:
         print(f"error: {exc}")
         print("DEV ask FAIL reason=request")
@@ -2244,6 +2249,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--ready-s", type=float, default=dev_serve.READY_S,
         help="Seconds after the first world frame before the free-roam check (a snap with no cutscene letterbox).",
     )
+    p_serve.add_argument(
+        "--no-nudge", action="store_true",
+        help="No camera nudge every 10 s (VICTORY_PAD_SCRIPT): the title's idle camera letterboxes after ~30 s.",
+    )
     add_bench_args(p_serve)
     p_serve.set_defaults(save=dev_serve.SERVE_SAVE)
     p_serve.set_defaults(func=cmd_serve)
@@ -2255,7 +2264,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_ask.add_argument("--set", action="append", default=[], metavar="K=V",
                        help="A Live VICTORY_* setting for this request (undone after it); not Live is refused.")
     p_ask.add_argument("--steady", type=float, default=0.0, metavar="S",
-                       help="Wait for S s of steady pacing after the steps (at most 120 s).")
+                       help="Settle by S s of steady pacing after the steps (at most 120 s).")
+    p_ask.add_argument(
+        "--settle", choices=dev_serve.SETTLES,
+        help="How to wait after the steps: streaming (reads fell off; default when the request moves the player), "
+        "steady (needs --steady S; default with it), none (default otherwise).",
+    )
     p_ask.add_argument("--snap", action="store_true", help="One PNG once steady.")
     p_ask.add_argument("--measure", type=float, default=0.0, metavar="S", help="Measure S s of pacing windows.")
     p_ask.add_argument("--timeout", type=float, default=900.0, help="Give up after this long (queue wait included).")
