@@ -198,6 +198,17 @@ if ($useDiag) {
 # Always ask cargo unless -SkipBuild is passed: cargo does nothing when victory.exe is current, and rebuilds it after
 # a pull that changes third_party/victory (an old victory.exe would ignore the settings the new tree reads).
 Write-Host 'El1xr by Bone/Nevaa, running on VIctory (Marvisak and contributors).'
+# Windows resets the GPU after 2 s without a response (TDR); some of the title's GPU work (shader warm-up, the BVH
+# builder, long compute chains) can run longer on the first frames, which ends the run with DXGI_ERROR_DEVICE_HUNG
+# (0x887A0006). 10 s is what the maintainers run with.
+$tdrKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers'
+$tdr = (Get-ItemProperty -LiteralPath $tdrKey -Name TdrDelay -ErrorAction SilentlyContinue).TdrDelay
+if ($null -eq $tdr -or $tdr -lt 10) {
+    Write-Warning ("GPU timeout (TdrDelay) is $(if ($null -eq $tdr) { 'the Windows default of 2 s' } else { "$tdr s" }): " +
+        'a long GPU stall can end the game with DXGI_ERROR_DEVICE_HUNG (0x887A0006). To raise it to 10 s, run in an ' +
+        'administrator PowerShell, then reboot: ' +
+        "Set-ItemProperty '$tdrKey' TdrDelay 10 -Type DWord; Set-ItemProperty '$tdrKey' TdrDdiDelay 10 -Type DWord")
+}
 if ($SkipBuild) {
     if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
         throw "-SkipBuild requested but '$exe' does not exist (build it first with dev.py build or cargo build)."
@@ -377,6 +388,37 @@ if (-not $NoTunedSettings) {
         VICTORY_AMBIENT_TILED            = '1'         # batch 5AF: ambient cover pass tiled (identical image)
         VICTORY_SCRUB_KEEP_INT           = '1'         # batch 5AF: NaN scrub keeps integer outputs (110 pipelines, 0 refused, no specks)
         VICTORY_FIXED_TRIPS_CHAIN        = '1'         # batch 5AF: fixed-trip loops chained, no loop cap on a467d848/8992ac65/f9b6e272 (fuller cell lighting)
+        VICTORY_HUD_LAYOUT_4K            = '1'         # bug phase (#361): lay UI out at 4K and scale down below 4K output (fixes 1.5x oversized HUD at 1440p; no-op at 4K)
+        VICTORY_AMBIENT_ONCE_SUB         = '1'         # bug phase (#96): subtractive ambient one-bounce stops indoor period-2 lighting strobe (349 -> 0 flickers)
+        VICTORY_AMBIENT_DAY              = '0.25'       # bug phase (#387): exposure-calibrated daylight ambient cap (fixes black shadows / dark exteriors)
+        VICTORY_AMBIENT_FLOOR            = '0.05'       # bug phase (#387): exposure-calibrated hue-tinted indirect light floor (fixes pitch-black shadows/interiors)
+        VICTORY_AMBIENT_AIR_LOCAL        = '1'          # bug phase (#387): bound near-field ambient air by local surface luminance (fixes milky indoor haze)
+        VICTORY_AMBIENT_COLOR_BOUND      = '1'          # bug phase (#387): per-channel dark-scene color bound + depth isfinite guard
+        VICTORY_AMBIENT_REFLECT          = '2'          # bug phase (#387): bound ambient reflection multiplier (eliminates blown white glass & floor plastic glitter)
+        VICTORY_AMBIENT_SKY_BOUND        = '1'          # bug phase (#387): bound ambient sky contribution
+        VICTORY_AMBIENT_CHROMA_SCRUB     = '1'          # bug phase (#387): scrub chroma outliers in ambient cover
+        VICTORY_AMBIENT_DEPTH_CHECK      = '1'          # bug phase (#387): ambient depth check
+        VICTORY_RAYMISS_LEAVE_OUT        = '1'          # bug phase (#387): skip CS_RayMiss for opaque/alpha layers under BVH_NO_HIT (cuts indoor specks 83-89%, 0 in bathroom)
+        VICTORY_RAW_INDIRECT_BARRIER     = '1'         # bug phase (#385): transition UAV->INDIRECT_ARGUMENT around raw ExecuteIndirect (restores entire missing ocean surface)
+        VICTORY_WAVE_PAIRS_VT            = '1'         # bug phase (#385): paired Wave64 form for water volumetrics + shadow masks (eliminates horizontal black block bands on water, keeps turquoise water light)
+        VICTORY_OCEAN_BACK_TILED         = '1'         # bug phase (#385): copy back SW_64KB_R_X (mode 27) ocean heightmap into title memory (boats float properly, XCL-verified)
+        VICTORY_DSP_CONVOLVE             = '1'         # bug phase (#399): run XDSP audio convolution (fixes silent phone calls/TVs; 100% mono 1024-frame, 0 NaN/Inf, ~3.9% of 1 core)
+        VICTORY_REAL_OCCLUSION_QUERIES   = '1'         # bug phase (#399): real host D3D12 occlusion queries instead of hardcoded 1<<20 visible (66.6% of ~30 queries/frame accurately occluded)
+        VICTORY_CONST_TABLE_TRIM         = '1'         # bug phase (#398): shrink shader code tables to start after code (trims 17 KB hair private array; 0 refused)
+        VICTORY_CBV_SUBWORD              = '1'         # bug phase (#398): extract byte/16-bit CBV loads instead of full dwords (tn1 #1285)
+        VICTORY_SWIZZLE_EXEC             = '1'         # bug phase (#398): zero ds_swizzle_b32 reads from inactive EXEC lanes (tn1 #845)
+        VICTORY_QUAD_HELPERS             = '1'         # bug phase (#398): pixel quad reads reach helper lanes (fixes edge seams on paint, glass, skin)
+        VICTORY_QUAD_GUARD               = '1'         # bug phase (#398): guard divergent pixel quad reads against inactive-lane garbage (tn1 c4cc5453 + #1860)
+        VICTORY_D16_INT                  = '1'         # bug phase (#398): preserve 16-bit integer values on d16 texture loads (fixes 1,659 GTA VI shaders)
+        VICTORY_LDS_SUBWORD_CAS          = '1'         # bug phase (#398): atomic CAS loop for ds_write_b8/b16 (fixes 31 sites in 10 GTA VI shaders)
+        VICTORY_SCC_SIGNED_ADD           = '1'         # bug phase (#398): signed overflow SCC on s_add_i32/s_sub_i32/s_addk_i32 (tn1 #1421, 7 shaders)
+        VICTORY_WAVE_PROVENANCE          = '1'         # bug phase (#398): track VGPR source-lane provenance in whole-wave symbolic simulation (tn1 #1885)
+        VICTORY_WATER_VBUFFER_MISS       = '1'         # bug phase (#385 r2): run CS_RaytraceVBuffer clean miss after CS_RayPrePass_Water* (fixes water blotches & restores near-water sky reflections)
+        VICTORY_SAMPLE_MASK_X            = '1'         # bug phase (#404): honor OMSetSampleMaskX 2x2 quad dithering + PSO reset (565-850 calls/f; fixes foliage/LOD cross-fade)
+        VICTORY_COPY_DEST_KEEP           = '1'         # bug phase (#404): keep GPU copy destinations from late CPU uploads (33,942 blocked; fixes printed shirt / BC3 decals)
+        VICTORY_FILTER_3D                = '1'         # bug phase (#404): 8-tap trilinear 3D LUT in PS_CompositeNMB (sky colors 1.6k-3.7k -> 12.2k; fixes green/magenta banding)
+        VICTORY_AMBIENT_ALPHA            = '1'         # bug phase (#404): bound 32x16x64 transparent/particle frustum volume (eliminates indoor floating white particle specks)
+        VICTORY_CLAMP_NO_GLOBAL_UAV      = '1'         # batch 6 (#405): drop redundant global NULL UAV barrier after record_clamp_as (-1.2 to -2.6 ms gpu_busy, -9 ms cw_p99)
         VICTORY_MENU                     = '1'         # in-game settings menu: F9 (or View+Menu held 1 s); inert while closed
         VICTORY_MENU_PLAYER              = '1'         # F9 opens the player menu (Display/Performance/Game); the full menu is under Advanced
     }
@@ -459,6 +501,8 @@ foreach ($name in $Override.Keys) {
 }
 if ($AutoA) {
     $env:VICTORY_AUTO_A = '150'
+    # A is jump in the world: stop the taps at the world's first frame (a fast boot gets there in ~30 s).
+    if (-not $env:VICTORY_AUTO_A_UNTIL_WORLD) { $env:VICTORY_AUTO_A_UNTIL_WORLD = '1' }
 }
 if ($FrametimeDump) {
     $env:VICTORY_FRAMETIME_DUMP = '1'

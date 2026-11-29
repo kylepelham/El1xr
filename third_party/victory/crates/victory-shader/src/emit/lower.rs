@@ -45,6 +45,8 @@ mod dpp;
 /// shares the emitter's state.
 #[path = "descriptor_data.rs"]
 mod descriptor_data;
+#[path = "pixel_mask.rs"]
+pub(super) mod pixel_mask;
 #[path = "heap_address.rs"]
 pub(super) mod heap_address;
 #[path = "buffer_address.rs"]
@@ -130,7 +132,7 @@ use resinfo::{packed_resinfo, primitive_index_mask, resinfo_sizes, window_proper
 
 /// Image sampling, loads and stores (`image_*`), a child module so it shares the emitter's state.
 #[path = "image.rs"]
-mod image;
+pub(super) mod image;
 
 /// Buffer loads, stores and atomics (`buffer_*`, `tbuffer_*`), a child module so it shares the
 /// emitter's state.
@@ -1738,6 +1740,10 @@ impl<'a> Lower<'a> {
             let d = self.i32_of(d)?;
             off = self.s.m.bin(c, Bin::Add, off, d);
         }
+        if let Some(d) = a.dynamic2 {
+            let d = self.i32_of(d)?;
+            off = self.s.m.bin(c, Bin::Add, off, d);
+        }
         let h = if a.param == CODE {
             None
         } else {
@@ -2433,6 +2439,11 @@ impl<'a> Lower<'a> {
             let r = self.inputs();
             self.swap_lanes();
             r?;
+        }
+        if self.s.pixel
+            && let Some(mask) = pixel_mask::current()
+        {
+            self.emit_pixel_mask(mask).map_err(|w| unsupported(0, w))?;
         }
         if let Some(mesh) = self.s.mesh {
             self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
@@ -5127,6 +5138,77 @@ impl<'a> Lower<'a> {
         r
     }
 
+    /// Bit `lane` (host wave lane index 0..63) of the host ballot `lo`, `hi`.
+    fn lane_bit_of(&mut self, at: usize, lane: V, lo: V, hi: V) -> V {
+        let (k31, k32, one, z) = (
+            self.s.m.i32(31),
+            self.s.m.i32(32),
+            self.s.m.i32(1),
+            self.s.m.i32(0),
+        );
+        let word = if self.s.wave_size == Some(32) {
+            lo
+        } else {
+            let low = self.s.m.cmp(at, pred::IULT, lane, k32);
+            self.s.m.select(at, low, lo, hi)
+        };
+        let sh = self.s.m.bin(at, Bin::And, lane, k31);
+        let t = self.s.m.bin(at, Bin::LShr, word, sh);
+        let t = self.s.m.bin(at, Bin::And, t, one);
+        self.s.m.cmp(at, pred::NE, t, z)
+    }
+
+    /// `quad_pick` for a data value, guarded in divergent pixel blocks when
+    /// `VICTORY_QUAD_GUARD=1` (trustno1 c4cc5453 + #1860): an inactive source
+    /// lane returns this lane's own `x` (0 derivative) instead of leftover garbage.
+    pub(super) fn quad_pick_value(&mut self, x: V, src: V) -> V {
+        let r = self.quad_pick(x, src);
+        if !super::quad_helpers::guard_on()
+            || !self.s.pixel
+            || all_lane_blocks(self.x.st).is_some_and(|all| all[self.cur_ir])
+        {
+            return r;
+        }
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+        let yes = self.s.m.bool(true);
+        let ballot = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[yes]);
+        let (lo, hi) = (self.s.m.extract(c, ballot, 0), self.s.m.extract(c, ballot, 1));
+        let ok = self.lane_bit_of(c, src, lo, hi);
+        self.s.m.select(c, ok, r, x)
+    }
+
+    /// Whether `src` is active under EXEC for `ds_swizzle_b32` (`VICTORY_SWIZZLE_EXEC=1`,
+    /// trustno1 #845). Pixel quad ops with no straight-line `guard` return `None` so
+    /// WQM helper lanes stay active.
+    fn swizzle_src_active(&mut self, src: V, guard: Option<V>, mesh_quad: bool, by_quad: bool) -> Option<V> {
+        let c = self.cur;
+        if self.s.pixel && by_quad {
+            let g = guard?;
+            let (one, zero) = (self.s.m.i32(1), self.s.m.i32(0));
+            let active_i32 = self.s.m.select(c, g, one, zero);
+            let picked = self.quad_pick(active_i32, src);
+            return Some(self.s.m.cmp(c, pred::NE, picked, zero));
+        }
+        let bit = guard.unwrap_or_else(|| self.s.m.bool(true));
+        let i32t = self.s.t.i32;
+        let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+        let ballot = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[bit]);
+        self.s.flags |= flags::WAVE_OPS;
+        let (lo, hi) = (self.s.m.extract(c, ballot, 0), self.s.m.extract(c, ballot, 1));
+        let ballot_lane = if mesh_quad {
+            let host_lane = self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+            let (not3, three) = (self.s.m.i32(!3), self.s.m.i32(3));
+            let base = self.s.m.bin(c, Bin::And, host_lane, not3);
+            let q = self.s.m.bin(c, Bin::And, src, three);
+            self.s.m.bin(c, Bin::Or, base, q)
+        } else {
+            src
+        };
+        Some(self.lane_bit_of(c, ballot_lane, lo, hi))
+    }
+
     /// `x` in the first lane of this host wave where `guard` holds, and whether it has such a
     /// lane: the console reads the first lane of EXEC, and a lane that got here with EXEC clear
     /// (a guard, not a branch) is not one. With none, `x` of the wave's first lane here.
@@ -5257,11 +5339,25 @@ impl<'a> Lower<'a> {
                 let t = self.s.m.bin(c, Bin::Or, t, or);
                 self.s.m.bin(c, Bin::Xor, t, xor)
             };
-            let r = if mesh_quad || self.helpers_read(quad) {
-                self.quad_pick(x, src)
+            let by_quad = mesh_quad || self.helpers_read(quad);
+            let src_ok = if super::quad_helpers::swizzle_exec_on() {
+                self.swizzle_src_active(src, guard, mesh_quad, by_quad)
             } else {
-                self.read_lane(x, src)
+                None
             };
+            let mut r = if by_quad {
+                self.quad_pick_value(x, src)
+            } else {
+                let safe_src = match src_ok {
+                    Some(ok) => self.s.m.select(c, ok, src, lane),
+                    None => src,
+                };
+                self.read_lane(x, safe_src)
+            };
+            if let Some(ok) = src_ok {
+                let zero = k(self, 0);
+                r = self.s.m.select(c, ok, r, zero);
+            }
             let reg = dst_reg.ok_or("a swizzle result")?;
             self.write(inst, Reg::V(reg), r, guard);
             return Ok(());
@@ -5411,8 +5507,15 @@ impl<'a> Lower<'a> {
                 use super::bitcode::Rmw;
                 let g = self.lds_guard(guard, ok);
                 let at = self.begin_guarded(Some(g));
-                self.s.m.atomic(self.cur, Rmw::And, p, keep);
-                self.s.m.atomic(self.cur, Rmw::Or, p, x);
+                if super::isa_fixes::Fix::LdsSubwordCas.on() {
+                    self.lds_rmw_loop(p, |l, old| {
+                        let cleared = l.s.m.bin(l.cur, Bin::And, old, keep);
+                        l.s.m.bin(l.cur, Bin::Or, cleared, x)
+                    });
+                } else {
+                    self.s.m.atomic(self.cur, Rmw::And, p, keep);
+                    self.s.m.atomic(self.cur, Rmw::Or, p, x);
+                }
                 self.end_guarded(at, &[]);
             }
             return Ok(());
@@ -6303,6 +6406,9 @@ impl<'a> Lower<'a> {
             Some("x16") => 16,
             _ => return Err("a scalar load from the code"),
         };
+        if a.dynamic2.is_some() {
+            return Err("an address with two computed terms");
+        }
         let c = self.cur;
         let mut addr = self.s.m.i32(a.offset);
         if let Some(value) = a.dynamic {
@@ -6506,6 +6612,13 @@ impl<'a> Lower<'a> {
                     Some(v) => Some(self.i32_of(v)?),
                     None => None,
                 };
+                if let Some(v) = address.dynamic2 {
+                    let d = self.i32_of(v)?;
+                    x = Some(match x {
+                        Some(first) => self.s.m.bin(self.cur, Bin::Add, first, d),
+                        None => d,
+                    });
+                }
                 if let Some(bias) = self.root_bias(address.param) {
                     x = Some(match x {
                         Some(d) => self.s.m.bin(self.cur, Bin::Add, d, bias),

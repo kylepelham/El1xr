@@ -413,6 +413,9 @@ impl MenuModel for Plain {
     fn plain(&self) -> bool {
         enabled()
     }
+    fn quick(&self) -> bool {
+        true
+    }
     fn untested(&self, name: &str) -> bool {
         Plain::untested(self, name)
     }

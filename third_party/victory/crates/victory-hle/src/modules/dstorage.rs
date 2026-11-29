@@ -533,7 +533,11 @@ fn scheduler() -> Option<&'static Scheduler> {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
                     .spawn(|| {
-                        victory_gpu::topology::pin_background("dstorage");
+                        if victory_gpu::ccd_place_active() {
+                            victory_gpu::keep_off_the_frames_cores("dstorage");
+                        } else {
+                            victory_gpu::topology::pin_background("dstorage");
+                        }
                         victory_gpu::priority::dstorage_worker();
                         work(scheduler);
                     })

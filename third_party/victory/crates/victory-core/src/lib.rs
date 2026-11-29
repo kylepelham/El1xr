@@ -22,3 +22,7 @@ pub use policy::{PolicyError, ensure_outside_repo};
 /// for a while: `victory-gpu`'s `load_rate`); the loader then gives the
 /// title its playing frame rate (`VICTORY_LOAD_FPS`, avatarmanz PR #449).
 pub static LOADING_OVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Set at the world's first frame (`victory-gpu`'s `load_rate::world_frame`): the start screens are
+/// behind, so `VICTORY_AUTO_A_UNTIL_WORLD=1` stops the auto-press of A (A is jump in the world).
+pub static WORLD_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

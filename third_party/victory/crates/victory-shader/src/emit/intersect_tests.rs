@@ -24,6 +24,7 @@ use crate::native::{
 use crate::resource::BvhNodes;
 use crate::{ShaderError, io, ir, resource, structure};
 
+mod nan_and_bounds;
 mod residency;
 
 /// Threads of one group, each with its own record.

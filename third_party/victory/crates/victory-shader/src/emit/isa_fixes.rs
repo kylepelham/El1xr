@@ -46,10 +46,22 @@
 //!   copies (as the spill pass writes a pair parked in VGPR lanes) is still the mask it was
 //!   copied from, when both words come from that mask in their order (`structure.rs`). Source:
 //!   jzvgrow-dot/Victory-4080Super `4eea7337d8`, from DexNom/VIctory `76749ce58d`.
+//! - `VICTORY_D16_INT=1`: `d16` image loads/samples preserve 16-bit integer texels (`R16_UINT`,
+//!   `R16_SINT`, `R8_UINT`, `R8_SINT`) instead of converting every channel through
+//!   `legacyF32ToF16` (`image.rs`).
+//! - `VICTORY_WAVE_PROVENANCE=1`: whole-wave symbolic simulation retains the original source
+//!   lane on incoming VGPR values so fixed-lane reads, broadcasts and shuffles are not mistaken
+//!   for lane-local identities (`wave.rs`). Source: trustno1-coder/VIctory-NVIDIA PR #1885 (73N1X).
+//! - `VICTORY_SCC_SIGNED_ADD=1`: `s_add_i32`, `s_sub_i32`, and `s_addk_i32` set SCC to signed
+//!   32-bit overflow (`sop.rs`). Source: trustno1-coder/VIctory-NVIDIA PR #1421 (ghptc), from
+//!   Marvisak/VIctory PR #1095 (ESAT586).
+//! - `VICTORY_LDS_SUBWORD_CAS=1`: `ds_write_b8`/`ds_write_b16` (and `_d16_hi`) lower via an
+//!   atomic compare-exchange loop (`lds_rmw_loop`) instead of non-atomic two-step `atomic_and`
+//!   + `atomic_or` (`lower.rs`).
 
 use std::sync::OnceLock;
 
-const COUNT: usize = 13;
+const COUNT: usize = 17;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Fix {
@@ -66,6 +78,10 @@ pub(crate) enum Fix {
     WrexecScc,
     U32Clamp,
     MaskMoves,
+    D16Int,
+    WaveProvenance,
+    SccSignedAdd,
+    LdsSubwordCas,
 }
 
 impl Fix {
@@ -84,6 +100,10 @@ impl Fix {
             Fix::WrexecScc => "VICTORY_WREXEC_SCC",
             Fix::U32Clamp => "VICTORY_U32_CLAMP",
             Fix::MaskMoves => "VICTORY_MASK_MOVES",
+            Fix::D16Int => "VICTORY_D16_INT",
+            Fix::WaveProvenance => "VICTORY_WAVE_PROVENANCE",
+            Fix::SccSignedAdd => "VICTORY_SCC_SIGNED_ADD",
+            Fix::LdsSubwordCas => "VICTORY_LDS_SUBWORD_CAS",
         }
     }
 

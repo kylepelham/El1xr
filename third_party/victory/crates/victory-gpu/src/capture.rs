@@ -514,6 +514,26 @@ pub(crate) fn read_back(
     read_back_of(device, list, texture, 0)
 }
 
+/// As [`read_back`], of `back` with the second plane drawn over it when
+/// `composed` (then a render target, and left one).
+pub(crate) fn read_back_shown(
+    device: &ID3D12Device,
+    list: &ID3D12GraphicsCommandList,
+    back: &ID3D12Resource,
+    composed: bool,
+) -> Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> {
+    if !composed {
+        return read_back(device, list, back);
+    }
+    let (drawn, copy) = (D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    // SAFETY: an open list; `back` is a render target in it.
+    unsafe { list.ResourceBarrier(&[crate::host::transition(back, drawn, copy)]) };
+    let read = read_back(device, list, back);
+    // SAFETY: as above.
+    unsafe { list.ResourceBarrier(&[crate::host::transition(back, copy, drawn)]) };
+    read
+}
+
 /// As [`read_back`], of subresource `sub` (the stencil plane of a
 /// one-level, one-slice depth-stencil texture is subresource 1).
 fn read_back_of(

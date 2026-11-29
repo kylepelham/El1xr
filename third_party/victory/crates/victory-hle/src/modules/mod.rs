@@ -40,6 +40,7 @@ pub mod storage;
 pub mod window_mode;
 pub mod xasync;
 pub mod xg;
+pub mod xg_audit;
 pub mod xg_oracle;
 pub mod xgame;
 pub mod xgameruntime;

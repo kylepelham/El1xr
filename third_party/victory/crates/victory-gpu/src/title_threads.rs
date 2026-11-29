@@ -93,7 +93,13 @@ pub(crate) fn settle() {
     let own = OWN.get();
     if APPLIED_OWN.load(Relaxed) != own {
         APPLIED_OWN.store(own, Relaxed);
-        apply_own(own);
+        if crate::ccd_place::is_placed() {
+            if own != 0 {
+                tracing::warn!(asked = own, "VICTORY_OWN_CPUS ignored while VICTORY_CCD_PLACE owns process CPU sets");
+            }
+        } else {
+            apply_own(own);
+        }
     }
     let boost = u8::from(BOOST.get_bool());
     if APPLIED_BOOST.load(Relaxed) != boost {

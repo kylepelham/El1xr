@@ -88,3 +88,29 @@ fn learning_a_record_counts_it_unseen_once() {
     assert!(after > before, "the first sight is counted");
     assert!(LEARNED.lock().unwrap().1.get(&at).is_some_and(|v| v.0 == DRAW));
 }
+
+#[test]
+fn raw_indirect_barrier_is_off_unless_asked_for() {
+    assert!(std::env::var_os("VICTORY_RAW_INDIRECT_BARRIER").is_some() || !super::raw_barrier());
+}
+
+#[test]
+fn flush_seq_tracks_writes_and_sanitizer_passes() {
+    let mut san = San::default();
+    assert_eq!(san.flush_seq(7, 0x1000, 0x1010), None);
+    san.wrote(0x1000, 0x1060);
+    let s1 = san.flush_seq(7, 0x1020, 0x1030).expect("write needs flush");
+    assert_eq!(san.flush_seq(7, 0x2000, 0x2010), None, "disjoint range stays clean");
+    san.mark_flushed(7, s1);
+    assert_eq!(san.flush_seq(7, 0x1020, 0x1030), None, "second read needs no repeat flush");
+    // A sanitizer pass touches the copy as UAV and needs a fresh flush.
+    san.seq += 1;
+    san.passed.insert(7, san.seq);
+    let s2 = san.flush_seq(7, 0x1020, 0x1030).expect("sanitizer pass needs flush");
+    assert!(s2 > s1);
+    san.mark_flushed(7, s2);
+    assert_eq!(san.flush_seq(7, 0x1020, 0x1030), None);
+    // A later shader write dirties it again.
+    san.wrote(0x1020, 0x1030);
+    assert!(san.flush_seq(7, 0x1020, 0x1030).is_some());
+}

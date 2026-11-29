@@ -279,6 +279,10 @@ impl Pending {
         for s in &shaders {
             key.update(s.stage.as_bytes());
             key.update(s.hash.as_bytes());
+            if let Some(mask) = s.mask {
+                key.update(b"masked");
+                key.update(&mask.position_row.map_or(u64::MAX, u64::from).to_le_bytes());
+            }
         }
         // (bootfast) `VICTORY_PSO_CANON=1`: of its canonical form.
         let state = graphics
@@ -491,6 +495,24 @@ static WAITING: AtomicU64 = AtomicU64::new(0);
 /// Pipelines queued and not made yet (for the frame line).
 pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
+}
+
+/// The host pipeline if it is made; otherwise queued on first use and `None` immediately,
+/// for draws under `OMSetSampleMaskX` that fall back to the plain pipeline meanwhile.
+pub(crate) fn made_or_start(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    if p.left_out.is_some() {
+        return None;
+    }
+    if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
+        super::library::note_used(&p.key);
+    }
+    match p.made.get() {
+        Some(made) => made.as_ref(),
+        None => {
+            start(p, REQUESTED, 0);
+            None
+        }
+    }
 }
 
 /// The host pipeline if it is made (or is made within the frame's budget);
@@ -1061,7 +1083,11 @@ fn workers() -> bool {
                 // address space; committed only as used).
                 .stack_size(WORKER_STACK_BYTES)
                 .spawn(|| {
-                    crate::topology::pin_background("victory-pipelines");
+                    if crate::ccd_place::is_placed() {
+                        crate::ccd_place::keep_off_the_frames_cores("victory-pipelines");
+                    } else {
+                        crate::topology::pin_background("victory-pipelines");
+                    }
                     // Below the title's own threads (loading, recording),
                     // unless `VICTORY_PIPELINE_PRIORITY` says otherwise.
                     // SAFETY: a plain call on our own thread.

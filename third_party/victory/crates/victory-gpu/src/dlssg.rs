@@ -43,9 +43,8 @@
 //! the UI from the HUD-less picture and the back buffer). Without it the HUD
 //! is interpolated with the scene.
 
-use std::ffi::c_void;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::HWND;
@@ -83,9 +82,17 @@ struct Session {
     api: &'static Api,
     set_options: sl::DlssgSetOptions,
     get_state: sl::DlssgGetState,
+    reflex_set: sl::ReflexSetOptions,
     reflex_sleep: sl::ReflexSleep,
     set_marker: sl::PclSetMarker,
     options: sl::DlssgOptions,
+    /// Synchronized frame index and Streamline token sequence (`SESSION`-locked).
+    frame: u32,
+    token: sl::FrameToken,
+    /// Frame index whose `MARKER_SIMULATION_START` has already been emitted.
+    simulating: Option<u32>,
+    /// Last `frame_limit_us` passed to `slReflexSetOptions` (`VICTORY_FG_REFLEX_PACE=1`).
+    reflex_cap_us: u32,
     /// Generating now (mode on).
     on: bool,
     reset_next: bool,
@@ -121,13 +128,28 @@ unsafe impl Send for Session {}
 
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
-/// The current frame's index and token (`slGetNewFrameToken`).
-static FRAME: AtomicU32 = AtomicU32::new(0);
-static TOKEN: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+/// Whether Reflex is actively pacing the frame cap (`VICTORY_FG_REFLEX_PACE=1`).
+static REFLEX_PACING: AtomicBool = AtomicBool::new(false);
 
 /// Whether DLSS-G's proxy swap chain presents.
 pub(crate) fn active() -> bool {
     ACTIVE.load(Ordering::Relaxed)
+}
+
+/// (voidopcode/vilocity fae85b41 + 6a983887) `VICTORY_FG_REFLEX_PACE=1`
+/// (live, off by default): passes `VICTORY_PRESENT_CAP` to Reflex via
+/// `frame_limit_us` while DLSS-G is generating, and ensures balanced
+/// `SIMULATION_START` markers on the synchronized frame token sequence.
+pub(crate) fn reflex_pace_on() -> bool {
+    static ON: victory_core::settings::Live =
+        victory_core::settings::Live::flag("VICTORY_FG_REFLEX_PACE");
+    ON.get_bool()
+}
+
+/// Computes the `frame_limit_us` to pass to `slReflexSetOptions`.
+#[inline]
+pub(crate) const fn desired_reflex_cap_us(enabled: bool, generating: bool, cap_us: u32) -> u32 {
+    if enabled && generating { cap_us } else { 0 }
 }
 
 fn viewport() -> sl::ViewportHandle {
@@ -327,15 +349,19 @@ fn start_after_init(
             (api.get_new_frame_token)(&mut token, &0),
         )?;
         let frames = options.num_frames_to_generate;
-        FRAME.store(0, Ordering::Relaxed);
-        TOKEN.store(token.cast_mut(), Ordering::Relaxed);
+        REFLEX_PACING.store(false, Ordering::Relaxed);
         *SESSION.lock().unwrap_or_else(|e| e.into_inner()) = Some(Session {
             api,
             set_options,
             get_state,
+            reflex_set,
             reflex_sleep,
             set_marker,
             options,
+            frame: 0,
+            token,
+            simulating: None,
+            reflex_cap_us: 0,
             on: false,
             reset_next: true,
             last: None,
@@ -530,7 +556,7 @@ fn tag_depth_motion(
             extent,
         ),
     ];
-    let token = TOKEN.load(Ordering::Relaxed);
+    let token = s.token;
     // SAFETY: live resources and list; the tags are copied by Streamline.
     let r = unsafe {
         (s.api.set_tag_for_frame)(
@@ -656,7 +682,7 @@ fn before_present_with(latest: Option<std::sync::Arc<FrameCamera>>) {
     let (cam, held) = s.cameras.pick(latest, hold);
     s.held_cameras += u64::from(held);
     let cam = cam.as_deref();
-    let token = TOKEN.load(Ordering::Relaxed);
+    let (frame, token) = (s.frame, s.token);
     let up = frame_upscale(s.upscaled_now, s.camera_render, s.last.as_ref(), cam);
     let consts = constants(cam, up.as_ref());
     if let Err(why) = &consts {
@@ -688,6 +714,19 @@ fn before_present_with(latest: Option<std::sync::Arc<FrameCamera>>) {
                 ),
             }
         }
+    }
+    let cap_us = desired_reflex_cap_us(reflex_pace_on(), s.on, crate::pacing::cap_us());
+    if cap_us != s.reflex_cap_us {
+        let options = sl::ReflexOptions::with_limit(sl::REFLEX_LOW_LATENCY, cap_us);
+        // SAFETY: filled options on the presenting thread.
+        let r = unsafe { (s.reflex_set)(&options) };
+        s.reflex_cap_us = cap_us;
+        REFLEX_PACING.store(cap_us > 0, Ordering::Relaxed);
+        tracing::info!(
+            frame_limit_us = cap_us,
+            result = sl::result_name(r),
+            "DLSS-G: Reflex frame_limit_us pacing updated (VICTORY_FG_REFLEX_PACE=1)"
+        );
     }
     if let Ok(mut c) = consts {
         if s.reset_next {
@@ -743,9 +782,14 @@ fn before_present_with(latest: Option<std::sync::Arc<FrameCamera>>) {
             },
         ));
     }
+    let need_sim_start = reflex_pace_on() && s.simulating != Some(frame);
+    s.simulating = None;
     // SAFETY: Streamline calls with its token and our structures.
     unsafe {
         let _ = (s.api.set_tag_for_frame)(token, &viewport(), tags.as_ptr(), tags.len() as u32, std::ptr::null_mut());
+        if need_sim_start {
+            let _ = (s.set_marker)(sl::MARKER_SIMULATION_START, token);
+        }
         for m in [
             sl::MARKER_SIMULATION_END,
             sl::MARKER_RENDER_SUBMIT_START,
@@ -764,12 +808,12 @@ pub(crate) fn after_present() {
     if !active() {
         return;
     }
-    let (sleep, marker, token) = {
+    let (sleep, marker, token, next_frame) = {
         let mut guard = SESSION.lock().unwrap_or_else(|e| e.into_inner());
         let Some(s) = guard.as_mut() else {
             return;
         };
-        let token = TOKEN.load(Ordering::Relaxed);
+        let token = s.token;
         // SAFETY: Streamline calls with its token and our structures.
         unsafe {
             let _ = (s.set_marker)(sl::MARKER_PRESENT_END, token);
@@ -808,14 +852,15 @@ pub(crate) fn after_present() {
             (s.held_tags, s.held_cameras) = (0, 0);
             s.off_why.clear();
         }
-        let frame = FRAME.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        let next_frame = s.frame.wrapping_add(1);
+        s.frame = next_frame;
         let mut next: sl::FrameToken = std::ptr::null();
-        // SAFETY: an out pointer and the frame index.
-        let r = unsafe { (s.api.get_new_frame_token)(&mut next, &frame) };
+        // SAFETY: an out pointer and the frame index under the `SESSION` lock.
+        let r = unsafe { (s.api.get_new_frame_token)(&mut next, &next_frame) };
         if r == sl::OK {
-            TOKEN.store(next.cast_mut(), Ordering::Relaxed);
+            s.token = next;
         }
-        (s.reflex_sleep, s.set_marker, TOKEN.load(Ordering::Relaxed))
+        (s.reflex_sleep, s.set_marker, s.token, next_frame)
     };
     // Outside the lock: the sleep may hold this thread for a while.
     // SAFETY: Streamline calls with its token.
@@ -824,6 +869,12 @@ pub(crate) fn after_present() {
             let _ = sleep(token);
         }
         let _ = marker(sl::MARKER_SIMULATION_START, token);
+    }
+    let mut guard = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = guard.as_mut()
+        && s.frame == next_frame
+    {
+        s.simulating = Some(next_frame);
     }
 }
 

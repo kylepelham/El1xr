@@ -1386,6 +1386,8 @@ pub(crate) mod card_kept;
 mod cast_adopt;
 #[cfg(windows)]
 pub(crate) mod alias_stale;
+#[cfg(windows)]
+pub(crate) mod unordered_now;
 mod first_mip_array;
 #[cfg(all(test, windows))]
 mod class_depth_tests;
@@ -2245,7 +2247,7 @@ pub(crate) fn targets_room_kept() -> u64 {
     let targets = HOST_TEXTURES[1]
         .load(Relaxed)
         .saturating_sub(KINDS[1].load(Relaxed));
-    most.saturating_sub(targets)
+    crate::targets_settle::kept(most, targets) // VICTORY_CARD_ROOM_FOR_TARGETS_SETTLE_MS
 }
 
 /// [`room`] as it was at most a tenth of a second ago, for a question
@@ -3309,6 +3311,15 @@ pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     hosted(this, true).map(|made| made.0)
 }
 
+/// A title texture's host copy if already made, without creating one (`crate::copykeep`).
+#[cfg(windows)]
+pub(crate) fn host_copy_now(this: This) -> Option<std::sync::Arc<HostTexture>> {
+    if this.is_null() {
+        return None;
+    }
+    hosted(this, false).map(|made| made.0)
+}
+
 /// A title texture's host copy and colour twin from one lookup (each
 /// lookup takes the texture's lock), for a draw's read, which uses both.
 #[cfg(windows)]
@@ -3757,6 +3768,7 @@ impl Drop for Resource {
         // in it, under its lock.
         if self.desc.dimension != BUFFER {
             let address = std::ptr::from_ref::<Resource>(self) as usize;
+            crate::copykeep::forget(address);
             crate::texback::released(address);
             textures().remove(&address);
             if !fills(&self.desc) {

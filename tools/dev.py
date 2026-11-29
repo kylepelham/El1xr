@@ -136,11 +136,19 @@ def bug_phase() -> bool:
     return (LOCKS_DIR / "bug_phase").exists()
 
 
+def builds_free() -> bool:
+    """Kyle, 2026-11-29: with `locks/builds_free` (or the bug phase), game runs, even `--quiet` ones,
+    leave builds and tests alone (no killed card tests, no waits for room, no held slots, no
+    idle/aside/suspend, no preempted builds), so writers keep porting during fps boxes. Judge only
+    back-to-back pairs then. Delete the file to restore the throttling."""
+    return bug_phase() or (LOCKS_DIR / "builds_free").exists()
+
+
 @contextlib.contextmanager
 def acquire_gpu_lock(tag: str, timeout_s: float = 4 * 3600.0) -> Iterator[None]:
     ensure_coord_dirs()
     with dev_throttle.hold_first_free([LOCKS_DIR / GPU_LOCK.name], tag, timeout_s):
-        if not bug_phase():
+        if not builds_free():
             dev_throttle.clear_card_tests(LOCKS_DIR, tag, out=lambda line: print(line, flush=True))
         yield
 
@@ -195,7 +203,7 @@ def card_tests(name: str):
 
 def wait_for_game_room(name: str) -> float:
     """Builds, tests and gates wait while a game run holds the gpu lock and commit is short."""
-    if bug_phase():
+    if builds_free():
         return 0.0
     return dev_throttle.wait_for_game_room(LOCKS_DIR / GPU_LOCK.name, name, out=lambda line: print(line, flush=True))
 
@@ -208,7 +216,7 @@ def _slot_with_room(name: str) -> Iterator[None]:
     while True:
         wait_for_game_room(name)
         with dev_throttle.build_slot(LOCKS_DIR, tag):
-            if bug_phase() or dev_throttle.room_short(LOCKS_DIR / GPU_LOCK.name) is None:
+            if builds_free() or dev_throttle.room_short(LOCKS_DIR / GPU_LOCK.name) is None:
                 yield
                 return
         time.sleep(dev_throttle.COMMIT_POLL_S)
@@ -548,7 +556,7 @@ class RoomRefused(ValueError):
 def _room(what: str) -> Iterator[None]:
     """Commit headroom for a game launch (`dev_throttle.make_room`), inside the gpu lock; refuses
     (`RoomRefused`) with under `game_phys_gb()` of physical RAM free (`ANYXBOXX_GAME_PHYS_GB=0` forces)."""
-    room = None if bug_phase() else dev_throttle.make_room(LOCKS_DIR, what, out=lambda line: print(line, flush=True))
+    room = None if builds_free() else dev_throttle.make_room(LOCKS_DIR, what, out=lambda line: print(line, flush=True))
     if room is not None and room.free_gb is not None:
         short = f" SHORT of {room.need_gb:g} GB" if room.free_gb < room.need_gb else ""
         print(f"DEV {what}: commit free {room.free_gb:.1f} GB before launch (waited {room.waited_s:.0f}s, "
@@ -1124,6 +1132,10 @@ def _quiet(args: argparse.Namespace, what: str) -> Iterator[None]:
     quiet = getattr(args, "quiet", False)
     tag = f"{JOB or 'main'}:{'quiet' if quiet else 'run'}-{what}"
     dev_throttle.resume_stale_builds(LOCKS_DIR, check_gpu_lock=False, out=lambda line: print(line, flush=True))
+    if builds_free():
+        print(f"DEV {what}: builds free: builds and tests left running beside the game", flush=True)
+        yield
+        return
     if quiet:
         # Take the free slots at once (none left to writers) and suspend running builds and worktree
         # tools for the run: no wait for the machine's builds to finish, none competing with the game.
