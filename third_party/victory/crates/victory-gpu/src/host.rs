@@ -309,6 +309,12 @@ fn sweep() {
     crate::resource::let_go_idle();
 }
 
+/// Entry point for the off-submit `victory-sweep-async` background thread
+/// (`VICTORY_SWEEP_ASYNC=1`), running `sweep()` without holding `host.submitted`.
+pub(crate) fn sweep_for_async() {
+    sweep();
+}
+
 /// Drops `object` once every submission running now has finished: at once
 /// if none is (on the reaper thread when [`reaper_on`]).
 pub(crate) fn retire<T: 'static>(object: T) {
@@ -4665,7 +4671,15 @@ impl Host {
         // sweep waits for a submission that finds none in the air: there is
         // one at every present).
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if !behind {
+        if crate::host_sweep_async::on() {
+            let now = now_ms();
+            let last = SWEPT.load(Ordering::Relaxed);
+            let interval = crate::sweep_every::every_ms().clamp(1500, 5000);
+            if now > last + interval {
+                SWEPT.store(now, Ordering::Relaxed);
+                crate::host_sweep_async::trigger();
+            }
+        } else if !behind {
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + crate::sweep_every::every_ms() {

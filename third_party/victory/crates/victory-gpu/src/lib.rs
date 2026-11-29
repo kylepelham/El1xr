@@ -294,6 +294,7 @@ mod wave_more;
 mod zero_out;
 mod zero_fill;
 mod shadow_idle;
+mod shadow_under;
 #[cfg(windows)]
 mod face_watch;
 mod exposure_reset_skip;
@@ -334,6 +335,8 @@ mod trace_va;
 mod refresh_prof;
 #[cfg(windows)]
 mod stale_batch;
+#[cfg(windows)]
+mod host_sweep_async;
 #[cfg(windows)]
 mod sweep_every;
 #[cfg(windows)]

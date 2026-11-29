@@ -809,8 +809,8 @@ pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
     stale_audit::tick();
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(map) = map.as_mut() else {
+    let mut staging_guard = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = staging_guard.as_mut() else {
         return;
     };
     if map.is_empty() {
@@ -824,6 +824,8 @@ pub(crate) fn let_go_idle() {
     // A list that recorded an upload or a check holds the staging until it
     // is reset: one only the table holds is named by no list, recorded or
     // running.
+    let async_sweep = crate::host_sweep_async::on();
+    let mut to_retire = Vec::new();
     let (mut went, mut bytes) = (0u64, 0u64);
     map.retain(|&resource, s| {
         let used = s.used.load(Relaxed);
@@ -840,9 +842,18 @@ pub(crate) fn let_go_idle() {
             LET_GO[1].fetch_add(s.bytes, Relaxed);
             went += 1;
             bytes += s.bytes;
+            if async_sweep {
+                to_retire.push(Arc::clone(s));
+            }
         }
         keep
     });
+    if async_sweep {
+        drop(staging_guard);
+        for s in to_retire {
+            crate::host::retire(s);
+        }
+    }
     if went > 0 {
         crate::flicker_catch::periodic::ran(crate::flicker_catch::periodic::Task::StagingGone);
         crate::host::trail(|| {
