@@ -393,6 +393,15 @@ if (-not $NoTunedSettings) {
         VICTORY_OCEAN_BACK_TILED         = '1'         # bug phase (#385): copy back SW_64KB_R_X (mode 27) ocean heightmap into title memory (boats float properly, XCL-verified)
         VICTORY_DSP_CONVOLVE             = '1'         # bug phase (#399): run XDSP audio convolution (fixes silent phone calls/TVs; 100% mono 1024-frame, 0 NaN/Inf, ~3.9% of 1 core)
         VICTORY_REAL_OCCLUSION_QUERIES   = '1'         # bug phase (#399): real host D3D12 occlusion queries instead of hardcoded 1<<20 visible (66.6% of ~30 queries/frame accurately occluded)
+        VICTORY_CONST_TABLE_TRIM         = '1'         # bug phase (#398): shrink shader code tables to start after code (trims 17 KB hair private array; 0 refused)
+        VICTORY_CBV_SUBWORD              = '1'         # bug phase (#398): extract byte/16-bit CBV loads instead of full dwords (tn1 #1285)
+        VICTORY_SWIZZLE_EXEC             = '1'         # bug phase (#398): zero ds_swizzle_b32 reads from inactive EXEC lanes (tn1 #845)
+        VICTORY_QUAD_HELPERS             = '1'         # bug phase (#398): pixel quad reads reach helper lanes (fixes edge seams on paint, glass, skin)
+        VICTORY_QUAD_GUARD               = '1'         # bug phase (#398): guard divergent pixel quad reads against inactive-lane garbage (tn1 c4cc5453 + #1860)
+        VICTORY_D16_INT                  = '1'         # bug phase (#398): preserve 16-bit integer values on d16 texture loads (fixes 1,659 GTA VI shaders)
+        VICTORY_LDS_SUBWORD_CAS          = '1'         # bug phase (#398): atomic CAS loop for ds_write_b8/b16 (fixes 31 sites in 10 GTA VI shaders)
+        VICTORY_SCC_SIGNED_ADD           = '1'         # bug phase (#398): signed overflow SCC on s_add_i32/s_sub_i32/s_addk_i32 (tn1 #1421, 7 shaders)
+        VICTORY_WAVE_PROVENANCE          = '1'         # bug phase (#398): track VGPR source-lane provenance in whole-wave symbolic simulation (tn1 #1885)
         VICTORY_MENU                     = '1'         # in-game settings menu: F9 (or View+Menu held 1 s); inert while closed
         VICTORY_MENU_PLAYER              = '1'         # F9 opens the player menu (Display/Performance/Game); the full menu is under Advanced
     }
