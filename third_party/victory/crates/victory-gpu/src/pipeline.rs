@@ -750,6 +750,16 @@ fn ray_programs_are_known_by_name() {
     );
 }
 
+/// Which reflection ray pre-pass (`CS_RayPrePass_*`) last ran on a list.
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) enum RayPrePass {
+    #[default]
+    Other,
+    Alpha,
+    Water,
+}
+
 /// Whether a dispatch of `this` is left out because it only serves rays,
 /// and nothing they could hit is there: every ray is a miss
 /// (`VICTORY_BVH_NO_HIT=1` / `VICTORY_RT_MISS=1`) and the structure builder
@@ -761,18 +771,20 @@ fn ray_programs_are_known_by_name() {
 /// deterministic `0x887A0006` GPU hang at world entry on Series X); opt-in
 /// skip only via `VICTORY_SKIP_RT_SKIN=1`.
 #[cfg(windows)]
-pub(crate) fn skips_rt_skin(this: This, alpha_rays: bool) -> bool {
-    static SKIPS: [[OnceLock<bool>; 2]; 7] = [const { [const { OnceLock::new() }; 2] }; 7];
+pub(crate) fn skips_rt_skin(this: This, pre_pass: RayPrePass) -> bool {
+    static SKIPS: [[OnceLock<bool>; 3]; 7] = [const { [const { OnceLock::new() }; 3] }; 7];
     if this.is_null() {
         return false;
     }
     let kind = pipeline(this).rt_only;
-    *SKIPS[kind as usize][alpha_rays as usize].get_or_init(|| {
-        let skip = ray_kind_skipped(kind, alpha_rays, |name| {
+    *SKIPS[kind as usize][pre_pass as usize].get_or_init(|| {
+        let skip = ray_kind_skipped(kind, pre_pass, |name| {
             std::env::var_os(name).is_some_and(|v| v == "1")
         });
         if !skip && matches!(kind, RayOnly::Activate | RayOnly::ProbeTrace) {
-            tracing::info!(?kind, alpha_rays, "ray-only pass runs (VICTORY_ACTIVATE_RAYS, VICTORY_PROBE_TRACE)");
+            tracing::info!(?kind, ?pre_pass, "ray-only pass runs (VICTORY_ACTIVATE_RAYS, VICTORY_PROBE_TRACE)");
+        } else if !skip && kind == RayOnly::VBuffer && pre_pass == RayPrePass::Water {
+            tracing::info!("water reflection VBuffer trace runs as clean miss (VICTORY_WATER_VBUFFER_MISS=1)");
         }
         skip
     })
@@ -785,10 +797,10 @@ pub(crate) fn shadow_idle(this: This) -> bool {
     !this.is_null() && pipeline(this).shadow_idle
 }
 
-/// Whether `this` is a `CS_RayPrePass*`: `Some(true)` for the alpha one,
-/// `Some(false)` for the others (see [`for_rays`]).
+/// Whether `this` is a `CS_RayPrePass*`, and which layer it serves
+/// (`Alpha`, `Water`, or `Other`; see [`for_rays`]).
 #[cfg(windows)]
-pub(crate) fn ray_pre_pass(this: This) -> Option<bool> {
+pub(crate) fn ray_pre_pass(this: This) -> Option<RayPrePass> {
     if this.is_null() {
         return None;
     }
@@ -846,9 +858,18 @@ pub(crate) const GLASS_TRACE: &str = "6d7fe7745ab9c6d8";
 
 /// [`ray_pre_pass`] of a compute program's container.
 #[cfg(windows)]
-fn pre_pass_of(bytes: &[u8]) -> Option<bool> {
+fn pre_pass_of(bytes: &[u8]) -> Option<RayPrePass> {
     let has = |name: &[u8]| bytes.windows(name.len()).any(|w| w == name);
-    has(b"CS_RayPrePass_").then(|| has(b"CS_RayPrePass_Alpha"))
+    if !has(b"CS_RayPrePass_") {
+        return None;
+    }
+    Some(if has(b"CS_RayPrePass_Alpha") {
+        RayPrePass::Alpha
+    } else if has(b"CS_RayPrePass_Water") {
+        RayPrePass::Water
+    } else {
+        RayPrePass::Other
+    })
 }
 
 /// Whether `VICTORY_PROBE_TRACE=1` is running screen-probe BVH traces as clean
@@ -862,11 +883,11 @@ pub(crate) fn probe_trace_active() -> bool {
     })
 }
 
-/// Whether dispatches of `kind` are left out, `alpha_rays` telling whether
-/// the list last ran the alpha ray pre-pass and `on(name)` whether the
+/// Whether dispatches of `kind` are left out, `pre_pass` telling which
+/// `CS_RayPrePass*` the list last ran and `on(name)` whether the
 /// switch `name` is `1` ([`skips_rt_skin`]).
 #[cfg(windows)]
-fn ray_kind_skipped(kind: RayOnly, alpha_rays: bool, on: impl Fn(&str) -> bool) -> bool {
+fn ray_kind_skipped(kind: RayOnly, pre_pass: RayPrePass, on: impl Fn(&str) -> bool) -> bool {
     let off = |switch: &str| {
         (on("VICTORY_BVH_NO_HIT") || on("VICTORY_RT_MISS"))
             && !on("VICTORY_BVH_BUILDER")
@@ -885,7 +906,12 @@ fn ray_kind_skipped(kind: RayOnly, alpha_rays: bool, on: impl Fn(&str) -> bool) 
             off("VICTORY_RT_TRACE") && !((on("VICTORY_PROBE_TRACE") || vbuffer) && on("VICTORY_BVH_NO_HIT"))
         }
         RayOnly::VBuffer => {
-            off("VICTORY_RT_TRACE") && (!alpha_rays || on("VICTORY_SKIP_RT_VBUFFER"))
+            let runs_miss = match pre_pass {
+                RayPrePass::Alpha => true,
+                RayPrePass::Water => on("VICTORY_WATER_VBUFFER_MISS"),
+                RayPrePass::Other => false,
+            };
+            off("VICTORY_RT_TRACE") && (!runs_miss || on("VICTORY_SKIP_RT_VBUFFER"))
         }
     }
 }
@@ -895,26 +921,37 @@ fn ray_kind_skipped(kind: RayOnly, alpha_rays: bool, on: impl Fn(&str) -> bool) 
 fn the_alpha_vbuffer_trace_runs_when_every_ray_misses() {
     let with = |set: &'static [&'static str]| move |name: &str| set.contains(&name);
     let no_hit = with(&["VICTORY_BVH_NO_HIT"]);
-    assert!(!ray_kind_skipped(RayOnly::VBuffer, true, no_hit));
-    assert!(ray_kind_skipped(RayOnly::VBuffer, false, no_hit));
-    for alpha in [false, true] {
-        assert!(ray_kind_skipped(RayOnly::Trace, alpha, no_hit));
-        assert!(ray_kind_skipped(RayOnly::Resolve, alpha, no_hit));
-        assert!(ray_kind_skipped(RayOnly::Activate, alpha, no_hit));
-        assert!(!ray_kind_skipped(RayOnly::Skin, alpha, no_hit));
+    assert!(!ray_kind_skipped(RayOnly::VBuffer, RayPrePass::Alpha, no_hit));
+    assert!(ray_kind_skipped(RayOnly::VBuffer, RayPrePass::Other, no_hit));
+    assert!(ray_kind_skipped(RayOnly::VBuffer, RayPrePass::Water, no_hit));
+    // With VICTORY_WATER_VBUFFER_MISS=1, water runs clean misses while opaque stays skipped.
+    let water_miss = with(&["VICTORY_BVH_NO_HIT", "VICTORY_WATER_VBUFFER_MISS"]);
+    assert!(!ray_kind_skipped(RayOnly::VBuffer, RayPrePass::Water, water_miss));
+    assert!(!ray_kind_skipped(RayOnly::VBuffer, RayPrePass::Alpha, water_miss));
+    assert!(ray_kind_skipped(RayOnly::VBuffer, RayPrePass::Other, water_miss));
+    assert!(ray_kind_skipped(
+        RayOnly::VBuffer,
+        RayPrePass::Water,
+        with(&["VICTORY_BVH_NO_HIT", "VICTORY_WATER_VBUFFER_MISS", "VICTORY_SKIP_RT_VBUFFER"])
+    ));
+    for pre in [RayPrePass::Other, RayPrePass::Alpha, RayPrePass::Water] {
+        assert!(ray_kind_skipped(RayOnly::Trace, pre, no_hit));
+        assert!(ray_kind_skipped(RayOnly::Resolve, pre, no_hit));
+        assert!(ray_kind_skipped(RayOnly::Activate, pre, no_hit));
+        assert!(!ray_kind_skipped(RayOnly::Skin, pre, no_hit));
     }
     assert!(ray_kind_skipped(
         RayOnly::VBuffer,
-        true,
+        RayPrePass::Alpha,
         with(&["VICTORY_BVH_NO_HIT", "VICTORY_SKIP_RT_VBUFFER"])
     ));
-    for alpha in [false, true] {
+    for pre in [RayPrePass::Other, RayPrePass::Alpha, RayPrePass::Water] {
         assert!(!ray_kind_skipped(
             RayOnly::VBuffer,
-            alpha,
+            pre,
             with(&["VICTORY_BVH_NO_HIT", "VICTORY_SKIP_RT_VBUFFER", "VICTORY_RT_TRACE"])
         ));
-        assert!(!ray_kind_skipped(RayOnly::VBuffer, alpha, with(&[])));
+        assert!(!ray_kind_skipped(RayOnly::VBuffer, pre, with(&[])));
     }
 }
 
@@ -922,44 +959,44 @@ fn the_alpha_vbuffer_trace_runs_when_every_ray_misses() {
 #[test]
 fn activate_rays_and_probe_traces_run_on_their_own_switches() {
     let with = |set: &'static [&'static str]| move |name: &str| set.contains(&name);
-    for alpha in [false, true] {
-        assert!(ray_kind_skipped(RayOnly::ProbeTrace, alpha, with(&["VICTORY_BVH_NO_HIT"])));
+    for pre in [RayPrePass::Other, RayPrePass::Alpha, RayPrePass::Water] {
+        assert!(ray_kind_skipped(RayOnly::ProbeTrace, pre, with(&["VICTORY_BVH_NO_HIT"])));
         assert!(!ray_kind_skipped(
             RayOnly::Activate,
-            alpha,
+            pre,
             with(&["VICTORY_BVH_NO_HIT", "VICTORY_ACTIVATE_RAYS"])
         ));
         // Without the miss translation a probe trace would walk unbuilt bytes.
         assert!(ray_kind_skipped(
             RayOnly::ProbeTrace,
-            alpha,
+            pre,
             with(&["VICTORY_RT_MISS", "VICTORY_PROBE_TRACE"])
         ));
         let probe = with(&["VICTORY_BVH_NO_HIT", "VICTORY_PROBE_TRACE"]);
-        assert!(!ray_kind_skipped(RayOnly::ProbeTrace, alpha, probe));
+        assert!(!ray_kind_skipped(RayOnly::ProbeTrace, pre, probe));
         // The other ray-only passes stay out.
-        assert!(ray_kind_skipped(RayOnly::Trace, alpha, probe));
-        assert!(ray_kind_skipped(RayOnly::Activate, alpha, probe));
-        assert!(ray_kind_skipped(RayOnly::Resolve, alpha, probe));
-        assert!(ray_kind_skipped(RayOnly::VBuffer, false, probe));
+        assert!(ray_kind_skipped(RayOnly::Trace, pre, probe));
+        assert!(ray_kind_skipped(RayOnly::Activate, pre, probe));
+        assert!(ray_kind_skipped(RayOnly::Resolve, pre, probe));
+        assert!(ray_kind_skipped(RayOnly::VBuffer, RayPrePass::Other, probe));
         assert!(!ray_kind_skipped(
             RayOnly::ProbeTrace,
-            alpha,
+            pre,
             with(&["VICTORY_BVH_NO_HIT", "VICTORY_RT_TRACE"])
         ));
-        assert!(!ray_kind_skipped(RayOnly::ProbeTrace, alpha, with(&[])));
+        assert!(!ray_kind_skipped(RayOnly::ProbeTrace, pre, with(&[])));
         assert!(!ray_kind_skipped(
             RayOnly::ProbeTrace,
-            alpha,
+            pre,
             with(&["VICTORY_BVH_NO_HIT", "VICTORY_BVH_BUILDER"])
         ));
         // The native VBuffer splice runs the screen probes' trace (its far walk spliced).
         let vbuffer = with(&["VICTORY_BVH_NO_HIT", "VICTORY_NATIVE_VBUFFER", "VICTORY_NATIVE_BVH"]);
-        assert!(!ray_kind_skipped(RayOnly::ProbeTrace, alpha, vbuffer));
-        assert!(ray_kind_skipped(RayOnly::Trace, alpha, vbuffer));
+        assert!(!ray_kind_skipped(RayOnly::ProbeTrace, pre, vbuffer));
+        assert!(ray_kind_skipped(RayOnly::Trace, pre, vbuffer));
         assert!(ray_kind_skipped(
             RayOnly::ProbeTrace,
-            alpha,
+            pre,
             with(&["VICTORY_BVH_NO_HIT", "VICTORY_NATIVE_VBUFFER"])
         ));
     }
@@ -968,8 +1005,9 @@ fn activate_rays_and_probe_traces_run_on_their_own_switches() {
 #[cfg(all(test, windows))]
 #[test]
 fn ray_pre_passes_are_known_by_name() {
-    assert_eq!(pre_pass_of(b"..\0CS_RayPrePass_Alpha_a80bdf75_Wrapped\0.."), Some(true));
-    assert_eq!(pre_pass_of(b"..\0CS_RayPrePass_Opaque_SSR_a80bdf75_Wrapped\0.."), Some(false));
+    assert_eq!(pre_pass_of(b"..\0CS_RayPrePass_Alpha_a80bdf75_Wrapped\0.."), Some(RayPrePass::Alpha));
+    assert_eq!(pre_pass_of(b"..\0CS_RayPrePass_Water_SSR_11276d0c_Wrapped\0.."), Some(RayPrePass::Water));
+    assert_eq!(pre_pass_of(b"..\0CS_RayPrePass_Opaque_SSR_a80bdf75_Wrapped\0.."), Some(RayPrePass::Other));
     assert_eq!(pre_pass_of(b"..\0CS_RaytraceVBuffer_Mixed_WithFar\0.."), None);
 }
 
@@ -1194,7 +1232,7 @@ struct Pipeline {
     rt_only: RayOnly,
     /// [`ray_pre_pass`].
     #[cfg(windows)]
-    pre_pass: Option<bool>,
+    pre_pass: Option<RayPrePass>,
     /// [`shadow_idle`].
     #[cfg(windows)]
     shadow_idle: bool,

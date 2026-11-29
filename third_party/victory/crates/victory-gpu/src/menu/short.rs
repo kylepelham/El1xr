@@ -354,6 +354,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_WAIT_SPIN", "How long a thread spins for helpers before sleeping, in microseconds."),
     ("VICTORY_WATER_LIGHT", "Draws the water's tiled lights; off removes dark blocks on open water."),
     ("VICTORY_WATER_TILE_SLOTS", "Fixes dark blocks on water around boats and piers."),
+    ("VICTORY_WATER_VBUFFER_MISS", "Runs water reflection VBuffer trace as clean miss to fix dock water blotches."),
     ("VICTORY_WATER_WIDE", "Water volume shaders run in wave-wide form on 32-lane hardware."),
     ("VICTORY_WAVE_COLLAPSE", "Simplifies wave64 lane-mask loops into one access in translation."),
     ("VICTORY_WAVE_LOOP_SKIPS", "Wave-wide shaders skip loops with no active lanes."),
