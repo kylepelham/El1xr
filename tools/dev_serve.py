@@ -37,6 +37,7 @@ are taken by the relaunched game.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -116,10 +117,34 @@ def dirs(root: Path) -> dict[str, Path]:
     return d
 
 
-def write_whole(path: Path, text: str) -> None:
+def write_whole(path: Path, text: str, tries: int = 40) -> None:
+    """`text` into `path` whole (a temporary file renamed over it). Windows refuses the rename while another
+    process has `path` open (an `ask` reading status.json): try again for up to about 2 s."""
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
+    for i in range(tries):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if i == tries - 1:
+                raise
+            time.sleep(0.05)
+
+
+def read_json(path: Path, tries: int = 20) -> dict | None:
+    """`path`'s JSON, None when it is not there; a file being renamed over (Windows: access denied) or caught
+    half-written is read again for up to about 1 s."""
+    for i in range(tries):
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return None
+        except (PermissionError, ValueError):
+            if i == tries - 1:
+                return None
+            time.sleep(0.05)
+    return None
 
 
 def make_request(job: str, script: str | None, sets: dict[str, str], steady_s: float, snap: bool,
@@ -149,9 +174,8 @@ def queue_request(root: Path, req: dict) -> Path:
 
 def server_alive(root: Path, now: float | None = None) -> dict | None:
     """The server's status when it wrote it in the last ALIVE_S seconds, else None."""
-    try:
-        status = json.loads((root / "status.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    status = read_json(root / "status.json")
+    if status is None:
         return None
     now = time.time() if now is None else now
     return status if now - float(status.get("updated", 0)) <= ALIVE_S and status.get("state") != "ended" else None
@@ -169,8 +193,9 @@ def wait_result(root: Path, rid: str, timeout_s: float, out=print, poll_s: float
     began = clock()
     said = None
     while clock() - began < timeout_s:
-        if result.exists():
-            return json.loads(result.read_text(encoding="utf-8"))
+        answer = read_json(result)
+        if answer is not None:
+            return answer
         status = server_alive(root)
         mine = root / "queue" / f"{rid}.json"
         if status is None and mine.exists():
@@ -298,6 +323,10 @@ class Server:
 
     def status(self, state: str) -> None:
         job = self.job
+        with contextlib.suppress(PermissionError):
+            self._status(state, job)
+
+    def _status(self, state: str, job: Job | None) -> None:
         write_whole(self.root / "status.json", json.dumps({
             "pid": os.getpid(), "state": state, "updated": self.clock(), "elapsed_s": round(self.elapsed, 1),
             "world_at": self.world_at, "ready": self.ready, "cutscene": self.cutscene,

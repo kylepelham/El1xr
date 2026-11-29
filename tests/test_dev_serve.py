@@ -321,3 +321,22 @@ def test_teleporting_runs_start_from_free_roam_unless_a_save_is_named(capsys):
     assert "WARNING" in capsys.readouterr().out
     assert dev.build_parser().parse_args(["serve"]).save == "house_spawn"
     assert dev.build_parser().parse_args(["serve", "--save", "x"]).save == "x"
+
+
+def test_a_status_file_held_open_by_a_reader_does_not_stop_the_server(tmp_path, monkeypatch):
+    s, _ = server(tmp_path)
+    real = dev_serve.os.replace
+    calls = []
+
+    def busy(a, b):
+        calls.append(b)
+        if len(calls) < 3:
+            raise PermissionError(5, "Access is denied")
+        return real(a, b)
+
+    monkeypatch.setattr(dev_serve.os, "replace", busy)
+    monkeypatch.setattr(dev_serve.time, "sleep", lambda s: None)
+    s.status("idle")
+    assert len(calls) == 3 and json.loads((tmp_path / "serve" / "status.json").read_text())["state"] == "idle"
+    monkeypatch.setattr(dev_serve.os, "replace", lambda a, b: (_ for _ in ()).throw(PermissionError(5, "denied")))
+    s.status("idle")
