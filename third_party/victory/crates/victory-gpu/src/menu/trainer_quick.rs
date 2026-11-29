@@ -55,6 +55,8 @@ pub struct Entry {
     pub when: Option<fn(&dyn MenuModel) -> bool>,
     /// The footer's line when the row is not obvious.
     pub help: Option<&'static str>,
+    /// While `needs` are not set up, the row shows this instead of hiding (what to run first).
+    pub setup: Option<&'static str>,
 }
 
 const fn entry(
@@ -72,6 +74,7 @@ const fn entry(
         needs,
         when: None,
         help: None,
+        setup: None,
     }
 }
 
@@ -300,17 +303,20 @@ pub const ENTRIES: &[Entry] = &[
             &["MOD_WANTED_CLEAR"],
         )
     },
-    entry(
-        PLAYER,
-        "Give all weapons",
-        none,
-        Do::Press {
-            set: "MOD_WEAPON_GIVE",
-            value: "all",
-            toast: "Weapons given",
-        },
-        &["MOD_WEAPON_GIVE"],
-    ),
+    Entry {
+        setup: Some("Needs Find weapon (Advanced)"),
+        ..entry(
+            PLAYER,
+            "Give all weapons",
+            none,
+            Do::Press {
+                set: "MOD_WEAPON_GIVE",
+                value: "all",
+                toast: "Weapons given",
+            },
+            &["MOD_WEAPON_GIVE"],
+        )
+    },
     Entry {
         help: Some("Missions may set their own time; Freeze time keeps it."),
         ..entry(
@@ -341,6 +347,21 @@ pub const ENTRIES: &[Entry] = &[
         },
         &["MOD_WEATHER"],
     ),
+    Entry {
+        help: Some("Puts a person a few metres from you."),
+        setup: Some("Needs Find ped (Advanced)"),
+        ..entry(
+            WORLD,
+            "Spawn ped",
+            none,
+            Do::Press {
+                set: "MOD_PED_SPAWN",
+                value: "spawn",
+                toast: "Ped spawned",
+            },
+            &["MOD_PED_SPAWN"],
+        )
+    },
     entry(TELEPORT, "Position", position_value, Do::Show, &[]),
     entry(
         TELEPORT,
@@ -429,6 +450,7 @@ pub const ENTRIES: &[Entry] = &[
     ),
     Entry {
         help: Some("Puts the vehicle a few metres in front of you."),
+        setup: Some("Needs Find vehicle (Advanced)"),
         ..entry(
             VEHICLES,
             "Spawn vehicle",
@@ -443,6 +465,7 @@ pub const ENTRIES: &[Entry] = &[
     },
     Entry {
         help: Some("Puts you in the last vehicle spawned."),
+        setup: Some("Needs Find seat (Advanced)"),
         ..entry(
             VEHICLES,
             "Get in vehicle",
@@ -492,9 +515,14 @@ fn seat_ready() -> bool {
     SEAT_READY.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Whether `e` shows now.
+/// Whether `e`'s trainer rows are set up.
+pub fn set_up(model: &dyn MenuModel, e: &Entry) -> bool {
+    e.needs.iter().all(|n| ready(model, n))
+}
+
+/// Whether `e` shows now: set up, or saying what to set up first.
 pub fn shows(model: &dyn MenuModel, e: &Entry) -> bool {
-    e.needs.iter().all(|n| ready(model, n)) && e.when.is_none_or(|w| w(model))
+    (e.setup.is_some() || set_up(model, e)) && e.when.is_none_or(|w| w(model))
 }
 
 /// The rows of tab `tab` that show now.
@@ -515,6 +543,16 @@ pub fn tabs(model: &dyn MenuModel) -> Vec<Tab> {
 
 /// `e` as a compact line.
 pub fn line(model: &dyn MenuModel, e: &Entry) -> Line {
+    if let Some(setup) = e.setup.filter(|_| !set_up(model, e)) {
+        return Line {
+            label: e.label.to_string(),
+            value: setup.to_string(),
+            control: Control::Info,
+            left: false,
+            right: false,
+            restart: false,
+        };
+    }
     let value = (e.value)(model);
     let (control, left, right) = match e.act {
         Do::Step { next, .. } => (
@@ -546,6 +584,9 @@ pub fn lines(model: &dyn MenuModel, tab: Tab) -> Vec<Line> {
 
 /// Does `e` once in direction `dir` (Enter is right; a toggle flips); the toast to show.
 fn run(model: &mut dyn MenuModel, e: &Entry, dir: i32, enter: bool) -> Option<String> {
+    if !set_up(model, e) {
+        return None;
+    }
     let failed = || "That did not work right now".to_string();
     match e.act {
         Do::Step { set, next } => {
@@ -762,7 +803,8 @@ pub(crate) mod tests {
     }
 
     /// No player row shows a handle, a pointer, "(unverified)", "not found" or a cut-off value,
-    /// set up or not; a row that is not set up is hidden.
+    /// set up or not; a row that is not set up is hidden, or says what to run first (spawns,
+    /// weapons, seat) and does nothing.
     #[test]
     fn player_rows_hold_no_debug_text() {
         for found in [true, false] {
@@ -782,17 +824,29 @@ pub(crate) mod tests {
             } else {
                 assert_eq!(
                     tabs,
-                    [
-                        Tab::Trainer(WORLD),
-                        Tab::Trainer(TELEPORT),
-                        Tab::Trainer(ADVANCED)
-                    ],
-                    "nothing set up: no Player or Vehicles tab"
+                    (0..5).map(Tab::Trainer).collect::<Vec<_>>(),
+                    "nothing set up: Player and Vehicles say what to set up"
                 );
+                let player: Vec<&str> = rows(&m, PLAYER).iter().map(|e| e.label).collect();
+                assert_eq!(player, ["Give all weapons"]);
+                let vehicles: Vec<(&str, String)> =
+                    rows(&m, VEHICLES).iter().map(|e| (e.label, line(&m, e).value)).collect();
+                assert_eq!(
+                    vehicles,
+                    [
+                        ("Spawn vehicle", "Needs Find vehicle (Advanced)".to_string()),
+                        ("Get in vehicle", "Needs Find seat (Advanced)".to_string())
+                    ]
+                );
+                let mut m2 = Fake::new(false);
+                let spawn = rows(&m, VEHICLES)[0];
+                assert_eq!(line(&m, spawn).control, Control::Info);
+                assert_eq!(run(&mut m2, spawn, 1, true), None, "not set up: does nothing");
+                assert!(m2.sets.is_empty());
                 let world: Vec<&str> = rows(&m, WORLD).iter().map(|e| e.label).collect();
                 assert_eq!(
                     world,
-                    ["Time", "Freeze time"],
+                    ["Time", "Freeze time", "Spawn ped"],
                     "no Weather row before its setter is found"
                 );
                 let tp: Vec<&str> = rows(&m, TELEPORT).iter().map(|e| e.label).collect();

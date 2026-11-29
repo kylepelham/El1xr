@@ -28,6 +28,7 @@ pub const SET_UP_ROWS: &[&str] = &[
     "MOD_GOD_FIND",
     "MOD_WEATHER_FIND",
     "MOD_VEHICLE_FIND",
+    "MOD_PED_FIND",
     "MOD_CLOCK_FIND",
     "MOD_HEADING_FIND",
     "MOD_WEAPON_FIND",
@@ -147,6 +148,26 @@ pub const COPY: &[(&str, &str, &str)] = &[
         "MOD_VEHICLE_NAME",
         "Vehicle by name",
         "Picks the vehicle to spawn by its name.",
+    ),
+    (
+        "MOD_RAW_CALL",
+        "Raw call",
+        "For testing only.",
+    ),
+    (
+        "MOD_PED_SPAWN",
+        "Spawn ped",
+        "Puts a person a few metres from the player.",
+    ),
+    (
+        "MOD_PED_MODEL",
+        "Ped model",
+        "Picks the person to spawn. Left and right step through them.",
+    ),
+    (
+        "MOD_PED_FIND",
+        "Find ped",
+        "Finds how to spawn people: puts one next to you.",
     ),
     (
         "MOD_FIND_ALL",

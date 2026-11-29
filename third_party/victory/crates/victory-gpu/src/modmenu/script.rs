@@ -60,6 +60,8 @@ pub enum Action {
     Weather(String),
     Weapon(String),
     Vehicle(String),
+    /// `ped=find` runs Find ped; `ped=spawn` spawns one ([`super::pedspawn`]).
+    Ped(bool),
     Invincible(bool),
     Wanted(u8),
     HealthFull,
@@ -71,6 +73,9 @@ pub enum Action {
     State,
     /// End the title cleanly (suspend, keep the pipeline cache, end the process), as a window close does.
     Exit,
+    /// `call=<hash>:<args>` and `dump` ([`super::rawcall`], with its switch on).
+    Call(String),
+    Dump,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -221,6 +226,11 @@ fn action(name: &str, value: Option<&str>) -> Result<Action, String> {
         }
         "weapon" | "weapons" => Action::Weapon(need()?.to_string()),
         "vehicle" | "car" => Action::Vehicle(need()?.to_string()),
+        "ped" => match need()? {
+            "find" => Action::Ped(true),
+            "spawn" => Action::Ped(false),
+            v => return Err(format!("{v}: want find or spawn")),
+        },
         "invincible" | "god" => Action::Invincible(flag(need()?)?),
         "wanted" => {
             let v = need()?;
@@ -249,6 +259,12 @@ fn action(name: &str, value: Option<&str>) -> Result<Action, String> {
             }
         },
         "where" => none(Action::Where)?,
+        "call" => {
+            let v = need()?;
+            super::rawcall::parse(v)?;
+            Action::Call(v.to_string())
+        }
+        "dump" => none(Action::Dump)?,
         "state" => none(Action::State)?,
         "exit" | "quit" => none(Action::Exit)?,
         _ => return Err(format!("{name}: no such action")),
@@ -307,11 +323,19 @@ pub fn rows(action: &Action) -> Result<Vec<(&'static str, String)>, String> {
         ],
         Action::Freeze(b) => vec![("MOD_CLOCK_FREEZE", onoff(*b))],
         Action::Weather(w) => vec![("MOD_WEATHER", w.clone())],
+        Action::Vehicle(v) if v.starts_with('#') => vec![
+            ("MOD_VEHICLE_NAME", v.clone()),
+            ("MOD_VEHICLE_SPAWN", "spawn".into()),
+        ],
         Action::Vehicle(v) => vec![
             ("MOD_VEHICLE_NAME", v.clone()),
             ("MOD_VEHICLE_SPAWN", "spawn".into()),
             ("MOD_SEAT", "seat".into()),
         ],
+        Action::Ped(true) => vec![("MOD_PED_FIND", "run".into())],
+        Action::Ped(false) => vec![("MOD_PED_SPAWN", "spawn".into())],
+        Action::Call(v) => vec![("MOD_RAW_CALL", v.clone())],
+        Action::Dump => vec![("MOD_RAW_CALL", "dump".into())],
         Action::Invincible(b) => vec![("MOD_GOD_MODE", onoff(*b))],
         Action::Wanted(n) => vec![("MOD_WANTED_LEVEL", n.to_string())],
         Action::HealthFull => vec![("MOD_HEALTH_REFILL", "refill".into())],
@@ -352,6 +376,9 @@ fn soft(action: &Action, stage: usize) -> bool {
 fn settle(action: &Action) -> u32 {
     match action {
         Action::Vehicle(_) => vehicle::LOAD_TICKS * 6,
+        Action::Ped(true) => {
+            super::pedspawn::WAIT + 4 * (super::pedspawn::TRY + super::pedspawn::LOADED_TRY) as u32 + 20
+        }
         Action::Weapon(_) | Action::Heading(_) => 10,
         Action::Teleport { .. } => 10,
         Action::Invincible(_) => 15,
@@ -1054,6 +1081,11 @@ fn check(action: &Action, call: &mut Native, world: &mut dyn World) -> Result<St
                 Err(format!("reads {name}"))
             }
         }
+        Action::Vehicle(v) if v.starts_with('#') => match world.spawn_line() {
+            Some(l) if l.starts_with("vehicle spawned") => Ok(l),
+            Some(l) => Err(l),
+            None => Err("no spawn yet".into()),
+        },
         Action::Vehicle(_) => match world.spawn_line() {
             Some(l) if l.starts_with("vehicle spawned") => {
                 let seat = world
@@ -1111,6 +1143,21 @@ fn check(action: &Action, call: &mut Native, world: &mut dyn World) -> Result<St
                 .ok_or("no player position")?;
             Ok(format!("pos={}", xyz(at)))
         }
+        Action::Call(_) | Action::Dump => match super::rawcall::take_line() {
+            Some(l) if l.contains("no call") || l.contains("no value") => Err(l),
+            Some(l) => Ok(l),
+            None if !super::rawcall::allowed() => Err(format!("runs only with {}=1", super::rawcall::VAR)),
+            None => Err("not run yet".into()),
+        },
+        Action::Ped(true) => match super::pedspawn::found() {
+            Some(f) => Ok(format!("found {:#018x} with {:#010x}", f.create, f.model)),
+            None => Err(super::pedspawn::find_get()),
+        },
+        Action::Ped(false) => match super::pedspawn::take_spawn_line() {
+            Some(l) if l.starts_with("ped spawned") => Ok(l),
+            Some(l) => Err(l),
+            None => Err(super::pedspawn::spawn_get()),
+        },
         Action::SpotSave => match world.spot_written() {
             Some(Ok(line)) => Ok(line),
             Some(Err(e)) => Err(e),

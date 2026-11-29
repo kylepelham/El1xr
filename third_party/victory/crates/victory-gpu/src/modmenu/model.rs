@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use super::queue::{Call, Outcome, Queue, Script};
-use super::{clock, finder, ped, spot, stats, teleport, vehicle, weather};
+use super::{clock, finder, ped, pedspawn, rawcall, spot, stats, teleport, vehicle, weather};
 use crate::menu::model::{Applied, Apply, Info, Kind, MenuModel, SetError};
 
 /// What an option does.
@@ -677,6 +677,62 @@ pub const OPTIONS: &[Opt] = &[
     },
     Opt {
         info: info(
+            "MOD_RAW_CALL",
+            "Player",
+            "Raw native call (unverified)",
+            "Calls one native as written, for testing.",
+            Kind::Text,
+        ),
+        effect: Effect::Own {
+            get: rawcall_get,
+            set: rawcall_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_PED_FIND",
+            "Player",
+            "Find ped (unverified)",
+            "Calls each candidate create native with models from the title's model registry and keeps the one whose new entity reads back where it was asked to stand.",
+            Kind::Choice(RUN),
+        ),
+        effect: Effect::Own {
+            get: pedspawn::find_get,
+            set: pedspawn::find_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_PED_MODEL",
+            "Player",
+            "Ped model (unverified)",
+            "Picks the model Spawn ped spawns from the title's model registry (left and right step through it), shown as its hash.",
+            Kind::Choice(pedspawn::PICK_CHOICES),
+        ),
+        effect: Effect::Own {
+            get: pedspawn::pick_get,
+            set: pedspawn::pick_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_PED_SPAWN",
+            "Player",
+            "Spawn ped (unverified)",
+            "Spawns the model picked in Ped model (else the one Find ped found) 3 m from the player and reads its position back.",
+            Kind::Choice(pedspawn::SPAWN_CHOICES),
+        ),
+        effect: Effect::Own {
+            get: pedspawn::spawn_get,
+            set: pedspawn::spawn_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
             "MOD_TP_NATIVE",
             "Teleport",
             "Teleport native",
@@ -979,6 +1035,10 @@ pub const SHORT: &[(&str, &str)] = &[
     ("MOD_GOD_MODE", "Invincible flag (once found) and a health refill every 10 ticks."),
     ("MOD_HEADING", "Turns the player to this many degrees through the found setter."),
     ("MOD_HEADING_FIND", "Finds the heading setter and getter: a set of 400 reads back 40."),
+    ("MOD_PED_FIND", "Finds the ped create native: its new entity reads back at the spot."),
+    ("MOD_PED_MODEL", "Steps through the title's model registry for Spawn ped."),
+    ("MOD_PED_SPAWN", "Spawns the picked (else found) model 3 m from the player."),
+    ("MOD_RAW_CALL", "Calls one native as written, or dumps the model stores (testing)."),
     ("MOD_SEAT", "Puts the player in the last spawned vehicle through the found seat native."),
     ("MOD_SEAT_FIND", "Finds the native that seats the player in a vehicle; may spawn one."),
     ("MOD_TITLE_FPS", "The title's frame rate read through its own native (30 in game)."),
@@ -1124,6 +1184,21 @@ impl MenuModel for Trainer {
 
     fn title(&self) -> &'static str {
         "Trainer"
+    }
+}
+
+fn rawcall_get() -> String {
+    if rawcall::allowed() { "hash:args or dump".into() } else { format!("off: needs {}=1", rawcall::VAR) }
+}
+
+fn rawcall_set(v: &str) {
+    if !rawcall::allowed() {
+        return;
+    }
+    if v.trim() == "dump" {
+        rawcall::queue_dump();
+    } else if let Ok(spec) = rawcall::parse(v) {
+        rawcall::queue(spec);
     }
 }
 
@@ -1384,7 +1459,7 @@ mod tests {
             "no ped, no read"
         );
         assert!(
-            working_status().starts_with("7 of 49 confirmed"),
+            working_status().starts_with("7 of 53 confirmed"),
             "{}",
             working_status()
         );

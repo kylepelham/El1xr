@@ -269,6 +269,7 @@ pub(super) const EXPERT: &[(&str, Apply)] = &[
     ("VICTORY_MOD_MENU_CENSUS", Apply::Restart),
     ("VICTORY_MOD_MENU_FOUND", Apply::Restart),
     ("VICTORY_MOD_MENU_FOUND_FILE", Apply::Restart),
+    ("VICTORY_MOD_MENU_PED_MODELS", Apply::Restart),
     ("VICTORY_MOD_MENU_PROBE", Apply::Restart),
     ("VICTORY_MOD_MENU_PROBE_SET", Apply::Restart),
     ("VICTORY_MOD_MENU_SELFTEST", Apply::Restart),
