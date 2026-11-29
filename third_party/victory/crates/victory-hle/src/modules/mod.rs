@@ -36,8 +36,11 @@ pub mod net;
 pub mod placement;
 pub mod speech;
 pub mod storage;
+#[cfg(windows)]
+pub mod window_mode;
 pub mod xasync;
 pub mod xg;
+pub mod xg_audit;
 pub mod xg_oracle;
 pub mod xgame;
 pub mod xgameruntime;

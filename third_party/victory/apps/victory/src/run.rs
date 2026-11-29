@@ -181,6 +181,9 @@ pub fn run(
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
+        // VICTORY_HUD_LAYOUT_4K=1 (off without it): the UI laid out at 4K on another output.
+        // SAFETY: as above.
+        unsafe { victory_loader::hud_layout::apply_asked(image.base(), size) };
         // VICTORY_NO_WATCHDOG=1 (off without it): the title's 30 s watchdog disarmed.
         // SAFETY: as above.
         unsafe { victory_loader::no_watchdog::apply_asked(image.base(), size) };
@@ -189,6 +192,7 @@ pub fn run(
         // SAFETY: as above.
         unsafe {
             victory_loader::title_heap::apply(image.base(), size);
+            victory_loader::target_pool::apply(image.base(), size);
             victory_loader::live_render::keep_native_upscale(
                 image.base(),
                 size,

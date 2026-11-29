@@ -29,10 +29,15 @@ use std::sync::{Arc, Mutex, OnceLock};
 /// Row-major 4x4, column vectors: `v' = M v`.
 pub type Mat4 = [[f32; 4]; 4];
 
-/// `VICTORY_CAMERA_CAPTURE=1`.
+/// `VICTORY_CAMERA_CAPTURE=1`, or `VICTORY_TRAINER_CAMERA=1` (the trainer's spot readback,
+/// [`crate::camera_raw`]).
 pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_CAMERA_CAPTURE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        ["VICTORY_CAMERA_CAPTURE", "VICTORY_TRAINER_CAMERA"]
+            .iter()
+            .any(|k| std::env::var_os(k).is_some_and(|v| v == "1"))
+    })
 }
 
 /// Bytes of one per-view record (the SRV's structure stride).
@@ -635,6 +640,10 @@ pub fn finish(read: impl Fn(u64, &mut [u8]) -> bool) -> FrameCamera {
             Ok(()) => out.valid = true,
             Err(e) => out.why = e,
         },
+    }
+    if crate::camera_raw::wanted() {
+        let camera = out.camera;
+        crate::camera_raw::capture(frame, (view_at, view_len), (cb_at, cb_len), camera, out.valid, &read);
     }
     let size = out
         .motion

@@ -287,13 +287,13 @@ pub(super) fn null_slot_for(view: &View) -> Option<u32> {
         }
         View::Placed(false, resource, _) if resource[0] == 1 => return Some(SLOT_BUFFER_SRV),
         View::Shader(r, Some(desc)) => {
-            if magenta_on && *r != 0 {
+            if (magenta_on || super::null_neutral::takes_desc(desc)) && *r != 0 {
                 return None;
             }
             return Some(tex_srv_slot_for_dim(desc[1]));
         }
         View::Placed(false, _, desc) => {
-            if magenta_on {
+            if magenta_on || super::null_neutral::takes_desc(desc) {
                 return None;
             }
             return Some(tex_srv_slot_for_dim(desc[1]));

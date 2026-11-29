@@ -178,7 +178,7 @@ fn helper_with(priority: Option<i32>) {
 pub fn dstorage_workers() -> usize {
     workers_from(
         std::env::var("VICTORY_DSTORAGE_WORKERS").ok().as_deref(),
-        std::thread::available_parallelism().map_or(4, |n| n.get()),
+        crate::ccd_place::off_the_frames_cores(),
     )
 }
 

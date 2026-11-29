@@ -32,6 +32,20 @@ pub(crate) const BATCH_BYTES: u64 = BATCH_SLOTS as u64 * SLOT_STRIDE;
 /// log and a long watch window still logs its later frames (a 4,000-line cap per run was
 /// spent by f1118 in `train_b5z/10_px2`).
 const CHANGE_LOGS_PER_SECOND: u64 = 400;
+/// (#337) `VICTORY_PIXEL_WATCH_BUDGET=<n>` (live): `CHANGE` lines per second in place of
+/// [`CHANGE_LOGS_PER_SECOND`], for a short window where every pass of every frame matters
+/// (`train_b5ae_diag/11_insA` dropped 2,043 of 2,443 in its black second 150).
+static BUDGET: victory_core::settings::Live =
+    victory_core::settings::Live::new("VICTORY_PIXEL_WATCH_BUDGET", |v| {
+        v.and_then(|v| v.trim().parse::<u64>().ok()).filter(|&n| n > 0).unwrap_or(0)
+    });
+
+fn change_logs_per_second() -> u64 {
+    match BUDGET.get() {
+        0 => CHANGE_LOGS_PER_SECOND,
+        n => n,
+    }
+}
 /// Cap on `CHANGE` log lines per frame.
 const MAX_CHANGES_PER_FRAME: u32 = 256;
 /// Heartbeat interval (in watched frames) when nothing changes.
@@ -98,7 +112,7 @@ const WIN_FRAMES: u64 = 1;
 const WIN_SECONDS: u64 = 2;
 const WIN_MAX: u64 = (1 << 31) - 1;
 
-fn pack_window(w: Window) -> u64 {
+pub(crate) fn pack_window(w: Window) -> u64 {
     match w {
         Window::All => 0,
         Window::Frames { start, end } => {
@@ -110,7 +124,7 @@ fn pack_window(w: Window) -> u64 {
     }
 }
 
-fn unpack_window(bits: u64) -> Window {
+pub(crate) fn unpack_window(bits: u64) -> Window {
     let mode = bits >> 62;
     let start = (bits >> 31) & WIN_MAX;
     let end = bits & WIN_MAX;
@@ -1100,7 +1114,7 @@ impl ChangeBudget {
             self.second_changes = 0;
             self.second_dropped = 0;
         }
-        if self.second_changes < CHANGE_LOGS_PER_SECOND {
+        if self.second_changes < change_logs_per_second() {
             self.second_changes += 1;
             true
         } else {
@@ -1876,6 +1890,22 @@ mod tests {
 
         // BC1 (71) is rejected cleanly.
         assert!(format_info(71).is_none());
+    }
+
+    #[test]
+    fn the_change_budget_can_be_raised_live() {
+        if !victory_core::settings::check_live(
+            "VICTORY_PIXEL_WATCH_BUDGET",
+            "5000",
+            change_logs_per_second,
+            CHANGE_LOGS_PER_SECOND,
+            5000,
+        ) {
+            return;
+        }
+        assert!(victory_core::settings::set("VICTORY_PIXEL_WATCH_BUDGET", "x").is_ok());
+        assert_eq!(change_logs_per_second(), CHANGE_LOGS_PER_SECOND);
+        assert!(victory_core::settings::set("VICTORY_PIXEL_WATCH_BUDGET", "").is_ok());
     }
 
     #[test]

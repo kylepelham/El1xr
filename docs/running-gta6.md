@@ -23,7 +23,7 @@ The launch goes through [VIctory](https://github.com/Marvisak/VIctory) (Marvisak
    .\tools\lancer_victory.ps1 -GameDir <game folder> -Precompile -Warm
    ```
 
-5. After that, start it with `.\tools\lancer_victory.ps1 -GameDir <game folder>`. In the game, F9 opens the settings menu and F12 saves a screenshot.
+5. After that, start it with `.\tools\lancer_victory.ps1 -GameDir <game folder>`. In the game, F9 opens the settings menu, F8 opens the trainer (teleport, time, weather, vehicles; run its Set up tab once first) and F12 saves a screenshot.
 
 The game folder is your own copy of the Xbox Series 1.0.2.1 build (the folder that holds `game_scarlett_master.exe`); it is not provided and must stay outside the repository. Every setting the launcher turns on has been measured on one machine, an RTX 5090 with a Ryzen 9 9950X3D; other GPUs have not been measured with the current build. The rest of this page is the project's history and reference.
 
@@ -391,7 +391,9 @@ Hold each key for a moment: the game reads its input at 30 Hz, so a very short t
 
 ## Scripted runs and diagnostics
 
-These need the `diag` build.
+The F8 trainer can be scripted (teleport, time, weather, vehicle, state readback) with `VICTORY_TRAINER_SCRIPT` or `dev.py bench|capture --trainer`; see [Scripted trainer](trainer-script.md).
+
+The variables below need the `diag` build.
 
 | Variable | Effect |
 | --- | --- |

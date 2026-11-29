@@ -65,12 +65,13 @@ impl State {
         let places =
             crate::ambient_places::places(role, &t.used, crate::ambient_places::variants())?;
         let check = role == Role::Resolve && depth_check();
+        let placed_ok = check || (role == Role::Radiance && crate::ambient_day::exposure_wanted());
         let entry = |kind: ResourceType, (slot, offset): (u8, u32), not_set, no_view, no_copy| {
             let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
                 return Err(not_set);
             };
             let view = crate::descriptor::view(table + u64::from(offset) * 4).map(|v| {
-                if check { crate::descriptor::host::placed_texture(&v).unwrap_or(v) } else { v }
+                if placed_ok { crate::descriptor::host::placed_texture(&v).unwrap_or(v) } else { v }
             });
             let resource = match (kind, view) {
                 (ResourceType::Srv, Some(View::Shader(r, _)))
@@ -140,15 +141,69 @@ impl State {
         // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
         let format = if role == Role::Resolve { 42 } else { 26 };
         let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-        if of.Format.0 != format || volume != (role == Role::Air) {
+        if of.Format.0 != format || volume != matches!(role, Role::Air | Role::Alpha) {
             return Err("another image (format or dimension)");
         }
+        let (exposure, lux) = if role == Role::Radiance && crate::ambient_day::exposure_wanted() {
+            use crate::ambient_day::{EXPOSURE, LUX};
+            let float_view = |(slot, offset): (u8, u32), own: &D3D12_RESOURCE_DESC| {
+                let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+                    return false;
+                };
+                let view = crate::descriptor::view(table + u64::from(offset) * 4)
+                    .map(|v| crate::descriptor::host::placed_texture(&v).unwrap_or(v));
+                let format = match view {
+                    Some(View::Shader(_, Some(d))) => crate::resource::pc_format(d[0]),
+                    Some(View::Shader(_, None)) => own.Format.0 as u32,
+                    _ => return false,
+                };
+                matches!(format, 2 | 10 | 16 | 26 | 34 | 41 | 54)
+            };
+            let exposure = entry(ResourceType::Srv, EXPOSURE, "", "", "")
+                .ok()
+                .filter(|(d, _)| {
+                    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                        && d.Width <= 4
+                        && d.Height <= 4
+                        && float_view(EXPOSURE, d)
+                })
+                .map(|(_, handle)| handle);
+            let lux = t
+                .used
+                .iter()
+                .any(|u| u.kind == ResourceType::Srv && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == LUX)
+                .then(|| match self.roots_ref(true).get(usize::from(LUX.0)) {
+                    Some(Root::Table(table)) => crate::descriptor::view(table + u64::from(LUX.1) * 4),
+                    _ => None,
+                })
+                .flatten()
+                .and_then(|view| crate::descriptor::host::buffer_copy(&view))
+                .filter(|(_, _, len)| *len >= 4)
+                .map(|(shadow, address, _)| {
+                    list.keep(&shadow.buffer);
+                    shadow.gpu(address)
+                })
+                .filter(|gpu| gpu % 4 == 0);
+            if exposure.is_none() {
+                once!("indirect light's floor: no float texture of at most 4x4 at the radiance program's exposure place");
+            }
+            if exposure.is_some() && lux.is_some() {
+                once!("indirect light's floor: exposure and lux bound at radiance program");
+            } else if exposure.is_some() && lux.is_none() {
+                once!("indirect light's floor: exposure bound; no lux factor at the radiance program's place (taken as 1)");
+            }
+            (exposure, lux)
+        } else {
+            (None, None)
+        };
         let views = Views {
             image,
             depth,
             size: [of.Width as u32, of.Height],
             slices: u32::from(of.DepthOrArraySize),
             depth_size: [of.Width as u32, of.Height],
+            exposure,
+            lux,
         };
         if !crate::ambient::after(list, role, &views) {
             return Err(crate::ambient::not_recorded());

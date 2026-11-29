@@ -777,6 +777,10 @@ extern "system" fn current_reading(
     input_trace::current(kind);
     // (El1xr) The trainer's native calls run here, on the title's thread, before our lock.
     victory_gpu::modmenu::game_tick();
+    victory_gpu::serve::start();
+    if victory_gpu::modmenu::script::exit_requested() {
+        super::lifecycle::end_title("trainer script exit", Box::new(|| {}));
+    }
     let hub = hub(this);
     let state = hub.state();
     let newest = |i: usize| {
@@ -1353,6 +1357,11 @@ mod host {
                 .map(|ms| ms.max(250))
                 .unwrap_or(4000)
         });
+        static UNTIL_WORLD: LazyLock<bool> =
+            LazyLock::new(|| std::env::var("VICTORY_AUTO_A_UNTIL_WORLD").is_ok_and(|v| v.trim() == "1"));
+        if *UNTIL_WORLD && victory_core::WORLD_SEEN.load(std::sync::atomic::Ordering::Relaxed) {
+            return false;
+        }
         super::auto_a_tap(super::START.elapsed(), *AUTO_A, *AUTO_A_PERIOD_MS)
     }
 

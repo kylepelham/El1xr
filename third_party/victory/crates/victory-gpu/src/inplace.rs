@@ -457,6 +457,24 @@ pub(crate) fn views_gone(at: usize, len: usize) {
     }
 }
 
+/// Whether any physical-page view overlaps `[start, start + len)`.
+pub(crate) fn has_view_in(start: usize, len: usize) -> bool {
+    if len == 0 {
+        return false;
+    }
+    let end = start.saturating_add(len);
+    let v = views();
+    if v.views.is_empty() {
+        return false;
+    }
+    if let Some((&base, &(bytes, _, _))) = v.views.range(..=start).next_back()
+        && base.saturating_add(bytes) > start
+    {
+        return true;
+    }
+    v.views.range(start.saturating_add(1)..end).next().is_some()
+}
+
 /// The title views that overlap `[start, end)`, as `(address, bytes)`.
 pub(crate) fn views_between(start: usize, end: usize) -> Vec<(usize, usize)> {
     if start >= end {

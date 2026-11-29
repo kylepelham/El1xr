@@ -79,6 +79,29 @@ pub(crate) static EARLY: AtomicU64 = AtomicU64::new(0);
 pub(crate) static BLOB: AtomicU64 = AtomicU64::new(0);
 pub(crate) static SAVED: AtomicU64 = AtomicU64::new(0);
 
+/// When this run last serialized the whole pipeline library (`crate::host::now_ms`;
+/// 0 until the first write, so the interval counts from process start).
+static WRITTEN_AT: AtomicU64 = AtomicU64::new(0);
+
+/// (realblastex/flamingo 2925971c) Whether a periodic save writes the whole
+/// multi-GB pipeline library (`now`: clean-exit flush; `added`: new pipelines
+/// stored since the last library write; `since_ms`: elapsed ms since the last
+/// write). Batches by count (64 new pipelines) or time (10 minutes), while
+/// always flushing any pending pipelines on clean exit (`now == true`).
+fn library_due(now: bool, added: u64, since_ms: u64) -> bool {
+    const MANY: u64 = 64;
+    const WAIT_MS: u64 = 10 * 60 * 1000;
+    added > 0 && (now || added >= MANY || since_ms >= WAIT_MS)
+}
+
+/// `VICTORY_LIBRARY_SAVE_BATCH=1` (live, off by default): batch full pipeline
+/// library disk writes by count (64) or interval (10 min), flushing on exit.
+fn save_batch_on() -> bool {
+    static ON: victory_core::settings::Live =
+        victory_core::settings::Live::flag("VICTORY_LIBRARY_SAVE_BATCH");
+    ON.get_bool()
+}
+
 /// Whether the library's file is mapped ([`Blob`]) and saved through a
 /// mapping. On by default; `VICTORY_LIBRARY_MAP=0` uses buffers, as before.
 pub(crate) fn is_mapped() -> bool {
@@ -840,11 +863,17 @@ pub(crate) fn save(now: bool) {
         // No store between asking the size and writing; loads go on.
         let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
         let added = library.added.load(Ordering::Relaxed);
+        let since = crate::host::now_ms().saturating_sub(WRITTEN_AT.load(Ordering::Relaxed));
+        let due = if save_batch_on() {
+            library_due(now, added, since)
+        } else {
+            added > 0
+        };
         let used_changed = used().as_mut().is_some_and(|e| std::mem::take(&mut e.changed));
-        if !used_changed && added == 0 {
+        if !used_changed && !due {
             return;
         }
-        if added == 0 {
+        if !due {
             0
         } else {
             // SAFETY: a plain query.
@@ -856,6 +885,7 @@ pub(crate) fn save(now: bool) {
                 return;
             }
             library.added.store(0, Ordering::Relaxed);
+            WRITTEN_AT.store(crate::host::now_ms(), Ordering::Relaxed);
             SAVED.store(size as u64, Ordering::Relaxed);
             size
         }
@@ -969,6 +999,51 @@ pub(crate) fn note_used(key: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (realblastex/flamingo 2925971c) 150 pipelines at start, then one every 40 s
+    /// for 28 minutes, with save requested after each (at most every 20 s) and a
+    /// clean-exit flush: unbatched writes the whole library 43 times; batched writes 4.
+    #[test]
+    fn the_library_is_written_in_batches() {
+        assert!(!library_due(true, 0, 0), "nothing added: nothing to write");
+        assert!(library_due(true, 1, 0), "clean exit flushes pending pipelines");
+        assert!(!library_due(false, 63, 599_999));
+        assert!(library_due(false, 64, 0));
+        assert!(library_due(false, 1, 600_000));
+        let mut events = vec![(60_000u64, 150u64)];
+        events.extend((1..=42).map(|i| (60_000 + i * 40_000, 1)));
+        let writes = |batch: bool| {
+            let (mut writes, mut added, mut written_at, mut asked_at) = (0, 0, 0, 0);
+            for &(at, n) in &events {
+                added += n;
+                if asked_at != 0 && at < asked_at + 20_000 {
+                    continue;
+                }
+                asked_at = at;
+                let due = if batch {
+                    library_due(false, added, at - written_at)
+                } else {
+                    added > 0
+                };
+                if due {
+                    (writes, added, written_at) = (writes + 1, 0, at);
+                }
+            }
+            writes + u32::from(library_due(true, added, 0))
+        };
+        assert_eq!((writes(false), writes(true)), (43, 4));
+    }
+
+    #[test]
+    fn save_batch_switch_is_live_and_defaults_off() {
+        victory_core::settings::check_live(
+            "VICTORY_LIBRARY_SAVE_BATCH",
+            "1",
+            save_batch_on,
+            false,
+            true,
+        );
+    }
 
     /// (avatarmanz #443) The read ahead goes in parts, the last one short,
     /// and stops when memory is short (a free amount not known does not

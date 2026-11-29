@@ -1373,7 +1373,11 @@ fn wait_for(resource: usize, handle: u64) {
         }
         slots.len() > MOST
     };
-    if many {
+    // (VICTORY_UNORDERED_NOW_KB) A small texture written through unordered
+    // access alone may be taken from the heap by index only: no list would
+    // ever name it, and the slot would wait for ever.
+    let now = !many && crate::resource::unordered_now::made_with_its_view(resource as This);
+    if many || now {
         // Makes it, and notes it made.
         let _ = crate::resource::host_copy(resource as This);
     } else if !crate::resource::host_waits(resource as This) {

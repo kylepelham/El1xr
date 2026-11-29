@@ -165,6 +165,28 @@ pub const TABLE_SLOT_KEPT: u32 = 1;
 /// See [`USER_TABLE_SLOT`]: past every entry of the ranges table (which reads 0 there), and
 /// far from wrapping when a descriptor's distance is added.
 pub const NO_TABLE_SLOT: u32 = 1 << 30;
+/// `RootType::Other` code of a user-data dword the host sets at a draw with a pixel program
+/// translated for the console's sample mask (`OMSetSampleMaskX`, [`super::with_pixel_mask`]):
+/// bit `i` is set when pixel `i` of each 2x2 quad is drawn, `i = (x & 1) | ((y & 1) << 1)`
+/// in render-target pixels ([`quad_place`]). The metadata's `slot` and `dword` are 0.
+/// Ported from ProjectLeonida/mandy `0807f9cb` (after trustno1-coder/VIctory-NVIDIA `0938dd9`).
+pub const USER_PIXEL_MASK: u32 = 0x10b;
+
+/// The pixels of a 2x2 quad that the console's 64-bit sample mask (`OMSetSampleMaskX`) keeps, as
+/// [`USER_PIXEL_MASK`] holds them: bit `i` is sample 0 of pixel `i`, whose 16 samples are bits
+/// `16 * i` to `16 * i + 15` (`PA_SC_AA_MASK_X0Y0_X1Y0` and `_X0Y1_X1Y1`). `None` when it keeps
+/// all four pixels: a draw without a mask, for the host. Pure.
+pub fn quad_pixels(mask: u64) -> Option<u32> {
+    let pixels = (0..4).fold(0u32, |m, i| m | (((mask >> (16 * i)) & 1) as u32) << i);
+    (pixels != 0xf).then_some(pixels)
+}
+
+/// The place in its 2x2 quad of the pixel at render-target pixel `(x, y)`, as the masked pixel
+/// program finds it from `SV_Position` (whose x and y are the pixel's centre, `x + 0.5`): the
+/// bit of [`USER_PIXEL_MASK`] that keeps it. Pure.
+pub fn quad_place(x: f32, y: f32) -> u32 {
+    (x as u32 & 1) | (y as u32 & 1) << 1
+}
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {

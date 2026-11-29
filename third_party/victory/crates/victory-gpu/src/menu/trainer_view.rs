@@ -29,6 +29,9 @@ pub const SET_UP_ROWS: &[&str] = &[
     "MOD_WEATHER_FIND",
     "MOD_VEHICLE_FIND",
     "MOD_CLOCK_FIND",
+    "MOD_HEADING_FIND",
+    "MOD_WEAPON_FIND",
+    "MOD_SEAT_FIND",
 ];
 
 /// (row, label, sentence) of every trainer row.
@@ -53,6 +56,11 @@ pub const COPY: &[(&str, &str, &str)] = &[
         "MOD_CLOCK_TIME",
         "Time",
         "The in-game time in hours and minutes.",
+    ),
+    (
+        "MOD_CLOCK_SET_TIME",
+        "Set time",
+        "Sets the clock to this time once, written as hh:mm.",
     ),
     (
         "MOD_CLOCK_FREEZE",
@@ -136,6 +144,11 @@ pub const COPY: &[(&str, &str, &str)] = &[
         "Picks the vehicle to spawn. Left and right step through them.",
     ),
     (
+        "MOD_VEHICLE_NAME",
+        "Vehicle by name",
+        "Picks the vehicle to spawn by its name.",
+    ),
+    (
         "MOD_FIND_ALL",
         "Find all",
         "Runs every step below in turn and saves what they find.",
@@ -171,14 +184,69 @@ pub const COPY: &[(&str, &str, &str)] = &[
         "Finds how to stop the clock.",
     ),
     (
+        "MOD_HEADING_FIND",
+        "Find heading",
+        "Finds how to turn the player and read where they face.",
+    ),
+    (
+        "MOD_WEAPON_FIND",
+        "Find weapon",
+        "Finds how to give weapons: hands you a pistol.",
+    ),
+    (
+        "MOD_SEAT_FIND",
+        "Find seat",
+        "Finds how to put you in a vehicle; may spawn one.",
+    ),
+    (
+        "MOD_HEADING",
+        "Heading",
+        "Turns you to face this many degrees.",
+    ),
+    (
+        "MOD_WEAPON_GIVE",
+        "Give weapon",
+        "Gives you a weapon by name, or all of them.",
+    ),
+    (
+        "MOD_SEAT",
+        "Get in vehicle",
+        "Puts you in the last vehicle spawned.",
+    ),
+    (
         "MOD_TP_NATIVE",
         "Teleport",
         "Whether teleport is set up. Find teleport on Set up does it.",
     ),
     (
+        "MOD_TP_TO",
+        "Teleport to",
+        "Moves the player to the x,y,z written here.",
+    ),
+    (
+        "MOD_TP_WHERE",
+        "Where am I",
+        "Writes where you stand to the log.",
+    ),
+    (
         "MOD_TP_LAST",
         "Last teleport",
         "What the last save or jump did.",
+    ),
+    (
+        "MOD_SPOT_SAVE",
+        "Save this spot",
+        "Writes where you stand and the camera view to spots.txt.",
+    ),
+    (
+        "MOD_SPOT_CAMERA",
+        "Saved camera",
+        "The camera of the last spot you saved.",
+    ),
+    (
+        "MOD_SPOT_GO",
+        "Go to saved spot",
+        "Takes you back to a saved spot: its number, or last.",
     ),
     (
         "MOD_TP_SAVE_1",
@@ -344,6 +412,9 @@ impl MenuModel for Plain {
     }
     fn plain(&self) -> bool {
         enabled()
+    }
+    fn quick(&self) -> bool {
+        true
     }
     fn untested(&self, name: &str) -> bool {
         Plain::untested(self, name)

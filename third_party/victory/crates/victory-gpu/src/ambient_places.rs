@@ -33,6 +33,7 @@ const LIGHT: Place = (1, 176);
 const DEPTH: Place = (0, 464);
 const RADIANCE: Place = (1, 16);
 const AIR: Place = (1, 32);
+const ALPHA: Place = (1, 24);
 
 /// Their shader registers, the same in every variant.
 const LIGHT_REGISTER: u32 = 36;
@@ -63,7 +64,7 @@ fn fixed(role: Role) -> Option<(Place, u32)> {
         Role::Resolve => Some((LIGHT, LIGHT_REGISTER)),
         Role::Radiance => Some((RADIANCE, RADIANCE_REGISTER)),
         Role::Air => Some((AIR, AIR_REGISTER)),
-        Role::Miss | Role::Reflect | Role::Knee => None,
+        Role::Miss | Role::Reflect | Role::Knee | Role::Alpha => None,
     }
 }
 
@@ -97,6 +98,14 @@ pub(crate) fn places(
     used: &[UsedResource],
     registers: bool,
 ) -> Result<Places, &'static str> {
+    if role == Role::Alpha {
+        at(used, ResourceType::Uav, ALPHA).ok_or("missing image UAV")?;
+        return Ok(Places {
+            image: ALPHA,
+            depth: None,
+            elsewhere: false,
+        });
+    }
     let (place, register) = fixed(role).ok_or("not a role of the indirect light")?;
     if !registers {
         let image = at(used, ResourceType::Uav, place).ok_or("missing image UAV")?;

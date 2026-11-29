@@ -69,11 +69,17 @@ fn kinds() -> &'static [(u64, u32, u32)] {
 fn modes_allowed() -> &'static [u32] {
     static MODES: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
     MODES.get_or_init(|| {
-        std::env::var("VICTORY_TEXTURE_BACK_MODES")
+        let mut modes: Vec<u32> = std::env::var("VICTORY_TEXTURE_BACK_MODES")
             .unwrap_or_else(|_| "0".into())
             .split(',')
             .filter_map(|m| m.trim().parse().ok())
-            .collect()
+            .collect();
+        if std::env::var_os("VICTORY_OCEAN_BACK_TILED").is_some_and(|v| v == "1")
+            && !modes.contains(&27)
+        {
+            modes.push(27);
+        }
+        modes
     })
 }
 
@@ -313,6 +319,8 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
     let (at, size) = (target.ticket.at, target.ticket.end - target.ticket.at);
     // SAFETY: a live texture.
     let desc = unsafe { texture.GetDesc() };
+    let is_3d = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    crate::gpu_audit::note_texback_record(is_3d, layout.addressable() && modes_allowed().contains(&mode));
     if !layout.addressable() {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
