@@ -1056,6 +1056,7 @@ impl Drop for BindLap {
 /// With the frame line: [`BIND_NS`] per frame over `frames`, taken.
 pub(crate) fn bind_split_line(frames: f64) {
     crate::table_prof::line(frames);
+    crate::table_miss::line(frames);
     crate::root_memo::stats::line(frames);
     crate::descriptor::host::mirror_known::line(frames);
     if !bind_split() {
@@ -5308,6 +5309,10 @@ impl State {
             };
             let cbv_epoch = *cbv_epoch.get_or_insert_with(|| list.cbv_epoch());
             let here = (table, n, key.2);
+            let miss_seen = crate::table_miss::on().then(|| {
+                // SAFETY: `[table, table + n * 32)` lies inside `heap` (checked above).
+                unsafe { crate::table_miss::look(key, std::ptr::from_ref(list) as usize, table, n) }
+            });
             if let Some(&(first, epoch)) = self.fresh_tables.get(&key)
                 && epoch.is_none_or(|e| e == cbv_epoch)
             {
@@ -5451,6 +5456,10 @@ impl State {
                 crate::table_prof::done(crate::table_prof::P::Again, prof);
                 made.push((slot, first * 32));
                 continue;
+            }
+            if let Some(seen) = &miss_seen {
+                // SAFETY: as for `look`.
+                unsafe { crate::table_miss::made(seen, self.fresh_tables.contains_key(&key), table, n) };
             }
             let Some(first) = self.alloc_dynamic(std::ptr::from_ref(heap) as usize, host, n)
             else {

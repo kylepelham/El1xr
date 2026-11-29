@@ -349,6 +349,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_SYNC_SHADOW", "Heap sync compares records against their last bytes."),
     ("VICTORY_TABLE_CBV_FAST", "Caches table CBVs per list on staging slabs and skips empty shadow finds."),
     ("VICTORY_TABLE_FAST_ALLOC", "Uses pre-made null copies, chunked dynamic slots and fast table hashing."),
+    ("VICTORY_TABLE_MISS_DIAG", "Logs why fresh descriptor tables were made rather than found."),
     ("VICTORY_TABLE_NULL_ONCE", "Leaves a texture slot empty while loading only the first time it is met."),
     ("VICTORY_TABLE_PROF", "Logs a split of descriptor table time each second."),
     ("VICTORY_TABLE_VIEWS_ONCE", "A table looks up all its slots' views under one hold of the lock."),
