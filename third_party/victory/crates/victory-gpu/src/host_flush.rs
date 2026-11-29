@@ -477,6 +477,7 @@ pub(super) fn log(frames: f64) {
     super::card_rec::line(frames);
     crate::card_compare_batch::line(frames);
     crate::texture::reinterpret::line(frames);
+    crate::texture::alias_cast::line(frames);
     crate::land_aside::line(frames);
     crate::refresh_prof::log(frames);
     crate::read_back_pool::line(frames);

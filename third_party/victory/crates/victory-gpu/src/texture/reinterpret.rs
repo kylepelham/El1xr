@@ -8,11 +8,12 @@
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
-/// `VICTORY_ALIAS_DIRECT=1`: alias copies between such formats are direct
-/// (default: through a buffer, as before).
+static ON: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_ALIAS_DIRECT");
+
+/// `VICTORY_ALIAS_DIRECT=1` (Live, read at each copy): alias copies between
+/// such formats are direct (default: through a buffer, as before).
 pub(crate) fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_DIRECT").is_some_and(|v| v == "1"))
+    ON.get_bool()
 }
 
 /// Alias copies recorded since the last [`line`]: direct, through a buffer.
