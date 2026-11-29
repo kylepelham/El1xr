@@ -8283,6 +8283,7 @@ impl Meter {
         crate::indirect::rest::line(frames);
         crate::indirect::raw_check::line(frames);
         crate::indirect::wide::line(frames);
+        crate::indirect::mesh_one::line(frames);
         crate::send_own::line(frames);
         {
             let [texture_us, slots] =
