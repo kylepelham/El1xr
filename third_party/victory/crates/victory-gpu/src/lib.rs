@@ -385,6 +385,9 @@ mod texstore;
 mod texture;
 #[cfg(windows)]
 pub mod titlemem;
+pub mod gpu_ro;
+#[cfg(windows)]
+mod scratch_card;
 #[cfg(windows)]
 mod ccd_place;
 #[cfg(windows)]

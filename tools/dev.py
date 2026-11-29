@@ -41,6 +41,7 @@ import dev_stats
 import dev_throttle
 import dev_train
 import dev_trainer
+import dev_until
 import dev_verdict
 import dev_window
 import dev_visual
@@ -136,11 +137,19 @@ def bug_phase() -> bool:
     return (LOCKS_DIR / "bug_phase").exists()
 
 
+def builds_free() -> bool:
+    """Kyle, 2026-11-29: with `locks/builds_free` (or the bug phase), game runs, even `--quiet` ones,
+    leave builds and tests alone (no killed card tests, no waits for room, no held slots, no
+    idle/aside/suspend, no preempted builds), so writers keep porting during fps boxes. Judge only
+    back-to-back pairs then. Delete the file to restore the throttling."""
+    return bug_phase() or (LOCKS_DIR / "builds_free").exists()
+
+
 @contextlib.contextmanager
 def acquire_gpu_lock(tag: str, timeout_s: float = 4 * 3600.0) -> Iterator[None]:
     ensure_coord_dirs()
     with dev_throttle.hold_first_free([LOCKS_DIR / GPU_LOCK.name], tag, timeout_s):
-        if not bug_phase():
+        if not builds_free():
             dev_throttle.clear_card_tests(LOCKS_DIR, tag, out=lambda line: print(line, flush=True))
         yield
 
@@ -195,7 +204,7 @@ def card_tests(name: str):
 
 def wait_for_game_room(name: str) -> float:
     """Builds, tests and gates wait while a game run holds the gpu lock and commit is short."""
-    if bug_phase():
+    if builds_free():
         return 0.0
     return dev_throttle.wait_for_game_room(LOCKS_DIR / GPU_LOCK.name, name, out=lambda line: print(line, flush=True))
 
@@ -208,7 +217,7 @@ def _slot_with_room(name: str) -> Iterator[None]:
     while True:
         wait_for_game_room(name)
         with dev_throttle.build_slot(LOCKS_DIR, tag):
-            if bug_phase() or dev_throttle.room_short(LOCKS_DIR / GPU_LOCK.name) is None:
+            if builds_free() or dev_throttle.room_short(LOCKS_DIR / GPU_LOCK.name) is None:
                 yield
                 return
         time.sleep(dev_throttle.COMMIT_POLL_S)
@@ -548,7 +557,7 @@ class RoomRefused(ValueError):
 def _room(what: str) -> Iterator[None]:
     """Commit headroom for a game launch (`dev_throttle.make_room`), inside the gpu lock; refuses
     (`RoomRefused`) with under `game_phys_gb()` of physical RAM free (`ANYXBOXX_GAME_PHYS_GB=0` forces)."""
-    room = None if bug_phase() else dev_throttle.make_room(LOCKS_DIR, what, out=lambda line: print(line, flush=True))
+    room = None if builds_free() else dev_throttle.make_room(LOCKS_DIR, what, out=lambda line: print(line, flush=True))
     if room is not None and room.free_gb is not None:
         short = f" SHORT of {room.need_gb:g} GB" if room.free_gb < room.need_gb else ""
         print(f"DEV {what}: commit free {room.free_gb:.1f} GB before launch (waited {room.waited_s:.0f}s, "
@@ -1013,6 +1022,10 @@ def cmd_bench(args: argparse.Namespace) -> int:
         if args.longrun:
             check_snap_budget(args.seconds, args.snap_every)
         user_overrides = parse_overrides(args.override)
+        if args.until:
+            if args.longrun:
+                raise ValueError("--until and --longrun: give one (--longrun ends on its own window)")
+            args.monitor = dev_until.Until(dev_until.parse_spec(args.until), user_overrides.get(dev_trainer.VAR))
         stats, resets_before, resets_after, snaps = run_bench(args, user_overrides, log_path, snap_dir)
     except (FileNotFoundError, ValueError) as exc:
         ensure_coord_dirs()
@@ -1023,12 +1036,23 @@ def cmd_bench(args: argparse.Namespace) -> int:
     menu = menu_pngs_field(user_overrides, snap_dir)
     snapped = f" snaps={snaps}{menu} snap_dir={snap_dir}" if args.snap_every > 0 or menu else ""
     reports = reports_field(user_overrides, snap_dir)
-    print(f"{_dev_line('bench', ok, {})}{bench_fields(stats)}{dev_window.fields(stats)} driver_resets={_count(resets_after)}{snapped}{reports}{died_field(stats)}")
+    until = until_field(args, log_path, "bench")
+    print(f"{_dev_line('bench', ok, {})}{bench_fields(stats)}{dev_window.fields(stats)} driver_resets={_count(resets_after)}{snapped}{reports}{until}{died_field(stats)}")
     _print_driver_warning(resets_before, resets_after)
     _print_hang_lines(log_path)
     if args.longrun:
         ok = report_run(log_path, args.window) == 0 and ok
     return 0 if ok else 1
+
+
+def until_field(args: argparse.Namespace, log_path: Path, what: str) -> str:
+    """With `--until`: how the run ended for the DEV line (`dev_until.ended_field`), its summary appended to the log."""
+    monitor = getattr(args, "monitor", None) if getattr(args, "until", None) else None
+    if monitor is None:
+        return ""
+    if monitor.ended:
+        append_log_line(log_path, f"dev.py {what}: {monitor.summary()}")
+    return dev_until.ended_field(monitor)
 
 
 # `bench --longrun`: the game's time cap is the window plus this much for the boot; the run ends
@@ -1124,6 +1148,10 @@ def _quiet(args: argparse.Namespace, what: str) -> Iterator[None]:
     quiet = getattr(args, "quiet", False)
     tag = f"{JOB or 'main'}:{'quiet' if quiet else 'run'}-{what}"
     dev_throttle.resume_stale_builds(LOCKS_DIR, check_gpu_lock=False, out=lambda line: print(line, flush=True))
+    if builds_free():
+        print(f"DEV {what}: builds free: builds and tests left running beside the game", flush=True)
+        yield
+        return
     if quiet:
         # Take the free slots at once (none left to writers) and suspend running builds and worktree
         # tools for the run: no wait for the machine's builds to finish, none competing with the game.
@@ -1132,10 +1160,6 @@ def _quiet(args: argparse.Namespace, what: str) -> Iterator[None]:
             print(f"DEV {what}: quiet: holding {len(held)} of {dev_throttle.build_slots()} build slots, "
                   f"{paused} build/tool processes suspended for the run", flush=True)
             yield
-        return
-    if bug_phase():
-        print(f"DEV {what}: bug phase: builds and tests left running beside the game", flush=True)
-        yield
         return
     # Worktree test programs are suspended for loud runs too: about 29 victory_shader tests beside a
     # launch failed its D3D12 device (0x8007000E). Builds go on at idle priority.
@@ -1177,6 +1201,8 @@ def cmd_capture(args: argparse.Namespace) -> int:
         title_args = parse_title_args(args.title_args)
         if args.save:
             resolve_save_dir(args.save)
+        if args.until:
+            args.monitor = dev_until.Until(dev_until.parse_spec(args.until), user_overrides.get(dev_trainer.VAR))
     except (FileNotFoundError, ValueError) as exc:
         log_path.write_text(f"error: {exc}\n", encoding="utf-8")
         print(f"DEV capture FAIL boot_s=0.0 settled_s=0.0 frames=0 refused=0 dir={cap_dir}")
@@ -1206,7 +1232,8 @@ def cmd_capture(args: argparse.Namespace) -> int:
         try:
             with acquire_gpu_lock(f"capture:{safe_tag}"), _room("capture"), _quiet(args, "capture"):
                 resets_before = dev_driver.resets_since_boot()
-                end = run_timed_victory(cmd, log_path, args.seconds)
+                monitor = getattr(args, "monitor", None) if args.until else None
+                end = run_timed_victory(cmd, log_path, args.seconds, *([monitor] if monitor is not None else []))
                 resets_after = dev_driver.resets_since_boot()
         except RoomRefused as exc:
             log_path.write_text(f"error: {exc}\n", encoding="utf-8")
@@ -1214,6 +1241,7 @@ def cmd_capture(args: argparse.Namespace) -> int:
             print(f"DEV capture FAIL boot_s=0.0 settled_s=0.0 frames=0 refused=0 dir={cap_dir} reason=ram_short")
             return 1
 
+    until = until_field(args, log_path, "capture")
     text = read_log_text(log_path)
     stats = apply_death(parse_victory_log(text), end, text)
     _print_commit_min("capture", stats)
@@ -1223,7 +1251,7 @@ def cmd_capture(args: argparse.Namespace) -> int:
     print(
         f"DEV capture {status} boot_s={float(stats['boot_s']):.1f} "
         f"settled_s={float(stats['settled_s']):.1f} frames={frames} refused={int(stats['refused'])} refused_ahead={int(stats['refused_ahead'])} "
-        f"driver_resets={_count(resets_after)}{menu_pngs_field(user_overrides, menu_dir)}{reports_field(user_overrides, cap_dir)} dir={cap_dir}{died_field(stats)}"
+        f"driver_resets={_count(resets_after)}{menu_pngs_field(user_overrides, menu_dir)}{reports_field(user_overrides, cap_dir)}{until} dir={cap_dir}{died_field(stats)}"
     )
     _print_driver_warning(resets_before, resets_after)
     _print_hang_lines(log_path)
@@ -2041,6 +2069,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--window seconds of world frames are logged (cap: window + 600 s for the boot), then `report`.",
     )
     p_bench.add_argument("--window", type=float, default=dev_longrun.WINDOW_S, help="--longrun's measured seconds (default: 900).")
+    p_bench.add_argument(
+        "--until", metavar="EVENT[+S][,...]",
+        help="End the run once every event has happened and S more seconds passed (--seconds stays the cap): "
+        "world (first world frame), trainer (the trainer script's last step reported), steady (S s of steady, "
+        "non-streaming pacing windows in a row). E.g. --until trainer+10 or --until world+20,steady+15. "
+        "A device removed or hang watch stall ends it too. See tools/dev_until.py.",
+    )
     add_bench_args(p_bench)
     p_bench.set_defaults(func=cmd_bench)
 
@@ -2071,6 +2106,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_cap = sub.add_parser("capture", help="Run timed diag PNG capture under gpu.lock.")
     p_cap.add_argument("--seconds", type=int, default=90, help="Run duration in seconds (default: 90).")
     p_cap.add_argument("--tag", help="Capture folder tag (writes to AnyXboxX-coord/dev/cap_<tag>/).")
+    p_cap.add_argument(
+        "--until", metavar="EVENT[+S][,...]",
+        help="End the run once every event has happened and S more seconds passed (--seconds stays the cap): "
+        "world (first world frame), trainer (the trainer script's last step reported), steady (S s of steady, "
+        "non-streaming pacing windows in a row). E.g. --until trainer+10 or --until world+20,steady+15. "
+        "A device removed or hang watch stall ends it too. See tools/dev_until.py.",
+    )
     p_cap.add_argument("--override", action="append", default=[], metavar="K=V", help="VICTORY_* override.")
     add_trainer_args(p_cap)
     p_cap.add_argument("--game-dir", help="Game folder containing game_scarlett_master.exe.")

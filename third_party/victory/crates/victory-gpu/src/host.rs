@@ -1897,7 +1897,7 @@ fn take_chunk(host: &Host, size: u64) -> Option<(Chunk, u64)> {
             return Some((chunk, size));
         }
     }
-    let (buffer, data) = host.upload_buffer(size)?;
+    let (buffer, data) = crate::scratch_card::chunk(host, size).or_else(|| host.upload_buffer(size))?;
     name(&buffer, || "list scratch".into());
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
