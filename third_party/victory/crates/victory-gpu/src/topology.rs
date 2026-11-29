@@ -98,6 +98,9 @@ pub fn active(value: Option<&str>, split: Split) -> bool {
 
 /// Whether placement applies on this machine (see [`active`]).
 pub fn vcache_pin_enabled() -> bool {
+    if crate::ccd_place::is_placed() {
+        return false;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         active(

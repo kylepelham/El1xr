@@ -195,6 +195,17 @@ pub(crate) fn swap_chain_flags(factory: &IDXGIFactory2) -> DXGI_SWAP_CHAIN_FLAG 
     DXGI_SWAP_CHAIN_FLAG(flags as i32)
 }
 
+/// Current live `VICTORY_PRESENT_CAP` frame interval in microseconds (`0`: uncapped),
+/// for Reflex `frame_limit_us` pacing (`VICTORY_FG_REFLEX_PACE=1`).
+pub(crate) fn cap_us() -> u32 {
+    let ns = CAP.get();
+    if ns == 0 {
+        0
+    } else {
+        (ns / 1_000).clamp(1, u64::from(u32::MAX)) as u32
+    }
+}
+
 /// The flags the swap chain was made with.
 pub(crate) fn chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
     DXGI_SWAP_CHAIN_FLAG(CHAIN_FLAGS.load(Ordering::Relaxed) as i32)

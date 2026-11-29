@@ -145,3 +145,37 @@ def test_a_plan_set_carries_its_trainer_script():
     })
     assert plan.sets["on"]["VICTORY_TRAINER_SCRIPT"] == "teleport=prison@20;state@25"
     assert plan.sets["off"]["VICTORY_TRAINER_SCRIPT"] == "state@every=30"
+
+
+def test_spots_go_back_by_number_or_line(tmp_path, monkeypatch):
+    sample = re.search(r'pub const SAMPLE_SPOT: &str = "(.*?)";',
+                       (RUST_TESTS.parents[1] / "spot_tests.rs").read_text(encoding="utf-8")).group(1)
+    text = "spot: pos=1,1,1\nnoise\n" + sample + "\n"
+    body = sample.split("spot: ", 1)[1]
+    assert dev_trainer.pick_spot("2", text) == body
+    assert dev_trainer.pick_spot("last", text) == body
+    assert dev_trainer.pick_spot("-2", text) == "pos=1,1,1"
+    assert dev_trainer.pick_spot(sample, None) == body
+    assert dev_trainer.pick_spot("pos=4,5,6 heading=10", None) == "pos=4,5,6 heading=10"
+    for bad in ("0", "3", "-3"):
+        with pytest.raises(ValueError, match="holds 2 spots"):
+            dev_trainer.pick_spot(bad, text)
+    with pytest.raises(ValueError, match="no ';'"):
+        dev_trainer.pick_spot("pos=1,2,3;teleport=diner", None)
+    assert dev_trainer.spot_script("1", text) == "spot=pos=1,1,1@5;state@8"
+
+    spots = tmp_path / "spots.txt"
+    spots.write_text(text, encoding="utf-8")
+    monkeypatch.setenv("VICTORY_TRAINER_SPOTS_FILE", str(spots))
+    assert dev_trainer.spots_file() == spots
+    dev = load_dev()
+    args = dev.build_parser().parse_args(["bench", "--spot", "last", "--trainer", "state@every=30"])
+    dev.apply_trainer(args)
+    assert args.override == [f"VICTORY_TRAINER_SCRIPT=spot={body}@5;state@8;state@every=30"]
+    missing = dev.build_parser().parse_args(["capture", "--spot", "9"])
+    with pytest.raises(SystemExit, match="--spot 9"):
+        dev.apply_trainer(missing)
+    monkeypatch.setenv("VICTORY_TRAINER_SPOTS_FILE", str(tmp_path / "none.txt"))
+    gone = dev.build_parser().parse_args(["bench", "--spot", "1"])
+    with pytest.raises(SystemExit, match="--spot 1"):
+        dev.apply_trainer(gone)

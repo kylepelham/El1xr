@@ -262,7 +262,7 @@ fn settle() {
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, SetProcessDefaultCpuSets, SetThreadSelectedCpuSets,
     };
-    if stage() == 0 {
+    if stage() == 0 || crate::ccd_place::is_placed() {
         return;
     }
     let sets = cpu_sets();
@@ -336,6 +336,9 @@ fn stage() -> u32 {
 /// preference the scheduler keeps unless nothing of it is free.)
 pub(crate) fn keep_on_fast_cores() {
     crate::priority::helper();
+    if crate::ccd_place::is_placed() {
+        return;
+    }
     if crate::topology::vcache_pin_enabled() {
         let current = std::thread::current();
         crate::topology::pin_hot(current.name().unwrap_or("thread"));
@@ -351,7 +354,7 @@ pub(crate) fn keep_helper_on_fast_cores() {
     // With V-Cache placement on (`crate::topology`), wide copy/merge worker pools stay unpinned
     // so 24+ bulk workers never oversubscribe CCD0's 8 cores or evict the
     // 96 MiB 3D V-Cache.
-    if crate::topology::vcache_pin_enabled() {
+    if crate::ccd_place::is_placed() || crate::topology::vcache_pin_enabled() {
         return;
     }
     ask(2);

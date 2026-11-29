@@ -41,6 +41,8 @@ pub const MAP_RVA: usize = 0xab5_d230;
 pub const MAX_MAP: u32 = 1 << 22;
 /// How many registry models Find vehicle tries (spread over the registry).
 pub const REAL_TRY: usize = 24;
+/// GTA V model guesses tried when the title's registry is empty.
+pub const GUESS_TRY: usize = 3;
 /// Game ticks Find vehicle waits for the registry before it goes on with the guesses.
 pub const REAL_WAIT: u32 = 90;
 
@@ -80,6 +82,42 @@ pub fn read_registry(read: Read, base: usize) -> Result<Vec<u32>, String> {
     Ok(out)
 }
 
+/// The title's model lookup (`+0x17896e0`) searches an archetype store first and the list at
+/// [`REGISTRY_RVA`] only after it: a pointer at `+0x856e320` to a header with a u32 count at +0x14
+/// and a pointer at +0x18 to u32 offsets from the base pointer at `+0xab83ec0`; each entry has its
+/// name hash at +0x20, a loaded byte at +0x19 and its model at +0x10. Part AF box 6 read the list
+/// empty at the prison start; this names what the store holds there, for the next launch to decide
+/// which table Find vehicle reads.
+pub const STORE_RVA: usize = 0x856_e320;
+pub const STORE_BASE_RVA: usize = 0xab8_3ec0;
+
+/// What the archetype store holds: its count and how many of its entries are loaded.
+pub fn primary_store(read: Read, base: usize) -> String {
+    let go = || -> Option<String> {
+        let hdr = le(read, base + STORE_RVA, 8)? as usize;
+        if hdr == 0 {
+            return Some("archetype store at +0x856e320: none".into());
+        }
+        let count = le(read, hdr + 0x14, 4)? as usize;
+        let offs = le(read, hdr + 0x18, 8)? as usize;
+        let b = le(read, base + STORE_BASE_RVA, 8)? as usize;
+        let n = count.min(MAX_REGISTRY * 8);
+        let raw = read(offs, n * 4)?;
+        let mut loaded = 0;
+        for o in raw.chunks_exact(4).take(4096) {
+            let o = u32::from_le_bytes(o.try_into().ok()?) as usize;
+            if o != 0 && read(b + o + 0x19, 1)?.first() == Some(&1) {
+                loaded += 1;
+            }
+        }
+        Some(format!(
+            "archetype store at +0x856e320: {count} entries, {loaded} of the first {} loaded",
+            n.min(4096)
+        ))
+    };
+    go().unwrap_or_else(|| "archetype store at +0x856e320: not readable".into())
+}
+
 /// The model map's first slot for `hash` (the title's own mix, `+0x4f1f828`).
 pub const fn map_slot(hash: u32, mask: u32) -> u32 {
     let mut e = (hash ^ (hash >> 16)).wrapping_mul(0x85eb_ca6b);
@@ -109,7 +147,8 @@ pub fn in_map(read: Read, base: usize, hash: u32) -> Option<bool> {
 
 /// The registry's models, those in the model map first; a line saying what was read.
 pub fn real_models(read: Read, base: usize) -> Result<(Vec<u32>, String), String> {
-    let all = read_registry(read, base)?;
+    let all =
+        read_registry(read, base).map_err(|e| format!("{e}; {}", primary_store(read, base)))?;
     let (mut mapped, rest): (Vec<u32>, Vec<u32>) = all
         .iter()
         .partition(|&&h| in_map(read, base, h) == Some(true));
@@ -440,7 +479,16 @@ pub fn models(env: Option<&str>, real: &[u32]) -> Vec<u32> {
         .filter_map(model_hash)
         .collect();
     let step = real.len().div_ceil(REAL_TRY).max(1);
-    let guesses = MODELS.iter().map(|m| joaat(m));
+    // With no registry the guesses are GTA V names: part AF box 6 tried all 18 for 135 s and none
+    // spawned, so only the first few are tried then.
+    let guesses = MODELS
+        .iter()
+        .take(if real.is_empty() {
+            GUESS_TRY
+        } else {
+            MODELS.len()
+        })
+        .map(|m| joaat(m));
     for h in real
         .iter()
         .step_by(step)
@@ -914,7 +962,7 @@ mod tests {
         assert_eq!(m[0], 0xdead_beef);
         assert_eq!(m[1], joaat("sultan"));
         assert_eq!(m.iter().filter(|&&h| h == joaat("sultan")).count(), 1);
-        assert_eq!(models(None, &[]).len(), MODELS.len());
+        assert_eq!(models(None, &[]).len(), GUESS_TRY);
         assert_eq!(model_hash("0xzz"), None);
         // The registry's models come after the setting's and before the guesses, spread over it.
         let real: Vec<u32> = (1..=100).map(|i| 0x1000_0000 + i).collect();

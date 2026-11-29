@@ -606,10 +606,14 @@ pub(crate) struct ReflexOptions {
 
 impl ReflexOptions {
     pub(crate) fn new(mode: i32) -> Self {
+        Self::with_limit(mode, 0)
+    }
+
+    pub(crate) fn with_limit(mode: i32, frame_limit_us: u32) -> Self {
         Self {
             base: Base::new(REFLEX_OPTIONS, 1),
             mode,
-            frame_limit_us: 0,
+            frame_limit_us,
             use_markers_to_optimize: false,
             virtual_key: 0,
             id_thread: 0,
@@ -898,6 +902,10 @@ mod tests {
             "Reflex not detected, common constants invalid"
         );
         assert_eq!(Constants::new().base.version, 2);
+        let limited = ReflexOptions::with_limit(REFLEX_LOW_LATENCY, 16_666);
+        assert_eq!(limited.base.version, 1);
+        assert_eq!(limited.mode, REFLEX_LOW_LATENCY);
+        assert_eq!(limited.frame_limit_us, 16_666);
         assert_eq!(DlssgOptions::new().base.version, 5);
         assert_eq!(DlssgState::new().base.version, 4);
         assert_eq!(DlssgOptions::new().reserved15, INVALID);

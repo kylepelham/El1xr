@@ -33,6 +33,9 @@
 //!
 //! `VICTORY_TRAINER_SCRIPT` ([`script`]) drives the rows without keys, at times from world entry,
 //! and logs `trainer script:` and `trainer state:` lines; it turns the trainer on by itself.
+//!
+//! Save this spot ([`spot`]) appends the player's position and heading and the renderer's camera
+//! to `%LOCALAPPDATA%\victory\spots.txt`; the script's `spot=` goes back to one.
 
 pub mod candidates;
 pub mod census;
@@ -48,6 +51,7 @@ pub mod places;
 pub mod probe;
 pub mod queue;
 pub mod script;
+pub mod spot;
 pub mod stats;
 pub mod teleport;
 pub mod vehicle;
@@ -185,6 +189,12 @@ pub unsafe fn init(base: usize, size: usize) {
                     tracing::info!("mod menu: {line}");
                 }
             }
+            if let Some(h) = found::take_trying() {
+                tracing::warn!(
+                    "mod menu: native {h:#018x} was being tried when the last run ended (a crash, or a stop mid-pass); not called again"
+                );
+                let _ = found::save(&found::format());
+            }
             script::init();
             Ok(Table { base, scan })
         }
@@ -237,19 +247,24 @@ pub fn game_tick() {
                     "mod menu: native {hash:#018x} faulted ({}); not called again this run",
                     f.describe(table.base)
                 );
-                FAULTED.lock().unwrap_or_else(|e| e.into_inner()).push(hash);
+                add_faulted(hash);
+                // Kept at once: a later crash must not lose it.
+                if let Err(e) = found::save(&found::format()) {
+                    tracing::warn!("mod menu: faults not saved ({e})");
+                }
                 None
             }
         }
     };
     if weather::wanted() && TICKS.load(Relaxed) % 30 == 0 {
         // SAFETY: the mapped image the scan ran over; every read is checked readable first.
-        weather::refresh(|| unsafe { weather::read_table(table.base) });
+        weather::refresh(|| unsafe { weather::read_table_why(table.base) });
     }
     if vehicle::real_wanted() && TICKS.load(Relaxed) % vehicle::refresh_every() == 0 {
         vehicle::refresh_real(|| vehicle::real_models(&vehicle::live_read, table.base));
     }
     script::tick(&mut native);
+    spot::tick(&mut native);
     ped::tick(&mut native);
     clock::tick(&mut native);
     god::hold(TICKS.load(Relaxed), stats::god_on(), &mut native);

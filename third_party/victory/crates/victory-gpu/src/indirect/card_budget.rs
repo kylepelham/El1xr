@@ -256,7 +256,7 @@ pub(crate) fn end_run(list: &ID3D12GraphicsCommandList, mirror: u64, open: bool)
     let Some(slot) = slots(|s| s.end(mirror)) else {
         return;
     };
-    let wait = open || !end_no_wait();
+    let wait = open || !end_no_wait() || super::clamp_no_global_uav();
     if !wait {
         END_NO_WAIT.fetch_add(1, Relaxed);
     }

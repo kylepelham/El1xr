@@ -106,6 +106,11 @@ void main(uint3 id : SV_DispatchThreadID) {
     } else {
         // Mesh dispatches: the console's are one-dimensional.
         uint3 g = src_args.Load3(src_at);
+        if (g.x > 65535u && g.x <= (1u << 24) && g.y <= 1u && g.z <= 1u) {
+            uint over_was;
+            budget.InterlockedAdd(44, 1u, over_was);
+            budget.InterlockedMax(48, g.x, over_was);
+        }
         // Ahead of its draw, a record over the most a dispatch runs is a
         // slot the title has not filled (the title leaves all
         // ones there): empty, and not counted below either.
@@ -196,6 +201,7 @@ fn make(taking: rest::Rest) -> windows::core::Result<Clamp> {
 fn make_for(device: &ID3D12Device, taking: rest::Rest) -> windows::core::Result<Clamp> {
     let source = budget::clamp_source(SOURCE, budget::log2());
     let source = wide::clamp_source(&source, wide::on());
+    let source = mesh_one::clamp_source(&source, mesh_one::on());
     make_from(device, &rest::clamp_source(&source, taking), s!("clamp"))
 }
 
@@ -346,6 +352,15 @@ pub(crate) fn after_writer() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_CLAMP_AFTER_WRITER").is_some_and(|v| v == "1"))
 }
 
+/// (El1xr) `VICTORY_RAW_INDIRECT_BARRIER=1` (off by default): before a raw or post-writer
+/// `ExecuteIndirect` reads a buffer that shaders (or the sanitizer pass) wrote on the same list,
+/// transition that buffer `UNORDERED_ACCESS -> INDIRECT_ARGUMENT` (and back to `COMMON` after)
+/// so the GPU command processor sees the UAV writes on NVIDIA hardware.
+pub(crate) fn raw_barrier() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RAW_INDIRECT_BARRIER").is_some_and(|v| v == "1"))
+}
+
 /// Since the last frame line: sanitize passes, records they covered, records they made empty
 /// (counted on the card, taken at a later submission), readers run raw, readers that fell back.
 pub(crate) static SAN: [std::sync::atomic::AtomicU64; 5] =
@@ -401,6 +416,7 @@ pub(crate) struct San {
     writes: std::collections::HashMap<(usize, usize), u64>,
     passed: std::collections::HashMap<u64, u64>,
     clean: std::collections::HashMap<usize, (u32, u64)>,
+    raw_flushed: std::collections::HashMap<u64, u64>,
 }
 
 impl San {
@@ -424,6 +440,33 @@ impl San {
                     .any(|(&(from, to), &w)| w > s && from < at + size && at < to)
         })
     }
+
+    /// The write sequence that must be flushed `UNORDERED_ACCESS -> INDIRECT_ARGUMENT`
+    /// before a raw `ExecuteIndirect` reads `[from, to)` of `copy_id`, or `None` if no
+    /// shader write (overlapping `[from, to)`) or sanitizer pass touched `copy_id` since
+    /// its last flush on this list.
+    pub(crate) fn flush_seq(&self, copy_id: u64, from: usize, to: usize) -> Option<u64> {
+        let flushed = self.raw_flushed.get(&copy_id).copied().unwrap_or(0);
+        let write = self
+            .writes
+            .iter()
+            .filter(|&(&(a, b), _)| a < to && from < b)
+            .map(|(_, &w)| w)
+            .max()
+            .unwrap_or(0);
+        let san = self.passed.get(&copy_id).copied().unwrap_or(0);
+        let latest = write.max(san);
+        (latest > flushed).then_some(latest)
+    }
+
+    /// Records that `copy_id` was flushed `UNORDERED_ACCESS -> INDIRECT_ARGUMENT -> COMMON`
+    /// through sequence `seq`.
+    pub(crate) fn mark_flushed(&mut self, copy_id: u64, seq: u64) {
+        let e = self.raw_flushed.entry(copy_id).or_insert(0);
+        if seq > *e {
+            *e = seq;
+        }
+    }
 }
 
 const SANITIZE: &str = r#"
@@ -446,6 +489,11 @@ void main(uint3 id : SV_DispatchThreadID) {
         if (bad) args.Store2(e.x, uint2(0, 0));
     } else {
         uint3 g = args.Load3(e.x);
+        if (g.x > 65535u && g.x <= (1u << 24) && g.y <= 1u && g.z <= 1u) {
+            uint over_was;
+            note.InterlockedAdd(44, 1u, over_was);
+            note.InterlockedMax(48, g.x, over_was);
+        }
         bad = g.x > 65535u || g.y > 65535u || g.z > 65535u;
         if (!bad && g.z != 0) bad = g.x * g.y > (1u << 22) / g.z;
         if (bad) args.Store3(e.x, uint3(0, 0, 0));
@@ -461,7 +509,8 @@ fn sanitizer() -> Option<&'static Clamp> {
     static S: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
     S.get_or_init(|| {
         let device = &host()?.device;
-        make_from(device, SANITIZE, s!("sanitize"))
+        let source = mesh_one::sanitize_source(SANITIZE, mesh_one::on());
+        make_from(device, &source, s!("sanitize"))
             .map_err(|e| tracing::warn!(error = %e, "no argument sanitizer"))
             .ok()
     })
@@ -577,7 +626,8 @@ fn pass(list: &HostList, args: &crate::shadow::Shadow, at: u64, kind: u32) -> Re
         l.ResourceBarrier(&[uav_barrier()]);
     }
     list.with_san(|s| {
-        s.passed.insert(args.id(), seq);
+        s.seq += 1;
+        s.passed.insert(args.id(), s.seq);
         for (a, k) in taken {
             s.clean.insert(a, (k, seq));
         }
@@ -636,6 +686,8 @@ pub(crate) fn split_ahead() -> bool {
 pub(crate) mod split_ahead;
 
 pub(crate) mod wide;
+
+pub(crate) mod mesh_one;
 
 /// (El1xr) `VICTORY_SPLIT_RAW=1` (off by default): a dispatch that would be split into parts
 /// ([`bound_split`]) runs in one piece from the title's own record, as the other indirect
@@ -796,6 +848,14 @@ fn record_clamp_as(
         ),
     ];
     let skip = usize::from(!waits);
+    // (Androtim/MiniVI #64, 92959cd6) After the clamp, transitioning `dst`
+    // `UNORDERED_ACCESS -> INDIRECT_ARGUMENT` already orders the clamp's writes
+    // to `dst` before `ExecuteIndirect`, and `budget` is ordered by the next
+    // clamp's entry barrier (and by `card_budget::end_run` at list close).
+    // With `VICTORY_CLAMP_NO_GLOBAL_UAV=1` we skip the redundant global NULL
+    // `uav_barrier()` after the clamp so unrelated in-flight GPU work is not
+    // stalled ~2,000 times per frame.
+    let skip_after = clamp_after_skip(waits, clamp_no_global_uav());
     unsafe {
         // Earlier shader writes (the title's argument and count passes) first.
         l.ResourceBarrier(&first[skip..]);
@@ -809,9 +869,24 @@ fn record_clamp_as(
             l.SetComputeRootUnorderedAccessView(4, budget);
             l.Dispatch(records.div_ceil(64), 1, 1);
         }
-        l.ResourceBarrier(&second[skip..]);
+        l.ResourceBarrier(&second[skip_after..]);
     }
     true
+}
+
+/// (Androtim/MiniVI #64) `VICTORY_CLAMP_NO_GLOBAL_UAV=1` (live, off by default):
+/// skips the redundant global NULL UAV barrier after `record_clamp_as`, keeping
+/// only the `UNORDERED_ACCESS -> INDIRECT_ARGUMENT` transition on `dst`.
+pub(super) fn clamp_no_global_uav() -> bool {
+    static ON: victory_core::settings::Live =
+        victory_core::settings::Live::flag("VICTORY_CLAMP_NO_GLOBAL_UAV");
+    ON.get_bool()
+}
+
+/// Index into `second = [uav_barrier(), transition(dst)]` in [`record_clamp_as`].
+#[inline]
+const fn clamp_after_skip(waits: bool, no_global_uav: bool) -> usize {
+    if !waits || no_global_uav { 1 } else { 0 }
 }
 
 /// (Neptune) A record clamped ahead of its list ([`record_ahead`]): the
@@ -956,6 +1031,27 @@ fn done_on(list: &ID3D12GraphicsCommandList, scratch: &ID3D12Resource) {
     };
 }
 
+/// Transitions a buffer between `UNORDERED_ACCESS` and `INDIRECT_ARGUMENT` (or back to `COMMON`)
+/// for raw `ExecuteIndirect` (`VICTORY_RAW_INDIRECT_BARRIER=1`).
+pub(crate) fn transition_indirect(
+    resource: &ID3D12Resource,
+    to_indirect: bool,
+) -> D3D12_RESOURCE_BARRIER {
+    if to_indirect {
+        transition(
+            resource,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+        )
+    } else {
+        transition(
+            resource,
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+            D3D12_RESOURCE_STATE_COMMON,
+        )
+    }
+}
+
 pub(crate) fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
     D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
@@ -1005,6 +1101,9 @@ void main() {
 
     #[path = "../wide_tests.rs"]
     mod wide_tests;
+
+    #[path = "../mesh_one_tests.rs"]
+    mod mesh_one_tests;
 
     #[path = "../card_budget_tests.rs"]
     mod card_budget_tests;
@@ -3110,6 +3209,33 @@ void work() {
         assert!(
             least.iter().all(|us| us.is_finite() && *us > 0.0),
             "the card gave no time for a batch"
+        );
+    }
+}
+
+
+#[cfg(test)]
+mod clamp_no_global_uav_tests {
+    use super::*;
+
+    #[test]
+    fn clamp_after_skip_drops_only_post_clamp_uav_when_enabled() {
+        // Default OFF: matches previous `usize::from(!waits)`.
+        assert_eq!(clamp_after_skip(true, false), 0);
+        assert_eq!(clamp_after_skip(false, false), 1);
+        // Enabled ON: always skips `second[0]` (NULL UAV barrier), keeps `second[1]` (transition).
+        assert_eq!(clamp_after_skip(true, true), 1);
+        assert_eq!(clamp_after_skip(false, true), 1);
+    }
+
+    #[test]
+    fn clamp_no_global_uav_is_live_and_defaults_off() {
+        victory_core::settings::check_live(
+            "VICTORY_CLAMP_NO_GLOBAL_UAV",
+            "1",
+            clamp_no_global_uav,
+            false,
+            true,
         );
     }
 }

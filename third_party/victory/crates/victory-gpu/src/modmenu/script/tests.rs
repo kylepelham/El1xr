@@ -68,6 +68,7 @@ struct Fake {
     spawn_line: Option<String>,
     /// Finder stages that run but find nothing.
     nothing: Vec<usize>,
+    spot: Option<Result<String, String>>,
 }
 
 impl Fake {
@@ -87,6 +88,7 @@ impl Fake {
             ped_line: None,
             spawn_line: None,
             nothing: Vec::new(),
+            spot: None,
         }
     }
 
@@ -141,6 +143,10 @@ impl Fake {
                 self.ped_line = Some("seated in Test Car".into());
             }
             "MOD_SEAT" => self.ped_line = Some("not seated: run Find seat".into()),
+            "MOD_SPOT_SAVE" => {
+                let [x, y, z] = self.pos;
+                self.spot = Some(Ok(format!("#1 spot: pos={x:.2},{y:.2},{z:.2}")));
+            }
             r => {
                 if let Some(i) = STAGE_ROWS.iter().position(|s| *s == r) {
                     self.started.push(i);
@@ -195,11 +201,25 @@ impl World for Fake {
     fn spawned(&self) -> Option<(u32, [u64; 2])> {
         None
     }
+    fn spot_written(&mut self) -> Option<Result<String, String>> {
+        self.spot.take()
+    }
 }
 
 /// Runs `script` for `ticks` game ticks of 0.1 s from world entry; the log and the rows set.
 fn run(script: &str, fake: &mut Fake, ticks: usize) -> (Vec<String>, Vec<(String, String)>) {
+    run_with(script, fake, ticks, true)
+}
+
+/// [`run`], with the probing finders allowed or not.
+fn run_with(
+    script: &str,
+    fake: &mut Fake,
+    ticks: usize,
+    probe: bool,
+) -> (Vec<String>, Vec<(String, String)>) {
     let mut runner = Runner::new(parse(script).unwrap());
+    runner.probe = probe;
     let mut rows = Rows::default();
     let mut log = Vec::new();
     for t in 0..ticks {
@@ -409,8 +429,8 @@ fn missing_finds_run_their_finders_first_and_are_saved() {
         log[0]
     );
     assert_eq!(sets[0], ("MOD_TP_FIND".into(), "run".into()));
-    assert_eq!(sets[1], ("MOD_WEATHER_FIND".into(), "run".into()));
-    assert_eq!(sets[2].0, "MOD_TP_TO");
+    assert_eq!(sets[1].0, "MOD_TP_TO", "each finder just before its step");
+    assert_eq!(sets[2], ("MOD_WEATHER_FIND".into(), "run".into()));
     let i = |s: &str| {
         log.iter()
             .position(|l| l.contains(s))
@@ -420,9 +440,10 @@ fn missing_finds_run_their_finders_first_and_are_saved() {
     assert!(i("finder teleport done") < i("finder weather started"));
     assert!(i("finds saved") < i("teleport=prison ok"));
     assert!(
-        log[i("weather=foggy")].contains("ok") && log[i("weather=foggy")].contains("reads FOGGY")
+        log[i("script: weather=foggy")].contains("ok")
+            && log[i("script: weather=foggy")].contains("reads FOGGY")
     );
-    assert_eq!(fake.saved, 1);
+    assert_eq!(fake.saved, 2, "saved after each finder");
 }
 
 #[test]
@@ -431,6 +452,7 @@ fn a_finder_that_finds_nothing_fails_the_steps_that_need_it() {
     let mut fake = Fake::new([false; 9]);
     fake.has = [false; 9];
     let mut runner = Runner::new(parse("wanted=0@0").unwrap());
+    runner.probe = true;
     let mut rows = Rows::default();
     let mut log = Vec::new();
     let mut e = Empty(fake);
@@ -632,4 +654,109 @@ fn without_a_seat_native_the_vehicle_still_spawns_and_says_why_it_is_empty() {
             && car.contains("not seated: run Find seat"),
         "{car}"
     );
+}
+
+#[test]
+fn probing_finders_run_only_when_allowed() {
+    let mut has = [true; 9];
+    has[1] = false;
+    let (log, sets) = run_with("wanted=0@0", &mut Fake::new(has), 40, false);
+    assert!(sets.is_empty(), "{sets:?}");
+    assert!(
+        log[0].contains("probing, not run without VICTORY_TRAINER_PROBE=1: stats"),
+        "{}",
+        log[0]
+    );
+    assert!(
+        log[1].starts_with("trainer script: wanted=0 failed")
+            && log[1].contains("runs only with VICTORY_TRAINER_PROBE=1"),
+        "{}",
+        log[1]
+    );
+    let (_, sets) = run_with("wanted=0@0", &mut Fake::new(has), 40, true);
+    assert_eq!(sets[0], ("MOD_FIND_STATS".into(), "run".into()));
+    assert_eq!(
+        PROBING.map(|i| STAGE_NAMES[i]),
+        ["stats", "god", "heading", "weapon", "seat"]
+    );
+}
+
+#[test]
+fn a_fully_cached_script_starts_its_first_step_on_time() {
+    let mut fake = Fake::new([true; 9]);
+    let (log, sets) = run("teleport=diner@2;weather=CLEAR@2", &mut fake, 60);
+    assert!(
+        log[0].contains("cached teleport,weather; to run none"),
+        "{}",
+        log[0]
+    );
+    assert!(!log.iter().any(|l| l.contains("finder ")), "{log:?}");
+    let tp = log
+        .iter()
+        .find(|l| l.contains("teleport=diner ok"))
+        .unwrap();
+    assert!(
+        tp.contains("at_s=3.2"),
+        "set at 2.0, read back after the settle: {tp}"
+    );
+    assert_eq!(sets[0].0, "MOD_TP_TO");
+}
+
+#[test]
+fn the_round_18_operator_scripts_parse_and_map_to_rows() {
+    // AnyXboxX-coord/modmenu/plans/trainer_script_b2.toml and trainer_probe_b2.toml.
+    for script in [
+        "state@3;teleport=diner@5;state@8;where@8;weather=CLEAR@10;state@12;time=22:00@14;state@16;\
+         vehicle=found@18;state@24;teleport=prison@40;state@44;where@45;state@every=60",
+        "teleport=diner@5;state@8;heading=90@10;state@12;teleport=-1293.0,399.8,1.9,180@14;state@16;\
+         weapon=pistol@18;state@20;health=full@22;wanted=0@23;state@25;vehicle=found@27;state@35;\
+         teleport=prison@50;state@54",
+    ] {
+        for step in parse(script).unwrap() {
+            rows(&step.action).unwrap_or_else(|e| panic!("{}: {e}", step.text));
+        }
+    }
+}
+
+#[test]
+fn spot_saves_and_spot_lines_go_back_with_the_heading_or_the_camera_yaw() {
+    let mut fake = Fake::new([true; 9]);
+    let (log, sets) = run(
+        "spot@0;spot=spot: pos=1,2,3 heading=?(needs:find-heading) cam_pos=?(needs:x) cam_rot=-5.0,200.0 fov=33.4 at=2026-11-29T12:00:00Z build=abc@1;\
+         spot=pos=4,5,6 heading=10 cam_rot=0,90@2;state@3",
+        &mut fake,
+        300,
+    );
+    let line = |s: &str| {
+        log.iter()
+            .find(|l| l.starts_with(s))
+            .unwrap_or_else(|| panic!("{s} in {log:?}"))
+            .clone()
+    };
+    let saved = line("trainer script: spot ok");
+    assert!(saved.contains("(#1 spot: pos=10.00,20.00,30.00)"), "{saved}");
+    let back = line("trainer script: spot=spot: pos=1,2,3");
+    assert!(back.contains(" ok ") && back.contains("heading reads 200.0"), "{back}");
+    let back = line("trainer script: spot=pos=4,5,6");
+    assert!(back.contains(" ok ") && back.contains("heading reads 10.0"), "{back}");
+    assert!(line("trainer state: ").contains(" pos=4.00,5.00,6.00 heading=10.0 "));
+    let rows: Vec<(&str, &str)> = sets.iter().map(|s| (s.0.as_str(), s.1.as_str())).collect();
+    assert_eq!(
+        rows,
+        [
+            ("MOD_SPOT_SAVE", "save"),
+            ("MOD_TP_TO", "1,2,3"),
+            ("MOD_HEADING", "200"),
+            ("MOD_TP_TO", "4,5,6"),
+            ("MOD_HEADING", "10")
+        ]
+    );
+    let mut fake = Fake::new([true; 9]);
+    let (log, _) = run("spot@0", &mut fake, 2);
+    assert!(
+        !log.iter().any(|l| l.starts_with("trainer script: spot")),
+        "the save waits for the renderer's frame: {log:?}"
+    );
+    assert!(parse("spot=pos=1,2").is_err(), "a bad line is refused at start");
+    assert!(parse("spot=").is_err());
 }
