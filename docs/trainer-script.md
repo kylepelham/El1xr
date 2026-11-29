@@ -26,6 +26,8 @@ python tools/dev.py capture --trainer "state@every=15" --trainer-from E:/Gta6/An
 | `health=full` | Refills health; reads health/max back. | `MOD_HEALTH_REFILL` |
 | `where` | Logs `trainer where: at_s=... pos=x,y,z`, to fill in a named place. `where@every=<s>` repeats. | `MOD_TP_WHERE` |
 | `state` | Logs the state line (below). `state@every=<s>` repeats. | none (reads only) |
+| `spot` | Saves this spot (section below) to the spots file and logs the line. | `MOD_SPOT_SAVE` |
+| `spot=<number, last or a spot line>` | Goes back to a saved spot: a teleport with the spot's heading, or its camera yaw when the heading was not read. The camera itself is not set. A number is a line of the spots file (1 the first, -1 or `last` the latest), read at start. | `MOD_TP_TO`, `MOD_HEADING` |
 | `camera=<...>` | Parsed, but it fails and says why: no camera native is mapped. A camera getter takes no argument, and calling unknown no-argument natives is not safe. The census (`VICTORY_MOD_MENU_CENSUS=1`) of what the title's own scripts call narrows the candidates first. | none |
 
 Every step logs one line: `trainer script: <action> ok at_s=<s> (<what it read back>)`, or `failed at_s=<s> (<why: what was not found, or what it read instead>)`. A script that does not parse is refused whole at start (`trainer script: VICTORY_TRAINER_SCRIPT refused (<step>: <why>)`), and nothing runs.
@@ -77,3 +79,19 @@ A field the trainer cannot read yet prints `?(needs:<what it needs>)`. Today it 
 - `python tools/dev.py trainer-state <log>` prints the latest state line as JSON; `<log>@<at_s>` or `--at <s>` takes the one nearest that time, `--all` gives every line, and `--script` also prints the script that goes back there.
 - `--trainer-from <log>[@<at_s>]` on `bench`, `capture` or `profile` starts the run there: position (and heading once it can be read), time with the clock frozen or running as it was, and weather, then a `state` line to check. Its steps run before those of `--trainer`.
 - In a train plan, a set (or `[common]`) takes `trainer = "<script>"`.
+
+## Saved spots
+
+**Save this spot** (Teleport tab of the F8 trainer, or the script's `spot`) appends one line to `%LOCALAPPDATA%\victory\spots.txt` (`VICTORY_TRAINER_SPOTS_FILE` overrides it). The row shows the spot's number and position, and **Saved camera** shows its camera. No log file is needed, so it works in launcher sessions.
+
+```
+spot: pos=-1293.50,400.25,1.90 heading=90.0 cam_pos=-1290.10,397.00,3.10 cam_rot=-5.2,87.5 fov=33.4 at=2026-11-29T12:34:56Z build=e8ad5612
+```
+
+- `pos`: the coords native on the player ped (confirmed in game).
+- `heading`: the heading getter Find heading cached, if it has one; otherwise `?(needs:find-heading)`. No other native is called.
+- `cam_rot` (pitch up positive, yaw on the heading's circle: 0 north, 90 west) and `fov` (vertical, degrees): taken from the renderer's own camera, the velocity pass's view record as the GPU reads it. No native is called. This needs `VICTORY_TRAINER_CAMERA=1` (or `VICTORY_CAMERA_CAPTURE=1`), which only reads.
+- `cam_pos`: the renderer's matrices are camera-relative. The save searches the same frame's view record and pass constants for the float triple near the player that the camera looks towards. The log line `mod menu: spot camera position <buffer>+<offset>` names where it was found, and `... not found ...` lists the large floats of both buffers so the offset can be pinned.
+- `at` (UTC) and `build` (git short hash).
+
+Going back: **Go to saved spot** (a number or `last`), the script's `spot=<n>`, or `python tools/dev.py bench|capture|profile --spot <n|last|line>`. dev.py reads the spots file and passes the line itself, then a `state` line to check: `spot=<line>@5;state@8`. Both teleport and turn the player. The camera is not set, because no camera native is mapped. After the turn, the gameplay camera follows the player, so set the heading to the camera's yaw to look the same way. Pitch is not restored.

@@ -234,6 +234,21 @@ pub const COPY: &[(&str, &str, &str)] = &[
         "What the last save or jump did.",
     ),
     (
+        "MOD_SPOT_SAVE",
+        "Save this spot",
+        "Writes where you stand and the camera view to spots.txt.",
+    ),
+    (
+        "MOD_SPOT_CAMERA",
+        "Saved camera",
+        "The camera of the last spot you saved.",
+    ),
+    (
+        "MOD_SPOT_GO",
+        "Go to saved spot",
+        "Takes you back to a saved spot: its number, or last.",
+    ),
+    (
         "MOD_TP_SAVE_1",
         "Save spot 1",
         "Remembers where you stand as spot 1 until the game closes.",

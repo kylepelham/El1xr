@@ -1873,13 +1873,20 @@ def add_trainer_args(p: argparse.ArgumentParser) -> None:
         help="Start where a run's 'trainer state:' line was (the latest, or the one nearest AT_S): "
         "its position, time and weather, before --trainer's steps.",
     )
+    p.add_argument(
+        "--spot", metavar="N|last|LINE",
+        help="Start at a spot saved with the trainer's Save this spot (%%LOCALAPPDATA%%\\victory\\spots.txt): "
+        "its number (1 the first, -1 or last the latest) or the line itself. Teleports and turns the player "
+        "(the spot's heading, else its camera yaw); the camera itself is not set.",
+    )
 
 
 def apply_trainer(args: argparse.Namespace) -> None:
     """--trainer and --trainer-from as one VICTORY_TRAINER_SCRIPT override."""
     script = getattr(args, "trainer", None)
     ref = getattr(args, "trainer_from", None)
-    if not script and not ref:
+    spot = getattr(args, "spot", None)
+    if not script and not ref and not spot:
         return
     if any(o.split("=", 1)[0].strip() == dev_trainer.VAR for o in args.override):
         raise SystemExit(f"--trainer/--trainer-from and --override {dev_trainer.VAR}=...: give one")
@@ -1890,7 +1897,15 @@ def apply_trainer(args: argparse.Namespace) -> None:
             start = dev_trainer.script_from_state(dev_trainer.state_from_log(log, at_s))
         except (OSError, ValueError) as exc:
             raise SystemExit(f"--trainer-from {ref}: {exc}") from exc
-    args.override.append(f"{dev_trainer.VAR}={dev_trainer.join_scripts(start, script)}")
+    go = None
+    if spot:
+        path = dev_trainer.spots_file()
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace") if "pos=" not in spot else None
+            go = dev_trainer.spot_script(spot, text)
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"--spot {spot} ({path}): {exc}") from exc
+    args.override.append(f"{dev_trainer.VAR}={dev_trainer.join_scripts(start, go, script)}")
 
 
 def cmd_trainer_state(args: argparse.Namespace) -> int:
