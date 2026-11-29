@@ -431,6 +431,7 @@ if (-not $NoTunedSettings) {
         VICTORY_TABLE_VIEW_MEMO_KEEP     = '1'         # batch 9: with TABLE_VIEW_CACHE
         VICTORY_PRELUDE_SEND             = '1'         # batch 9: run_other -1.5 ms, 0 prelude waits (needs SEND_THREAD)
         VICTORY_REAP_IDLE                = '1'         # batch 9: idle staging/twins dropped on the reaper
+        VICTORY_SYNC_SHADOW              = '1'         # batch 9 restart arm: heap-sync skips unchanged blocks (records 84,961 -> 346 fingerprinted, guard wait 2.6-3.9 -> 1.7 ms)
         VICTORY_MENU                     = '1'         # in-game settings menu: F9 (or View+Menu held 1 s); inert while closed
         VICTORY_MENU_PLAYER              = '1'         # F9 opens the player menu (Display/Performance/Game); the full menu is under Advanced
     }
