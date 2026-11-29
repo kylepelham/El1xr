@@ -39,6 +39,24 @@ static WATCH: Live = Live::new("VICTORY_EXPOSURE_WATCH", |v| {
     u64::from(v.map(str::trim) == Some("1"))
 });
 
+/// (#337) `VICTORY_EXPOSURE_WATCH_FRAMES` (live): `<start>..<end>` frames or
+/// `<start>s..<end>s` seconds, as `VICTORY_PIXEL_WATCH_FRAMES`. Only passes inside it
+/// are logged or count against [`MOST_LINES`] (`train_b5ae_diag/11_insA` spent the cap
+/// by frame 2399, before the black inspect frame began). Empty: the whole run.
+static WINDOW: Live = Live::new("VICTORY_EXPOSURE_WATCH_FRAMES", |v| {
+    crate::pixel_watch::pack_window(crate::pixel_watch::parse_window(v))
+});
+
+/// Whether `frame` (at `secs` into the run) is inside the window.
+fn in_window(frame: u64, secs: impl FnOnce() -> u64) -> bool {
+    use crate::pixel_watch::Window;
+    match crate::pixel_watch::unpack_window(WINDOW.get()) {
+        Window::All => true,
+        w @ Window::Frames { .. } => crate::pixel_watch::frame_in_window(frame, 0, 1, w),
+        w @ Window::Seconds { .. } => crate::pixel_watch::frame_in_window(frame, secs(), 1, w),
+    }
+}
+
 /// Lines of one frame at most.
 const MOST_FRAME_LINES: usize = 32;
 /// Lines of a run at most.
@@ -69,6 +87,9 @@ pub(crate) fn watched(name: &str) -> bool {
 /// Whether program `key` gets its line this frame (once per frame and
 /// program, within the caps).
 pub(crate) fn first_this_frame(frame: u64, key: u64) -> bool {
+    if !in_window(frame, || victory_core::settings::started().elapsed().as_secs()) {
+        return false;
+    }
     let mut f = FRAME.lock().unwrap_or_else(|p| p.into_inner());
     if f.0 != frame {
         *f = (frame, Vec::new());
@@ -220,6 +241,25 @@ mod tests {
         assert!(!zero);
         assert_eq!(xs[5], Some(1));
         assert_eq!(registers(&words[..4 * 60]).0[3], None);
+    }
+
+    #[test]
+    fn the_window_keeps_lines_for_its_frames_only() {
+        if !victory_core::settings::check_live(
+            "VICTORY_EXPOSURE_WATCH_FRAMES",
+            "100..200",
+            || in_window(50, || 0),
+            true,
+            false,
+        ) {
+            return;
+        }
+        assert!(victory_core::settings::set("VICTORY_EXPOSURE_WATCH_FRAMES", "100..200").is_ok());
+        assert!(in_window(100, || 0) && in_window(200, || 0) && !in_window(201, || 0));
+        assert!(victory_core::settings::set("VICTORY_EXPOSURE_WATCH_FRAMES", "125s..170s").is_ok());
+        assert!(!in_window(5000, || 124) && in_window(5000, || 125) && !in_window(10, || 171));
+        assert!(victory_core::settings::set("VICTORY_EXPOSURE_WATCH_FRAMES", "").is_ok());
+        assert!(in_window(1, || 0));
     }
 
     #[test]
