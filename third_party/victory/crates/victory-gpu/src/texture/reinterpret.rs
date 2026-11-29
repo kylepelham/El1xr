@@ -11,8 +11,8 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 /// `VICTORY_ALIAS_DIRECT=1`: alias copies between such formats are direct
 /// (default: through a buffer, as before).
 pub(super) fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_DIRECT").is_some_and(|v| v == "1"))
+    static ON: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_ALIAS_DIRECT");
+    ON.get_bool()
 }
 
 /// Whether texels of `written` copy as they stand into a texture of `read`

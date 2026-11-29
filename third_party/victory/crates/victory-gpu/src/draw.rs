@@ -452,13 +452,13 @@ fn tables_by_content() -> bool {
 
 /// (Neptune) `VICTORY_INDIRECT_RAW=2`: see `State::execute_indirect`.
 fn raw_all() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_RAW").is_some_and(|v| v == "2"))
+    static ON: victory_core::settings::Live = victory_core::settings::Live::new("VICTORY_INDIRECT_RAW", |v| u64::from(v == Some("2")));
+    ON.get_bool()
 }
 
 fn raw_indirect() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_RAW").is_some_and(|v| v == "1"))
+    static ON: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_INDIRECT_RAW");
+    ON.get_bool()
 }
 
 fn windows() -> bool {

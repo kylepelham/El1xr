@@ -371,6 +371,8 @@ mod title_waits;
 mod title_path;
 #[cfg(windows)]
 mod merge_runs;
+#[cfg(all(test, windows))]
+mod hot_switches_tests;
 #[cfg(windows)]
 mod windowup;
 #[cfg(windows)]

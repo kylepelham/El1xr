@@ -6697,8 +6697,8 @@ impl HostList {
 /// The write-watch journal and the guards are behind their own locks, as
 /// they are for the title's threads.
 fn wide_refresh() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_REFRESH").is_some_and(|v| v == "1"))
+    static ON: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_WIDE_REFRESH");
+    ON.get_bool()
 }
 
 /// Fast integer/pointer hasher for [`Batch`] maps keyed by `Arc::as_ptr` addresses.

@@ -16,6 +16,7 @@
 //! read through a [`Live`] cell, which re-reads its value after [`set`].
 
 mod expert;
+pub mod hot;
 pub mod ray_tracing;
 pub mod schedule;
 mod table;
@@ -387,7 +388,13 @@ pub fn get(name: &str) -> Option<String> {
 /// What a [`Live`] reader parses: a change made while running, else the
 /// environment as a `std::env::var` reader would see it.
 fn live_value(name: &str) -> Option<String> {
-    let changed = store().changed.get(name).cloned();
+    // A change of a setting that is not live waits for the next start, even when another
+    // setting's change makes the cells read again.
+    let changed = if apply_of(name) == Some(Apply::Live) {
+        store().changed.get(name).cloned()
+    } else {
+        None
+    };
     match changed {
         Some(v) if !v.is_empty() => Some(v),
         _ => std::env::var(name).ok(),
@@ -402,7 +409,8 @@ pub fn live_var(name: &str) -> Option<String> {
 }
 
 /// When a change of `name` takes effect: live when its table entry says
-/// so or a hook ([`on_change`]) applies it, and the resolution, upscaler and
+/// so, a hook ([`on_change`]) applies it or `VICTORY_HOT_SWITCHES=1` lists it ([`hot`]), and
+/// the resolution, upscaler and
 /// quality rows with `VICTORY_LIVE_RESOLUTION=1` (from the start, so a
 /// `VICTORY_SETTINGS_SCHEDULE` read before the hooks takes them).
 pub fn apply_of(name: &str) -> Option<Apply> {
@@ -411,6 +419,7 @@ pub fn apply_of(name: &str) -> Option<Apply> {
         crate::live_resolution::ROWS.contains(&name) && crate::live_resolution::enabled();
     if info.apply == Apply::Live
         || live_res
+        || (hot::listed(name) && hot::on())
         || store().hooks.iter().any(|(n, _)| *n == name)
     {
         Some(Apply::Live)
