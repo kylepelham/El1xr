@@ -480,7 +480,7 @@ fn ready(model: &dyn MenuModel, name: &str) -> bool {
 
 #[cfg(not(test))]
 fn seat_ready() -> bool {
-    crate::modmenu::finder::seat_found().is_some()
+    crate::modmenu::ped::seat_found().is_some()
 }
 
 #[cfg(test)]
