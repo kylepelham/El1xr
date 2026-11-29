@@ -158,6 +158,8 @@ mod waterfall_tests;
 mod wave32_nvidia_tests;
 #[cfg(all(test, windows))]
 mod wave64_tests;
+#[cfg(all(test, windows))]
+mod uav_order_tests;
 mod wave;
 mod water_tile_slots;
 
@@ -2867,6 +2869,30 @@ mod barycentric_tests {
         assert!(both != clamped && both != held_inf);
         assert_eq!(translated(false, false), plain);
         assert_eq!(HDR_MAX, 65024.0);
+    }
+
+    /// `VICTORY_NAN_SCRUB_BITS`: `1` and `nan` each translate the scrub to another program
+    /// than the float compare (and than each other), both valid; off, the one before.
+    #[test]
+    fn scrub_on_the_bits_when_asked() {
+        use lower::hdr_hold::{ScrubBits, TEST_SCRUB_BITS};
+        let [e0, e1] = exp_mrt0(2);
+        let words = [v_add_f32(2, 0, 1), e0, e1, 0xBF81_0000];
+        let translated = |set: ScrubBits| {
+            let was = TEST_SCRUB_BITS.replace(Some(set));
+            let shader = pixel(&words, PERSP_CENTER);
+            TEST_SCRUB_BITS.set(was);
+            let shader = shader.expect("the pixel program translates");
+            validate(&shader);
+            shader.dxil
+        };
+        let plain = translated(ScrubBits::Off);
+        let bits = translated(ScrubBits::Bits);
+        let nan = translated(ScrubBits::NanOnly);
+        assert_ne!(bits, plain, "the bit test changed nothing");
+        assert_ne!(nan, plain, "the NaN-only test changed nothing");
+        assert_ne!(nan, bits, "NaN-only and NaN-or-infinity translate alike");
+        assert_eq!(translated(ScrubBits::Off), plain);
     }
 
     /// Custom interpolation reads I and J (v0, v1 with PERSP_CENTER) as

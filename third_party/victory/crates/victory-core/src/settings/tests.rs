@@ -111,6 +111,8 @@ fn switches_in_the_shader_cache_key_are_retranslate() {
         "VICTORY_RT_GLASS_SKY",
         "VICTORY_PROBE_MISS_SKY",
         "VICTORY_SCRUB_KEEP_INT",
+        "VICTORY_NAN_SCRUB_BITS",
+        "VICTORY_UAV_ORDER",
     ] {
         assert_eq!(info(name).unwrap().apply, Apply::Retranslate, "{name}");
     }

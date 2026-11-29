@@ -139,13 +139,29 @@ pub(crate) fn color_bound() -> bool {
     SET.get_bool()
 }
 
-/// `VICTORY_RAYMISS_LEAVE_OUT=1` (trustno1 #428; off by default, live):
-/// skip `CS_RayMiss` (`Role::Miss`) dispatches for opaque and transparent surfaces
-/// under `BVH_NO_HIT=1` so missed glossy/specular rays don't return sky light as
-/// single-pixel white grain indoors; water's layer is kept.
-pub(crate) fn raymiss_leave_out() -> bool {
-    static SET: Live = Live::flag("VICTORY_RAYMISS_LEAVE_OUT");
-    SET.get_bool()
+/// `VICTORY_RAYMISS_LEAVE_OUT` (trustno1 #428; off by default, live): skip `CS_RayMiss`
+/// (`Role::Miss`) dispatches under `BVH_NO_HIT=1` so missed glossy/specular rays don't return
+/// sky light as single-pixel white grain indoors. `1`: opaque and alpha layers; `opaque`: the
+/// opaque layer only (trustno1 #2534: left out for glass, the alpha layer's reflection target
+/// keeps earlier frames' bytes, flickering coloured blocks on windows). Water's is always kept.
+/// Whether the program is left out for `layer`.
+pub(crate) fn raymiss_leave_out(layer: u32) -> bool {
+    static SET: Live = Live::new("VICTORY_RAYMISS_LEAVE_OUT", raymiss_bits);
+    raymiss_left_out_of(SET.get(), layer)
+}
+
+/// The layers `VICTORY_RAYMISS_LEAVE_OUT` leaves out, a bit per layer.
+fn raymiss_bits(value: Option<&str>) -> u64 {
+    let opaque = 1 << crate::ambient::MISS_OPAQUE;
+    match value.map(str::trim) {
+        Some("1") => opaque | 1 << crate::ambient::MISS_ALPHA,
+        Some("opaque") => opaque,
+        _ => 0,
+    }
+}
+
+fn raymiss_left_out_of(bits: u64, layer: u32) -> bool {
+    layer < 64 && bits & 1 << layer != 0
 }
 
 /// The floor in the light's units, as `raise` works it out (for tests).
@@ -233,7 +249,21 @@ mod tests {
     fn air_local_and_color_bound_are_live() {
         check_live("VICTORY_AMBIENT_AIR_LOCAL", "1", air_local, false, true);
         check_live("VICTORY_AMBIENT_COLOR_BOUND", "1", color_bound, false, true);
-        check_live("VICTORY_RAYMISS_LEAVE_OUT", "1", raymiss_leave_out, false, true);
+        check_live("VICTORY_RAYMISS_LEAVE_OUT", "1", || raymiss_leave_out(crate::ambient::MISS_ALPHA), false, true);
+    }
+
+    #[test]
+    fn raymiss_opaque_keeps_glass_and_water() {
+        use crate::ambient::{MISS_ALPHA, MISS_OPAQUE};
+        let of = |v: Option<&str>, layer| raymiss_left_out_of(raymiss_bits(v), layer);
+        for layer in [MISS_OPAQUE, MISS_ALPHA, 2, u32::MAX] {
+            assert!(!of(None, layer));
+            assert!(!of(Some("0"), layer));
+        }
+        assert!(of(Some("1"), MISS_OPAQUE) && of(Some("1"), MISS_ALPHA));
+        assert!(!of(Some("1"), 2) && !of(Some("1"), u32::MAX));
+        assert!(of(Some("opaque"), MISS_OPAQUE));
+        assert!(!of(Some("opaque"), MISS_ALPHA) && !of(Some("opaque"), 2) && !of(Some("opaque"), u32::MAX));
     }
 
     #[test]
