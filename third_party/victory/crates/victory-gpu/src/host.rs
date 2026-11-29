@@ -8897,7 +8897,7 @@ impl Host {
             let snap = crate::snap::record(&self.device, list, texture, frame);
             let report = crate::report::record(&self.device, list, texture, frame);
             #[cfg(feature = "diagnostics")]
-            let capture = crate::capture::wanted(frame)
+            let capture = (over.is_none() && crate::capture::wanted(frame))
                 .then(|| crate::capture::read_back(&self.device, list, texture))
                 .flatten();
             #[cfg(feature = "diagnostics")]
@@ -8923,6 +8923,14 @@ impl Host {
                     D3D12_RESOURCE_STATES(before as i32),
                 )
             });
+            // With a second plane: the frame as shown, both planes.
+            #[cfg(feature = "diagnostics")]
+            let capture = match capture {
+                None if over.is_some() && crate::capture::wanted(frame) => {
+                    crate::capture::read_back_shown(&self.device, list, if composed { &back } else { texture }, composed)
+                }
+                kept => kept,
+            };
             list.ResourceBarrier(&[
                 transition(texture, read, state),
                 transition(
