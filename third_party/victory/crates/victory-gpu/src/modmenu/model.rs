@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use super::queue::{Call, Outcome, Queue, Script};
-use super::{clock, finder, ped, stats, teleport, vehicle, weather};
+use super::{clock, finder, ped, spot, stats, teleport, vehicle, weather};
 use crate::menu::model::{Applied, Apply, Info, Kind, MenuModel, SetError};
 
 /// What an option does.
@@ -184,6 +184,8 @@ fn clock_hhmm(v: &str) -> Vec<u64> {
 
 /// The Where row's one value.
 pub const WHERE: &[&str] = &["log"];
+/// The Save this spot row's one value.
+pub const SPOT_SAVE: &[&str] = &["save"];
 
 // Rows in menu order: per tab, what works first. `verified`: batch 5 part I read the clock (12:00,
 // 8:00, 7:30 as the prologue sets it), the frame rate (60 while loading, 30 in game) and set the
@@ -828,6 +830,45 @@ pub const OPTIONS: &[Opt] = &[
     },
     Opt {
         info: info(
+            "MOD_SPOT_SAVE",
+            "Teleport",
+            "Save this spot (unverified)",
+            "Writes position, heading and camera to spots.txt (script: spot).",
+            Kind::Choice(SPOT_SAVE),
+        ),
+        effect: Effect::Own {
+            get: spot::save_get,
+            set: spot::save_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_SPOT_CAMERA",
+            "Teleport",
+            "Saved camera",
+            "The last saved spot's camera: pitch, yaw, fov and position.",
+            Kind::Text,
+        ),
+        effect: Effect::Status(spot::camera_get),
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_SPOT_GO",
+            "Teleport",
+            "Go to saved spot (unverified)",
+            "Teleports to a spots.txt spot (number or last) and turns the player (script: spot=).",
+            Kind::Text,
+        ),
+        effect: Effect::Own {
+            get: spot::go_get,
+            set: spot::go_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
             "MOD_WORKING",
             "Status",
             "Working options",
@@ -1343,7 +1384,7 @@ mod tests {
             "no ped, no read"
         );
         assert!(
-            working_status().starts_with("7 of 47 confirmed"),
+            working_status().starts_with("7 of 49 confirmed"),
             "{}",
             working_status()
         );

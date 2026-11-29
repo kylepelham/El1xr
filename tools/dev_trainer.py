@@ -119,5 +119,40 @@ def script_from_state(state: dict, at: float = 5.0) -> str:
     return ";".join(steps)
 
 
+def spots_file() -> Path:
+    """The game's spots file (`crates/victory-gpu/src/modmenu/spot.rs`): VICTORY_TRAINER_SPOTS_FILE, else
+    %LOCALAPPDATA%\\victory\\spots.txt."""
+    import os
+
+    override = os.environ.get("VICTORY_TRAINER_SPOTS_FILE")
+    if override:
+        return Path(override)
+    return Path(os.environ.get("LOCALAPPDATA", "")) / "victory" / "spots.txt"
+
+
+def pick_spot(ref: str, text: str | None) -> str:
+    """`--spot`'s value as one spot line: a line as written (`spot: pos=...` or `pos=...`), or the number of a
+    line in the spots file's text (1 the first, -1 or `last` the latest). ValueError when there is none."""
+    ref = ref.strip()
+    if "pos=" in ref:
+        line = ref
+    else:
+        n = -1 if ref.lower() == "last" else int(ref)
+        found = [ln.strip() for ln in (text or "").splitlines() if ln.strip().startswith("spot:")]
+        if n == 0 or abs(n) > len(found):
+            raise ValueError(f"spot {ref}: the spots file holds {len(found)} spots (1 the first, -1 the latest)")
+        line = found[n - 1 if n > 0 else n]
+    line = line.split("spot:", 1)[1].strip() if "spot:" in line else line
+    if ";" in line or "@" in line:
+        raise ValueError(f"{line}: a spot line has no ';' or '@'")
+    return line
+
+
+def spot_script(ref: str, text: str | None, at: float = 5.0) -> str:
+    """The trainer script that goes back to a spot (teleport and heading; the camera is not set), then reads
+    the state back."""
+    return f"spot={pick_spot(ref, text)}@{_num(at)};state@{_num(at + 3)}"
+
+
 def join_scripts(*scripts: str | None) -> str:
     return ";".join(s.strip().strip(";") for s in scripts if s and s.strip().strip(";"))

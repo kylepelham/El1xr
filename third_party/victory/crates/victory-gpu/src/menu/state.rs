@@ -11,6 +11,8 @@ pub enum Tab {
     /// A tab of the player view (`VICTORY_MENU_PLAYER=1`), [`super::player::ADVANCED`] its
     /// Advanced entry.
     Player(u8),
+    /// A tab of the trainer's player view, [`super::trainer_quick::ADVANCED`] its Advanced entry.
+    Trainer(u8),
 }
 
 impl Tab {
@@ -21,6 +23,7 @@ impl Tab {
             Tab::Group(g) => g,
             Tab::Presets => "Presets",
             Tab::Player(i) => super::player::TITLES[usize::from(i).min(super::player::TITLES.len() - 1)],
+            Tab::Trainer(i) => super::trainer_quick::TITLES[usize::from(i).min(super::trainer_quick::TITLES.len() - 1)],
         }
     }
 }
@@ -161,6 +164,9 @@ pub struct Menu {
     pub advanced: bool,
     /// The model draws plain (`VICTORY_MOD_MENU_PLAYER`), as last seen.
     pub plain: bool,
+    /// The trainer's player view (`MenuModel::quick`): its tabs until its Advanced entry opens
+    /// the full trainer (`advanced`), where Esc comes back.
+    pub quick: bool,
 }
 
 /// The footer's hints: the menu's own hotkey and chord, for the device last used.
@@ -262,6 +268,7 @@ impl Default for Menu {
             player: false,
             advanced: false,
             plain: false,
+            quick: false,
         }
     }
 }
@@ -269,7 +276,7 @@ impl Default for Menu {
 impl Menu {
     /// A closed menu on `model`'s first tab when it has no Display tab.
     pub fn for_model(model: &dyn MenuModel) -> Self {
-        let mut menu = Menu::default();
+        let mut menu = Menu { quick: model.quick(), ..Menu::default() };
         let tabs = menu.tabs(model);
         if !tabs.contains(&menu.tab)
             && let Some(&first) = tabs.first()
@@ -283,7 +290,38 @@ impl Menu {
         if self.player_view() {
             return super::player::tabs();
         }
+        if self.quick_view() {
+            return super::trainer_quick::tabs(model);
+        }
         tabs(model, self.expert)
+    }
+
+    /// Whether the trainer's player view shows (not the full trainer behind its Advanced entry).
+    pub fn quick_view(&self) -> bool {
+        self.quick && !self.advanced
+    }
+
+    /// Whether one of the compact player views shows.
+    pub fn compact_view(&self) -> bool {
+        self.player_view() || self.quick_view()
+    }
+
+    /// The compact view's lines on its current tab.
+    pub fn compact_lines(&self, model: &dyn MenuModel) -> Vec<super::compact::Line> {
+        match self.tab {
+            Tab::Player(t) if self.player_view() => super::player::lines(model, t, super::display::primary_display_size()),
+            t if self.quick_view() => super::trainer_quick::lines(model, t),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The compact view's help line for the selected row.
+    pub fn compact_help(&self, model: &dyn MenuModel) -> Option<String> {
+        if self.quick_view() {
+            return super::trainer_quick::help(model, self).map(str::to_string);
+        }
+        let item = *self.player_rows(model).get(self.selected)?;
+        super::player::help_line(model, item, super::display::primary_display_size())
     }
 
     /// Whether the player view shows (not the full menu behind its Advanced entry).
@@ -420,6 +458,21 @@ impl Menu {
                     }
                     return true;
                 }
+                if self.quick {
+                    // The trainer opens where it was left, its player view first.
+                    self.advanced = false;
+                    let tabs = self.tabs(model);
+                    if !tabs.contains(&self.tab) {
+                        self.tab = tabs[0];
+                        self.selected = 0;
+                    }
+                    let lines = self.compact_lines(model);
+                    if lines.get(self.selected).is_none_or(|l| !l.selectable()) {
+                        self.selected = lines.iter().position(super::compact::Line::selectable).unwrap_or(0);
+                    }
+                    self.scroll = 0;
+                    return true;
+                }
                 let rows = self.rows(model);
                 if rows.get(self.selected).is_none_or(|r| !selectable(r)) {
                     self.selected = first_selectable(&rows);
@@ -430,6 +483,9 @@ impl Menu {
         }
         if self.player_view() {
             return self.player_act(model, action);
+        }
+        if self.quick_view() {
+            return super::trainer_quick::act(self, model, action);
         }
         if !matches!(action, Action::ResetAll | Action::Close) {
             self.reset_confirm = false;
@@ -458,6 +514,13 @@ impl Menu {
                     self.status = None;
                     self.tab = Tab::Player(super::player::ADVANCED);
                     self.selected = super::player::first_selectable(&self.player_rows(model));
+                    self.scroll = 0;
+                } else if self.quick {
+                    // Back from the full trainer to its entry.
+                    self.advanced = false;
+                    self.status = None;
+                    self.tab = Tab::Trainer(super::trainer_quick::ADVANCED);
+                    self.selected = 0;
                     self.scroll = 0;
                 } else {
                     self.open = false;
@@ -871,7 +934,7 @@ pub fn rows(model: &dyn MenuModel, tab: Tab, expert: bool) -> Vec<Row> {
             let presets = (0..model.presets().len()).map(Row::Preset);
             return presets.chain([Row::Save, Row::Undo]).collect();
         }
-        Tab::Player(_) => return Vec::new(),
+        Tab::Player(_) | Tab::Trainer(_) => return Vec::new(),
         Tab::Group(g) => g,
     };
     let infos = model.infos();
