@@ -69,6 +69,11 @@ fn sized(
 ) -> Option<String> {
     if name == victory_core::settings::ray_tracing::NAME {
         let mode = victory_core::settings::ray_tracing::mode(get(name).as_deref());
+        if mode == victory_core::settings::ray_tracing::Mode::Off
+            && let Some(note) = victory_core::settings::rt_budget::fell_back()
+        {
+            return Some(note);
+        }
         let native_ok = victory_core::settings::ray_tracing::native_enabled(&get);
         let cache = crate::rt_cache::status(mode);
         return Some(ray_tracing_line_for(mode, native_ok, cache));

@@ -227,7 +227,7 @@ pub static D3D12SDKPath: SdkPath = SdkPath(b".\\D3D12\\\0".as_ptr());
 fn main() -> Result<()> {
     // The user's settings file (`VICTORY_SETTINGS_FILE`), into the environment before any
     // thread starts or reads it; nothing without a file.
-    let settings = victory_core::settings::init();
+    let settings = victory_core::settings::init_with(victory_gpu::rt_budget::card_budget_mb);
     // (El1xr) `VICTORY_RESOLUTION` / `VICTORY_UPSCALE_QUALITY`: the output size and upscaler
     // quality as the switches that do them, into the environment too; nothing without them.
     // The file's values (also when the launcher copied them) give way to the plan.
