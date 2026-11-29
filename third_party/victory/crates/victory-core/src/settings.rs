@@ -218,7 +218,11 @@ pub struct Loaded {
 impl Loaded {
     /// The lines to log once logging is up; none when there was no file.
     pub fn lines(&self) -> Vec<String> {
-        let mut out: Vec<String> = self.rt_budget.iter().chain(&self.ray_tracing).chain(&self.frame_gen).cloned().collect();
+        let mut out: Vec<String> = (self.rt_budget.iter())
+            .chain(&self.ray_tracing)
+            .chain(&self.frame_gen)
+            .cloned()
+            .collect();
         let Some(path) = &self.path else {
             return out;
         };
