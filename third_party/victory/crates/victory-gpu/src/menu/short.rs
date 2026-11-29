@@ -295,6 +295,8 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_REAP_IDLE", "Frees idle staging buffers and depth twins on the reaper thread, not the submitting one."),
     ("VICTORY_REFLECT_FALLBACK", "Lights glass and water from the title's probes instead of missed rays."),
     ("VICTORY_REFRESH_GAPS", "One watch asking over the gaps between pending shader writes."),
+    ("VICTORY_RECORD_DUMP", "Logs a bindless material record, the views it names and who points at a found slot."),
+    ("VICTORY_RECORD_DUMP_FRAMES", "Frame or second window limiting when the record dump logs."),
     ("VICTORY_REFRESH_STAMP", "Skips refreshing a range already refreshed whole in the submission."),
     ("VICTORY_REMAP_GPU_SPLIT", "Logs where the GPU-side time of game memory remaps goes."),
     ("VICTORY_REMAP_LOCK_RUNS", "Takes the remap lock per run of pages, not for a whole title call."),
