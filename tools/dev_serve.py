@@ -1,0 +1,599 @@
+"""`dev.py serve` and `dev.py ask`: one game that keeps running and serves several jobs' requests in turn, so a
+question about a spot, a Live switch, a picture or a measured window costs 15-60 s instead of a launch (boot
+25-45 s, plus the fixed window). Design and timings: AnyXboxX-coord/itspeed/TIMING.md.
+
+`dev.py serve` (one agent, holding the `gpu` lock: it is the one game on the card) launches the game as `bench`
+does (same flags: --save, --override, fast boot) with VICTORY_SERVE_DIR (victory-gpu `serve.rs`), a trainer
+script running (so steps can be added) and on-demand snaps on, then takes requests from SERVE_DIR/queue in
+order of arrival until it has been idle --idle-s, the --seconds cap passes, or the game dies.
+
+`dev.py ask` (any job, no lock) queues one request and waits for its answer:
+
+    {"id", "job", "script": "teleport=x,y,z;...", "set": {"VICTORY_X": "1"}, "steady_s": 10, "snap": true,
+     "measure_s": 20, "timeout_s": 300}
+
+served in these phases, each read back from the game log:
+
+1. send: a `.req` with `mark`, each `set` (Live settings only: anything else is refused, it needs a launch)
+   and the trainer `script`; the game answers each line (`serve: request <n> ... ok|failed`).
+2. trainer: every step of the script reported (`trainer script: <step> ok|failed`, `trainer state:`, ...).
+3. steady: steady_s seconds of steady pacing windows in a row (`dev_until` steady).
+4. snap: one PNG at the next present, copied to SERVE_DIR/results/<id>/.
+5. measure: the pacing windows logged over measure_s seconds: fps, p50/p99/max frame ms, frames over 100 ms.
+6. undo: every switch the request set goes back to the launch value (`set NAME=`), so the next request
+   starts from the same switches; the player stays where the request left it.
+
+Before the first request the server waits until the player is in free roam: world + --ready-s seconds, then
+a snap every READY_RETRY_S until one is not letterboxed (a cutscene's black bars) nor black (a fade): no
+native says "cutscene" yet, the picture does. A teleport during a cutscene lands and is undone by it, so a
+teleport request is refused while the server still sees a cutscene after READY_WAIT_S. Later snaps are
+letterboxed by the game's idle camera too (no pad input for about 30 s; the player stays in free roam, a
+teleport still works): a request's snap only notes it. `dev.py serve` starts from `--save house_spawn` (free roam);
+the default checkpoint opens in the prison intro cutscene.
+
+The answer is SERVE_DIR/results/<id>.json. A fatal line (device removed, hang) fails the request being served
+and ends the game; `serve` relaunches it once (--relaunches) unless the driver reset, and requests still queued
+are taken by the relaunched game.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import re
+import shutil
+import statistics
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import dev_early
+import dev_until
+
+try:
+    import numpy as np
+    from PIL import Image
+except ImportError:  # pragma: no cover - the coord venv has both
+    np = None
+
+ALIVE_S = 15.0
+SNAP_WAIT_S = 30.0
+SEND_WAIT_S = 20.0
+TRAINER_WAIT_S = 120.0
+STEADY_WAIT_S = 120.0
+EXIT_WAIT_S = 30.0
+SNAP_EVERY_NEVER = 86400
+BASE_SCRIPT = "where@1"
+SERVE_SAVE = "house_spawn"
+READY_S = 10.0
+READY_RETRY_S = 10.0
+READY_WAIT_S = 300.0
+BAR_SHARE = 0.04
+BAR_BLACK = 8
+BAR_FILLED = 0.98
+
+PACING_FULL_RE = re.compile(
+    r"frame pacing: (\d+) frames in ([0-9.]+) s \(([0-9.]+) fps\), frame time p50 ([0-9.]+) ms "
+    r"p95 ([0-9.]+) ms p99 ([0-9.]+) ms max ([0-9.]+) ms.*?, (\d+) over 100 ms, .*?; ([0-9.]+) draws/frame"
+)
+OUT_RE = re.compile(r"serve: request (\S+) (.*) (ok|failed)(?: \((.*)\))?$")
+SNAP_SAVED_RE = re.compile(r"snap saved path=(.+?\.png)")
+
+
+def teleports(script: str | None) -> bool:
+    """Whether a trainer script moves the player (teleport= or spot=)."""
+    return any(t.strip().lower().startswith(("teleport=", "spot=")) for t in (script or "").split(";"))
+
+
+def picture(path: Path) -> str | None:
+    """"letterbox" (a cutscene's black bars top and bottom), "black" (a fade, a loading screen), "clear", or None
+    when it cannot be read."""
+    if np is None:
+        return None
+    try:
+        with Image.open(path) as im:
+            a = np.asarray(im.convert("L"))
+    except (OSError, ValueError):
+        return None
+    if a.size == 0:
+        return None
+    if a.mean() < 3:
+        return "black"
+    band = max(1, int(a.shape[0] * BAR_SHARE))
+    top, bottom = a[:band], a[-band:]
+    if (top <= BAR_BLACK).mean() >= BAR_FILLED and (bottom <= BAR_BLACK).mean() >= BAR_FILLED:
+        return "letterbox"
+    return "clear"
+
+
+class AskError(ValueError):
+    """A request that cannot be queued as given."""
+
+
+def dirs(root: Path) -> dict[str, Path]:
+    d = {k: root / k for k in ("queue", "inbox", "results", "snaps")}
+    for p in d.values():
+        p.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def write_whole(path: Path, text: str, tries: int = 40) -> None:
+    """`text` into `path` whole (a temporary file renamed over it). Windows refuses the rename while another
+    process has `path` open (an `ask` reading status.json): try again for up to about 2 s."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    for i in range(tries):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if i == tries - 1:
+                raise
+            time.sleep(0.05)
+
+
+def read_json(path: Path, tries: int = 20) -> dict | None:
+    """`path`'s JSON, None when it is not there; a file being renamed over (Windows: access denied) or caught
+    half-written is read again for up to about 1 s."""
+    for i in range(tries):
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return None
+        except (PermissionError, ValueError):
+            if i == tries - 1:
+                return None
+            time.sleep(0.05)
+    return None
+
+
+def make_request(job: str, script: str | None, sets: dict[str, str], steady_s: float, snap: bool,
+                 measure_s: float, timeout_s: float, now: float | None = None) -> dict:
+    """A request as `ask` queues it; AskError for one that asks nothing or a set that is not VICTORY_*."""
+    for k in sets:
+        if not k.startswith("VICTORY_") or not re.fullmatch(r"[A-Z0-9_]+", k):
+            raise AskError(f"--set {k}: not a VICTORY_* name")
+    if script:
+        if any(t.strip().split("@", 1)[0].strip().lower() in ("exit", "quit") for t in script.split(";")):
+            raise AskError("a request may not end the game (exit): the server is shared")
+    if not script and not sets and not snap and measure_s <= 0 and steady_s <= 0:
+        raise AskError("the request asks nothing: give --teleport/--spot/--script, --set, --steady, --snap or --measure")
+    now = time.time() if now is None else now
+    stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime(now)) + f"{int(now * 1000) % 1000:03d}"
+    rid = f"{stamp}-{re.sub(r'[^A-Za-z0-9_-]', '_', job)[:24]}"
+    return {"id": rid, "job": job, "script": script or "", "set": dict(sets), "steady_s": steady_s, "snap": snap,
+            "measure_s": measure_s, "timeout_s": timeout_s, "queued_at": now}
+
+
+def queue_request(root: Path, req: dict) -> Path:
+    d = dirs(root)
+    path = d["queue"] / f"{req['id']}.json"
+    write_whole(path, json.dumps(req, indent=1))
+    return path
+
+
+def server_alive(root: Path, now: float | None = None) -> dict | None:
+    """The server's status when it wrote it in the last ALIVE_S seconds, else None."""
+    status = read_json(root / "status.json")
+    if status is None:
+        return None
+    now = time.time() if now is None else now
+    return status if now - float(status.get("updated", 0)) <= ALIVE_S and status.get("state") != "ended" else None
+
+
+def queued(root: Path) -> list[Path]:
+    return sorted((root / "queue").glob("*.json"))
+
+
+def wait_result(root: Path, rid: str, timeout_s: float, out=print, poll_s: float = 1.0,
+                clock=time.monotonic, sleep=time.sleep) -> dict | None:
+    """The answer to `rid`, or None after timeout_s (the request is taken off the queue if still waiting) or
+    when no server has been alive for ALIVE_S while the request waits."""
+    result = root / "results" / f"{rid}.json"
+    began = clock()
+    said = None
+    while clock() - began < timeout_s:
+        answer = read_json(result)
+        if answer is not None:
+            return answer
+        status = server_alive(root)
+        mine = root / "queue" / f"{rid}.json"
+        if status is None and mine.exists():
+            out(f"DEV ask: no server alive (none wrote {root / 'status.json'} in {ALIVE_S:.0f} s); request withdrawn")
+            mine.unlink(missing_ok=True)
+            return None
+        if mine.exists():
+            ahead = [p for p in queued(root) if p.name < mine.name]
+            line = f"DEV ask: queued, {len(ahead)} ahead; serving {status.get('current') or 'nothing'}"
+        else:
+            line = f"DEV ask: being served ({(status or {}).get('phase', '?')})"
+        if line != said:
+            out(line)
+            said = line
+        sleep(poll_s)
+    (root / "queue" / f"{rid}.json").unlink(missing_ok=True)
+    return None
+
+
+def measure(windows: list[tuple]) -> dict:
+    """Numbers of the pacing windows logged in a measured window."""
+    if not windows:
+        return {"windows": 0}
+    frames = sum(w[0] for w in windows)
+    secs = sum(w[1] for w in windows)
+    return {
+        "windows": len(windows),
+        "secs": round(secs, 1),
+        "frames": frames,
+        "fps": round(frames / secs, 1) if secs else 0.0,
+        "p50_ms": round(statistics.median(w[3] for w in windows), 1),
+        "p99_ms": round(max(w[5] for w in windows), 1),
+        "max_ms": round(max(w[6] for w in windows), 1),
+        "over100": sum(int(w[7]) for w in windows),
+        "draws": round(statistics.median(w[8] for w in windows)),
+    }
+
+
+@dataclass
+class Trainer:
+    """A pushed script's steps reported in order (`trainer script: <step> ok|failed`, `trainer state:`,
+    `trainer where:`)."""
+
+    steps: list[str]
+    lines: list[str] = field(default_factory=list)
+    failed: list[str] = field(default_factory=list)
+
+    @classmethod
+    def of(cls, script: str) -> Trainer:
+        return cls([s.text for s in dev_until.trainer_steps(script)])
+
+    def line(self, line: str) -> None:
+        if not self.steps:
+            return
+        step = self.steps[0]
+        if step == "state":
+            hit = "trainer state:" in line
+        elif step == "where":
+            hit = "trainer where:" in line
+        else:
+            m = re.search(r"trainer script: " + re.escape(step) + r" (ok|failed)\b", line)
+            hit = bool(m)
+            if m and m.group(1) == "failed":
+                self.failed.append(step)
+        if hit:
+            self.lines.append(line[line.find("trainer "):][:300])
+            self.steps.pop(0)
+
+    @property
+    def done(self) -> bool:
+        return not self.steps
+
+
+@dataclass
+class Job:
+    req: dict
+    seq: int
+    started: float
+    phase: str = "send"
+    phase_at: float = 0.0
+    result: dict = field(default_factory=dict)
+    trainer: Trainer | None = None
+    steady: dev_until.Until | None = None
+    snaps: list[str] = field(default_factory=list)
+    windows: list[tuple] = field(default_factory=list)
+    measure_from: float = 0.0
+    marks: dict[str, float] = field(default_factory=dict)
+
+
+class Server:
+    """The `run_timed_victory` monitor of `dev.py serve`: `feed(text, elapsed)` every `poll_s`."""
+
+    poll_s = 0.5
+
+    def __init__(self, root: Path, idle_s: float, snap_dir: Path, facts: dict, out=print, clock=time.time,
+                 ready_s: float = READY_S):
+        self.root = root
+        self.ready_s = ready_s
+        self.ready = False
+        self.cutscene = False
+        self.ready_asked: float | None = None
+        self.ready_snap: str | None = None
+        self.ready_next = 0.0
+        self.ready_checks: list[dict] = []
+        self.d = dirs(root)
+        self.idle_s = idle_s
+        self.snap_dir = snap_dir
+        self.facts = facts
+        self.out = out
+        self.clock = clock
+        self.world_at: float | None = None
+        self.job: Job | None = None
+        self.seq = 0
+        self.idle_since: float | None = None
+        self.served: list[dict] = []
+        self.fatal: str | None = None
+        self.fatal_at: float | None = None
+        self.exiting_at: float | None = None
+        self.ended: dict | None = None
+        self._partial = ""
+        self.elapsed = 0.0
+        for old in self.d["inbox"].glob("*"):
+            old.unlink()
+        self.status("boot")
+
+    def status(self, state: str) -> None:
+        job = self.job
+        with contextlib.suppress(PermissionError):
+            self._status(state, job)
+
+    def _status(self, state: str, job: Job | None) -> None:
+        write_whole(self.root / "status.json", json.dumps({
+            "pid": os.getpid(), "state": state, "updated": self.clock(), "elapsed_s": round(self.elapsed, 1),
+            "world_at": self.world_at, "ready": self.ready, "cutscene": self.cutscene,
+            "current": job.req["id"] if job else None,
+            "phase": job.phase if job else None, "queue": len(queued(self.root)), "served": len(self.served),
+            **self.facts,
+        }, indent=1))
+
+    def summary(self) -> str:
+        e = self.ended or {}
+        return f"serve stop at {e.get('at_s', 0):.0f}s ({e.get('why', '')}); {len(self.served)} served"
+
+    def feed(self, text: str, elapsed: float) -> str | None:
+        self.elapsed = elapsed
+        lines = (self._partial + text).split("\n")
+        self._partial = lines.pop()
+        for raw in lines:
+            self._line(dev_early.ANSI_RE.sub("", raw), elapsed)
+        if self.fatal is not None:
+            if self.job is not None:
+                self._finish(f"the game died while serving: {self.fatal}")
+            if self.fatal_at is None:
+                self.fatal_at = elapsed
+            if elapsed - self.fatal_at >= dev_early.FATAL_GRACE_S:
+                self.ended = {"how": "fatal", "why": self.fatal, "at_s": round(elapsed, 1)}
+                self.status("ended")
+                return "fatal"
+            return None
+        if self.exiting_at is not None:
+            self.status("exiting")
+            if elapsed - self.exiting_at >= EXIT_WAIT_S:
+                self.ended = {"how": "until", "why": f"idle {self.idle_s:.0f} s (exit did not end the game)",
+                              "at_s": round(elapsed, 1)}
+                return "until"
+            return None
+        if self.world_at is None:
+            self.status("boot")
+            return None
+        if not self.ready:
+            self._ready_step(elapsed)
+            if not self.ready:
+                self.status("settling")
+                return None
+        if self.job is None:
+            self._take(elapsed)
+        if self.job is not None:
+            self._step(elapsed)
+            self.status("serving")
+            return None
+        if self.idle_since is None:
+            self.idle_since = elapsed
+        if elapsed - self.idle_since >= self.idle_s:
+            self.out(f"DEV serve: idle {self.idle_s:.0f} s; ending the game")
+            self._send(["exit"])
+            self.exiting_at = elapsed
+            self.ended = {"how": "until", "why": f"idle {self.idle_s:.0f} s", "at_s": round(elapsed, 1)}
+        self.status("idle")
+        return None
+
+    def _line(self, line: str, elapsed: float) -> None:
+        if self.fatal is None:
+            self.fatal = dev_early.fatal_line(line)
+        if self.world_at is None:
+            m = dev_early.PACING_RE.search(line)
+            if m and float(m.group(6)) >= dev_until.dev_stats.WORLD_DRAWS_MIN:
+                self.world_at = elapsed
+                self.out(f"DEV serve: world up at {elapsed:.0f}s; checking for free roam from {elapsed + self.ready_s:.0f}s")
+        m = SNAP_SAVED_RE.search(line)
+        if m and self.ready_asked is not None and not self.ready:
+            self.ready_snap = m.group(1).strip()
+        job = self.job
+        if job is None:
+            return
+        if job.trainer is not None:
+            job.trainer.line(line)
+        if job.steady is not None:
+            job.steady.feed(line + "\n", elapsed)
+        m = SNAP_SAVED_RE.search(line)
+        if m and job.phase == "snap":
+            job.snaps.append(m.group(1).strip())
+        if job.phase == "measure" and elapsed >= job.measure_from:
+            w = PACING_FULL_RE.search(line)
+            if w:
+                job.windows.append(tuple(float(x) for x in w.groups()))
+
+    def _ready_step(self, elapsed: float) -> None:
+        """Free roam yet? A snap every READY_RETRY_S from world + ready_s until one is clear."""
+        if self.ready_asked is None:
+            if elapsed >= max(self.world_at + self.ready_s, self.ready_next):
+                self.seq += 1
+                write_whole(self.d["inbox"] / f"{8000 + self.seq:04d}.req", "snap\n")
+                self.ready_asked, self.ready_snap = elapsed, None
+            return
+        if self.ready_snap is None and elapsed - self.ready_asked < SNAP_WAIT_S:
+            return
+        seen = picture(Path(self.ready_snap)) if self.ready_snap else None
+        self.ready_checks.append({"at_s": round(elapsed, 1), "picture": seen, "snap": self.ready_snap})
+        self.ready_asked = None
+        if seen in ("letterbox", "black"):
+            if elapsed - self.world_at >= READY_WAIT_S:
+                self.ready = self.cutscene = True
+                self.out(f"DEV serve: WARNING still {seen} {elapsed - self.world_at:.0f} s after the world: serving, "
+                         "teleport requests refused (start from a free-roam save: --save house_spawn)")
+                return
+            self.out(f"DEV serve: {seen} picture at {elapsed:.0f}s (a cutscene or a fade); again in {READY_RETRY_S:.0f} s")
+            self.ready_next = elapsed + READY_RETRY_S
+            return
+        self.ready = True
+        why = "no letterbox" if seen == "clear" else "picture not checked"
+        self.out(f"DEV serve: free roam at {elapsed:.0f}s ({why}); taking requests from {self.d['queue']}")
+
+    def _take(self, elapsed: float) -> None:
+        for path in queued(self.root):
+            taken = path.with_suffix(".taken")
+            try:
+                os.replace(path, taken)
+                req = json.loads(taken.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            for old in self.d["inbox"].glob("*.out"):
+                old.unlink(missing_ok=True)
+            self.seq += 1
+            self.idle_since = None
+            self.job = Job(req, self.seq, elapsed, phase_at=elapsed)
+            self.job.result = {"id": req["id"], "job": req.get("job"), "waited_s": round(self.clock() - float(
+                req.get("queued_at", self.clock())), 1)}
+            self.out(f"DEV serve: request {req['id']} taken ({len(queued(self.root))} more queued)")
+            if self.cutscene and teleports(req.get("script")):
+                self._finish("a cutscene still plays (letterboxed snaps since the world): a teleport would be undone")
+                return
+            lines = [f"mark request {req['id']} begin"]
+            lines += [f"set {k}={v}" for k, v in req.get("set", {}).items()]
+            if req.get("script"):
+                lines.append(f"script {req['script']}")
+                self.job.trainer = Trainer.of(req["script"])
+            self._send(lines)
+            return
+
+    def _send(self, lines: list[str]) -> None:
+        seq = self.job.seq if self.job else 9000 + self.seq
+        write_whole(self.d["inbox"] / f"{seq:04d}.req", "\n".join(lines) + "\n")
+
+    def _next(self, job: Job, phase: str, elapsed: float) -> None:
+        job.result.setdefault("phases_s", {})[job.phase] = round(elapsed - job.phase_at, 1)
+        job.phase, job.phase_at = phase, elapsed
+
+    def _step(self, elapsed: float) -> None:
+        job = self.job
+        req = job.req
+
+        def took() -> float:
+            return elapsed - job.phase_at
+
+        if job.phase == "send":
+            out = self.d["inbox"] / f"{job.seq:04d}.out"
+            if out.exists():
+                for line in out.read_text(encoding="utf-8").splitlines():
+                    m = OUT_RE.search(line)
+                    if m:
+                        job.result.setdefault("game", []).append(line)
+                        if m.group(3) == "failed":
+                            job.result.setdefault("refused", []).append(f"{m.group(2)}: {m.group(4)}")
+                if job.result.get("refused"):
+                    self._finish("refused: " + "; ".join(job.result["refused"]))
+                    return
+                self._next(job, "trainer", elapsed)
+            elif took() > SEND_WAIT_S:
+                self._finish(f"the game did not answer the request in {SEND_WAIT_S:.0f} s (VICTORY_SERVE_DIR?)")
+                return
+        if job.phase == "trainer":
+            if job.trainer is None or job.trainer.done:
+                if job.trainer is not None:
+                    job.result["trainer"] = job.trainer.lines
+                    if job.trainer.failed:
+                        job.result["trainer_failed"] = job.trainer.failed
+                job.steady = dev_until.Until([dev_until.Cond("steady", float(req.get("steady_s", 0)))])
+                self._next(job, "steady", elapsed)
+            elif took() > TRAINER_WAIT_S:
+                self._finish(f"trainer steps not reported after {TRAINER_WAIT_S:.0f} s: {job.trainer.steps}")
+                return
+        if job.phase == "steady":
+            if float(req.get("steady_s", 0)) <= 0 or job.steady.steady_at:
+                job.result["steady"] = True
+                self._snap_or_measure(job, elapsed)
+            elif took() > STEADY_WAIT_S:
+                job.result["steady"] = False
+                self._snap_or_measure(job, elapsed)
+        if job.phase == "snap":
+            if job.snaps:
+                dest = self.d["results"] / req["id"]
+                dest.mkdir(parents=True, exist_ok=True)
+                job.result["snaps"] = []
+                for src in map(Path, job.snaps):
+                    if src.exists():
+                        shutil.copy2(src, dest / src.name)
+                        job.result["snaps"].append(str(dest / src.name))
+                        job.result["picture"] = picture(src)
+                if job.result.get("picture") == "letterbox":
+                    job.result.setdefault("notes", []).append(
+                        "letterboxed: the idle camera (no pad input for a while; the player is still in free roam)"
+                        " or a cutscene: look at the PNG")
+                self._measure_or_done(job, elapsed)
+            elif took() > SNAP_WAIT_S:
+                job.result["snaps"] = []
+                job.result.setdefault("notes", []).append(f"no snap written in {SNAP_WAIT_S:.0f} s")
+                self._measure_or_done(job, elapsed)
+        if job.phase == "measure" and elapsed - job.phase_at >= float(req.get("measure_s", 0)):
+            job.result["measure"] = measure(job.windows)
+            self._finish(None)
+
+    def _snap_or_measure(self, job: Job, elapsed: float) -> None:
+        if job.req.get("snap"):
+            self.seq += 1
+            job.seq = self.seq
+            self._send(["snap"])
+            self._next(job, "snap", elapsed)
+        else:
+            self._measure_or_done(job, elapsed)
+
+    def _measure_or_done(self, job: Job, elapsed: float) -> None:
+        if float(job.req.get("measure_s", 0)) > 0:
+            self.seq += 1
+            job.seq = self.seq
+            self._send([f"mark request {job.req['id']} measure {job.req['measure_s']} s"])
+            # A pacing window logged in the first 4.5 s mostly covers frames from before the measure began.
+            job.measure_from = elapsed + 4.5
+            self._next(job, "measure", elapsed)
+        else:
+            self._finish(None)
+
+    def _finish(self, error: str | None) -> None:
+        job = self.job
+        self._next(job, "done", self.elapsed)
+        job.result.update(ok=error is None, error=error, served_s=round(self.elapsed - job.started, 1),
+                          at_s=round(self.elapsed, 1), log=self.facts.get("log"))
+        if job.req.get("set") and self.fatal is None:
+            self.seq += 1
+            job.seq = self.seq
+            self._send([f"set {k}=" for k in job.req["set"]])
+        write_whole(self.d["results"] / f"{job.req['id']}.json", json.dumps(job.result, indent=1))
+        (self.d["queue"] / f"{job.req['id']}.taken").unlink(missing_ok=True)
+        self.out(f"DEV serve: request {job.req['id']} {'ok' if error is None else 'FAILED'} in "
+                 f"{job.result['served_s']:.0f}s {json.dumps(job.result.get('phases_s', {}))}"
+                 + (f" ({error})" if error else ""))
+        self.served.append(job.result)
+        self.job = None
+        self.idle_since = self.elapsed
+
+    def abandon(self, why: str) -> None:
+        """The game ended with a request in hand: answer it with `why`."""
+        if self.job is not None:
+            self._finish(why)
+        self.status("ended")
+
+
+def result_fields(r: dict) -> str:
+    m = r.get("measure") or {}
+    parts = [f"id={r['id']}", f"waited_s={r.get('waited_s', 0):.0f}", f"served_s={r.get('served_s', 0):.0f}"]
+    parts += [f"{k}_s={v:.0f}" for k, v in (r.get("phases_s") or {}).items()]
+    if "steady" in r:
+        parts.append(f"steady={'yes' if r['steady'] else 'no'}")
+    for k in ("fps", "p50_ms", "p99_ms", "max_ms", "over100", "windows"):
+        if k in m:
+            parts.append(f"{k}={m[k]}")
+    if r.get("snaps") is not None:
+        parts.append(f"snaps={len(r['snaps'])}")
+    if r.get("picture"):
+        parts.append(f"picture={r['picture']}")
+    return " ".join(parts)
