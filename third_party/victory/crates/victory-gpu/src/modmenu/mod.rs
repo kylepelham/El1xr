@@ -46,6 +46,7 @@ pub mod god;
 pub mod guard;
 pub mod model;
 pub mod natives;
+pub mod pc_context;
 pub mod ped;
 pub mod places;
 pub mod probe;
@@ -265,6 +266,7 @@ pub fn game_tick() {
     }
     script::tick(&mut native);
     spot::tick(&mut native);
+    pc_context::tick(&mut native);
     ped::tick(&mut native);
     clock::tick(&mut native);
     god::hold(TICKS.load(Relaxed), stats::god_on(), &mut native);
