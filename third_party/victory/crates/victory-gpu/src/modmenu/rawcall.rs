@@ -29,6 +29,8 @@ pub enum Arg {
     /// The Nth vehicle / ped model key the `models` step found (64-bit, one slot).
     Veh(usize),
     PedKey(usize),
+    /// The Nth key of _CREATE_PED's own 32-bit table (`types` reads it).
+    Ped32(usize),
     Int(u64),
     Float(f32),
 }
@@ -57,6 +59,7 @@ pub fn parse(v: &str) -> Result<Spec, String> {
             "last1" => Arg::Last1,
             "ahead" => Arg::Ahead,
             "far" => Arg::Far,
+            _ if t.starts_with("ped32_") && t[6..].parse::<usize>().is_ok() => Arg::Ped32(t[6..].parse().expect("checked")),
             _ if t.starts_with("veh") && t[3..].parse::<usize>().is_ok() => Arg::Veh(t[3..].parse().expect("checked")),
             _ if t.starts_with("pedkey") && t[6..].parse::<usize>().is_ok() => {
                 Arg::PedKey(t[6..].parse().expect("checked"))
@@ -97,6 +100,95 @@ pub const IS_MODEL_A_VEHICLE: u64 = 0xd218_24f5_cab0_9d98;
 pub const IS_MODEL_A_PED: u64 = 0x292e_8225_3c0f_6216;
 pub const MAX_KEYS: usize = 200_000;
 
+/// The built-in type table (`+0x4bec4ef`): 0x88-byte entries a negative type handle
+/// (`0x8000_0000 | index`) names; filled at run time.
+pub const TYPES_RVA: usize = 0xabc_3cb0;
+pub const TYPE: usize = 0x88;
+pub const TYPES_MAX: usize = 314;
+static TYPES: AtomicBool = AtomicBool::new(false);
+
+pub fn queue_types() {
+    *lock(&LINE) = None;
+    TYPES.store(true, Relaxed);
+}
+
+/// A NUL-ended ASCII string at `at`, when it looks like a name.
+fn name_at(read: Read, at: usize) -> Option<String> {
+    let b = read(at, 64)?;
+    let end = b.iter().position(|&c| c == 0)?;
+    let s = &b[..end];
+    (end >= 3 && s.iter().all(|c| c.is_ascii_graphic() || *c == b' ')).then(|| String::from_utf8_lossy(s).into_owned())
+}
+
+/// Logs each filled built-in type entry: its first qwords and any name a pointer in it (or one
+/// level down) leads to.
+fn types(read: Read, base: usize) -> String {
+    let mut filled = 0;
+    for i in 0..TYPES_MAX {
+        let e = base + TYPES_RVA + i * TYPE;
+        let Some(raw) = read(e, TYPE) else { continue };
+        if raw.iter().all(|&b| b == 0) {
+            continue;
+        }
+        filled += 1;
+        let q: Vec<u64> = raw.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().expect("8"))).collect();
+        let mut names = Vec::new();
+        for &p in &q {
+            if let Some(n) = name_at(read, p as usize) {
+                names.push(n);
+            } else if let Some(n) = le(read, p as usize, 8).and_then(|pp| name_at(read, pp as usize)) {
+                names.push(format!("*{n}"));
+            }
+        }
+        let head: Vec<String> = q.iter().take(6).map(|v| format!("{v:x}")).collect();
+        tracing::info!(
+            "mod menu: type {:#010x}: {} names [{}]",
+            0x8000_0000u32 | i as u32,
+            head.join(" "),
+            names.join(", ")
+        );
+    }
+    format!("types: {filled} of {TYPES_MAX} built-in type entries filled; {}", ped_table(read, base))
+}
+
+/// The table _CREATE_PED looks its 32-bit model up in (`+0x1a3430`): a pointer at
+/// [`PED_TABLE_RVA`] to {u32 group count, groups}; 0x1310-byte groups of 16 control bytes (full
+/// when below 0x80) and 16 0x130-byte entries keyed by a u32 at +0.
+pub const PED_TABLE_RVA: usize = 0x9e2_ff18;
+
+pub fn ped_keys(read: Read, base: usize) -> Option<Vec<u32>> {
+    let t = le(read, base + PED_TABLE_RVA, 8)? as usize;
+    let groups = (le(read, t, 4)? as usize).min(4096);
+    let data = le(read, t + 8, 8)? as usize;
+    let mut keys = Vec::new();
+    for g in 0..groups {
+        let at = data + g * 0x1310;
+        let Some(ctrl) = read(at, 16) else { continue };
+        for (i, c) in ctrl.iter().enumerate() {
+            if *c < 0x80
+                && let Some(k) = le(read, at + 0x10 + i * 0x130, 4)
+            {
+                keys.push(k as u32);
+            }
+        }
+    }
+    Some(keys)
+}
+
+fn ped_table(read: Read, base: usize) -> String {
+    match ped_keys(read, base) {
+        None => "ped table not readable".into(),
+        Some(k) => {
+            let lows = lock(&PED_KEYS).iter().filter(|p| k.contains(&(**p as u32))).count();
+            let first: Vec<String> = k.iter().take(12).map(|h| format!("{h:#010x}")).collect();
+            *lock(&PED32) = k.clone();
+            format!("ped table {} keys ({} ...); {lows} 64-bit ped keys match by their low half", k.len(), first.join(" "))
+        }
+    }
+}
+
+static PED32: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
 pub fn queue_models() {
     *lock(&LINE) = None;
     MODELS.store(true, Relaxed);
@@ -123,34 +215,131 @@ pub fn model_keys(read: Read, base: usize) -> Result<Vec<u64>, String> {
     Ok(keys)
 }
 
-/// Sorts the table's keys into vehicles and peds with the title's own checks; a summary line.
-fn classify(call: &mut Native) -> String {
-    let Some(base) = super::image_base() else { return "models: no title image".into() };
-    let keys = match model_keys(&live_read, base) {
-        Ok(k) => k,
-        Err(e) => return format!("models: {e}"),
-    };
+/// Keys sorted per game tick: the whole table at once stalled the game thread 6 s (part 25c).
+pub const SORT_PER_TICK: usize = 2000;
+
+/// The sort in progress: the table's keys and how far it got.
+static SORT: Mutex<Option<(Vec<u64>, usize)>> = Mutex::new(None);
+
+/// The cache of sorted keys (`trainer_models.txt` beside the finds file): a header naming the
+/// build, then `veh <key>` and `ped <key>` lines.
+pub fn cache_file() -> Option<std::path::PathBuf> {
+    super::found::file().map(|f| f.with_file_name("trainer_models.txt"))
+}
+
+pub fn cache_text(build: &str, veh: &[u64], peds: &[u64]) -> String {
+    let mut t = format!("# trainer models {build}\n");
+    for k in veh {
+        t.push_str(&format!("veh {k:016x}\n"));
+    }
+    for k in peds {
+        t.push_str(&format!("ped {k:016x}\n"));
+    }
+    t
+}
+
+/// The cache's keys when it names `build`.
+pub fn parse_cache(text: &str, build: &str) -> Option<(Vec<u64>, Vec<u64>)> {
+    let mut lines = text.lines();
+    if lines.next()? != format!("# trainer models {build}") {
+        return None;
+    }
     let (mut veh, mut peds) = (Vec::new(), Vec::new());
-    for &k in &keys {
-        if call(IS_MODEL_A_VEHICLE, &[k]).is_some_and(|r| r[0] & 0xff == 1) {
-            veh.push(k);
-        } else if call(IS_MODEL_A_PED, &[k]).is_some_and(|r| r[0] & 0xff == 1) {
-            peds.push(k);
+    for l in lines {
+        let (kind, k) = l.split_once(' ')?;
+        let k = u64::from_str_radix(k.trim(), 16).ok()?;
+        match kind {
+            "veh" => veh.push(k),
+            "ped" => peds.push(k),
+            _ => return None,
         }
     }
+    Some((veh, peds))
+}
+
+fn build_name() -> String {
+    super::image_base()
+        .and_then(|b| {
+            // SAFETY: the mapped title image's PE header, readable for the life of the process.
+            let head = unsafe { std::slice::from_raw_parts(b as *const u8, 0x400) };
+            super::pins::identity(head)
+        })
+        .map_or_else(|| "unknown".into(), |(t, s)| format!("{t:08x}-{s:x}"))
+}
+
+/// Loads the cached keys for this build; whether it had them.
+pub fn load_cache() -> bool {
+    let Some(text) = cache_file().and_then(|f| std::fs::read_to_string(f).ok()) else { return false };
+    match parse_cache(&text, &build_name()) {
+        Some((veh, peds)) if !veh.is_empty() => {
+            *lock(&VEH_KEYS) = veh;
+            *lock(&PED_KEYS) = peds;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// The vehicle and ped keys (cached or sorted this run).
+pub fn vehicle_keys() -> Vec<u64> {
+    lock(&VEH_KEYS).clone()
+}
+
+pub fn ped_model_keys() -> Vec<u64> {
+    lock(&PED_KEYS).clone()
+}
+
+/// One tick of the sort: starts it, sorts [`SORT_PER_TICK`] keys, and at the end keeps and caches
+/// the result; the summary line once done.
+fn classify(call: &mut Native) -> Option<String> {
+    let mut sort = lock(&SORT);
+    if sort.is_none() {
+        if load_cache() {
+            return Some(format!(
+                "models: {} vehicles and {} peds from the cache",
+                lock(&VEH_KEYS).len(),
+                lock(&PED_KEYS).len()
+            ));
+        }
+        let Some(base) = super::image_base() else { return Some("models: no title image".into()) };
+        match model_keys(&live_read, base) {
+            Ok(k) => {
+                lock(&VEH_KEYS).clear();
+                lock(&PED_KEYS).clear();
+                *sort = Some((k, 0));
+            }
+            Err(e) => return Some(format!("models: {e}")),
+        }
+    }
+    let (keys, at) = sort.as_mut().expect("set above");
+    let end = (*at + SORT_PER_TICK).min(keys.len());
+    for &k in &keys[*at..end] {
+        if call(IS_MODEL_A_VEHICLE, &[k]).is_some_and(|r| r[0] & 0xff == 1) {
+            lock(&VEH_KEYS).push(k);
+        } else if call(IS_MODEL_A_PED, &[k]).is_some_and(|r| r[0] & 0xff == 1) {
+            lock(&PED_KEYS).push(k);
+        }
+    }
+    *at = end;
+    if end < keys.len() {
+        return None;
+    }
+    let total = keys.len();
+    *sort = None;
+    let (veh, peds) = (lock(&VEH_KEYS).clone(), lock(&PED_KEYS).clone());
+    let saved = cache_file()
+        .map(|f| std::fs::write(&f, cache_text(&build_name(), &veh, &peds)).map(|()| f))
+        .map_or_else(|| "no cache file".into(), |r| r.map_or_else(|e| format!("not cached: {e}"), |f| format!("cached in {}", f.display())));
     let show = |v: &[u64]| v.iter().take(12).map(|k| format!("{k:#018x}")).collect::<Vec<_>>().join(" ");
-    let line = format!(
-        "models: {} keys, {} vehicles ({} ...), {} peds ({} ...)",
-        keys.len(),
+    Some(format!(
+        "models: {total} keys, {} vehicles ({} ...), {} peds ({} ...); {saved}",
         veh.len(),
         show(&veh),
         peds.len(),
         show(&peds)
-    );
-    *lock(&VEH_KEYS) = veh;
-    *lock(&PED_KEYS) = peds;
-    line
+    ))
 }
+
 /// The native a call in progress lends a script thread to (0: none).
 static LENDING: AtomicU64 = AtomicU64::new(0);
 
@@ -200,6 +389,7 @@ pub fn slots(
             Arg::Far => out.extend(pack(far?)),
             Arg::Veh(n) => out.push(*lock(&VEH_KEYS).get(*n)?),
             Arg::PedKey(n) => out.push(*lock(&PED_KEYS).get(*n)?),
+            Arg::Ped32(n) => out.push(u64::from(*lock(&PED32).get(*n)?)),
             Arg::Int(n) => out.push(*n),
             Arg::Float(f) => out.push(u64::from(f.to_bits())),
         }
@@ -216,8 +406,15 @@ pub fn tick(call: &mut Native) {
         };
         *lock(&LINE) = Some(line);
     }
-    if MODELS.swap(false, Relaxed) {
-        let line = classify(call);
+    if TYPES.swap(false, Relaxed) {
+        let line = super::image_base().map_or_else(|| "types: no title image".into(), |b| types(&live_read, b));
+        tracing::info!("mod menu: {line}");
+        *lock(&LINE) = Some(line);
+    }
+    if MODELS.load(Relaxed)
+        && let Some(line) = classify(call)
+    {
+        MODELS.store(false, Relaxed);
         tracing::info!("mod menu: {line}");
         *lock(&LINE) = Some(line);
     }
@@ -334,6 +531,14 @@ fn hex(b: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_model_cache_round_trips_for_its_build_only() {
+        let t = cache_text("6af783d4-b06d000", &[1, 0x3d45_e1e6_9ec0_9232], &[7]);
+        assert_eq!(parse_cache(&t, "6af783d4-b06d000"), Some((vec![1, 0x3d45_e1e6_9ec0_9232], vec![7])));
+        assert_eq!(parse_cache(&t, "other"), None);
+        assert_eq!(parse_cache("# trainer models x\nboat 1\n", "x"), None);
+    }
 
     #[test]
     fn specs_parse_into_slots() {
