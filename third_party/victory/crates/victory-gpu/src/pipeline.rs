@@ -2006,6 +2006,8 @@ mod library;
 #[cfg(windows)]
 mod library_beside;
 #[cfg(windows)]
+mod library_cap;
+#[cfg(windows)]
 pub(crate) mod samplers;
 #[cfg(windows)]
 pub(crate) mod make;

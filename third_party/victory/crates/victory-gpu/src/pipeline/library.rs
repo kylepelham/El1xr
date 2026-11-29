@@ -559,6 +559,9 @@ fn library() -> Option<&'static Library> {
             {
                 unlisted(d);
             }
+            if let (Some(d), Some(cap)) = (DIR.get(), super::library_cap::cap()) {
+                super::library_cap::at_open(d, &[LIBRARY_FILE, NEXT_FILE], cap);
+            }
             let blob = DIR.get().map_or(Blob::None, |d| Blob::of(d));
             let library = open(&device, blob);
             if library.is_none() {
@@ -798,6 +801,9 @@ pub(crate) fn pipeline(
 }
 
 fn store(library: &Library, name: &HSTRING, pso: &ID3D12PipelineState) {
+    if super::library_cap::past() {
+        return;
+    }
     let _call = call("store", &name.to_string());
     // SAFETY: a live pipeline; a name already stored (a description that
     // differs) is refused, which leaves the library as it was.
@@ -878,7 +884,11 @@ pub(crate) fn save(now: bool) {
         if !used_changed && !due {
             return;
         }
+        // SAFETY: a plain query.
+        let size_now = || unsafe { library.library.GetSerializedSize() } as u64;
         if !due {
+            0
+        } else if super::library_cap::at_save_now(dir, size_now) {
             0
         } else {
             // SAFETY: a plain query.
@@ -946,10 +956,26 @@ fn serialise(library: &ID3D12PipelineLibrary1, tmp: &std::path::Path, size: usiz
         // SAFETY: a buffer of the size the library asks for.
         return unsafe { library.Serialize(file.bytes_mut()) }.map_err(failed);
     }
-    let mut bytes = vec![0u8; size];
+    if mapped() {
+        let why = std::io::Error::last_os_error();
+        tracing::warn!(bytes = size, error = %why, "the new host pipeline library's file could not be made and mapped: written through a buffer");
+    }
+    let mut bytes = zeroed(size)?;
     // SAFETY: a buffer of the size the library asks for.
     unsafe { library.Serialize(&mut bytes) }.map_err(failed)?;
     std::fs::write(tmp, &bytes)
+}
+
+/// (lowmem #463) `size` zeroed bytes, or an error when the heap has no
+/// block that large: a save is then skipped, where `vec![0; size]` ended the
+/// process (`memory allocation of 711260526 bytes failed` on a 31 GB PC).
+fn zeroed(size: usize) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(size).map_err(|e| {
+        std::io::Error::new(std::io::ErrorKind::OutOfMemory, format!("no buffer of {size} bytes for the library: {e}"))
+    })?;
+    bytes.resize(size, 0);
+    Ok(bytes)
 }
 
 /// Renames the written library `tmp` over the library's file in `dir`. This
@@ -1037,6 +1063,13 @@ mod tests {
             writes + u32::from(library_due(true, added, 0))
         };
         assert_eq!((writes(false), writes(true)), (43, 4));
+    }
+
+    #[test]
+    fn a_library_buffer_the_heap_cannot_give_is_an_error() {
+        let refused = zeroed(isize::MAX as usize).unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::OutOfMemory);
+        assert_eq!(zeroed(3).unwrap(), [0, 0, 0]);
     }
 
     #[test]

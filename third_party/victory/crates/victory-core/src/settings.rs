@@ -16,6 +16,7 @@
 //! read through a [`Live`] cell, which re-reads its value after [`set`].
 
 mod expert;
+pub mod frame_gen;
 pub mod hot;
 pub mod ray_tracing;
 pub mod rt_budget;
@@ -211,12 +212,14 @@ pub struct Loaded {
     pub ray_tracing: Option<String>,
     /// What `VICTORY_RT_BUDGET_GUARD` decided ([`rt_budget`]).
     pub rt_budget: Option<String>,
+    /// What `VICTORY_FRAME_GEN=dlss` added ([`frame_gen`]).
+    pub frame_gen: Option<String>,
 }
 
 impl Loaded {
     /// The lines to log once logging is up; none when there was no file.
     pub fn lines(&self) -> Vec<String> {
-        let mut out: Vec<String> = self.rt_budget.iter().chain(&self.ray_tracing).cloned().collect();
+        let mut out: Vec<String> = self.rt_budget.iter().chain(&self.ray_tracing).chain(&self.frame_gen).cloned().collect();
         let Some(path) = &self.path else {
             return out;
         };
@@ -275,6 +278,17 @@ pub fn init_with(card_budget_mb: impl FnOnce() -> Option<u64>) -> Loaded {
     }
     loaded.ray_tracing = ray_tracing::line_with_native(value.as_deref(), native_allowed, &added);
     loaded.rt_budget = verdict.map(rt_budget::line);
+    let exe = std::env::current_exe().ok();
+    let frame_gen = frame_gen::expansion(
+        std::env::var(frame_gen::NAME).ok().as_deref(),
+        exe.as_deref().and_then(std::path::Path::parent),
+        |name| std::env::var_os(name).is_some(),
+    );
+    for (name, v) in &frame_gen {
+        // SAFETY: as above.
+        unsafe { std::env::set_var(name, v) };
+    }
+    loaded.frame_gen = frame_gen::line(&frame_gen);
     loaded
 }
 
@@ -308,6 +322,7 @@ fn read_file() -> Loaded {
         problems,
         ray_tracing: None,
         rt_budget: None,
+        frame_gen: None,
     };
     let mut s = store();
     s.start = file.clone();

@@ -123,6 +123,12 @@
   22 real in batch 5. The menu's Frame generation = dlss does the same at the next launch. Either way the launcher
   adds what it needs when unset: VICTORY_CAMERA_CAPTURE=1, VICTORY_DLSSG_EVERY_FRAME=1 and VICTORY_STREAMLINE_DIR.
 
+.PARAMETER FrameGenMult
+  Optional. Frame generation multiplier, 2 to 6 or auto (VICTORY_FRAME_GEN_MULT); implies -FrameGen. Never above what
+  the card can do: an RTX 40 shows 2x whatever is asked, an RTX 50 up to 6x; auto is Dynamic Multi Frame Generation to
+  the display refresh where the card and driver have it. Live: the menu's Frame generation multiplier changes it in game.
+  Set before -Override, so -Override @{ VICTORY_FRAME_GEN_MULT = '2' } still wins.
+
 .PARAMETER StreamlineDir
   Optional. Folder with the Streamline DLLs (sl.interposer.dll); default: a vendor\streamline\bin\x64 folder next to
   this copy of El1xr or one of its parent folders.
@@ -159,6 +165,7 @@ param(
     [switch]$SkipIntro,
     [ValidateSet('windowed', 'borderless')][string]$WindowMode,
     [switch]$FrameGen,
+    [ValidateSet('2', '3', '4', '5', '6', 'auto')][string]$FrameGenMult,
     [string]$StreamlineDir,
     [string]$DataDir,
     [string[]]$TitleArgs = @(),
@@ -479,6 +486,10 @@ if ($settingsFile -and $settingsFile -ne 'none' -and (Test-Path -LiteralPath $se
 }
 if ($Mute) {
     $env:VICTORY_MUTE = '1'
+}
+if ($FrameGenMult) {
+    $FrameGen = $true
+    $env:VICTORY_FRAME_GEN_MULT = $FrameGenMult
 }
 if ($FrameGen) {
     $env:VICTORY_FRAME_GEN = 'dlss'

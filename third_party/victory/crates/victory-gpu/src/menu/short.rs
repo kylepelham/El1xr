@@ -211,6 +211,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_LDS_SUBWORD_CAS", "Uses atomic CAS loops for byte/16-bit LDS writes instead of two-step and/or."),
     ("VICTORY_LDS_UNIFORM_STRICT", "Stricter check before treating a shared-memory read as wave-uniform."),
     ("VICTORY_LIBRARY_BESIDE", "Opens the pipeline library early; boot draws do not wait for it."),
+    ("VICTORY_LIBRARY_CAP_MB", "Keeps the pipeline library file to this many MB; past it the next start begins anew."),
     ("VICTORY_LIBRARY_SAVE_BATCH", "Batches full pipeline library disk writes to 64 pipelines or 10 min."),
     ("VICTORY_LIMIT_EXITS", "Plain-jump compute loops test their limit at their exits."),
     ("VICTORY_LIST_VIEWS_KEEP_REF", "List-made views take no extra reference when the slot holds it."),
