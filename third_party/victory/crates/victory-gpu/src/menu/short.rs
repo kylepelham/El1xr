@@ -193,6 +193,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_LIMIT_EXITS", "Plain-jump compute loops test their limit at their exits."),
     ("VICTORY_LIVE_RESOLUTION", "Resolution, upscaler and quality change in game, without a restart."),
     ("VICTORY_LOG", "Log filter, such as info or debug."),
+    ("VICTORY_LOOKUP_SPAN", "Finds big parent buffers past 64 buffers placed inside them."),
     ("VICTORY_LOOPS_WAVE", "Translates wave64 compute loops so each host wave branches together."),
     ("VICTORY_LOOP_CAP_WATCH", "Logs which translated programs stop loops at the iteration limit."),
     ("VICTORY_LOOP_KEEP", "Loops cut at the iteration limit keep their result, not discarding."),

@@ -54,6 +54,9 @@ pub(crate) mod wide_wake;
 pub(crate) mod warm;
 #[path = "shadow_run_lean.rs"]
 pub(crate) mod run_lean;
+/// (faultcut, #435) `VICTORY_LOOKUP_SPAN=1`: big parent buffers found past 64 buffers inside them.
+#[path = "shadow_lookup_span.rs"]
+mod lookup_span;
 pub use lazy::LazyAccessHold;
 pub(crate) use lazy::{
     LAZY_ARMED_COUNT, LAZY_EAGER, LAZY_RESYNC, LazyRemapGuard, has_lazy_mapped_view_pages,
@@ -7603,6 +7606,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
     let mut map = buffers();
+    lookup_span::registered(resource, start, len);
     map.insert(
         (start, resource),
         Entry {
@@ -7618,6 +7622,7 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
 pub(crate) fn unregister(resource: usize, start: u64) {
     let removed = {
         let mut map = buffers();
+        lookup_span::unregistered(resource, start);
         let removed = map.remove(&(start, resource)).and_then(|e| e.shadow);
         bump_view_epoch();
         removed
@@ -7635,12 +7640,9 @@ pub(crate) fn unregister(resource: usize, start: u64) {
 /// its copy (diagnostics: which buffer a dropped program's root view names).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
-    buffers()
-        .range(..=(address, usize::MAX))
-        .rev()
-        .take(64)
-        .find(|(_, e)| e.end > address)
-        .map(|(k, e)| (k.0, e.end - k.0))
+    let map = buffers();
+    let key = lookup_span::holding(&map, address, address.saturating_add(1))?;
+    map.get(&key).map(|e| (key.0, e.end - key.0))
 }
 
 /// Title memory `[at, at + len)` is about to show something else or be
@@ -7672,6 +7674,15 @@ pub(crate) fn in_place_take(at: u64, len: u64) -> Vec<Arc<Shadow>> {
         let before = gone.len();
         for (_, entry) in map.range_mut(..(end, 0)).rev().take(256) {
             if entry.end > at && entry.shadow.as_ref().is_some_and(|s| s.place.is_some()) {
+                gone.extend(entry.shadow.take());
+            }
+        }
+        // `VICTORY_LOOKUP_SPAN=1`: big buffers found further back than these 256.
+        for key in lookup_span::overlapping(at, end) {
+            if let Some(entry) = map.get_mut(&key)
+                && entry.end > at
+                && entry.shadow.as_ref().is_some_and(|s| s.place.is_some())
+            {
                 gone.extend(entry.shadow.take());
             }
         }
@@ -7725,12 +7736,7 @@ pub(crate) fn find_existing(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
     {
         let map = BUFFERS.read();
-        if let Some((_, entry)) = map
-            .range(..=(address, usize::MAX))
-            .rev()
-            .take(64)
-            .find(|(_, e)| e.end >= end)
-        {
+        if let Some(entry) = lookup_span::holding(&map, address, end).and_then(|k| map.get(&k)) {
             return entry.shadow.clone();
         }
     }
@@ -7776,13 +7782,8 @@ fn lookup_tables(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // (Neptune) The buffer's copy is there already, the usual case: found beside the
         // other readers.
         let map = BUFFERS.read();
-        match map
-            .range(..=(address, usize::MAX))
-            .rev()
-            .take(64)
-            .find(|(_, e)| e.end >= end)
-        {
-            Some((_, entry)) => {
+        match lookup_span::holding(&map, address, end).and_then(|k| map.get(&k)) {
+            Some(entry) => {
                 if let Some(shadow) = &entry.shadow {
                     return Some(shadow.clone());
                 }
@@ -7794,12 +7795,7 @@ fn lookup_tables(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         }
     }
     let mut map = buffers();
-    let key = map
-        .range(..=(address, usize::MAX))
-        .rev()
-        .take(64)
-        .find(|(_, e)| e.end >= end)
-        .map(|(k, _)| *k);
+    let key = lookup_span::holding(&map, address, end);
     let Some(key) = key else {
         drop(map);
         return loose(address, end, len <= 1, any);
