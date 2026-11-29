@@ -305,8 +305,7 @@ fn sweep() {
     crate::flicker_catch::periodic::ran(crate::flicker_catch::periodic::Task::Sweep);
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
-    crate::texture::let_go_idle();
-    crate::resource::let_go_idle();
+    crate::reap_idle::timed(crate::texture::let_go_idle, crate::resource::let_go_idle);
 }
 
 /// Drops `object` once every submission running now has finished: at once
@@ -743,6 +742,7 @@ fn card_clock_line(frames: f64, ms: f64) {
     readcopy::frame_line(frames);
     keep_ahead::line(frames);
     sweep_aside::line(frames);
+    crate::reap_idle::line(frames);
     let [idle, behind, stood] =
         [0, 1, 2].map(|i| CARD_CLOCK_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
     tracing::info!(
@@ -5770,138 +5770,7 @@ impl HostList {
         &self,
         uploads: &[(crate::texture::PreludeUpload, bool)],
     ) -> Option<ID3D12CommandList> {
-        const COPY_DEST: u32 = 0x400;
-        const COPY_SOURCE: u32 = 0x800;
-        let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
-        let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
-        // The copies (depth texture, twin, whether into the twin); the
-        // sides are then as this list leaves them.
-        let mut syncs = Vec::new();
-        let twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
-        for u in twins.values() {
-            let real = u.twin.behind.load(Ordering::Relaxed);
-            let mut behind = [real & 1 != 0, real & 2 != 0];
-            for side in [0, 1] {
-                if u.needs[side] && behind[side] {
-                    syncs.push((u.depth.clone(), u.twin.clone(), side == 1));
-                    behind = [false; 2];
-                }
-            }
-            let left = [0, 1].map(|side| u.behind[side].unwrap_or(behind[side]));
-            let left = u32::from(left[0]) | (u32::from(left[1]) << 1);
-            u.twin.behind.store(left, Ordering::Relaxed);
-        }
-        drop(twins);
-        // A copy runs with its textures in the copy states: each moves
-        // there from its real state, and from there to the state the list
-        // starts with (back to its real state if the list does not use it).
-        let mut to_copy = Vec::new();
-        let mut barriers = Vec::new();
-        let mut copying = std::collections::HashMap::new();
-        for (depth, twin, colour) in &syncs {
-            let (from, to) = if *colour {
-                (depth, &twin.colour)
-            } else {
-                (&twin.colour, depth)
-            };
-            for (texture, state) in [(from, COPY_SOURCE), (to, COPY_DEST)] {
-                let key = std::sync::Arc::as_ptr(texture) as usize;
-                let real = texture.state.load(Ordering::Relaxed);
-                copying.insert(key, state);
-                if real != state {
-                    to_copy.push(transition(
-                        &texture.texture,
-                        host_state(real),
-                        host_state(state),
-                    ));
-                    if !states.contains_key(&key) {
-                        barriers.push(transition(
-                            &texture.texture,
-                            host_state(state),
-                            host_state(real),
-                        ));
-                    }
-                }
-            }
-        }
-        for (upload, _) in uploads {
-            let copy = &upload.copy;
-            let key = std::sync::Arc::as_ptr(copy) as usize;
-            let real = copying
-                .get(&key)
-                .copied()
-                .unwrap_or_else(|| copy.state.load(Ordering::Relaxed));
-            if real != COPY_DEST {
-                to_copy.push(transition(
-                    &copy.texture,
-                    host_state(real),
-                    host_state(COPY_DEST),
-                ));
-                copying.insert(key, COPY_DEST);
-                if !states.contains_key(&key) {
-                    barriers.push(transition(
-                        &copy.texture,
-                        host_state(COPY_DEST),
-                        host_state(real),
-                    ));
-                }
-            } else {
-                copying.insert(key, COPY_DEST);
-            }
-        }
-        barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
-            let real = copy.state.swap(*last, Ordering::Relaxed);
-            let real = copying.get(key).copied().unwrap_or(real);
-            (real != *first)
-                .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
-        }));
-        // (Neptune) The records the list's draws read clamped
-        // (`HostList::clamp_ahead`).
-        let ahead: Vec<crate::indirect::Ahead> = self.deferred().ahead.clone();
-        let budget = (!ahead.is_empty()).then(|| self.budget()).flatten();
-        if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() && ahead.is_empty() {
-            return None;
-        }
-        let Some((allocator, list)) = self
-            .prelude
-            .get_or_init(|| run_split::made(|| host().and_then(|h| h.make_prelude())))
-            .as_ref()
-        else {
-            fail(format_args!("no host list for a state prelude"));
-        };
-        // SAFETY: the prelude is not executing (every submission is waited
-        // for); the textures are live.
-        let recorded = unsafe {
-            run_wait::open(self, allocator, list).and_then(|()| {
-                crate::gpucost::begin(list, crate::gpucost::PRELUDE_TWINS);
-                if !to_copy.is_empty() {
-                    list.ResourceBarrier(&to_copy);
-                }
-                for (depth, twin, colour) in &syncs {
-                    record_twin_copy(list, &depth.texture, twin, *colour);
-                }
-                crate::gpucost::at(list, crate::gpucost::PRELUDE_UPLOADS);
-                run_wait::uploads(uploads.len(), || {
-                    for (upload, _) in uploads {
-                        upload.record(self, list);
-                    }
-                });
-                if !barriers.is_empty() {
-                    list.ResourceBarrier(&barriers);
-                }
-                if let Some(budget) = budget {
-                    crate::gpucost::at(list, crate::gpucost::PRELUDE_AHEAD);
-                    let mut chunks = self.ahead_chunks.lock().unwrap_or_else(|e| e.into_inner());
-                    run_wait::ahead(|| crate::indirect::record_ahead(list, budget, &mut chunks, &ahead));
-                }
-                crate::gpucost::end(list);
-                run_wait::close(list)
-            })
-        };
-        if let Err(e) = recorded {
-            fail(format_args!("a host state prelude did not record ({e})"));
-        }
-        list.cast().ok()
+        prelude_send::prelude(self, uploads)
     }
 
     /// Notes what the command about to be recorded does, as a marker
@@ -6307,7 +6176,7 @@ impl HostList {
     ///
     /// shortcut: one buffer per copy; pool them once uploads are frequent.
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        let (buffer, data) = host.upload_buffer(size)?;
+        let (buffer, data) = crate::resalloc::within("list upload", || host.upload_buffer(size))?;
         name(&buffer, || format!("list upload {size:#x}"));
         self.deferred().hold_upload(buffer.clone(), size);
         Some((buffer, data))
@@ -8061,14 +7930,14 @@ impl Host {
         let mut buffer: Option<ID3D12Resource> = None;
         // SAFETY: plain creation of a read-back buffer.
         let made = unsafe {
-            self.device.CreateCommittedResource(
+            crate::resalloc::timed(crate::resalloc::Site::ReadBack, || self.device.CreateCommittedResource(
                 &heap,
                 D3D12_HEAP_FLAG_NONE,
                 &desc,
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 None,
                 &mut buffer,
-            )
+            ))
         };
         match made {
             Ok(()) => buffer,
@@ -8107,7 +7976,7 @@ impl Host {
         let mut data = std::ptr::null_mut();
         // SAFETY: plain creation and mapping of an upload buffer.
         let made = unsafe {
-            self.device
+            crate::resalloc::timed(crate::resalloc::Site::Upload, || self.device
                 .CreateCommittedResource(
                     &heap,
                     D3D12_HEAP_FLAG_NONE,
@@ -8115,7 +7984,7 @@ impl Host {
                     D3D12_RESOURCE_STATE_GENERIC_READ,
                     None,
                     &mut buffer,
-                )
+                ))
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                     b.Map(0, None, Some(&mut data))
@@ -8495,6 +8364,7 @@ impl Meter {
             crate::port_order::line(frames);
             run_split::line(frames);
             run_wait::line(frames);
+            prelude_send::line(frames);
             let copies = CARD_COPIES.swap(0, Ordering::Relaxed) as f64 / frames;
             tracing::info!(
                 "title buffer copies run on the card per frame: {copies:.1} (they read memory shaders write; VICTORY_CARD_COPIES=0: on the CPU, after every flight has landed)"
@@ -9395,7 +9265,7 @@ impl Host {
         let mut data = std::ptr::null_mut();
         // SAFETY: plain creation and mapping of a CPU-visible buffer.
         let made = unsafe {
-            self.device
+            crate::resalloc::timed(crate::resalloc::Site::Shared, || self.device
                 .CreateCommittedResource(
                     &heap,
                     D3D12_HEAP_FLAG_NONE,
@@ -9403,7 +9273,7 @@ impl Host {
                     D3D12_RESOURCE_STATE_COMMON,
                     None,
                     &mut buffer,
-                )
+                ))
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                     b.Map(0, None, Some(&mut data))
@@ -9468,7 +9338,7 @@ impl Host {
         let mut data = std::ptr::null_mut();
         // SAFETY: plain creation and mapping of a buffer.
         let made = unsafe {
-            self.device
+            crate::resalloc::timed(crate::resalloc::Site::GpuUpload, || self.device
                 .CreateCommittedResource(
                     &heap,
                     D3D12_HEAP_FLAG_NONE,
@@ -9476,7 +9346,7 @@ impl Host {
                     D3D12_RESOURCE_STATE_COMMON,
                     None,
                     &mut buffer,
-                )
+                ))
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                     // An empty read range: the CPU reads none of it.
@@ -9520,14 +9390,14 @@ impl Host {
         let mut buffer: Option<ID3D12Resource> = None;
         // SAFETY: plain creation of a device-local buffer.
         let made = unsafe {
-            self.device.CreateCommittedResource(
+            crate::resalloc::timed(crate::resalloc::Site::Card, || self.device.CreateCommittedResource(
                 &heap,
                 D3D12_HEAP_FLAG_NONE,
                 &desc,
                 D3D12_RESOURCE_STATE_COMMON,
                 None,
                 &mut buffer,
-            )
+            ))
         };
         match made {
             Ok(()) => buffer,
@@ -9733,6 +9603,8 @@ mod run_split;
 mod scoped_flush;
 #[path = "host_keep_ahead.rs"]
 mod keep_ahead;
+#[path = "host_prelude_send.rs"]
+mod prelude_send;
 #[path = "host_run_wait.rs"]
 mod run_wait;
 #[path = "host_ask.rs"]
