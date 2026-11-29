@@ -7642,7 +7642,7 @@ pub(crate) fn in_place_take(at: u64, len: u64) -> Vec<Arc<Shadow>> {
     {
         let mut map = loose_write();
         let keys: Vec<(u64, u64)> = map
-            .range((at.saturating_sub(WINDOW), 0)..(end, 0))
+            .range((at.saturating_sub(WINDOW + reach()), 0)..(end, 0))
             .filter(|(key, shadow)| shadow.place.is_some() && key.0 + key.1 > at)
             .map(|(key, _)| *key)
             .collect();
@@ -7999,6 +7999,66 @@ fn grid(kb: Option<u64>) -> u64 {
 /// The window grid unless said otherwise ([`window`]).
 const GRID: u64 = 1 << 20;
 
+/// (El1xr) `VICTORY_WINDOW_REACH_KB=<n>` (0, off, by default): what an ask
+/// without a length can read past the end of its 4 MiB cell, in bytes (a
+/// multiple of 64 KiB, 4096 at the most; anything else is 0, as before).
+/// A root view has no length: the console reads from its address as far as
+/// the program goes. The title binds each mesh's vertex block that way, and
+/// the block's streams lie megabytes apart (positions, then normals, texture
+/// coordinates, part numbers). A window that ends with the cell cuts off
+/// every block that begins near the cell's end: what lies past it reads
+/// zeros, so a vehicle's body comes out with panels missing or stretched to
+/// its origin, matte paint, decals drawn in part. (trustno1-coder/VIctory-NVIDIA
+/// #1197, one captured frame: a van's block of 1.1 MB began 128 KiB below
+/// the line.) 2048 is their default: +0.3 GB on the card, +1.3 GB shared.
+/// shortcut: a block longer than this that begins nearer than its length to
+/// the line is still cut off; the longest stream offset seen is 2.4 MB.
+fn reach() -> u64 {
+    static REACH: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *REACH.get_or_init(|| {
+        let kb = std::env::var("VICTORY_WINDOW_REACH_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        let reach = reach_of(kb);
+        if reach > 0 {
+            tracing::info!(
+                "windows of asks without a length reach {} KiB past their 4 MiB cell (VICTORY_WINDOW_REACH_KB)",
+                reach >> 10
+            );
+        }
+        reach
+    })
+}
+
+/// The reach in bytes for a setting in KiB: a multiple of 64 KiB up to
+/// 4 MiB, 0 for anything else.
+fn reach_of(kb: Option<u64>) -> u64 {
+    match kb {
+        Some(kb) if kb % 64 == 0 && kb <= 4096 => kb << 10,
+        _ => 0,
+    }
+}
+
+/// The window (start, bytes) of an ask without a length at `address`: its
+/// 4 MiB cell and `reach` bytes of the next ([`reach`]).
+fn unsized_window(address: u64, reach: u64) -> (u64, u64) {
+    (address & !(WINDOW - 1), WINDOW + reach)
+}
+
+/// The window an ask names. An ask without a length names its cell's long
+/// window ([`unsized_window`]); so does an ask with a length whose window on
+/// `grid` is that very cell, so that a cell's memory is held once whoever
+/// asks. Other asks with a length name the window they did. With a reach of
+/// 0, the windows there always were.
+fn named_window(address: u64, end: u64, unsized_ask: bool, grid: u64, reach: u64) -> (u64, u64) {
+    let long = unsized_window(address, reach);
+    if unsized_ask {
+        return long;
+    }
+    let sized = window_of(address, end, grid);
+    if sized == (long.0, WINDOW) { long } else { sized }
+}
+
 /// The window (start, bytes) of title memory for an ask of `[address,
 /// end)` on a grid of `grid` bytes.
 fn window_of(address: u64, end: u64, grid: u64) -> (u64, u64) {
@@ -8041,11 +8101,12 @@ fn tails() -> bool {
 const TAIL_STEP: u64 = 256 << 10;
 
 /// The window (start, bytes) a tail ask at `address` makes: from the ask's
-/// step ([`TAIL_STEP`]) to the end of its 4 MiB cell.
-fn tail_of(address: u64, end: u64) -> (u64, u64) {
+/// step ([`TAIL_STEP`]) to the end of its 4 MiB cell and `reach` bytes on
+/// ([`reach`]).
+fn tail_of(address: u64, end: u64, reach: u64) -> (u64, u64) {
     let (cell, len) = window_of(address, end, WINDOW);
     let start = address & !(TAIL_STEP - 1);
-    (start, cell + len - start)
+    (start, cell + len + reach - start)
 }
 
 /// Of `windows` (start, bytes), the one an ask of `[address, end)` that
@@ -8095,11 +8156,14 @@ fn longest_tail(
     windows: impl Iterator<Item = (u64, u64)>,
     address: u64,
     end: u64,
+    reach: u64,
 ) -> Option<(u64, u64)> {
     let (cell, len) = window_of(address, end, WINDOW);
     let step = address & !(TAIL_STEP - 1);
     windows
-        .filter(|&(start, bytes)| start >= cell && start <= step && start + bytes == cell + len)
+        .filter(|&(start, bytes)| {
+            start >= cell && start <= step && start + bytes == cell + len + reach
+        })
         .min()
 }
 
@@ -8113,12 +8177,12 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         // the other readers (what lets windows go takes the lock alone).
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
         let (cell, _) = window_of(address, end, WINDOW);
-        let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
+        let named = named_window(address, end, unsized_ask, window(), reach());
         let (start, len) = if unsized_ask && tails() {
             let there = map
                 .range((cell, 0)..=(address, u64::MAX))
                 .map(|(key, _)| *key);
-            longest_tail(there, address, end).unwrap_or_else(|| tail_of(address, end))
+            longest_tail(there, address, end, reach()).unwrap_or_else(|| tail_of(address, end, reach()))
         } else if any && fine() && !unsized_ask {
             let there = map
                 .range((cell, 0)..=(address, u64::MAX))
@@ -8139,12 +8203,12 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     }
     let mut map = loose_write();
     let (cell, _) = window_of(address, end, WINDOW);
-    let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
+    let named = named_window(address, end, unsized_ask, window(), reach());
     let (start, len) = if unsized_ask && tails() {
         let there = map
             .range((cell, 0)..=(address, u64::MAX))
             .map(|(key, _)| *key);
-        longest_tail(there, address, end).unwrap_or_else(|| tail_of(address, end))
+        longest_tail(there, address, end, reach()).unwrap_or_else(|| tail_of(address, end, reach()))
     } else if any && fine() && !unsized_ask {
         // The windows that begin in the ask's cell at or below the ask (one
         // that begins in a cell below and reaches this far is passed over:
@@ -8209,12 +8273,12 @@ fn loose_key(
     any: bool,
 ) -> (u64, u64) {
     let (cell, _) = window_of(address, end, WINDOW);
-    let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
+    let named = named_window(address, end, unsized_ask, window(), reach());
     if unsized_ask && tails() {
         let there = map
             .range((cell, 0)..=(address, u64::MAX))
             .map(|(key, _)| *key);
-        longest_tail(there, address, end).unwrap_or_else(|| tail_of(address, end))
+        longest_tail(there, address, end, reach()).unwrap_or_else(|| tail_of(address, end, reach()))
     } else if any && fine() && !unsized_ask {
         let there = map
             .range((cell, 0)..=(address, u64::MAX))
@@ -8707,7 +8771,10 @@ mod spare_tests {
 
 #[cfg(test)]
 mod window_tests {
-    use super::{WINDOW, cover, grid, holder, longest_tail, tail_of, window_of};
+    use super::{
+        WINDOW, cover, grid, holder, longest_tail, named_window, reach_of, tail_of,
+        unsized_window, window_of,
+    };
 
     /// An ask that may take any window takes the longest that holds all of
     /// it, and none that holds only a part.
@@ -8735,6 +8802,64 @@ mod window_tests {
         );
     }
 
+    /// (`VICTORY_WINDOW_REACH_KB`) An ask without a length reads past the
+    /// end of its 4 MiB cell: a mesh's vertex block that begins 128 KiB
+    /// below the line and is 1.1 MB long (a van's, in a captured frame,
+    /// trustno1 #1197) lies whole in its window; with no reach, the windows
+    /// there always were.
+    #[test]
+    fn an_unsized_ask_reads_past_its_cells_end() {
+        let cell = 0xc_9a80_0000u64;
+        let (ask, block) = (cell + 0x3e_0040, 1_155_028u64);
+        let (start, bytes) = unsized_window(ask, 0);
+        assert_eq!((start, bytes), (cell, WINDOW));
+        assert_eq!(start + bytes - ask, 131_008);
+        assert!(start + bytes < ask + block);
+        let reach = reach_of(Some(2048));
+        assert_eq!(reach, 2 << 20);
+        let (start, bytes) = unsized_window(ask, reach);
+        assert_eq!((start, bytes), (cell, WINDOW + reach));
+        assert!(start + bytes >= ask + block);
+        let last = cell + WINDOW - 1;
+        assert_eq!(unsized_window(cell, reach), unsized_window(last, reach));
+        // Every ask of a cell names the same window; one with a length
+        // inside the cell on the 4 MiB grid too, one cut finer or over two
+        // cells the window it did.
+        let long = unsized_window(ask, reach);
+        assert_eq!(named_window(ask, ask + 1, true, WINDOW, reach), long);
+        assert_eq!(named_window(cell + 0x1000, cell + 0x9000, false, WINDOW, reach), long);
+        assert_eq!(
+            named_window(cell + 0x1000, cell + 0x9000, false, 1 << 20, reach),
+            (cell, 1 << 20)
+        );
+        assert_eq!(named_window(last, last + 0x1000, false, WINDOW, reach), (cell, 2 * WINDOW));
+        // Off: the windows as before, for every ask.
+        for (a, e, u, g) in [
+            (ask, ask + 1, true, WINDOW),
+            (cell + 0x1000, cell + 0x9000, false, WINDOW),
+            (cell + 0x1000, cell + 0x9000, false, 1 << 20),
+            (last, last + 0x1000, false, 1 << 20),
+        ] {
+            let before = window_of(a, e, if u { WINDOW } else { g });
+            assert_eq!(named_window(a, e, u, g, 0), before);
+        }
+        // A tail reaches as far, and is the longest tail there.
+        let tail = tail_of(ask, ask + 1, reach);
+        assert_eq!(tail, (cell + 0x3c_0000, 0x4_0000 + reach));
+        assert_eq!(
+            longest_tail([(cell, WINDOW), tail].into_iter(), ask, ask + 1, reach),
+            Some(tail)
+        );
+        // The setting: multiples of 64 KiB up to 4 MiB; else none.
+        assert_eq!(reach_of(None), 0);
+        assert_eq!(reach_of(Some(0)), 0);
+        assert_eq!(reach_of(Some(1024)), 1 << 20);
+        assert_eq!(reach_of(Some(4096)), 4 << 20);
+        for bad in [1, 100, 8192] {
+            assert_eq!(reach_of(Some(bad)), 0, "{bad}");
+        }
+    }
+
     /// What windows lie over counts each byte once.
     #[test]
     fn overlapping_windows_cover_their_memory_once() {
@@ -8758,17 +8883,17 @@ mod window_tests {
         let cell = 0xd_1200_0000u64;
         let ask = cell + 0x12_3456;
         assert_eq!(
-            tail_of(ask, ask + 1),
+            tail_of(ask, ask + 1, 0),
             (cell + 0x10_0000, WINDOW - 0x10_0000)
         );
         // The cell's first page: the whole cell, the window there always was.
-        assert_eq!(tail_of(cell + 0xffff, cell + 0x1_0000), (cell, WINDOW));
+        assert_eq!(tail_of(cell + 0xffff, cell + 0x1_0000, 0), (cell, WINDOW));
         let end = cell + WINDOW;
         let tail = |from: u64| (cell + from, WINDOW - from);
         // Nothing there, or only tails that begin above the ask.
-        assert_eq!(longest_tail([].into_iter(), ask, ask + 1), None);
+        assert_eq!(longest_tail([].into_iter(), ask, ask + 1, 0), None);
         assert_eq!(
-            longest_tail([tail(0x20_0000)].into_iter(), ask, ask + 1),
+            longest_tail([tail(0x20_0000)].into_iter(), ask, ask + 1, 0),
             None
         );
         // The longest of those that hold the ask; windows that do not reach
@@ -8783,7 +8908,7 @@ mod window_tests {
             tail(0x20_0000),
         ];
         assert_eq!(
-            longest_tail(there.into_iter(), ask, ask + 1),
+            longest_tail(there.into_iter(), ask, ask + 1, 0),
             Some(tail(0x8_0000))
         );
         let (start, bytes) = tail(0x8_0000);
@@ -8791,7 +8916,7 @@ mod window_tests {
         // The whole cell's window is the longest tail of all.
         let with_whole = [(cell, WINDOW), tail(0x8_0000)];
         assert_eq!(
-            longest_tail(with_whole.into_iter(), ask, ask + 1),
+            longest_tail(with_whole.into_iter(), ask, ask + 1, 0),
             Some((cell, WINDOW))
         );
     }

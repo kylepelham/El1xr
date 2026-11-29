@@ -76,6 +76,8 @@ impl State {
                 size: [of.Width as u32, of.Height],
                 slices: 1,
                 depth_size: [of.Width as u32, of.Height],
+                exposure: None,
+                lux: None,
             },
         )
     }

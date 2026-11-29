@@ -6476,6 +6476,7 @@ impl HostList {
                 // And its records over the budget (`VICTORY_INDIRECT_REST`).
                 crate::indirect::rest::take(words, crate::indirect::budget::log2().unwrap_or(27));
                 crate::indirect::wide::take(words);
+                crate::indirect::mesh_one::take(words);
                 for k in 0..9 {
                     words.add(k).write_volatile(0);
                 }
@@ -8283,6 +8284,7 @@ impl Meter {
         crate::indirect::rest::line(frames);
         crate::indirect::raw_check::line(frames);
         crate::indirect::wide::line(frames);
+        crate::indirect::mesh_one::line(frames);
         crate::send_own::line(frames);
         {
             let [texture_us, slots] =
@@ -8897,7 +8899,7 @@ impl Host {
             let snap = crate::snap::record(&self.device, list, texture, frame);
             let report = crate::report::record(&self.device, list, texture, frame);
             #[cfg(feature = "diagnostics")]
-            let capture = crate::capture::wanted(frame)
+            let capture = (over.is_none() && crate::capture::wanted(frame))
                 .then(|| crate::capture::read_back(&self.device, list, texture))
                 .flatten();
             #[cfg(feature = "diagnostics")]
@@ -8923,6 +8925,14 @@ impl Host {
                     D3D12_RESOURCE_STATES(before as i32),
                 )
             });
+            // With a second plane: the frame as shown, both planes.
+            #[cfg(feature = "diagnostics")]
+            let capture = match capture {
+                None if over.is_some() && crate::capture::wanted(frame) => {
+                    crate::capture::read_back_shown(&self.device, list, if composed { &back } else { texture }, composed)
+                }
+                kept => kept,
+            };
             list.ResourceBarrier(&[
                 transition(texture, read, state),
                 transition(
@@ -9205,6 +9215,7 @@ impl Host {
                 .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared)
                 .ok()?;
         }
+        (own.Budget, own.CurrentUsage) = crate::vram_cap::seen(&self.device, own.Budget, own.CurrentUsage);
         // The card's budget moved by 256 MB or more since the last look:
         // said at once, with what was in use at the last look, so the log
         // has the moment. (It fell from 11,242 MB to some 10,300 MB with
@@ -9251,6 +9262,7 @@ impl Host {
                 .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared)
                 .ok()?;
         }
+        (own.Budget, own.CurrentUsage) = crate::vram_cap::seen(&self.device, own.Budget, own.CurrentUsage);
         let all = |m: &DXGI_QUERY_VIDEO_MEMORY_INFO| {
             [
                 m.Budget,

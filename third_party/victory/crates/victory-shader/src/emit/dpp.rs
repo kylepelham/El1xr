@@ -109,7 +109,7 @@ impl Lower<'_> {
             None => src,
         };
         let mut r = if by_quad {
-            self.quad_pick(x, safe_src)
+            self.quad_pick_value(x, safe_src)
         } else {
             self.read_lane(x, safe_src)
         };

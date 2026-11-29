@@ -33,6 +33,10 @@ mod commit_rest;
 #[cfg(windows)]
 mod idle_rings;
 #[cfg(windows)]
+mod vram_cap;
+#[cfg(windows)]
+mod targets_settle;
+#[cfg(windows)]
 mod heap_trim;
 #[cfg(windows)]
 mod inplace_free;
@@ -62,6 +66,7 @@ mod buffer_ahead;
 mod ambient;
 #[cfg(windows)]
 mod ambient_cover;
+mod ambient_day;
 #[cfg(windows)]
 mod ambient_miss;
 #[cfg(windows)]
