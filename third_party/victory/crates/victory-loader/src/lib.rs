@@ -25,6 +25,7 @@
 mod console_insn;
 mod crash;
 pub mod frame_rate;
+pub mod hud_layout;
 pub mod live_render;
 pub mod no_watchdog;
 pub mod prepare;
