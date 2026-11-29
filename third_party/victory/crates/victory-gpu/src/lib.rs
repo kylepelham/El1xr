@@ -291,6 +291,8 @@ mod shader_pack;
 mod shader_prefetch;
 #[cfg(windows)]
 mod wave_more;
+#[cfg(windows)]
+mod wave_pairs_nv;
 mod zero_out;
 mod zero_fill;
 mod shadow_idle;
