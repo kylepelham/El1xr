@@ -197,6 +197,8 @@ mod screenshot;
 #[cfg(windows)]
 mod snap;
 #[cfg(windows)]
+pub mod serve;
+#[cfg(windows)]
 mod scratch_spare;
 #[cfg(windows)]
 mod indirect;
@@ -299,6 +301,8 @@ mod face_watch;
 mod exposure_reset_skip;
 #[cfg(windows)]
 mod exposure_watch;
+#[cfg(windows)]
+mod record_dump;
 #[cfg(windows)]
 mod target_reuse;
 #[cfg(windows)]

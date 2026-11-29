@@ -1,0 +1,368 @@
+"""tools/dev_serve.py and `dev.py serve|ask`: one running game serves queued requests (teleport, Live switches,
+steady wait, snap, measured window). The game never starts: the tests play its part through the log and the
+request folder."""
+
+import json
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+TOOLS = Path(__file__).resolve().parents[1] / "tools"
+if str(TOOLS) not in sys.path:
+    sys.path.insert(0, str(TOOLS))
+
+import dev_serve  # noqa: E402
+from test_dev_early import PACING, window  # noqa: E402
+from test_dev_train import load_dev  # noqa: E402
+
+PACE = (
+    "2026-11-29T13:00:00Z  INFO victory_gpu::pacing: frame pacing: {frames} frames in 5.0 s ({fps} fps), "
+    "frame time p50 {p50} ms p95 60.0 ms p99 {p99} ms max {mx} ms, 0 over 50 ms, {over} over 100 ms, "
+    "present interval sd 9.0 ms jitter 4.0 ms; 1500 draws/frame\n"
+)
+
+
+def pace(fps=30.0, p50=33.0, p99=50.0, mx=80.0, over=0):
+    return PACE.format(frames=int(fps * 5), fps=fps, p50=p50, p99=p99, mx=mx, over=over)
+
+
+class Game:
+    """Plays the game's side: answers every .req in the inbox as victory-gpu `serve.rs` would."""
+
+    def __init__(self, root, refuse=()):
+        self.inbox = root / "inbox"
+        self.refuse = refuse
+        self.seen = []
+
+    def answer(self):
+        log = ""
+        for req in sorted(self.inbox.glob("*.req")):
+            seq = req.stem
+            lines = [x for x in req.read_text(encoding="utf-8").splitlines() if x]
+            self.seen.append(lines)
+            out = []
+            for x in lines:
+                bad = any(x.startswith(r) for r in self.refuse)
+                out.append(f"serve: request {seq} {x} " + ("failed (VICTORY_X is Restart, not Live)" if bad else "ok"))
+            out.append(f"serve: request {seq} done")
+            (self.inbox / f"{seq}.out").write_text("\n".join(out) + "\n", encoding="utf-8")
+            req.unlink()
+            log += "".join(f"2026-11-29T13:00:00Z  INFO victory_gpu::serve: {x}\n" for x in out)
+        return log
+
+
+def server(tmp_path, idle_s=300.0, ready=True):
+    printed = []
+    s = dev_serve.Server(tmp_path / "serve", idle_s, tmp_path / "snaps", {"log": "serve_1.log"}, out=printed.append)
+    s.ready = ready
+    return s, printed
+
+
+def png(path, letterbox=False, black=False):
+    import numpy as np
+    from PIL import Image
+
+    a = np.full((540, 960, 3), 0 if black else 120, dtype=np.uint8)
+    if letterbox:
+        a[:30] = 0
+        a[-30:] = 0
+    path.parent.mkdir(parents=True, exist_ok=True)
+    Image.fromarray(a).save(path)
+    return path
+
+
+def saved(path):
+    return f"2026-11-29T13:00:00Z  INFO victory_gpu::snap: snap saved path={path} frame=900\n"
+
+
+def ask(root, **kw):
+    req = dev_serve.make_request("job1", kw.get("script"), kw.get("sets", {}), kw.get("steady", 0.0),
+                                 kw.get("snap", False), kw.get("measure", 0.0), 600.0)
+    dev_serve.queue_request(root, req)
+    return req
+
+
+def test_requests_that_ask_nothing_or_exit_or_bad_names_are_refused():
+    with pytest.raises(dev_serve.AskError, match="asks nothing"):
+        dev_serve.make_request("j", None, {}, 0, False, 0, 60)
+    with pytest.raises(dev_serve.AskError, match="exit"):
+        dev_serve.make_request("j", "teleport=1,2,3;exit@5", {}, 0, False, 0, 60)
+    with pytest.raises(dev_serve.AskError, match="VICTORY_"):
+        dev_serve.make_request("j", None, {"FOO": "1"}, 0, False, 0, 60)
+    r = dev_serve.make_request("job/x", "teleport=1,2,3", {"VICTORY_A": "1"}, 10, True, 20, 60, now=0.0)
+    assert r["id"] == "19700101T000000000-job_x" and r["set"] == {"VICTORY_A": "1"}
+
+
+def test_a_request_is_served_phase_by_phase_and_its_switches_undone(tmp_path):
+    s, printed = server(tmp_path)
+    root = tmp_path / "serve"
+    game = Game(root)
+    assert s.feed("mapped at 0x0\n", 10.0) is None
+    assert json.loads((root / "status.json").read_text())["state"] == "boot"
+    req = ask(root, script="teleport=1,2,3", sets={"VICTORY_A": "1"}, steady=10, snap=True, measure=20)
+    s.feed(window(), 30.0)
+    assert s.world_at == 30.0 and s.job is not None and s.job.phase == "send"
+    assert not (root / "queue" / f"{req['id']}.json").exists()
+    log = game.answer()
+    assert game.seen[0] == [f"mark request {req['id']} begin", "set VICTORY_A=1", "script teleport=1,2,3"]
+    s.feed(log, 31.0)
+    assert s.job.phase == "trainer"
+    s.feed("2026-11-29T13:00:00Z  INFO victory_gpu::modmenu::script: trainer script: teleport=1,2,3 ok at_s=1 (landed)\n", 33.0)
+    assert s.job.phase == "steady"
+    s.feed(pace(over=6), 38.0)
+    s.feed(pace(), 43.0)
+    assert s.job.phase == "steady"
+    s.feed(pace(), 48.0)
+    assert s.job.phase == "snap"
+    game.answer()
+    assert game.seen[-1] == ["snap"]
+    png = tmp_path / "snaps" / "snap-0050s-f900.png"
+    png.parent.mkdir(parents=True)
+    png.write_bytes(b"png")
+    s.feed(f"2026-11-29T13:00:00Z  INFO victory_gpu::snap: snap saved path={png} frame=900\n", 50.0)
+    assert s.job.phase == "measure"
+    s.feed(pace(fps=99.0), 52.0)
+    s.feed(pace(fps=30.0, p99=60.0) + pace(fps=20.0, over=2, mx=140.0), 60.0)
+    assert s.job is not None
+    s.feed("", 70.0)
+    assert s.job is None
+    result = json.loads((root / "results" / f"{req['id']}.json").read_text())
+    assert result["ok"] and result["steady"] and result["trainer"][0].startswith("trainer script: teleport=1,2,3 ok")
+    assert result["snaps"] == [str(root / "results" / req["id"] / png.name)]
+    assert result["measure"] == {"windows": 2, "secs": 10.0, "frames": 250, "fps": 25.0, "p50_ms": 33.0,
+                                 "p99_ms": 60.0, "max_ms": 140.0, "over100": 2, "draws": 1500}
+    assert result["phases_s"] == {"send": 1.0, "trainer": 2.0, "steady": 15.0, "snap": 2.0, "measure": 20.0}
+    assert game.answer() == "" or game.seen[-1] == ["set VICTORY_A="], "the switch goes back after the request"
+    assert game.seen[-1] == ["set VICTORY_A="]
+    assert any("request" in p and " ok in 40s" in p for p in printed), printed
+
+
+def test_a_refused_switch_fails_the_request_and_the_next_one_is_served(tmp_path):
+    s, _ = server(tmp_path)
+    root = tmp_path / "serve"
+    game = Game(root, refuse=("set VICTORY_X",))
+    s.feed(window(), 30.0)
+    first = ask(root, sets={"VICTORY_X": "1"}, measure=5)
+    time.sleep(0.002)
+    second = ask(root, script="state")
+    s.feed("", 31.0)
+    s.feed(game.answer(), 32.0)
+    r = json.loads((root / "results" / f"{first['id']}.json").read_text())
+    assert not r["ok"] and "not Live" in r["error"]
+    s.feed("", 33.0)
+    assert s.job.req["id"] == second["id"]
+
+
+def test_a_fatal_line_fails_the_request_in_hand_and_ends_the_game(tmp_path):
+    s, _ = server(tmp_path)
+    root = tmp_path / "serve"
+    s.feed(window(), 30.0)
+    req = ask(root, measure=20)
+    s.feed("", 31.0)
+    assert s.feed("2026-11-29T13:00:00Z ERROR victory_gpu::host: device removed: hung (0x887A0006)\n", 32.0) is None
+    r = json.loads((root / "results" / f"{req['id']}.json").read_text())
+    assert not r["ok"] and "died" in r["error"]
+    assert s.feed("", 43.0) == "fatal"
+
+
+def test_idle_ends_the_game_with_an_exit_request(tmp_path):
+    s, printed = server(tmp_path, idle_s=20)
+    root = tmp_path / "serve"
+    s.feed(window(), 30.0)
+    s.feed("", 45.0)
+    assert not list((root / "inbox").glob("*.req"))
+    assert s.feed("", 51.0) is None
+    assert [p.read_text().strip() for p in (root / "inbox").glob("*.req")] == ["exit"]
+    assert s.feed("", 70.0) is None
+    assert s.feed("", 82.0) == "until"
+    assert "idle 20 s" in printed[-1] or any("idle 20 s" in p for p in printed)
+
+
+def test_ask_waits_for_its_answer_and_withdraws_when_no_server_lives(tmp_path):
+    root = tmp_path / "serve"
+    dev_serve.dirs(root)
+    req = ask(root, measure=5)
+    said = []
+    assert dev_serve.wait_result(root, req["id"], 60, out=said.append, sleep=lambda s: None) is None
+    assert "no server alive" in said[-1] and not (root / "queue" / f"{req['id']}.json").exists()
+    (root / "results" / "x.json").write_text('{"id": "x", "ok": true}', encoding="utf-8")
+    assert dev_serve.wait_result(root, "x", 60, out=said.append)["ok"]
+
+
+def test_dev_py_ask_needs_a_live_server_and_prints_the_answer(tmp_path, monkeypatch, capsys):
+    dev = load_dev()
+    monkeypatch.setattr(dev, "SERVE_DIR", tmp_path / "serve")
+    assert dev.main(["ask", "--measure", "5"]) == 1
+    assert "DEV ask FAIL reason=no_server" in capsys.readouterr().out
+    assert dev.main(["ask"]) == 1
+    assert "asks nothing" in capsys.readouterr().out
+
+    def fake_wait(root, rid, timeout_s, out=print):
+        return {"id": rid, "ok": True, "waited_s": 3.0, "served_s": 25.0, "phases_s": {"steady": 10.0},
+                "steady": True, "measure": {"fps": 31.5, "p50_ms": 31.0, "windows": 3}, "snaps": ["a.png"]}
+
+    monkeypatch.setattr(dev.dev_serve, "server_alive", lambda root: {"pid": 1})
+    monkeypatch.setattr(dev.dev_serve, "wait_result", fake_wait)
+    assert dev.main(["ask", "--teleport", "1,2,3", "--set", "VICTORY_A=1", "--snap", "--measure", "20"]) == 0
+    out = capsys.readouterr().out
+    assert "DEV ask PASS" in out and "fps=31.5" in out and "steady_s=10" in out and "snaps=1" in out
+    queued = json.loads(next((tmp_path / "serve" / "queue").glob("*.json")).read_text())
+    assert queued["script"] == "teleport=1,2,3" and queued["set"] == {"VICTORY_A": "1"}
+
+
+def test_dev_py_serve_launches_with_the_serve_dir_and_relaunches_once_after_a_death(tmp_path, monkeypatch, capsys):
+    dev = load_dev()
+    monkeypatch.setattr(dev, "SERVE_DIR", tmp_path / "serve")
+    monkeypatch.setattr(dev, "DEV_DIR", tmp_path / "dev")
+    seen = []
+
+    def fake_bench(args, overrides, log_path, snap_dir, what):
+        seen.append(overrides)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text("x", encoding="utf-8")
+        if len(seen) == 1:
+            ask(tmp_path / "serve", measure=5)
+            return {"boot_s": 30.0, "died_why": "device_removed"}, 0, 0, 0
+        return {"boot_s": 28.0}, 0, 0, 0
+
+    monkeypatch.setattr(dev, "run_bench", fake_bench)
+    assert dev.main(["serve", "--idle-s", "60"]) == 0
+    out = capsys.readouterr().out
+    assert len(seen) == 2 and "DEV serve PASS launches=2" in out
+    assert seen[0]["VICTORY_SERVE_DIR"] == str(tmp_path / "serve" / "inbox")
+    assert seen[0]["VICTORY_TRAINER_SCRIPT"] == dev_serve.BASE_SCRIPT
+
+
+def test_pacing_constants_agree_with_dev_early():
+    line = PACING.format(frames=150, fps=30.0, p50=33.0, over=1, draws=1500)
+    assert dev_serve.PACING_FULL_RE.search(line).group(8) == "1"
+
+
+def test_pictures_tell_a_cutscene_and_a_fade_from_free_roam(tmp_path):
+    assert dev_serve.picture(png(tmp_path / "a.png", letterbox=True)) == "letterbox"
+    assert dev_serve.picture(png(tmp_path / "b.png", black=True)) == "black"
+    assert dev_serve.picture(png(tmp_path / "c.png")) == "clear"
+    assert dev_serve.picture(tmp_path / "missing.png") is None
+    assert dev_serve.teleports("time=12:00;teleport=1,2,3@5") and dev_serve.teleports("spot=last")
+    assert not dev_serve.teleports("state@5") and not dev_serve.teleports(None)
+
+
+def test_requests_wait_for_free_roam_after_the_world(tmp_path):
+    s, printed = server(tmp_path, ready=False)
+    root = tmp_path / "serve"
+    game = Game(root)
+    req = ask(root, script="teleport=1,2,3")
+    s.feed(window(), 30.0)
+    s.feed("", 35.0)
+    assert not list((root / "inbox").glob("*.req")), "no check before world + ready_s"
+    s.feed("", 40.0)
+    game.answer()
+    assert game.seen[-1] == ["snap"]
+    s.feed(saved(png(tmp_path / "snaps" / "snap-1.png", letterbox=True)), 41.0)
+    assert not s.ready and s.job is None and "letterbox picture at 41s" in printed[-1]
+    assert json.loads((root / "status.json").read_text())["state"] == "settling"
+    s.feed("", 50.0)
+    assert not list((root / "inbox").glob("*.req"))
+    s.feed("", 51.0)
+    game.answer()
+    s.feed(saved(png(tmp_path / "snaps" / "snap-2.png")), 52.0)
+    assert s.ready and not s.cutscene and s.job.req["id"] == req["id"]
+    assert [c["picture"] for c in s.ready_checks] == ["letterbox", "clear"]
+
+
+def test_a_cutscene_that_never_ends_refuses_teleports_but_serves_the_rest(tmp_path, monkeypatch):
+    monkeypatch.setattr(dev_serve, "READY_WAIT_S", 20.0)
+    s, printed = server(tmp_path, ready=False)
+    root = tmp_path / "serve"
+    game = Game(root)
+    s.feed(window(), 30.0)
+    s.feed("", 40.0)
+    game.answer()
+    s.feed(saved(png(tmp_path / "snaps" / "snap-1.png", letterbox=True)), 51.0)
+    assert s.ready and s.cutscene and "WARNING still letterbox" in printed[-1]
+    tp = ask(root, script="teleport=1,2,3")
+    s.feed("", 52.0)
+    r = json.loads((root / "results" / f"{tp['id']}.json").read_text())
+    assert not r["ok"] and "cutscene" in r["error"]
+
+
+def test_a_letterboxed_snap_after_free_roam_is_only_noted_the_idle_camera_does_it(tmp_path):
+    s, _ = server(tmp_path)
+    root = tmp_path / "serve"
+    game = Game(root)
+    s.feed(window(), 30.0)
+    req = ask(root, script="teleport=1,2,3", snap=True, measure=20)
+    s.feed("", 31.0)
+    s.feed(game.answer(), 32.0)
+    s.feed("2026-11-29T13:00:00Z  INFO x: trainer script: teleport=1,2,3 ok at_s=1 (landed)\n", 33.0)
+    s.feed("", 34.0)
+    game.answer()
+    s.feed(saved(png(tmp_path / "snaps" / "snap-9.png", letterbox=True)), 35.0)
+    assert s.job.phase == "measure"
+    s.feed("", 56.0)
+    r = json.loads((root / "results" / f"{req['id']}.json").read_text())
+    assert r["ok"] and r["picture"] == "letterbox" and "idle camera" in r["notes"][0]
+
+
+def test_teleporting_runs_start_from_free_roam_unless_a_save_is_named(capsys):
+    dev = load_dev()
+
+    def run(save, script):
+        import argparse
+        args = argparse.Namespace(fast_boot=True, save=save, skip_intro=False)
+        dev.apply_fast_boot(args, {"VICTORY_TRAINER_SCRIPT": script} if script else {})
+        return args.save
+
+    assert run(None, "teleport=1,2,3@5;state@10") == "house_spawn"
+    assert "free roam" in capsys.readouterr().out
+    assert run(None, "state@10") == "default_checkpoint"
+    assert run(None, None) == "default_checkpoint"
+    assert run("default_checkpoint", "spot=last") == "default_checkpoint"
+    assert "WARNING" in capsys.readouterr().out
+    assert dev.build_parser().parse_args(["serve"]).save == "house_spawn"
+    assert dev.build_parser().parse_args(["serve", "--save", "x"]).save == "x"
+
+
+def test_a_status_file_held_open_by_a_reader_does_not_stop_the_server(tmp_path, monkeypatch):
+    s, _ = server(tmp_path)
+    real = dev_serve.os.replace
+    calls = []
+
+    def busy(a, b):
+        calls.append(b)
+        if len(calls) < 3:
+            raise PermissionError(5, "Access is denied")
+        return real(a, b)
+
+    monkeypatch.setattr(dev_serve.os, "replace", busy)
+    monkeypatch.setattr(dev_serve.time, "sleep", lambda s: None)
+    s.status("idle")
+    assert len(calls) == 3 and json.loads((tmp_path / "serve" / "status.json").read_text())["state"] == "idle"
+    monkeypatch.setattr(dev_serve.os, "replace", lambda a, b: (_ for _ in ()).throw(PermissionError(5, "denied")))
+    s.status("idle")
+
+
+def test_a_long_steady_wait_still_gives_the_snap_its_own_time(tmp_path):
+    s, _ = server(tmp_path)
+    root = tmp_path / "serve"
+    game = Game(root)
+    s.feed(window(), 30.0)
+    req = ask(root, steady=10, snap=True)
+    s.feed("", 31.0)
+    s.feed(game.answer(), 32.0)
+    s.feed(pace(over=9), 40.0)
+    s.feed(pace(), 100.0)
+    s.feed(pace(), 105.0)
+    assert s.job.phase == "snap", "steady after 73 s; the snap is not timed out by it"
+    game.answer()
+    s.feed(saved(png(tmp_path / "snaps" / "snap-3.png")), 106.0)
+    r = json.loads((root / "results" / f"{req['id']}.json").read_text())
+    assert r["ok"] and len(r["snaps"]) == 1 and r["picture"] == "clear"
+
+
+def test_a_game_ended_by_the_servers_exit_request_did_not_die():
+    dev = load_dev()
+    text = "2026-11-29T16:06:00Z  INFO victory_gpu::serve: serve: request 9004 exit ok (ending the title)\n"
+    assert dev.game_death(dev.RunEnd(False, 0, 300.0), text) is None

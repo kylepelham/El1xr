@@ -18,6 +18,8 @@ mod heap_find;
 #[cfg(windows)]
 mod exposure_watch;
 #[cfg(windows)]
+mod record_dump;
+#[cfg(windows)]
 mod flicker_region;
 mod pixel_watch;
 mod root_gather;
@@ -2363,6 +2365,13 @@ impl State {
         #[cfg(windows)]
         if crate::exposure_watch::on() {
             self.exposure_watch(list, p, compute);
+        }
+        #[cfg(windows)]
+        if crate::record_dump::on() {
+            if !compute {
+                self.record_dump(list, p);
+            }
+            self.record_reader(list, p, compute);
         }
         #[cfg(windows)]
         if crate::flicker_catch::region::on() {
