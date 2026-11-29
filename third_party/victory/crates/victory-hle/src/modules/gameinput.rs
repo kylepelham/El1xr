@@ -26,6 +26,8 @@ use crate::{HleExport, HleModule};
 mod dualsense;
 mod input_trace;
 mod pad_script;
+mod pc_controls;
+mod pc_glue;
 
 /// The documented errors.
 pub const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
@@ -619,11 +621,13 @@ impl State {
         for (slot, pad) in pads.into_iter().enumerate() {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let gta = gta_kbm_enabled();
+        let pc = pc_glue::on();
+        let gta = gta_kbm_enabled() || pc;
         if any_pad && gta {
             #[cfg(windows)]
             host::disarm_gta_mouse_look();
         }
+        let mut keys = keys;
         let fallback = (!any_pad).then(|| {
             let m = if gta {
                 #[cfg(windows)]
@@ -637,7 +641,15 @@ impl State {
             } else {
                 mouse()
             };
-            let mut pad = fallback_with(&keys, m, gta);
+            let mut pad = if pc {
+                #[cfg(windows)]
+                let counts = host::gta_mouse_counts();
+                #[cfg(not(windows))]
+                let counts = (0, 0);
+                pc_glue::pad(&mut keys, m, counts, run.as_secs_f64())
+            } else {
+                fallback_with(&keys, m, gta)
+            };
             pad_script::apply(run, &mut pad);
             Value::Pad(pad)
         });
@@ -1713,11 +1725,19 @@ mod host {
         release_gta_mouse_look(&mut st);
     }
 
+    /// The mouse counts the last [`gta_mouse`] read (0 when it was not taken).
+    static GTA_COUNTS: Mutex<(i32, i32)> = Mutex::new((0, 0));
+
+    pub(super) fn gta_mouse_counts() -> (i32, i32) {
+        *lock(&GTA_COUNTS)
+    }
+
     pub(super) fn gta_mouse() -> Mouse {
         use windows_sys::Win32::Foundation::POINT;
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             ClipCursor, GetCursorPos, GetWindowInfo, SetCursorPos, WINDOWINFO,
         };
+        *lock(&GTA_COUNTS) = (0, 0);
         let mut st = lock(&GTA_MOUSE);
         if !focused() || victory_gpu::menu::blocked() {
             st.toggle_held = false;
@@ -1793,6 +1813,7 @@ mod host {
                 (0, 0)
             };
             SetCursorPos(cx, cy);
+            *lock(&GTA_COUNTS) = (dx, dy);
             st.prev_x = cx;
             st.prev_y = cy;
             st.has_prev = true;
