@@ -1,7 +1,9 @@
 //! (El1xr) What the finders found, kept in the settings file as `VICTORY_MOD_MENU_FOUND` so later
 //! launches use it without searching: `tp=<hash>:<slots>;health=<hash>:<slots>:<float>;
 //! armour=<hash>:<slots>:<float>:<getter>;wanted=<hash>:<slots>:<float>:<getter>;
-//! weather=<hash>;vehicle=<create>:<slots>:<model>:<request>:<loaded>;pause=<hash>;god=<hash>:<on>`
+//! weather=<hash>;vehicle=<create>:<slots>:<model>:<request>:<loaded>;pause=<hash>;god=<hash>:<on>;
+//! heading=<setter>:<slots>:<float>:<getter>;weapon=<give>:<getter>;seat=<hash>;faults=<hash>,...`
+//! (`faults`: natives that faulted under the guard in an earlier run, never called again)
 //! (hashes in hex, float and on 0 or 1, absent parts not found). Read at start ([`apply`]); written
 //! by Find all and the trainer script ([`save`]).
 //!
@@ -10,7 +12,7 @@
 //! (`VICTORY_SETTINGS_FILE=none`) and a fresh save data folder each: the file outlives both, so a
 //! bench run finds what an earlier run found. At start the setting wins, else the file.
 
-use super::{clock, god, stats, teleport, vehicle, weather};
+use super::{clock, god, ped, stats, teleport, vehicle, weather};
 
 pub const SETTING: &str = "VICTORY_MOD_MENU_FOUND";
 
@@ -63,6 +65,20 @@ pub fn format() -> String {
     if let Some((h, on)) = god::found() {
         parts.push(format!("god={h:x}:{on}"));
     }
+    if let Some((s, n, f, g)) = ped::heading_found() {
+        parts.push(format!("heading={s:x}:{n}:{}:{g:x}", u8::from(f)));
+    }
+    if let Some((h, g)) = ped::weapon_found() {
+        parts.push(format!("weapon={h:x}:{g:x}"));
+    }
+    if let Some(h) = ped::seat_found() {
+        parts.push(format!("seat={h:x}"));
+    }
+    let faults = super::faulted_list();
+    if !faults.is_empty() {
+        let f: Vec<String> = faults.iter().map(|h| format!("{h:x}")).collect();
+        parts.push(format!("faults={}", f.join(",")));
+    }
     parts.join(";")
 }
 
@@ -103,6 +119,20 @@ pub fn apply(v: &str) -> Vec<String> {
                 Some(())
             })(),
             ("pause", [h]) => hex(h).filter(|&h| clock::set_found(h)).map(|_| ()),
+            ("heading", [s, n, fl, g]) => (|| {
+                ped::set_heading_found(hex(s)?, slots(n)?, flag(fl)?, hex(g)?);
+                Some(())
+            })(),
+            ("weapon", [h, g]) => (|| {
+                ped::set_weapon_found(hex(h)?, hex(g)?);
+                Some(())
+            })(),
+            ("seat", [h]) => hex(h).map(ped::set_seat_found),
+            ("faults", [list]) => list
+                .split(',')
+                .map(hex)
+                .collect::<Option<Vec<u64>>>()
+                .map(|v| v.into_iter().for_each(super::add_faulted)),
             ("god", [h, on]) => (|| {
                 let on = u8::from(flag(on)?);
                 god::set_found(hex(h)?, on).then_some(())

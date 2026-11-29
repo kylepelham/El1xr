@@ -43,6 +43,7 @@ pub mod god;
 pub mod guard;
 pub mod model;
 pub mod natives;
+pub mod ped;
 pub mod places;
 pub mod probe;
 pub mod queue;
@@ -92,6 +93,25 @@ static FAULTED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
 fn faulted(hash: u64) -> bool {
     FAULTED.lock().unwrap_or_else(|e| e.into_inner()).contains(&hash)
+}
+
+/// Natives that faulted in this run or an earlier one (the finds cache keeps them).
+pub fn faulted_list() -> Vec<u64> {
+    FAULTED.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Marks a native as faulting: never called again (the finds cache's `faults=`).
+pub fn add_faulted(hash: u64) {
+    let mut f = FAULTED.lock().unwrap_or_else(|e| e.into_inner());
+    if !f.contains(&hash) {
+        f.push(hash);
+    }
+}
+
+/// Whether the trainer may call `hash`: not one known to fault ([`candidates::FAULTS`], kept in
+/// code), and not one that faulted under the guard in this run or an earlier one.
+pub fn may_call(hash: u64) -> bool {
+    !candidates::FAULTS.contains(&hash) && !faulted(hash)
 }
 pub(crate) static QUEUE: LazyLock<Queue> = LazyLock::new(Queue::default);
 static SELFTEST_QUEUED: AtomicBool = AtomicBool::new(false);
@@ -205,7 +225,7 @@ pub fn game_tick() {
     stats::hold(TICKS.load(Relaxed), &QUEUE);
     let mut native = |hash: u64, args: &[u64]| {
         let rva = table.scan.find(hash)?;
-        if candidates::FAULTS.contains(&hash) || faulted(hash) {
+        if !may_call(hash) {
             return None;
         }
         // SAFETY: a handler the scan found in the mapped image, on the title's thread; the
@@ -230,6 +250,7 @@ pub fn game_tick() {
         vehicle::refresh_real(|| vehicle::real_models(&vehicle::live_read, table.base));
     }
     script::tick(&mut native);
+    ped::tick(&mut native);
     clock::tick(&mut native);
     god::hold(TICKS.load(Relaxed), stats::god_on(), &mut native);
     vehicle::spawn_tick(&mut native);

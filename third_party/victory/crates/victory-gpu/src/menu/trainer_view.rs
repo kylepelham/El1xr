@@ -29,6 +29,9 @@ pub const SET_UP_ROWS: &[&str] = &[
     "MOD_WEATHER_FIND",
     "MOD_VEHICLE_FIND",
     "MOD_CLOCK_FIND",
+    "MOD_HEADING_FIND",
+    "MOD_WEAPON_FIND",
+    "MOD_SEAT_FIND",
 ];
 
 /// (row, label, sentence) of every trainer row.
@@ -179,6 +182,36 @@ pub const COPY: &[(&str, &str, &str)] = &[
         "MOD_CLOCK_FIND",
         "Find clock pause",
         "Finds how to stop the clock.",
+    ),
+    (
+        "MOD_HEADING_FIND",
+        "Find heading",
+        "Finds how to turn the player and read where they face.",
+    ),
+    (
+        "MOD_WEAPON_FIND",
+        "Find weapon",
+        "Finds how to give weapons: hands you a pistol.",
+    ),
+    (
+        "MOD_SEAT_FIND",
+        "Find seat",
+        "Finds how to put you in a vehicle; may spawn one.",
+    ),
+    (
+        "MOD_HEADING",
+        "Heading",
+        "Turns you to face this many degrees.",
+    ),
+    (
+        "MOD_WEAPON_GIVE",
+        "Give weapon",
+        "Gives you a weapon by name, or all of them.",
+    ),
+    (
+        "MOD_SEAT",
+        "Get in vehicle",
+        "Puts you in the last vehicle spawned.",
     ),
     (
         "MOD_TP_NATIVE",

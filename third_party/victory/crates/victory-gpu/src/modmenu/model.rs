@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use super::queue::{Call, Outcome, Queue, Script};
-use super::{clock, finder, stats, teleport, vehicle, weather};
+use super::{clock, finder, ped, stats, teleport, vehicle, weather};
 use crate::menu::model::{Applied, Apply, Info, Kind, MenuModel, SetError};
 
 /// What an option does.
@@ -86,6 +86,8 @@ pub const HOLD: &[&str] = &[
 
 /// The finders' one value: a button that starts (or restarts) them; the row shows their progress.
 pub const RUN: &[&str] = &["run"];
+/// The Get in vehicle row's one value.
+pub const SEAT_CHOICE: &[&str] = &["seat"];
 /// One-press rows: the row shows what they will use, so each press is a change.
 pub const REFILL: &[&str] = &["refill"];
 pub const CLEAR: &[&str] = &["clear"];
@@ -489,6 +491,62 @@ pub const OPTIONS: &[Opt] = &[
     },
     Opt {
         info: info(
+            "MOD_WEAPON_FIND",
+            "Player",
+            "Find weapon (unverified)",
+            "Gives a pistol through each candidate and keeps the one under which a getter reads the pistol in hand.",
+            Kind::Choice(RUN),
+        ),
+        effect: Effect::Own {
+            get: ped::weapon_find_get,
+            set: ped::weapon_find_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_SEAT_FIND",
+            "Player",
+            "Find seat (unverified)",
+            "Spawns a vehicle if there is none, then calls each candidate and keeps the one that puts the player in it.",
+            Kind::Choice(RUN),
+        ),
+        effect: Effect::Own {
+            get: ped::seat_find_get,
+            set: ped::seat_find_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_WEAPON_GIVE",
+            "Player",
+            "Give weapon (unverified)",
+            "Gives a weapon by name or 0x hash, or all of them (script: weapon=).",
+            Kind::Text,
+        ),
+        effect: Effect::Own {
+            get: ped::weapon_get,
+            set: ped::weapon_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_SEAT",
+            "Player",
+            "Get in vehicle (unverified)",
+            "Puts the player in the last spawned vehicle (script: vehicle=).",
+            Kind::Choice(SEAT_CHOICE),
+        ),
+        effect: Effect::Own {
+            get: ped::last_get,
+            set: ped::seat_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
             "MOD_GOD_FIND",
             "Player",
             "Find invincible (unverified)",
@@ -836,6 +894,34 @@ pub const OPTIONS: &[Opt] = &[
         },
         verified: false,
     },
+    Opt {
+        info: info(
+            "MOD_HEADING_FIND",
+            "Teleport",
+            "Find heading (unverified)",
+            "Sets 137 through each float setter on the player, then 400 through those read back, and keeps the one that wraps to 40.",
+            Kind::Choice(RUN),
+        ),
+        effect: Effect::Own {
+            get: ped::heading_find_get,
+            set: ped::heading_find_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_HEADING",
+            "Teleport",
+            "Heading (unverified)",
+            "Turns the player to this many degrees (script: heading=).",
+            Kind::Text,
+        ),
+        effect: Effect::Own {
+            get: ped::heading_get,
+            set: ped::heading_set,
+        },
+        verified: false,
+    },
 ];
 
 /// `(row, line)` for rows whose help is too long for the row, sorted by row: the row shows the
@@ -850,6 +936,10 @@ pub const SHORT: &[(&str, &str)] = &[
     ("MOD_GET_SWEEP", "Logs every candidate getter, then those that changed 60 s later."),
     ("MOD_GOD_FIND", "Finds the invincible flag: a short fall does not hurt under it."),
     ("MOD_GOD_MODE", "Invincible flag (once found) and a health refill every 10 ticks."),
+    ("MOD_HEADING", "Turns the player to this many degrees through the found setter."),
+    ("MOD_HEADING_FIND", "Finds the heading setter and getter: a set of 400 reads back 40."),
+    ("MOD_SEAT", "Puts the player in the last spawned vehicle through the found seat native."),
+    ("MOD_SEAT_FIND", "Finds the native that seats the player in a vehicle; may spawn one."),
     ("MOD_TITLE_FPS", "The title's frame rate read through its own native (30 in game)."),
     ("MOD_TP_FIND", "Finds the teleport native: the one that moves the player 3 m."),
     ("MOD_TP_GOTO_1", "Moves the player to spot 1 and reads the position back."),
@@ -861,6 +951,8 @@ pub const SHORT: &[(&str, &str)] = &[
     ("MOD_VEHICLE_MODEL", "Steps through the title's vehicle registry for Spawn vehicle."),
     ("MOD_VEHICLE_NAME", "Picks the model Spawn vehicle spawns by name or 0x hash."),
     ("MOD_VEHICLE_SPAWN", "Spawns the picked (else found) model 4 m ahead of the player."),
+    ("MOD_WEAPON_FIND", "Finds the give-weapon native: a getter reads the pistol in hand."),
+    ("MOD_WEAPON_GIVE", "Gives a weapon by name or 0x hash, or all of them."),
     ("MOD_WEATHER", "Sets the weather to a type the title has, through the found setter."),
     ("MOD_WEATHER_FIND", "Finds the weather setter by reading the weather back, then restores."),
 ];
@@ -1251,7 +1343,7 @@ mod tests {
             "no ped, no read"
         );
         assert!(
-            working_status().starts_with("7 of 41 confirmed"),
+            working_status().starts_with("7 of 47 confirmed"),
             "{}",
             working_status()
         );

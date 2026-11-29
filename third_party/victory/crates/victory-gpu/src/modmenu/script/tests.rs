@@ -1,8 +1,8 @@
 use super::*;
 use crate::menu::model::{Applied, Apply, Info, SetError};
 use crate::modmenu::model::{
-    Effect, NATIVE_CLOCK_HOURS, NATIVE_CLOCK_MINUTES, NATIVE_GET_ENTITY_COORDS, NATIVE_PLAYER_PED_ID,
-    OPTIONS,
+    Effect, NATIVE_CLOCK_HOURS, NATIVE_CLOCK_MINUTES, NATIVE_GET_ENTITY_COORDS,
+    NATIVE_PLAYER_PED_ID, OPTIONS,
 };
 use crate::modmenu::teleport::pack;
 
@@ -52,7 +52,7 @@ impl MenuModel for Rows {
 
 /// A game world: the player at `pos`, a clock, a weather, and the finds the test gives.
 struct Fake {
-    has: [bool; 6],
+    has: [bool; 9],
     started: Vec<usize>,
     pos: [f32; 3],
     landed: Option<([f32; 3], [f32; 3])>,
@@ -61,10 +61,17 @@ struct Fake {
     /// Minutes into the day, and the weather's hash.
     time: u64,
     weather: u32,
+    heading: Option<f32>,
+    weapon: Option<u32>,
+    seated: bool,
+    ped_line: Option<String>,
+    spawn_line: Option<String>,
+    /// Finder stages that run but find nothing.
+    nothing: Vec<usize>,
 }
 
 impl Fake {
-    fn new(has: [bool; 6]) -> Self {
+    fn new(has: [bool; 9]) -> Self {
         Fake {
             has,
             started: Vec::new(),
@@ -74,6 +81,12 @@ impl Fake {
             saved: 0,
             time: 22 * 60,
             weather: weather::joaat("CLEAR"),
+            heading: None,
+            weapon: None,
+            seated: false,
+            ped_line: None,
+            spawn_line: None,
+            nothing: Vec::new(),
         }
     }
 
@@ -106,10 +119,32 @@ impl Fake {
                 self.time = u64::from(h) * 60 + u64::from(m);
             }
             "MOD_WEATHER" => self.weather = weather::joaat(&set.1),
+            "MOD_HEADING" if self.has[6] => {
+                self.heading = Some(set.1.parse::<f32>().unwrap().rem_euclid(360.0));
+                self.ped_line = Some("heading set".into());
+            }
+            "MOD_WEAPON_GIVE" if self.has[7] => {
+                let all = set.1 == "all";
+                self.weapon = if all {
+                    Some(weather::joaat("WEAPON_BAT"))
+                } else {
+                    ped::weapon_hash(&set.1)
+                };
+                self.ped_line = Some(format!("weapons given {}", set.1));
+            }
+            "MOD_WEAPON_GIVE" => self.ped_line = Some("weapons not given: run Find weapon".into()),
+            "MOD_VEHICLE_SPAWN" => {
+                self.spawn_line = Some("vehicle spawned Test Car at 0,0,0".into())
+            }
+            "MOD_SEAT" if self.has[8] => {
+                self.seated = true;
+                self.ped_line = Some("seated in Test Car".into());
+            }
+            "MOD_SEAT" => self.ped_line = Some("not seated: run Find seat".into()),
             r => {
                 if let Some(i) = STAGE_ROWS.iter().position(|s| *s == r) {
                     self.started.push(i);
-                    self.has[i] = true;
+                    self.has[i] = !self.nothing.contains(&i);
                 }
             }
         }
@@ -131,7 +166,19 @@ impl World for Fake {
         self.landed.take()
     }
     fn spawn_line(&mut self) -> Option<String> {
-        None
+        self.spawn_line.take()
+    }
+    fn ped_line(&mut self) -> Option<String> {
+        self.ped_line.take()
+    }
+    fn heading(&self, _: &mut Native) -> Option<f32> {
+        self.heading
+    }
+    fn weapon(&self, _: &mut Native) -> Option<u32> {
+        self.weapon
+    }
+    fn in_vehicle(&self, _: &mut Native) -> Option<(String, [f32; 3])> {
+        self.seated.then(|| ("Test Car".into(), self.pos))
     }
     fn wanted(&self, _: &mut Native) -> Option<i32> {
         None
@@ -170,6 +217,7 @@ fn run(script: &str, fake: &mut Fake, ticks: usize) -> (Vec<String>, Vec<(String
             saved: 0,
             time: fake.time,
             weather: fake.weather,
+            ..Fake::new(fake.has)
         };
         let mut call = |h: u64, a: &[u64]| snapshot.call(h, a);
         runner.tick(now, &mut rows, &mut call, fake, &mut |l| log.push(l));
@@ -257,6 +305,10 @@ fn every_action_sets_shipped_rows_or_says_what_is_missing() {
         "health=full",
         "where",
         "state",
+        "weapon=all",
+        "weapon=pistol",
+        "heading=90",
+        "teleport=1,2,3,180",
     ];
     for a in actions {
         let step = &parse(a).unwrap()[0];
@@ -266,8 +318,6 @@ fn every_action_sets_shipped_rows_or_says_what_is_missing() {
         }
     }
     for (a, says) in [
-        ("weapon=all", "weapon finder"),
-        ("heading=90", "heading finder"),
         ("camera=behind", "camera finder"),
         ("teleport=bridge", "placeholder"),
     ] {
@@ -278,15 +328,15 @@ fn every_action_sets_shipped_rows_or_says_what_is_missing() {
         assert!(
             Rows::default().set(row, "run").is_ok(),
             "{}",
-            finder::STAGES[i]
+            STAGE_NAMES[i]
         );
     }
-    assert_eq!(finder::STAGES.len(), STAGE_ROWS.len());
+    assert_eq!(finder::STAGES, &STAGE_NAMES[..6]);
 }
 
 #[test]
 fn steps_run_in_order_and_failures_say_why() {
-    let mut fake = Fake::new([true; 6]);
+    let mut fake = Fake::new([true; 9]);
     let (log, sets) = run(
         "state@0;teleport=1,2,3@1;weapon=all@1;teleport=marsh_airboat@1;time=22:00@2;weather=clear@2;where@3",
         &mut fake,
@@ -305,8 +355,10 @@ fn steps_run_in_order_and_failures_say_why() {
         script[1]
     );
     assert!(
-        script[2].starts_with("trainer script: weapon=all failed at_s=")
-            && script[2].contains("weapon finder")
+        script[2].starts_with("trainer script: weapon=all ok at_s=")
+            && script[2].contains("weapons given all"),
+        "{}",
+        script[2]
     );
     assert!(
         script[3].contains("teleport=marsh_airboat failed")
@@ -336,6 +388,7 @@ fn steps_run_in_order_and_failures_say_why() {
         sets,
         [
             "MOD_TP_TO=1,2,3",
+            "MOD_WEAPON_GIVE=all",
             "MOD_CLOCK_FREEZE=off",
             "MOD_CLOCK_SET_TIME=22:00",
             "MOD_CLOCK_FREEZE=on",
@@ -348,7 +401,7 @@ fn steps_run_in_order_and_failures_say_why() {
 
 #[test]
 fn missing_finds_run_their_finders_first_and_are_saved() {
-    let mut fake = Fake::new([false, true, false, true, true, true]);
+    let mut fake = Fake::new([false, true, false, true, true, true, true, true, true]);
     let (log, sets) = run("teleport=prison@0;weather=foggy@0", &mut fake, 60);
     assert!(
         log[0].contains("cached none; to run teleport,weather"),
@@ -375,8 +428,8 @@ fn missing_finds_run_their_finders_first_and_are_saved() {
 #[test]
 fn a_finder_that_finds_nothing_fails_the_steps_that_need_it() {
     struct Empty(Fake);
-    let mut fake = Fake::new([false; 6]);
-    fake.has = [false; 6];
+    let mut fake = Fake::new([false; 9]);
+    fake.has = [false; 9];
     let mut runner = Runner::new(parse("wanted=0@0").unwrap());
     let mut rows = Rows::default();
     let mut log = Vec::new();
@@ -410,10 +463,10 @@ fn a_finder_that_finds_nothing_fails_the_steps_that_need_it() {
 
 /// The line `tests/test_dev_trainer.py` parses: keep the two in step.
 pub const SAMPLE_STATE: &str = "trainer state: at_s=42.5 launch_s=75.0 pos=-1293.00,399.80,1.90 \
-heading=?(needs:heading-getter) time=22:30 paused=1 weather=CLEAR health=130/130 \
+heading=90.0 time=22:30 paused=1 weather=CLEAR health=130/130 \
 armor=?(needs:find-stats-armour-getter) wanted=0 invincible=?(needs:find-invincible) \
 vehicle=?(needs:ped-vehicle-getter) vehicle_pos=?(needs:ped-vehicle-getter) spawned=none \
-spawned_pos=none weapons=?(needs:weapon-finder) interior=?(needs:interior-getter) \
+spawned_pos=none weapon=WEAPON_PISTOL weapons=?(needs:has-weapon-getter) interior=?(needs:interior-getter) \
 camera=?(needs:camera-getter)";
 
 #[test]
@@ -430,6 +483,9 @@ fn the_state_line_has_every_field_and_names_what_it_cannot_read() {
         wanted: Some(0),
         invincible: None,
         spawned: None,
+        heading: Some(90.0),
+        weapon: Some(weather::joaat("WEAPON_PISTOL")),
+        vehicle: None,
     };
     assert_eq!(s.line(), SAMPLE_STATE);
     let before = State {
@@ -453,9 +509,9 @@ fn the_state_line_has_every_field_and_names_what_it_cannot_read() {
 
 #[test]
 fn a_state_read_live_fills_what_the_natives_give() {
-    let mut fake = Fake::new([true; 6]);
+    let mut fake = Fake::new([true; 9]);
     fake.paused = true;
-    let snapshot = Fake::new([true; 6]);
+    let snapshot = Fake::new([true; 9]);
     let mut call = |h: u64, a: &[u64]| snapshot.call(h, a);
     let s = State::read(Some(1.0), 2.0, &mut call, &fake);
     assert_eq!(s.pos, Some([10.0, 20.0, 30.0]));
@@ -468,11 +524,11 @@ fn a_state_read_live_fills_what_the_natives_give() {
 /// What `dev.py trainer-state --script` and `--trainer-from` make of [`SAMPLE_STATE`]
 /// (`tests/test_dev_trainer.py` checks it): keep the two in step.
 pub const SCRIPT_FROM_SAMPLE: &str =
-    "teleport=-1293.00,399.80,1.90@5;time=22:30@5;weather=CLEAR@5;state@5";
+    "teleport=-1293.00,399.80,1.90,90@5;time=22:30@5;weather=CLEAR@5;state@5";
 
 #[test]
 fn a_state_line_round_trips_through_a_script() {
-    let mut fake = Fake::new([true; 6]);
+    let mut fake = Fake::new([true; 9]);
     let (log, _) = run(SCRIPT_FROM_SAMPLE, &mut fake, 120);
     let line = log
         .iter()
@@ -481,7 +537,7 @@ fn a_state_line_round_trips_through_a_script() {
     let words = |l: &str| -> Vec<String> {
         l.split(' ')
             .filter(|w| {
-                ["pos=", "time=", "paused=", "weather="]
+                ["pos=", "heading=", "time=", "paused=", "weather="]
                     .iter()
                     .any(|k| w.starts_with(k))
             })
@@ -489,19 +545,91 @@ fn a_state_line_round_trips_through_a_script() {
             .collect()
     };
     assert_eq!(words(line), words(SAMPLE_STATE), "{line}");
-    assert_eq!(words(line).len(), 4);
+    assert_eq!(words(line).len(), 5);
 }
 
 #[test]
 fn the_operators_first_script_parses() {
     // AnyXboxX-coord/modmenu/plans/trainer_script_b1.toml.
-    let s = parse(
-        "state@3;teleport=prison@5;state@8;where@8;teleport=diner@12;state@15;time=22:00@18;state@21;\
-         weather=CLEAR@22;state@25;health=full@26;wanted=0@27;invincible=1@28;state@30;weapon=all@31;\
-         vehicle=found@32;state@40;vehicle=adder@42;state@50;teleport=prison@52;state@55;state@every=60",
-    )
-    .unwrap();
-    assert_eq!(s.len(), 22);
+    let s = parse(B1).unwrap();
+    assert_eq!(s.len(), 31);
     let runner = Runner::new(s);
-    assert_eq!((runner.steps.len(), runner.every.len()), (21, 1));
+    assert_eq!((runner.steps.len(), runner.every.len()), (30, 1));
+    for step in &runner.steps {
+        if !matches!(step.action, Action::Camera(_)) {
+            rows(&step.action).unwrap_or_else(|e| panic!("{}: {e}", step.text));
+        }
+    }
+}
+
+/// The operator's first open-world check (keep `trainer_script_b1.toml` in step).
+pub const B1: &str = "state@3;teleport=prison@5;state@8;where@8;\
+heading=90@10;state@11;teleport=diner@12;state@15;teleport=-1293.0,399.8,1.9,180@16;state@18;\
+time=22:00@18;state@21;weather=CLEAR@22;state@25;health=full@26;wanted=0@27;invincible=1@28;\
+state@30;weapon=pistol@31;state@32;weapon=all@33;state@34;vehicle=found@35;state@40;\
+vehicle=adder@42;state@50;camera=behind@51;teleport=prison@52;state@55;where@56;state@every=60";
+
+#[test]
+fn heading_weapons_and_the_seat_run_and_read_back() {
+    let mut fake = Fake::new([true; 9]);
+    let (log, sets) = run(
+        "teleport=1,2,3,370@0;heading=45@1;weapon=pistol@1;vehicle=found@1;state@2",
+        &mut fake,
+        600,
+    );
+    let line = |s: &str| {
+        log.iter()
+            .find(|l| l.contains(s))
+            .unwrap_or_else(|| panic!("{s} in {log:?}"))
+            .clone()
+    };
+    assert!(
+        line("teleport=1,2,3,370 ").contains(" ok ")
+            && line("teleport=1,2,3,370 ").contains("heading reads 10.0")
+    );
+    assert!(line("heading=45 ").contains(" ok ") && line("heading=45 ").contains("reads 45.0"));
+    assert!(line("weapon=pistol ").contains(" ok "));
+    let car = line("vehicle=found ");
+    assert!(
+        car.contains(" ok ") && car.contains("in Test Car: seated in Test Car"),
+        "{car}"
+    );
+    let state = line("trainer state: ");
+    assert!(
+        state.contains(" heading=45.0 ") && state.contains(" weapon=WEAPON_PISTOL "),
+        "{state}"
+    );
+    assert!(
+        state.contains(" vehicle=Test_Car vehicle_pos=1.00,2.00,3.00 "),
+        "{state}"
+    );
+    let rows: Vec<&str> = sets.iter().map(|s| s.0.as_str()).collect();
+    assert_eq!(
+        rows,
+        [
+            "MOD_TP_TO",
+            "MOD_HEADING",
+            "MOD_HEADING",
+            "MOD_WEAPON_GIVE",
+            "MOD_VEHICLE_NAME",
+            "MOD_VEHICLE_SPAWN",
+            "MOD_SEAT"
+        ]
+    );
+}
+
+#[test]
+fn without_a_seat_native_the_vehicle_still_spawns_and_says_why_it_is_empty() {
+    let mut has = [true; 9];
+    has[8] = false;
+    let mut fake = Fake::new(has);
+    fake.nothing.push(8);
+    let (log, _) = run("vehicle=found@0", &mut fake, 600);
+    let car = log.iter().find(|l| l.contains("vehicle=found ")).unwrap();
+    assert!(
+        car.contains(" failed ")
+            && car.contains("vehicle spawned Test Car")
+            && car.contains("not seated: run Find seat"),
+        "{car}"
+    );
 }

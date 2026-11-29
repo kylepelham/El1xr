@@ -41,18 +41,19 @@ def test_the_state_line_reads_every_field():
     assert s["time"] == "22:30" and s["paused"] is True and s["weather"] == "CLEAR"
     assert s["health"] == [130, 130] and s["wanted"] == 0
     assert s["spawned"] is None and s["spawned_pos"] is None
-    for field, need in [("heading", "heading-getter"), ("armor", "find-stats-armour-getter"),
+    assert s["heading"] == 90.0 and s["weapon"] == "WEAPON_PISTOL"
+    for field, need in [("armor", "find-stats-armour-getter"),
                         ("invincible", "find-invincible"), ("vehicle", "ped-vehicle-getter"),
-                        ("weapons", "weapon-finder"), ("interior", "interior-getter"), ("camera", "camera-getter")]:
+                        ("weapons", "has-weapon-getter"), ("interior", "interior-getter"), ("camera", "camera-getter")]:
         assert s[field] is None and s["needs"][field] == need
-    assert set(s) >= {"at_s", "pos", "heading", "time", "paused", "weather", "health", "armor", "wanted",
+    assert set(s) >= {"at_s", "pos", "heading", "time", "paused", "weather", "health", "armor", "wanted", "weapon",
                       "invincible", "vehicle", "vehicle_pos", "weapons", "interior", "camera"}
     with pytest.raises(ValueError):
         dev_trainer.parse_state("trainer script: state ok")
 
 
 def test_a_spawned_car_and_known_heading_read_back():
-    line = SAMPLE.replace("heading=?(needs:heading-getter)", "heading=90.5").replace(
+    line = SAMPLE.replace("heading=90.0", "heading=90.5").replace(
         "spawned=none spawned_pos=none", "spawned=Pegassi_Zentorno spawned_pos=1.00,2.00,3.00")
     s = dev_trainer.parse_state(line)
     assert s["heading"] == 90.5 and "heading" not in s["needs"]
@@ -108,7 +109,9 @@ def test_a_state_round_trips_through_its_script():
     assert dev_trainer.script_from_state(s) == rust_const("SCRIPT_FROM_SAMPLE")
     running = dict(s, paused=False)
     assert dev_trainer.script_from_state(running, at=20) == (
-        "teleport=-1293.00,399.80,1.90@20;time=22:30@20;freeze=0@20;weather=CLEAR@20;state@20")
+        "teleport=-1293.00,399.80,1.90,90@20;time=22:30@20;freeze=0@20;weather=CLEAR@20;state@20")
+    no_heading = dict(s, heading=None)
+    assert dev_trainer.script_from_state(no_heading).startswith("teleport=-1293.00,399.80,1.90@5;")
     with pytest.raises(ValueError, match="no position"):
         dev_trainer.script_from_state(dev_trainer.parse_state(SAMPLE.replace("pos=-1293.00,399.80,1.90",
                                                                              "pos=?(needs:player)")))

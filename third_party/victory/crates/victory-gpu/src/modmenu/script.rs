@@ -11,9 +11,10 @@
 //!
 //! Actions: `teleport=<x>,<y>,<z>[,<heading>]` or `teleport=<place>` ([`super::places`]),
 //! `time=<hh:mm>` (sets the clock and freezes it there), `freeze=0|1`, `weather=<name>`,
-//! `vehicle=<name, 0x hash or found>` (spawned 4 m away), `invincible=0|1`, `wanted=<0..5>`,
-//! `health=full`, `where`, `state`; `weapon=`, `heading=` and `camera=` parse but fail until the
-//! trainer has natives for them.
+//! `vehicle=<name, 0x hash or found>` (spawned 4 m away, the player put in it), `heading=<deg>`,
+//! `weapon=<name, 0x hash or all>`, `invincible=0|1`, `wanted=<0..5>`, `health=full`, `where`,
+//! `state`; `camera=` parses but fails until the trainer has a camera native ([`NO_CAMERA`]).
+//! Heading, weapons and the seat come from [`super::ped`]'s finders.
 //!
 //! Before the first step the script runs the finders its actions need that the finds cache
 //! ([`super::found`]) lacks, one after another, logs each, and saves what they found to the cache.
@@ -27,7 +28,7 @@ use std::sync::{LazyLock, Mutex};
 use super::model::parse_hhmm;
 use super::stats::{NATIVE_HEALTH, NATIVE_MAX_HEALTH};
 use super::teleport::{self, Native, coords, dist, parse_xyz, player};
-use super::{clock, finder, found, god, places, stats, vehicle, weather};
+use super::{clock, finder, found, god, ped, places, stats, vehicle, weather};
 use crate::menu::model::MenuModel;
 
 pub const VAR: &str = "VICTORY_TRAINER_SCRIPT";
@@ -73,30 +74,37 @@ pub struct Step {
     pub when: When,
 }
 
-/// Why an action cannot run in this build: no native for it is mapped.
-pub const NO_WEAPON: &str =
-    "no give-weapon native is mapped in the trainer yet (needs a weapon finder)";
-pub const NO_HEADING: &str =
-    "no heading setter is mapped in the trainer yet (needs a heading finder)";
-pub const NO_CAMERA: &str = "no camera native is mapped in the trainer yet (needs a camera finder)";
-const NOT_SEATED: &str = "not seated: no set-into-vehicle native is mapped yet";
+/// Why `camera=` cannot run in this build: no camera native is mapped, and none could be picked
+/// offline safely (a camera getter takes no argument, and calling unknown no-argument natives has
+/// side effects); the census of what the title's own scripts call names candidates first.
+pub const NO_CAMERA: &str = "no camera native is mapped in the trainer yet (needs a camera finder over the natives the title's scripts call: run with VICTORY_MOD_MENU_CENSUS=1)";
 
-/// Find all's stages ([`finder::STAGES`]): the row that starts each and what it finds.
-pub const STAGE_ROWS: [&str; 6] = [
+/// The finders: Find all's stages ([`finder::STAGES`]), then heading, weapon and seat
+/// ([`super::ped`]); the row that starts each, its name and what it finds.
+pub const STAGE_ROWS: [&str; 9] = [
     "MOD_TP_FIND",
     "MOD_FIND_STATS",
     "MOD_WEATHER_FIND",
     "MOD_VEHICLE_FIND",
     "MOD_CLOCK_FIND",
     "MOD_GOD_FIND",
+    "MOD_HEADING_FIND",
+    "MOD_WEAPON_FIND",
+    "MOD_SEAT_FIND",
 ];
-const STAGE_WHAT: [&str; 6] = [
+pub const STAGE_NAMES: [&str; 9] = [
+    "teleport", "stats", "weather", "vehicle", "clock", "god", "heading", "weapon", "seat",
+];
+const STAGE_WHAT: [&str; 9] = [
     "teleport native (Find teleport)",
     "health, armour and wanted setters (Find stats)",
     "weather setter (Find weather)",
     "vehicle spawn natives (Find vehicle)",
     "clock pause native (Find clock pause)",
     "invincible flag (Find invincible)",
+    "heading setter and getter (Find heading)",
+    "give-weapon native and weapon getter (Find weapon)",
+    "seat native (Find seat)",
 ];
 
 /// A finder gets this long before the script gives up on it and goes on.
@@ -252,7 +260,16 @@ pub fn parse(script: &str) -> Result<Vec<Step>, String> {
 pub fn rows(action: &Action) -> Result<Vec<(&'static str, String)>, String> {
     let onoff = |b: bool| if b { "on" } else { "off" }.to_string();
     Ok(match action {
-        Action::Teleport { to: [x, y, z], .. } => vec![("MOD_TP_TO", format!("{x},{y},{z}"))],
+        Action::Teleport {
+            to: [x, y, z],
+            heading,
+        } => {
+            let mut r = vec![("MOD_TP_TO", format!("{x},{y},{z}"))];
+            if let Some(h) = heading {
+                r.push(("MOD_HEADING", h.to_string()));
+            }
+            r
+        }
         Action::Placeholder(p) => {
             return Err(format!(
                 "place {p} has no coordinates yet (a placeholder): fill it from a trainer where line"
@@ -268,14 +285,15 @@ pub fn rows(action: &Action) -> Result<Vec<(&'static str, String)>, String> {
         Action::Vehicle(v) => vec![
             ("MOD_VEHICLE_NAME", v.clone()),
             ("MOD_VEHICLE_SPAWN", "spawn".into()),
+            ("MOD_SEAT", "seat".into()),
         ],
         Action::Invincible(b) => vec![("MOD_GOD_MODE", onoff(*b))],
         Action::Wanted(n) => vec![("MOD_WANTED_LEVEL", n.to_string())],
         Action::HealthFull => vec![("MOD_HEALTH_REFILL", "refill".into())],
         Action::Where => vec![("MOD_TP_WHERE", "log".into())],
         Action::State => Vec::new(),
-        Action::Weapon(_) => return Err(NO_WEAPON.into()),
-        Action::Heading(_) => return Err(NO_HEADING.into()),
+        Action::Weapon(w) => vec![("MOD_WEAPON_GIVE", w.clone())],
+        Action::Heading(h) => vec![("MOD_HEADING", h.to_string())],
         Action::Camera(_) => return Err(NO_CAMERA.into()),
     })
 }
@@ -283,19 +301,32 @@ pub fn rows(action: &Action) -> Result<Vec<(&'static str, String)>, String> {
 /// The finder stages ([`finder::STAGES`]) an action needs.
 pub fn needs(action: &Action) -> &'static [usize] {
     match action {
-        Action::Teleport { .. } => &[0],
+        Action::Teleport { heading: None, .. } => &[0],
+        Action::Teleport { .. } => &[0, 6],
         Action::Invincible(true) => &[0, 1, 5],
         Action::Wanted(_) | Action::HealthFull => &[1],
         Action::Weather(_) => &[2],
-        Action::Vehicle(_) => &[3],
+        Action::Vehicle(_) => &[0, 3, 8],
+        Action::Heading(_) => &[6],
+        Action::Weapon(_) => &[7],
         _ => &[],
     }
+}
+
+/// Stages an action runs without: a teleport without its heading, a vehicle the player is not
+/// seated in (and the teleport only Find seat uses); the check says what was missed.
+fn soft(action: &Action, stage: usize) -> bool {
+    matches!(
+        (action, stage),
+        (Action::Teleport { .. }, 6) | (Action::Vehicle(_), 0 | 8)
+    )
 }
 
 /// Game ticks between the last row set and the read back.
 fn settle(action: &Action) -> u32 {
     match action {
-        Action::Vehicle(_) => vehicle::LOAD_TICKS * 5,
+        Action::Vehicle(_) => vehicle::LOAD_TICKS * 6,
+        Action::Weapon(_) | Action::Heading(_) => 10,
         Action::Teleport { .. } => 10,
         Action::Invincible(_) => 15,
         _ => 5,
@@ -320,6 +351,13 @@ pub trait World {
     fn invincible(&self) -> Option<bool>;
     /// The last spawned vehicle: model and handle.
     fn spawned(&self) -> Option<(u32, [u64; 2])>;
+    /// The last heading, weapon or seat line, once per action.
+    fn ped_line(&mut self) -> Option<String>;
+    fn heading(&self, call: &mut Native) -> Option<f32>;
+    /// The weapon in hand.
+    fn weapon(&self, call: &mut Native) -> Option<u32>;
+    /// The trainer's spawned vehicle when the player sits in it: its name and position.
+    fn in_vehicle(&self, call: &mut Native) -> Option<(String, [f32; 3])>;
 }
 
 /// The live trainer.
@@ -333,11 +371,33 @@ impl World for Live {
             2 => weather::found().is_some(),
             3 => vehicle::found().is_some(),
             4 => clock::found().is_some(),
-            _ => god::found().is_some(),
+            5 => god::found().is_some(),
+            6 => ped::heading_found().is_some(),
+            7 => ped::weapon_found().is_some(),
+            _ => ped::seat_found().is_some(),
         }
     }
     fn stage_done(&self, stage: usize) -> bool {
-        finder::stage_done(stage)
+        if stage < 6 {
+            finder::stage_done(stage)
+        } else {
+            ped::find_done(stage - 6)
+        }
+    }
+    fn ped_line(&mut self) -> Option<String> {
+        ped::take_line()
+    }
+    fn heading(&self, call: &mut Native) -> Option<f32> {
+        let p = player(call)?;
+        ped::heading(call, p)
+    }
+    fn weapon(&self, call: &mut Native) -> Option<u32> {
+        let p = player(call)?;
+        ped::weapon(call, p)
+    }
+    fn in_vehicle(&self, call: &mut Native) -> Option<(String, [f32; 3])> {
+        let p = player(call)?;
+        ped::in_spawned(call, p).map(|(m, at)| (vehicle::label(m), at))
     }
     fn save_finds(&mut self) -> String {
         let line = found::format();
@@ -390,6 +450,11 @@ pub struct State {
     pub invincible: Option<bool>,
     /// The last vehicle the trainer spawned: name and position.
     pub spawned: Option<(String, Option<[f32; 3]>)>,
+    pub heading: Option<f32>,
+    /// The weapon in hand.
+    pub weapon: Option<u32>,
+    /// The trainer's vehicle when the player sits in it.
+    pub vehicle: Option<(String, [f32; 3])>,
 }
 
 fn unknown(needs: &str) -> String {
@@ -417,6 +482,9 @@ impl State {
             .spawned()
             .map(|(m, h)| (vehicle::label(m), coords(call, h)));
         State {
+            heading: world.heading(call),
+            weapon: world.weapon(call),
+            vehicle: world.in_vehicle(call),
             at_s,
             launch_s,
             pos,
@@ -441,7 +509,10 @@ impl State {
             ),
             ("launch_s", format!("{:.1}", self.launch_s)),
             ("pos", or(self.pos.map(xyz), "player")),
-            ("heading", unknown("heading-getter")),
+            (
+                "heading",
+                or(self.heading.map(|h| format!("{h:.1}")), "find-heading"),
+            ),
             (
                 "time",
                 or(self.time.map(|(h, m)| format!("{h:02}:{m:02}")), "clock"),
@@ -473,8 +544,20 @@ impl State {
                     "find-invincible",
                 ),
             ),
-            ("vehicle", unknown("ped-vehicle-getter")),
-            ("vehicle_pos", unknown("ped-vehicle-getter")),
+            (
+                "vehicle",
+                or(
+                    self.vehicle.as_ref().map(|v| v.0.replace(' ', "_")),
+                    "ped-vehicle-getter",
+                ),
+            ),
+            (
+                "vehicle_pos",
+                or(
+                    self.vehicle.as_ref().map(|v| xyz(v.1)),
+                    "ped-vehicle-getter",
+                ),
+            ),
             (
                 "spawned",
                 self.spawned
@@ -488,7 +571,11 @@ impl State {
                     Some((_, p)) => or(p.map(xyz), "spawned-entity"),
                 },
             ),
-            ("weapons", unknown("weapon-finder")),
+            (
+                "weapon",
+                or(self.weapon.map(ped::weapon_name), "find-weapon"),
+            ),
+            ("weapons", unknown("has-weapon-getter")),
             ("interior", unknown("interior-getter")),
             ("camera", unknown("camera-getter")),
         ];
@@ -634,7 +721,7 @@ impl Runner {
         }
         let missing: Vec<&str> = needs(&step.action)
             .iter()
-            .filter(|&&i| !world.has(i))
+            .filter(|&&i| !world.has(i) && !soft(&step.action, i))
             .map(|&i| STAGE_WHAT[i])
             .collect();
         let rows = match rows(&step.action) {
@@ -712,7 +799,7 @@ impl Runner {
             let (have, run): (Vec<usize>, Vec<usize>) =
                 want.into_iter().partition(|&i| world.has(i));
             let names = |v: &[usize]| {
-                let n: Vec<&str> = v.iter().map(|&i| finder::STAGES[i]).collect();
+                let n: Vec<&str> = v.iter().map(|&i| STAGE_NAMES[i]).collect();
                 if n.is_empty() {
                     "none".to_string()
                 } else {
@@ -731,7 +818,7 @@ impl Runner {
             if world.stage_done(i) && took > 0.0 {
                 log(format!(
                     "trainer script: finder {} done at_s={w:.1} in {took:.1} s ({})",
-                    finder::STAGES[i],
+                    STAGE_NAMES[i],
                     if world.has(i) {
                         "found"
                     } else {
@@ -741,7 +828,7 @@ impl Runner {
             } else if took > FINDER_TIMEOUT_S {
                 log(format!(
                     "trainer script: finder {} failed at_s={w:.1} (not done after {FINDER_TIMEOUT_S} s)",
-                    finder::STAGES[i]
+                    STAGE_NAMES[i]
                 ));
             } else {
                 return false;
@@ -762,12 +849,12 @@ impl Runner {
         self.ran_finders = true;
         log(format!(
             "trainer script: finder {} started at_s={w:.1}",
-            finder::STAGES[i]
+            STAGE_NAMES[i]
         ));
         if let Err(e) = model.set(STAGE_ROWS[i], "run") {
             log(format!(
                 "trainer script: finder {} failed ({e:?})",
-                finder::STAGES[i]
+                STAGE_NAMES[i]
             ));
             finders.remove(0);
             return false;
@@ -775,6 +862,12 @@ impl Runner {
         self.finder = Some((i, w));
         false
     }
+}
+
+/// Whether two headings are within 2 degrees of each other, around the circle.
+pub fn near_deg(a: f32, b: f32) -> bool {
+    let d = (a - b).rem_euclid(360.0);
+    d.min(360.0 - d) <= 2.0
 }
 
 /// Reads back what an action set: what it reads, or why it failed.
@@ -785,10 +878,28 @@ fn check(action: &Action, call: &mut Native, world: &mut dyn World) -> Result<St
                 "no position read back: the teleport did not run (no player or no teleport native)",
             )?;
             let off = dist(now, aim);
-            let heading = if heading.is_some() {
-                format!("; heading not set: {NO_HEADING}")
-            } else {
-                String::new()
+            let heading = match heading {
+                None => String::new(),
+                Some(want) => {
+                    let line = world.ped_line().unwrap_or_default();
+                    match world.heading(call) {
+                        Some(h) if near_deg(h, *want) => format!("; heading reads {h:.1}"),
+                        Some(h) => {
+                            return Err(format!(
+                                "landed {}, {off:.2} m off; heading reads {h:.1}, not {want}",
+                                xyz(now)
+                            ));
+                        }
+                        None => format!(
+                            "; heading not set: {}",
+                            if line.is_empty() {
+                                format!("not found: {}", STAGE_WHAT[6])
+                            } else {
+                                line
+                            }
+                        ),
+                    }
+                }
             };
             if off <= TP_NEAR {
                 Ok(format!("landed {}, {off:.2} m off{heading}", xyz(now)))
@@ -825,10 +936,34 @@ fn check(action: &Action, call: &mut Native, world: &mut dyn World) -> Result<St
             }
         }
         Action::Vehicle(_) => match world.spawn_line() {
-            Some(l) if l.starts_with("vehicle spawned") => Ok(format!("{l}; {NOT_SEATED}")),
+            Some(l) if l.starts_with("vehicle spawned") => {
+                let seat = world
+                    .ped_line()
+                    .unwrap_or_else(|| "not seated: no seat result".into());
+                match world.in_vehicle(call) {
+                    Some((name, _)) => Ok(format!("{l}; in {name}: {seat}")),
+                    None => Err(format!("{l}; {seat}")),
+                }
+            }
             Some(l) => Err(l),
             None => Err("no spawn result in time".into()),
         },
+        Action::Heading(want) => {
+            let line = world.ped_line().unwrap_or_default();
+            match world.heading(call) {
+                Some(h) if near_deg(h, *want) => Ok(format!("reads {h:.1}")),
+                Some(h) => Err(format!("reads {h:.1}; {line}")),
+                None => Err(format!("heading not readable; {line}")),
+            }
+        }
+        Action::Weapon(_) => {
+            let line = world.ped_line().ok_or("no give result in time")?;
+            if line.starts_with("weapons given") {
+                Ok(line)
+            } else {
+                Err(line)
+            }
+        }
         Action::Invincible(b) => match world.invincible() {
             Some(on) if on == *b => Ok(format!("invincible={}", u8::from(on))),
             Some(on) => Err(format!("invincible={}", u8::from(on))),
@@ -857,11 +992,9 @@ fn check(action: &Action, call: &mut Native, world: &mut dyn World) -> Result<St
                 .ok_or("no player position")?;
             Ok(format!("pos={}", xyz(at)))
         }
-        Action::State
-        | Action::Placeholder(_)
-        | Action::Weapon(_)
-        | Action::Heading(_)
-        | Action::Camera(_) => Err("nothing to check".into()),
+        Action::State | Action::Placeholder(_) | Action::Camera(_) => {
+            Err("nothing to check".into())
+        }
     }
 }
 

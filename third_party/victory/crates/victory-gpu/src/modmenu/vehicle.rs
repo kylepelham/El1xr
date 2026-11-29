@@ -330,6 +330,10 @@ pub fn name_get() -> String {
 static SPAWNED: Mutex<Option<(u32, [u64; 2])>> = Mutex::new(None);
 static SPAWN_NEW: AtomicBool = AtomicBool::new(false);
 
+pub fn spawning() -> bool {
+    SPAWNING.load(Relaxed)
+}
+
 pub fn spawned() -> Option<(u32, [u64; 2])> {
     *lock(&SPAWNED)
 }
