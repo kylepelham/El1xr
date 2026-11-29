@@ -331,8 +331,14 @@ pub fn translation_fingerprint() -> Vec<u8> {
     for name in env!("VICTORY_SHADER_SWITCHES").split(',').filter(|n| !n.is_empty()) {
         out.extend_from_slice(name.as_bytes());
         out.push(b'=');
-        if let Some(value) = std::env::var_os(name) {
-            out.extend_from_slice(value.as_encoded_bytes());
+        // (hotswap) A translation under an overlay is keyed by the overlay's values.
+        match crate::hot::var(name) {
+            Some(value) => out.extend_from_slice(value.unwrap_or_default().as_bytes()),
+            None => {
+                if let Some(value) = std::env::var_os(name) {
+                    out.extend_from_slice(value.as_encoded_bytes());
+                }
+            }
         }
         out.push(0);
     }
@@ -817,7 +823,7 @@ pub fn wave_collapse() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_WAVE_COLLAPSE").is_ok_and(|v| v.trim() == "1"))
+    crate::hot::flag("VICTORY_WAVE_COLLAPSE", &ON, |v| v.is_some_and(|v| v.trim() == "1"))
 }
 
 #[cfg(test)]
