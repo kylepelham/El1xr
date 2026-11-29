@@ -77,6 +77,7 @@ pub(crate) fn world_ms() -> Option<u64> {
 /// The world's first frame (`crate::draw`, the first pass over the heap's
 /// buffer views).
 pub(crate) fn world_frame() {
+    victory_core::WORLD_SEEN.store(true, Ordering::Relaxed);
     if !WORLD.load(Ordering::Relaxed) {
         let at = crate::host::now_ms() + 1;
         let _ = WORLD_AT.compare_exchange(0, at, Ordering::Relaxed, Ordering::Relaxed);
