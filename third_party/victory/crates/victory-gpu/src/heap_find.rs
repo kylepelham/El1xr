@@ -516,13 +516,26 @@ fn raw_addresses(words: &[u32; 8]) -> [u64; 2] {
     [((w1 & 0xff) << 32 | w0) << 8, (w1 & 0xffff) << 32 | w0]
 }
 
+/// Whether `words` can be a GFX10 image descriptor: a texture type (8-15 in word 3's top
+/// bits), a format, and a size the card allows. (#115) Part AF p0's 74 "raw slots" inside
+/// the Bink target (`0xbf00d9000`..`0xbf0137000`) were none: type 0, format 0 in 68, heights
+/// all 7171-7176 and floats (1.0, 4.0) among the words: other data in the heap's memory whose
+/// first word only happened to read as an address there.
+fn image_like(words: &[u32; 8]) -> bool {
+    let kind = words[3] >> 28;
+    let format = words[1] >> 20 & 0x1ff;
+    let width = ((words[2] & 0x3fff) << 2 | words[1] >> 30) + 1;
+    let height = (words[2] >> 14 & 0xffff) + 1;
+    kind >= 8 && format != 0 && width <= 16384 && height <= 16384
+}
+
 /// Which reading of a raw descriptor lies in `spans`, if one does.
 fn raw_hit(words: &[u32; 8], spans: &[(u64, u64)]) -> Option<&'static str> {
     let [image, buffer] = raw_addresses(words);
     let inside = |a: u64| a != 0 && spans.iter().any(|&(lo, hi)| lo <= a && a < hi);
-    if inside(image) {
+    if inside(image) && image_like(words) {
         Some("image")
-    } else if inside(buffer) {
+    } else if inside(buffer) && words[3] >> 30 == 0 && words[2] != 0 {
         Some("buffer")
     } else {
         None
@@ -946,16 +959,37 @@ mod tests {
         let target = (0xb_9d00_0000u64, 0xb_9d00_0000u64 + 736 * 1280 * 4);
         let mut image = [0u32; 8];
         image[0] = (0xb_9d00_0000u64 >> 8) as u32;
-        image[1] = 0x1234_5600;
+        // format 56, 736x1280 (width - 1 = 735: low 2 bits in word 1, the rest in word 2), 2D
+        image[1] = 56 << 20 | (735 & 3) << 30;
+        image[2] = 735 >> 2 | 1279 << 14;
+        image[3] = 9 << 28;
         assert_eq!(raw_addresses(&image)[0], 0xb_9d00_0000);
         assert_eq!(raw_hit(&image, &[target]), Some("image"));
         let mut buffer = [0u32; 8];
         buffer[0] = 0x9d01_0000;
         buffer[1] = 0x000b;
+        buffer[2] = 4096;
         assert_eq!(raw_hit(&buffer, &[target]), Some("buffer"));
         assert_eq!(raw_hit(&[0; 8], &[target]), None);
         image[0] = (0xa_0000_0000u64 >> 8) as u32;
         assert_eq!(raw_hit(&image, &[target]), None);
+    }
+
+    /// (#115) The words Part AF p0 logged as raw image slots inside the Bink target are not
+    /// image descriptors (type 0, format 0 or nonsense, ~7175 rows) and are not found.
+    #[test]
+    fn data_that_only_starts_like_an_address_is_no_raw_slot() {
+        let bink = (0xb_f000_0000u64, 0xb_f000_0000u64 + 736 * 1280 * 4);
+        for words in [
+            [0x0bf0_0df0, 0, 0x0701_cfb5, 0xc0, 0, 0, 0x0c00_0e00, 0],
+            [0x0bf0_0f40, 0x4080_0000, 0x0700_9bb8, 0xbe, 0, 0x6105_ca88, 0x0be0_0f30, 0x3f80_0000],
+            [0x0bf0_1370, 0x6b0d_0000, 0x0701_f4d2, 0xbe, 0, 0x6104_3b77, 0x0be0_1360, 0],
+        ] {
+            let at = raw_addresses(&words)[0];
+            assert!(bink.0 <= at && at < bink.1, "{words:08x?} reads as an address in it");
+            assert!(!image_like(&words), "{words:08x?}");
+            assert_eq!(raw_hit(&words, &[bink]), None, "{words:08x?}");
+        }
     }
 
     /// Memory meets a span when the two overlap at all.
