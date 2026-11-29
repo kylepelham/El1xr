@@ -84,6 +84,11 @@ pub(crate) fn restart(interval: Duration) {
     });
 }
 
+/// The clock's interval, once the title (or a restart) has set one.
+pub(crate) fn interval() -> Option<Duration> {
+    clock().as_ref().map(|c| c.interval)
+}
+
 /// (bootfast) Our clock started again from now at its own interval, after
 /// the last tick handed out: frame waits that did not sleep
 /// (`VICTORY_LOAD_UNPACED`) took ticks ahead of the clock, and paced again

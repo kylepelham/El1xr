@@ -271,6 +271,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_PREPARE_PRUNE_SAFE", "Keeps uploaded textures bound and frees prepared ones later."),
     ("VICTORY_PRESENT_BESIDE", "Presents on a thread of their own so the next frame prepares meanwhile."),
     ("VICTORY_PRESENT_OWN_FRAME", "A present waits for its own frame's work to finish first."),
+    ("VICTORY_PRESENT_PACE", "Shows every world frame for the same number of display refreshes."),
     ("VICTORY_PROBE_MISS_SKY", "Scales missed screen-probe sky weight; 0 keeps world irradiance probes."),
     ("VICTORY_PROBE_NO_AMBIENT", "Skips the diffuse ambient stand-in with PROBE_TRACE=1; keeps air on."),
     ("VICTORY_PROBE_TRACE", "Runs the screen probes' ray traces as clean misses, not stale records."),
