@@ -825,6 +825,9 @@ pub(crate) fn let_go_idle() {
     // is reset: one only the table holds is named by no list, recorded or
     // running.
     let (mut went, mut bytes) = (0u64, 0u64);
+    // (`VICTORY_REAP_IDLE`) Held past the removal, then dropped on the reaper.
+    let reap = crate::reap_idle::on();
+    let mut held = Vec::new();
     map.retain(|&resource, s| {
         let used = s.used.load(Relaxed);
         let keep = Arc::strong_count(s) > 1 || !crate::host::long_ago(used, hold_ms, hold_frames);
@@ -840,9 +843,15 @@ pub(crate) fn let_go_idle() {
             LET_GO[1].fetch_add(s.bytes, Relaxed);
             went += 1;
             bytes += s.bytes;
+            if reap {
+                held.push(s.clone());
+            }
         }
         keep
     });
+    if !held.is_empty() {
+        crate::reap_idle::hand(held);
+    }
     if went > 0 {
         crate::flicker_catch::periodic::ran(crate::flicker_catch::periodic::Task::StagingGone);
         crate::host::trail(|| {
@@ -2379,9 +2388,10 @@ impl Staging {
 pub(crate) fn unstage(resource: This) {
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(map) = map.as_mut()
-        && map.remove(&(resource as usize)).is_some()
+        && let Some(gone) = map.remove(&(resource as usize))
     {
         crate::resource::set_staged_first(resource, u32::MAX);
+        crate::reap_idle::hand(gone);
     }
 }
 
