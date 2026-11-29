@@ -18,6 +18,15 @@
 //! prior writes. If any group is malformed, uses split barriers or unknown
 //! bits, or the command list does not support `ID3D12GraphicsCommandList7`,
 //! emission falls back to the existing legacy global UAV barrier.
+//!
+//! (perfgpu #410, round 2) The merged barrier is recorded only when
+//! [`valid::valid_global`] accepts it and the device reports
+//! `EnhancedBarriersSupported`; otherwise the call takes the legacy barrier.
+//! Round 1 recorded a depth-stencil access the runtime refuses in a global
+//! barrier, so the list failed to close. Line on the first refused barrier
+//! and at powers of two from 1024: `enhanced barrier merge refused`.
+
+mod valid;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -72,6 +81,7 @@ static ON: victory_core::settings::Live =
 static EMITTED: AtomicU64 = AtomicU64::new(0);
 static SKIPPED: AtomicU64 = AtomicU64::new(0);
 static FALLBACK: AtomicU64 = AtomicU64::new(0);
+static REFUSED: AtomicU64 = AtomicU64::new(0);
 
 /// Merged global barrier words `(sync_before, sync_after, access_before, access_after)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -222,7 +232,7 @@ pub(crate) fn try_emit(list: &crate::host::HostList, count: u32, groups: *const 
     if !ON.get_bool() {
         return false;
     }
-    let Some(list7) = list.list7.as_ref() else {
+    let Some(list7) = list.list7.as_ref().filter(|_| supported(&list.list)) else {
         FALLBACK.fetch_add(1, Ordering::Relaxed);
         return false;
     };
@@ -237,66 +247,126 @@ pub(crate) fn try_emit(list: &crate::host::HostList, count: u32, groups: *const 
             SKIPPED.fetch_add(1, Ordering::Relaxed);
             true
         }
-        Some(Some(m)) => {
-            use windows::Win32::Graphics::Direct3D12::{
-                D3D12_BARRIER_ACCESS, D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0,
-                D3D12_BARRIER_SYNC, D3D12_BARRIER_TYPE_GLOBAL, D3D12_BUFFER_BARRIER,
-                D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER,
-            };
-            const _: () = assert!(size_of::<D3D12_BARRIER_GROUP>() == 16);
-            const _: () = assert!(size_of::<D3D12_GLOBAL_BARRIER>() == 16);
-            const _: () = assert!(size_of::<D3D12_BUFFER_BARRIER>() == 40);
-            const _: () = assert!(size_of::<D3D12_TEXTURE_BARRIER>() == 64);
-            {
-                use windows::Win32::Graphics::Direct3D12::*;
-                const _: () = assert!(SYNC_NONE == D3D12_BARRIER_SYNC_NONE.0 as u32);
-                const _: () = assert!(SYNC_ALL == D3D12_BARRIER_SYNC_ALL.0 as u32);
-                const _: () = assert!(SYNC_DRAW == D3D12_BARRIER_SYNC_DRAW.0 as u32);
-                const _: () = assert!(SYNC_INDEX_INPUT == D3D12_BARRIER_SYNC_INDEX_INPUT.0 as u32);
-                const _: () = assert!(SYNC_VERTEX_SHADING == D3D12_BARRIER_SYNC_VERTEX_SHADING.0 as u32);
-                const _: () = assert!(SYNC_PIXEL_SHADING == D3D12_BARRIER_SYNC_PIXEL_SHADING.0 as u32);
-                const _: () = assert!(SYNC_COMPUTE_SHADING == D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32);
-                const _: () = assert!(SYNC_RAYTRACING == D3D12_BARRIER_SYNC_RAYTRACING.0 as u32);
-                const _: () = assert!(SYNC_ALL_SHADING == D3D12_BARRIER_SYNC_ALL_SHADING.0 as u32);
-                const _: () = assert!(SYNC_SPLIT == D3D12_BARRIER_SYNC_SPLIT.0 as u32);
-                const _: () = assert!(ACCESS_COMMON == D3D12_BARRIER_ACCESS_COMMON.0 as u32);
-                const _: () = assert!(ACCESS_VERTEX_BUFFER == D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0 as u32);
-                const _: () = assert!(ACCESS_CONSTANT_BUFFER == D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0 as u32);
-                const _: () = assert!(ACCESS_INDEX_BUFFER == D3D12_BARRIER_ACCESS_INDEX_BUFFER.0 as u32);
-                const _: () = assert!(ACCESS_UNORDERED_ACCESS == D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32);
-                const _: () = assert!(ACCESS_SHADER_RESOURCE == D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32);
-                const _: () = assert!(ACCESS_INDIRECT_ARGUMENT == D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0 as u32);
-                const _: () = assert!(ACCESS_NO_ACCESS == D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32);
+        Some(Some(m)) if !valid::valid_global(&m) => {
+            let n = REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
+            if n == 1 || n.is_power_of_two() && n >= 1024 {
+                tracing::info!(
+                    refused = n,
+                    emitted = EMITTED.load(Ordering::Relaxed),
+                    sync_before = format_args!("{:#x}", m.sync_before),
+                    sync_after = format_args!("{:#x}", m.sync_after),
+                    access_before = format_args!("{:#x}", m.access_before),
+                    access_after = format_args!("{:#x}", m.access_after),
+                    "enhanced barrier merge refused (not a valid global barrier; legacy UAV barrier instead)"
+                );
             }
-
-            let global = D3D12_GLOBAL_BARRIER {
-                SyncBefore: D3D12_BARRIER_SYNC(m.sync_before as i32),
-                SyncAfter: D3D12_BARRIER_SYNC(m.sync_after as i32),
-                AccessBefore: D3D12_BARRIER_ACCESS(m.access_before as i32),
-                AccessAfter: D3D12_BARRIER_ACCESS(m.access_after as i32),
-            };
-            let group = D3D12_BARRIER_GROUP {
-                Type: D3D12_BARRIER_TYPE_GLOBAL,
-                NumBarriers: 1,
-                Anonymous: D3D12_BARRIER_GROUP_0 {
-                    pGlobalBarriers: &global,
-                },
-            };
+            false
+        }
+        Some(Some(m)) => {
             crate::gpucost::mark(&list.list, || "title enhanced global barrier");
-            // SAFETY: open command list and stack-resident group/global barrier.
-            unsafe { list7.Barrier(&[group]) };
+            // SAFETY: an open command list.
+            unsafe { record(list7, &m) };
             let n = EMITTED.fetch_add(1, Ordering::Relaxed) + 1;
             if n == 1 || n.is_power_of_two() && n >= 1024 {
                 tracing::info!(
                     emitted = n,
                     skipped = SKIPPED.load(Ordering::Relaxed),
                     fallback = FALLBACK.load(Ordering::Relaxed),
+                    refused = REFUSED.load(Ordering::Relaxed),
                     "enhanced barrier groups merged (VICTORY_ENHANCED_BARRIER_GROUP)"
                 );
             }
             true
         }
     }
+}
+
+/// Whether the device of `list` reports `EnhancedBarriersSupported` (asked
+/// once; one host device per process).
+#[cfg(windows)]
+fn supported(list: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList) -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        use windows::Win32::Graphics::Direct3D12::ID3D12Device;
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: a plain query of the list's device.
+        let asked = unsafe { list.GetDevice(&mut device) };
+        let on = asked.is_ok() && device.is_some_and(|d| enhanced_supported(&d));
+        if !on {
+            tracing::warn!("device lacks enhanced barriers; VICTORY_ENHANCED_BARRIER_GROUP keeps the legacy UAV barrier");
+        }
+        on
+    })
+}
+
+/// `D3D12_FEATURE_DATA_D3D12_OPTIONS12::EnhancedBarriersSupported`.
+#[cfg(windows)]
+fn enhanced_supported(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) -> bool {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_FEATURE_D3D12_OPTIONS12, D3D12_FEATURE_DATA_D3D12_OPTIONS12,
+    };
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+    // SAFETY: the matching feature struct and size.
+    let asked = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS12,
+            (&raw mut options).cast(),
+            size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>() as u32,
+        )
+    };
+    asked.is_ok() && options.EnhancedBarriersSupported.as_bool()
+}
+
+/// Records `m` as one `D3D12_GLOBAL_BARRIER`.
+///
+/// # Safety
+/// `list7` is open for recording.
+#[cfg(windows)]
+unsafe fn record(list7: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList7, m: &MergedGlobal) {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_BARRIER_ACCESS, D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_SYNC,
+        D3D12_BARRIER_TYPE_GLOBAL, D3D12_BUFFER_BARRIER, D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER,
+    };
+    const _: () = assert!(size_of::<D3D12_BARRIER_GROUP>() == 16);
+    const _: () = assert!(size_of::<D3D12_GLOBAL_BARRIER>() == 16);
+    const _: () = assert!(size_of::<D3D12_BUFFER_BARRIER>() == 40);
+    const _: () = assert!(size_of::<D3D12_TEXTURE_BARRIER>() == 64);
+    {
+        use windows::Win32::Graphics::Direct3D12::*;
+        const _: () = assert!(SYNC_NONE == D3D12_BARRIER_SYNC_NONE.0 as u32);
+        const _: () = assert!(SYNC_ALL == D3D12_BARRIER_SYNC_ALL.0 as u32);
+        const _: () = assert!(SYNC_DRAW == D3D12_BARRIER_SYNC_DRAW.0 as u32);
+        const _: () = assert!(SYNC_INDEX_INPUT == D3D12_BARRIER_SYNC_INDEX_INPUT.0 as u32);
+        const _: () = assert!(SYNC_VERTEX_SHADING == D3D12_BARRIER_SYNC_VERTEX_SHADING.0 as u32);
+        const _: () = assert!(SYNC_PIXEL_SHADING == D3D12_BARRIER_SYNC_PIXEL_SHADING.0 as u32);
+        const _: () = assert!(SYNC_COMPUTE_SHADING == D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32);
+        const _: () = assert!(SYNC_RAYTRACING == D3D12_BARRIER_SYNC_RAYTRACING.0 as u32);
+        const _: () = assert!(SYNC_ALL_SHADING == D3D12_BARRIER_SYNC_ALL_SHADING.0 as u32);
+        const _: () = assert!(SYNC_SPLIT == D3D12_BARRIER_SYNC_SPLIT.0 as u32);
+        const _: () = assert!(ACCESS_COMMON == D3D12_BARRIER_ACCESS_COMMON.0 as u32);
+        const _: () = assert!(ACCESS_VERTEX_BUFFER == D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0 as u32);
+        const _: () = assert!(ACCESS_CONSTANT_BUFFER == D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0 as u32);
+        const _: () = assert!(ACCESS_INDEX_BUFFER == D3D12_BARRIER_ACCESS_INDEX_BUFFER.0 as u32);
+        const _: () = assert!(ACCESS_UNORDERED_ACCESS == D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32);
+        const _: () = assert!(ACCESS_SHADER_RESOURCE == D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32);
+        const _: () = assert!(ACCESS_INDIRECT_ARGUMENT == D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0 as u32);
+        const _: () = assert!(ACCESS_NO_ACCESS == D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32);
+    }
+    let global = D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC(m.sync_before as i32),
+        SyncAfter: D3D12_BARRIER_SYNC(m.sync_after as i32),
+        AccessBefore: D3D12_BARRIER_ACCESS(m.access_before as i32),
+        AccessAfter: D3D12_BARRIER_ACCESS(m.access_after as i32),
+    };
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_GLOBAL,
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 {
+            pGlobalBarriers: &global,
+        },
+    };
+    // SAFETY: the caller's open list; stack-resident group and barrier.
+    unsafe { list7.Barrier(&[group]) };
 }
 
 #[cfg(test)]
@@ -435,85 +505,98 @@ mod tests {
         );
     }
 
+    /// Title barrier shapes seen by `gpu_audit` (sync and access words of
+    /// one buffer, texture or global barrier each), in one call.
+    fn shapes() -> Vec<(&'static str, bool, Vec<(u32, [u32; 4])>)> {
+        const ALLS: u32 = SYNC_ALL_SHADING;
+        const CS: u32 = SYNC_COMPUTE_SHADING;
+        const RT: u32 = 0x40;
+        const DS: u32 = 0x20;
+        const COPY: u32 = 0x200;
+        const EI: u32 = 0x800;
+        const A_RT: u32 = 0x8;
+        const A_DSW: u32 = 0x20;
+        const A_DSR: u32 = 0x40;
+        const A_CDST: u32 = 0x400;
+        const A_CSRC: u32 = 0x800;
+        const UAV: u32 = ACCESS_UNORDERED_ACCESS;
+        const SRV: u32 = ACCESS_SHADER_RESOURCE;
+        const NA: u32 = ACCESS_NO_ACCESS;
+        vec![
+            ("buffer uav to uav|srv", true, vec![(BUFFER, [ALLS, ALLS, UAV, UAV | SRV])]),
+            ("compute global", true, vec![(GLOBAL, [CS, CS, UAV, UAV])]),
+            (
+                "render target to shader read beside buffer uav",
+                true,
+                vec![(TEXTURE, [RT, ALLS, A_RT, SRV]), (BUFFER, [ALLS, ALLS, UAV, UAV])],
+            ),
+            ("copy dest to shader read", true, vec![(TEXTURE, [COPY, ALLS, A_CDST, SRV])]),
+            ("shader read to copy source", true, vec![(TEXTURE, [ALLS, COPY, SRV, A_CSRC])]),
+            ("uav to indirect", true, vec![(BUFFER, [ALLS, EI, UAV, ACCESS_INDIRECT_ARGUMENT])]),
+            ("discard to uav", true, vec![(TEXTURE, [SYNC_NONE, ALLS, NA, UAV])]),
+            ("shader read to nothing", true, vec![(TEXTURE, [ALLS, SYNC_NONE, SRV, NA])]),
+            ("constant buffer", true, vec![(BUFFER, [ALLS, ALLS, UAV, ACCESS_CONSTANT_BUFFER])]),
+            ("depth to read-only depth", true, vec![(TEXTURE, [DS, DS, A_DSW, A_DSR])]),
+            ("index input", true, vec![(BUFFER, [CS, SYNC_INDEX_INPUT, UAV, ACCESS_INDEX_BUFFER])]),
+            (
+                "depth write to shader read (FPS Box 4)",
+                false,
+                vec![(TEXTURE, [DS, ALLS, A_DSW, SRV]), (BUFFER, [ALLS, ALLS, UAV, UAV])],
+            ),
+            ("depth beside render target", false, vec![(TEXTURE, [DS, DS, A_DSW, A_DSW]), (TEXTURE, [RT, RT, A_RT, A_RT])]),
+            ("render target access on shading sync", false, vec![(TEXTURE, [ALLS, ALLS, A_RT, SRV])]),
+        ]
+    }
+
+    /// Merges one call's barriers as the title lays them out.
+    fn merge_shape(barriers: &[(u32, [u32; 4])]) -> Option<Option<MergedGlobal>> {
+        let words: Vec<Vec<u32>> = barriers
+            .iter()
+            .map(|&(kind, w)| {
+                let mut v = vec![0u32; stride(kind).expect("kind") / 4];
+                v[..4].copy_from_slice(&w);
+                v
+            })
+            .collect();
+        let groups: Vec<RawGroup> = barriers
+            .iter()
+            .zip(&words)
+            .map(|(&(kind, _), v)| RawGroup {
+                kind,
+                num: 1,
+                ptr: v.as_ptr().cast(),
+            })
+            .collect();
+        // SAFETY: test structs in the D3D12 layout, alive for the call.
+        unsafe { merge_groups(groups.len() as u32, groups.as_ptr().cast()) }
+    }
+
+    #[test]
+    fn title_shapes_merge_valid_or_fall_back() {
+        for (name, keeps, barriers) in shapes() {
+            let m = merge_shape(&barriers).expect(name).expect(name);
+            assert_eq!(valid::valid_global(&m), keeps, "{name}: {m:x?}");
+        }
+    }
+
+    /// The real proof: every title shape whose merge is recorded closes on a
+    /// WARP list, alone and after legacy barriers in the same list, and the
+    /// refused ones would not have.
     #[cfg(windows)]
     #[test]
-    fn warp_d3d12_accepts_merged_global_barriers() {
-        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
-        use windows::Win32::Graphics::Direct3D12::{
-            D3D12_BARRIER_ACCESS, D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_SYNC,
-            D3D12_BARRIER_TYPE_GLOBAL, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_GLOBAL_BARRIER,
-            D3D12CreateDevice, ID3D12CommandAllocator, ID3D12Device, ID3D12GraphicsCommandList,
-            ID3D12GraphicsCommandList7,
+    fn warp_closes_lists_with_merged_title_barriers() {
+        let Some(warp) = valid::tests::Warp::new() else {
+            return;
         };
-        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory4};
-        use windows::core::Interface;
-
-        // SAFETY: standard WARP device + command list creation for unit testing.
-        unsafe {
-            let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory4>() else {
-                return;
-            };
-            let Ok(adapter) = factory.EnumWarpAdapter::<windows::Win32::Graphics::Dxgi::IDXGIAdapter1>() else {
-                return;
-            };
-            let mut device: Option<ID3D12Device> = None;
-            if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() {
-                return;
+        let mut recorded = Vec::new();
+        for (name, keeps, barriers) in shapes() {
+            let m = merge_shape(&barriers).expect(name).expect(name);
+            assert_eq!(warp.closes(&[m]), keeps, "{name}: {m:x?}");
+            if keeps {
+                recorded.push(m);
             }
-            let device = device.unwrap();
-            let alloc: ID3D12CommandAllocator = device
-                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
-                .unwrap();
-            let list: ID3D12GraphicsCommandList = device
-                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
-                .unwrap();
-            let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() else {
-                return;
-            };
-            let samples = [
-                MergedGlobal {
-                    sync_before: SYNC_COMPUTE_SHADING,
-                    sync_after: SYNC_PIXEL_SHADING,
-                    access_before: ACCESS_UNORDERED_ACCESS,
-                    access_after: ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS,
-                },
-                MergedGlobal {
-                    sync_before: SYNC_COMPUTE_SHADING | 0x40, // COMPUTE | RENDER_TARGET
-                    sync_after: SYNC_COMPUTE_SHADING | SYNC_PIXEL_SHADING,
-                    access_before: ACCESS_UNORDERED_ACCESS | 0x8, // UAV | RENDER_TARGET
-                    access_after: ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE,
-                },
-                MergedGlobal {
-                    sync_before: SYNC_NONE,
-                    sync_after: SYNC_COMPUTE_SHADING,
-                    access_before: ACCESS_NO_ACCESS,
-                    access_after: ACCESS_UNORDERED_ACCESS,
-                },
-                MergedGlobal {
-                    sync_before: 0x200, // SYNC_COPY
-                    sync_after: SYNC_VERTEX_SHADING | SYNC_PIXEL_SHADING,
-                    access_before: 0x400, // ACCESS_COPY_DEST
-                    access_after: ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS,
-                },
-            ];
-            for m in samples {
-                let global = D3D12_GLOBAL_BARRIER {
-                    SyncBefore: D3D12_BARRIER_SYNC(m.sync_before as i32),
-                    SyncAfter: D3D12_BARRIER_SYNC(m.sync_after as i32),
-                    AccessBefore: D3D12_BARRIER_ACCESS(m.access_before as i32),
-                    AccessAfter: D3D12_BARRIER_ACCESS(m.access_after as i32),
-                };
-                let group = D3D12_BARRIER_GROUP {
-                    Type: D3D12_BARRIER_TYPE_GLOBAL,
-                    NumBarriers: 1,
-                    Anonymous: D3D12_BARRIER_GROUP_0 {
-                        pGlobalBarriers: &global,
-                    },
-                };
-                list7.Barrier(&[group]);
-            }
-            list.Close()
-                .expect("command list closes cleanly after enhanced barriers");
         }
+        assert!(warp.closes(&recorded));
+        assert!(warp.closes_after_legacy_uav(&recorded));
     }
 }
