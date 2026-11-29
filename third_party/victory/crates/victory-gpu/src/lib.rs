@@ -264,6 +264,8 @@ mod table_null;
 #[cfg(windows)]
 mod readable_once;
 #[cfg(windows)]
+mod reap_idle;
+#[cfg(windows)]
 mod dlss;
 #[cfg(windows)]
 pub mod framegen;

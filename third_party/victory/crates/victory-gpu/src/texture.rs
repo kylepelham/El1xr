@@ -828,6 +828,9 @@ pub(crate) fn let_go_idle() {
     let async_sweep = crate::host_sweep_async::on();
     let mut to_retire = Vec::new();
     let (mut went, mut bytes) = (0u64, 0u64);
+    // (`VICTORY_REAP_IDLE`) Held past the removal, then dropped on the reaper.
+    let reap = crate::reap_idle::on();
+    let mut held = Vec::new();
     map.retain(|&resource, s| {
         let used = s.used.load(Relaxed);
         let keep = Arc::strong_count(s) > 1 || !crate::host::long_ago(used, hold_ms, hold_frames);
@@ -845,6 +848,8 @@ pub(crate) fn let_go_idle() {
             bytes += s.bytes;
             if async_sweep {
                 to_retire.push(Arc::clone(s));
+            } else if reap {
+                held.push(s.clone());
             }
         }
         keep
@@ -854,6 +859,9 @@ pub(crate) fn let_go_idle() {
         for s in to_retire {
             crate::host::retire(s);
         }
+    }
+    if !held.is_empty() {
+        crate::reap_idle::hand(held);
     }
     if went > 0 {
         crate::flicker_catch::periodic::ran(crate::flicker_catch::periodic::Task::StagingGone);
@@ -2391,9 +2399,10 @@ impl Staging {
 pub(crate) fn unstage(resource: This) {
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(map) = map.as_mut()
-        && map.remove(&(resource as usize)).is_some()
+        && let Some(gone) = map.remove(&(resource as usize))
     {
         crate::resource::set_staged_first(resource, u32::MAX);
+        crate::reap_idle::hand(gone);
     }
 }
 
