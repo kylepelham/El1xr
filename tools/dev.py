@@ -129,11 +129,19 @@ def parse_overrides(items: list[str]) -> dict[str, str]:
     return parsed
 
 
+def bug_phase() -> bool:
+    """Temporary (Kyle, 2026-11-29): with `locks/bug_phase` present, game runs leave builds and tests
+    alone (no killed card tests, no waits for room, no idle/aside/suspend, no preempted builds):
+    rendering fixes first, fps later. Delete the file to restore the throttling."""
+    return (LOCKS_DIR / "bug_phase").exists()
+
+
 @contextlib.contextmanager
 def acquire_gpu_lock(tag: str, timeout_s: float = 4 * 3600.0) -> Iterator[None]:
     ensure_coord_dirs()
     with dev_throttle.hold_first_free([LOCKS_DIR / GPU_LOCK.name], tag, timeout_s):
-        dev_throttle.clear_card_tests(LOCKS_DIR, tag, out=lambda line: print(line, flush=True))
+        if not bug_phase():
+            dev_throttle.clear_card_tests(LOCKS_DIR, tag, out=lambda line: print(line, flush=True))
         yield
 
 
@@ -187,6 +195,8 @@ def card_tests(name: str):
 
 def wait_for_game_room(name: str) -> float:
     """Builds, tests and gates wait while a game run holds the gpu lock and commit is short."""
+    if bug_phase():
+        return 0.0
     return dev_throttle.wait_for_game_room(LOCKS_DIR / GPU_LOCK.name, name, out=lambda line: print(line, flush=True))
 
 
@@ -198,7 +208,7 @@ def _slot_with_room(name: str) -> Iterator[None]:
     while True:
         wait_for_game_room(name)
         with dev_throttle.build_slot(LOCKS_DIR, tag):
-            if dev_throttle.room_short(LOCKS_DIR / GPU_LOCK.name) is None:
+            if bug_phase() or dev_throttle.room_short(LOCKS_DIR / GPU_LOCK.name) is None:
                 yield
                 return
         time.sleep(dev_throttle.COMMIT_POLL_S)
@@ -522,8 +532,8 @@ class RoomRefused(ValueError):
 def _room(what: str) -> Iterator[None]:
     """Commit headroom for a game launch (`dev_throttle.make_room`), inside the gpu lock; refuses
     (`RoomRefused`) with under `game_phys_gb()` of physical RAM free (`ANYXBOXX_GAME_PHYS_GB=0` forces)."""
-    room = dev_throttle.make_room(LOCKS_DIR, what, out=lambda line: print(line, flush=True))
-    if room.free_gb is not None:
+    room = None if bug_phase() else dev_throttle.make_room(LOCKS_DIR, what, out=lambda line: print(line, flush=True))
+    if room is not None and room.free_gb is not None:
         short = f" SHORT of {room.need_gb:g} GB" if room.free_gb < room.need_gb else ""
         print(f"DEV {what}: commit free {room.free_gb:.1f} GB before launch (waited {room.waited_s:.0f}s, "
               f"preempted {room.preempted} builds){short}", flush=True)
@@ -1105,6 +1115,10 @@ def _quiet(args: argparse.Namespace, what: str) -> Iterator[None]:
             print(f"DEV {what}: quiet: holding {len(held)} of {dev_throttle.build_slots()} build slots, "
                   f"{paused} build/tool processes suspended for the run", flush=True)
             yield
+        return
+    if bug_phase():
+        print(f"DEV {what}: bug phase: builds and tests left running beside the game", flush=True)
+        yield
         return
     # Worktree test programs are suspended for loud runs too: about 29 victory_shader tests beside a
     # launch failed its D3D12 device (0x8007000E). Builds go on at idle priority.
