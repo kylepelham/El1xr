@@ -98,6 +98,9 @@ pub(super) struct SyncRec {
     /// (`VICTORY_CARD_SYNC_UPLOAD`) Chunks staged during [`SyncRec::record`],
     /// shared with `CardPlan::_staged` so they outlive the GPU flight.
     pub(super) staged: Arc<std::sync::Mutex<Vec<crate::windowup::Chunk>>>,
+    /// (`VICTORY_CARD_COMPARE_BATCH`) Where the batch's heap and table stay
+    /// until the plan is done; `None` with the switch off.
+    pub(super) batch: Option<Arc<crate::card_compare_batch::Held>>,
 }
 
 /// (`VICTORY_SEND_OWN`) Takes each item's sends out of its CPU side into a
@@ -173,6 +176,7 @@ impl SyncRec {
         uploads: &[crate::shadow::Uploads],
         masks: Option<&(ID3D12Resource, usize, u64)>,
         whole: &[Arc<crate::shadow::Shadow>],
+        batch: Option<Arc<crate::card_compare_batch::Held>>,
     ) -> SyncRec {
         let send_own = crate::send_own::on();
         let patch_own = send_own || crate::card_sync_upload::launched_on();
@@ -235,6 +239,7 @@ impl SyncRec {
             pso: work.pso.clone(),
             differs: work.differs.0.clone(),
             join: rehash_runs() || under_writes_runs() > 512,
+            batch,
         }
     }
 
@@ -431,13 +436,21 @@ impl SyncRec {
                 let mut pass_count = 0u64;
                 let mut piece_count = 0u64;
                 let mut rehash_done: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+                let mut batch_copies: Vec<(&ID3D12Resource, &ID3D12Resource)> = Vec::new();
+                let mut batch_passes: Vec<crate::card_compare_batch::Pass> = Vec::new();
+                let batch = self
+                    .batch
+                    .as_ref()
+                    .and_then(|held| Some((held, crate::card_compare_batch::pipes(false)?)));
                 for (item, state) in self.items.iter().zip(&states) {
                     let Some(before) = &item.before else {
                         continue;
                     };
                     let shadow = &item.shadow;
-                    list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
-                    list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
+                    if batch.is_none() {
+                        list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
+                        list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
+                    }
                     let runs: Vec<crate::shadow::CardSpan> = if item.whole {
                         vec![shadow.card_run(0, usize::MAX)]
                     } else if self.join {
@@ -453,10 +466,23 @@ impl SyncRec {
                     let touched = state.is_some() || !runs.is_empty();
                     pass_count += runs.len() as u64;
                     piece_count += runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>();
-                    for run in runs {
-                        let constants = [run.first, run.skew, item.size as u32, run.pieces, 0, 0];
-                        list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
-                        list.Dispatch(run.pieces.min(65_535), 1, 1);
+                    if batch.is_some() {
+                        let copy = batch_copies.len() as u32;
+                        batch_copies.push((&shadow.buffer, before));
+                        batch_passes.extend(runs.iter().map(|run| crate::card_compare_batch::Pass {
+                            copy,
+                            first: run.first,
+                            pieces: run.pieces,
+                            skew: run.skew,
+                            size: item.size as u32,
+                            at: 0,
+                        }));
+                    } else {
+                        for run in runs {
+                            let constants = [run.first, run.skew, item.size as u32, run.pieces, 0, 0];
+                            list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                            list.Dispatch(run.pieces.min(65_535), 1, 1);
+                        }
                     }
                     if touched {
                         rehash_done.push(transition(
@@ -464,6 +490,31 @@ impl SyncRec {
                             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                             D3D12_RESOURCE_STATE_COMMON,
                         ));
+                    }
+                }
+                if let Some((held, pipes)) = batch
+                    && !crate::card_compare_batch::record(
+                        list,
+                        pipes,
+                        held,
+                        &batch_copies,
+                        &batch_passes,
+                        0,
+                        &self.differs,
+                        None,
+                    )
+                {
+                    // No heap or table to be had: the old passes.
+                    list.SetComputeRootSignature(&self.root);
+                    list.SetPipelineState(&self.pso);
+                    list.SetComputeRootUnorderedAccessView(3, self.differs.GetGPUVirtualAddress());
+                    for p in &batch_passes {
+                        let (now, before) = batch_copies[p.copy as usize];
+                        list.SetComputeRootShaderResourceView(1, now.GetGPUVirtualAddress());
+                        list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
+                        let constants = [p.first, p.skew, p.size, p.pieces, 0, 0];
+                        list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                        list.Dispatch(p.pieces.min(65_535), 1, 1);
                     }
                 }
                 if !rehash_done.is_empty() {
@@ -524,6 +575,8 @@ pub(super) struct CheckRec {
     keep: Option<Keep>,
     inflight: Option<Inflight>,
     flown: bool,
+    /// (`VICTORY_CARD_COMPARE_BATCH`) As `SyncRec::batch`.
+    batch: Option<Arc<crate::card_compare_batch::Held>>,
 }
 
 impl CheckRec {
@@ -532,6 +585,7 @@ impl CheckRec {
         ranges: &[CardRange],
         keep: Option<(&CardSnap, u32)>,
         flown: bool,
+        batch: Option<Arc<crate::card_compare_batch::Held>>,
     ) -> CheckRec {
         CheckRec {
             ranges: ranges
@@ -571,6 +625,7 @@ impl CheckRec {
                 )
             }),
             flown,
+            batch,
         }
     }
 
@@ -634,7 +689,54 @@ impl CheckRec {
                 r.compared
                     .then_some((r.copy, r.span.first, r.span.pieces, r.at))
             };
-            for (i, first, pieces, at) in crate::card_share::passes(self.ranges.iter().map(key)) {
+            let passes = crate::card_share::passes(self.ranges.iter().map(key));
+            let mode = if self.flown { 2 } else { 1 };
+            let batched = self.batch.as_ref().is_some_and(|held| {
+                let Some(pipes) = crate::card_compare_batch::pipes(self.keep.is_some()) else {
+                    return false;
+                };
+                let mut copies: Vec<(&ID3D12Resource, &ID3D12Resource)> = Vec::new();
+                let mut index: Vec<usize> = Vec::new();
+                let mut batch_passes = Vec::with_capacity(passes.len());
+                for &(i, first, pieces, at) in &passes {
+                    let r = &self.ranges[i];
+                    let Some((Some(before), size)) = &r.sides else {
+                        continue;
+                    };
+                    let copy = match index.iter().position(|&c| c == r.copy) {
+                        Some(c) => c,
+                        None => {
+                            index.push(r.copy);
+                            copies.push((&r.buffer, before));
+                            copies.len() - 1
+                        }
+                    };
+                    batch_passes.push(crate::card_compare_batch::Pass {
+                        copy: copy as u32,
+                        first,
+                        pieces,
+                        skew: r.span.skew,
+                        size: *size as u32,
+                        at,
+                    });
+                }
+                let snap = self.keep.as_ref().map(|(_, _, buffer, slots, base)| (buffer, *base, *slots));
+                let done = crate::card_compare_batch::record(
+                    list,
+                    pipes,
+                    held,
+                    &copies,
+                    &batch_passes,
+                    mode,
+                    &self.differs,
+                    snap,
+                );
+                if done {
+                    CARD_PASSES[2].fetch_add(batch_passes.len() as u64, Ordering::Relaxed);
+                }
+                done
+            });
+            for &(i, first, pieces, at) in passes.iter().filter(|_| !batched) {
                 let r = &self.ranges[i];
                 let Some((Some(before), size)) = &r.sides else {
                     continue;
@@ -645,7 +747,7 @@ impl CheckRec {
                     *size as u32,
                     pieces,
                     at * 4,
-                    if self.flown { 2 } else { 1 },
+                    mode,
                     snap_base,
                     snap_slots,
                 ];
