@@ -14,6 +14,19 @@
 //!   processors unless `VICTORY_DSTORAGE_WORKERS` overrides it), and the
 //!   runtime's `"D3D Background Thread"`s to CCD1.
 //!
+//! `VICTORY_CCD_PLACE=split` places threads one by one instead and leaves the process default
+//! alone (batch 6: the default on CCD0 minus a carved core squeezed heap-sync, texture-prepare and
+//! every unnamed thread onto 7 cores beside the title's 34 threads pinned to `0x3fff`, and the
+//! carved core 0 lay inside the title's own mask):
+//! - `victory-submit` gets the V-Cache core the title pinned the fewest threads to (on the
+//!   9950X3D core 7, LPs 14-15, outside the title's `0x3fff`), both its logical processors, at
+//!   its own priority; chosen again when the title pins threads after the submit thread started;
+//! - `victory-heap-sync` gets the whole V-Cache CCD;
+//! - pipeline makers, DirectStorage, the D3D background threads, the texture store, library
+//!   save/trim, shader prefetch, translate-ahead, sweep and stale audit go to the other CCD;
+//! - the title's threads, the relay, the texture prepare and copy-back helpers stay where the
+//!   title and the scheduler put them.
+//!
 //! Falls back gracefully (no-op) on single-CCD, symmetric dual-CCD, fewer than
 //! 16 V-Cache logical processors, or hybrid P/E-core processors, or when the
 //! process was started with a restricted affinity mask. When active, takes
@@ -39,6 +52,8 @@ pub(crate) enum Mode {
     /// frequency CCD for `victory-submit`; background workers on the
     /// remaining frequency CCD cores.
     OtherCore,
+    /// Process default untouched; named threads placed one by one (module doc).
+    Split,
 }
 
 /// Parses `VICTORY_CCD_PLACE` (`0`/unset = off, `1`/`vcache` = dedicated
@@ -49,6 +64,7 @@ pub(crate) fn parse_mode(value: Option<&str>) -> Mode {
         Some("1") | Some("vcache") => Mode::VcacheCore,
         Some("share") => Mode::Share,
         Some("ccd1") | Some("other") => Mode::OtherCore,
+        Some("split") => Mode::Split,
         _ => Mode::Off,
     }
 }
@@ -68,6 +84,8 @@ pub(crate) struct Plan {
     pub(crate) background_sets: Vec<u32>,
     /// Dedicated primary CPU set id carved for `victory-submit`, if any.
     pub(crate) submit_set: Option<u32>,
+    /// The V-Cache CCD's CPU set ids (`split`: heap-sync's, and where the submit core is chosen).
+    pub(crate) frame_sets: Vec<u32>,
 }
 
 /// Group 0's processor sets as `(id, efficiency_class, logical_index, core_index)`.
@@ -206,30 +224,89 @@ pub(crate) fn plan(
                 process_sets: others,
                 background_sets: rest,
                 submit_set: Some(id),
+                frame_sets: big,
             }),
             None => Some(Plan {
-                process_sets: big,
+                process_sets: big.clone(),
                 background_sets: rest,
                 submit_set: None,
+                frame_sets: big,
             }),
         },
         Mode::Share => Some(Plan {
-            process_sets: big,
+            process_sets: big.clone(),
             background_sets: rest,
             submit_set: None,
+            frame_sets: big,
         }),
         Mode::OtherCore => match carve_core(sets, &rest) {
             Some((id, others)) => Some(Plan {
-                process_sets: big,
+                process_sets: big.clone(),
                 background_sets: others,
                 submit_set: Some(id),
+                frame_sets: big,
             }),
             None => Some(Plan {
-                process_sets: big,
+                process_sets: big.clone(),
                 background_sets: rest,
                 submit_set: None,
+                frame_sets: big,
             }),
         },
+        Mode::Split => Some(Plan {
+            process_sets: Vec::new(),
+            background_sets: rest,
+            submit_set: None,
+            frame_sets: big,
+        }),
+    }
+}
+
+/// `split`: the CPU set ids of the physical core in `frame` whose logical processors the title's
+/// pinned threads cover least (`title`: per logical processor, how many of its pinned threads may
+/// run there); ties go to the highest core (core 0 takes the system's interrupts).
+pub(crate) fn submit_core(sets: &[(u32, u8, u8, u8)], frame: &[u32], title: &[u32; 64]) -> Vec<u32> {
+    let mut best: Option<(u32, u8)> = None;
+    for s in sets.iter().filter(|s| frame.contains(&s.0)) {
+        let load: u32 = sets
+            .iter()
+            .filter(|o| o.3 == s.3 && frame.contains(&o.0))
+            .map(|o| title.get(usize::from(o.2)).copied().unwrap_or(0))
+            .sum();
+        if best.is_none_or(|(l, c)| load < l || (load == l && s.3 > c)) {
+            best = Some((load, s.3));
+        }
+    }
+    let Some((_, core)) = best else {
+        return Vec::new();
+    };
+    sets.iter()
+        .filter(|s| s.3 == core && frame.contains(&s.0))
+        .map(|s| s.0)
+        .collect()
+}
+
+/// `split`: whether a thread placed through [`crate::topology`] by `what` goes to the V-Cache CCD
+/// (`Some(true)`), the other one (`Some(false)`), or stays where it is (`None`).
+pub(crate) fn split_side(what: &str) -> Option<bool> {
+    const OTHER: [&str; 10] = [
+        "victory-pipelines",
+        "dstorage",
+        "victory-texstore",
+        "victory-library-save",
+        "victory-library-trim",
+        "victory-shader-prefetch",
+        "victory-translate-ahead",
+        "victory-sweep",
+        "victory-stale-audit",
+        "victory-cores",
+    ];
+    if what == "victory-heap-sync" {
+        Some(true)
+    } else if OTHER.iter().any(|o| what.starts_with(o)) {
+        Some(false)
+    } else {
+        None
     }
 }
 
@@ -289,14 +366,15 @@ pub(crate) fn place_process() {
             return;
         }
         // SAFETY: our own process and a slice of valid system CPU set ids.
-        if unsafe {
-            SetProcessDefaultCpuSets(
-                GetCurrentProcess(),
-                p.process_sets.as_ptr(),
-                p.process_sets.len() as u32,
-            )
-        } == 0
-        {
+        let refused = m != Mode::Split
+            && unsafe {
+                SetProcessDefaultCpuSets(
+                    GetCurrentProcess(),
+                    p.process_sets.as_ptr(),
+                    p.process_sets.len() as u32,
+                )
+            } == 0;
+        if refused {
             tracing::warn!(
                 error = %std::io::Error::last_os_error(),
                 "VICTORY_CCD_PLACE: SetProcessDefaultCpuSets refused"
@@ -305,18 +383,27 @@ pub(crate) fn place_process() {
         }
         let others = p.background_sets.len();
         let carved = p.submit_set;
+        let frame = p.frame_sets.len();
         let _ = APPLIED.set(p);
         if let Some(id) = carved {
             SUBMIT_SET.store(id, Ordering::Release);
         }
         PLACED.store(true, Ordering::Release);
-        tracing::info!(
+        if m == Mode::Split {
+            tracing::info!(
+                frame,
+                others,
+                "VICTORY_CCD_PLACE=split: process default untouched; heap-sync on the V-Cache CCD, victory-submit on the core the title pinned least, pipeline makers, DirectStorage, D3D background compiles and bulk workers on the other CCD"
+            );
+        } else {
+            tracing::info!(
             on,
             others,
             mode = ?m,
             submit_set = carved.unwrap_or(0),
             "VICTORY_CCD_PLACE: process placed on V-Cache CCD; pipeline makers, DirectStorage and D3D background compiles offloaded to the other CCD"
         );
+        }
         let watch = std::thread::Builder::new()
             .name("victory-cores".to_owned())
             .spawn(|| {
@@ -441,6 +528,11 @@ pub(crate) fn keep_submit_core(what: &str) {
     if !is_placed() {
         return;
     }
+    if mode() == Mode::Split {
+        SPLIT_SUBMIT.with(|s| s.set(Some(u64::MAX)));
+        settle_submit_core();
+        return;
+    }
     // SAFETY: sets our own thread's priority.
     let prio_ok = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) } != 0;
     let id = SUBMIT_SET.load(Ordering::Acquire);
@@ -470,6 +562,70 @@ pub(crate) fn keep_submit_core(what: &str) {
             "VICTORY_CCD_PLACE: submitting thread raised to HIGHEST on shared V-Cache CCD"
         );
     }
+}
+
+thread_local! {
+    /// `split`, on `victory-submit` only: the title's pinning generation its core was chosen at.
+    static SPLIT_SUBMIT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// `split`, at every submission: chooses `victory-submit`'s core again when the title pinned
+/// threads since (it may pin after our submitting thread started). Nothing on other threads.
+pub(crate) fn settle_submit_core() {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
+    let Some(seen) = SPLIT_SUBMIT.with(std::cell::Cell::get) else {
+        return;
+    };
+    let now = crate::title_threads::pinned_generation();
+    if seen == now {
+        return;
+    }
+    SPLIT_SUBMIT.with(|s| s.set(Some(now)));
+    let Some(p) = APPLIED.get() else {
+        return;
+    };
+    let sets = cpu_sets();
+    let title = crate::title_threads::pinned_per_processor();
+    let core = submit_core(&sets, &p.frame_sets, &title);
+    if core.is_empty() {
+        return;
+    }
+    let lps = sets
+        .iter()
+        .filter(|s| core.contains(&s.0))
+        .fold(0u64, |m, s| m | 1 << s.2);
+    // SAFETY: our own thread and valid system CPU set ids.
+    let ok = unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), core.as_ptr(), core.len() as u32) } != 0;
+    let covering: u32 = sets
+        .iter()
+        .filter(|s| core.contains(&s.0))
+        .map(|s| title[usize::from(s.2)])
+        .sum();
+    tracing::info!(
+        processors = %format!("{lps:#x}"),
+        title_pinned_there = covering,
+        title_pinned_union = %format!("{:#x}", crate::title_threads::pinned_summary(u64::MAX).2),
+        ok,
+        "VICTORY_CCD_PLACE=split: victory-submit on the V-Cache core the title pinned least"
+    );
+}
+
+/// `split`: places the calling thread (`what`, see [`split_side`]); whether it was split's to place.
+pub(crate) fn place_split(what: &str) -> bool {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
+    if mode() != Mode::Split || !is_placed() {
+        return false;
+    }
+    let Some(p) = APPLIED.get() else {
+        return false;
+    };
+    if let Some(frame) = split_side(what) {
+        let sets = if frame { &p.frame_sets } else { &p.background_sets };
+        // SAFETY: our own thread and valid system CPU set ids.
+        let ok = unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), sets.as_ptr(), sets.len() as u32) } != 0;
+        tracing::info!(what, frame, sets = sets.len(), ok, "VICTORY_CCD_PLACE=split: thread placed");
+    }
+    true
 }
 
 #[cfg(test)]
@@ -518,6 +674,7 @@ mod tests {
         assert_eq!(parse_mode(Some("share")), Mode::Share);
         assert_eq!(parse_mode(Some("ccd1")), Mode::OtherCore);
         assert_eq!(parse_mode(Some("other")), Mode::OtherCore);
+        assert_eq!(parse_mode(Some("split")), Mode::Split);
     }
 
     #[test]
@@ -622,6 +779,59 @@ mod tests {
         assert_eq!(split(&sym, &[]), None);
         assert_eq!(split(&[], &[(bits(0, 16), 96 * MB)]), None);
         assert_eq!(split(&sym, &[(bits(0, 16), 0), (bits(16, 16), 0)]), None);
+    }
+
+    #[test]
+    fn split_leaves_the_process_default_and_takes_the_core_the_title_left() {
+        let sets = uniform_smt(32);
+        let caches = [(bits(0, 16), 96 * MB), (bits(16, 16), 32 * MB)];
+        let p = plan(&sets, &caches, Mode::Split).expect("9950X3D split");
+        assert!(p.process_sets.is_empty());
+        assert_eq!(p.submit_set, None);
+        assert_eq!(p.frame_sets, (256..272).collect::<Vec<_>>());
+        assert_eq!(p.background_sets, (272..288).collect::<Vec<_>>());
+        // The title as logged: 8 threads on 0xff, 11 on 0x1f00, 1 on 0x2000, 8 on 0x3fff.
+        let mut title = [0u32; 64];
+        for (mask, n) in [(0xffu64, 8), (0x1f00, 11), (0x2000, 1), (0x3fff, 8)] {
+            for (lp, t) in title.iter_mut().enumerate() {
+                if mask >> lp & 1 != 0 {
+                    *t += n;
+                }
+            }
+        }
+        assert_eq!(submit_core(&sets, &p.frame_sets, &title), vec![270, 271]);
+        // Nothing pinned yet: the highest V-Cache core.
+        assert_eq!(submit_core(&sets, &p.frame_sets, &[0; 64]), vec![270, 271]);
+        // The title on core 7 and 6 too: the least-covered core wins.
+        let mut busy = [5u32; 64];
+        busy[4] = 1;
+        busy[5] = 0;
+        assert_eq!(submit_core(&sets, &p.frame_sets, &busy), vec![260, 261]);
+        // The V-Cache CCD second: the core comes from it.
+        let flipped = plan(&sets, &[(bits(0, 16), 32 * MB), (bits(16, 16), 96 * MB)], Mode::Split).unwrap();
+        assert_eq!(submit_core(&sets, &flipped.frame_sets, &title), vec![286, 287]);
+        assert!(submit_core(&sets, &[], &title).is_empty());
+    }
+
+    #[test]
+    fn split_sides_by_thread_name() {
+        assert_eq!(split_side("victory-heap-sync"), Some(true));
+        for other in [
+            "victory-pipelines-3",
+            "dstorage 12",
+            "victory-texstore",
+            "victory-library-save",
+            "victory-library-trim",
+            "victory-shader-prefetch",
+            "victory-translate-ahead",
+            "victory-sweep",
+            "victory-stale-audit",
+        ] {
+            assert_eq!(split_side(other), Some(false), "{other}");
+        }
+        for stays in ["victory-submit", "title-record", "victory-texture-prepare", "victory-texback", "victory-relay"] {
+            assert_eq!(split_side(stays), None, "{stays}");
+        }
     }
 
     #[test]

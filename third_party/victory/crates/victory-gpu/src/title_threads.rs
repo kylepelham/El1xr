@@ -141,6 +141,7 @@ pub(crate) fn settle() {
     if APPLIED_MOST.swap(most, Relaxed) != most {
         apply_most(most);
     }
+    crate::ccd_place::settle_submit_core();
 }
 
 /// Each title thread the title set a priority of: its id, a handle kept open (so the id is not
@@ -325,6 +326,7 @@ pub fn set_thread_group_affinity(
             Some(p) => p.1 = mask,
             None => pinned.push((id, mask)),
         }
+        PINNED_GENERATION.fetch_add(1, Relaxed);
     }
     note(format_args!(
         "SetThreadGroupAffinity thread={id} group={group} mask={mask:#x} ok={ok}"
@@ -336,6 +338,25 @@ fn note(what: std::fmt::Arguments) {
     if CALLS.fetch_add(1, Relaxed) < LOGGED {
         tracing::info!("title thread placement: {what}");
     }
+}
+
+/// Counts the title's affinity changes (`VICTORY_CCD_PLACE=split` chooses the submit core again).
+static PINNED_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn pinned_generation() -> u64 {
+    PINNED_GENERATION.load(Relaxed)
+}
+
+/// Per logical processor of group 0: how many of the title's pinned threads may run there.
+pub(crate) fn pinned_per_processor() -> [u32; 64] {
+    let pinned = PINNED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut at = [0u32; 64];
+    for &(_, mask) in pinned.iter() {
+        for (lp, n) in at.iter_mut().enumerate() {
+            *n += u32::from(mask >> lp & 1 != 0);
+        }
+    }
+    at
 }
 
 /// For [`crate::title_waits`]'s line: the title's pinned threads, how many of them only on the

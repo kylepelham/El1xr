@@ -156,6 +156,13 @@ fn pin(what: &str, hot: bool) {
     thread_local! {
         static DONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
+    if DONE.with(|done| done.get()) {
+        return;
+    }
+    if crate::ccd_place::place_split(what) {
+        DONE.with(|done| done.set(true));
+        return;
+    }
     if !vcache_pin_enabled() || DONE.with(|done| done.replace(true)) {
         return;
     }
