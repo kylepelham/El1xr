@@ -40,6 +40,7 @@ import dev_runner
 import dev_stats
 import dev_throttle
 import dev_train
+import dev_gpud
 import dev_serve
 import dev_trainer
 import dev_until
@@ -61,6 +62,8 @@ DEV_DIR = COORD_DIR / JOB / "dev" if JOB else COORD_DIR / "dev"
 SAVES_DIR = COORD_DIR / "saves"
 LOCKS_DIR = COORD_DIR / "locks"
 SERVE_DIR = COORD_DIR / "serve"
+# (gpud) This process holds gpu.lock for its whole life: its game launches do not take it again.
+GPU_LOCK_HELD = False
 GPU_LOCK = LOCKS_DIR / "gpu.lock"
 
 SAVE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
@@ -147,8 +150,24 @@ def builds_free() -> bool:
     return bug_phase() or (LOCKS_DIR / "builds_free").exists()
 
 
+def gpud_owns_card() -> dict | None:
+    """gpud's status while it runs (planning/workflow_v2.md): it is then the only thing that starts the game."""
+    st = dev_serve.server_alive(SERVE_DIR)
+    return st if st is not None and st.get("daemon") == "gpud" and st.get("pid") != os.getpid() else None
+
+
 @contextlib.contextmanager
 def acquire_gpu_lock(tag: str, timeout_s: float = 4 * 3600.0) -> Iterator[None]:
+    if GPU_LOCK_HELD:
+        yield
+        return
+    owner = gpud_owns_card()
+    if owner is not None:
+        print(f"DEV {tag} REFUSED: gpud (pid {owner.get('pid')}) owns the card. Submit the run to it instead: "
+              "`python tools/dev.py ask --restart K=V --until world+20 --snap --measure 20` (add --build <your worktree> "
+              "for your own build, --save <name> for another save), or `ask --set K=V` for a Live switch. "
+              "Status: `python tools/dev.py gpud --status`.", flush=True)
+        raise SystemExit(3)
     ensure_coord_dirs()
     with dev_throttle.hold_first_free([LOCKS_DIR / GPU_LOCK.name], tag, timeout_s):
         if not builds_free():
@@ -395,6 +414,7 @@ def build_launcher_command(
     extra: list[str] | None = None,
     profile: str = "release",
     skip_build: bool = False,
+    launcher: Path | None = None,
 ) -> list[str]:
     parts = [
         # The user's settings file (the in-game menu's) stays out of runs: they stay reproducible.
@@ -403,7 +423,7 @@ def build_launcher_command(
         # (b4c arm 15 sat 75 s on the title screen). -Override can still set it to 0.
         "$env:VICTORY_AUTO_A_PADS = '1';",
         "&",
-        _ps_quote(str(LAUNCHER_PS1)),
+        _ps_quote(str(launcher or LAUNCHER_PS1)),
         "-GameDir",
         _ps_quote(str(game_dir)),
         "-AutoA",
@@ -934,6 +954,7 @@ def run_bench(
             title_args=title_args,
             profile=profile,
             skip_build=skip_build,
+            launcher=getattr(args, "launcher", None),
         )
         monitor = getattr(args, "monitor", None)
         with acquire_gpu_lock(what), _room(what), _quiet(args, what):
@@ -1142,8 +1163,81 @@ def cmd_serve(args: argparse.Namespace) -> int:
     return rc
 
 
+class _ThisModule:
+    """This module's globals as attributes (tools/dev_gpud.py reads run_bench and the paths, and sets
+    GPU_LOCK_HELD); works however the module was loaded (tests load it under another name)."""
+
+    def __getattr__(self, name: str):
+        try:
+            return globals()[name]
+        except KeyError:
+            raise AttributeError(name) from None
+
+    def __setattr__(self, name: str, value) -> None:
+        globals()[name] = value
+
+
+def cmd_gpud(args: argparse.Namespace) -> int:
+    """`dev.py gpud`: the one GPU owner (tools/dev_gpud.py); --status, --stop and --bump talk to it."""
+    if args.status:
+        for line in dev_gpud.status_lines(SERVE_DIR, Path(args.train)):
+            print(line)
+        return 0
+    if args.stop:
+        dev_serve.dirs(SERVE_DIR)
+        (SERVE_DIR / "stop").write_text("stop\n", encoding="utf-8")
+        print("DEV gpud: stop asked: it ends after the request in hand (the game exits cleanly)")
+        return 0
+    if args.bump:
+        ok = dev_gpud.bump(SERVE_DIR, args.bump, args.priority)
+        print(f"DEV gpud {'PASS' if ok else 'FAIL'} bump {args.bump}" + ("" if ok else " (not queued)"))
+        return 0 if ok else 1
+    return dev_gpud.run_daemon(_ThisModule(), args)
+
+
+def _ask_session(args: argparse.Namespace) -> dict | None:
+    if not (args.build or args.save or args.restart or args.until or args.seconds):
+        return None
+    if args.build and args.build != "train":
+        dev_gpud.build_dir(args.build)
+    return {"build": args.build or "train", "save": args.save or dev_serve.SERVE_SAVE,
+            "restart": parse_overrides(args.restart), "until": args.until or "", "seconds": float(args.seconds or 0)}
+
+
+def _print_answer(result: dict, rid: str, total: float | None) -> int:
+    for line in result.get("trainer") or []:
+        print(f"  {line}")
+    for path in result.get("snaps") or []:
+        print(f"  snap {path}")
+    for line in (result.get("grep") or {}).get("first") or []:
+        print(f"  grep {line[:200]}")
+    if result.get("error"):
+        print(f"  error: {result['error']}")
+    out = SERVE_DIR / "results" / f"{rid}.json"
+    took = f" total_s={total:.0f}" if total is not None else ""
+    print(f"DEV ask {'PASS' if result.get('ok') else 'FAIL'} {dev_serve.result_fields(result)}{took} result={out}")
+    return 0 if result.get("ok") else 1
+
+
 def cmd_ask(args: argparse.Namespace) -> int:
-    """`dev.py ask`: queue one request for the running `dev.py serve` and wait for its answer."""
+    """`dev.py ask`: queue one request for gpud (or `dev.py serve`) and wait for its answer; `--submit` returns at
+    once with its id, `--wait ID` and `--result ID` collect it."""
+    if args.result:
+        result = dev_serve.read_json(SERVE_DIR / "results" / f"{args.result}.json")
+        if result is None:
+            where = "queued" if (SERVE_DIR / "queue" / f"{args.result}.json").exists() else (
+                "being served" if (SERVE_DIR / "queue" / f"{args.result}.taken").exists() else "unknown")
+            print(f"DEV ask PENDING id={args.result} ({where})")
+            return 2
+        return _print_answer(result, args.result, None)
+    if args.wait:
+        began = time.monotonic()
+        result = dev_serve.wait_result(SERVE_DIR, args.wait, args.timeout, out=lambda line: print(line, flush=True),
+                                       withdraw=False)
+        if result is None:
+            print(f"DEV ask PENDING id={args.wait} (no answer in {args.timeout:.0f} s; still queued)")
+            return 2
+        return _print_answer(result, args.wait, time.monotonic() - began)
     script = args.script
     try:
         if args.teleport:
@@ -1153,34 +1247,36 @@ def cmd_ask(args: argparse.Namespace) -> int:
             script = dev_trainer.join_scripts(dev_trainer.spot_script(args.spot, text, at=0.0), script)
         sets = parse_overrides(args.set)
         req = dev_serve.make_request(JOB or "main", script, sets, args.steady, args.snap, args.measure, args.timeout,
-                                     settle=args.settle)
+                                     settle=args.settle, priority=args.priority, unset=args.unset, snaps=args.snaps,
+                                     grep=args.grep, session=_ask_session(args))
     except (ValueError, OSError) as exc:
         print(f"error: {exc}")
         print("DEV ask FAIL reason=request")
         return 1
-    if dev_serve.server_alive(SERVE_DIR) is None:
-        print(f"error: no `dev.py serve` is alive ({SERVE_DIR / 'status.json'} not written in "
-              f"{dev_serve.ALIVE_S:.0f} s): start one (it holds the gpu lock) or use bench/capture")
+    alive = dev_serve.server_alive(SERVE_DIR)
+    if alive is None and not args.submit:
+        print(f"error: no gpud (or `dev.py serve`) is alive ({SERVE_DIR / 'status.json'} not written in "
+              f"{dev_serve.ALIVE_S:.0f} s): `--submit` queues it for later, or use bench/capture")
         print("DEV ask FAIL reason=no_server")
+        return 1
+    if req.get("session") and (alive or {}).get("daemon") != "gpud" and not args.submit:
+        print("error: a session request (--build/--save/--restart/--until/--seconds) needs gpud, not `dev.py serve`")
+        print("DEV ask FAIL reason=no_gpud")
         return 1
     began = time.monotonic()
     dev_serve.queue_request(SERVE_DIR, req)
+    if args.submit:
+        note = "" if alive else " (no gpud alive now: it waits in the queue)"
+        print(f"DEV ask SUBMITTED id={req['id']}{note}")
+        print(req["id"])
+        return 0
     print(f"DEV ask: queued {req['id']}", flush=True)
     result = dev_serve.wait_result(SERVE_DIR, req["id"], args.timeout, out=lambda line: print(line, flush=True))
     total = time.monotonic() - began
     if result is None:
         print(f"DEV ask FAIL reason=no_answer id={req['id']} total_s={total:.0f}")
         return 1
-    for line in result.get("trainer") or []:
-        print(f"  {line}")
-    for path in result.get("snaps") or []:
-        print(f"  snap {path}")
-    if result.get("error"):
-        print(f"  error: {result['error']}")
-    out = SERVE_DIR / "results" / f"{req['id']}.json"
-    print(f"DEV ask {'PASS' if result.get('ok') else 'FAIL'} {dev_serve.result_fields(result)} total_s={total:.0f} "
-          f"result={out}")
-    return 0 if result.get("ok") else 1
+    return _print_answer(result, req["id"], total)
 
 
 # `bench --longrun`: the game's time cap is the window plus this much for the boot; the run ends
@@ -2277,7 +2373,38 @@ def build_parser() -> argparse.ArgumentParser:
     p_ask.add_argument("--snap", action="store_true", help="One PNG once steady.")
     p_ask.add_argument("--measure", type=float, default=0.0, metavar="S", help="Measure S s of pacing windows.")
     p_ask.add_argument("--timeout", type=float, default=900.0, help="Give up after this long (queue wait included).")
+    p_ask.add_argument("--submit", action="store_true", help="Queue it and print its id at once (no waiting).")
+    p_ask.add_argument("--wait", metavar="ID", help="Wait for a submitted request's answer (--timeout).")
+    p_ask.add_argument("--result", metavar="ID", help="Print a submitted request's answer if there is one (exit 2: pending).")
+    p_ask.add_argument("--priority", choices=dev_gpud.PRIORITIES, default="visual",
+                       help="fps before visual before diag; FIFO within (default visual).")
+    p_ask.add_argument("--unset", action="append", default=[], metavar="K",
+                       help="A Live setting back to its launch value for this request.")
+    p_ask.add_argument("--snaps", type=int, default=0, metavar="N", help="N PNGs one after another (--snap is 1).")
+    p_ask.add_argument("--grep", metavar="REGEX", help="Return the game-log lines matching it while the request ran.")
+    p_ask.add_argument("--build", metavar="train|WORKTREE",
+                       help="Session request: launch this build (train, or a worktree path, built first).")
+    p_ask.add_argument("--save", help="Session request: launch on this save (AnyXboxX-coord/saves/<name>).")
+    p_ask.add_argument("--restart", action="append", default=[], metavar="K=V",
+                       help="Session request: a restart-only or shader-key switch for its launch.")
+    p_ask.add_argument("--until", metavar="EVENT[+S]", help="Session request: keep the launch until world/steady(+S).")
+    p_ask.add_argument("--seconds", type=float, default=0.0, help="Session request: keep the launch at least S s.")
     p_ask.set_defaults(func=cmd_ask)
+
+    p_gpud = sub.add_parser("gpud", help="The one GPU owner: serves `dev.py ask` requests (tools/dev_gpud.py).")
+    p_gpud.add_argument("--status", action="store_true", help="Session, build, queue with ETAs, last results.")
+    p_gpud.add_argument("--stop", action="store_true", help="Ask the running gpud to stop after the request in hand.")
+    p_gpud.add_argument("--bump", metavar="ID", help="Move a queued request ahead of all (or to --priority).")
+    p_gpud.add_argument("--priority", choices=dev_gpud.PRIORITIES, help="With --bump: this class instead.")
+    p_gpud.add_argument("--train", default=str(dev_gpud.DEFAULT_TRAIN), help="The train worktree (base session build).")
+    p_gpud.add_argument("--recycle-s", type=float, default=3600.0, help="Relaunch the base session after this long.")
+    p_gpud.add_argument("--swap-idle-s", type=float, default=300.0,
+                        help="Take a newer train build after the base session is idle this long.")
+    p_gpud.add_argument("--group-cap-s", type=float, default=900.0, help="A group session's cap beyond its seconds.")
+    p_gpud.add_argument("--lock-wait-s", type=float, default=4 * 3600.0, help="Wait this long for the gpu file lock.")
+    p_gpud.add_argument("--ready-s", type=float, default=dev_serve.READY_S, help="As serve --ready-s.")
+    add_bench_args(p_gpud)
+    p_gpud.set_defaults(func=cmd_gpud, save=dev_serve.SERVE_SAVE)
 
     p_cap = sub.add_parser("capture", help="Run timed diag PNG capture under gpu.lock.")
     p_cap.add_argument("--seconds", type=int, default=90, help="Run duration in seconds (default: 90).")
