@@ -321,6 +321,8 @@ pub mod bvh_premap;
 #[cfg(windows)]
 mod bvh_declare;
 #[cfg(windows)]
+mod bvh_refresh_once;
+#[cfg(windows)]
 mod skin_fill;
 #[cfg(windows)]
 mod ramline;
