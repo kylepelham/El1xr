@@ -655,6 +655,7 @@ pub(crate) fn sync_line(frames: f64) {
         place.join(", ")
     );
     sync_in_place::line(frames);
+    host::copied_shadow::line(frames);
     busy_later::line(frames);
 }
 
