@@ -143,25 +143,20 @@ pub fn discover() -> &'static Placement {
 pub fn pin_hot(what: &str) {
     crate::priority::helper();
     pin(what, true);
+    crate::ccd_split::register(what);
 }
 
 /// Prefers the other sets for the calling bulk worker. Once per thread;
 /// nothing without the switch.
 pub fn pin_background(what: &str) {
     pin(what, false);
+    crate::ccd_split::register(what);
 }
 
 fn pin(what: &str, hot: bool) {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
     thread_local! {
         static DONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    }
-    if DONE.with(|done| done.get()) {
-        return;
-    }
-    if crate::ccd_place::place_split(what) {
-        DONE.with(|done| done.set(true));
-        return;
     }
     if !vcache_pin_enabled() || DONE.with(|done| done.replace(true)) {
         return;

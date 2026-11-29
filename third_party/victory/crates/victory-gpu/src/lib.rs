@@ -393,6 +393,9 @@ mod texture;
 pub mod titlemem;
 #[cfg(windows)]
 mod ccd_place;
+/// `VICTORY_CCD_SPLIT`: our threads placed by die, live.
+#[cfg(windows)]
+mod ccd_split;
 #[cfg(windows)]
 pub mod topology;
 #[cfg(windows)]
