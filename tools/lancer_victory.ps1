@@ -388,6 +388,9 @@ if (-not $NoTunedSettings) {
         VICTORY_AMBIENT_CHROMA_SCRUB     = '1'          # bug phase (#387): scrub chroma outliers in ambient cover
         VICTORY_AMBIENT_DEPTH_CHECK      = '1'          # bug phase (#387): ambient depth check
         VICTORY_RAYMISS_LEAVE_OUT        = '1'          # bug phase (#387): skip CS_RayMiss for opaque/alpha layers under BVH_NO_HIT (cuts indoor specks 83-89%, 0 in bathroom)
+        VICTORY_RAW_INDIRECT_BARRIER     = '1'         # bug phase (#385): transition UAV->INDIRECT_ARGUMENT around raw ExecuteIndirect (restores entire missing ocean surface)
+        VICTORY_WAVE_PAIRS_VT            = '1'         # bug phase (#385): paired Wave64 form for water volumetrics + shadow masks (eliminates horizontal black block bands on water, keeps turquoise water light)
+        VICTORY_OCEAN_BACK_TILED         = '1'         # bug phase (#385): copy back SW_64KB_R_X (mode 27) ocean heightmap into title memory (boats float properly, XCL-verified)
         VICTORY_MENU                     = '1'         # in-game settings menu: F9 (or View+Menu held 1 s); inert while closed
         VICTORY_MENU_PLAYER              = '1'         # F9 opens the player menu (Display/Performance/Game); the full menu is under Advanced
     }
