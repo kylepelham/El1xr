@@ -785,3 +785,41 @@ fn exit_runs_after_the_steps_before_it_and_asks_the_title_to_end() {
     assert!(log[at].ends_with("(ending the title)"), "{}", log[at]);
     assert!(rows.sets.iter().all(|(r, _)| r == "MOD_TP_WHERE"), "exit sets no row");
 }
+
+#[test]
+fn appended_steps_run_after_the_rest_with_times_from_when_they_came() {
+    let mut fake = Fake::new([true; 9]);
+    let mut runner = Runner::new(parse("where@1").unwrap());
+    let mut rows = Rows::default();
+    let mut log = Vec::new();
+    let mut tick = |runner: &mut Runner, fake: &mut Fake, t: f64, log: &mut Vec<String>| {
+        let now = Now {
+            world: Some(t),
+            launch: 30.0 + t,
+        };
+        let snapshot = Fake::new(fake.has);
+        let mut call = |h: u64, a: &[u64]| snapshot.call(h, a);
+        runner.tick(now, &mut rows, &mut call, fake, &mut |l| log.push(l));
+    };
+    for i in 0..30 {
+        tick(&mut runner, &mut fake, i as f64 * 0.1, &mut log);
+    }
+    assert!(runner.done());
+    runner.append(
+        parse("where@2;exit").unwrap(),
+        Now {
+            world: Some(3.0),
+            launch: 33.0,
+        },
+    );
+    assert!(!runner.done());
+    for i in 30..49 {
+        tick(&mut runner, &mut fake, i as f64 * 0.1, &mut log);
+    }
+    assert_eq!(log.iter().filter(|l| l.starts_with("trainer script: where ok")).count(), 1, "@2 is 5 s, not 2 s: {log:?}");
+    for i in 49..60 {
+        tick(&mut runner, &mut fake, i as f64 * 0.1, &mut log);
+    }
+    assert_eq!(log.iter().filter(|l| l.starts_with("trainer script: where ok")).count(), 2, "{log:?}");
+    assert!(runner.exit && runner.done());
+}

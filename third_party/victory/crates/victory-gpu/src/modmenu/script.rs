@@ -691,6 +691,25 @@ impl Runner {
         self.next >= self.steps.len() && self.job.is_none()
     }
 
+    /// (serve) `steps` run after the ones left, their times counted from `now` (`@5`: five
+    /// seconds after it; repeating ones first due a period after it).
+    pub fn append(&mut self, steps: Vec<Step>, now: Now) {
+        let w = now.world.unwrap_or(0.0);
+        for mut s in steps {
+            match s.when {
+                When::Every(e) => self.every.push((s, w + e)),
+                When::World(t) => {
+                    s.when = When::World(w + t);
+                    self.steps.push(s);
+                }
+                When::Launch(t) => {
+                    s.when = When::Launch(now.launch + t);
+                    self.steps.push(s);
+                }
+            }
+        }
+    }
+
     /// One game tick.
     pub fn tick(
         &mut self,
@@ -1108,6 +1127,22 @@ static RUNNER: LazyLock<Mutex<Option<(Runner, super::model::Trainer)>>> =
 
 static EXIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// (serve) Steps given while the script runs, for the game thread to take in ([`Runner::append`]).
+static PUSHED: Mutex<Vec<Step>> = Mutex::new(Vec::new());
+
+/// (serve, `crate::serve`) Adds `script`'s steps to the running script; the number of steps.
+pub fn push(script: &str) -> Result<usize, String> {
+    let steps = parse(script)?;
+    let n = steps.len();
+    PUSHED.lock().unwrap_or_else(|e| e.into_inner()).extend(steps);
+    Ok(n)
+}
+
+/// (serve) Ends the title as an `exit` step does.
+pub fn request_exit() {
+    EXIT.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Whether the script reached an `exit` step: the input module ends the title on its next call.
 pub fn exit_requested() -> bool {
     EXIT.load(std::sync::atomic::Ordering::Relaxed)
@@ -1155,6 +1190,10 @@ pub fn tick(call: &mut Native) {
         world: crate::load_rate::world_ms().map(|w| ms.saturating_sub(w) as f64 / 1000.0),
         launch: ms as f64 / 1000.0,
     };
+    let pushed = std::mem::take(&mut *PUSHED.lock().unwrap_or_else(|e| e.into_inner()));
+    if !pushed.is_empty() {
+        runner.append(pushed, now);
+    }
     runner.tick(now, trainer, call, &mut Live, &mut |l| {
         tracing::info!("{l}")
     });

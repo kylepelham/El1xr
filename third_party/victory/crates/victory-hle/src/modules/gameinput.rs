@@ -777,6 +777,7 @@ extern "system" fn current_reading(
     input_trace::current(kind);
     // (El1xr) The trainer's native calls run here, on the title's thread, before our lock.
     victory_gpu::modmenu::game_tick();
+    victory_gpu::serve::start();
     if victory_gpu::modmenu::script::exit_requested() {
         super::lifecycle::end_title("trainer script exit", Box::new(|| {}));
     }
