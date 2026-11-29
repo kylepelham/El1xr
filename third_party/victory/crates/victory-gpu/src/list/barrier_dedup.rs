@@ -118,6 +118,73 @@ static DROPPED: AtomicU64 = AtomicU64::new(0);
 static TO_UAV: AtomicU64 = AtomicU64::new(0);
 
 /// The switch on the host barriers of one title call (in place).
+static UAV_DEDUP_ON: victory_core::settings::Live =
+    victory_core::settings::Live::flag("VICTORY_BARRIER_UAV_DEDUP");
+static UAV_DROPPED: AtomicU64 = AtomicU64::new(0);
+static UAV_CALLS: AtomicU64 = AtomicU64::new(0);
+
+/// Deduplicates redundant UAV barriers in one title `ResourceBarrier` call:
+/// if a global NULL UAV barrier is present, keeps only the first global UAV
+/// barrier and drops every other UAV barrier; otherwise deduplicates matching
+/// per-resource UAV barriers.
+fn dedup_uavs(host: &mut Vec<Barrier>) -> u64 {
+    let mut has_global = false;
+    let mut uav_count = 0usize;
+    for b in host.iter() {
+        if b.kind == UAV {
+            uav_count += 1;
+            if b.first.is_null() {
+                has_global = true;
+            }
+        }
+    }
+    if uav_count < 2 {
+        return 0;
+    }
+    let before = host.len();
+    let mut kept_global = false;
+    let mut out: Vec<Barrier> = Vec::with_capacity(host.len());
+    for b in host.drain(..) {
+        if b.kind == UAV {
+            if has_global {
+                if b.first.is_null() && !kept_global {
+                    kept_global = true;
+                    out.push(b);
+                }
+                continue;
+            }
+            if out.iter().any(|h| h.kind == UAV && h.first == b.first) {
+                continue;
+            }
+        }
+        out.push(b);
+    }
+    let dropped = (before - out.len()) as u64;
+    *host = out;
+    dropped
+}
+
+/// Drops redundant UAV barriers in `host` when `VICTORY_BARRIER_UAV_DEDUP=1`
+/// (ported from `elaboratecl/VIctory-AMD-4K` `f3dcaf23`).
+pub(super) fn apply_uav_dedup(host: &mut Vec<Barrier>) {
+    if !UAV_DEDUP_ON.get_bool() || host.len() < 2 {
+        return;
+    }
+    let dropped = dedup_uavs(host);
+    if dropped == 0 {
+        return;
+    }
+    let calls = UAV_CALLS.fetch_add(1, Relaxed) + 1;
+    let total = UAV_DROPPED.fetch_add(dropped, Relaxed) + dropped;
+    if calls.is_power_of_two() {
+        tracing::info!(
+            calls,
+            dropped = total,
+            "title barriers: redundant UAV barriers dropped (VICTORY_BARRIER_UAV_DEDUP)"
+        );
+    }
+}
+
 pub(super) fn apply(host: &mut Vec<Barrier>) {
     let mode = mode();
     if mode == 0 || host.len() < 2 {
@@ -258,5 +325,24 @@ mod tests {
         assert!(!has_duplicates(&host));
         assert_eq!(collapse(&mut host), Done::default());
         assert_eq!(view(&host), view(&before));
+    }
+
+    #[test]
+    fn uav_dedup_collapses_global_and_per_resource_duplicates() {
+        // Global NULL UAV covers every other UAV in the call.
+        let mut host = vec![t(0x10, 0x4, 0x8), uav(0x20), uav(0), uav(0x30), uav(0)];
+        let dropped = dedup_uavs(&mut host);
+        assert_eq!(dropped, 3);
+        assert_eq!(view(&host), [(TRANSITION, 0x10, 0x4, 0x8), (UAV, 0, 0, 0)]);
+
+        // Without a global UAV, only duplicate per-resource UAVs are dropped.
+        let mut host = vec![uav(0x10), uav(0x20), uav(0x10), t(0x30, 0x4, 0x80), uav(0x20)];
+        let dropped = dedup_uavs(&mut host);
+        assert_eq!(dropped, 2);
+        assert_eq!(
+            view(&host),
+            [(UAV, 0x10, 0, 0), (UAV, 0x20, 0, 0), (TRANSITION, 0x30, 0x4, 0x80)]
+        );
+        assert!(!UAV_DEDUP_ON.get_bool());
     }
 }

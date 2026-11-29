@@ -123,6 +123,10 @@ pub(super) use halves::{branches_around, lane_uniform};
 #[path = "resinfo.rs"]
 mod resinfo;
 
+/// Vendor-neutral DXIL lowering optimisations (monte-alt/vesper `lower_opts.rs`).
+#[path = "lower_opts.rs"]
+mod lower_opts;
+
 /// Vice-Tay #208's exact rules for the paired form (`VICTORY_WAVE_PAIRS_VT`), a child module so
 /// it shares the emitter's state.
 #[path = "paired_vt.rs"]
@@ -254,6 +258,15 @@ pub(crate) struct Lowered {
     /// IR blocks where a group barrier was emitted in place of a meet.
     #[cfg(test)]
     pub group_sync_blocks: Vec<usize>,
+    /// Number of loop headers with a safety iteration counter.
+    #[cfg(test)]
+    pub loop_counters: usize,
+    /// Whether dynamic `setMeshOutputCounts` from `GS_ALLOC_REQ` was emitted.
+    #[cfg(test)]
+    pub dynamic_mesh_counts: bool,
+    /// Whether constant identity LDS accumulator inits were hoisted to entry.
+    #[cfg(test)]
+    pub lds_hoisted: bool,
 }
 
 pub(crate) struct Parts<'a> {
@@ -429,8 +442,18 @@ struct Lower<'a> {
     exported: Vec<bool>,
     /// Reverse-postorder index per IR block.
     rpo: Vec<usize>,
+    /// Immediate dominator per IR block.
+    idom: Vec<usize>,
     /// DXIL block each IR block ends in (guarded stores split blocks).
     tail: Vec<Option<usize>>,
+    /// (`VICTORY_NARROW_BARRIER=1`) Minimal sound `dx.op.barrier` mode per `s_barrier` site.
+    narrow_barrier_modes: HashMap<Site, u32>,
+    /// (`VICTORY_MESH_ALLOC_COUNTS=1`) Deferred dynamic `setMeshOutputCounts` plan.
+    mesh_alloc_plan: Option<lower_opts::MeshAllocPlan>,
+    /// (`VICTORY_MESH_ALLOC_COUNTS=1`) Dynamic `(verts, prims)` emitted by `setMeshOutputCounts`.
+    mesh_counts: Option<(V, V)>,
+    #[cfg(test)]
+    lds_hoisted: bool,
     /// The program writes UAVs: barriers fence them too.
     writes_uavs: bool,
     /// src0 of the current instruction as DPP fetched it.
@@ -1080,6 +1103,26 @@ fn sets_pops_packer(i: &Inst) -> bool {
         && matches!(i.fields, Fields::Sop { imm: Some(imm), .. } if imm & 0x3F == 25)
 }
 
+/// `VICTORY_EXCHANGE_JOIN=1`: a console wave in two host waves that exchange
+/// ([`Lower::exchange_halves_two`]) packs two words (first-lane presence + value,
+/// or 64-bit wave-sum halves) into one exchange (four LDS dwords per console wave,
+/// two group barriers instead of four). Off by default; in `VICTORY_SHADER_SWITCHES`.
+/// Source: crbns/victory-tapin `9088449a` (GPL-3.0).
+pub(super) fn exchange_join() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_EXCHANGE_JOIN.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EXCHANGE_JOIN").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_EXCHANGE_JOIN: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
 fn unsupported(offset: usize, what: Why) -> Stop {
     Stop::Fail(ShaderError::Unsupported { offset, what })
 }
@@ -1257,9 +1300,10 @@ impl<'a> Lower<'a> {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
                                 // numbers go through exchange dwords past the program's LDS
                                 let waves = group.div_ceil(64);
-                                let quad = super::wave_collapse()
+                                let quad = (super::wave_collapse()
                                     && insts().any(|i| i.name() == "v_readfirstlane_b32")
-                                    && s.lds_dwords + 4 * waves <= 8192;
+                                    && s.lds_dwords + 4 * waves <= 8192)
+                                    || (exchange_join() && s.lds_dwords + 4 * waves + 1 <= 8192);
                                 exchange = Some((s.lds_dwords, group <= 32, all));
                                 exchange_quad = quad;
                                 let per = (if quad { 4 } else { 2 }) * waves;
@@ -1486,7 +1530,13 @@ impl<'a> Lower<'a> {
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
+            idom: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
+            narrow_barrier_modes: HashMap::new(),
+            mesh_alloc_plan: None,
+            mesh_counts: None,
+            #[cfg(test)]
+            lds_hoisted: false,
             writes_uavs,
             src0: None,
             console_lanes,
@@ -2390,6 +2440,7 @@ impl<'a> Lower<'a> {
         for (n, &b) in order.iter().enumerate() {
             self.rpo[b] = n;
         }
+        self.idom = crate::ir::idoms(&p.blocks, &order, &self.rpo);
         for (n, &b) in order.iter().enumerate() {
             self.block[b] = Some(if n == 0 {
                 self.s.entry
@@ -2400,17 +2451,39 @@ impl<'a> Lower<'a> {
         if isa_fixes::Fix::FixedTrips.on() || isa_fixes::Fix::FixedTripsChain.on() {
             self.trips = trips::trips_with(p, &self.rpo, isa_fixes::Fix::FixedTripsChain.on());
         }
+        let elide_bounded = lower_opts::bounded_loop_elide_on()
+            && !loop_watch::on()
+            && super::loop_limit() == LOOP_LIMIT;
+        let def_site: HashMap<Value, Site> = if elide_bounded {
+            let mut m = HashMap::new();
+            for (b, blk) in p.blocks.iter().enumerate() {
+                for (i, inst) in blk.insts.iter().enumerate() {
+                    for &(_, w) in &inst.writes {
+                        m.insert(w, (b, i));
+                    }
+                }
+            }
+            m
+        } else {
+            HashMap::new()
+        };
+        let stage_limit = self.loop_cap();
         // Loop headers count iterations (`LOOP_LIMIT`).
         for &b in &order {
             let header = p.blocks[b]
                 .preds
                 .iter()
                 .any(|&q| self.block[q].is_some() && self.rpo[b] <= self.rpo[q]);
-            if header {
+            if header
+                && !(elide_bounded && self.is_provably_bounded_loop(b, stage_limit, &def_site))
+            {
                 let blk = self.block[b].expect("reachable");
                 let phi = self.s.m.phi(blk, self.s.t.i32);
                 self.counters.insert(b, (phi, Vec::new()));
             }
+        }
+        if lower_opts::narrow_barrier_on() {
+            self.compute_barrier_modes();
         }
         if limit_exits::on() && self.s.threads.is_some() && self.s.mesh.is_none() && self.console_lanes {
             self.limit = limit_exits::limit_exits(self.x.p, self.x.st);
@@ -2439,6 +2512,9 @@ impl<'a> Lower<'a> {
             let r = self.inputs();
             self.swap_lanes();
             r?;
+        }
+        if lower_opts::lds_init_hoist_on() {
+            self.hoist_lds_inits();
         }
         if self.s.pixel
             && let Some(mask) = pixel_mask::current()
@@ -2478,6 +2554,14 @@ impl<'a> Lower<'a> {
                 } else {
                     self.inst(b, i)?;
                 }
+                if self
+                    .mesh_alloc_plan
+                    .as_ref()
+                    .is_some_and(|pl| pl.block == b && pl.after_inst == Some(i))
+                    && let (Some(mesh), Some(plan)) = (self.s.mesh, self.mesh_alloc_plan.take())
+                {
+                    self.emit_dynamic_mesh_counts(mesh, &plan.expr);
+                }
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
                     if self.vt && self.replay_paired_fp32(b, i, end)? {
                         i = end;
@@ -2495,6 +2579,14 @@ impl<'a> Lower<'a> {
                 }
                 i += 1;
             }
+            if self
+                .mesh_alloc_plan
+                .as_ref()
+                .is_some_and(|pl| pl.block == b && pl.after_inst.is_none())
+                && let (Some(mesh), Some(plan)) = (self.s.mesh, self.mesh_alloc_plan.take())
+            {
+                self.emit_dynamic_mesh_counts(mesh, &plan.expr);
+            }
             self.mask_ok = self.mask_data == MaskData::Console;
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].1) {
                 self.lds_meeting();
@@ -2505,6 +2597,8 @@ impl<'a> Lower<'a> {
             self.tail[b] = Some(self.cur);
             self.exchange_exit(b);
         }
+        #[cfg(test)]
+        let loop_counters = self.counters.len();
         self.fill_phis()?;
         // (the paired form: the other lane's joins too; filling one lane's can ask for lane
         // masks joined in either lane, until neither has any left)
@@ -2589,6 +2683,12 @@ impl<'a> Lower<'a> {
             half_meets: self.meet.half_meet_count,
             #[cfg(test)]
             group_sync_blocks: self.meet.group_sync_blocks,
+            #[cfg(test)]
+            loop_counters,
+            #[cfg(test)]
+            dynamic_mesh_counts: self.mesh_counts.is_some(),
+            #[cfg(test)]
+            lds_hoisted: self.lds_hoisted,
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,
@@ -4598,6 +4698,14 @@ impl<'a> Lower<'a> {
             // lanes off, which changes nothing of theirs.
             let c = self.cur;
             let mine = self.boolean(when, c)?;
+            // (with `VICTORY_MASK_PHI_SAME=1`, whose proven waterfall loops leave no lane to
+            // go round again: a constant is the wave's answer as it is, and the loop is left
+            // after one pass without asking the wave)
+            if crate::structure::same_phis()
+                && (mine == self.s.m.bool(false) || mine == self.s.m.bool(true))
+            {
+                return Ok(mine);
+            }
             let i1t = self.s.t.i1;
             self.s.flags |= flags::WAVE_OPS;
             let (name, code) = if any {
@@ -5022,6 +5130,13 @@ impl<'a> Lower<'a> {
                 return Err("a mesh shader whose outputs pass the host's 32 KiB");
             }
             self.s.mesh = Some(mesh);
+        }
+        let _ = self.mesh_thread();
+        if lower_opts::mesh_alloc_counts_on()
+            && let Some(plan) = self.find_mesh_alloc_plan()
+        {
+            self.mesh_alloc_plan = Some(plan);
+            return Ok(());
         }
         let e = self.s.entry;
         let void = self.s.t.void;
@@ -5823,9 +5938,16 @@ impl<'a> Lower<'a> {
                 );
                 // (Vice-Tay #208: the paired form's barriers wait for the group)
                 let mode = if self.vt { mode | 1 } else { mode };
+                let mode = if lower_opts::narrow_barrier_on()
+                    && let Some(&narrow) = self.narrow_barrier_modes.get(&(b, i))
+                {
+                    (narrow & !1) | (mode & 1)
+                } else {
+                    mode
+                };
                 let waits = mode & 1 != 0;
                 if waits && self.meet.enabled && !self.reached_by_group() {
-                    if self.writes_uavs {
+                    if mode & (2 | 4) != 0 {
                         self.memory_fence();
                     }
                     self.cur = self.order_waves(self.cur, false);
@@ -8315,7 +8437,14 @@ impl<'a> Lower<'a> {
                 0
             };
             let threads = self.s.threads.map(|t| t[0]).unwrap_or(u32::MAX);
-            let mesh_guard = if limit > 0 && threads > limit {
+            let mesh_guard = if let Some((dv, dp)) = self.mesh_counts {
+                let lim = if primitive { dp } else { dv };
+                let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, lim);
+                match guard {
+                    Some(g) => Some(self.s.m.bin(self.cur, Bin::And, g, in_bounds)),
+                    None => Some(in_bounds),
+                }
+            } else if limit > 0 && threads > limit {
                 let lim = self.s.m.i32(limit);
                 let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, lim);
                 match guard {
@@ -8432,7 +8561,13 @@ impl<'a> Lower<'a> {
         let flat = self.mesh_thread();
         let guard = if let Some(mesh) = self.s.mesh {
             let threads = self.s.threads.map(|t| t[0]).unwrap_or(u32::MAX);
-            if threads > mesh.max_primitives {
+            if let Some((_, dp)) = self.mesh_counts {
+                let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, dp);
+                match guard {
+                    Some(g) => Some(self.s.m.bin(self.cur, Bin::And, g, in_bounds)),
+                    None => Some(in_bounds),
+                }
+            } else if threads > mesh.max_primitives {
                 let p = self.s.m.i32(mesh.max_primitives);
                 let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, p);
                 match guard {
@@ -8465,7 +8600,10 @@ impl<'a> Lower<'a> {
             let shift = self.s.m.i32(10 * k as u32);
             let i = self.s.m.bin(c, Bin::LShr, x, shift);
             let i = self.s.m.bin(c, Bin::And, i, mask);
-            if let Some(n) = written {
+            if let Some((dv, _)) = self.mesh_counts {
+                let past = self.s.m.cmp(c, pred::IUGE, i, dv);
+                culled = self.s.m.bin(c, Bin::Or, culled, past);
+            } else if let Some(n) = written {
                 let n = self.s.m.i32(n);
                 let past = self.s.m.cmp(c, pred::IUGE, i, n);
                 culled = self.s.m.bin(c, Bin::Or, culled, past);

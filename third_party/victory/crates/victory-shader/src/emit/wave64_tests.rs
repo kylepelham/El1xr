@@ -2850,6 +2850,67 @@ fn guarded_readfirstlane_in_halves_mode_runs_correctly_and_halves_barriers() {
     }
 }
 
+/// `VICTORY_EXCHANGE_JOIN=1` (crbns/victory-tapin `9088449a`): packs `(has, mine)`
+/// of a guarded `v_readfirstlane_b32` into one 4-dword exchange (2 barriers instead of 4)
+/// independently of `VICTORY_WAVE_COLLAPSE=1`.
+#[test]
+fn exchange_join_halves_first_lane_barriers_independently() {
+    let mut w = vec![
+        vop2(0x1B, 2, k(63), 0), // v_and_b32 v2, 63, v0
+        vop2(0x25, 4, k(10), 2), // v_add_nc_u32 v4, 10, v2
+    ];
+    w.extend(vop3(0x360, 5, v(4), k(33)));
+    w.extend([
+        sop1(0x04, 24, EXEC), // s_mov_b64 s[24:25], exec
+        vopc(0xD1, k(39), 2), // v_cmpx_lt_u32 exec, 39, v2: lanes 40-63 only
+        vop1(0x02, 6, v(4)),  // v_readfirstlane_b32 s6, v4 -> 50
+        sop1(0x04, EXEC, 24), // s_mov_b64 exec, s[24:25]
+        vopc(0xD1, k(19), 2), // v_cmpx_lt_u32 exec, 19, v2: lanes 20-63
+        vop1(0x02, 7, v(4)),  // v_readfirstlane_b32 s7, v4 -> 30
+        sop1(0x04, EXEC, 24), // s_mov_b64 exec, s[24:25]
+        vop1(0x01, 6, 6),
+        vop1(0x01, 7, 7),
+        vop1(0x01, 5, 5),
+    ]);
+    w.extend(stores([5, 6, 7, 4]));
+    let native = native_with(&w, true, 64, 0);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+    let st = structure::structure_wide(&p, &HashSet::new()).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let run = |join: bool| {
+        let old_wave = lower::TEST_HOST_WAVE.replace(Some(32));
+        let old_pairs = super::TEST_PAIRS.replace(Some(false));
+        let old_collapse = super::TEST_COLLAPSE.replace(Some(false));
+        let old_join = lower::TEST_EXCHANGE_JOIN.replace(Some(join));
+        let out = lower::lower(&lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        });
+        lower::TEST_EXCHANGE_JOIN.set(old_join);
+        super::TEST_COLLAPSE.set(old_collapse);
+        super::TEST_PAIRS.set(old_pairs);
+        lower::TEST_HOST_WAVE.set(old_wave);
+        out.expect("halves shader should lower")
+    };
+    let off = run(false);
+    let on = run(true);
+    // Two guarded first-lane exchanges: 4 -> 2 barriers each = 4 fewer barriers total.
+    assert_eq!(off.barrier_modes.len(), on.barrier_modes.len() + 4);
+    if let Ok(mut validator) =
+        validator::Validator::load(validator::Validator::default_path().as_deref())
+    {
+        validator.validate(&mut on.dxil.clone()).unwrap();
+    }
+}
+
 /// 64 threads (one console wave): `if (t < s0) { if (t < s1) { n = WaveActiveCountBits(t ==
 /// s2); store n ? 2 : 1 } }`, the inner skip (`s_cbranch_execz`) ending at the outer one's
 /// join as the cascade-shadow rasters' inner skip ends with their outer one, or (`own_join`)
