@@ -9,7 +9,8 @@ order of arrival until it has been idle --idle-s, the --seconds cap passes, or t
 
 `dev.py ask` (any job, no lock) queues one request and waits for its answer:
 
-    {"id", "job", "script": "teleport=x,y,z;...", "set": {"VICTORY_X": "1"}, "steady_s": 10, "snap": true,
+    {"id", "job", "script": "teleport=x,y,z;...", "set": {"VICTORY_X": "1"}, "settle": "streaming",
+     "steady_s": 10, "snap": true,
      "measure_s": 20, "timeout_s": 300}
 
 served in these phases, each read back from the game log:
@@ -17,7 +18,11 @@ served in these phases, each read back from the game log:
 1. send: a `.req` with `mark`, each `set` (Live settings only: anything else is refused, it needs a launch)
    and the trainer `script`; the game answers each line (`serve: request <n> ... ok|failed`).
 2. trainer: every step of the script reported (`trainer script: <step> ok|failed`, `trainer state:`, ...).
-3. steady: steady_s seconds of steady pacing windows in a row (`dev_until` steady).
+3. settle, one of SETTLES: `streaming` (the default for a request that moves the player): DirectStorage
+   reads (`dstorage: last 5 s ... mb_per_s=`) fell to at most max(STREAM_IDLE_MBS, half the peak since the
+   steps) for STREAM_QUIET_WINDOWS windows in a row, at least STREAM_MIN_S after the steps; `steady`
+   (the default with --steady S): S seconds of steady pacing windows in a row (`dev_until` steady); `none`
+   (the default for a request that does not move the player). At most SETTLE_WAIT_S, then `settled=no`.
 4. snap: one PNG at the next present, copied to SERVE_DIR/results/<id>/.
 5. measure: the pacing windows logged over measure_s seconds: fps, p50/p99/max frame ms, frames over 100 ms.
 6. undo: every switch the request set goes back to the launch value (`set NAME=`), so the next request
@@ -27,8 +32,9 @@ Before the first request the server waits until the player is in free roam: worl
 a snap every READY_RETRY_S until one is not letterboxed (a cutscene's black bars) nor black (a fade): no
 native says "cutscene" yet, the picture does. A teleport during a cutscene lands and is undone by it, so a
 teleport request is refused while the server still sees a cutscene after READY_WAIT_S. Later snaps are
-letterboxed by the game's idle camera too (no pad input for about 30 s; the player stays in free roam, a
-teleport still works): a request's snap only notes it. `dev.py serve` starts from `--save house_spawn` (free roam);
+letterboxed by the game's idle camera too (no pad input for about 30 s), so `serve` keeps it off with a
+camera nudge every NUDGE_EVERY_S (`nudge_script`, VICTORY_PAD_SCRIPT); with the nudge on, a letterboxed
+snap means a cutscene and fails a teleport request (with --no-nudge it is only noted). `dev.py serve` starts from `--save house_spawn` (free roam);
 the default checkpoint opens in the prison intro cutscene.
 
 The answer is SERVE_DIR/results/<id>.json. A fatal line (device removed, hang) fails the request being served
@@ -61,7 +67,16 @@ ALIVE_S = 15.0
 SNAP_WAIT_S = 30.0
 SEND_WAIT_S = 20.0
 TRAINER_WAIT_S = 120.0
-STEADY_WAIT_S = 120.0
+SETTLE_WAIT_S = 120.0
+SETTLES = ("streaming", "steady", "none")
+STREAM_IDLE_MBS = 15.0
+STREAM_DROP = 0.5
+STREAM_QUIET_WINDOWS = 2
+STREAM_MIN_S = 5.0
+DSTORAGE_RE = re.compile(r"dstorage: last [0-9.]+ s.*?mb_per_s=([0-9.]+)")
+NUDGE_EVERY_S = 10.0
+NUDGE_FROM_S = 20.0
+NUDGE_HOLD_S = 0.05
 EXIT_WAIT_S = 30.0
 SNAP_EVERY_NEVER = 86400
 BASE_SCRIPT = "where@1"
@@ -148,22 +163,72 @@ def read_json(path: Path, tries: int = 20) -> dict | None:
     return None
 
 
+def nudge_script(seconds: float, every_s: float = NUDGE_EVERY_S) -> str:
+    """VICTORY_PAD_SCRIPT spans that tap the right stick fully right, then fully left, for NUDGE_HOLD_S each, every
+    `every_s` from NUDGE_FROM_S to `seconds`: pad input the title counts, so its idle camera (letterbox bars after
+    about 30 s without input) never starts; the camera turns a little and back. Full taps (`RX+`, `RX-`) parse in
+    every build's pad script (part-way values `RX=<v>` only in builds from bcf60f3a on)."""
+    spans = []
+    t = NUDGE_FROM_S
+    while t <= seconds:
+        spans.append(f"RX+@{t:g}+{NUDGE_HOLD_S:g}")
+        spans.append(f"RX-@{round(t + NUDGE_HOLD_S, 3):g}+{NUDGE_HOLD_S:g}")
+        t += every_s
+    return ";".join(spans)
+
+
+def settle_mode(script: str | None, steady_s: float, settle: str | None) -> str:
+    """The settle a request gets: as asked, else `steady` with --steady, `streaming` when it moves the player,
+    `none` otherwise."""
+    if settle:
+        if settle not in SETTLES:
+            raise AskError(f"--settle {settle}: one of {', '.join(SETTLES)}")
+        if settle == "steady" and steady_s <= 0:
+            raise AskError("--settle steady needs --steady S")
+        return settle
+    if steady_s > 0:
+        return "steady"
+    return "streaming" if teleports(script) else "none"
+
+
 def make_request(job: str, script: str | None, sets: dict[str, str], steady_s: float, snap: bool,
-                 measure_s: float, timeout_s: float, now: float | None = None) -> dict:
-    """A request as `ask` queues it; AskError for one that asks nothing or a set that is not VICTORY_*."""
-    for k in sets:
+                 measure_s: float, timeout_s: float, now: float | None = None, settle: str | None = None,
+                 priority: str = "visual", unset: list[str] | tuple = (), snaps: int = 0, grep: str | None = None,
+                 session: dict | None = None) -> dict:
+    """A request as `ask` queues it; AskError for one that asks nothing or a set that is not VICTORY_*.
+    `session` (gpud): {build, save, restart, until, seconds}, a launch of its own."""
+    for k in [*sets, *unset, *((session or {}).get("restart") or {})]:
         if not k.startswith("VICTORY_") or not re.fullmatch(r"[A-Z0-9_]+", k):
-            raise AskError(f"--set {k}: not a VICTORY_* name")
+            raise AskError(f"{k}: not a VICTORY_* name")
     if script:
         if any(t.strip().split("@", 1)[0].strip().lower() in ("exit", "quit") for t in script.split(";")):
             raise AskError("a request may not end the game (exit): the server is shared")
-    if not script and not sets and not snap and measure_s <= 0 and steady_s <= 0:
-        raise AskError("the request asks nothing: give --teleport/--spot/--script, --set, --steady, --snap or --measure")
+    if priority not in ("fps", "visual", "diag"):
+        raise AskError(f"--priority {priority}: one of fps, visual, diag")
+    if grep:
+        try:
+            re.compile(grep)
+        except re.error as exc:
+            raise AskError(f"--grep {grep!r}: {exc}") from exc
+    if session and session.get("until"):
+        try:
+            conds = dev_until.parse_spec(session["until"])
+        except dev_until.UntilError as exc:
+            raise AskError(str(exc)) from exc
+        if any(c.event == "trainer" for c in conds):
+            raise AskError("--until trainer is not for a session (its steps are live steps): use world or steady")
+    if not (script or sets or unset or snap or snaps or measure_s > 0 or steady_s > 0 or grep or session):
+        raise AskError("the request asks nothing: give --teleport/--spot/--script, --set/--unset, --steady, --snap, "
+                       "--measure, --grep or a session (--build/--save/--restart/--until/--seconds)")
     now = time.time() if now is None else now
     stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime(now)) + f"{int(now * 1000) % 1000:03d}"
     rid = f"{stamp}-{re.sub(r'[^A-Za-z0-9_-]', '_', job)[:24]}"
-    return {"id": rid, "job": job, "script": script or "", "set": dict(sets), "steady_s": steady_s, "snap": snap,
-            "measure_s": measure_s, "timeout_s": timeout_s, "queued_at": now}
+    req = {"id": rid, "job": job, "priority": priority, "script": script or "", "set": dict(sets),
+           "unset": list(unset), "settle": settle_mode(script, steady_s, settle), "steady_s": steady_s, "snap": snap,
+           "snaps": snaps, "measure_s": measure_s, "grep": grep or "", "timeout_s": timeout_s, "queued_at": now}
+    if session:
+        req["session"] = session
+    return req
 
 
 def queue_request(root: Path, req: dict) -> Path:
@@ -187,7 +252,7 @@ def queued(root: Path) -> list[Path]:
 
 
 def wait_result(root: Path, rid: str, timeout_s: float, out=print, poll_s: float = 1.0,
-                clock=time.monotonic, sleep=time.sleep) -> dict | None:
+                clock=time.monotonic, sleep=time.sleep, withdraw: bool = True) -> dict | None:
     """The answer to `rid`, or None after timeout_s (the request is taken off the queue if still waiting) or
     when no server has been alive for ALIVE_S while the request waits."""
     result = root / "results" / f"{rid}.json"
@@ -199,20 +264,21 @@ def wait_result(root: Path, rid: str, timeout_s: float, out=print, poll_s: float
             return answer
         status = server_alive(root)
         mine = root / "queue" / f"{rid}.json"
-        if status is None and mine.exists():
+        if status is None and mine.exists() and withdraw:
             out(f"DEV ask: no server alive (none wrote {root / 'status.json'} in {ALIVE_S:.0f} s); request withdrawn")
             mine.unlink(missing_ok=True)
             return None
         if mine.exists():
             ahead = [p for p in queued(root) if p.name < mine.name]
-            line = f"DEV ask: queued, {len(ahead)} ahead; serving {status.get('current') or 'nothing'}"
+            line = f"DEV ask: queued, {len(ahead)} ahead; serving {(status or {}).get('current') or 'nothing'}"
         else:
             line = f"DEV ask: being served ({(status or {}).get('phase', '?')})"
         if line != said:
             out(line)
             said = line
         sleep(poll_s)
-    (root / "queue" / f"{rid}.json").unlink(missing_ok=True)
+    if withdraw:
+        (root / "queue" / f"{rid}.json").unlink(missing_ok=True)
     return None
 
 
@@ -271,6 +337,29 @@ class Trainer:
 
 
 @dataclass
+class Streaming:
+    """Streaming has stopped once DirectStorage reads fell to at most max(STREAM_IDLE_MBS, STREAM_DROP x the peak
+    since `started`) for STREAM_QUIET_WINDOWS windows in a row, STREAM_MIN_S or more after `started`."""
+
+    started: float
+    peak: float = 0.0
+    quiet: int = 0
+    mbs: list[float] = field(default_factory=list)
+    done_at: float | None = None
+
+    def line(self, line: str, elapsed: float) -> None:
+        m = DSTORAGE_RE.search(line)
+        if not m or self.done_at is not None:
+            return
+        v = float(m.group(1))
+        self.mbs.append(v)
+        self.peak = max(self.peak, v)
+        self.quiet = self.quiet + 1 if v <= max(STREAM_IDLE_MBS, STREAM_DROP * self.peak) else 0
+        if self.quiet >= STREAM_QUIET_WINDOWS and elapsed - self.started >= STREAM_MIN_S:
+            self.done_at = elapsed
+
+
+@dataclass
 class Job:
     req: dict
     seq: int
@@ -280,7 +369,11 @@ class Job:
     result: dict = field(default_factory=dict)
     trainer: Trainer | None = None
     steady: dev_until.Until | None = None
+    streaming: Streaming | None = None
     snaps: list[str] = field(default_factory=list)
+    snaps_asked: int = 0
+    grep: list[str] = field(default_factory=list)
+    grep_re: re.Pattern | None = None
     windows: list[tuple] = field(default_factory=list)
     measure_from: float = 0.0
     marks: dict[str, float] = field(default_factory=dict)
@@ -318,6 +411,12 @@ class Server:
         self.ended: dict | None = None
         self._partial = ""
         self.elapsed = 0.0
+        # (gpud) Hooks: which queued requests this session may take, in order (`pick(paths) -> paths`); why the
+        # session should end now that no request is in hand (`should_end(elapsed) -> str | None`); and a request
+        # whose answer waits for the end of its launch (`defer(result, req) -> bool`: True when it took it).
+        self.pick = None
+        self.should_end = None
+        self.defer = None
         for old in self.d["inbox"].glob("*"):
             old.unlink()
         self.status("boot")
@@ -377,6 +476,14 @@ class Server:
             self._step(elapsed)
             self.status("serving")
             return None
+        why = self.should_end(elapsed) if self.should_end is not None else None
+        if why:
+            self.out(f"DEV serve: ending the session ({why})")
+            self._send(["exit"])
+            self.exiting_at = elapsed
+            self.ended = {"how": "until", "why": why, "at_s": round(elapsed, 1)}
+            self.status("exiting")
+            return None
         if self.idle_since is None:
             self.idle_since = elapsed
         if elapsed - self.idle_since >= self.idle_s:
@@ -401,10 +508,14 @@ class Server:
         job = self.job
         if job is None:
             return
+        if job.grep_re is not None and job.grep_re.search(line):
+            job.grep.append(line)
         if job.trainer is not None:
             job.trainer.line(line)
         if job.steady is not None:
             job.steady.feed(line + "\n", elapsed)
+        if job.streaming is not None:
+            job.streaming.line(line, elapsed)
         m = SNAP_SAVED_RE.search(line)
         if m and job.phase == "snap":
             job.snaps.append(m.group(1).strip())
@@ -440,7 +551,8 @@ class Server:
         self.out(f"DEV serve: free roam at {elapsed:.0f}s ({why}); taking requests from {self.d['queue']}")
 
     def _take(self, elapsed: float) -> None:
-        for path in queued(self.root):
+        paths = queued(self.root)
+        for path in (self.pick(paths) if self.pick is not None else paths):
             taken = path.with_suffix(".taken")
             try:
                 os.replace(path, taken)
@@ -458,8 +570,15 @@ class Server:
             if self.cutscene and teleports(req.get("script")):
                 self._finish("a cutscene still plays (letterboxed snaps since the world): a teleport would be undone")
                 return
+            if req.get("grep"):
+                try:
+                    self.job.grep_re = re.compile(req["grep"])
+                except re.error as exc:
+                    self._finish(f"--grep {req['grep']!r}: {exc}")
+                    return
             lines = [f"mark request {req['id']} begin"]
             lines += [f"set {k}={v}" for k, v in req.get("set", {}).items()]
+            lines += [f"set {k}=" for k in req.get("unset", [])]
             if req.get("script"):
                 lines.append(f"script {req['script']}")
                 self.job.trainer = Trainer.of(req["script"])
@@ -503,20 +622,32 @@ class Server:
                     job.result["trainer"] = job.trainer.lines
                     if job.trainer.failed:
                         job.result["trainer_failed"] = job.trainer.failed
-                job.steady = dev_until.Until([dev_until.Cond("steady", float(req.get("steady_s", 0)))])
-                self._next(job, "steady", elapsed)
+                mode = req.get("settle") or ("steady" if float(req.get("steady_s", 0)) > 0 else "none")
+                job.result["settle"] = mode
+                if mode == "steady":
+                    job.steady = dev_until.Until([dev_until.Cond("steady", float(req["steady_s"]))])
+                elif mode == "streaming":
+                    job.streaming = Streaming(elapsed)
+                self._next(job, "settle", elapsed)
             elif took() > TRAINER_WAIT_S:
                 self._finish(f"trainer steps not reported after {TRAINER_WAIT_S:.0f} s: {job.trainer.steps}")
                 return
-        if job.phase == "steady":
-            if float(req.get("steady_s", 0)) <= 0 or job.steady.steady_at:
-                job.result["steady"] = True
-                self._snap_or_measure(job, elapsed)
-            elif took() > STEADY_WAIT_S:
-                job.result["steady"] = False
+        if job.phase == "settle":
+            done = (job.steady is None and job.streaming is None
+                    or job.steady is not None and bool(job.steady.steady_at)
+                    or job.streaming is not None and job.streaming.done_at is not None)
+            if done or took() > SETTLE_WAIT_S:
+                job.result["settled"] = done
+                if job.streaming is not None:
+                    job.result["settle_mbs"] = job.streaming.mbs
                 self._snap_or_measure(job, elapsed)
         if job.phase == "snap":
-            if job.snaps:
+            if len(job.snaps) < snap_count(req) and len(job.snaps) >= job.snaps_asked:
+                job.snaps_asked += 1
+                self.seq += 1
+                job.seq = self.seq
+                self._send(["snap"])
+            elif len(job.snaps) >= snap_count(req) or (job.snaps and took() > SNAP_WAIT_S * job.snaps_asked):
                 dest = self.d["results"] / req["id"]
                 dest.mkdir(parents=True, exist_ok=True)
                 job.result["snaps"] = []
@@ -526,11 +657,16 @@ class Server:
                         job.result["snaps"].append(str(dest / src.name))
                         job.result["picture"] = picture(src)
                 if job.result.get("picture") == "letterbox":
+                    if self.facts.get("nudge") and teleports(req.get("script")):
+                        self._finish("the snap is letterboxed with the idle camera kept off: a cutscene plays, "
+                                     "the teleport did nothing useful")
+                        return
                     job.result.setdefault("notes", []).append(
+                        "letterboxed: a cutscene" if self.facts.get("nudge") else
                         "letterboxed: the idle camera (no pad input for a while; the player is still in free roam)"
                         " or a cutscene: look at the PNG")
                 self._measure_or_done(job, elapsed)
-            elif took() > SNAP_WAIT_S:
+            elif took() > SNAP_WAIT_S * job.snaps_asked:
                 job.result["snaps"] = []
                 job.result.setdefault("notes", []).append(f"no snap written in {SNAP_WAIT_S:.0f} s")
                 self._measure_or_done(job, elapsed)
@@ -539,9 +675,10 @@ class Server:
             self._finish(None)
 
     def _snap_or_measure(self, job: Job, elapsed: float) -> None:
-        if job.req.get("snap"):
+        if snap_count(job.req) > 0:
             self.seq += 1
             job.seq = self.seq
+            job.snaps_asked = 1
             self._send(["snap"])
             self._next(job, "snap", elapsed)
         else:
@@ -563,12 +700,19 @@ class Server:
         self._next(job, "done", self.elapsed)
         job.result.update(ok=error is None, error=error, served_s=round(self.elapsed - job.started, 1),
                           at_s=round(self.elapsed, 1), log=self.facts.get("log"))
+        if job.req.get("grep"):
+            dest = self.d["results"] / job.req["id"]
+            dest.mkdir(parents=True, exist_ok=True)
+            write_whole(dest / "grep.txt", "".join(line + "\n" for line in job.grep))
+            job.result["grep"] = {"regex": job.req["grep"], "lines": len(job.grep), "file": str(dest / "grep.txt"),
+                                  "first": job.grep[:20]}
         if job.req.get("set") and self.fatal is None:
             self.seq += 1
             job.seq = self.seq
             self._send([f"set {k}=" for k in job.req["set"]])
-        write_whole(self.d["results"] / f"{job.req['id']}.json", json.dumps(job.result, indent=1))
-        (self.d["queue"] / f"{job.req['id']}.taken").unlink(missing_ok=True)
+        if self.defer is None or not self.defer(job.result, job.req):
+            write_result(self.root, job.result)
+            (self.d["queue"] / f"{job.req['id']}.taken").unlink(missing_ok=True)
         self.out(f"DEV serve: request {job.req['id']} {'ok' if error is None else 'FAILED'} in "
                  f"{job.result['served_s']:.0f}s {json.dumps(job.result.get('phases_s', {}))}"
                  + (f" ({error})" if error else ""))
@@ -583,12 +727,28 @@ class Server:
         self.status("ended")
 
 
+def snap_count(req: dict) -> int:
+    """How many snaps a request asks for (`snaps`, or 1 for `snap: true`)."""
+    return int(req.get("snaps") or (1 if req.get("snap") else 0))
+
+
+def write_result(root: Path, result: dict) -> None:
+    """A request's answer: results/<id>/result.json, then results/<id>.json (what `ask` waits for), both whole."""
+    d = root / "results" / result["id"]
+    d.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(result, indent=1)
+    write_whole(d / "result.json", text)
+    write_whole(root / "results" / f"{result['id']}.json", text)
+
+
 def result_fields(r: dict) -> str:
     m = r.get("measure") or {}
     parts = [f"id={r['id']}", f"waited_s={r.get('waited_s', 0):.0f}", f"served_s={r.get('served_s', 0):.0f}"]
     parts += [f"{k}_s={v:.0f}" for k, v in (r.get("phases_s") or {}).items()]
-    if "steady" in r:
-        parts.append(f"steady={'yes' if r['steady'] else 'no'}")
+    if "settle" in r:
+        parts.append(f"settle={r['settle']}")
+    if "settled" in r:
+        parts.append(f"settled={'yes' if r['settled'] else 'no'}")
     for k in ("fps", "p50_ms", "p99_ms", "max_ms", "over100", "windows"):
         if k in m:
             parts.append(f"{k}={m[k]}")
@@ -596,4 +756,10 @@ def result_fields(r: dict) -> str:
         parts.append(f"snaps={len(r['snaps'])}")
     if r.get("picture"):
         parts.append(f"picture={r['picture']}")
+    if r.get("grep"):
+        parts.append(f"grep_lines={r['grep']['lines']}")
+    sess = r.get("session") or {}
+    for k in ("boot_s", "settled_s", "fps"):
+        if sess.get(k) is not None:
+            parts.append(f"session_{k}={sess[k]}")
     return " ".join(parts)

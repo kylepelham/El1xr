@@ -421,6 +421,17 @@ if (-not $NoTunedSettings) {
         VICTORY_CLAMP_NO_GLOBAL_UAV      = '1'         # batch 6 (#405): drop redundant global NULL UAV barrier after record_clamp_as (-1.2 to -2.6 ms gpu_busy, -9 ms cw_p99)
         VICTORY_INDIRECT_WIDE            = '1'         # batch 7 (r15 #3, trustno1 #2045): indirect dispatches over 65,535 groups run in full (dark blocks at 1440p/4K on NVIDIA; dock pair clean, gpu_busy -2.8 ms)
         VICTORY_BCPACK_BC7_FIX           = '1'         # batch 7 (#415, tn1 f9de61c5 / mandy b589e0fe): BCPack BC7 dictionary indices read in order (73% of BC7 blocks wrong upstream; dock pair clean)
+        VICTORY_PRESENT_SMOOTH_READY     = '2'         # no smoothing hold before the first world frame: boot ~4.6 s shorter (itspeed r3)
+        VICTORY_FAULT_TRUST              = '1'         # batch 9 live ABAB: title-thread fault time -22..34%
+        VICTORY_DS_MARK                  = '1'         # batch 9: with FAULT_TRUST/REFRESH_GAPS
+        VICTORY_REFRESH_GAPS             = '1'         # batch 9: with FAULT_TRUST/DS_MARK
+        VICTORY_TABLE_VIEW_CACHE         = '1'         # batch 9: binding -7 ms/frame summed, no stale PNGs
+        VICTORY_TABLE_VIEW_CACHE_BUFFERS = '1'         # batch 9: with TABLE_VIEW_CACHE
+        VICTORY_TABLE_VIEW_MEMO          = '1'         # batch 9: with TABLE_VIEW_CACHE
+        VICTORY_TABLE_VIEW_MEMO_KEEP     = '1'         # batch 9: with TABLE_VIEW_CACHE
+        VICTORY_PRELUDE_SEND             = '1'         # batch 9: run_other -1.5 ms, 0 prelude waits (needs SEND_THREAD)
+        VICTORY_REAP_IDLE                = '1'         # batch 9: idle staging/twins dropped on the reaper
+        VICTORY_SYNC_SHADOW              = '1'         # batch 9 restart arm: heap-sync skips unchanged blocks (records 84,961 -> 346 fingerprinted, guard wait 2.6-3.9 -> 1.7 ms)
         VICTORY_MENU                     = '1'         # in-game settings menu: F9 (or View+Menu held 1 s); inert while closed
         VICTORY_MENU_PLAYER              = '1'         # F9 opens the player menu (Display/Performance/Game); the full menu is under Advanced
     }
