@@ -50,12 +50,12 @@
     <text class="s" x="46" y="222" font-size="14" fill="#f6d6e6">Game code runs natively. Kernel, D3D12.X and RDNA 2 shaders are translated.</text>
   </g>
   <g class="d" font-style="italic">
-    <g class="fade t4"><text x="46" y="300" font-size="30" fill="#ffd36e">~24 FPS</text><text class="s up" x="47" y="322" font-size="12" font-style="normal" fill="#ddd3ee">open world, 30 min</text><text class="s up" x="47" y="338" font-size="12" font-style="normal" fill="#ddd3ee">1440p, 0 crashes</text></g>
-    <rect x="226" y="278" width="1" height="46" fill="#4a3070"/>
-    <g class="fade t5"><text x="246" y="300" font-size="30" fill="#2de2e6">0</text><text class="s up" x="247" y="322" font-size="12" font-style="normal" fill="#ddd3ee">refused pipelines</text></g>
-    <rect x="391" y="278" width="1" height="46" fill="#4a3070"/>
-    <g class="fade t6"><text x="411" y="300" font-size="30" fill="#ffd36e">24.6 S</text><text class="s up" x="412" y="322" font-size="12" font-style="normal" fill="#ddd3ee">launch to world</text></g>
-    <rect x="551" y="278" width="1" height="46" fill="#4a3070"/>
-    <g class="fade t7"><text x="571" y="300" font-size="30" fill="#2de2e6">PLAYABLE</text><text class="s up" x="572" y="322" font-size="12" font-style="normal" fill="#ddd3ee">status, 29 Nov 2026</text></g>
+    <g class="fade t4"><text x="46" y="300" font-size="30" fill="#ffd36e">~24 FPS</text><text class="s up" x="47" y="322" font-size="11.5" font-style="normal" fill="#ddd3ee">1440p, 30 min, 0 crashes</text></g>
+    <rect x="256" y="278" width="1" height="46" fill="#4a3070"/>
+    <g class="fade t5"><text x="276" y="300" font-size="30" fill="#2de2e6">0</text><text class="s up" x="277" y="322" font-size="11.5" font-style="normal" fill="#ddd3ee">refused pipelines</text></g>
+    <rect x="444" y="278" width="1" height="46" fill="#4a3070"/>
+    <g class="fade t6"><text x="464" y="300" font-size="30" fill="#ffd36e">24.6 S</text><text class="s up" x="465" y="322" font-size="11.5" font-style="normal" fill="#ddd3ee">launch to world</text></g>
+    <rect x="622" y="278" width="1" height="46" fill="#4a3070"/>
+    <g class="fade t7"><text x="642" y="300" font-size="30" fill="#2de2e6">PLAYABLE</text><text class="s up" x="643" y="322" font-size="11.5" font-style="normal" fill="#ddd3ee">status, 29 Nov 2026</text></g>
   </g>
 </svg>
