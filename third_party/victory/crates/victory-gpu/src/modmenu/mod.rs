@@ -33,6 +33,9 @@
 //!
 //! `VICTORY_TRAINER_SCRIPT` ([`script`]) drives the rows without keys, at times from world entry,
 //! and logs `trainer script:` and `trainer state:` lines; it turns the trainer on by itself.
+//!
+//! Save this spot ([`spot`]) appends the player's position and heading and the renderer's camera
+//! to `%LOCALAPPDATA%\victory\spots.txt`; the script's `spot=` goes back to one.
 
 pub mod candidates;
 pub mod census;
@@ -48,6 +51,7 @@ pub mod places;
 pub mod probe;
 pub mod queue;
 pub mod script;
+pub mod spot;
 pub mod stats;
 pub mod teleport;
 pub mod vehicle;
@@ -260,6 +264,7 @@ pub fn game_tick() {
         vehicle::refresh_real(|| vehicle::real_models(&vehicle::live_read, table.base));
     }
     script::tick(&mut native);
+    spot::tick(&mut native);
     ped::tick(&mut native);
     clock::tick(&mut native);
     god::hold(TICKS.load(Relaxed), stats::god_on(), &mut native);

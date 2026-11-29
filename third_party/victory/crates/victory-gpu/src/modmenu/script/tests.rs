@@ -68,6 +68,7 @@ struct Fake {
     spawn_line: Option<String>,
     /// Finder stages that run but find nothing.
     nothing: Vec<usize>,
+    spot: Option<Result<String, String>>,
 }
 
 impl Fake {
@@ -87,6 +88,7 @@ impl Fake {
             ped_line: None,
             spawn_line: None,
             nothing: Vec::new(),
+            spot: None,
         }
     }
 
@@ -141,6 +143,10 @@ impl Fake {
                 self.ped_line = Some("seated in Test Car".into());
             }
             "MOD_SEAT" => self.ped_line = Some("not seated: run Find seat".into()),
+            "MOD_SPOT_SAVE" => {
+                let [x, y, z] = self.pos;
+                self.spot = Some(Ok(format!("#1 spot: pos={x:.2},{y:.2},{z:.2}")));
+            }
             r => {
                 if let Some(i) = STAGE_ROWS.iter().position(|s| *s == r) {
                     self.started.push(i);
@@ -194,6 +200,9 @@ impl World for Fake {
     }
     fn spawned(&self) -> Option<(u32, [u64; 2])> {
         None
+    }
+    fn spot_written(&mut self) -> Option<Result<String, String>> {
+        self.spot.take()
     }
 }
 
@@ -707,4 +716,47 @@ fn the_round_18_operator_scripts_parse_and_map_to_rows() {
             rows(&step.action).unwrap_or_else(|e| panic!("{}: {e}", step.text));
         }
     }
+}
+
+#[test]
+fn spot_saves_and_spot_lines_go_back_with_the_heading_or_the_camera_yaw() {
+    let mut fake = Fake::new([true; 9]);
+    let (log, sets) = run(
+        "spot@0;spot=spot: pos=1,2,3 heading=?(needs:find-heading) cam_pos=?(needs:x) cam_rot=-5.0,200.0 fov=33.4 at=2026-11-29T12:00:00Z build=abc@1;\
+         spot=pos=4,5,6 heading=10 cam_rot=0,90@2;state@3",
+        &mut fake,
+        300,
+    );
+    let line = |s: &str| {
+        log.iter()
+            .find(|l| l.starts_with(s))
+            .unwrap_or_else(|| panic!("{s} in {log:?}"))
+            .clone()
+    };
+    let saved = line("trainer script: spot ok");
+    assert!(saved.contains("(#1 spot: pos=10.00,20.00,30.00)"), "{saved}");
+    let back = line("trainer script: spot=spot: pos=1,2,3");
+    assert!(back.contains(" ok ") && back.contains("heading reads 200.0"), "{back}");
+    let back = line("trainer script: spot=pos=4,5,6");
+    assert!(back.contains(" ok ") && back.contains("heading reads 10.0"), "{back}");
+    assert!(line("trainer state: ").contains(" pos=4.00,5.00,6.00 heading=10.0 "));
+    let rows: Vec<(&str, &str)> = sets.iter().map(|s| (s.0.as_str(), s.1.as_str())).collect();
+    assert_eq!(
+        rows,
+        [
+            ("MOD_SPOT_SAVE", "save"),
+            ("MOD_TP_TO", "1,2,3"),
+            ("MOD_HEADING", "200"),
+            ("MOD_TP_TO", "4,5,6"),
+            ("MOD_HEADING", "10")
+        ]
+    );
+    let mut fake = Fake::new([true; 9]);
+    let (log, _) = run("spot@0", &mut fake, 2);
+    assert!(
+        !log.iter().any(|l| l.starts_with("trainer script: spot")),
+        "the save waits for the renderer's frame: {log:?}"
+    );
+    assert!(parse("spot=pos=1,2").is_err(), "a bad line is refused at start");
+    assert!(parse("spot=").is_err());
 }
