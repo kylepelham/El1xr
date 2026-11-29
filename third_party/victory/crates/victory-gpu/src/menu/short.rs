@@ -52,6 +52,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_BAKE_WORLD_OWN", "Keeps world bake draws to their own textures, not the whole queue."),
     ("VICTORY_BAKE_ZERO_WAIT", "How long a bake waits for input textures that are still all zeros, in ms."),
     ("VICTORY_BARRIER_DEDUP", "Merges one barrier call's transitions of the same texture into one."),
+    ("VICTORY_BCPACK_BC7_FIX", "Reads BCPack BC7 texture indices in order: no shifted texels."),
     ("VICTORY_BG_PROC_FALLBACK", "Discards driver shader measurements every 2 s when Dev Mode is off."),
     ("VICTORY_BIND_FAST_HASH", "Uses a faster hash for draw binding lookups; same results, less CPU."),
     ("VICTORY_BLOCKED_INDEX", "Notes which list steps read game memory, so flight checks look at fewer."),
