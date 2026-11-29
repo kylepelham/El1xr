@@ -308,6 +308,22 @@ def normalize_argv(argv: list[str]) -> list[str]:
 FAST_BOOT_SAVE = "default_checkpoint"
 
 
+BUG_PHASE_SAVE = "house_spawn"
+
+
+def refuse_intro_in_bug_phase(args: argparse.Namespace) -> None:
+    """Bug phase (`locks/bug_phase`): a game run boots fast onto a save; `--no-fast-boot` (the intro,
+    no save) is refused unless ANYXBOXX_ALLOW_INTRO=1 says the intro itself is under test, and a fast boot
+    with no --save loads Kyle's open-world save `house_spawn` instead of the prison checkpoint (Kyle, 2026-11-29)."""
+    if getattr(args, "fast_boot", True) is False and bug_phase() and os.environ.get("ANYXBOXX_ALLOW_INTRO") != "1":
+        raise SystemExit("DEV refused: --no-fast-boot in the bug phase boots the intro with no save. Use the "
+                         "default fast boot with --save house_spawn (or a trainer teleport), or set "
+                         "ANYXBOXX_ALLOW_INTRO=1 if the intro is what you test.")
+    if getattr(args, "fast_boot", False) and not getattr(args, "save", None) and bug_phase() \
+            and (COORD_DIR / "saves" / BUG_PHASE_SAVE).is_dir():
+        args.save = BUG_PHASE_SAVE
+
+
 def apply_fast_boot(args: argparse.Namespace, overrides: dict[str, str]) -> dict[str, str]:
     """`--fast-boot` (the default; `--no-fast-boot` turns it off): skip the startup intro (-skipToIIS) and load the frozen `default_checkpoint`
     save unless `--save` names another. The Enter cadence stays at 4 s: 0.5 s taps
@@ -877,6 +893,7 @@ def run_bench(
     user = sorted(f"{k}={v}" for k, v in overrides.items())
     if getattr(args, "longrun", False):
         overrides = {**overrides, dev_longrun.FRAME_TIMES: "1"}
+    refuse_intro_in_bug_phase(args)
     overrides = apply_fast_boot(args, overrides)
     title_args = parse_title_args(args.title_args)
     if args.save:
@@ -1155,6 +1172,7 @@ def cmd_capture(args: argparse.Namespace) -> int:
     try:
         game_dir = resolve_game_dir(args.game_dir)
         skip_build = should_skip_build(args, diag=True, profile="release")
+        refuse_intro_in_bug_phase(args)
         user_overrides = apply_fast_boot(args, parse_overrides(args.override))
         title_args = parse_title_args(args.title_args)
         if args.save:
