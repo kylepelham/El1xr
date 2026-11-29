@@ -288,7 +288,7 @@ def test_a_cutscene_that_never_ends_refuses_teleports_but_serves_the_rest(tmp_pa
     assert not r["ok"] and "cutscene" in r["error"]
 
 
-def test_a_teleport_whose_snap_is_letterboxed_fails(tmp_path):
+def test_a_letterboxed_snap_after_free_roam_is_only_noted_the_idle_camera_does_it(tmp_path):
     s, _ = server(tmp_path)
     root = tmp_path / "serve"
     game = Game(root)
@@ -300,8 +300,10 @@ def test_a_teleport_whose_snap_is_letterboxed_fails(tmp_path):
     s.feed("", 34.0)
     game.answer()
     s.feed(saved(png(tmp_path / "snaps" / "snap-9.png", letterbox=True)), 35.0)
+    assert s.job.phase == "measure"
+    s.feed("", 56.0)
     r = json.loads((root / "results" / f"{req['id']}.json").read_text())
-    assert not r["ok"] and "letterboxed" in r["error"] and r["picture"] == "letterbox"
+    assert r["ok"] and r["picture"] == "letterbox" and "idle camera" in r["notes"][0]
 
 
 def test_teleporting_runs_start_from_free_roam_unless_a_save_is_named(capsys):
@@ -340,3 +342,21 @@ def test_a_status_file_held_open_by_a_reader_does_not_stop_the_server(tmp_path, 
     assert len(calls) == 3 and json.loads((tmp_path / "serve" / "status.json").read_text())["state"] == "idle"
     monkeypatch.setattr(dev_serve.os, "replace", lambda a, b: (_ for _ in ()).throw(PermissionError(5, "denied")))
     s.status("idle")
+
+
+def test_a_long_steady_wait_still_gives_the_snap_its_own_time(tmp_path):
+    s, _ = server(tmp_path)
+    root = tmp_path / "serve"
+    game = Game(root)
+    s.feed(window(), 30.0)
+    req = ask(root, steady=10, snap=True)
+    s.feed("", 31.0)
+    s.feed(game.answer(), 32.0)
+    s.feed(pace(over=9), 40.0)
+    s.feed(pace(), 100.0)
+    s.feed(pace(), 105.0)
+    assert s.job.phase == "snap", "steady after 73 s; the snap is not timed out by it"
+    game.answer()
+    s.feed(saved(png(tmp_path / "snaps" / "snap-3.png")), 106.0)
+    r = json.loads((root / "results" / f"{req['id']}.json").read_text())
+    assert r["ok"] and len(r["snaps"]) == 1 and r["picture"] == "clear"

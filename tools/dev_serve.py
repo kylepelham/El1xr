@@ -26,8 +26,9 @@ served in these phases, each read back from the game log:
 Before the first request the server waits until the player is in free roam: world + --ready-s seconds, then
 a snap every READY_RETRY_S until one is not letterboxed (a cutscene's black bars) nor black (a fade): no
 native says "cutscene" yet, the picture does. A teleport during a cutscene lands and is undone by it, so a
-teleport request is refused while the server still sees a cutscene after READY_WAIT_S, and a teleport
-request whose own snap is letterboxed fails. `dev.py serve` starts from `--save house_spawn` (free roam);
+teleport request is refused while the server still sees a cutscene after READY_WAIT_S. Later snaps are
+letterboxed by the game's idle camera too (no pad input for about 30 s; the player stays in free roam, a
+teleport still works): a request's snap only notes it. `dev.py serve` starts from `--save house_spawn` (free roam);
 the default checkpoint opens in the prison intro cutscene.
 
 The answer is SERVE_DIR/results/<id>.json. A fatal line (device removed, hang) fails the request being served
@@ -476,7 +477,10 @@ class Server:
     def _step(self, elapsed: float) -> None:
         job = self.job
         req = job.req
-        took = elapsed - job.phase_at
+
+        def took() -> float:
+            return elapsed - job.phase_at
+
         if job.phase == "send":
             out = self.d["inbox"] / f"{job.seq:04d}.out"
             if out.exists():
@@ -490,7 +494,7 @@ class Server:
                     self._finish("refused: " + "; ".join(job.result["refused"]))
                     return
                 self._next(job, "trainer", elapsed)
-            elif took > SEND_WAIT_S:
+            elif took() > SEND_WAIT_S:
                 self._finish(f"the game did not answer the request in {SEND_WAIT_S:.0f} s (VICTORY_SERVE_DIR?)")
                 return
         if job.phase == "trainer":
@@ -501,14 +505,14 @@ class Server:
                         job.result["trainer_failed"] = job.trainer.failed
                 job.steady = dev_until.Until([dev_until.Cond("steady", float(req.get("steady_s", 0)))])
                 self._next(job, "steady", elapsed)
-            elif took > TRAINER_WAIT_S:
+            elif took() > TRAINER_WAIT_S:
                 self._finish(f"trainer steps not reported after {TRAINER_WAIT_S:.0f} s: {job.trainer.steps}")
                 return
         if job.phase == "steady":
             if float(req.get("steady_s", 0)) <= 0 or job.steady.steady_at:
                 job.result["steady"] = True
                 self._snap_or_measure(job, elapsed)
-            elif took > STEADY_WAIT_S:
+            elif took() > STEADY_WAIT_S:
                 job.result["steady"] = False
                 self._snap_or_measure(job, elapsed)
         if job.phase == "snap":
@@ -521,11 +525,12 @@ class Server:
                         shutil.copy2(src, dest / src.name)
                         job.result["snaps"].append(str(dest / src.name))
                         job.result["picture"] = picture(src)
-                if job.result.get("picture") == "letterbox" and teleports(req.get("script")):
-                    self._finish("the snap is letterboxed: a cutscene plays, the teleport did nothing useful")
-                    return
+                if job.result.get("picture") == "letterbox":
+                    job.result.setdefault("notes", []).append(
+                        "letterboxed: the idle camera (no pad input for a while; the player is still in free roam)"
+                        " or a cutscene: look at the PNG")
                 self._measure_or_done(job, elapsed)
-            elif took > SNAP_WAIT_S:
+            elif took() > SNAP_WAIT_S:
                 job.result["snaps"] = []
                 job.result.setdefault("notes", []).append(f"no snap written in {SNAP_WAIT_S:.0f} s")
                 self._measure_or_done(job, elapsed)
