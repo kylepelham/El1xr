@@ -2438,7 +2438,10 @@ impl State {
                 once!("a draw whose descriptor table found no free slots is dropped");
                 return prepare_failed!(self, DynamicDescriptorTable);
             }
-            if stage.shader.ambient.is_some() || stage.shader.hdr.is_some() {
+            if stage.shader.ambient.is_some()
+                || stage.shader.hdr.is_some()
+                || (compute && crate::reflect_fallback::layer_of(&stage.shader).is_some())
+            {
                 self.ambient_tables.clear();
                 self.ambient_tables.extend(made.iter().copied());
             }
@@ -4476,6 +4479,8 @@ impl State {
         if self.zero_out(list, p) {
             return;
         }
+        // (`VICTORY_REFLECT_FALLBACK`) Glass and water from the title's probes.
+        self.refl_fallback(list, p);
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             crate::drop_why::count_of("dispatch", self.pipeline);
@@ -6230,6 +6235,9 @@ impl State {
             crate::flicker_catch::path(self.pipeline, crate::flicker_catch::Path::Zeroed);
             return true;
         }
+        if kind == DISPATCH {
+            self.refl_fallback(list, p);
+        }
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some((args, max)) = crate::shadow::find_any(arguments, len)
             .map(|args| (args, max))
@@ -6892,6 +6900,7 @@ mod light_views;
 mod miss_views;
 
 mod reflect_views;
+mod refl_fallback;
 
 mod bake_pass;
 mod bake_check;

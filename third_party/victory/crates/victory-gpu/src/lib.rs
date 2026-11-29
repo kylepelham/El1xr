@@ -79,6 +79,8 @@ mod ambient_places;
 mod ambient_reflect;
 #[cfg(windows)]
 mod ambient_sky;
+#[cfg(windows)]
+mod reflect_fallback;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod bake_ahead;
 mod boot_prof;
