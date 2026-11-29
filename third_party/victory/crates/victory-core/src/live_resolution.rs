@@ -164,6 +164,55 @@ pub fn render_for(alloc: (u32, u32), choice: &Choice) -> (u32, u32) {
     (w.min(alloc.0) & !1, h.min(alloc.1) & !1)
 }
 
+/// `VICTORY_LIVE_RES_FIT=1` (read at [`arm`]): the size of a mode is the
+/// mode's share of the target, capped at the allocation ([`render_fit`]),
+/// the NGX mode follows the share of the output drawn ([`ngx_by_share`]),
+/// and DLSS's feature is made for the size drawn, as the restart path's.
+pub const FIT_SWITCH: &str = "VICTORY_LIVE_RES_FIT";
+
+static FIT: AtomicBool = AtomicBool::new(false);
+
+/// Whether [`FIT_SWITCH`] is in effect (armed with it).
+pub fn fit_active() -> bool {
+    armed() && FIT.load(Ordering::Acquire)
+}
+
+/// The render size for `choice` with [`FIT_SWITCH`]: the mode's size of the
+/// target (the target itself with no upscale), capped at `alloc`. Without
+/// it, [`render_for`] scaled a target larger than the allocation twice: at a
+/// 4K output with Quality's allocation (2560x1440), Quality drew 1706x960
+/// and Performance 1280x720 (train_b5ae_diag 09_lr: DLSS in Quality and
+/// Performance modes fed a third of the output, a patchwork).
+pub fn render_fit(alloc: (u32, u32), choice: &Choice) -> (u32, u32) {
+    let (w, h) = render_for(choice.target, choice);
+    (w.min(alloc.0) & !1, h.min(alloc.1) & !1)
+}
+
+/// The NGX mode whose share of the output is nearest the share `render`
+/// draws of `output` (by height, on a log scale): what DLSS is made for.
+pub fn ngx_by_share(render: (u32, u32), output: (u32, u32)) -> u32 {
+    let share = (render.1 as f32 / output.1.max(1) as f32).max(1e-3);
+    render_plan::QUALITIES
+        .iter()
+        .filter_map(|n| render_plan::quality(n))
+        .min_by(|a, b| {
+            let da = (a.scale / share).ln().abs();
+            let db = (b.scale / share).ln().abs();
+            da.total_cmp(&db)
+        })
+        .map_or(0, |q| q.ngx)
+}
+
+/// The render size a change gives: [`render_fit`] with [`FIT_SWITCH`], else
+/// [`render_for`].
+fn render_of(alloc: (u32, u32), choice: &Choice) -> (u32, u32) {
+    if FIT.load(Ordering::Acquire) {
+        render_fit(alloc, choice)
+    } else {
+        render_for(alloc, choice)
+    }
+}
+
 /// The log line the operator greps.
 pub fn line(
     output: (u32, u32),
@@ -233,6 +282,10 @@ pub unsafe fn arm(slot: usize, output: (u32, u32), alloc: (u32, u32)) {
     let mut s = state();
     s.output = output;
     s.alloc = alloc;
+    FIT.store(
+        std::env::var(FIT_SWITCH).is_ok_and(|v| v.trim() == "1"),
+        Ordering::Release,
+    );
     SLOT.store(slot, Ordering::Relaxed);
     ARMED.store(true, Ordering::Release);
 }
@@ -249,7 +302,7 @@ pub fn request(choice: Choice) -> Option<(u32, u32)> {
         return None;
     }
     let mut s = state();
-    let render = render_for(s.alloc, &choice);
+    let render = render_of(s.alloc, &choice);
     s.pending = Some((choice, render));
     DIRTY.store(true, Ordering::Release);
     Some(render)
@@ -305,7 +358,11 @@ impl Applied {
 
     /// The NGX mode for the size drawn ([`ngx_for`]).
     pub fn ngx(&self) -> u32 {
-        ngx_for(&self.choice.quality, self.render, self.choice.target)
+        if FIT.load(Ordering::Acquire) {
+            ngx_by_share(self.render, self.output)
+        } else {
+            ngx_for(&self.choice.quality, self.render, self.choice.target)
+        }
     }
 
     pub fn line(&self, stall_ms: f64) -> String {
@@ -774,8 +831,46 @@ mod tests {
         assert_eq!(plain.read(), (1920, 1080));
     }
 
+    /// 09_lr: a 4K output with Quality's allocation (2560x1440). Without the
+    /// fit, Quality drew 1706x960 and Performance 1280x720; with it each mode
+    /// draws its share of the output, as the restart path does, and DLSS is
+    /// made in the mode whose share that is.
+    #[test]
+    fn the_fit_draws_each_modes_share_of_the_output() {
+        let alloc = (2560, 1440);
+        let out = (3840, 2160);
+        let at = |q| render_fit(alloc, &choice(out, Upscaler::Dlss, q));
+        assert_eq!(render_for(alloc, &choice(out, Upscaler::Dlss, "quality")), (1706, 960));
+        assert_eq!(at("quality"), (2560, 1440));
+        assert_eq!(at("performance"), (1920, 1080));
+        assert_eq!(at("ultra_performance"), (1280, 720));
+        assert_eq!(at("dlaa"), (2560, 1440), "capped at the allocation");
+        assert_eq!(render_fit(alloc, &choice(out, Upscaler::Off, "quality")), (2560, 1440));
+        let ngx = |n: &str| quality(n).unwrap().ngx;
+        assert_eq!(ngx_by_share(at("quality"), out), ngx("quality"));
+        assert_eq!(ngx_by_share(at("performance"), out), ngx("performance"));
+        assert_eq!(ngx_by_share(at("ultra_performance"), out), ngx("ultra_performance"));
+        assert_eq!(ngx_by_share(at("balanced"), out), ngx("balanced"));
+        assert_eq!(ngx_by_share(out, out), ngx("dlaa"));
+        // A 1440p target on the 4K output at Quality: 1706x960 of 2160 is
+        // nearest Performance's share of the output, not Quality's.
+        let t = render_fit(alloc, &choice((2560, 1440), Upscaler::Dlss, "quality"));
+        assert_eq!(t, (1706, 960));
+        assert_eq!(ngx_by_share(t, out), ngx("performance"));
+        // Every resolution x quality: even and inside the allocation.
+        for target in MODES {
+            for q in QUALITIES {
+                for up in [Upscaler::Off, Upscaler::Stretch, Upscaler::Dlss] {
+                    let (w, h) = render_fit(alloc, &choice(target, up, q));
+                    assert!(w % 2 == 0 && h % 2 == 0 && w <= alloc.0 && h <= alloc.1);
+                }
+            }
+        }
+    }
+
     #[test]
     fn nothing_happens_unarmed() {
+        assert!(!fit_active());
         assert!(!armed());
         assert!(!waiting());
         assert_eq!(resolution_line((2560, 1440)), None);
