@@ -1074,10 +1074,14 @@ impl Drop for StagingPiece {
 /// the piece, the block's buffer, where in it the piece starts (a multiple
 /// of 512, as copies from a buffer want) and the piece's mapping. `None`:
 /// switched off, too large, or the host refused a block.
+///
+/// `lazy` (`VICTORY_STAGING_ZERO_SKIP`, `crate::texture::zero_skip`): a piece used before is
+/// left unzeroed, and the last value says so.
 pub(crate) fn staging(
     host: &crate::host::Host,
     bytes: u64,
-) -> Option<(StagingPiece, ID3D12Resource, u64, *mut u8)> {
+    lazy: bool,
+) -> Option<(StagingPiece, ID3D12Resource, u64, *mut u8, bool)> {
     if !staging_blocks() {
         return None;
     }
@@ -1092,16 +1096,20 @@ pub(crate) fn staging(
     let owned = StagingPiece(piece);
     // SAFETY: the piece lies in the block's mapping.
     let data = unsafe { memory.1.add(piece.start as usize) };
+    if again && lazy {
+        crate::texture::zero_skip::skipped(bytes);
+        return Some((owned, memory.0, piece.start, data, true));
+    }
     if again {
         // What is not detiled into it (memory not there yet) uploads zeros,
         // as from a buffer of its own.
         let began = std::time::Instant::now();
         // SAFETY: the piece is ours alone.
-        unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
+        unsafe { crate::texture::zero_skip::zero(data, bytes as usize, false) };
         time(Which::Staging, T_ZERO_BYTES, bytes);
         time(Which::Staging, T_ZERO_US, us(began));
     }
-    Some((owned, memory.0, piece.start, data))
+    Some((owned, memory.0, piece.start, data, false))
 }
 
 /// An object the host texture holds and releases when it goes: its piece
@@ -1786,13 +1794,21 @@ mod tests {
         assert_eq!(resting(), before + 1);
         // SAFETY: the piece's mapping, 4096 bytes of it ours.
         unsafe {
-            let (piece, _, at, data) = staging(host, 4096).unwrap();
+            let (piece, _, at, data, _) = staging(host, 4096, false).unwrap();
             assert!(at.is_multiple_of(512));
             std::ptr::write_bytes(data, 0xAB, 4096);
             drop(piece);
             lock(&STAGING).reclaim(u64::MAX / 2, 0, SPARE);
-            let (_piece, _, _, data) = staging(host, 4096).unwrap();
+            let (piece, _, _, data, unzeroed) = staging(host, 4096, false).unwrap();
             assert!((0..4096).all(|i| *data.add(i) == 0));
+            assert!(!unzeroed);
+            // `VICTORY_STAGING_ZERO_SKIP`: taken lazily, it is left as it was, and says so.
+            std::ptr::write_bytes(data, 0xCD, 4096);
+            drop(piece);
+            lock(&STAGING).reclaim(u64::MAX / 2, 0, SPARE);
+            let (_piece, _, _, data, unzeroed) = staging(host, 4096, true).unwrap();
+            assert!(unzeroed);
+            assert!((0..4096).all(|i| *data.add(i) == 0xCD));
             assert!(host.device.GetDeviceRemovedReason().is_ok());
         }
     }
