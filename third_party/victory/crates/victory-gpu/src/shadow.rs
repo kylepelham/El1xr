@@ -57,6 +57,9 @@ pub(crate) mod run_lean;
 /// (faultcut, #435) `VICTORY_LOOKUP_SPAN=1`: big parent buffers found past 64 buffers inside them.
 #[path = "shadow_lookup_span.rs"]
 mod lookup_span;
+/// (faultcut, #435) `VICTORY_REFRESH_GAPS=1`: one asking over the gaps between pending shader writes.
+#[path = "shadow_refresh_gaps.rs"]
+pub(crate) mod refresh_gaps;
 pub use lazy::LazyAccessHold;
 pub(crate) use lazy::{
     LAZY_ARMED_COUNT, LAZY_EAGER, LAZY_RESYNC, LazyRemapGuard, has_lazy_mapped_view_pages,
@@ -6355,6 +6358,11 @@ impl Shadow {
             // (in the world most submissions have such ranges; copying the
             // gaps whole cost ~1 s per frame).
             busy.sort_unstable();
+            if refresh_gaps::on()
+                && let Some(bytes) = self.update_gaps(&refresh_gaps::gaps(from, to, &busy), &busy)
+            {
+                return bytes;
+            }
             let (mut at, mut bytes) = (from, 0);
             for &(a, e) in &busy {
                 if a > at {
