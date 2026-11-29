@@ -10,7 +10,23 @@
 /// (`0x4a6560c618a11572`), whose try line came before the sweep, had already returned. A native
 /// that faults later is caught by the guard ([`super::guard`]), never called again, and kept in
 /// the finds cache's `faults=` part for later runs.
-pub const FAULTS: &[u64] = &[0xf272_ca4d_7752_933e];
+///
+/// Batch 5 part AF box 6 (`train_trainer_script_b1/01_script.log`): the stats finder's getter
+/// sweep faulted under the guard in `0xbd3e412c555348bb` (read 0x0 at `+0x19f4535`),
+/// `0x21657ba953693a3b` (read 0x248 at `+0x3eb2213`), `0xf6c8012824e056c7` (read 0x4 at
+/// `+0x1adab5f`) and `0xab0564c417f0a05f` (read 0x248 at `+0x1d8436e`); then the Ped pass's first
+/// setter, `0xcb597bc119fc3bce` called with 73, did not fault itself but left the game to write
+/// through a null on a title thread seconds later (`+0x29e0880`), outside the guard: its
+/// implementation (`+0x3c38d70`) hands the value to a lookup by the entity's id (`+0x6e43d0`) and
+/// a sync call (`+0x52a0c0`), not a field store.
+pub const FAULTS: &[u64] = &[
+    0xf272_ca4d_7752_933e,
+    0xcb59_7bc1_19fc_3bce,
+    0xbd3e_412c_5553_48bb,
+    0x2165_7ba9_5369_3a3b,
+    0xf6c8_0128_24e0_56c7,
+    0xab05_64c4_17f0_a05f,
+];
 
 #[cfg(test)]
 mod tests {
@@ -29,6 +45,19 @@ mod tests {
         assert!(!crate::modmenu::may_call(0xf272_ca4d_7752_933e));
         assert!(crate::modmenu::may_call(0x4a65_60c6_18a1_1572));
         assert_eq!(TELEPORT[0].0, 0x4a65_60c6_18a1_1572);
+        for h in [
+            0xcb59_7bc1_19fc_3bce,
+            0xbd3e_412c_5553_48bb,
+            0x2165_7ba9_5369_3a3b,
+            0xf6c8_0128_24e0_56c7,
+            0xab05_64c4_17f0_a05f,
+        ] {
+            assert!(!crate::modmenu::may_call(h), "part AF box 6: {h:#x}");
+        }
+        assert_eq!(
+            ENTITY_SETTERS[0].0, 0xcb59_7bc1_19fc_3bce,
+            "part AF's crashing setter"
+        );
         crate::modmenu::add_faulted(0x1234);
         assert!(!crate::modmenu::may_call(0x1234));
         assert!(crate::modmenu::faulted_list().contains(&0x1234));

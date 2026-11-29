@@ -167,6 +167,7 @@ impl HeadingFind {
         let Some((_, slots, float, _)) = self.pairs.setter(|a, b| a == s && b == g) else {
             return;
         };
+        super::found::trying(Some(s));
         call(s, &setter_args(&ped, WRAP_SET, slots, float));
         let read = call(g, &ped).map(|r| f32::from_bits(r[0] as u32));
         let wraps = read.is_some_and(wraps_to_40);
@@ -240,6 +241,7 @@ impl WeaponFind {
             self.idx,
             self.gives.len()
         ));
+        super::found::trying(Some(give));
         call(give, &give_args(ped, want));
         for (&g, b) in self.getters.iter().zip(before) {
             let a = read(call, g);
@@ -374,6 +376,7 @@ impl SeatFind {
             self.idx + 1,
             self.seats.len()
         ));
+        super::found::trying(Some(seat));
         call(seat, &seat_args(ped, veh));
         self.trying = Some((from, 0));
     }
@@ -504,14 +507,21 @@ pub fn in_spawned(call: &mut Native, ped: [u64; 2]) -> Option<(u32, [f32; 3])> {
 /// The game-thread step: the finders, then what the rows asked for.
 pub fn tick(call: &mut Native) {
     let mut log = |l: String| tracing::info!("mod menu: {l}");
-    if let Some(f) = lock(&HEADING_FIND).as_mut() {
+    let mut ended = false;
+    if let Some(f) = lock(&HEADING_FIND).as_mut().filter(|f| !f.done) {
         f.tick(call, &mut log);
+        ended |= f.done;
     }
-    if let Some(f) = lock(&WEAPON_FIND).as_mut() {
+    if let Some(f) = lock(&WEAPON_FIND).as_mut().filter(|f| !f.done) {
         f.tick(call, &mut log);
+        ended |= f.done;
     }
-    if let Some(f) = lock(&SEAT_FIND).as_mut() {
+    if let Some(f) = lock(&SEAT_FIND).as_mut().filter(|f| !f.done) {
         f.tick(call, &mut log);
+        ended |= f.done;
+    }
+    if ended {
+        super::found::trying(None);
     }
     if let Some(h) = lock(&HEADING_WANT).take() {
         let line = match (heading_found(), player(call)) {

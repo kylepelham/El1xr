@@ -107,6 +107,13 @@ const STAGE_WHAT: [&str; 9] = [
     "seat native (Find seat)",
 ];
 
+/// The finders that call unknown setters, gives or seat natives on the player (stats, invincible,
+/// heading, weapon, seat): one of the stats setters corrupted the game in part AF box 6. The script
+/// runs them only with [`PROBE_VAR`]`=1`; what they find is cached, so one probing launch serves the
+/// later ones, and a crash leaves its candidate in the trying marker (`found::take_trying`).
+pub const PROBING: [usize; 5] = [1, 5, 6, 7, 8];
+pub const PROBE_VAR: &str = "VICTORY_TRAINER_PROBE";
+
 /// A finder gets this long before the script gives up on it and goes on.
 pub const FINDER_TIMEOUT_S: f64 = 300.0;
 /// A teleport that lands this close counts.
@@ -614,9 +621,13 @@ pub struct Runner {
     /// Repeating steps and when each is due next (world seconds).
     every: Vec<(Step, f64)>,
     next: usize,
-    finders: Option<Vec<usize>>,
+    /// Whether the cached/to-run line has been logged.
+    logged: bool,
     finder: Option<(usize, f64)>,
-    ran_finders: bool,
+    /// Finders run this launch (each once, found or not).
+    tried: Vec<usize>,
+    /// Whether the probing finders ([`PROBING`]) may run ([`PROBE_VAR`]).
+    pub probe: bool,
     job: Option<Job>,
 }
 
@@ -637,9 +648,10 @@ impl Runner {
                 })
                 .collect(),
             next: 0,
-            finders: None,
+            logged: false,
             finder: None,
-            ran_finders: false,
+            tried: Vec::new(),
+            probe: false,
             job: None,
         }
     }
@@ -706,12 +718,7 @@ impl Runner {
         let Some(step) = self.steps.get(self.next) else {
             return;
         };
-        let due = match step.when {
-            When::World(s) => now.world.is_some_and(|w| w >= s),
-            When::Launch(s) => now.launch >= s,
-            When::Every(_) => true,
-        };
-        if !due {
+        if !due(step, now) {
             return;
         }
         if matches!(step.action, Action::State) {
@@ -719,10 +726,10 @@ impl Runner {
             self.next += 1;
             return;
         }
-        let missing: Vec<&str> = needs(&step.action)
+        let missing: Vec<String> = needs(&step.action)
             .iter()
             .filter(|&&i| !world.has(i) && !soft(&step.action, i))
-            .map(|&i| STAGE_WHAT[i])
+            .map(|&i| self.what(i))
             .collect();
         let rows = match rows(&step.action) {
             Ok(_) if !missing.is_empty() => Err(format!("not found: {}", missing.join(", "))),
@@ -775,8 +782,27 @@ impl Runner {
         }
     }
 
-    /// Runs the finders the steps need and the cache lacks, one at a time, from the world's first
-    /// frame; true once none is left.
+    /// What finder stage `i` finds, and why it did not run when it is a probing one held back.
+    fn what(&self, i: usize) -> String {
+        if PROBING.contains(&i) && !self.probe && !self.tried.contains(&i) {
+            format!(
+                "{} (a probing finder: it calls unknown natives on the player, so it runs only with {PROBE_VAR}=1)",
+                STAGE_WHAT[i]
+            )
+        } else {
+            STAGE_WHAT[i].to_string()
+        }
+    }
+
+    /// Whether finder stage `i` may run now: not cached, not run yet this launch, and not a probing
+    /// one held back.
+    fn may_run(&self, i: usize, world: &dyn World) -> bool {
+        !world.has(i) && !self.tried.contains(&i) && (self.probe || !PROBING.contains(&i))
+    }
+
+    /// Runs, one at a time, the finders the next due step needs that the cache lacks, just before
+    /// that step (so a finder runs where the script has taken the player, and a fully cached
+    /// script starts at once); saves the finds after each. True when the step may go on.
     fn finders_ready(
         &mut self,
         now: Now,
@@ -785,9 +811,10 @@ impl Runner {
         log: &mut dyn FnMut(String),
     ) -> bool {
         let Some(w) = now.world else {
-            return self.finders.as_ref().is_some_and(Vec::is_empty);
+            return false;
         };
-        let finders = self.finders.get_or_insert_with(|| {
+        if !self.logged {
+            self.logged = true;
             let mut want: Vec<usize> = self
                 .steps
                 .iter()
@@ -796,9 +823,7 @@ impl Runner {
                 .collect();
             want.sort_unstable();
             want.dedup();
-            let (have, run): (Vec<usize>, Vec<usize>) =
-                want.into_iter().partition(|&i| world.has(i));
-            let names = |v: &[usize]| {
+            let names = |v: Vec<usize>| {
                 let n: Vec<&str> = v.iter().map(|&i| STAGE_NAMES[i]).collect();
                 if n.is_empty() {
                     "none".to_string()
@@ -806,13 +831,28 @@ impl Runner {
                     n.join(",")
                 }
             };
+            let have = want.iter().copied().filter(|&i| world.has(i)).collect();
+            let run = want
+                .iter()
+                .copied()
+                .filter(|&i| self.may_run(i, world))
+                .collect();
+            let held: Vec<usize> = want
+                .iter()
+                .copied()
+                .filter(|&i| !world.has(i) && !self.may_run(i, world))
+                .collect();
+            let held = if held.is_empty() {
+                String::new()
+            } else {
+                format!("; probing, not run without {PROBE_VAR}=1: {}", names(held))
+            };
             log(format!(
-                "trainer script: finders at_s={w:.1}: cached {}; to run {}",
-                names(&have),
-                names(&run)
+                "trainer script: finders at_s={w:.1}: cached {}; to run {}{held} (each just before the first step that needs it)",
+                names(have),
+                names(run)
             ));
-            run
-        });
+        }
         if let Some((i, since)) = self.finder {
             let took = w - since;
             if world.stage_done(i) && took > 0.0 {
@@ -834,33 +874,53 @@ impl Runner {
                 return false;
             }
             self.finder = None;
-            finders.retain(|&f| f != i);
-            if finders.is_empty() {
+            self.tried.push(i);
+            if world.has(i) {
                 log(format!("trainer script: finds {}", world.save_finds()));
             }
             return false;
         }
-        let Some(&i) = finders.first() else {
+        if self.job.is_some() {
+            return true;
+        }
+        let Some(step) = self.steps.get(self.next) else {
             return true;
         };
-        if !self.ran_finders && w < 1.0 {
+        if !due(step, now) {
+            return true;
+        }
+        let Some(&i) = needs(&step.action)
+            .iter()
+            .find(|&&i| self.may_run(i, world))
+        else {
+            return true;
+        };
+        if w < 1.0 {
             return false;
         }
-        self.ran_finders = true;
         log(format!(
-            "trainer script: finder {} started at_s={w:.1}",
-            STAGE_NAMES[i]
+            "trainer script: finder {} started at_s={w:.1} (for {})",
+            STAGE_NAMES[i], step.text
         ));
         if let Err(e) = model.set(STAGE_ROWS[i], "run") {
             log(format!(
                 "trainer script: finder {} failed ({e:?})",
                 STAGE_NAMES[i]
             ));
-            finders.remove(0);
+            self.tried.push(i);
             return false;
         }
         self.finder = Some((i, w));
         false
+    }
+}
+
+/// Whether a step's time has come.
+fn due(step: &Step, now: Now) -> bool {
+    match step.when {
+        When::World(s) => now.world.is_some_and(|w| w >= s),
+        When::Launch(s) => now.launch >= s,
+        When::Every(_) => true,
     }
 }
 
@@ -1011,7 +1071,9 @@ pub fn init() {
         Ok(steps) => {
             tracing::info!("trainer script: {} steps from {VAR}", steps.len());
             let t = super::model::Trainer::new(super::model::OPTIONS, &super::QUEUE);
-            *RUNNER.lock().unwrap_or_else(|e| e.into_inner()) = Some((Runner::new(steps), t));
+            let mut runner = Runner::new(steps);
+            runner.probe = std::env::var(PROBE_VAR).is_ok_and(|v| v.trim() == "1");
+            *RUNNER.lock().unwrap_or_else(|e| e.into_inner()) = Some((runner, t));
         }
         Err(e) => tracing::warn!("trainer script: {VAR} refused ({e}); nothing runs"),
     }
