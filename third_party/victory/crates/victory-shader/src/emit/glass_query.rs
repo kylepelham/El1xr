@@ -7,8 +7,9 @@
 //! root SRV [`SLOT_TLAS`] or [`SLOT_TLAS_NEAR`], opaque geometry only, and
 //! writes four dwords of the committed hit:
 //!
-//! - the hit part: 1 for a triangle hit (else 0), the distance, barycentric
-//!   x and y (DXR's: the weights of the triangle's second and third vertex);
+//! - the hit part: 1 for a triangle hit (else 0; with the marker's `front`, the DXR hit kind:
+//!   0xfe front face, 0xff back face), the distance, barycentric x and y (DXR's: the weights
+//!   of the triangle's second and third vertex);
 //! - the indices part: the instance's index in the top level (the title's
 //!   walk returns the instance node's index), the primitive index, the
 //!   geometry index, the instance's contribution to the hit group index.
@@ -81,8 +82,15 @@ impl<'a> Lower<'a> {
             let b1 = self.s.ray_query_committed_barycentric(c, rq, 1);
             let b0 = self.s.m.select(c, hit, b0, fzero);
             let b1 = self.s.m.select(c, hit, b1, fzero);
+            let kind = if marker.front {
+                let front = self.s.ray_query_committed_front_face(c, rq);
+                let (fe, ff) = (self.s.m.i32(0xfe), self.s.m.i32(0xff));
+                self.s.m.select(c, front, fe, ff)
+            } else {
+                one
+            };
             [
-                self.s.m.select(c, hit, one, zero),
+                self.s.m.select(c, hit, kind, zero),
                 self.as_int(t),
                 self.as_int(b0),
                 self.as_int(b1),

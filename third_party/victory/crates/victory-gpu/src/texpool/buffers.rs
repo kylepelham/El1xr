@@ -56,6 +56,8 @@ enum Kind {
 /// Empty blocks kept, and so made ahead at most, per kind.
 const KEPT: usize = 4;
 
+mod thread;
+
 static ALIVE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static CARD: Mutex<Pool<Mem>> = Mutex::new(Pool::fresh(KEPT, &ALIVE[0]));
 static SHARED: Mutex<Pool<Mem>> = Mutex::new(Pool::new(KEPT, &ALIVE[1]).capped());
@@ -395,19 +397,15 @@ fn placed(device: &ID3D12Device, kind: Kind, size: u64) -> Option<(ID3D12Resourc
     if kind == Kind::Card {
         card_reuse(device);
     }
+    if thread::on() {
+        thread::adopt(kind);
+    }
     let taken = super::take_from(
         kind.pool(),
         kind.which(),
         len,
         u64::from(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT),
-        Ripe::ahead(crate::heap_trim::cap(
-            kind.which() as usize,
-            if kind != Kind::Card && crate::commitline::upload_over_cap() {
-                1
-            } else {
-                crate::poolslack::spares(KEPT)
-            },
-        )),
+        Ripe::ahead(kept(kind)),
         || block(device, kind),
     );
     let Some((piece, mem, again)) = taken else {
@@ -462,6 +460,18 @@ fn placed(device: &ID3D12Device, kind: Kind, size: u64) -> Option<(ID3D12Resourc
         log_stats(kind, n);
     }
     Some((buffer, data))
+}
+
+/// Empty blocks of `kind` to keep ahead now: one past the upload cap.
+fn kept(kind: Kind) -> usize {
+    crate::heap_trim::cap(
+        kind.which() as usize,
+        if kind != Kind::Card && crate::commitline::upload_over_cap() {
+            1
+        } else {
+            crate::poolslack::spares(KEPT)
+        },
+    )
 }
 
 /// `Host::uav_buffer` in a block (`VICTORY_CARD_BUFFER_BLOCKS=1`).

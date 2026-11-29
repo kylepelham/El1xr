@@ -96,6 +96,11 @@
   equivalent to prepending -skipToIIS to the title arguments) without affecting story cutscenes. Set before -Override
   so -Override @{ VICTORY_SKIP_INTRO = '0' } still wins.
 
+.PARAMETER WindowMode
+  Optional. windowed or borderless (VICTORY_WINDOW_MODE): borderless covers the whole monitor the game window is on,
+  with no frame. Without it the choice saved from the in-game menu's Display tab (Window mode) applies, else windowed.
+  Set after the settings file and before -Override, so -Override @{ VICTORY_WINDOW_MODE = 'windowed' } still wins.
+
 .PARAMETER DataDir
   Optional. Isolated data directory for saves and persistent local storage (VICTORY_DATA_DIR). Set before -Override so
   -Override @{ VICTORY_DATA_DIR = '...' } still wins.
@@ -152,6 +157,7 @@ param(
     [switch]$Quality,
     [switch]$Mute,
     [switch]$SkipIntro,
+    [ValidateSet('windowed', 'borderless')][string]$WindowMode,
     [switch]$FrameGen,
     [string]$StreamlineDir,
     [string]$DataDir,
@@ -362,7 +368,17 @@ if (-not $NoTunedSettings) {
         VICTORY_TRIM_IDLE_RINGS          = '1'         # batch 5AC: idle upload/staging rings trimmed (private -0.99 GB)
         VICTORY_CLEAN_LOCKFREE           = '1'         # batch 5AC: clean checks read page stamps without the lock (clean 2.2 -> 0.7 ms)
         VICTORY_DETILE_FIXED_RUNS        = '1'         # batch 5AC: detiler copies fixed-size runs (detiling 7.6 -> 5.5 ms, byte-exact)
+        VICTORY_MOD_MENU                 = '1'         # Kyle 2026-11-28: El1xr ships with the F8 trainer on (finds the title's script natives at start)
+        VICTORY_LAND_BEFORE_REMAP        = '1'         # batch 5AF: card writes land before a title remap (with BUDGET_END_NO_WAIT: cw_fps +2.3/+1.8 ABBA, p99 66 -> 59 ms)
+        VICTORY_BUDGET_END_NO_WAIT       = '1'         # batch 5AF: budget end pass drops its redundant wait (~42 waits/frame, 0 slots lost)
+        VICTORY_SUBPAGES_SKIP            = '1'         # batch 5AC/AF: 4 KiB guard refreshes skip the sub-page table (subpages 1.1 -> 0.05 ms)
+        VICTORY_HEAP_KEEP_BATCH          = '1'         # batch 5AF: heap buffer keeps applied after the view makes (-7% per slot, identical state)
+        VICTORY_HEAP_NET_SPREAD          = '1'         # batch 5AF: safety-net heap pass spread over 8192-slot parts (hitches 7 -> 1, fps neutral)
+        VICTORY_AMBIENT_TILED            = '1'         # batch 5AF: ambient cover pass tiled (identical image)
+        VICTORY_SCRUB_KEEP_INT           = '1'         # batch 5AF: NaN scrub keeps integer outputs (110 pipelines, 0 refused, no specks)
+        VICTORY_FIXED_TRIPS_CHAIN        = '1'         # batch 5AF: fixed-trip loops chained, no loop cap on a467d848/8992ac65/f9b6e272 (fuller cell lighting)
         VICTORY_MENU                     = '1'         # in-game settings menu: F9 (or View+Menu held 1 s); inert while closed
+        VICTORY_MENU_PLAYER              = '1'         # F9 opens the player menu (Display/Performance/Game); the full menu is under Advanced
     }
     foreach ($name in $tuned.Keys) {
         Set-Item -Path "Env:$name" -Value $tuned[$name]
@@ -430,6 +446,9 @@ if ($env:VICTORY_FRAME_GEN -eq 'dlss') {
 }
 if ($SkipIntro) {
     $env:VICTORY_SKIP_INTRO = '1'
+}
+if ($WindowMode) {
+    $env:VICTORY_WINDOW_MODE = $WindowMode
 }
 if ($PSBoundParameters.ContainsKey('DataDir') -and $DataDir) {
     $env:VICTORY_DATA_DIR = $DataDir

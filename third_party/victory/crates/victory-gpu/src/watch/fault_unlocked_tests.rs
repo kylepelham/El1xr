@@ -12,9 +12,9 @@ fn setup(unlocked: bool) {
 }
 
 /// A walk holds the block's claim and is closing it; another thread writes a page of the block.
-/// Whether the write was done before the walk let go of the claim, and what the walk's close
-/// end said; then whether the next refresh is told the page.
-fn write_beside_a_close(unlocked: bool) -> (bool, bool, bool) {
+/// Whether the write was done (within `wait`) before the walk let go of the claim, and what the
+/// walk's close end said; then whether the next refresh is told the page.
+fn write_beside_a_close(unlocked: bool, wait: std::time::Duration) -> (bool, bool, bool) {
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
     let _reset = Reset;
     setup(unlocked);
@@ -34,7 +34,7 @@ fn write_beside_a_close(unlocked: bool) -> (bool, bool, bool) {
             unsafe { ((view.at + 3 * 4096 + 8) as *mut u64).write_volatile(7) };
             done.store(true, SeqCst);
         });
-        let until = std::time::Instant::now() + std::time::Duration::from_millis(300);
+        let until = std::time::Instant::now() + wait;
         while !done.load(SeqCst) && std::time::Instant::now() < until {
             std::thread::yield_now();
         }
@@ -49,7 +49,9 @@ fn write_beside_a_close(unlocked: bool) -> (bool, bool, bool) {
 
 #[test]
 fn a_fault_beside_a_closing_walk_does_not_wait() {
-    let (early, beside, told) = write_beside_a_close(true);
+    // A write that does not wait is done as soon as its thread runs: 300 ms was overrun on a
+    // loaded machine before the thread was given a core. Only a write that waits runs this out.
+    let (early, beside, told) = write_beside_a_close(true, std::time::Duration::from_secs(30));
     assert!(early, "the write waited for the walk's claim");
     assert!(
         beside,
@@ -60,7 +62,7 @@ fn a_fault_beside_a_closing_walk_does_not_wait() {
 
 #[test]
 fn without_the_switch_the_fault_waits_for_the_claim() {
-    let (early, beside, told) = write_beside_a_close(false);
+    let (early, beside, told) = write_beside_a_close(false, std::time::Duration::from_millis(300));
     assert!(!early, "the write was done while the walk held the claim");
     assert!(!beside);
     assert!(told, "the next refresh was not told the page");

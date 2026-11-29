@@ -438,9 +438,9 @@ mod tests {
         }
         queue.to_front(&third);
         queue.to_front(&Arc::new(Pending::new(Vec::new(), None)));
-        assert!(Arc::ptr_eq(&queue.pop().unwrap(), &third));
-        assert!(Arc::ptr_eq(&queue.pop().unwrap(), &first));
-        assert!(Arc::ptr_eq(&queue.pop().unwrap(), &second));
+        assert!(Arc::ptr_eq(&queue.pop().unwrap().0, &third));
+        assert!(Arc::ptr_eq(&queue.pop().unwrap().0, &first));
+        assert!(Arc::ptr_eq(&queue.pop().unwrap().0, &second));
         assert!(queue.pop().is_none());
     }
 }

@@ -40,6 +40,7 @@ import dev_runner
 import dev_stats
 import dev_throttle
 import dev_train
+import dev_trainer
 import dev_verdict
 import dev_window
 import dev_visual
@@ -1325,7 +1326,9 @@ def write_verdict(
     window_from_logs(done, train_dir)
     noisy = dev_verdict.noisy_runs(done)
     rows, floor, sources = dev_verdict.set_verdicts(plan.sets, plan.baseline, done, flagged, noisy)
-    rows += [dev_verdict.live_verdict(r) for _, r in sorted(train_lives(plan, done, train_dir).items())]
+    lives = sorted(train_lives(plan, done, train_dir).items())
+    rows += [dev_verdict.live_verdict(r) for _, r in lives]
+    rows += dev_verdict.pooled_live_rows([(str(done[s]["set"]), r) for s, r in lives])
     rows += dev_mlrun.verdict_rows(dev_mlrun.analyses(plan, done, train_dir, read_log_text))
     notes = dev_verdict.gpu_cost_warning(plan.sets, plan.order)
     notes += [f"Left out as noisy: {dev_train.run_id(s, str(done[s]['set']))}: {why}" for s, why in sorted(noisy.items())]
@@ -1582,7 +1585,8 @@ def train_arm(
     )
     bench_args = argparse.Namespace(
         game_dir=args.game_dir, fast_boot=plan.fast_boot, save=plan.save, skip_intro=False, title_args=[],
-        unmute=plan.unmute, diag=False, seconds=seconds, quiet=quiet, snap_every=plan.snap_every, monitor=monitor,
+        unmute=plan.unmute, diag=False, seconds=seconds, quiet=quiet, snap_every=dev_train.step_snap_every(plan, name),
+        monitor=monitor,
         profile=dev_train.step_profile(plan, name), build=getattr(args, "build", None),
     )
     ahead = None
@@ -1859,9 +1863,58 @@ def cmd_scout(args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+def add_trainer_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument(
+        "--trainer", metavar="SCRIPT",
+        help="Trainer script (VICTORY_TRAINER_SCRIPT), e.g. 'teleport=prison@20;time=22:00@25;state@30'.",
+    )
+    p.add_argument(
+        "--trainer-from", metavar="LOG[@AT_S]",
+        help="Start where a run's 'trainer state:' line was (the latest, or the one nearest AT_S): "
+        "its position, time and weather, before --trainer's steps.",
+    )
+
+
+def apply_trainer(args: argparse.Namespace) -> None:
+    """--trainer and --trainer-from as one VICTORY_TRAINER_SCRIPT override."""
+    script = getattr(args, "trainer", None)
+    ref = getattr(args, "trainer_from", None)
+    if not script and not ref:
+        return
+    if any(o.split("=", 1)[0].strip() == dev_trainer.VAR for o in args.override):
+        raise SystemExit(f"--trainer/--trainer-from and --override {dev_trainer.VAR}=...: give one")
+    start = None
+    if ref:
+        log, at_s = dev_trainer.split_ref(ref)
+        try:
+            start = dev_trainer.script_from_state(dev_trainer.state_from_log(log, at_s))
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"--trainer-from {ref}: {exc}") from exc
+    args.override.append(f"{dev_trainer.VAR}={dev_trainer.join_scripts(start, script)}")
+
+
+def cmd_trainer_state(args: argparse.Namespace) -> int:
+    log, at_s = dev_trainer.split_ref(args.log)
+    if args.at is not None:
+        at_s = args.at
+    try:
+        text = log.read_text(encoding="utf-8", errors="replace")
+        found = dev_trainer.states(text)
+        out = found if args.all else dev_trainer.pick(found, at_s)
+        script = dev_trainer.script_from_state(out) if args.script and not args.all else None
+    except (OSError, ValueError) as exc:
+        print(f"DEV trainer-state FAIL {exc}")
+        return 1
+    print(json.dumps(out, indent=2, sort_keys=True))
+    if script:
+        print(script)
+    return 0
+
+
 def add_bench_args(p: argparse.ArgumentParser) -> None:
     """The run options `bench` and `profile` share (not --seconds)."""
     p.add_argument("--override", action="append", default=[], metavar="K=V", help="VICTORY_* override.")
+    add_trainer_args(p)
     p.add_argument("--game-dir", help="Game folder containing game_scarlett_master.exe.")
     p.add_argument("--diag", action="store_true", help="Run the diag build (no PNG capture).")
     p.add_argument(
@@ -1972,6 +2025,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cap.add_argument("--seconds", type=int, default=90, help="Run duration in seconds (default: 90).")
     p_cap.add_argument("--tag", help="Capture folder tag (writes to AnyXboxX-coord/dev/cap_<tag>/).")
     p_cap.add_argument("--override", action="append", default=[], metavar="K=V", help="VICTORY_* override.")
+    add_trainer_args(p_cap)
     p_cap.add_argument("--game-dir", help="Game folder containing game_scarlett_master.exe.")
     p_cap.add_argument("--save", help="Named checkpoint under AnyXboxX-coord/saves/<name> (isolated copy per run).")
     p_cap.add_argument(
@@ -2117,6 +2171,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_resume.set_defaults(func=cmd_resume_builds)
 
+    p_ts = sub.add_parser(
+        "trainer-state",
+        help="A run log's latest 'trainer state:' line as JSON (no game run).",
+    )
+    p_ts.add_argument("log", help="The run's log, optionally LOG@AT_S for the state nearest AT_S world seconds.")
+    p_ts.add_argument("--at", type=float, help="The state nearest this many seconds after world entry.")
+    p_ts.add_argument("--all", action="store_true", help="Every state line, as a JSON list.")
+    p_ts.add_argument("--script", action="store_true", help="Also print the trainer script that goes back there.")
+    p_ts.set_defaults(func=cmd_trainer_state)
+
     p_scout = sub.add_parser("scout", help="Run tools/scout_ecosystem.py.")
     p_scout.add_argument("scout_args", nargs=argparse.REMAINDER, help="Extra arguments forwarded to scout.")
     p_scout.set_defaults(func=cmd_scout)
@@ -2128,6 +2192,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     raw = sys.argv[1:] if argv is None else list(argv)
     args = parser.parse_args(normalize_argv(raw))
+    if hasattr(args, "trainer"):
+        apply_trainer(args)
     return int(args.func(args))
 
 

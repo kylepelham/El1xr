@@ -167,6 +167,88 @@ macro_rules! spot_rows {
 
 spot_rows!(1: save_1 goto_1 spot_1, 2: save_2 goto_2 spot_2, 3: save_3 goto_3 spot_3);
 
+/// The Teleport to row's target (its text, `x,y,z`) and where the last such teleport landed.
+static TO: Mutex<Option<[f32; 3]>> = Mutex::new(None);
+static LANDED: Mutex<Option<([f32; 3], [f32; 3])>> = Mutex::new(None);
+
+/// `x,y,z` (spaces allowed) as a position.
+pub fn parse_xyz(v: &str) -> Option<[f32; 3]> {
+    let f: Vec<f32> = v
+        .split(',')
+        .map(|p| p.trim().parse::<f32>())
+        .collect::<Result<_, _>>()
+        .ok()?;
+    match f.as_slice() {
+        [x, y, z] if f.iter().all(|v| v.is_finite()) => Some([*x, *y, *z]),
+        _ => None,
+    }
+}
+
+/// Teleport to: moves the player to `x,y,z` through the teleport native (the trainer script's
+/// `teleport=`).
+pub fn to_set(v: &str) {
+    let Some(at) = parse_xyz(v) else {
+        note(format!("teleport to {v}: not x,y,z"));
+        return;
+    };
+    *TO.lock().unwrap_or_else(|e| e.into_inner()) = Some(at);
+    super::QUEUE.push(Call {
+        name: "tp to",
+        hash: NATIVE_PLAYER_PED_ID,
+        args: Vec::new(),
+        script: Some(to_script),
+    });
+}
+
+pub fn to_get() -> String {
+    TO.lock().unwrap_or_else(|e| e.into_inner()).map_or_else(
+        || "x,y,z".into(),
+        |[x, y, z]| format!("{x:.1},{y:.1},{z:.1}"),
+    )
+}
+
+/// Script: moves the player to the Teleport to target and reads the position back.
+pub fn to_script(call: &mut Native, _: &[u64]) -> Option<[u64; 4]> {
+    let to = (*TO.lock().unwrap_or_else(|e| e.into_inner()))?;
+    let Some((hash, slots)) = native() else {
+        note("teleport native not found yet; run Find teleport".into());
+        return None;
+    };
+    let ped = player(call)?;
+    move_to(call, hash, slots, ped, to);
+    let now = coords(call, ped)?;
+    *LANDED.lock().unwrap_or_else(|e| e.into_inner()) = Some((to, now));
+    note(format!(
+        "teleport to {} via {hash:#018x}: now {} (off by {:.2} m)",
+        show(to),
+        show(now),
+        dist(now, to)
+    ));
+    Some([1, 0, 0, 0])
+}
+
+/// Where the last Teleport to aimed and landed; taken (the next read is `None` until another).
+pub fn take_landed() -> Option<([f32; 3], [f32; 3])> {
+    LANDED.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+/// Where am I: logs the player's position (the trainer script's `where` logs its own line).
+pub fn where_set(_: &str) {
+    super::QUEUE.push(Call {
+        name: "tp where",
+        hash: NATIVE_PLAYER_PED_ID,
+        args: Vec::new(),
+        script: Some(where_script),
+    });
+}
+
+pub fn where_script(call: &mut Native, _: &[u64]) -> Option<[u64; 4]> {
+    let ped = player(call)?;
+    let at = coords(call, ped)?;
+    note(format!("where: {}", show(at)));
+    Some([1, 0, 0, 0])
+}
+
 /// What the last save or teleport did.
 pub fn last_get() -> String {
     let last = LAST.lock().unwrap_or_else(|e| e.into_inner());

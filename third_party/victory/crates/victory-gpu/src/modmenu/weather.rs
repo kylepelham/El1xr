@@ -181,6 +181,40 @@ pub(super) fn readable(at: usize, len: usize) -> bool {
     true
 }
 
+/// Game ticks Find weather waits for the type table (part AF box 6 waited 600, 18.7 s, for none).
+pub const TYPES_WAIT: u32 = 150;
+/// Why the last table read gave nothing, for the finder's stop line.
+static WHY: Mutex<String> = Mutex::new(String::new());
+
+/// Reads the type table, keeping why it failed.
+///
+/// # Safety
+/// `base` is the mapped title image.
+pub unsafe fn read_table_why(base: usize) -> Option<Vec<u32>> {
+    let raw = |at: usize, n: usize| -> Option<u64> {
+        readable(at, n).then(|| {
+            // SAFETY: checked readable.
+            unsafe {
+                if n == 4 {
+                    u64::from((at as *const u32).read_volatile())
+                } else {
+                    (at as *const u64).read_volatile()
+                }
+            }
+        })
+    };
+    // SAFETY: the caller's contract.
+    let t = unsafe { read_table(base) };
+    if t.is_none() {
+        *lock(&WHY) = format!(
+            "count at +0xab45e80 = {:?}, table at +0xab45eb8 = {:?}",
+            raw(base + COUNT_RVA, 4),
+            raw(base + TYPES_RVA, 8).map(|p| format!("{p:#x}"))
+        );
+    }
+    t
+}
+
 /// Reads the type table of the image mapped at `base`, checking each read.
 ///
 /// # Safety
@@ -398,8 +432,11 @@ impl WeatherFind {
             if self.waited_for_types == 1 {
                 log("weather find: weather types not read yet, waiting".into());
             }
-            if self.waited_for_types > 600 {
-                log("weather find: no weather types; stopped".into());
+            if self.waited_for_types > TYPES_WAIT {
+                log(format!(
+                    "weather find: no weather types after {TYPES_WAIT} ticks ({}); stopped",
+                    lock(&WHY)
+                ));
                 self.done = true;
             }
             return;

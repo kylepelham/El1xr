@@ -49,8 +49,8 @@
 //! trap temporaries `ttmp0`-`ttmp3`.
 
 use super::glass_patch::{
-    EXEC_LO, LITERAL, ONE, S_AND, S_BRANCH, S_CBRANCH_SCC1, TTMP0, TTMP15, V_CMP_NE_U32, VCC_LO,
-    ZERO, cndmask, fnv, marker, s_cmp_lg, s_mov, sop2, sopp, v, v_mov, vopc,
+    EXEC_LO, LITERAL, ONE, S_AND, S_ANDN2, S_BRANCH, S_CBRANCH_SCC1, TTMP0, TTMP15, V_CMP_NE_U32,
+    VCC_LO, ZERO, cndmask, fnv, marker, s_cmp_lg, s_mov, sop2, sopp, v, v_mov, vop2, vopc,
 };
 use crate::native::NativeProgram;
 
@@ -83,6 +83,23 @@ pub(super) enum Out {
     /// arm clears `mask`, so no console node is read, and the splice makes the word at `at`
     /// read the arm's primitive index instead of -1 ([`primitive_word`]).
     Primitive { at: usize, mask: u32 },
+    /// On a hit: the indices part's dword `k` (0 instance index, 1 primitive, 2 geometry, 3
+    /// contribution).
+    Index(u8, u8),
+    /// On a hit: the geometry index plus the instance's contribution (the title's material).
+    Material(u8),
+    /// On a hit: the DXR hit kind (0xfe front face, 0xff back face).
+    HitKind(u8),
+    /// On a hit: 1 for a front face, else 0.
+    Front(u8),
+    /// The title's straight code `from..to` (no branch), copied and run on the walk's lanes.
+    Copy { from: usize, to: usize },
+    /// The title's straight code `from..to` (no branch), copied and run on the walk's lanes
+    /// without a hit (what the title's miss path sets).
+    Misses { from: usize, to: usize },
+    /// `sN` = the walk's lanes (the exec mask the merge restores, saved by title code the arm
+    /// skips).
+    SaveExec(u8),
 }
 
 /// One walk of a shadow trace.
@@ -354,6 +371,13 @@ pub fn shadow_binding(hash: &str) -> Option<ShadowBinding> {
 const RAY_DWORDS: u8 = 12;
 const HIT_DWORDS: u8 = 4;
 /// VGPRs one walk's arm adds to the program's.
+/// `v_cmp_eq_u32` (VOPC) and `v_add_nc_u32` (VOP2).
+const V_CMP_EQ_U32: u32 = 0xc2;
+const V_ADD_NC_U32: u32 = 0x25;
+/// A marker's `slc` bit (MIMG dword 0 bit 25): its hit part gives the hit kind
+/// ([`super::glass_splice::Marker::front`]).
+pub(super) const MARKER_FRONT: u32 = 1 << 25;
+
 pub(super) const ARM_VGPRS: u16 = (RAY_DWORDS + 2 * HIT_DWORDS) as u16;
 
 /// `s_and_saveexec_b32 dst, src`.
@@ -446,23 +470,37 @@ pub(super) fn arm(w: &mut Vec<u32>, walk: &Walk<'_>, own: u8, structure: u8, cod
         w.push(v_mov(direction + k, v(walk.direction[usize::from(k)])));
         w.push(v_mov(direction + 3 + k, ZERO));
     }
-    let indices = walk.outs.iter().any(|o| matches!(o, Out::Contribution(_) | Out::Geometry(_)));
+    let indices = walk
+        .outs
+        .iter()
+        .any(|o| matches!(o, Out::Contribution(_) | Out::Geometry(_) | Out::Index(..) | Out::Material(_)));
+    let front = walk.outs.iter().any(|o| matches!(o, Out::HitKind(_) | Out::Front(_)));
+    let marker = |data, slot| {
+        let mut m = marker(data, ray, slot);
+        if front && data == hit {
+            m[0] |= MARKER_FRONT;
+        }
+        m
+    };
+    let copy = |w: &mut Vec<u32>, from: usize, to: usize| {
+        w.extend(code[from..to].chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())));
+    };
     // The walk's lanes only: ttmp1 keeps exec for a skip-test walk (a no-skip-test walk
     // already runs under exec_lo). ttmp0/4 trace the first top level, ttmp8/12 the second;
     // the first of each pair gives the hit part, the second the indices.
     let first = TTMP0 + 8 * u32::from(structure);
     if walk.body.is_some() {
-        w.extend(marker(hit, ray, first));
+        w.extend(marker(hit, first));
         if indices {
-            w.extend(marker(ids, ray, first + 4));
+            w.extend(marker(ids, first + 4));
         }
         w.push(vopc(V_CMP_NE_U32, ZERO, hit));
         w.push(sop2(S_AND, TTMP0, VCC_LO, EXEC_LO));
     } else {
         w.push(and_saveexec(TTMP0 + 1, walk.lanes));
-        w.extend(marker(hit, ray, first));
+        w.extend(marker(hit, first));
         if indices {
-            w.extend(marker(ids, ray, first + 4));
+            w.extend(marker(ids, first + 4));
         }
         w.push(s_mov(EXEC_LO, TTMP0 + 1));
         w.push(vopc(V_CMP_NE_U32, ZERO, hit));
@@ -489,6 +527,26 @@ pub(super) fn arm(w: &mut Vec<u32>, walk: &Walk<'_>, own: u8, structure: u8, cod
             Out::Saved(r) => w.push(s_mov(r, EXEC_LO)),
             Out::Barycentric(r, k) => w.extend(cndmask(r, v(r), v(hit + 2 + k), TTMP0)),
             Out::Primitive { mask, .. } => w.push(s_mov(mask, ZERO)),
+            Out::Index(r, k) => w.extend(cndmask(r, v(r), v(ids + k), TTMP0)),
+            Out::Material(r) => {
+                // The ray's first dword is free once the markers ran.
+                w.push(vop2(V_ADD_NC_U32, ray, v(ids + 2), ids + 3));
+                w.extend(cndmask(r, v(r), v(ray), TTMP0));
+            }
+            Out::HitKind(r) => w.extend(cndmask(r, v(r), v(hit), TTMP0)),
+            Out::Front(r) => {
+                w.extend([vopc(V_CMP_EQ_U32, LITERAL, hit), 0xfe]);
+                w.extend(cndmask(ray, ZERO, ONE, VCC_LO));
+                w.extend(cndmask(r, v(r), v(ray), TTMP0));
+            }
+            Out::Copy { from, to } => copy(w, from, to),
+            Out::SaveExec(s) => w.push(s_mov(u32::from(s), EXEC_LO)),
+            Out::Misses { from, to } => {
+                w.push(s_mov(TTMP0 + 1, EXEC_LO));
+                w.push(sop2(S_ANDN2, EXEC_LO, EXEC_LO, TTMP0));
+                copy(w, from, to);
+                w.push(s_mov(EXEC_LO, TTMP0 + 1));
+            }
         }
     }
 }

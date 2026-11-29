@@ -142,6 +142,10 @@ pub(crate) fn record(list: &HostList, roots: [u32; 3], what: Launch) -> bool {
             .SetGraphicsRootUnorderedAccessView(roots[2], budget);
         l6.DispatchMesh(1, 1, 1);
     }
+    // Its draws charge the words with no wait after them.
+    if budget != 0 {
+        list.budget_written_open();
+    }
     true
 }
 

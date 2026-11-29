@@ -181,18 +181,21 @@ pub(crate) struct Times {
 }
 
 /// One long pass's line: a pass whose buffer part took [`LINE_US`] or more,
-/// or that looked at every slot; at most 4 a second.
+/// or that looked at every slot, or the first or last part of a spread safety net
+/// (`net`: part, parts; `VICTORY_HEAP_NET_SPREAD`); at most 4 a second.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn line(
     slots: usize,
     all: bool,
+    net: Option<(u32, u32)>,
     threads: usize,
     counts: [usize; 2],
     copies: usize,
     t: Times,
 ) {
     let buffers = t.plan + t.ahead + t.look + t.keep + t.spans;
-    if buffers < LINE_US && !all {
+    let net_end = net.is_some_and(|(part, parts)| part == 1 || part == parts);
+    if buffers < LINE_US && !all && !net_end {
         return;
     }
     static LAST_MS: AtomicU64 = AtomicU64::new(0);
@@ -215,7 +218,7 @@ pub(crate) fn line(
     }
     let ms = |us: u64| us as f64 / 1000.0;
     tracing::info!(
-        "heap buffers pass: {slots} slots{} in {:.1} ms: plan {:.1}, copies made ahead {:.1}, looked at beside {:.1} \
+        "heap buffers pass: {slots} slots{}{} in {:.1} ms: plan {:.1}, copies made ahead {:.1}, looked at beside {:.1} \
          on {threads} threads, taken in {:.1} ({} as looked at, {} one by one), spans {:.1} over {copies} copies \
          (VICTORY_HEAP_PASS_SPLIT; {} long passes not named)",
         match (all, net_in_place()) {
@@ -223,6 +226,7 @@ pub(crate) fn line(
             (true, false) => " (all: the safety net)",
             (true, true) => " (all: the safety net, in place)",
         },
+        net.map_or(String::new(), |(part, parts)| format!(" (safety net part {part}/{parts}, VICTORY_HEAP_NET_SPREAD)")),
         ms(buffers),
         ms(t.plan),
         ms(t.ahead),

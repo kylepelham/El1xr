@@ -159,6 +159,8 @@ pub struct Menu {
     /// the Advanced entry opens the full menu (`advanced`), where Esc comes back.
     pub player: bool,
     pub advanced: bool,
+    /// The model draws plain (`VICTORY_MOD_MENU_PLAYER`), as last seen.
+    pub plain: bool,
 }
 
 /// The footer's hints: the menu's own hotkey and chord, for the device last used.
@@ -259,6 +261,7 @@ impl Default for Menu {
             hints: Hints::default(),
             player: false,
             advanced: false,
+            plain: false,
         }
     }
 }
@@ -595,7 +598,7 @@ impl Menu {
         true
     }
 
-    fn select_tab(&mut self, model: &dyn MenuModel, tab: Tab) {
+    pub(super) fn select_tab(&mut self, model: &dyn MenuModel, tab: Tab) {
         self.tab = tab;
         self.selected = first_selectable(&rows(model, tab, self.expert));
         self.scroll = 0;
@@ -1498,7 +1501,9 @@ mod tests {
         m.set_player(&model, true);
         assert!(m.act(&mut model, Action::Toggle));
         assert!(m.open && m.player_view() && m.tab == Tab::Player(0));
-        assert_eq!(m.tabs(&model).len(), 4);
+        assert_eq!(m.tabs(&model).len(), 5);
+        assert_eq!(m.player_rows(&model)[m.selected], Item::WindowMode);
+        assert!(m.act(&mut model, Action::Down));
         assert_eq!(m.player_rows(&model)[m.selected], Item::Resolution);
         // Upscaling to Basic: Quality comes in under it, the selection stays on Upscaling.
         assert!(m.act(&mut model, Action::Down));
@@ -1508,7 +1513,8 @@ mod tests {
         assert!(SAVES.load(Ordering::Relaxed) > saves, "every player change is saved");
         assert_eq!(m.player_rows(&model)[m.selected], Item::Upscaling);
         assert!(m.player_rows(&model).contains(&Item::Quality));
-        assert!(!m.act(&mut model, Action::Up) || m.selected == 0);
+        assert!(m.act(&mut model, Action::Up) && m.selected == 1);
+        assert!(m.act(&mut model, Action::Down));
         // Down never lands on the readout.
         for _ in 0..6 {
             m.act(&mut model, Action::Down);
@@ -1523,7 +1529,7 @@ mod tests {
         assert!(!m.act(&mut model, Action::FocusSearch));
         assert!(m.act(&mut model, Action::Activate));
         assert!(m.advanced && !m.player_view() && matches!(m.tab, Tab::Group(_)));
-        assert!(m.tabs(&model).len() > 4, "every registry tab behind Advanced");
+        assert!(m.tabs(&model).len() > 5, "every registry tab behind Advanced");
         assert!(m.act(&mut model, Action::NextTab));
         assert!(m.act(&mut model, Action::Close));
         assert!(m.open && m.player_view() && m.tab == Tab::Player(ADVANCED));
