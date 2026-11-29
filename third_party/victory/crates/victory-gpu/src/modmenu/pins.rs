@@ -17,7 +17,9 @@ pub struct Build {
     pub label: &'static str,
     pub time_stamp: u32,
     pub image_size: u32,
-    /// Vehicle create (Find vehicle's `Found`, model 0: a model loaded nearby).
+    /// Vehicle create (Find vehicle's `Found`, model 0: a model loaded nearby). On 1.0.2.1 this is
+    /// CREATE_PICKUP by openragee/openrage's native list (MIT, `natives-gta6-merged.json`): it
+    /// spawns weapon pickups (part 22b/c), not cars.
     pub vehicle: Option<vehicle::Found>,
     /// Ped create native (a [`pedspawn::CREATE`] entry) and a model it spawned.
     pub ped: Option<(u64, u32)>,
