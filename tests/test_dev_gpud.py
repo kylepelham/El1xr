@@ -444,3 +444,17 @@ def test_gpud_lets_waiting_card_tests_run_then_takes_the_card_back(tmp_path, mon
     out = capsys.readouterr().out
     assert held == ["take", "let go", "take", "let go"] and len(launches) == 2
     assert "card tests done" in out
+
+def test_direct_game_runs_are_refused_while_gpud_owns_the_card(monkeypatch, capsys):
+    dev = load_dev()
+    monkeypatch.setattr(dev.dev_serve, "server_alive", lambda root: {"daemon": "gpud", "pid": os.getpid() + 1})
+    with pytest.raises(SystemExit) as stop:
+        with dev.acquire_gpu_lock("bench"):
+            pytest.fail("the lock was taken beside gpud")
+    assert stop.value.code == 3
+    assert "REFUSED: gpud" in capsys.readouterr().out
+    monkeypatch.setattr(dev.dev_serve, "server_alive", lambda root: {"daemon": "serve", "pid": os.getpid() + 1})
+    assert dev.gpud_owns_card() is None
+    monkeypatch.setattr(dev.dev_serve, "server_alive", lambda root: {"daemon": "gpud", "pid": os.getpid()})
+    assert dev.gpud_owns_card() is None
+

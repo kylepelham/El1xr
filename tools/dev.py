@@ -150,11 +150,24 @@ def builds_free() -> bool:
     return bug_phase() or (LOCKS_DIR / "builds_free").exists()
 
 
+def gpud_owns_card() -> dict | None:
+    """gpud's status while it runs (planning/workflow_v2.md): it is then the only thing that starts the game."""
+    st = dev_serve.server_alive(SERVE_DIR)
+    return st if st is not None and st.get("daemon") == "gpud" and st.get("pid") != os.getpid() else None
+
+
 @contextlib.contextmanager
 def acquire_gpu_lock(tag: str, timeout_s: float = 4 * 3600.0) -> Iterator[None]:
     if GPU_LOCK_HELD:
         yield
         return
+    owner = gpud_owns_card()
+    if owner is not None:
+        print(f"DEV {tag} REFUSED: gpud (pid {owner.get('pid')}) owns the card. Submit the run to it instead: "
+              "`python tools/dev.py ask --restart K=V --until world+20 --snap --measure 20` (add --build <your worktree> "
+              "for your own build, --save <name> for another save), or `ask --set K=V` for a Live switch. "
+              "Status: `python tools/dev.py gpud --status`.", flush=True)
+        raise SystemExit(3)
     ensure_coord_dirs()
     with dev_throttle.hold_first_free([LOCKS_DIR / GPU_LOCK.name], tag, timeout_s):
         if not builds_free():
