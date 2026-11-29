@@ -261,6 +261,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_PARTIAL_WRITE_REREAD", "Partly mapped textures re-read at once when guards see a write."),
     ("VICTORY_PC_CONTROLS", "Keyboard and mouse as PC controls: bindings per context, linear mouse look."),
     ("VICTORY_PENDING_SHARED", "Read-only looks at pending shader writes share the lock across threads."),
+    ("VICTORY_PIPELINE_COMPILE_NO_WAIT", "Draws skip a pipeline being compiled instead of freezing the frame."),
     ("VICTORY_PIPELINE_PIECES", "Builds graphics pipelines the game assembles from separate pieces."),
     ("VICTORY_PIPELINE_PIECES_DIAG", "Logs calls that build pipelines from pieces, without building them."),
     ("VICTORY_PIPELINE_SIBLINGS", "Makes other variants of compute programs a run used ahead, at load."),
