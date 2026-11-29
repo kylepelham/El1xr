@@ -52,6 +52,7 @@ mod stale_audit;
 mod staging_flight;
 pub(crate) mod stream_ahead;
 pub(crate) mod take_by_table;
+pub(crate) mod written_shared;
 
 macro_rules! once {
     ($($arg:tt)*) => {{
@@ -856,7 +857,8 @@ pub(crate) fn let_go_idle() {
 
 /// Textures the host GPU wrote by a copy or resolve: their contents are on
 /// the host, not in title memory, which stays as it was.
-static HOST_WRITTEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+/// Behind a `RwLock`: `VICTORY_HOST_WRITTEN_SHARED` ([`written_shared`]).
+static HOST_WRITTEN: std::sync::RwLock<written_shared::Set> = std::sync::RwLock::new(None);
 
 /// A host copy or resolve writes `resource`.
 pub(crate) fn host_written(resource: This) {
@@ -875,7 +877,7 @@ pub(crate) fn host_written_in(resource: This, sub: Option<u32>, list: usize) {
     own_copy::wrote(resource as usize, list);
     card_mips::wrote(resource as usize, sub);
     let new = {
-        let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+        let mut set = written_shared::write(&HOST_WRITTEN);
         set.get_or_insert_with(Default::default)
             .insert(resource as usize)
     };
@@ -958,7 +960,7 @@ pub(crate) fn mark_adopted(resource: This, mips: Option<Arc<[u64]>>) {
     unstage(resource);
     card_mips::restore(resource as usize, mips);
     {
-        let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+        let mut set = written_shared::write(&HOST_WRITTEN);
         set.get_or_insert_with(Default::default)
             .insert(resource as usize);
     }
@@ -1027,11 +1029,9 @@ pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14], resource: u
 /// ([`host_written`]): its host copy cannot be made again from title
 /// memory.
 pub(crate) fn host_wrote(resource: usize) -> bool {
-    HOST_WRITTEN
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_some_and(|set| set.contains(&resource))
+    written_shared::read(&HOST_WRITTEN, |set| {
+        set.as_ref().is_some_and(|set| set.contains(&resource))
+    })
 }
 
 /// The title released a resource.
@@ -1047,7 +1047,7 @@ pub(crate) fn forget(resource: usize) {
     crate::idle_evict::forget(resource);
     card_mips::forget(resource);
     own_copy::forget(resource);
-    let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut set = written_shared::write(&HOST_WRITTEN);
     if let Some(set) = set.as_mut() {
         set.remove(&resource);
     }
