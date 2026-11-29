@@ -377,6 +377,8 @@ if (-not $NoTunedSettings) {
         VICTORY_AMBIENT_TILED            = '1'         # batch 5AF: ambient cover pass tiled (identical image)
         VICTORY_SCRUB_KEEP_INT           = '1'         # batch 5AF: NaN scrub keeps integer outputs (110 pipelines, 0 refused, no specks)
         VICTORY_FIXED_TRIPS_CHAIN        = '1'         # batch 5AF: fixed-trip loops chained, no loop cap on a467d848/8992ac65/f9b6e272 (fuller cell lighting)
+        VICTORY_HUD_LAYOUT_4K            = '1'         # bug phase (#361): lay UI out at 4K and scale down below 4K output (fixes 1.5x oversized HUD at 1440p; no-op at 4K)
+        VICTORY_AMBIENT_ONCE_SUB         = '1'         # bug phase (#96): subtractive ambient one-bounce stops indoor period-2 lighting strobe (349 -> 0 flickers)
         VICTORY_MENU                     = '1'         # in-game settings menu: F9 (or View+Menu held 1 s); inert while closed
         VICTORY_MENU_PLAYER              = '1'         # F9 opens the player menu (Display/Performance/Game); the full menu is under Advanced
     }

@@ -248,7 +248,10 @@ fn sample(cpu: &mut Cpu, gpu: Option<&Gpu3d>, adapter: Option<&IDXGIAdapter3>, n
     let mut vram = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
     // SAFETY: a plain query filling our struct.
     let vram = match adapter.map(|a| unsafe { a.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut vram) }) {
-        Some(Ok(())) => Some((vram.CurrentUsage as f64 / GB, vram.Budget as f64 / GB)),
+        Some(Ok(())) => {
+            let (budget, used) = crate::vram_cap::shown(vram.Budget, vram.CurrentUsage);
+            Some((used as f64 / GB, budget as f64 / GB))
+        }
         _ => None,
     };
     let (fps, ms) = frame_figures();
