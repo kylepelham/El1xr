@@ -8577,14 +8577,17 @@ fn loose_copy(start: u64, len: u64, ask: Option<u64>) -> Option<Arc<Shadow>> {
         None
     };
     let rebar_made = rebar.is_some();
-    let transient = if window_upload() && rebar.is_none() {
+    // (El1xr) A window the structure builder writes is made as without window
+    // upload (`builder_windows::keeps_cpu_side`).
+    let upload = window_upload() && !(rebar.is_none() && builder_windows::keeps_cpu_side(start, len));
+    let transient = if upload && rebar.is_none() {
         window_card_for(start, len)
     } else {
         None
     };
     // (El1xr) Without `window_upload` the card side is asked for after the
     // CPU side is made: such a window may still get one, so it is not tried.
-    let card = rebar_made || transient.is_some() || (!window_upload() && cards() && window_card_most() > 0);
+    let card = rebar_made || transient.is_some() || (!upload && cards() && window_card_most() > 0);
     if let Some(placed) = crate::inplace::place_window(start, len, ask, card) {
         return Some(Arc::new(Shadow::placed(placed, start, len, true)));
     }
