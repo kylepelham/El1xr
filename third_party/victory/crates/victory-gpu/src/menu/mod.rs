@@ -21,6 +21,7 @@ pub mod input;
 pub mod layout;
 pub mod model;
 pub mod player;
+pub mod trainer_view;
 pub mod selftest;
 pub mod short;
 pub mod state;
@@ -29,6 +30,8 @@ pub mod state;
 mod draw;
 #[cfg(windows)]
 mod player_draw;
+#[cfg(windows)]
+mod trainer_draw;
 #[cfg(windows)]
 mod window;
 
@@ -92,7 +95,7 @@ static TRAINER: Spec = Spec {
     class: "El1xrModMenu",
     what: "mod menu: trainer window on (VICTORY_MOD_MENU=1)",
     hotkey: crate::modmenu::hotkey,
-    model: crate::modmenu::trainer,
+    model: || Box::new(trainer_view::Plain::new(crate::modmenu::trainer())),
     blocked: &TRAINER_BLOCKED,
     pressed: &TRAINER_PRESSED,
     wheel: &TRAINER_WHEEL,
@@ -271,6 +274,19 @@ impl Driver {
         d
     }
 
+    /// Follows `VICTORY_MOD_MENU_PLAYER` (the plain trainer regroups its tabs): back to the first
+    /// tab when it flips; whether an open menu changed.
+    fn sync_plain(&mut self) -> bool {
+        let on = self.model.plain();
+        if self.menu.plain == on {
+            return false;
+        }
+        self.menu.plain = on;
+        let first = state::tabs(&*self.model, self.menu.expert).first().copied().unwrap_or(state::Tab::DISPLAY);
+        self.menu.select_tab(&*self.model, first);
+        self.menu.open
+    }
+
     /// Follows `VICTORY_MENU_PLAYER`; whether an open menu changed.
     fn sync_player(&mut self) -> bool {
         let on = self.model.supports_player() && player::enabled();
@@ -280,7 +296,7 @@ impl Driver {
     }
 
     fn sync_filter(&mut self) -> bool {
-        let player = self.sync_player();
+        let player = self.sync_player() | self.sync_plain();
         let on = self.model.supports_filter() && filter_enabled();
         let changed = self.menu.filter_on != on;
         self.menu.filter_on = on;
@@ -300,8 +316,14 @@ impl Driver {
         self.sync_filter();
         if self.menu.player_view() {
             let rows = self.menu.player_rows(&*self.model);
-            let pending = !self.model.pending_restart().is_empty();
+            let pending = !player::waiting(&*self.model).is_empty();
             return layout::player_layout(w, h, &mut self.menu, &rows, pending);
+        }
+        if self.model.plain() {
+            let tabs = self.menu.tabs(&*self.model);
+            let n = self.menu.rows(&*self.model).len();
+            let intro = self.menu.tab == state::Tab::Group(trainer_view::SET_UP);
+            return layout::trainer_layout(w, h, &mut self.menu, &tabs, n, intro);
         }
         let tabs = self.menu.tabs(&*self.model);
         let rows = self.menu.rows(&*self.model);

@@ -139,6 +139,7 @@ pub mod frame;
 mod frame_times;
 pub mod frametime;
 pub mod hitch;
+mod hitch_bind;
 pub mod host_facts;
 #[cfg(windows)]
 pub mod card_awake;
@@ -168,6 +169,8 @@ mod menu_shot;
 pub mod modmenu;
 #[cfg(windows)]
 mod overlay;
+#[cfg(windows)]
+mod overlay_split;
 #[cfg(windows)]
 mod pacing;
 #[cfg(windows)]
@@ -306,6 +309,8 @@ mod skin_fill;
 #[cfg(windows)]
 mod ramline;
 #[cfg(windows)]
+mod present_beside;
+#[cfg(windows)]
 mod working_set_floor;
 #[cfg(windows)]
 mod shadow;
@@ -343,6 +348,9 @@ mod timeline;
 pub mod title_threads;
 /// (critpath #88) `VICTORY_TITLE_WAITS=1`: the title's threads' time in our faults, and their die.
 mod title_waits;
+/// (racefix #57) `VICTORY_TITLE_PATH=1`: the title's critical path per frame, thread by thread.
+#[cfg(windows)]
+mod title_path;
 #[cfg(windows)]
 mod merge_runs;
 #[cfg(windows)]
@@ -393,8 +401,9 @@ pub use wc_skip::title_memory_reserved;
 #[cfg(windows)]
 pub use shadow::LazyAccessHold;
 #[cfg(windows)]
+pub use watch::remap_split::line as remap_split_line;
 pub use watch::{
-    Remapping, notify_view_writes, title_memory_reading, title_memory_reading_range, title_memory_remapped,
+    Remapping, notify_view_writes, title_memory_reading, title_memory_reading_longest_wait_us, title_memory_reading_range, title_memory_readers_waiting, title_memory_remapped,
     title_pages_committed,
     title_memory_remapping, title_memory_remapping_range, title_memory_remapping_try, title_memory_written, writing as kernel_will_write,
     writing_hold as kernel_will_write_hold, written_through_view,

@@ -52,7 +52,7 @@ pub fn table_buffers() -> bool {
 impl Lower<'_> {
     /// The title slot (not the host's: the table is by title slot) of the
     /// descriptor `src` loads from the view heap, if it does.
-    fn heap_buffer_slot(&mut self, src: &Source) -> Result<Option<V>, Why> {
+    pub(super) fn heap_buffer_slot(&mut self, src: &Source) -> Result<Option<V>, Why> {
         let Source::Loaded { load, first } = *src else {
             return Ok(None);
         };
@@ -112,7 +112,7 @@ impl Lower<'_> {
     /// `USER_TABLE_SLOT(rp.slot) + descriptor_index_within_table`. The root argument may name
     /// the host's fresh copy of the table, whose slots the ranges table does not know; the
     /// descriptor is the same distance past the table's start in both.
-    fn table_slot(&mut self, src: &Source) -> Result<Option<V>, Why> {
+    pub(super) fn table_slot(&mut self, src: &Source) -> Result<Option<V>, Why> {
         use super::super::shader::USER_TABLE_SLOT;
         let Source::Loaded { load, first } = *src else {
             return Ok(None);
@@ -186,10 +186,17 @@ impl Lower<'_> {
         let Some(slot) = self.table_slot(src)? else {
             return Ok(None);
         };
+        self.note_table_address(src);
+        Ok(Some(self.load_by_slot(slot, index, off, count, guard)))
+    }
+
+    /// A table SRV read by title address: its `UsedResource` may leave `TablePlan`
+    /// (`table_srv_by_address`) and its place is pre-populated (`table_address_places`).
+    pub(super) fn note_table_address(&mut self, src: &Source) {
         let place = self.table_place(src);
         if let Some(u) = self.used_kind(src)
             && u.root == RootType::Table
-            && u.kind == super::ResourceType::Srv
+            && matches!(u.kind, super::ResourceType::Srv | super::ResourceType::Uav)
         {
             self.table_srv_by_address
                 .insert((u.slot, u.table_offset_dwords));
@@ -201,7 +208,6 @@ impl Lower<'_> {
         if let Some(place) = place {
             self.table_address_places.insert(place);
         }
-        Ok(Some(self.load_by_slot(slot, index, off, count, guard)))
     }
 
     /// (`VICTORY_HEAP_TABLE_BUFFERS=1`) Reads dword 2 (record count) of a table raw/structured
@@ -213,7 +219,8 @@ impl Lower<'_> {
         props: (u32, u32),
     ) -> Result<Option<V>, Why> {
         use super::super::shader::{BUFFER_RANGES_COUNT, SLOT_BUFFER_RANGES};
-        if !table_buffers() {
+        let typed = props.0 & 0xFF == 10;
+        if !table_buffers() && !super::typed_address::on_typed() && !super::uav_address::on_uav() {
             return Ok(None);
         }
         let Some(slot) = self.table_slot(src)? else {
@@ -222,7 +229,7 @@ impl Lower<'_> {
         let place = self.table_place(src);
         if let Some(u) = used
             && u.root == RootType::Table
-            && u.kind == super::ResourceType::Srv
+            && matches!(u.kind, super::ResourceType::Srv | super::ResourceType::Uav)
         {
             self.table_srv_by_address
                 .insert((u.slot, u.table_offset_dwords));
@@ -259,9 +266,13 @@ impl Lower<'_> {
         let n = if used_stride > 1 {
             let k = self.s.m.i32(used_stride);
             self.s.m.bin(c, Bin::UDiv, size, k)
-        } else if props.0 & 0xFF == 12 {
+        } else if props.0 & 0xFF == 12 || typed {
             let stride = self.s.m.extract(c, r, 3);
-            let stride = self.as_int(stride);
+            let mut stride = self.as_int(stride);
+            if super::typed_address::on_typed() {
+                let m = self.s.m.i32(super::typed_address::STRIDE_MASK);
+                stride = self.s.m.bin(c, Bin::And, stride, m);
+            }
             let zero = self.s.m.i32(0);
             let one = self.s.m.i32(1);
             let nonzero = self.s.m.cmp(c, pred::NE, stride, zero);
@@ -339,7 +350,10 @@ impl Lower<'_> {
             super::ResourceType::Cbv => {
                 let _ = self.host_word(RootType::Other(USER_TABLE_SLOT), u.slot, TABLE_SLOT_KEPT);
             }
-            super::ResourceType::Srv if table_buffers() => {
+            super::ResourceType::Srv if table_buffers() || super::typed_address::on_typed() => {
+                self.table_srv_kept.insert((u.slot, u.table_offset_dwords));
+            }
+            super::ResourceType::Uav if super::uav_address::on_uav() => {
                 self.table_srv_kept.insert((u.slot, u.table_offset_dwords));
             }
             _ => {}
@@ -348,7 +362,7 @@ impl Lower<'_> {
 
     /// A read-only load of `count` dwords at byte `off` (of element `index`, if indexed) of the
     /// buffer at title slot `slot`, by address.
-    fn load_by_slot(
+    pub(super) fn load_by_slot(
         &mut self,
         slot: V,
         index: Option<V>,
@@ -356,6 +370,62 @@ impl Lower<'_> {
         count: u32,
         guard: Option<V>,
     ) -> Vec<V> {
+        let (h, at, byte, size) = self.slot_place(slot, index, off, guard);
+        let c = self.cur;
+        let (iu, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+        let zero = self.s.m.i32(0);
+        let mut out = Vec::new();
+        // four dwords a load, on in the same copy (a buffer's copy holds all of it)
+        for first in (0..count).step_by(4) {
+            let n = (count - first).min(4);
+            let at = if first == 0 {
+                at
+            } else {
+                let k = self.s.m.i32(4 * first);
+                self.s.m.bin(c, Bin::Add, at, k)
+            };
+            let mask = self.s.m.i8(((1u32 << n) - 1) as u8);
+            let r = self.s.op(
+                c,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                self.s.t.res_ret,
+                139,
+                &[h, at, iu, mask, align],
+            );
+            for j in 0..n {
+                let k = first + j;
+                let x = self.s.m.extract(c, r, j);
+                let x = self.as_int(x);
+                let ok = self.dword_inside(byte, size, k);
+                out.push(self.s.m.select(c, ok, x, zero));
+            }
+        }
+        out
+    }
+
+    /// Whether dword `k` from byte `byte` is inside a buffer of `size` bytes: byte + 4k + 4 <=
+    /// size, without wrapping.
+    pub(super) fn dword_inside(&mut self, byte: V, size: V, k: u32) -> V {
+        let c = self.cur;
+        let end = self.s.m.i32(4 * k + 4);
+        let end = self.s.m.bin(c, Bin::Add, byte, end);
+        let fits = self.s.m.cmp(c, pred::IULE, end, size);
+        let no_wrap = self.s.m.cmp(c, pred::IUGE, end, byte);
+        self.s.m.bin(c, Bin::And, fits, no_wrap)
+    }
+
+    /// Where byte `off` (of element `index`, if indexed) of the buffer at title slot `slot` is:
+    /// the handle of the memory window holding it, the byte in that window, the byte in the
+    /// buffer and the buffer's size. A byte wholly past the end is at byte 0 of window 0 (the
+    /// null copy), and its page is not asked for.
+    pub(super) fn slot_place(
+        &mut self,
+        slot: V,
+        index: Option<V>,
+        off: V,
+        guard: Option<V>,
+    ) -> (V, V, V, V) {
         use super::super::shader::{
             BUFFER_RANGES_COUNT, BUFFER_RANGE_DIRECT, SLOT_BUFFER_RANGES, USER_MEMORY_BASE,
         };
@@ -385,7 +455,12 @@ impl Lower<'_> {
                 self.as_int(x)
             })
             .collect();
-        let (lo, hi, size, stride) = (words[0], words[1], words[2], words[3]);
+        let (lo, hi, size, mut stride) = (words[0], words[1], words[2], words[3]);
+        // (`VICTORY_HEAP_TYPED_BUFFERS=1`) the host keeps a format code over the stride
+        if super::typed_address::on_typed() {
+            let m = self.s.m.i32(super::typed_address::STRIDE_MASK);
+            stride = self.s.m.bin(c, Bin::And, stride, m);
+        }
         let byte = match index {
             Some(element) => {
                 let at = self.s.m.bin(c, Bin::Mul, element, stride);
@@ -430,38 +505,6 @@ impl Lower<'_> {
         let h = self
             .s
             .heap_handle(c, mem_slot, false, true, (self.window_properties, 0));
-        let mut out = Vec::new();
-        // four dwords a load, on in the same copy (a buffer's copy holds all of it)
-        for first in (0..count).step_by(4) {
-            let n = (count - first).min(4);
-            let at = if first == 0 {
-                at
-            } else {
-                let k = self.s.m.i32(4 * first);
-                self.s.m.bin(c, Bin::Add, at, k)
-            };
-            let mask = self.s.m.i8(((1u32 << n) - 1) as u8);
-            let r = self.s.op(
-                c,
-                "rawBufferLoad.f32",
-                Attr::ReadOnly,
-                self.s.t.res_ret,
-                139,
-                &[h, at, iu, mask, align],
-            );
-            for j in 0..n {
-                let k = first + j;
-                let x = self.s.m.extract(c, r, j);
-                let x = self.as_int(x);
-                // dword k in bounds: byte + 4k + 4 <= size, without wrapping
-                let end = self.s.m.i32(4 * k + 4);
-                let end = self.s.m.bin(c, Bin::Add, byte, end);
-                let fits = self.s.m.cmp(c, pred::IULE, end, size);
-                let no_wrap = self.s.m.cmp(c, pred::IUGE, end, byte);
-                let ok = self.s.m.bin(c, Bin::And, fits, no_wrap);
-                out.push(self.s.m.select(c, ok, x, zero));
-            }
-        }
-        out
+        (h, at, byte, size)
     }
 }

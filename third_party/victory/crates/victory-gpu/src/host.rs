@@ -737,6 +737,7 @@ fn card_clock_watch(clock: &'static CardClock) {
 fn card_clock_line(frames: f64, ms: f64) {
     crate::timeline::line(frames);
     crate::title_waits::line(frames);
+    crate::title_path::line(frames, ms);
     ask_aside::line(frames);
     crate::merge_runs::line(frames);
     readcopy::frame_line(frames);
@@ -754,6 +755,7 @@ fn card_clock_line(frames: f64, ms: f64) {
         }
     );
     crate::card_awake::line(frames, ms, idle);
+    crate::overlay_split::set_busy(ms - idle);
 }
 
 /// Of the preparing: title memory copies (microseconds, bytes) and texture
@@ -974,6 +976,7 @@ fn create() -> windows::core::Result<Host> {
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
         tracing::info!("host D3D12 device ready");
+        crate::pipeline::open_library_soon();
         Ok(Host {
             device,
             queue,
@@ -2978,6 +2981,9 @@ struct Deferred {
     texture_backs: Vec<crate::texback::Back>,
     /// Whether a step zeroes the indirect-work budget.
     budget_zeroed: bool,
+    /// (`VICTORY_BUDGET_END_NO_WAIT`) A pass of the run wrote the budget words
+    /// with no wait for its writes after it (`crate::launch`).
+    budget_open: bool,
     /// (Neptune) Single indirect records clamped in the list's prelude
     /// ([`HostList::clamp_ahead`]), in the order of their slots.
     ahead: Vec<crate::indirect::Ahead>,
@@ -3596,8 +3602,8 @@ mod late;
 #[cfg(test)]
 use late::Landings;
 pub(crate) use late::{
-    CARD_COPY, PREP_PARTS, land, late_met, late_signal, settle_for_fence, settle_for_present,
-    walls_landed, walls_trace,
+    CARD_COPY, PREP_PARTS, land, land_before_remap, late_met, late_signal, settle_for_fence,
+    settle_for_present, walls_landed, walls_trace,
 };
 use late::{
     COPIES_JOINED, continues, declared_writes, hand_back, heap_landed, join_copies, late_line,
@@ -5343,9 +5349,12 @@ impl HostList {
         self.twins_to_depth();
         self.textures_back();
         self.indirect_args_back();
-        let used = self.deferred().budget_zeroed;
+        let (used, open) = {
+            let deferred = self.deferred();
+            (deferred.budget_zeroed, deferred.budget_open)
+        };
         if let Some(Some((_, _, gpu))) = self.budget.get().filter(|_| used) {
-            crate::indirect::card_budget::end_run(&self.list, *gpu);
+            crate::indirect::card_budget::end_run(&self.list, *gpu, open);
         }
         crate::gpucost::end(&self.list);
         #[cfg(feature = "diagnostics")]
@@ -6424,6 +6433,11 @@ impl HostList {
 
     /// The host address of the list's indirect-work budget, zeroed at each
     /// submission of the list from the first use after a reset on.
+    /// A pass that writes the budget words with no wait after it was recorded.
+    pub(crate) fn budget_written_open(&self) {
+        self.deferred().budget_open = true;
+    }
+
     pub(crate) fn budget(&self) -> Option<u64> {
         let (_, data, gpu) = self
             .budget
@@ -8232,6 +8246,7 @@ impl Meter {
         // Of a frame, ms preparing submissions and ms waiting for the GPU.
         let [cpu, gpu] =
             [0, 1].map(|i| SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+        crate::overlay_split::set_prep(cpu);
         // Process CPU share of the whole machine, GPU busy share of the frame,
         // and the process's working set.
         self.cpu_pct = {
@@ -8789,6 +8804,8 @@ impl Host {
             };
         }
         let p = presenter.as_mut()?;
+        // `VICTORY_PRESENT_BESIDE`: the last Present has returned before the chain is touched.
+        crate::present_beside::wait();
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);

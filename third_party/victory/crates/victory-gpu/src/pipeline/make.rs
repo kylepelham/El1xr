@@ -40,6 +40,7 @@ mod rescue;
 mod head_map;
 mod scene_said;
 mod screen_wait;
+mod siblings;
 
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
@@ -67,6 +68,8 @@ pub(crate) struct Pending {
     /// (bootfast) Queued at creation by `VICTORY_PIPELINE_EAGER`
     /// ([`super::eager`]); set under [`QUEUE`]'s lock.
     eager: AtomicBool,
+    /// Queued at creation as a sibling of an early one ([`siblings`]).
+    sibling: AtomicBool,
     /// `VICTORY_PIPELINE_RESCUE` ([`rescue`]): a thread has claimed its
     /// making, that thread's handle while it makes it, and whether it was
     /// made again after that thread ended.
@@ -302,6 +305,7 @@ impl Pending {
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
             eager: AtomicBool::new(false),
+            sibling: AtomicBool::new(false),
             building: AtomicBool::new(false),
             maker: Mutex::new(0),
             rescued: AtomicBool::new(false),
@@ -501,11 +505,16 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if first_use {
         super::library::note_used(&p.key);
         super::eager::first_use(origin(p), p.made.get().is_some());
+        siblings::first_use(p, p.made.get().is_some());
     }
     let head_map = head_map::first(p);
     let scene_first = scene_said::first(p, first_use);
     if p.made.get().is_none() {
         start(p, REQUESTED, 0);
+        // `VICTORY_LIBRARY_BESIDE`: while the library opens, made here.
+        if super::library_beside::on() && super::library::opening() {
+            super::library_beside::needed(true, || p.make());
+        }
         screen_wait::front(p);
         if p.scene_input {
             wait_scene_input(p, crate::frame::current());
@@ -599,7 +608,11 @@ pub(crate) fn early(p: &Arc<Pending>) {
         }
         return;
     }
-    if let Some(rank) = super::library::wanted_early(&p.key) {
+    let listed = super::library::wanted_early(&p.key);
+    if siblings::cap() > 0 && p.computes() {
+        siblings::created(p, listed.is_some());
+    }
+    if let Some(rank) = listed {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, EARLY, rank);
         return;
@@ -960,8 +973,11 @@ impl Queue {
         }
     }
 
-    fn pop(&mut self) -> Option<Arc<Pending>> {
-        let p = self.requested.pop_front().or_else(|| {
+    /// The next to make, and whether a draw asked for it.
+    fn pop(&mut self) -> Option<(Arc<Pending>, bool)> {
+        let asked = self.requested.pop_front();
+        let needed = asked.is_some();
+        let p = asked.or_else(|| {
             // An early entry can have been promoted and claimed already.
             std::iter::from_fn(|| self.early.pop().map(|e| e.p))
                 .find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY)
@@ -971,7 +987,7 @@ impl Queue {
         if p.eager.load(Ordering::Relaxed) {
             self.eager -= 1;
         }
-        Some(p)
+        Some((p, needed))
     }
 }
 
@@ -1011,7 +1027,7 @@ fn start(p: &Arc<Pending>, priority: u8, rank: u32) {
     }
 }
 
-fn next() -> Arc<Pending> {
+fn next() -> (Arc<Pending>, bool) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         if let Some(p) = queue.pop() {
@@ -1054,7 +1070,8 @@ fn workers() -> bool {
                         let _ = SetThreadPriority(GetCurrentThread(), worker_priority());
                     }
                     loop {
-                        next().make();
+                        let (p, needed) = next();
+                        super::library_beside::needed(needed, || p.make());
                         if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
                             drained();
                         } else {
@@ -1119,8 +1136,24 @@ static PEAK: AtomicU64 = AtomicU64::new(0);
 
 /// The workers ran out of work: logged after a batch of 10 or more, and
 /// the cache saved (at most every 20 s).
+/// `VICTORY_PIPELINE_SIBLINGS` ([`siblings`]): with the queue empty, the
+/// siblings of early pipelines queued behind anything asked for later.
+fn queue_siblings() {
+    let cap = siblings::cap();
+    if cap == 0 {
+        return;
+    }
+    for s in siblings::take(cap) {
+        if s.queue_state.load(Ordering::Relaxed) == NOT_QUEUED {
+            start(&s, EARLY, EAGER_RANK);
+            siblings::queued(&s);
+        }
+    }
+}
+
 fn drained() {
     use super::library::{EARLY, LOADED, MADE};
+    queue_siblings();
     if PEAK.swap(0, Ordering::Relaxed) >= 10 {
         tracing::info!(
             made = MADE.load(Ordering::Relaxed),
@@ -1129,6 +1162,7 @@ fn drained() {
             "host pipelines all made"
         );
         super::eager::log();
+        siblings::log();
         super::pso_canon::log();
     }
     save_library_async();
@@ -1502,10 +1536,10 @@ mod tests {
         assert_eq!(queue.push(&promoted, REQUESTED, 0), Some(false));
         assert_eq!(queue.push(&promoted, REQUESTED, 0), None);
 
-        assert!(Arc::ptr_eq(&queue.pop().unwrap(), &requested));
-        assert!(Arc::ptr_eq(&queue.pop().unwrap(), &promoted));
+        assert!(Arc::ptr_eq(&queue.pop().unwrap().0, &requested));
+        assert!(Arc::ptr_eq(&queue.pop().unwrap().0, &promoted));
         assert_eq!(queue.push(&promoted, REQUESTED, 0), None);
-        assert!(Arc::ptr_eq(&queue.pop().unwrap(), &earlier));
+        assert!(Arc::ptr_eq(&queue.pop().unwrap().0, &earlier));
         assert!(queue.pop().is_none());
     }
 
@@ -1519,7 +1553,7 @@ mod tests {
         assert_eq!(queue.push(&first, EARLY, 3), Some(true));
         assert_eq!(queue.push(&requested, REQUESTED, 0), Some(true));
         for expected in [&requested, &first, &second, &late] {
-            assert!(Arc::ptr_eq(&queue.pop().unwrap(), expected));
+            assert!(Arc::ptr_eq(&queue.pop().unwrap().0, expected));
         }
         assert!(queue.pop().is_none());
     }
@@ -1542,12 +1576,12 @@ mod tests {
         assert_eq!(queue.push(&asked, REQUESTED, 0), Some(true));
         assert_eq!(queue.push(&b, REQUESTED, 0), Some(false));
         for expected in [&asked, &b, &listed] {
-            assert!(Arc::ptr_eq(&queue.pop().unwrap(), expected));
+            assert!(Arc::ptr_eq(&queue.pop().unwrap().0, expected));
         }
         assert_eq!(queue.eager, 1);
         assert!(queue.push_eager(&c, 2));
         for expected in [&a, &c] {
-            assert!(Arc::ptr_eq(&queue.pop().unwrap(), expected));
+            assert!(Arc::ptr_eq(&queue.pop().unwrap().0, expected));
         }
         assert!(queue.pop().is_none());
         assert_eq!(queue.eager, 0);

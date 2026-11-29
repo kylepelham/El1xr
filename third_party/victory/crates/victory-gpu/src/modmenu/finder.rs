@@ -418,8 +418,8 @@ pub fn all_get() -> String {
     }
 }
 
-/// Whether Find all's stage `i` has finished.
-fn stage_done(i: usize) -> bool {
+/// Whether Find all's stage `i` has finished (or was never started).
+pub fn stage_done(i: usize) -> bool {
     match i {
         0 => lock(&TP).as_ref().is_none_or(|f| f.done),
         1 => lock(&PAIRS).iter().all(|p| p.done),

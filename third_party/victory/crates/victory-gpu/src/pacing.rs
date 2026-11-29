@@ -218,11 +218,29 @@ struct Window {
 
 static WINDOW_STATE: Mutex<Option<Window>> = Mutex::new(None);
 
-/// Presents the swap chain's current buffer as configured and times it.
+/// Presents the swap chain's current buffer as configured and times it; with
+/// `VICTORY_PRESENT_BESIDE=1` the hold and the Present run on `victory-present`
+/// (`crate::present_beside`) behind the send thread's jobs handed over so far.
 pub(crate) fn present(swap_chain: &IDXGISwapChain3) {
     if crate::camera::on() {
         crate::camera::frame_end(|at, out| crate::host::read_into(at as *const u8, out));
     }
+    let ready = Instant::now();
+    if crate::present_beside::wanted() {
+        let ticket = crate::host::send_thread::ticket();
+        let chain = crate::present_beside::Chain::new(swap_chain);
+        let job: crate::present_beside::Job = Box::new(move || present_paced(chain.get(), ready, Some(ticket)));
+        if let Err(job) = crate::present_beside::hand(job) {
+            job();
+        }
+        return;
+    }
+    present_paced(swap_chain, ready, None);
+}
+
+/// [`present`]'s hold, Present and timing; `ticket`: wait for the send thread's jobs up to it
+/// only, else for all of them.
+fn present_paced(swap_chain: &IDXGISwapChain3, ready: Instant, ticket: Option<u64>) {
     let (sync, cap, smooth) = live();
     let mut guard = WINDOW_STATE.lock().unwrap_or_else(|e| e.into_inner());
     let w = guard.get_or_insert_with(|| Window {
@@ -236,7 +254,6 @@ pub(crate) fn present(swap_chain: &IDXGISwapChain3) {
         held: 0,
     });
     let ready_mode = SMOOTH_READY.get() as u8;
-    let ready = Instant::now();
     // Frame generation's proxy swap chain paces its own presents.
     let paced_by_proxy = crate::framegen::active();
     if let Some(period) = cap.filter(|_| !paced_by_proxy) {
@@ -272,7 +289,10 @@ pub(crate) fn present(swap_chain: &IDXGISwapChain3) {
         DXGI_PRESENT(0)
     };
     // The present goes to the host queue behind the frame's lists (`VICTORY_SEND_THREAD`).
-    crate::host::send_thread::wait_idle();
+    match ticket {
+        Some(ticket) => crate::host::send_thread::wait_ticket(ticket),
+        None => crate::host::send_thread::wait_idle(),
+    }
     let dlssg = crate::dlssg::active();
     if dlssg {
         crate::dlssg::before_present();
@@ -322,6 +342,7 @@ pub(crate) fn present(swap_chain: &IDXGISwapChain3) {
             "present smoothing in the window: presents held to the recent mean (VICTORY_PRESENT_SMOOTH_READY)"
         );
     }
+    crate::present_beside::line(frames);
     (w.held_us, w.held) = (0, 0);
     (w.since, w.drawn) = (Instant::now(), drawn);
     w.intervals.clear();

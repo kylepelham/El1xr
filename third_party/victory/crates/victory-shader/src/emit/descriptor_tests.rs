@@ -21,7 +21,7 @@ fn native(body: &[u32]) -> NativeProgram {
 
 /// [`native`] with a view of `dwords` dwords (8: a texture, 4: a buffer of elements of
 /// `stride` bytes) at dword 0, loaded into s8 on.
-fn native_of(body: &[u32], dwords: u8, stride: u32) -> NativeProgram {
+pub(super) fn native_of(body: &[u32], dwords: u8, stride: u32) -> NativeProgram {
     let load = match dwords {
         8 => 0xF40C_0202, // s_load_dwordx8 s[8:15], s[4:5], null
         _ => 0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], null
@@ -80,7 +80,7 @@ fn native_of(body: &[u32], dwords: u8, stride: u32) -> NativeProgram {
 }
 
 /// `native` translated as the title's programs are, and validated.
-fn translate(native: &NativeProgram) -> HostShader {
+pub(super) fn translate(native: &NativeProgram) -> HostShader {
     let container = dxbc::build(&[]);
     let c = Container::parse(&container).expect("container");
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
@@ -737,7 +737,7 @@ fn run_by_address(
 /// [`run_by_address`] with the user-data dwords `words` gives (0 for the rest, 1 for
 /// `USER_MEMORY_BASE`).
 #[allow(clippy::too_many_arguments)]
-fn run_by_address_with(
+pub(super) fn run_by_address_with(
     host: &Host,
     label: &str,
     shader: &HostShader,
@@ -747,6 +747,19 @@ fn run_by_address_with(
     words: &dyn Fn(RootType, u32) -> Option<u32>,
     n: usize,
 ) -> Vec<u32> {
+    run_by_address_all(host, label, shader, views, ranges, directory, words)[0][..n].to_vec()
+}
+
+/// [`run_by_address_with`], every UAV's words after the dispatch.
+pub(super) fn run_by_address_all(
+    host: &Host,
+    label: &str,
+    shader: &HostShader,
+    views: &[View],
+    ranges: &[u32],
+    directory: &[u32],
+    words: &dyn Fn(RootType, u32) -> Option<u32>,
+) -> Vec<Vec<u32>> {
     use super::shader::{
         MEMORY_FAULTS, SLOT_BUFFER_RANGES, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
         USER_MEMORY_BASE,
@@ -793,7 +806,7 @@ fn run_by_address_with(
             },
         )
         .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
-    words[0][..n].to_vec()
+    words
 }
 
 #[test]

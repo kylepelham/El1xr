@@ -30,6 +30,9 @@ mod next_start_fix;
 pub(crate) mod mirror_known;
 /// (feedcard, #88) `VICTORY_HEAP_SLOT_SAME`: heap-buffers pass slots found as they were.
 pub(crate) mod slot_same;
+#[cfg(test)]
+#[path = "host/slot_steps_bench.rs"]
+mod slot_steps_bench;
 pub(crate) mod live_watch;
 pub(crate) mod queue_marks;
 mod recheck_tail;
@@ -38,6 +41,7 @@ mod shown_already;
 mod slot_wait;
 mod srgb_cast;
 pub(crate) mod stale_packed;
+pub(crate) mod stuck_slots;
 pub(crate) mod swap_watch;
 mod repoint;
 mod sweep_fast;
@@ -47,7 +51,10 @@ pub(crate) mod buffer_ranges;
 pub(crate) mod view_cache;
 pub(crate) mod fast_alloc;
 pub(crate) mod keep_per_list;
+pub(crate) mod miss_diag;
 pub(crate) mod view_memo;
+#[cfg(all(test, windows))]
+mod alias_cast_tests;
 pub(crate) use list_views::on as list_views;
 
 /// [`HostHeap::slot_flags`]: title slot `index` is in the queue of
@@ -1129,6 +1136,8 @@ const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
 #[derive(Default)]
 pub(crate) struct TextureQueue {
     slots: std::collections::BTreeMap<u32, Waiting>,
+    /// `VICTORY_STUCK_SLOT_LOG`: what the queue did with each slot.
+    stuck: stuck_slots::History,
     /// Slots out of the queue (uploaded whole) that are looked at again.
     /// Kept apart: they wait for nothing, and a slot in here is not one
     /// that will be brought up to date anyway.
@@ -1161,6 +1170,7 @@ impl TextureQueue {
         let was = self.slots.remove(&index).is_some();
         if was {
             self.marks.set(index, 0);
+            self.stuck.out(index);
         }
         was
     }
@@ -1177,6 +1187,9 @@ impl TextureQueue {
         let write = self.writes;
         self.rechecks.remove(&index);
         self.live.remove(&index);
+        if stuck_slots::on() {
+            self.stuck.note(index, frame, stuck_slots::Event::Written);
+        }
         self.slots.insert(
             index,
             Waiting {
@@ -1391,6 +1404,15 @@ impl TextureQueue {
         if let Some(w) = self.reschedule(index, write) {
             w.due = frame + (1u64 << w.looks.min(16)).min(most.max(1));
             w.looks = w.looks.saturating_add(1);
+            if stuck_slots::on() {
+                let (looks, due, mapped) = (w.looks, w.due, w.mapped);
+                let event = if mapped > 0 {
+                    stuck_slots::Event::NoMore { mapped, due }
+                } else {
+                    stuck_slots::Event::Away { looks, due }
+                };
+                self.stuck.note(index, frame, event);
+            }
         }
     }
 
@@ -1408,6 +1430,9 @@ impl TextureQueue {
         if let Some(w) = self.same(index, write) {
             w.due = w.due.max(due);
             self.held.insert(index, write);
+            if stuck_slots::on() {
+                self.stuck.note(index, due, stuck_slots::Event::Held { due });
+            }
         }
     }
 
@@ -1430,6 +1455,9 @@ impl TextureQueue {
     fn partly(&mut self, index: u32, write: u64, due: u64, mapped: u64) {
         if let Some(w) = self.reschedule(index, write) {
             (w.due, w.looks, w.mapped) = (due, 0, mapped.max(1));
+            if stuck_slots::on() {
+                self.stuck.note(index, due, stuck_slots::Event::Partly { mapped });
+            }
         }
     }
 
@@ -1442,6 +1470,9 @@ impl TextureQueue {
         let write = self.writes;
         let due = self.slots.get(&index).map_or(due, |w| w.due.min(due));
         self.rechecks.remove(&index);
+        if stuck_slots::on() {
+            self.stuck.note(index, frame, stuck_slots::Event::Changed);
+        }
         self.slots.insert(
             index,
             Waiting {
@@ -1956,6 +1987,8 @@ impl HostHeap {
         // table waits for them, up to `VICTORY_DYNAMIC_WAIT_MS` (30; 0: refused at once, as
         // before), before it is given up.
         let wait = DYNAMIC_WAIT_MS.get();
+        #[cfg(test)]
+        let wait = DYNAMIC_WAIT_TEST.with_borrow(|t| t.as_ref().map_or(wait, |t| t.0));
         let began = std::time::Instant::now();
         let deadline = std::time::Duration::from_millis(wait);
         let mut waited = false;
@@ -2004,6 +2037,12 @@ impl HostHeap {
                     .fetch_min(n, std::sync::atomic::Ordering::Relaxed);
             }
             waited = true;
+            #[cfg(test)]
+            DYNAMIC_WAIT_TEST.with_borrow(|t| {
+                if let Some((_, blocked)) = t {
+                    let _ = blocked.send(());
+                }
+            });
             let remaining = deadline.saturating_sub(elapsed);
             guard = self
                 .released
@@ -2213,6 +2252,19 @@ impl HostHeap {
     /// it was uploaded before (in part, or whole and waiting for another
     /// look): for the card accounting line
     /// (`crate::resource::card_accounting`).
+    pub(crate) fn texture_slots_stuck(&self, frame: u64) -> Vec<stuck_slots::Stuck> {
+        if !stuck_slots::on() {
+            return Vec::new();
+        }
+        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        let TextureQueue { slots, stuck, .. } = &mut *textures;
+        let due = slots
+            .iter()
+            .filter(|(_, w)| w.due <= frame)
+            .map(|(&index, w)| (index, w.write, w.written, w.looks, w.mapped));
+        stuck.stuck(frame, due)
+    }
+
     pub(crate) fn texture_slots_all_due(&self, frame: u64) -> Vec<(u32, bool)> {
         let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         textures
@@ -5470,6 +5522,10 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
         }
         return true;
     }
+    // (`VICTORY_ALIAS_CAST`) A castable target read as R9G9B9E5_SHAREDEXP.
+    if !unordered && crate::texture::alias_cast::casts(texture, own, view) {
+        return true;
+    }
     if family(view) != family(own) {
         once!(view, own, "view format of another family");
         format_cast::note(view, own, unordered, format_cast::Outcome::OtherFamily);
@@ -5515,6 +5571,20 @@ fn whole_typeless(
         Format: DXGI_FORMAT(format_cast::readable(own, unordered) as i32),
         ..d
     })
+}
+
+/// (`VICTORY_ALIAS_CAST`) For a view without a description of title texture
+/// `resource`, whose host copy `texture` is a castable target of another
+/// format: all of it in the title's format (R9G9B9E5_SHAREDEXP).
+fn whole_cast(resource: crate::object::This, texture: &ID3D12Resource) -> Option<D3D12_SHADER_RESOURCE_VIEW_DESC> {
+    if !crate::texture::alias_cast::on() {
+        return None;
+    }
+    let title = crate::resource::view_format(resource)?;
+    // SAFETY: a live resource.
+    let d = unsafe { texture.GetDesc() };
+    crate::texture::alias_cast::casts(texture, d.Format.0 as u32, title)
+        .then(|| format_cast::whole_srv(&d, title))
 }
 
 /// The title's unordered access view of a depth texture, as a view of the
@@ -5703,10 +5773,14 @@ pub(crate) fn make(
                         }
                     }
                 }
-                let mut desc = desc.as_ref().map(srv_desc).or_else(|| {
-                    let d = whole_typeless(resource, texture, false)?;
-                    Some(format_cast::whole_srv(&d, d.Format.0 as u32))
-                });
+                let mut desc = desc
+                    .as_ref()
+                    .map(srv_desc)
+                    .or_else(|| {
+                        let d = whole_typeless(resource, texture, false)?;
+                        Some(format_cast::whole_srv(&d, d.Format.0 as u32))
+                    })
+                    .or_else(|| whole_cast(resource, texture));
                 if let Some(d) = &mut desc {
                     super::typeless_views::fill_inherited_srv(resource, texture, d);
                 }
@@ -5999,6 +6073,14 @@ fn magenta_for(desc: &[u32], at: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
 static DYNAMIC_WAIT_MS: victory_core::settings::Live = victory_core::settings::Live::new("VICTORY_DYNAMIC_WAIT_MS", |v| {
     v.and_then(|v| v.trim().parse().ok()).unwrap_or(30)
 });
+
+#[cfg(test)]
+thread_local! {
+    /// This thread's [`HostHeap::dynamic`] wait in ms in place of `VICTORY_DYNAMIC_WAIT_MS`,
+    /// and a channel told each time it is about to wait.
+    static DYNAMIC_WAIT_TEST: std::cell::RefCell<Option<(u64, std::sync::mpsc::Sender<()>)>> =
+        const { std::cell::RefCell::new(None) };
+}
 
 static TEXTURE_RECHECK_MS: victory_core::settings::Live = victory_core::settings::Live::new("VICTORY_TEXTURE_RECHECK_MS", |v| {
     v.and_then(|v| v.parse::<u64>().ok()).map(|ms| ms.max(1)).unwrap_or(4)
@@ -7881,11 +7963,22 @@ mod dynamic_bits_tests {
         let fill_a = heap.dynamic(heap.dynamic - 17).unwrap();
         let fill_b = heap.dynamic(16).unwrap();
         let waiter_heap = std::sync::Arc::clone(&heap);
-        let handle = std::thread::spawn(move || waiter_heap.dynamic(16));
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        // The waiter's own wait (60 s, not the default 30 ms, which a loaded machine overran
+        // before the release came), and word when it blocks: the release comes only then.
+        let (blocked, waiting) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            super::DYNAMIC_WAIT_TEST.set(Some((60_000, blocked)));
+            waiter_heap.dynamic(16)
+        });
+        waiting.recv().expect("the waiter did not block on the full ring");
+        let released = std::time::Instant::now();
         heap.release(heap.id(), fill_b, 16);
         let got = handle.join().unwrap();
         assert_eq!(got, Some(fill_b));
+        assert!(
+            released.elapsed() < std::time::Duration::from_secs(30),
+            "the release did not wake the waiter: it waited out its time"
+        );
         heap.release(heap.id(), fill_a, heap.dynamic - 17);
         heap.release(heap.id(), fill_b, 16);
     }

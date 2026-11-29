@@ -464,3 +464,35 @@ fn non_fence_items_stay_in_fifo_order_without_disorder_or_wait_starvation() {
     assert_eq!(st[JOBS], 2, "only submissions count as jobs");
     assert_eq!(st[DISORDER], 0);
 }
+
+/// (`VICTORY_PRESENT_BESIDE`) A Present waits for the jobs handed over before its ticket (the
+/// frame's copy) and not for the next frame's jobs handed over after it.
+#[test]
+fn a_ticket_waits_for_the_jobs_before_it_and_not_after() {
+    let s = sender();
+    let q = queue();
+    s.wait_done(0);
+    let mut copy = Fake::new(1, &q);
+    copy.sleep_ms = 20;
+    assert!(s.hand_over(copy).is_ok());
+    let ticket = s.handed();
+    assert_eq!(ticket, 1);
+    for fence in 2..=4 {
+        let mut next = Fake::new(fence, &q);
+        next.sleep_ms = 40;
+        assert!(s.hand_over(next).is_ok());
+    }
+    let present = {
+        let q = q.clone();
+        std::thread::spawn(move || {
+            s.wait_done(ticket);
+            q.lock().unwrap().push("present".to_string());
+        })
+    };
+    present.join().unwrap();
+    s.wait_idle();
+    let seen = q.lock().unwrap().clone();
+    let at = |what: &str| seen.iter().position(|s| s == what).unwrap();
+    assert!(at("present") > at("signal 1"), "{seen:?}");
+    assert!(at("present") < at("signal 4"), "the Present waited for the next frame's jobs: {seen:?}");
+}
