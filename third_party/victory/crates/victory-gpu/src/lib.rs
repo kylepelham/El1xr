@@ -316,6 +316,8 @@ mod material_demand;
 #[cfg(windows)]
 mod char_keep;
 #[cfg(windows)]
+mod full_card_char;
+#[cfg(windows)]
 mod memory;
 #[cfg(windows)]
 pub mod bvh_premap;
