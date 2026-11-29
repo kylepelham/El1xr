@@ -114,6 +114,7 @@ REGLAGES = {
     "VICTORY_SCRUB_KEEP_INT": "1",
     "VICTORY_FIXED_TRIPS_CHAIN": "1",
     "VICTORY_MENU": "1",
+    "VICTORY_MENU_PLAYER": "1",
     "VICTORY_ASYNC_SUBMIT": "1",
 }
 # -Quality, par-dessus la table (lu dans le bloc `if ($Quality)` du lanceur).
