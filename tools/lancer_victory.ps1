@@ -432,6 +432,10 @@ if (-not $NoTunedSettings) {
         VICTORY_PRELUDE_SEND             = '1'         # batch 9: run_other -1.5 ms, 0 prelude waits (needs SEND_THREAD)
         VICTORY_REAP_IDLE                = '1'         # batch 9: idle staging/twins dropped on the reaper
         VICTORY_SYNC_SHADOW              = '1'         # batch 9 restart arm: heap-sync skips unchanged blocks (records 84,961 -> 346 fingerprinted, guard wait 2.6-3.9 -> 1.7 ms)
+        VICTORY_TEXTURE_HASH_BACKOFF     = '16'        # batch 10 KEEP: hash-behind 5.09 -> 0.46 ms/frame, 0 textures found changed
+        VICTORY_STAGING_ZERO_SKIP        = '1'         # batch 10 KEEP: zeroing a taken buffer 0.6-0.76 -> 0 ms/frame
+        VICTORY_ASK_GAP_COST             = '1'         # batch 10 KEEP: ask_once 5.4 -> 5.0 ms, pages walked -3.5%
+        VICTORY_READ_BACK_POOL           = '1'         # batch 10 KEEP: committed creations on title threads 172 -> 0 per window
         VICTORY_MENU                     = '1'         # in-game settings menu: F9 (or View+Menu held 1 s); inert while closed
         VICTORY_MENU_PLAYER              = '1'         # F9 opens the player menu (Display/Performance/Game); the full menu is under Advanced
     }
