@@ -96,6 +96,11 @@
   equivalent to prepending -skipToIIS to the title arguments) without affecting story cutscenes. Set before -Override
   so -Override @{ VICTORY_SKIP_INTRO = '0' } still wins.
 
+.PARAMETER WindowMode
+  Optional. windowed or borderless (VICTORY_WINDOW_MODE): borderless covers the whole monitor the game window is on,
+  with no frame. Without it the choice saved from the in-game menu's Display tab (Window mode) applies, else windowed.
+  Set after the settings file and before -Override, so -Override @{ VICTORY_WINDOW_MODE = 'windowed' } still wins.
+
 .PARAMETER DataDir
   Optional. Isolated data directory for saves and persistent local storage (VICTORY_DATA_DIR). Set before -Override so
   -Override @{ VICTORY_DATA_DIR = '...' } still wins.
@@ -152,6 +157,7 @@ param(
     [switch]$Quality,
     [switch]$Mute,
     [switch]$SkipIntro,
+    [ValidateSet('windowed', 'borderless')][string]$WindowMode,
     [switch]$FrameGen,
     [string]$StreamlineDir,
     [string]$DataDir,
@@ -430,6 +436,9 @@ if ($env:VICTORY_FRAME_GEN -eq 'dlss') {
 }
 if ($SkipIntro) {
     $env:VICTORY_SKIP_INTRO = '1'
+}
+if ($WindowMode) {
+    $env:VICTORY_WINDOW_MODE = $WindowMode
 }
 if ($PSBoundParameters.ContainsKey('DataDir') -and $DataDir) {
     $env:VICTORY_DATA_DIR = $DataDir

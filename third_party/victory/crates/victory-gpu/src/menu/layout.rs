@@ -285,7 +285,7 @@ pub fn layout(
 pub mod player_size {
     pub const PANEL_W: f32 = 1240.0;
     /// Fixed, so switching tabs never resizes the window: the tallest tab fits.
-    pub const PANEL_H: f32 = 820.0;
+    pub const PANEL_H: f32 = 920.0;
     pub const PAD: f32 = 40.0;
     pub const HEADER_H: f32 = 92.0;
     pub const TABS_H: f32 = 64.0;
