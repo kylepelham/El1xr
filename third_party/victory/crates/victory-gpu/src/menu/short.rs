@@ -300,6 +300,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_REFRESH_GAPS", "One watch asking over the gaps between pending shader writes."),
     ("VICTORY_REFRESH_RUNS", "Refreshes only the ranges lists asked for, joined within this many KiB."),
     ("VICTORY_REFRESH_STAMP", "Skips refreshing a range already refreshed whole in the submission."),
+    ("VICTORY_REFUSAL_RELIEF", "On an out-of-memory refusal, the pools give their empty blocks back at once."),
     ("VICTORY_REMAP_GPU_SPLIT", "Logs where the GPU-side time of game memory remaps goes."),
     ("VICTORY_REMAP_LOCK_RUNS", "Takes the remap lock per run of pages, not for a whole title call."),
     ("VICTORY_REMAP_TELL_JOINED", "Tells the GPU side once per run of remapped views, not per view."),
