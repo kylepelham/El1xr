@@ -86,6 +86,7 @@
 mod bitcode;
 mod container;
 mod denorm;
+mod key_normal;
 pub mod glass_record;
 pub(crate) mod glass_splice;
 pub(crate) mod shadow_splice;
@@ -200,6 +201,7 @@ pub use shader::{
     USER_GLASS_NATIVE, USER_SHADOW_BASE_FIRST, USER_SHADOW_BASE_SECOND, USER_THREAD_LIMIT, USER_VIEW_BIAS, constants_raw, set_title_view_limit, set_view_heap_limit,
     title_view_limit, view_heap_limit, REMAP_BASE, REMAP_LEN, SLOT_REMAP, set_title_remap_len,
     title_remap_len, FULL_REMAP, set_title_remap_full, title_remap_full, FAULT_DWORDS, FAULT_FLAG,
+    SLOT_MIRROR, MIRROR_SLOTS, MIRROR_FLAG, set_table_mirror, table_mirror,
     set_title_fault_slot, title_fault_slot, SLOT_VIEW_ADDRESSES, VIEW_ADDRESSES_COUNT,
     SLOT_BUFFER_RANGES, BUFFER_RANGES_COUNT, BUFFER_RANGE_DIRECT, USER_TABLE_SLOT, TABLE_SLOT_KEPT, NO_TABLE_SLOT,
     LOOP_CAP_PROGRAMS, SLOT_LOOP_CAP, USER_LOOP_CAP_ID, USER_PIXEL_MASK, quad_pixels, quad_place,
@@ -328,14 +330,7 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.extend_from_slice(env!("VICTORY_SHADER_SOURCE_HASH").as_bytes());
     out.push(u8::from(cfg!(feature = "diagnostics")));
     out.push(u8::from(cfg!(debug_assertions)));
-    for name in env!("VICTORY_SHADER_SWITCHES").split(',').filter(|n| !n.is_empty()) {
-        out.extend_from_slice(name.as_bytes());
-        out.push(b'=');
-        if let Some(value) = std::env::var_os(name) {
-            out.extend_from_slice(value.as_encoded_bytes());
-        }
-        out.push(0);
-    }
+    key_normal::switches(&mut out, |name| std::env::var_os(name), key_normal::on());
     out.extend_from_slice(&lower::host_max_wave().to_le_bytes());
     out.extend_from_slice(&shader::view_heap_limit().to_le_bytes());
     // (heapcap) only when set: translations made without it keep their key
@@ -349,6 +344,9 @@ pub fn translation_fingerprint() -> Vec<u8> {
             out.extend_from_slice(b"title_fault_slot");
             out.extend_from_slice(&shader::title_fault_slot().to_le_bytes());
         }
+    }
+    if shader::table_mirror() {
+        out.extend_from_slice(b"table_mirror");
     }
     if shader::title_remap_len() != 0 {
         out.extend_from_slice(b"title_remap_len");
