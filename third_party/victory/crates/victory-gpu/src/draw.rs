@@ -3050,7 +3050,10 @@ impl State {
         ranges.set_net_in_place(crate::heap_pass_split::net_in_place());
         // `VICTORY_HEAP_NET_SPREAD`: that look spread over the passes after it.
         ranges.set_net_spread(crate::heap_pass::net_spread());
-        let changed = host.buffer_changes();
+        // `VICTORY_HEAP_PASS_TABLED`: the slots of tables a draw bound lately left to their draws.
+        use crate::descriptor::host::pass_tabled;
+        let (tabled_on, tabled) = (pass_tabled::on(), host.table_lately_now());
+        let changed = pass_tabled::changed(tabled_on, host.buffer_changes(), &tabled, |s| ranges.forget(s));
         let record = |index: u32| heap.handle(index).map(crate::descriptor::record_at);
         // Always take dirty pages (including on pass 0) so `buffer_written`
         // records its baseline stamps before pass 0 reads every slot.
@@ -3088,7 +3091,7 @@ impl State {
         });
         let slots = ranges.plan_in_ranges(
             changed,
-            || host.buffer_slots(),
+            || pass_tabled::all(tabled_on, host.buffer_slots(), &tabled),
             record,
             crate::descriptor::record_entry,
             dirty_slots.as_deref(),
@@ -3300,6 +3303,7 @@ impl State {
         drop(kept);
         times.spans = spanning.elapsed().as_micros() as u64;
         crate::heap_pass_split::line(slots.len(), all, net, threads, counts, copies, times);
+        pass_tabled::line();
         let textures_began = std::time::Instant::now();
         {
             let _hitch = crate::hitch::span(crate::hitch::Phase::HeapTextures);

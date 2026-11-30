@@ -29,6 +29,8 @@ mod list_views;
 mod next_start_fix;
 mod null_neutral;
 pub(crate) mod mirror_known;
+/// (heappass, #481) `VICTORY_HEAP_PASS_TABLED`: the heap-buffers pass leaves slots of tables out.
+pub(crate) mod pass_tabled;
 /// (feedcard, #88) `VICTORY_HEAP_SLOT_SAME`: heap-buffers pass slots found as they were.
 pub(crate) mod slot_same;
 #[cfg(test)]
