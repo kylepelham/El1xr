@@ -112,6 +112,7 @@ pub(super) const EXPERT: &[(&str, Apply)] = &[
     ("VICTORY_DLSS_HDR", Apply::Restart),
     ("VICTORY_DLSS_JITTER_SIGN", Apply::Restart),
     ("VICTORY_DLSS_MV_SIGN", Apply::Restart),
+    ("VICTORY_DLSS_SAFE_RELEASE", Apply::Restart),
     ("VICTORY_DLSS_SDK", Apply::Restart),
     ("VICTORY_DRAW_CENSUS", Apply::Restart),
     ("VICTORY_DRAW_DUMP", Apply::Live),
