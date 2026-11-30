@@ -34,6 +34,7 @@ pub mod live_render;
 pub mod no_watchdog;
 pub mod watchdog_s;
 pub mod prepare;
+pub mod doors;
 #[cfg(windows)]
 pub mod quickresume_hold;
 #[cfg(windows)]
