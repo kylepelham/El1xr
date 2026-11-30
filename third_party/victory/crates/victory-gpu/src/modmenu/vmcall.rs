@@ -61,6 +61,72 @@ pub const PED_WRAPPER_CODE: [u8; 35] = [
     0xb5, 0x8d, 0xe6,
 ];
 
+/// `%ffffff01`: the vehicle create, through a wrapper made from the ped wrapper with two
+/// operands changed: its task type (`Task<Vehicle>`, `0xafa` in module `native`) and the native
+/// it calls (`_CREATE_VEHICLE_FROM_SETUP_ASYNC`, handler `+0x4a80260`, 14 cells). The VM runs
+/// code at a 32-bit offset after the program's code, so the copy goes in the zero tail of the
+/// writable view that holds the module ([`wrapper_spot`]).
+pub const VEHICLE: u32 = 0xffff_ff01;
+pub const VEHICLE_TASK_TYPE: u32 = 0xafa;
+pub const VEHICLE_NATIVE: u32 = 0x4a8_0260;
+/// The wrapper's two operands (byte offsets of their instructions) and what they hold in the
+/// ped wrapper: its task type and `_0x84FAC91ED5FE7B56` (`+0x4bc8cf0`).
+pub const TYPE_OPERAND: usize = 19;
+pub const NATIVE_OPERAND: usize = 25;
+pub const PED_TASK_TYPE: u32 = 0x517;
+pub const PED_NATIVE: u32 = 0x4bc_8cf0;
+/// The operand key of the first block and the per-byte multiplier (`+0x6178ee0`, `+0x615957c`).
+pub const KEY_A: [u8; 8] = [0x85, 0x94, 0xa7, 0xb6, 0xc1, 0xd0, 0xe3, 0xf2];
+pub const MUL: u8 = 0x6d;
+/// The zero bytes the tail must have after the program's last byte, and where in it the copy
+/// goes (from the view's end).
+pub const TAIL_ZEROS: usize = 0x1000;
+pub const WRAPPER_AT_END: usize = 0x80;
+
+pub fn decode_operand(code: &[u8], at: usize) -> u32 {
+    (0..4).fold(0, |v, i| v | u32::from((code[at + 2 + i] ^ KEY_A[i]).wrapping_mul(MUL)) << (8 * i))
+}
+
+fn inverse(m: u8) -> u8 {
+    (1..=255u8).step_by(2).find(|&x| x.wrapping_mul(m) == 1).unwrap_or(1)
+}
+
+pub fn encode_operand(code: &mut [u8], at: usize, value: u32) {
+    let inv = inverse(MUL);
+    for i in 0..4 {
+        code[at + 2 + i] = ((value >> (8 * i)) as u8).wrapping_mul(inv) ^ KEY_A[i];
+    }
+}
+
+/// The vehicle wrapper from the ped wrapper's bytes, when they are as pinned.
+pub fn vehicle_wrapper(ped: &[u8]) -> Option<[u8; 35]> {
+    let mut w: [u8; 35] = ped.try_into().ok()?;
+    if w != PED_WRAPPER_CODE
+        || decode_operand(&w, TYPE_OPERAND) != PED_TASK_TYPE
+        || decode_operand(&w, NATIVE_OPERAND) != PED_NATIVE
+    {
+        return None;
+    }
+    encode_operand(&mut w, TYPE_OPERAND, VEHICLE_TASK_TYPE);
+    encode_operand(&mut w, NATIVE_OPERAND, VEHICLE_NATIVE);
+    Some(w)
+}
+
+/// Where the vehicle wrapper goes: the last bytes of the view `(start, len)` holding `code`,
+/// when the view is writable, ends at least [`TAIL_ZEROS`] zero bytes after `last_used`, and is
+/// after `code` within a 32-bit offset. `tail`: the view's last [`TAIL_ZEROS`] bytes.
+pub fn wrapper_spot(code: usize, last_used: usize, view: (usize, usize), writable: bool, tail: &[u8]) -> Option<usize> {
+    let end = view.0.checked_add(view.1)?;
+    let at = end.checked_sub(WRAPPER_AT_END)?;
+    (writable
+        && at > code
+        && end.checked_sub(TAIL_ZEROS)? >= last_used
+        && tail.len() == TAIL_ZEROS
+        && tail.iter().all(|&b| b == 0)
+        && at - code <= u32::MAX as usize)
+        .then_some(at)
+}
+
 pub const THREAD_OWNER: usize = 0x08;
 pub const THREAD_STATE: usize = 0x10;
 pub const THREAD_ROOT: usize = 0x20;
@@ -473,6 +539,18 @@ unsafe fn run(base: usize, thread: usize, p: &mut Pending) -> Step {
                 return Step::Wait;
             };
             let code = le(read, module + PROGRAM_CODE, 8).unwrap_or(0) as usize;
+            let offset = &if *offset == VEHICLE {
+                // SAFETY: the caller's contract.
+                match unsafe { place_vehicle_wrapper(read, module, code) } {
+                    Ok(o) => o,
+                    Err(e) => {
+                        say(format!("vm call: vehicle wrapper not placed: {e}"));
+                        return Step::Done;
+                    }
+                }
+            } else {
+                *offset
+            };
             if *offset == PED_WRAPPER
                 && read(code + *offset as usize, PED_WRAPPER_CODE.len()).as_deref()
                     != Some(&PED_WRAPPER_CODE[..])
@@ -569,6 +647,60 @@ unsafe fn run(base: usize, thread: usize, p: &mut Pending) -> Step {
             Step::Done
         }
     }
+}
+
+static VEHICLE_AT: AtomicUsize = AtomicUsize::new(0);
+
+/// Puts the vehicle wrapper after `module`'s code (once) and returns its offset from `code`.
+///
+/// # Safety
+/// `module` is a linked program and `code` its code.
+#[cfg(windows)]
+unsafe fn place_vehicle_wrapper(read: Read, module: usize, code: usize) -> Result<u32, String> {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualQuery,
+    };
+    let ped = read(code + PED_WRAPPER as usize, PED_WRAPPER_CODE.len()).ok_or("ped wrapper unreadable")?;
+    let w = vehicle_wrapper(&ped).ok_or("the ped wrapper is not as pinned")?;
+    let done = VEHICLE_AT.load(Relaxed);
+    if done != 0 && read(done, w.len()).as_deref() == Some(&w[..]) {
+        return u32::try_from(done - code).map_err(|_| "out of reach".into());
+    }
+    let n = le(read, module + IMPORT_COUNT, 4).unwrap_or(0) as usize;
+    let imports = le(read, module + IMPORTS, 8).unwrap_or(0) as usize;
+    let last_used = [code, imports + n * IMPORT, le(read, module + 0xf0, 8).unwrap_or(0) as usize]
+        .into_iter()
+        .max()
+        .unwrap_or(code);
+    // SAFETY: VirtualQuery only fills `info`.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    let got = unsafe { VirtualQuery(last_used as *const _, &mut info, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) };
+    if got == 0 || info.State != MEM_COMMIT {
+        return Err(format!("no committed view at {last_used:#x}"));
+    }
+    let view = (info.BaseAddress as usize, info.RegionSize);
+    let writable = info.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE) != 0;
+    let end = view.0 + view.1;
+    let tail = read(end - TAIL_ZEROS, TAIL_ZEROS).unwrap_or_default();
+    let at = wrapper_spot(code, last_used, view, writable, &tail).ok_or_else(|| {
+        format!(
+            "no room: view {:#x}+{:#x} protect {:#x}, code {code:#x}, last used {last_used:#x}, tail zero {}",
+            view.0,
+            view.1,
+            info.Protect,
+            tail.iter().all(|&b| b == 0)
+        )
+    })?;
+    // SAFETY: the zero tail of a committed writable view, checked above.
+    unsafe { std::ptr::copy_nonoverlapping(w.as_ptr(), at as *mut u8, w.len()) };
+    VEHICLE_AT.store(at, Relaxed);
+    say(format!("vm call: vehicle wrapper placed at {at:#x} (code {code:#x} + {:#x})", at - code));
+    u32::try_from(at - code).map_err(|_| "out of reach".into())
+}
+
+#[cfg(not(windows))]
+unsafe fn place_vehicle_wrapper(_: Read, _: usize, _: usize) -> Result<u32, String> {
+    Err("needs Windows".into())
 }
 
 /// The watched task's progress (game-input hook): a line when it changed, and the entity once
@@ -718,6 +850,34 @@ mod tests {
         let rel = i32::from_le_bytes(j[1..5].try_into().unwrap());
         assert_eq!((target + 5) as i64 + i64::from(rel), hook as i64);
         assert!(thunks(at, at + (1 << 33), after).is_none(), "out of reach");
+    }
+
+    #[test]
+    fn the_vehicle_wrapper_changes_only_the_two_operands() {
+        assert_eq!(decode_operand(&PED_WRAPPER_CODE, TYPE_OPERAND), PED_TASK_TYPE);
+        assert_eq!(decode_operand(&PED_WRAPPER_CODE, NATIVE_OPERAND), PED_NATIVE);
+        let v = vehicle_wrapper(&PED_WRAPPER_CODE).unwrap();
+        assert_eq!(decode_operand(&v, TYPE_OPERAND), VEHICLE_TASK_TYPE);
+        assert_eq!(decode_operand(&v, NATIVE_OPERAND), VEHICLE_NATIVE);
+        let changed: Vec<usize> = (0..35).filter(|&i| v[i] != PED_WRAPPER_CODE[i]).collect();
+        assert!(changed.iter().all(|&i| (21..25).contains(&i) || (27..31).contains(&i)), "{changed:?}");
+        let mut other = PED_WRAPPER_CODE;
+        other[0] ^= 1;
+        assert_eq!(vehicle_wrapper(&other), None);
+    }
+
+    #[test]
+    fn the_wrapper_goes_only_in_a_zero_tail_within_reach() {
+        let zeros = vec![0u8; TAIL_ZEROS];
+        let view = (0x10_0000, 0x10_0000);
+        let end = view.0 + view.1;
+        assert_eq!(wrapper_spot(0x10_1000, 0x18_0000, view, true, &zeros), Some(end - WRAPPER_AT_END));
+        assert_eq!(wrapper_spot(0x10_1000, 0x18_0000, view, false, &zeros), None, "read-only");
+        assert_eq!(wrapper_spot(0x10_1000, end - 0x800, view, true, &zeros), None, "too close to the program");
+        let mut dirty = zeros.clone();
+        dirty[5] = 1;
+        assert_eq!(wrapper_spot(0x10_1000, 0x18_0000, view, true, &dirty), None, "not zero");
+        assert_eq!(wrapper_spot(0x30_0000, 0x18_0000, view, true, &zeros), None, "code after the view");
     }
 
     extern "C" fn add6(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
