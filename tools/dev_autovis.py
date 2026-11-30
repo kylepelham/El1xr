@@ -245,7 +245,7 @@ def update(plan: dev_train.Plan, done: dict[int, dict[str, object]], train_dir: 
             other = min(base, key=lambda b: (abs(b - s), b)) if base else None
         sig = {"schema": SCHEMA, "snaps": _signature(folder[s], *([folder[other]] if other else []))}
         cache = out_dir / f"{rid[s]}.json"
-        result = json.loads(cache.read_text(encoding="utf-8")) if cache.exists() else None
+        result = dev_train.read_json_or_none(cache)
         if not result or result.get("sig") != sig:
             is_noise = done[s]["set"] == plan.baseline
             result = compare_runs(
@@ -253,7 +253,7 @@ def update(plan: dev_train.Plan, done: dict[int, dict[str, object]], train_dir: 
                 sheets=not is_noise,
             )
             result["sig"] = sig
-            cache.write_text(json.dumps(result, indent=2), encoding="utf-8")
+            dev_train.write_atomic(cache, json.dumps(result, indent=2))
         (noise if done[s]["set"] == plan.baseline else pairs).extend(result["pairs"])
         black.extend(result["black"])
     summary = {
@@ -261,7 +261,7 @@ def update(plan: dev_train.Plan, done: dict[int, dict[str, object]], train_dir: 
                        "flagged_share": FLAGGED_SHARE, "black_region_share": BLACK_REGION_SHARE},
         "pairs": pairs, "flagged": sum(1 for p in pairs if p["flagged"]), "noise": noise, "black": black,
     }
-    (out_dir / "visual.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    dev_train.write_atomic(out_dir / "visual.json", json.dumps(summary, indent=2))
     return summary
 
 

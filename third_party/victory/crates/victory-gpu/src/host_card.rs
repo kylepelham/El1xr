@@ -313,6 +313,7 @@ impl Host {
         runs: &[&HostList],
         flown: bool,
         defer: bool,
+        once: Option<&[super::Declared]>,
     ) -> (
         Option<CardPlan>,
         Option<std::sync::MutexGuard<'static, u64>>,
@@ -331,7 +332,10 @@ impl Host {
             std::collections::HashMap::new();
         // Each copy's ranges sorted and joined here, once (`decl_join`).
         let mut joined_decl = crate::card_prof::decl_join();
-        if joined_decl {
+        if let Some(all) = once.filter(|_| !joined_decl) {
+            // (`VICTORY_DECLARED_ONCE`) Collected once by the submission.
+            declared = super::declared_once::carded(all);
+        } else if joined_decl {
             let mut join = crate::card_prof::DeclJoin::new();
             let mut gathered = 0u64;
             for list in runs {
@@ -971,6 +975,7 @@ impl Host {
                     }
                     crate::shadow::CARD_STATS[2]
                         .fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
+                    crate::card_compare_top::note(&r.shadow, r.span.pieces);
                 }
             }
         }
@@ -1112,7 +1117,7 @@ impl Host {
                     // far are ahead of this fetch, every later one behind it.
                     let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
                     // Sends handed to the thread that sends (`VICTORY_SEND_THREAD`) are counted in `order`.
-                    super::send_thread::wait_idle();
+                    super::send_thread::wait_fetch();
                     self.queue.ExecuteCommandLists(&lists);
                     let after = *order;
                     drop(order);
@@ -1367,6 +1372,7 @@ impl Host {
         for plan in plans {
             for r in &plan.ranges {
                 crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
+                crate::card_compare_top::note(&r.shadow, r.span.pieces);
             }
         }
         COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);

@@ -4,6 +4,9 @@
 
 use super::*;
 
+#[path = "host_signal_early.rs"]
+pub(super) mod signal_early;
+
 pub(super) fn stale_under_flights(runs: &[&HostList]) -> bool {
     use crate::card_prof::P;
     use std::sync::Arc;
@@ -568,7 +571,8 @@ fn relay_worker() {
                     drop(line);
                     fail(format_args!("relay fence reported device removal"));
                 }
-                let n = landable(&fences, completed);
+                // (`VICTORY_SIGNAL_EARLY`) Up to the signals behind the first flights.
+                let n = signal_early::landing(&fences, landable(&fences, completed));
                 if n == 0 {
                     // The first thing is a flight the card has not run.
                     break Err(fences[0].unwrap_or(0));
@@ -727,6 +731,8 @@ pub(crate) fn relay_hand_back_for_test(
 /// For the frame-rate line, with [`late`]: what the line of flights did
 /// per frame since the last one.
 pub(super) fn late_line(frames: f64) {
+    crate::cores::helpers_tick();
+    crate::card_compare_top::line(frames);
     crate::watch::port_guard_line(frames);
     crate::heap_rounds::line(frames);
     crate::round_share::line(frames);

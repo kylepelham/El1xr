@@ -71,7 +71,7 @@ impl Batch {
     /// [`Batch::title_written`], or with the switch only the host copies the
     /// copy overlaps flushed.
     pub(super) fn title_copy(&mut self, dst: usize, src: usize, len: usize) {
-        if !ON.get_bool() {
+        if !ON.get_bool() && !super::scoped_writes::on() {
             self.title_written();
             return;
         }
@@ -92,7 +92,8 @@ impl Batch {
             self.flush();
         }
         crate::shadow::refresh_stamp::expire();
-        self.textures.clear();
+        // (`VICTORY_SCOPED_WRITES`) Only the textures the copy may change; all of them without.
+        self.forget_written(dst, len);
         self.ops
             .put_back(kept, |shadow| std::sync::Arc::as_ptr(shadow) as usize);
     }

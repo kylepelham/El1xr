@@ -36,6 +36,50 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// (El1xr) `VICTORY_BVH_OUTPUT_WINDOWS=1` (off by default): with
+/// `VICTORY_CARD_WINDOW_UPLOAD=1` a window with a card side keeps no CPU
+/// side (transient), so what shaders write in it never reaches title memory
+/// ("shaders write a transient window"; #396 r9: 1,199 of them with ray
+/// tracing on). With this switch and `VICTORY_BVH_DECLARE_OUTPUTS=1`, a
+/// window the structure builder writes (`crate::bvh_declare`: a build's
+/// destination or scratch, or a writing dispatch's root output) is made as
+/// without window upload: a CPU side and a card side, its writes compared
+/// on the card and landed in title memory. A window made before the builder
+/// named its cells stays transient (still counted in the window upload
+/// line's "shader writes to one").
+pub(super) fn keeps_cpu_side(start: u64, size: u64) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_BVH_OUTPUT_WINDOWS").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!(
+                declare_outputs = crate::bvh_declare::on(),
+                "the structure builder's written windows keep a CPU side: their writes land in title memory (VICTORY_BVH_OUTPUT_WINDOWS=1)"
+            );
+        }
+        on
+    });
+    let kept = output_window(on, crate::bvh_declare::on(), crate::bvh_declare::cells(), start, size);
+    if kept {
+        let n = OUTPUT_WINDOWS[0].fetch_add(1, Ordering::Relaxed) + 1;
+        let bytes = OUTPUT_WINDOWS[1].fetch_add(size, Ordering::Relaxed) + size;
+        if n <= 4 || n.is_multiple_of(256) {
+            tracing::info!(
+                "the structure builder's written windows: {n} made with a CPU side ({} MB) (VICTORY_BVH_OUTPUT_WINDOWS=1)",
+                bytes >> 20
+            );
+        }
+    }
+    kept
+}
+
+/// Windows [`keeps_cpu_side`] kept a CPU side for, and their bytes.
+static OUTPUT_WINDOWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn output_window(on: bool, declared: bool, cells: &crate::bvh_declare::Cells, start: u64, size: u64) -> bool {
+    on && declared && cells.span_written(start, size)
+}
+
 const MIB: u64 = 1 << 20;
 
 /// The commit the PC keeps free by default, in MiB
@@ -171,6 +215,26 @@ pub(super) fn admits(start: u64, size: u64, base: u64, held: u64, card: Option<[
         );
     }
     false
+}
+
+#[cfg(test)]
+mod output_window_tests {
+    use super::output_window;
+    use crate::bvh_declare::{Cells, HOOK_READ, HOOK_WRITTEN};
+
+    #[test]
+    fn only_written_cells_keep_a_cpu_side_and_only_with_both_switches() {
+        let cells = Cells::new();
+        let cell = 4u64 << 20;
+        cells.hook(&[], &[3 * cell]);
+        assert!(!output_window(true, true, &cells, 3 * cell, cell), "an input");
+        cells.mark(7 * cell, HOOK_WRITTEN);
+        assert!(output_window(true, true, &cells, 7 * cell + (1 << 20), 1 << 20));
+        assert!(output_window(true, true, &cells, 6 * cell, 2 * cell), "a window over the written cell");
+        assert!(!output_window(false, true, &cells, 7 * cell, cell));
+        assert!(!output_window(true, false, &cells, 7 * cell, cell));
+        assert_eq!(cells.get(3 * cell), HOOK_READ);
+    }
 }
 
 #[cfg(test)]
