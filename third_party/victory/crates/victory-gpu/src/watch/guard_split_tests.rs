@@ -52,6 +52,8 @@ impl Drop for Reset {
         super::super::fault_unlocked::FORCED.set(None);
         super::super::fault_trust::FORCED.set(None);
         super::super::fault_first::FORCED.set(None);
+        super::super::claim_release::FORCED.set(None);
+        super::super::keep_heaps::FORCED.set(None);
         super::super::ds_mark::FORCED.set(None);
         super::super::guard4k::RUNS_FORCED.set(None);
         NOTE_ONCE_FORCED.set(None);
@@ -457,6 +459,10 @@ fn racing_refreshes_lose_nothing_all(
 /// `VICTORY_FAULT_BIT_FIRST` in [`racing_refreshes_lose_nothing_trust`]'s threads (its test sets
 /// it; the others leave it off, or race it on harmlessly: the walks must lose nothing either way).
 static HARNESS_FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `VICTORY_GUARD_4K_KEEP_HEAPS` there, likewise.
+static HARNESS_KEEP_HEAPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// `VICTORY_GUARD_CLAIM_RELEASE` there, likewise.
+static HARNESS_RELEASE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn racing_refreshes_lose_nothing_trust(
     publish_try: bool,
@@ -485,6 +491,8 @@ fn racing_refreshes_lose_nothing_trust(
         super::super::fault_unlocked::FORCED.set(Some(unlocked));
         super::super::fault_trust::FORCED.set(Some(trust));
         super::super::fault_first::FORCED.set(Some(HARNESS_FIRST.load(std::sync::atomic::Ordering::Relaxed)));
+        super::super::claim_release::FORCED.set(Some(HARNESS_RELEASE.load(std::sync::atomic::Ordering::Relaxed)));
+        super::super::keep_heaps::FORCED.set(Some(HARNESS_KEEP_HEAPS.load(std::sync::atomic::Ordering::Relaxed)));
     };
     setup();
     let view = View::new(BLOCKS);

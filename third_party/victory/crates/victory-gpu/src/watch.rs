@@ -61,6 +61,10 @@ mod fault_predict;
 mod guard4k;
 /// (watchcut, #448) `VICTORY_FAULT_BIT_FIRST=1`: a fault on a page noted open is let go before the claim.
 mod fault_first;
+/// (watchcut, #448) `VICTORY_GUARD_CLAIM_RELEASE=1`: a guard walk lets go of claims as it is done with them.
+mod claim_release;
+/// (watchcut, #448) `VICTORY_GUARD_4K_KEEP_HEAPS=N`: `GUARD_4K_KEEP` for shader-visible heaps only.
+pub(crate) mod keep_heaps;
 
 /// (feedcard, #88) `VICTORY_GUARD_4K_JOIN`, for the flush profile's line.
 pub(crate) fn guard_4k_join() -> bool {
@@ -792,6 +796,13 @@ impl Claims {
 
     fn holds(&self, block: usize) -> bool {
         self.0.contains(&block)
+    }
+
+    /// Lets go of the last claim taken (`claim_release`).
+    fn release_last(&mut self) {
+        if let Some(block) = self.0.pop() {
+            BUSY.clear(block);
+        }
     }
 }
 
@@ -4251,12 +4262,15 @@ fn protect_claimed(
     let mut claims = Claims::none();
     let mut start = None;
     // (#88) `VICTORY_GUARD_CLAIM_NARROW`: each finished part let go of at once.
-    let narrow = claim_narrow::on();
+    let release = claim_release::on();
+    let narrow = claim_narrow::on() || release;
     for block in from..to {
         if claims.try_one(block) {
             if g.clean.contains(block) || g.absent.contains(block) {
                 if let Some(s) = start.take() {
                     protect_run_claimed(g, held_mask, s, block, coalesce, alias_batch, epochs, &mut claims);
+                } else if release {
+                    claims.release_last();
                 }
                 if narrow {
                     claims = Claims::none();

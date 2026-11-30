@@ -52,10 +52,11 @@ pub(super) fn line(frames: f64) {
     tracing::info!(
         "4 KiB guards per frame (VICTORY_GUARD_4K=1): {opened:.0} pages opened alone; checks noted {alone:.0} blocks \
          at their 4 KiB pages alone and {whole:.0} written whole too; {failed:.1} pages not made read-only again; \
-         {kept:.0} pages left open and noted written, {probed:.0} of them closed to see (VICTORY_GUARD_4K_KEEP={}); \
+         {kept:.0} pages left open and noted written, {probed:.0} of them closed to see (VICTORY_GUARD_4K_KEEP={}, _HEAPS={}); \
          {joined:.0} closes joined over neighbouring blocks for {joined_blocks:.0} blocks, {split:.1} runs closed block by \
          block after a joined call failed (VICTORY_GUARD_4K_RUNS={})",
         keep_for(),
+        super::keep_heaps::keep(),
         u8::from(runs())
     );
 }
@@ -193,7 +194,10 @@ pub(super) fn close(block: usize, now: &mut dyn FnMut() -> u64) -> Closed {
         return Closed::None;
     };
     let cell = &part.0[block % super::PART];
-    let most = keep_for();
+    let most = match keep_for() {
+        0 => super::keep_heaps::most(block),
+        most => most,
+    };
     if most > 0 {
         return close_keeping(cell, block, most, now);
     }
@@ -393,6 +397,15 @@ thread_local! {
 /// as [`close`] does. Where the call cannot be made (the run crosses two of the runtime's views)
 /// each block is closed alone, as before. Not with `VICTORY_GUARD_4K_KEEP`. Not in the cache key.
 static RUNS: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_GUARD_4K_RUNS");
+
+/// `VICTORY_GUARD_4K_RUNS` asked for, whatever `VICTORY_GUARD_4K_KEEP` says.
+pub(super) fn runs_on() -> bool {
+    #[cfg(test)]
+    if let Some(forced) = RUNS_FORCED.get() {
+        return forced;
+    }
+    RUNS.get_bool()
+}
 
 pub(super) fn runs() -> bool {
     #[cfg(test)]
