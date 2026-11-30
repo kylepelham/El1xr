@@ -41,11 +41,14 @@ Plan (TOML or JSON; every key optional but `sets`):
                                         # default: on for loud arms, off for quiet ones
     min_seconds = 90                    # early stop never before this (from launch), never after `seconds`
     steady_seconds = 60                 # steady windows needed after the world settled
+    until = "steady+30"                 # also end a run once these events happened (tools/dev_until.py: world,
+                                        # trainer, steady; whichever of it and early_stop comes first); a set may
+                                        # say its own, `until = ""` for none; `dev.py train --until` overrides both
     profile = "release"                 # the cargo profile whose victory.exe runs (dev_warm.RELEASE_PROFILES;
                                         # release-lto: build it first with `dev.py build --profile release-lto`)
 
 A set (or `[common]`) may say `trainer = "<script>"`: the trainer script its runs carry (VICTORY_TRAINER_SCRIPT,
-see tools/dev_trainer.py). A set may say `quiet = true|false`, `early_stop = true|false`, `profile = "..."`, `seconds = N` and
+see tools/dev_trainer.py). A set may say `quiet = true|false`, `early_stop = true|false`, `until = "..."`, `profile = "..."`, `seconds = N` and
 `snap_every = S` (its runs only; not inherited through `from`): two exes A/B'd in one plan, or one box of launches
 of different lengths and snap rates in one plan. `[live.<name>]` tables are
 live arms (one launch, Live settings switched A/B/A/B; see tools/dev_live.py) and `[multilive.<name>]` tables
@@ -61,8 +64,10 @@ next to the snap of run B (right) nearest in time.
 from __future__ import annotations
 
 import json
+import os
 import re
 import statistics
+import sys
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -71,6 +76,7 @@ import dev_greps
 import dev_live
 import dev_multilive
 import dev_trainer
+import dev_until
 import dev_warm
 
 OVERRIDE_KEY_RE = re.compile(r"^VICTORY_[A-Z0-9_]+$")
@@ -83,9 +89,9 @@ DEFAULT_SNAP_EVERY = 15.0
 PLAN_KEYS = {
     "seconds", "quiet", "snap_every", "save", "fast_boot", "unmute", "order", "baseline", "common", "sets", "greps",
     "live", "multilive", "prewarm", "prewarm_ahead", "ahead_jobs", "early_stop", "min_seconds", "steady_seconds",
-    "profile",
+    "profile", "until",
 }
-SET_FLAGS = ("from", "quiet", "early_stop", "profile", "seconds", "snap_every")
+SET_FLAGS = ("from", "quiet", "early_stop", "until", "profile", "seconds", "snap_every")
 DEFAULT_MIN_SECONDS = 90
 DEFAULT_STEADY_SECONDS = 60
 # `--all`: per arm beyond its seconds (boot, prewarm made ahead, report), plus once for the first prewarm and a retry.
@@ -143,6 +149,8 @@ class Plan:
     set_early: dict[str, bool] = field(default_factory=dict)
     min_seconds: int = DEFAULT_MIN_SECONDS
     steady_seconds: int = DEFAULT_STEADY_SECONDS
+    until: str = ""
+    set_until: dict[str, str] = field(default_factory=dict)
     profile: str = "release"
     set_profile: dict[str, str] = field(default_factory=dict)
 
@@ -159,6 +167,16 @@ def _value(key: str, value: object) -> str:
     if isinstance(value, (int, float, str)):
         return str(value)
     raise PlanError(f"{key}: a string, number or boolean, not {type(value).__name__}")
+
+
+def _until(where: str, value: object) -> str:
+    spec = str(value).strip()
+    if spec:
+        try:
+            dev_until.parse_spec(spec)
+        except dev_until.UntilError as exc:
+            raise PlanError(f"{where}: {exc}") from exc
+    return spec
 
 
 def _overrides(where: str, table: object) -> dict[str, str]:
@@ -268,6 +286,9 @@ def parse_plan(name: str, data: dict[str, object], kinds: dict[str, str] | None 
         set_early={n: bool(t["early_stop"]) for n, t in raw_sets.items() if isinstance(t, dict) and "early_stop" in t},
         min_seconds=int(data.get("min_seconds", DEFAULT_MIN_SECONDS)),
         steady_seconds=int(data.get("steady_seconds", DEFAULT_STEADY_SECONDS)),
+        until=_until("until", data.get("until", "")),
+        set_until={n: _until(f"sets.{n}.until", t["until"]) for n, t in raw_sets.items()
+                   if isinstance(t, dict) and "until" in t},
         profile=profile,
         set_profile=set_profile,
     )
@@ -327,6 +348,16 @@ def step_early_stop(plan: Plan, name: str, quiet: bool) -> bool:
     return plan.early_stop if plan.early_stop is not None else not quiet
 
 
+def step_until(plan: Plan, name: str, cli: str | None = None) -> str:
+    """A run's `--until` spec ("" for none): `dev.py train --until`, else the set's `until`, else the plan's. Never for
+    a live arm (its segments are scheduled)."""
+    if name in plan.live or name in plan.multilive:
+        return ""
+    if cli is not None:
+        return cli
+    return plan.set_until.get(name, plan.until)
+
+
 def pending_steps(plan: Plan, done: dict[int, dict[str, object]]) -> list[tuple[int, str]]:
     """What `--all` runs: every step of the order not run yet, and every step a stop ended (run again)."""
     return [
@@ -369,15 +400,41 @@ def load_results(train_dir: Path) -> dict[int, dict[str, object]]:
     for path in train_dir.glob("*.json"):
         m = RESULT_RE.match(path.name)
         if m:
-            results[int(m.group(1))] = json.loads(path.read_text(encoding="utf-8"))
+            record = read_json_or_none(path)
+            if record is None:
+                print(f"DEV train: {path} does not parse (a save cut short): step {m.group(1)} counts as not run",
+                      file=sys.stderr)
+                continue
+            results[int(m.group(1))] = record
     return results
+
+
+def read_json_or_none(path: Path) -> dict | None:
+    """A JSON object file, or None when it is missing, truncated or not an object."""
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def write_atomic(path: Path, text: str) -> None:
+    """`text` into `path` through a temporary file and a rename: a Ctrl+C or a full disk leaves the old file or the
+    new one, never half of one."""
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def save_result(train_dir: Path, step: int, record: dict[str, object]) -> Path:
     path = train_dir / f"{run_id(step, str(record['set']))}.json"
+    write_atomic(path, json.dumps(record, indent=2, sort_keys=True))
     for old in train_dir.glob(f"{step:02d}_*.json"):
-        old.unlink()
-    path.write_text(json.dumps(record, indent=2, sort_keys=True), encoding="utf-8")
+        if old != path:
+            old.unlink()
     return path
 
 

@@ -2,6 +2,8 @@
 
 # Progress and benchmark
 
+> Historical. Written for the earlier prototype (`PrototypeScarlett/`, `runtime/`), removed on 2026-11-30 (#513); its commands no longer exist outside git history. To run GTA VI today, see [running-gta6.md](running-gta6.md).
+
 Measurements from 21 November 2026. To reproduce them: `python PrototypeScarlett/scarlett.py --banc <folder>`.
 
 ## Method

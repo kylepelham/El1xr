@@ -37,7 +37,7 @@ static OWN: Live = Live::new("VICTORY_OWN_CPUS", parse_own);
 static BOOST: Live = Live::flag("VICTORY_TITLE_BOOST");
 
 /// How many of the title's placement calls are logged one by one.
-const LOGGED: u32 = 96;
+const LOGGED: u32 = 1024;
 static CALLS: AtomicU32 = AtomicU32::new(0);
 
 /// `VICTORY_OWN_CPUS` as bits: 0 none, 1 `auto`, else 2 | first << 8 | last << 16.
@@ -224,10 +224,10 @@ pub fn set_thread_group_affinity(
     previous: *mut core::ffi::c_void,
 ) -> i32 {
     use windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY;
-    use windows_sys::Win32::System::Threading::{GetThreadId, SetThreadGroupAffinity};
+    use windows_sys::Win32::System::Threading::GetThreadId;
     let affinity = affinity.cast::<GROUP_AFFINITY>();
-    // SAFETY: the title's own arguments.
-    let ok = unsafe { SetThreadGroupAffinity(thread, affinity, previous.cast()) };
+    // The title's own arguments (the mask perhaps spread, `VICTORY_TITLE_SPREAD`).
+    let ok = crate::title_spread::set_affinity(thread, affinity, previous.cast());
     // SAFETY: the title's handle; 0 if it is not a thread's.
     let id = unsafe { GetThreadId(thread) };
     // SAFETY: the title passes a GROUP_AFFINITY (or none).
@@ -252,7 +252,8 @@ fn note(what: std::fmt::Arguments) {
 }
 
 /// For [`crate::title_waits`]'s line: the title's pinned threads, how many of them only on the
-/// processors of `inside` (a mask of logical processors), and all their masks together.
+/// processors of `inside` (a mask of logical processors), and all their masks together. A mask of
+/// 0 is any processor (the system's own reading of it), not a pin.
 pub(crate) fn pinned_summary(inside: u64) -> (usize, usize, u64) {
     let pinned = PINNED.lock().unwrap_or_else(|e| e.into_inner());
     let within = pinned
@@ -260,7 +261,12 @@ pub(crate) fn pinned_summary(inside: u64) -> (usize, usize, u64) {
         .filter(|p| p.1 != 0 && p.1 & !inside == 0)
         .count();
     let union = pinned.iter().fold(0, |u, p| u | p.1);
-    (pinned.len(), within, union)
+    (pins(&pinned), within, union)
+}
+
+/// The threads of `pinned` the title kept to some processors (a mask of 0 is any of them).
+fn pins(pinned: &[(u32, u64)]) -> usize {
+    pinned.iter().filter(|p| p.1 != 0).count()
 }
 
 /// The title's boost wish, for the line: 0 none, 1 off, 2 on.
@@ -356,5 +362,11 @@ mod tests {
         .join()
         .unwrap();
         assert!(!PINNED.lock().unwrap().iter().any(|p| p.0 == id));
+    }
+
+    #[test]
+    fn a_mask_of_zero_is_any_processor_not_a_pin() {
+        assert_eq!(pins(&[(1, 0xff), (2, 0), (3, 0x3fff), (4, 0)]), 2);
+        assert_eq!(pins(&[]), 0);
     }
 }

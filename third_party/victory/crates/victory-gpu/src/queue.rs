@@ -530,6 +530,12 @@ pub(crate) fn release_held(all: bool) {
     // finds one at work says so and goes: the one at work runs them once more. A present
     // (`all`) waits for its turn, as before.
     let _one = if async_submit() && !all {
+        // (threadplace #528) `VICTORY_RELEASE_HANDOFF=1`: only the lines' own thread runs them.
+        if crate::release_who::hand_off(RELEASER.with(std::cell::Cell::get)) {
+            AGAIN.store(true, Ordering::Release);
+            wake_releaser();
+            return;
+        }
         match RELEASING.try_lock() {
             Ok(one) => one,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
@@ -546,6 +552,7 @@ pub(crate) fn release_held(all: bool) {
     } else {
         lock(&RELEASING)
     };
+    let _who = crate::release_who::running(RELEASER.with(std::cell::Cell::get));
     loop {
         let queues = lock(&WAITING).clone();
         let mut moved = false;
@@ -1163,6 +1170,7 @@ extern "system" fn present(
     _parameters: *const u8,
 ) -> HRESULT {
     crate::hitch::title_presents();
+    crate::stall_test::at_present();
     // (Neptune) What the title names, read now: the first plane's first resource, and a
     // second plane's if it is another one.
     #[cfg(windows)]
