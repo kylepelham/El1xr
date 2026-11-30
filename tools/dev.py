@@ -2456,7 +2456,7 @@ def build_parser() -> argparse.ArgumentParser:
     grp.add_argument("--both", action="store_true", help="Build both release and diag profiles.")
     grp.add_argument(
         "--profile", choices=dev_warm.RELEASE_PROFILES,
-        help="Build this release-family profile (release-lto: fat LTO, one codegen unit; target/release-lto).",
+        help="Build this release-family profile (release-lto: fat LTO, one codegen unit; release-dev: incremental, 256 codegen units, rebuilds a one-line change in seconds; target/<profile>).",
     )
     p_build.set_defaults(func=cmd_build)
 
