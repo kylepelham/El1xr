@@ -28,6 +28,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_APU_ASYNC", "Decodes XApu Opus audio on a worker thread off command-list threads."),
     ("VICTORY_ASK_ASIDE", "Asks which memory the title wrote on a thread of its own, beside the walk."),
     ("VICTORY_ASK_GAP_COST", "Joins write-watch asks across a gap only when walking it costs less than a call."),
+    ("VICTORY_ASK_OUTSIDE", "Asks the kernel which memory was written without holding the journal lock."),
     ("VICTORY_ASK_QUIET", "Checks quiet memory blocks for writes once a frame, busy ones every time."),
     ("VICTORY_ASK_QUIET_EVERY", "Most submissions a quiet range may go unchecked when skipping is on."),
     ("VICTORY_ASK_QUIET_SKIP", "Answers clean write-watch ranges from the journal, skipping the kernel."),
