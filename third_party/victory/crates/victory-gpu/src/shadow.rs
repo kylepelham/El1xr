@@ -5357,6 +5357,29 @@ impl Shadow {
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        let (san, gpu) = self.gpu_writes_plan(list, address, len);
+        if let Some((from, to)) = san {
+            list.with_san(|s| s.wrote(from, to));
+        }
+        if let Some((at, n)) = gpu {
+            list.defer_gpu_write(self, at, n);
+        }
+    }
+
+    /// (cpuhot; CPU audit round 6 #12, `VICTORY_ROOT_UAV_ONE_LOCK=1`) [`Shadow::refresh`] then
+    /// [`Shadow::gpu_writes`] of the same range, with one taking of the list's lock.
+    pub(crate) fn refresh_and_gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        let refresh_len = len.min(self.start + self.len - address);
+        #[cfg(feature = "diagnostics")]
+        crate::trace_va::event("refresh asked", address, refresh_len, list as *const HostList as u64);
+        let (san, gpu) = self.gpu_writes_plan(list, address, len);
+        list.defer_refresh_and_writes(self, (address as usize, refresh_len as usize), san, gpu);
+    }
+
+    /// What [`Shadow::gpu_writes`] notes in the list: the sanitizer's written range, and the
+    /// range to copy back (`defer_gpu_write`).
+    #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
+    fn gpu_writes_plan(&self, list: &HostList, address: u64, len: u64) -> (Option<(usize, usize)>, Option<(usize, usize)>) {
         if !self.shaders_wrote.load(Ordering::Relaxed)
             && !self.shaders_wrote.swap(true, Ordering::Relaxed)
             && self.place.is_none()
@@ -5367,10 +5390,10 @@ impl Shadow {
         }
         // (Neptune) Every declaration, before the cases below that return: the sanitizer must see
         // them all (`VICTORY_CLAMP_AFTER_WRITER`).
-        if crate::indirect::after_writer() || crate::indirect::raw_barrier() {
+        let san = (crate::indirect::after_writer() || crate::indirect::raw_barrier()).then(|| {
             let end = address.saturating_add(len.min(self.left(address)));
-            list.with_san(|s| s.wrote(address as usize, end as usize));
-        }
+            (address as usize, end as usize)
+        });
         // In place the shaders write title memory itself: no snapshot, no
         // compare, nothing to copy back, and no wait on its account.
         // shortcut: another host copy of the same bytes (a title buffer
@@ -5380,14 +5403,14 @@ impl Shadow {
             // (`crate::port_order::account_on`) In place: in the flights' account all the same.
             if self.place.is_some() && crate::port_order::account_on() {
                 crate::port_order::accounted();
-                list.defer_gpu_write(self, address as usize, len.min(self.left(address)) as usize);
+                return (san, Some((address as usize, len.min(self.left(address)) as usize)));
             }
-            return;
+            return (san, None);
         }
         let len = len.min(self.left(address));
         #[cfg(feature = "diagnostics")]
         crate::trace_va::event("gpu writes asked", address, len, list as *const HostList as u64);
-        list.defer_gpu_write(self, address as usize, len as usize);
+        (san, Some((address as usize, len as usize)))
     }
 
     /// At submission, after the range's refresh: a submitted list's shaders

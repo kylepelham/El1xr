@@ -3015,6 +3015,10 @@ impl State {
         };
         let ready = |a: u64, s: &std::sync::Arc<crate::shadow::Shadow>| {
             let len = s.left(a).min(limit);
+            if writes && crate::host::one_lock::on() {
+                s.refresh_and_gpu_writes(list, a, len);
+                return;
+            }
             s.refresh(list, a, len);
             if writes {
                 s.gpu_writes(list, a, len);
@@ -7329,13 +7333,22 @@ fn readable_with(list: &HostList, kind: ResourceType, view: &View, known: Option
         #[cfg(feature = "diagnostics")]
         crate::trace_va::view(kind == ResourceType::Uav, address, len);
         crate::bake_watch::view(address as u64, len as u64, kind == ResourceType::Uav);
-        shadow.refresh(list, address, len);
+        let writes = kind == ResourceType::Uav && (STORES.get() || !write_skip());
+        // (`VICTORY_ROOT_UAV_ONE_LOCK=1`) Refresh and written range under one lock.
+        let one_lock = writes && crate::host::one_lock::on();
+        if one_lock {
+            shadow.refresh_and_gpu_writes(list, address, len);
+        } else {
+            shadow.refresh(list, address, len);
+        }
         if kind == ResourceType::Uav {
             crate::descriptor::host::live_watch::uav_wrote(address as u64, len as u64);
             // A shader that cannot store to buffers leaves the range as
             // the title has it: nothing to find afterwards.
-            if STORES.get() || !write_skip() {
-                shadow.gpu_writes(list, address, len);
+            if writes {
+                if !one_lock {
+                    shadow.gpu_writes(list, address, len);
+                }
             } else {
                 #[cfg(feature = "diagnostics")]
                 {

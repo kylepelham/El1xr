@@ -6045,29 +6045,7 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
-        let mut deferred = self.deferred();
-        let ptr = std::sync::Arc::as_ptr(shadow) as usize;
-        let key = (ptr, address, len);
-        if deferred.refreshed.insert(key) {
-            let end = address + len;
-            if let Some(&i) = deferred.refresh_map.get(&ptr) {
-                let s = &mut deferred.refresh_spans[i];
-                s.1 = s.1.min(address);
-                s.2 = s.2.max(end);
-            } else {
-                let i = deferred.refresh_spans.len();
-                deferred.refresh_map.insert(ptr, i);
-                deferred.refresh_spans.push((shadow.clone(), address, end));
-            }
-            if shadow.is_rebar() {
-                deferred
-                    .rebar_refreshes
-                    .push((shadow.clone(), address, len));
-            }
-            deferred
-                .copies
-                .push(Step::Refresh(shadow.clone(), address, len));
-        }
+        self.deferred().refresh_key(shadow, address, len);
     }
 
     /// Shaders of the list write `[address, address + len)` of a buffer's
@@ -6079,23 +6057,7 @@ impl HostList {
         len: usize,
     ) {
         shader_writes(address, len);
-        let mut deferred = self.deferred();
-        let range = (address, address + len);
-        deferred.gpu_ranges.push(range);
-        let ptr = std::sync::Arc::as_ptr(shadow) as usize;
-        if let Some(&i) = deferred.gpu_write_map.get(&ptr) {
-            let ranges = &mut deferred.gpu_writes[i].1;
-            if !ranges.contains(&range) {
-                ranges.push(range);
-            }
-        } else {
-            let i = deferred.gpu_writes.len();
-            deferred.gpu_write_map.insert(ptr, i);
-            deferred.gpu_writes.push((shadow.clone(), vec![range]));
-        }
-        deferred
-            .copies
-            .push(Step::GpuWrite(shadow.clone(), address, len));
+        self.deferred().gpu_write_key(shadow, address, len);
     }
 
     /// (Neptune) The list's record of which indirect records are clean (`crate::indirect::San`).
@@ -9628,6 +9590,8 @@ mod pass_order;
 mod step_reads;
 #[path = "host_deferred_reset.rs"]
 mod deferred_reset;
+#[path = "host_one_lock.rs"]
+pub(crate) mod one_lock;
 #[path = "host_run_split.rs"]
 mod run_split;
 #[path = "host_scoped_flush.rs"]
