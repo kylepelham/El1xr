@@ -703,6 +703,7 @@ dependencies = [
  "tracing",
  "victory-core",
  "victory-formats",
+ "victory-menu-abi",
  "victory-pipeline",
  "victory-shader",
  "windows",
@@ -742,6 +743,17 @@ dependencies = [
  "victory-core",
  "victory-pe",
  "windows-sys",
+]
+
+[[package]]
+name = "victory-menu-abi"
+version = "0.1.0"
+
+[[package]]
+name = "victory-menu-hot"
+version = "0.1.0"
+dependencies = [
+ "victory-menu-abi",
 ]
 
 [[package]]

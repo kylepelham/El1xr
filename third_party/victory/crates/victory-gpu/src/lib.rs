@@ -479,6 +479,8 @@ mod hot_code;
 #[cfg(windows)]
 mod live_console;
 #[cfg(windows)]
+mod hot_menu;
+#[cfg(windows)]
 mod windowup;
 #[cfg(windows)]
 mod tiles;
