@@ -23,6 +23,8 @@ mod pixel_watch;
 mod root_gather;
 mod root_slots;
 pub(crate) mod table_plan;
+/// (cpuhot, #469) `VICTORY_TABLE_CBV_APART=1`: table constant buffers in slots of their own.
+pub(crate) mod table_cbv_apart;
 #[cfg(windows)]
 pub(crate) use table_plan::TablePlan;
 #[cfg(all(test, windows))]
@@ -624,6 +626,8 @@ pub(crate) struct State {
     root_srv_slots: crate::bind_hash::Map<(usize, u64), RootSlot>,
     /// Root UAVs bound as one-view tables in this list, likewise.
     root_uav_slots: crate::bind_hash::Map<(usize, u64), RootSlot>,
+    /// (`VICTORY_TABLE_CBV_APART=1`) Slots made for table constant buffers in this list.
+    table_cbv_slots: table_cbv_apart::Slots,
     /// The tables the last bind made afresh for a program the stand-in for
     /// the indirect light follows (`crate::ambient`): root parameter, bytes
     /// into the view heap.
@@ -777,6 +781,7 @@ impl State {
         self.seen_tables.clear();
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
+        self.table_cbv_slots.clear();
         self.tables_gone = true;
     }
 
@@ -1391,6 +1396,7 @@ impl State {
             dynamic,
             root_srv_slots,
             root_uav_slots,
+            table_cbv_slots,
             ambient_tables,
             pending_shows,
             bake_check,
@@ -1476,6 +1482,7 @@ impl State {
         dynamic.clear();
         root_srv_slots.clear();
         root_uav_slots.clear();
+        table_cbv_slots.clear();
         ambient_tables.clear();
         pending_shows.clear();
         *bake_check = None;
@@ -2021,6 +2028,10 @@ impl State {
         use victory_shader::emit::{
             USER_GROUP_BASE, USER_MEMORY_BASE, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
         };
+        // (`VICTORY_TABLE_CBV_APART=1`) Read by nothing, or set by `bind` (`table_cbvs`).
+        if kind == victory_shader::emit::USER_TABLE_KEPT || kind == victory_shader::emit::USER_TABLE_CBV {
+            return 0;
+        }
         // Set between the parts of a large dispatch (`group_base`).
         if kind == USER_GROUP_BASE {
             return 0;
@@ -2444,6 +2455,21 @@ impl State {
                 once!("a draw whose descriptor table found no free slots is dropped");
                 return prepare_failed!(self, DynamicDescriptorTable);
             }
+            // (`VICTORY_TABLE_CBV_APART=1`) The constant buffers of tables it reads through slots
+            // of their own.
+            let apart = if t.tables.cbvs.is_empty() {
+                Vec::new()
+            } else {
+                table_cbv_apart::STATS[3].fetch_add(u64::from(t.tables.apart_groups), Ordering::Relaxed);
+                match self.table_cbvs(list, &t.tables, compute) {
+                    Some(apart) => apart,
+                    None => {
+                        self.scratch_made = made;
+                        once!("a draw whose table's constant buffer found no free slot is dropped");
+                        return prepare_failed!(self, DynamicDescriptorTable);
+                    }
+                }
+            };
             if stage.shader.ambient.is_some() || stage.shader.hdr.is_some() {
                 self.ambient_tables.clear();
                 self.ambient_tables.extend(made.iter().copied());
@@ -2516,6 +2542,8 @@ impl State {
                     if let RootType::Other(kind) = u.root {
                         values[u.index as usize] = if kind == victory_shader::emit::USER_LOOP_CAP_ID {
                             stage.shader.loop_cap()
+                        } else if kind == victory_shader::emit::USER_TABLE_CBV {
+                            apart.iter().find(|a| a.0 == u.index).map_or(0, |a| a.1)
                         } else {
                             self.host_word(compute, kind, u.slot, u.dword, memory.as_ref())
                         };
@@ -2529,6 +2557,26 @@ impl State {
                         None => self.user_value(compute, u.slot, u.root, u.dword),
                     };
                 }
+                if stage.user_view {
+                    // (`VICTORY_TABLE_CBV_APART=1`) A root constant buffer for room
+                    // (`pipeline::fit_user_data`): the values in upload memory the list holds.
+                    let Some((_, gpu, to)) = list.scratch_held(u64::from(dwords) * 4) else {
+                        self.scratch_made = made;
+                        once!("a draw whose user data found no upload memory is dropped");
+                        return prepare_failed!(self, DynamicDescriptorTable);
+                    };
+                    // SAFETY: `to` is mapped upload memory of at least `dwords` dwords the list
+                    // holds until it is reset, written by nothing else; `values` has `dwords`.
+                    unsafe { std::ptr::copy_nonoverlapping(values.as_ptr(), to.cast::<u32>(), values.len()) };
+                    // SAFETY: an open list; the address is in a live buffer.
+                    unsafe {
+                        if compute {
+                            l.SetComputeRootConstantBufferView(param, gpu);
+                        } else {
+                            l.SetGraphicsRootConstantBufferView(param, gpu);
+                        }
+                    }
+                } else {
                 bind_constants(
                     &mut self.root_bindings[usize::from(compute)].constants,
                     param,
@@ -2553,6 +2601,7 @@ impl State {
                         }
                     },
                 );
+                }
             }
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
