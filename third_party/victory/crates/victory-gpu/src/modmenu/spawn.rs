@@ -107,9 +107,7 @@ fn picked(list: &'static [Named], pick: &names::Pick) -> Option<&'static Named> 
 
 /// The Vehicle name row (`vehicle=` in the script): picks the named list's entry too.
 pub fn vehicle_name_set(v: &str) {
-    let t = v.trim();
-    let known = matches!(t, "prev" | "next") || names::find(names::vehicles(), t).is_some();
-    *lock(&NAME_MISS) = (!known).then(|| t.to_string());
+    note_name(v);
     names::vehicle_set(v);
     vehicle::name_set(v);
 }
@@ -117,6 +115,12 @@ pub fn vehicle_name_set(v: &str) {
 /// A vehicle name the last Vehicle name set did not know: Spawn vehicle refuses until the next
 /// known name (it would spawn the previous pick otherwise).
 static NAME_MISS: Mutex<Option<String>> = Mutex::new(None);
+
+fn note_name(v: &str) {
+    let t = v.trim();
+    let known = matches!(t, "prev" | "next") || names::find(names::vehicles(), t).is_some();
+    *lock(&NAME_MISS) = (!known).then(|| t.to_string());
+}
 
 fn name_miss() -> Option<String> {
     lock(&NAME_MISS).clone()
@@ -457,11 +461,11 @@ mod tests {
 
     #[test]
     fn an_unknown_vehicle_name_is_remembered_and_a_known_one_clears_it() {
-        vehicle_name_set("sultanx");
+        note_name("sultanx");
         assert_eq!(name_miss().as_deref(), Some("sultanx"));
-        vehicle_name_set("sultan");
+        note_name("sultan");
         assert_eq!(name_miss(), None);
-        vehicle_name_set("next");
+        note_name("next");
         assert_eq!(name_miss(), None);
     }
 

@@ -216,6 +216,24 @@ pub const WEAPONS: [(&str, u32); 39] = [
     ("TOOL_FLASHLIGHT", 0xc508_a0ca),
     ("TOOL_FUELCAN", 0x3ad8_6e4d),
 ];
+/// The give table holds loadouts, not weapons (27f: 569 items, 150 of them named `lo_*` by the
+/// shipped scripts' hash literals, no weapon name among them). Give weapon's words, each the
+/// mission default loadout the story scripts give the player (all in the 1.0.2.1 give table).
+pub const LOADOUTS: [(&str, &str); 10] = [
+    ("pistol", "lo_mission_default_pistol"),
+    ("revolver", "lo_mission_default_revolver_civilian"),
+    ("compact", "lo_mission_default_revolver_compact"),
+    ("smg", "lo_mission_default_smg_tactical"),
+    ("micro", "lo_mission_default_smg_micro"),
+    ("shotgun", "lo_mission_default_shotgun_pump"),
+    ("carbine", "lo_mission_default_carbine"),
+    ("rifle", "lo_mission_default_assault"),
+    ("sniper", "lo_coa_ship_sniper"),
+    ("rocket", "lo_coa_helis_rocket"),
+];
+/// `all`: one after another, the pistol last so it is in hand.
+pub const ALL_LOADOUTS: [&str; 5] = ["rocket", "sniper", "shotgun", "carbine", "pistol"];
+
 /// What Give weapon "all" gives: one of each kind a player carries.
 pub const ALL: [&str; 6] = [
     "PISTOL_SERVICE",
@@ -261,6 +279,17 @@ pub fn weapons(v: &str) -> Vec<(&'static str, u32)> {
         return u32::from_str_radix(h, 16)
             .map(|h| vec![("", h)])
             .unwrap_or_default();
+    }
+    let word = v.to_ascii_lowercase().replace([' ', '-'], "_");
+    if word == "all" {
+        return ALL_LOADOUTS
+            .iter()
+            .filter_map(|w| LOADOUTS.iter().find(|(k, _)| k == w))
+            .map(|&(_, n)| (n, joaat(n)))
+            .collect();
+    }
+    if let Some(&(_, n)) = LOADOUTS.iter().find(|(k, _)| *k == word) {
+        return vec![(n, joaat(n))];
     }
     if v.eq_ignore_ascii_case("all") {
         return ALL
@@ -1035,7 +1064,7 @@ pub fn tick() {
                     }
                     let mut given = 0;
                     for (name, h) in &list {
-                        let item = if name.is_empty() {
+                        let item = if name.is_empty() || name.starts_with("lo_") {
                             Some((format!("{h:#010x}"), *h))
                         } else {
                             item_for(name, &table)
@@ -1223,11 +1252,22 @@ mod tests {
 
     #[test]
     fn weapons_by_word_hash_or_all() {
-        assert_eq!(weapons("pistol"), vec![("PISTOL_SERVICE", 0x6ad6_a697)]);
+        assert_eq!(
+            weapons("pistol"),
+            vec![("lo_mission_default_pistol", 0x8db3_5c42)]
+        );
+        assert_eq!(
+            weapons("Carbine"),
+            vec![("lo_mission_default_carbine", 0x17f4_910c)]
+        );
+        assert_eq!(weapons("all").last().unwrap().1, 0x8db3_5c42);
+        for (_, n) in LOADOUTS {
+            assert!(n.starts_with("lo_"));
+        }
         assert_eq!(weapons("smg micro"), vec![("SMG_MICRO", 0x09c2_3e69)]);
         assert_eq!(weapons("RPG"), vec![("LAUNCHED_RPG", 0x48f1_a820)]);
         assert_eq!(weapons("0x25df60b3"), vec![("", 0x25df_60b3)]);
-        assert_eq!(weapons("all").len(), ALL.len());
+        assert_eq!(weapons("all").len(), ALL_LOADOUTS.len());
         assert!(weapons("bazooka").is_empty());
     }
 
