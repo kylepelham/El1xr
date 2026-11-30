@@ -72,6 +72,9 @@ pub(crate) mod refresh_gaps;
 /// (watchcut, #448) `VICTORY_RELAY_BACK_PAGES=1`: the relay's copy-back writes only the pages it changed.
 #[path = "shadow_relay_pages.rs"]
 pub(crate) mod relay_pages;
+/// (watchcut, #448) `VICTORY_RELAY_SENT_INDEX=1`: the relay finds `sent` entries by binary search.
+#[path = "shadow_sent_index.rs"]
+pub(crate) mod sent_index;
 pub use lazy::LazyAccessHold;
 pub(crate) use lazy::{
     LAZY_ARMED_COUNT, LAZY_EAGER, LAZY_RESYNC, LazyRemapGuard, has_lazy_mapped_view_pages,
@@ -893,6 +896,9 @@ struct Card {
     sent: Mutex<Vec<(usize, usize, u64)>>,
     /// Lock-free mirror of `!sent.is_empty()` updated strictly under `sent`.
     has_sent: AtomicBool,
+    /// (`VICTORY_RELAY_SENT_INDEX`) `sent` sorted by offset, its longest entry's length plus one;
+    /// 0: not sorted. Changed strictly under `sent`.
+    sent_reach: std::sync::atomic::AtomicUsize,
     /// Sharded CPU-side lock for `self.data` (64 KiB stripes), replacing a
     /// single per-`Shadow` mutex so parallel `card_merge_relay` workers and
     /// `merge_under_writes` on disjoint regions of the same large buffer do not
@@ -1383,6 +1389,7 @@ pub(crate) fn card_dirty(sent_as: u64) -> (Vec<(Arc<Shadow>, Vec<(usize, usize)>
                     let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
                     sent.retain(|s| s.2 > fetched);
                     sent.extend(ranges.iter().map(|&(a, b)| (a, b, sent_as)));
+                    sent_index::drained(&mut sent, &c.sent_reach);
                     // Store `has_sent` BEFORE clearing `has_dirty` so a lock-free
                     // reader checking `has_dirty` then `has_sent` never sees both
                     // false while ranges transfer from `dirty` to `sent`.
@@ -7687,6 +7694,8 @@ impl Shadow {
             let sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
             if sent.is_empty() {
                 Vec::new()
+            } else if sent_index::on() {
+                sent_index::over(&sent, card.sent_reach.load(Ordering::Relaxed), at, n, fetched_after).collect()
             } else {
                 sent.iter()
                     .filter(|s| s.2 > fetched_after && s.0 < at + n && s.1 > at)
@@ -7698,6 +7707,14 @@ impl Shadow {
             let sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
             if dirty.is_empty() && sent.is_empty() {
                 Vec::new()
+            } else if sent_index::on() {
+                let reach = card.sent_reach.load(Ordering::Relaxed);
+                dirty
+                    .iter()
+                    .copied()
+                    .filter(|&(a, b)| a < at + n && b > at)
+                    .chain(sent_index::over(&sent, reach, at, n, fetched_after))
+                    .collect()
             } else {
                 dirty
                     .iter()
@@ -8246,6 +8263,7 @@ fn copied_buffer(key: (u64, usize), len: u64, size: u64) -> Option<Arc<Shadow>> 
                 has_dirty: AtomicBool::new(false),
                 sent: Mutex::default(),
                 has_sent: AtomicBool::new(false),
+                sent_reach: std::sync::atomic::AtomicUsize::new(0),
                 side: [const { Mutex::new(()) }; 64],
                 size,
             };
@@ -8679,6 +8697,7 @@ fn loose_copy(start: u64, len: u64, ask: Option<u64>) -> Option<Arc<Shadow>> {
             has_dirty: AtomicBool::new(false),
             sent: Mutex::default(),
             has_sent: AtomicBool::new(false),
+            sent_reach: std::sync::atomic::AtomicUsize::new(0),
             side: [const { Mutex::new(()) }; 64],
             size: len,
         };
@@ -8703,6 +8722,7 @@ fn loose_copy(start: u64, len: u64, ask: Option<u64>) -> Option<Arc<Shadow>> {
                     has_dirty: AtomicBool::new(false),
                     sent: Mutex::default(),
                     has_sent: AtomicBool::new(false),
+                    sent_reach: std::sync::atomic::AtomicUsize::new(0),
                     side: [const { Mutex::new(()) }; 64],
                     size: len,
                 };
@@ -9409,6 +9429,7 @@ mod card_merge_tests {
                 has_dirty: std::sync::atomic::AtomicBool::new(false),
                 sent: Mutex::new(vec![(title_byte, title_byte + 1, 7)]),
                 has_sent: std::sync::atomic::AtomicBool::new(true),
+                sent_reach: std::sync::atomic::AtomicUsize::new(0),
                 side: [const { Mutex::new(()) }; 64],
                 // 0: no card bytes counted (`Drop` takes them off again).
                 size: 0,

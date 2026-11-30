@@ -412,6 +412,7 @@ pub(super) fn make_test_shadow(h: &crate::host::Host, addr: u64, len: u64, carde
             has_dirty: AtomicBool::new(false),
             sent: Mutex::default(),
             has_sent: AtomicBool::new(false),
+            sent_reach: std::sync::atomic::AtomicUsize::new(0),
             side: [const { Mutex::new(()) }; 64],
             size,
         };
@@ -2444,6 +2445,7 @@ fn lazy_copyback_never_defers_window_rebar_or_transient_shadows() {
             has_dirty: AtomicBool::new(false),
             sent: Mutex::default(),
             has_sent: AtomicBool::new(false),
+            sent_reach: std::sync::atomic::AtomicUsize::new(0),
             side: [const { Mutex::new(()) }; 64],
             size: 0,
         });

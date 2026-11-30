@@ -368,6 +368,7 @@ pub(super) const EXPERT: &[(&str, Apply)] = &[
     ("VICTORY_RELAY_BACK_PAGES", Apply::Live),
     ("VICTORY_RELAY_COPY_RUNS", Apply::Restart),
     ("VICTORY_RELAY_KEPT_PIECES", Apply::Restart),
+    ("VICTORY_RELAY_SENT_INDEX", Apply::Live),
     ("VICTORY_REMAP_SAME", Apply::Restart),
     ("VICTORY_REMAP_TIMING", Apply::Live),
     ("VICTORY_RENDER_S", Apply::Restart),
