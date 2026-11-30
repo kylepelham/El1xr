@@ -45,6 +45,9 @@ pub(crate) fn low_private_free(at: usize, len: usize, kind: u32) -> Option<i32> 
 /// (heapcap, after trustno1 #3765) `VICTORY_XMEM_OWN_SEARCH=1`: our own search of a reservation's window.
 mod own_search;
 pub use alias_later::map_aliases_later;
+/// (trustno1 #3850) `VICTORY_MAP_ONCE=1`: a page-mapping copy's ranges mapped under locks taken once.
+mod map_once;
+pub use map_once::map_aliases_once;
 mod probe;
 mod refused;
 mod section_mb;
@@ -1532,14 +1535,19 @@ static SCATTER: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// the title maps pages into a pool view, then has the GPU map them into its tiled
 /// heap. Page by page; false if a source page is not mapped physical memory.
 pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
-    let (to, from, len) = (to as usize, from as usize, len as usize);
-    if low_private::alias_touches(to, from, len) {
-        return false;
-    }
     victory_gpu::priority::stream_thread();
     let _making = probe::Making::begin(probe::Kind::Copy);
     let _call = Call::begin();
     let mut physical = physical_timed();
+    alias_in(&mut physical, to, from, len)
+}
+
+/// [`map_alias`] with the page table held (by it, or for a whole copy by [`map_aliases_once`]).
+fn alias_in(physical: &mut Physical, to: u64, from: u64, len: u64) -> bool {
+    let (to, from, len) = (to as usize, from as usize, len as usize);
+    if low_private::alias_touches(to, from, len) {
+        return false;
+    }
     WORK[4].fetch_add((len / PAGE) as u64, std::sync::atomic::Ordering::Relaxed);
     // (Neptune) As in `map_pages`: what is asked for is there already.
     let mode = remap_same();
@@ -1558,7 +1566,7 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
                 })
         };
         let same = if from == 0 {
-            shows_nothing(&physical, to, len)
+            shows_nothing(&*physical, to, len)
         } else {
             (0..len).step_by(PAGE).all(|k| {
                 let there = slice_at(from + k);
@@ -1568,17 +1576,17 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
         if same {
             WORK[10].fetch_add((len / PAGE) as u64, std::sync::atomic::Ordering::Relaxed);
             if mode == 1 && from != 0 {
-                victory_gpu::kernel_will_write(to, len);
+                map_once::will_write(to, len);
             }
             return true;
         }
     }
     let apart = from.saturating_add(len) <= to || to.saturating_add(len) <= from;
     if from != 0 && apart && alias_runs() && lock_runs::on() && !side_by_side::all_on() {
-        return lock_runs::copy(&mut physical, to, from, len);
+        return lock_runs::copy(&mut *physical, to, from, len);
     }
     // As in `map_pages`: no read in place meets the gap.
-    let _changing = changing(&physical, to, len);
+    let _changing = changing(&*physical, to, len);
     if side_by_side::all_on() && (from == 0 || apart && alias_runs()) {
         // The source's slices up to one that is not mapped, which fails
         // the call after those before it are mapped, as below.
@@ -1606,14 +1614,14 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
         let again = |physical: &mut Physical, at: usize, len: usize, first: Slice| {
             map_run(physical, at, len / PAGE, first)
         };
-        let done = side_by_side::change(&mut physical, to, len, maps, again);
+        let done = side_by_side::change(&mut *physical, to, len, maps, again);
         return done && (from == 0 || slices.len() == len / PAGE);
     }
     if from == 0 {
-        unmap_later::unmap_only(&mut physical, to, len);
+        unmap_later::unmap_only(&mut *physical, to, len);
         return true;
     }
-    unmap(&mut physical, to, len);
+    unmap(&mut *physical, to, len);
     // (Neptune) One view for each run of pages that follow one another in their section, as
     // `map_pages` makes them: page by page, a texture level of 16 MiB was 256 views, each
     // made by a call into the kernel and each taken away by another when the level goes,
@@ -1635,18 +1643,18 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
         let pages = len / PAGE;
         let mut k = 0;
         while k < pages {
-            let Some(first) = slice_at(&physical, from + k * PAGE) else {
+            let Some(first) = slice_at(&*physical, from + k * PAGE) else {
                 return false;
             };
             let mut run = 1;
             while k + run < pages
-                && slice_at(&physical, from + (k + run) * PAGE).is_some_and(|s| {
+                && slice_at(&*physical, from + (k + run) * PAGE).is_some_and(|s| {
                     Arc::ptr_eq(&s.section, &first.section) && s.index == first.index + run
                 })
             {
                 run += 1;
             }
-            if !map_run(&mut physical, to + k * PAGE, run, first) {
+            if !map_run(&mut *physical, to + k * PAGE, run, first) {
                 return false;
             }
             k += run;
@@ -1670,7 +1678,7 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
         else {
             return false;
         };
-        if !map(&mut physical, to + k, PAGE, slice) {
+        if !map(&mut *physical, to + k, PAGE, slice) {
             return false;
         }
     }
@@ -1683,15 +1691,23 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
 /// sub-run that changes is unmapped once under one remapping lock so
 /// multi-page views are torn down once instead of once per page.
 pub fn map_alias_constant(to: u64, from: u64, len: u64) -> bool {
+    if (len as usize) / PAGE == 0 {
+        return true;
+    }
+    let _making = probe::Making::begin(probe::Kind::Constant);
+    let _call = Call::begin();
+    let mut physical = physical_timed();
+    alias_constant_in(&mut physical, to, from, len)
+}
+
+/// [`map_alias_constant`] with the page table held (by it, or by [`map_aliases_once`]).
+fn alias_constant_in(physical: &mut Physical, to: u64, from: u64, len: u64) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     let (to, from, len) = (to as usize, from as usize, len as usize);
     let pages = len / PAGE;
     if pages == 0 {
         return true;
     }
-    let _making = probe::Making::begin(probe::Kind::Constant);
-    let _call = Call::begin();
-    let mut physical = physical_timed();
     WORK[4].fetch_add(pages as u64, Relaxed);
     let Some(source) = physical
         .views
@@ -1721,31 +1737,31 @@ pub fn map_alias_constant(to: u64, from: u64, len: u64) -> bool {
     let mut i = 0;
     while i < pages {
         let at = to + i * PAGE;
-        if shows_source(&physical, at) {
+        if shows_source(&*physical, at) {
             WORK[10].fetch_add(1, Relaxed);
             if mode == 1 {
-                victory_gpu::kernel_will_write(at, PAGE);
+                map_once::will_write(at, PAGE);
             }
             i += 1;
             continue;
         }
         let lo = i;
         i += 1;
-        while i < pages && !shows_source(&physical, to + i * PAGE) {
+        while i < pages && !shows_source(&*physical, to + i * PAGE) {
             i += 1;
         }
         let (start, sub_len) = (to + lo * PAGE, (i - lo) * PAGE);
-        let _changing = changing(&physical, start, sub_len);
+        let _changing = changing(&*physical, start, sub_len);
         if side_by_side::all_on() {
             let maps = (0..i - lo).map(|k| (start + k * PAGE, PAGE, source.clone())).collect();
-            if !side_by_side::change(&mut physical, start, sub_len, maps, map) {
+            if !side_by_side::change(&mut *physical, start, sub_len, maps, map) {
                 return false;
             }
             continue;
         }
-        unmap(&mut physical, start, sub_len);
+        unmap(&mut *physical, start, sub_len);
         for k in 0..(i - lo) {
-            if !map(&mut physical, start + k * PAGE, PAGE, source.clone()) {
+            if !map(&mut *physical, start + k * PAGE, PAGE, source.clone()) {
                 return false;
             }
         }
@@ -1949,6 +1965,7 @@ static CALL_SPLIT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 fn physical_timed() -> MutexGuard<'static, Physical> {
     let asked = std::time::Instant::now();
     let held = physical();
+    victory_gpu::map_once::took_lock();
     let us = asked.elapsed().as_micros() as u64;
     CALL_SPLIT[2].fetch_add(us, Ordering::Relaxed);
     victory_gpu::hitch::remap_note(victory_gpu::hitch::remap_part::PAGE_TABLE_US, us);
@@ -1970,9 +1987,14 @@ fn told_gpu(tell: impl FnOnce()) {
 /// part. Reads of title memory elsewhere go on meanwhile.
 #[track_caller]
 fn changing(physical: &Physical, base: usize, len: usize) -> Changing {
+    if map_once::held() {
+        // The whole copy's lock is held already (`VICTORY_MAP_ONCE`).
+        return Changing { _joined: tell_joined::begin(), _held: None };
+    }
     let (lo, hi) = touched(physical, base, len);
     let asked = std::time::Instant::now();
-    let held = victory_gpu::title_memory_remapping_range(lo, (hi - lo).max(1));
+    let held = Some(victory_gpu::title_memory_remapping_range(lo, (hi - lo).max(1)));
+    victory_gpu::map_once::took_lock();
     let us = asked.elapsed().as_micros() as u64;
     CALL_SPLIT[3].fetch_add(us, Ordering::Relaxed);
     victory_gpu::hitch::remap_note(victory_gpu::hitch::remap_part::REMAP_LOCK_US, us);
@@ -1987,7 +2009,7 @@ fn changing(physical: &Physical, base: usize, len: usize) -> Changing {
 /// drop in order).
 struct Changing {
     _joined: tell_joined::Joined,
-    _held: victory_gpu::Remapping,
+    _held: Option<victory_gpu::Remapping>,
 }
 
 /// The addresses a change of `[base, base + len)` touches: those, and the

@@ -279,6 +279,8 @@ pub mod query;
 pub mod queue;
 /// (mandy 6e80eb8648) `VICTORY_ALIAS_LATER=1`: page-mapping copies mapped behind the title's call.
 pub mod alias_later;
+/// (trustno1 #3850) `VICTORY_MAP_ONCE=1`: a page-mapping copy's ranges mapped under locks taken once.
+pub mod map_once;
 pub mod resource;
 pub mod root;
 /// (trustno1 #3689) `VICTORY_SHARPEN=0..1`: NIS sharpening after DLSS.
@@ -533,6 +535,6 @@ pub use watch::remap_split::line as remap_split_line;
 pub use watch::{
     Remapping, notify_view_writes, title_memory_reading, title_memory_reading_longest_wait_us, title_memory_reading_range, title_memory_readers_waiting, title_memory_remapped,
     title_pages_committed,
-    title_memory_remapping, title_memory_remapping_range, title_memory_remapping_try, title_memory_written, writing as kernel_will_write,
+    title_memory_remapping, title_memory_remapping_range, title_memory_remapping_ranges, title_memory_remapping_try, title_memory_written, writing as kernel_will_write,
     writing_hold as kernel_will_write_hold, written_through_view,
 };

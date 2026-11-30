@@ -1489,7 +1489,11 @@ extern "system" fn copy_page_mappings(
         unsafe { std::slice::from_raw_parts(batches, count as usize) }
     });
     let mut ok = true;
+    let timed = crate::map_once::begin();
+    let (mut ranges_asked, mut pages_asked) = (0u64, 0u64);
     let later = alias_later_mapper(this);
+    // With `VICTORY_MAP_ONCE=1`: the ranges gathered and mapped at once ([`crate::map_once`]).
+    let once = if later.is_none() { crate::map_once::mapper() } else { None };
     if later.is_none() {
         // What was asked for behind earlier calls lands first.
         crate::alias_later::drain();
@@ -1507,13 +1511,21 @@ extern "system" fn copy_page_mappings(
         }
     }
     let mut ops: Vec<crate::alias_later::AliasOp> = Vec::new();
-    let mut op = |to: u64, from: u64, len: u64, constant: bool| match (later, map_const) {
-        (Some(_), _) => {
-            ops.push(crate::alias_later::AliasOp { to, from, len, constant });
-            true
+    let mut op = |to: u64, from: u64, len: u64, constant: bool| {
+        ranges_asked += 1;
+        pages_asked += len / PAGE;
+        match (later, map_const) {
+            (Some(_), _) => {
+                ops.push(crate::alias_later::AliasOp { to, from, len, constant });
+                true
+            }
+            _ if once.is_some() => {
+                ops.push(crate::alias_later::AliasOp { to, from, len, constant });
+                true
+            }
+            (None, Some(fill)) if constant => fill(to, from, len),
+            _ => map(to, from, len),
         }
-        (None, Some(fill)) if constant => fill(to, from, len),
-        _ => map(to, from, len),
     };
     for b in batches.into_iter().flatten() {
         if b.ranges.is_null() {
@@ -1585,7 +1597,12 @@ extern "system" fn copy_page_mappings(
         && !ops.is_empty()
     {
         ok &= alias_later(this, later, &ops, map, map_const);
+    } else if let Some(once) = once
+        && !ops.is_empty()
+    {
+        ok &= crate::map_once::map(once, &ops, map, map_const);
     }
+    timed.end(ranges_asked, pages_asked, ok);
     if !ok {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::warn!(pool = format_args!("{pool:#x}"), "a page mapping failed"));
