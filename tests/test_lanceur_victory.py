@@ -193,6 +193,7 @@ REGLAGES = {
     "VICTORY_PRIORITY_LIVE": "1",
     "VICTORY_SHADOW_FAST": "1",
     "VICTORY_KEEP_PER_LIST": "1",
+    "VICTORY_REAL_OCCLUSION_STRICT": "1",
     "VICTORY_REFUSAL_RELIEF": "1",
     "VICTORY_UPLOAD_REFUSAL_SURVIVE": "1",
     "VICTORY_ASYNC_SUBMIT": "1",
@@ -921,16 +922,6 @@ def test_skip_build_fails_clearly_when_victory_exe_is_missing(tmp_path, faux_out
     assert not journal.exists() or journal.read_text(encoding="utf-8").strip() == ""
 
 
-def test_a_run_leaves_the_calling_powershell_environment_as_it_found_it(tmp_path, faux_outil):
-    # Kyle runs the launcher twice in one console: -Dred, the game folder and the tuned set must not stay behind.
-    apres = ("; Write-Output ('after: dred=[' + $env:VICTORY_D3D12_DRED + '] game=[' + $env:VICTORY_GAME_DIR + "
-             "'] discord=[' + $env:VICTORY_DISCORD + '] target=[' + ($env:CARGO_TARGET_DIR -ne $null) + ']')")
-    fini, appels, _, _ = _lancer(tmp_path, faux_outil, commande="-Dred" + apres)
-    assert fini.returncode == CODE_SORTIE_VICTORY, fini.stderr
-    assert appels[-1].startswith("victory run"), appels
-    assert "after: dred=[] game=[] discord=[] target=[True]" in fini.stdout, fini.stdout
-
-
 def test_freeze_guard_starts_the_watcher_and_keeps_the_game_log(tmp_path, faux_outil):
     # freezeguard #514: -FreezeGuard turns its three switches on, starts `victory guard` beside the game and writes
     # the game's log into the guard's folder too; the exit code still passes through. Off by default.
@@ -954,3 +945,13 @@ def test_freeze_guard_starts_the_watcher_and_keeps_the_game_log(tmp_path, faux_o
     fini, appels, _, _ = _lancer(tmp_path / "off", faux_outil)
     assert fini.returncode == CODE_SORTIE_VICTORY, fini.stderr
     assert not any(a.startswith("victory guard") for a in appels), appels
+
+
+def test_a_run_leaves_the_calling_powershell_environment_as_it_found_it(tmp_path, faux_outil):
+    # Kyle runs the launcher twice in one console: -Dred, the game folder and the tuned set must not stay behind.
+    apres = ("; Write-Output ('after: dred=[' + $env:VICTORY_D3D12_DRED + '] game=[' + $env:VICTORY_GAME_DIR + "
+             "'] discord=[' + $env:VICTORY_DISCORD + '] target=[' + ($env:CARGO_TARGET_DIR -ne $null) + ']')")
+    fini, appels, _, _ = _lancer(tmp_path, faux_outil, commande="-Dred" + apres)
+    assert fini.returncode == CODE_SORTIE_VICTORY, fini.stderr
+    assert appels[-1].startswith("victory run"), appels
+    assert "after: dred=[] game=[] discord=[] target=[True]" in fini.stdout, fini.stdout

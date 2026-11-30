@@ -6,7 +6,7 @@ use std::sync::mpsc::{Receiver, channel};
 
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     FindWindowW, IDCANCEL, IDNO, IDYES, MB_ICONWARNING, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO,
-    MB_YESNOCANCEL, MessageBoxW, PostMessageW, WM_CLOSE,
+    MB_YESNOCANCEL, MessageBoxW, PostMessageW, WM_COMMAND,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -47,19 +47,25 @@ pub fn ask(title: &str, text: &str, cancel: bool) -> Receiver<Answer> {
             });
         });
     if let Err(e) = spawned {
-        println!("freeze guard: no box ({e})");
+        say!("freeze guard: no box ({e})");
     }
     rx
 }
 
 /// Closes the box titled `title`, if it is up (a Yes / No / Cancel box answers Cancel).
 pub fn close(title: &str) {
+    press(title, IDCANCEL);
+}
+
+/// Presses button `id` (`IDYES`...) of the box titled `title`, if it is up: a Yes / No box takes
+/// no close, only a button.
+pub fn press(title: &str, id: i32) {
     let class = wide("#32770");
     let title = wide(title);
     // SAFETY: NUL-terminated strings; a null window is skipped.
     let hwnd = unsafe { FindWindowW(class.as_ptr(), title.as_ptr()) };
     if !hwnd.is_null() {
         // SAFETY: a window Windows found.
-        unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
+        unsafe { PostMessageW(hwnd, WM_COMMAND, id as usize, 0) };
     }
 }

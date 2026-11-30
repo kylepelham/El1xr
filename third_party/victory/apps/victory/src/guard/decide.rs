@@ -2,9 +2,13 @@
 //! (`victory_gpu::freeze_guard::files::Beat`). Pure: times are seconds since the watcher began.
 //!
 //! - Frames come: healthy (a loading screen presents too: 60 a second with `VICTORY_LOAD_FPS`).
-//! - No frame for [`Limits::freeze`] (in the world; [`Limits::boot`] before its first frame) but
-//!   shaders or pipelines still being made in that time: busy (a first start, a cold cache), up
-//!   to [`Limits::busy`] without a frame.
+//! - Before the world's first frame: no frame for [`Limits::boot`] but shaders or pipelines still
+//!   being made in the last [`Limits::freeze`]: busy (a first start, a cold cache: boot waits for
+//!   its pipelines), up to [`Limits::busy`] without a frame.
+//! - In the world, frames only: no frame for [`Limits::freeze`] is a freeze, whatever the shader
+//!   workers do. A world frame waits for its pipelines 12 s at most (`pipeline::make`'s loading
+//!   allowance), and the workers go on translating while the title thread is stuck (gpud request
+//!   20261130T152620970: 15 translations a second through a 25 s stall, which counted as busy).
 //! - Otherwise frozen. A heartbeat file no longer rewritten (every thread of the game stuck, or
 //!   paged out) changes nothing in it, so it ends the same way.
 //!
@@ -20,7 +24,7 @@ pub struct Limits {
     pub freeze: f64,
     /// The same before the world's first frame (boot, first loading).
     pub boot: f64,
-    /// Seconds without a frame a game still making shaders or pipelines is let run.
+    /// Seconds without a frame a game still making shaders or pipelines before the world is let run.
     pub busy: f64,
     /// Seconds with no heartbeat at all from the start before the watcher says so.
     pub start: f64,
@@ -129,7 +133,7 @@ impl Tracker {
         };
         if quiet < limit {
             Verdict::Healthy
-        } else if at - self.work_at < limits.freeze && quiet < limits.busy {
+        } else if !self.world && at - self.work_at < limits.freeze && quiet < limits.busy {
             Verdict::Busy { quiet }
         } else {
             Verdict::Frozen {
@@ -222,6 +226,20 @@ mod tests {
             Verdict::Frozen {
                 quiet: 160.0,
                 world: false
+            }
+        );
+    }
+
+    #[test]
+    fn shader_workers_busy_in_the_world_do_not_hide_a_freeze() {
+        // The title thread stuck at present in the world while workers translate 15 a second.
+        let v = run((0..40).map(|i| Some(beat(if i < 5 { i * 30 } else { 120 }, i * 15, true))));
+        assert_eq!(v[33], Verdict::Healthy);
+        assert_eq!(
+            v[34],
+            Verdict::Frozen {
+                quiet: 30.0,
+                world: true
             }
         );
     }
