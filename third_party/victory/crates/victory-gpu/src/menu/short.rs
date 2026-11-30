@@ -304,6 +304,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_SHADOW_TRACE_IDLE", "Without ray hits, the sun shadow trace runs no groups (no lit tiles)."),
     ("VICTORY_SHARDED_READ_LOCKS", "View lookups and buffer finds take a lock shard of their own thread."),
     ("VICTORY_SHARED_CONVERSIONS", "A shader two threads miss at once is translated once and shared."),
+    ("VICTORY_SHARED_POOL_SPLIT", "Windows of title memory get pool blocks of their own, so idle ones free them."),
     ("VICTORY_SKIN_FILL", "Fills skin's probe radiance atlas with ambient light before skin draws."),
     ("VICTORY_SKIN_WATCH", "Logs per frame how skin lighting passes ran and what they wrote."),
     ("VICTORY_SKIN_WATCH_TARGET", "Makes the skin watch read skin lighting draws' target N, not the first."),
