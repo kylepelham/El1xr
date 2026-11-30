@@ -291,6 +291,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_RAMLINE_BESIDE", "Memory lines and heap trim off the present (present spikes)."),
     ("VICTORY_RAW_CHECK", "Skips indirect draws whose records exceed the limits."),
     ("VICTORY_RAW_INDIRECT_BARRIER", "Flushes compute-written indirect arguments before raw draws."),
+    ("VICTORY_RAW_LOAD_X4", "Raw buffer reads load four dwords at a time."),
     ("VICTORY_RAYMISS_LEAVE_OUT", "Skip sky ray-miss on opaque/alpha layers; removes indoor white grain."),
     ("VICTORY_READ_BACK_POOL", "Reuses read-back buffers across lists instead of making new ones."),
     ("VICTORY_REAL_OCCLUSION_QUERIES", "Runs real GPU occlusion queries instead of always reporting visible."),
