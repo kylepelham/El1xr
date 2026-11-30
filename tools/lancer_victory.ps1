@@ -476,6 +476,8 @@ if (-not $NoTunedSettings) {
         VICTORY_TRAINER_NEVER_FLAG       = '1'         # modmenu r32: never wanted holds (r33: stars stayed gone 37 s)
         VICTORY_TRAINER_PLACE            = '1'         # modmenu r34/r35: spawned vehicles on dry land or the nearest road, wheels down
         VICTORY_MENU_V2                  = '1'         # modux r4-r7: F8 menu v2 (categories, search, favourites, weapons with the 9-slot limit)
+        VICTORY_REFUSAL_RELIEF           = '1'         # lowmem r26: on an out-of-memory refusal, pools free their empty blocks (no-op until memory runs out)
+        VICTORY_UPLOAD_REFUSAL_SURVIVE   = '1'         # lowmem r27: a refused upload steps down and retries instead of ending the run (friend's crash after a save reload)
     }
     foreach ($name in $tuned.Keys) {
         Set-Item -Path "Env:$name" -Value $tuned[$name]
