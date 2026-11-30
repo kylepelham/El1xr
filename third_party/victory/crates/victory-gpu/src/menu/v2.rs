@@ -141,6 +141,11 @@ pub enum Act {
         game: String,
         name: String,
     },
+    /// Puts a carried weapon in the player's hands.
+    Equip {
+        game: String,
+        name: String,
+    },
     Place(&'static crate::modmenu::places::Place),
     Toggle(Opt),
     /// Reads what the player carries again.
@@ -340,13 +345,18 @@ pub fn rows(model: &dyn MenuModel, page: Page, search: &str) -> Vec<Row> {
             v
         }
         Page::Carrying => {
-            let mut v: Vec<Row> = match data::carried() {
-                Some((names, _)) => names
-                    .into_iter()
-                    .map(|n| Row::new(n, "", "A weapon you carry.", Act::Show))
-                    .collect(),
-                None => Vec::new(),
-            };
+            let mut v: Vec<Row> = data::weapons()
+                .into_iter()
+                .filter(|w| w.carried)
+                .map(|w| {
+                    if data::GIVE_WORKS {
+                        let help = "Enter puts it in your hands.";
+                        Row::new(w.name.clone(), "", help, Act::Equip { game: w.game, name: w.name })
+                    } else {
+                        Row::new(w.name, "", "A weapon you carry.", Act::Show)
+                    }
+                })
+                .collect();
             v.push(Row::new(
                 "Read again",
                 "",
@@ -623,6 +633,7 @@ impl Nav {
         match self.rows(model).get(selected).map(|r| &r.act) {
             Some(Act::Spawn { .. }) => "spawn",
             Some(Act::Give { .. }) => "give",
+            Some(Act::Equip { .. }) => "equip",
             Some(Act::Place(_)) => "go",
             Some(Act::Toggle(_)) => "switch",
             Some(Act::Entry(_) | Act::Refresh | Act::Say(_)) => "use",
@@ -788,6 +799,7 @@ impl Nav {
                     _ if !enter => return false,
                     Act::Spawn { model: m, name } => menu.status = Some(spawn(model, m, name)),
                     Act::Give { game, name } => menu.status = Some(give(game, name)),
+                    Act::Equip { game, name } => menu.status = Some(equip(game, name)),
                     Act::Refresh => {
                         data::refresh_carried();
                         menu.status = Some("Reading what you carry".into());
@@ -868,6 +880,12 @@ fn give(game: &str, name: &str) -> String {
         cheat::extra(&w);
     }
     format!("Giving the {name}")
+}
+
+/// Puts the carried weapon `game` in the player's hands; the toast.
+fn equip(game: &str, name: &str) -> String {
+    crate::modmenu::cheat::extra(&format!("equip {game}"));
+    format!("Taking out the {name}")
 }
 
 #[cfg(test)]

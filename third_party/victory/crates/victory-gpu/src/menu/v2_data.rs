@@ -36,7 +36,8 @@ pub struct Weapon {
 }
 
 /// Whether giving weapons works in this build: off until modmenu proves give and equip in game
-/// (r31); the rows say "Not working yet" meanwhile.
+/// (weapons v3 through the game's inventory functions, posted 16:10, unproven); the group pages
+/// carry one "not working yet" row meanwhile and carried weapons are not equipped.
 pub const GIVE_WORKS: bool = false;
 
 /// How many weapons the player may carry; unmeasured (`None`: no replace slot yet).
@@ -185,16 +186,14 @@ pub fn carried() -> Option<(Vec<String>, Option<u64>)> {
     Some((names, survey::inventory().1))
 }
 
-/// The words that give `game` (with GTA V's replace slot when the player is at the limit):
-/// drop the weapon in hand, give, equip.
+/// The words that give `game` (modmenu's weapons v3, exp/modmenu 6b371293): give then equip, or
+/// at the carry limit `swap` (GTA V's replace slot: modmenu drops the weapon in hand, gives,
+/// equips).
 pub fn give_words(game: &str, at_limit: bool) -> Vec<String> {
-    let mut w = Vec::new();
     if at_limit {
-        w.push("drop".to_string());
+        return vec![format!("swap {game}")];
     }
-    w.push(format!("give {game}"));
-    w.push(format!("equip {game}"));
-    w
+    vec![format!("give {game}"), format!("equip {game}")]
 }
 
 /// How many recent spawns are kept.
@@ -347,6 +346,6 @@ mod tests {
         assert_eq!(class_title(7, &list), "Super");
         assert_eq!(class_title(28, &list), "C", "named by its one model");
         assert_eq!(give_words("WEAPON_SMG_MICRO", false), ["give WEAPON_SMG_MICRO", "equip WEAPON_SMG_MICRO"]);
-        assert_eq!(give_words("X", true)[0], "drop");
+        assert_eq!(give_words("X", true), ["swap X"], "modmenu's swap is the replace slot");
     }
 }
