@@ -8383,6 +8383,7 @@ impl Meter {
         crate::gpucost::log(frames, ms);
         crate::submit_chunk::line(frames);
         crate::copy_profile::line(frames);
+        crate::copy_again::line(frames);
         crate::watch::reservation_line(frames);
         crate::alias_later::line(frames);
         crate::list::sample_mask_line(frames);
