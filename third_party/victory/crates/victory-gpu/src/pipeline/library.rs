@@ -559,6 +559,9 @@ fn library() -> Option<&'static Library> {
             {
                 unlisted(d);
             }
+            if let (Some(d), Some(cap)) = (DIR.get(), super::library_cap::cap()) {
+                super::library_cap::at_open(d, &[LIBRARY_FILE, NEXT_FILE], cap);
+            }
             let blob = DIR.get().map_or(Blob::None, |d| Blob::of(d));
             let library = open(&device, blob);
             if library.is_none() {
@@ -732,6 +735,11 @@ pub(crate) fn pipeline(
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
     let wide = HSTRING::from(name);
+    // A compile: draws waiting for it may stop (`make::compile_begins`).
+    let create = || {
+        super::make::compile_begins();
+        create()
+    };
     if super::library_beside::around(LIBRARY.get().is_some()) {
         MADE.fetch_add(1, Ordering::Relaxed);
         return create();
@@ -793,6 +801,9 @@ pub(crate) fn pipeline(
 }
 
 fn store(library: &Library, name: &HSTRING, pso: &ID3D12PipelineState) {
+    if super::library_cap::past() {
+        return;
+    }
     let _call = call("store", &name.to_string());
     // SAFETY: a live pipeline; a name already stored (a description that
     // differs) is refused, which leaves the library as it was.
@@ -873,7 +884,11 @@ pub(crate) fn save(now: bool) {
         if !used_changed && !due {
             return;
         }
+        // SAFETY: a plain query.
+        let size_now = || unsafe { library.library.GetSerializedSize() } as u64;
         if !due {
+            0
+        } else if super::library_cap::at_save_now(dir, size_now) {
             0
         } else {
             // SAFETY: a plain query.
@@ -941,10 +956,26 @@ fn serialise(library: &ID3D12PipelineLibrary1, tmp: &std::path::Path, size: usiz
         // SAFETY: a buffer of the size the library asks for.
         return unsafe { library.Serialize(file.bytes_mut()) }.map_err(failed);
     }
-    let mut bytes = vec![0u8; size];
+    if mapped() {
+        let why = std::io::Error::last_os_error();
+        tracing::warn!(bytes = size, error = %why, "the new host pipeline library's file could not be made and mapped: written through a buffer");
+    }
+    let mut bytes = zeroed(size)?;
     // SAFETY: a buffer of the size the library asks for.
     unsafe { library.Serialize(&mut bytes) }.map_err(failed)?;
     std::fs::write(tmp, &bytes)
+}
+
+/// (lowmem #463) `size` zeroed bytes, or an error when the heap has no
+/// block that large: a save is then skipped, where `vec![0; size]` ended the
+/// process (`memory allocation of 711260526 bytes failed` on a 31 GB PC).
+fn zeroed(size: usize) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(size).map_err(|e| {
+        std::io::Error::new(std::io::ErrorKind::OutOfMemory, format!("no buffer of {size} bytes for the library: {e}"))
+    })?;
+    bytes.resize(size, 0);
+    Ok(bytes)
 }
 
 /// Renames the written library `tmp` over the library's file in `dir`. This
@@ -952,9 +983,21 @@ fn serialise(library: &ID3D12PipelineLibrary1, tmp: &std::path::Path, size: usiz
 /// the mapping goes on reading the old one for as long as a handle on it
 /// is open ([`holds`]; with none, only the pages in memory at that moment
 /// stay: the rest read as zeros). Where a system refuses, the new library
-/// is left beside it as [`NEXT_FILE`] for the next start.
+/// is left beside it as [`NEXT_FILE`] for the next start. A [`NEXT_FILE`] an
+/// earlier save of this run left is removed once a later one is renamed in
+/// place: [`Blob::of`] would otherwise put that older library over the newer
+/// one at the next start, and every pipeline saved since would be made again.
 fn replace_library(dir: &std::path::Path, tmp: &std::path::Path) -> std::io::Result<()> {
-    std::fs::rename(tmp, dir.join(LIBRARY_FILE)).or_else(|_| std::fs::rename(tmp, dir.join(NEXT_FILE)))
+    if std::fs::rename(tmp, dir.join(LIBRARY_FILE)).is_err() {
+        return std::fs::rename(tmp, dir.join(NEXT_FILE));
+    }
+    let next = dir.join(NEXT_FILE);
+    if next.exists()
+        && let Err(e) = std::fs::remove_file(&next)
+    {
+        tracing::warn!(error = %e, "an older host pipeline library left beside the library could not be removed: the next start takes it");
+    }
+    Ok(())
 }
 
 /// Writes `bytes` to a temporary file beside `path`, then renames it over
@@ -1032,6 +1075,13 @@ mod tests {
             writes + u32::from(library_due(true, added, 0))
         };
         assert_eq!((writes(false), writes(true)), (43, 4));
+    }
+
+    #[test]
+    fn a_library_buffer_the_heap_cannot_give_is_an_error() {
+        let refused = zeroed(isize::MAX as usize).unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::OutOfMemory);
+        assert_eq!(zeroed(3).unwrap(), [0, 0, 0]);
     }
 
     #[test]
@@ -1238,6 +1288,39 @@ mod tests {
         // The next start reads the new one, wherever the save left it.
         assert_eq!(Blob::of(dir.path()).bytes(), &new[..]);
         assert!(!dir.path().join(NEXT_FILE).exists());
+    }
+
+    /// A save refused in place leaves its library beside the file; a later
+    /// save of the run renamed in place removes that older one, and the next
+    /// start reads the newest library (audit round 3 #17).
+    #[test]
+    fn a_later_save_in_place_removes_the_library_left_beside() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, next) = (dir.path().join(LIBRARY_FILE), dir.path().join(NEXT_FILE));
+        std::fs::write(&path, b"first").unwrap();
+        // What a save the system refused in place left.
+        std::fs::write(&next, b"second").unwrap();
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, b"third").unwrap();
+        replace_library(dir.path(), &tmp).unwrap();
+        assert!(!tmp.exists());
+        assert!(!next.exists(), "the older library beside is removed");
+        assert_eq!(std::fs::read(&path).unwrap(), b"third");
+        assert_eq!(Blob::of(dir.path()).bytes(), b"third");
+    }
+
+    /// Nothing else beside the library is touched by a save in place.
+    #[test]
+    fn a_save_in_place_leaves_the_other_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(LIBRARY_FILE);
+        let other = dir.path().join(EARLY_FILE);
+        std::fs::write(&other, b"keys").unwrap();
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, b"lib").unwrap();
+        replace_library(dir.path(), &tmp).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"lib");
+        assert_eq!(std::fs::read(&other).unwrap(), b"keys");
     }
 
     /// The bytes at `at` of the pattern the test below writes.

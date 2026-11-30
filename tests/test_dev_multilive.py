@@ -254,3 +254,6 @@ def test_per_arm_visuals_make_a_strip_and_flag_a_changed_b_snap(tmp_path):
     assert all(Path(p["sheet"]).exists() for p in arm["pairs"])
     again = dev_multivis.update("01_ml", info, snaps, tmp_path / "autovis")
     assert again == summary and "FOO=1: snaps A" in dev_multivis.lines(summary)[0]
+    (tmp_path / "autovis" / "01_ml" / "multilive.json").write_text('{"sig": {', encoding="utf-8")
+    assert dev_multivis.update("01_ml", info, snaps, tmp_path / "autovis")["arms"]["FOO=1"]["flagged"] == arm["flagged"], \
+        "a truncated cache is rebuilt, not a crash"
