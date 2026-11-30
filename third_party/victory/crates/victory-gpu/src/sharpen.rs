@@ -65,7 +65,7 @@ fn strength_bits(value: Option<&str>) -> u64 {
 }
 
 static STRENGTH: victory_core::settings::Live =
-    victory_core::settings::Live::new(SWITCH, strength_bits);
+    victory_core::settings::Live::new("VICTORY_SHARPEN", strength_bits);
 
 /// The sharpness now (`VICTORY_SHARPEN`, live).
 pub(crate) fn strength() -> f32 {
