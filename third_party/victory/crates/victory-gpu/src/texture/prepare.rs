@@ -568,11 +568,23 @@ fn run() {
 /// it.
 fn work(job: &Job) -> Outcome {
     let resource = job.resource as This;
-    if !crate::resource::host_copy_made(resource) && !crate::resource::room_lately() {
-        return Outcome::NoRoom;
+    // (`VICTORY_FILL_FREE_PIECES`) Without room, made only in a free piece of the blocks.
+    let gap = if !crate::resource::host_copy_made(resource) && !crate::resource::room_lately() {
+        if !crate::texpool::fill_free_on() {
+            return Outcome::NoRoom;
+        }
+        Some(crate::texpool::FillFree::new())
+    } else {
+        None
+    };
+    let host = crate::resource::host_copy(resource);
+    let in_gap = gap.is_some();
+    if let Some(gap) = gap {
+        gap.outcome(host.is_some());
     }
-    let Some(host) = crate::resource::host_copy(resource) else {
-        return Outcome::Done(None);
+    let Some(host) = host else {
+        // Off: as before. In a gap: none found, it waits as for room.
+        return if in_gap { Outcome::NoRoom } else { Outcome::Done(None) };
     };
     if !super::title_written(&host.texture) {
         return Outcome::Done(None);
