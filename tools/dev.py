@@ -41,6 +41,7 @@ import dev_stats
 import dev_throttle
 import dev_train
 import dev_gpud
+import dev_seed
 import dev_serve
 import dev_trainer
 import dev_until
@@ -193,6 +194,9 @@ def throttled(name: str, whole: bool = True):
                 )
                 return 1
             ensure_coord_dirs()
+            if name in ("build", "test", "gate") and dev_seed.enabled():
+                dev_seed.seed(REPO_ROOT, dev_seed.profiles_for(name, args), dev_throttle.disk_free_gb,
+                              out=lambda line: print(line, flush=True))
             dev_throttle.resume_stale_builds(LOCKS_DIR, out=lambda line: print(line, flush=True))
             dev_throttle.below_normal_priority()
             dev_throttle.take_preempted(LOCKS_DIR)  # an earlier process's with this pid
@@ -840,7 +844,7 @@ def cmd_test(args: argparse.Namespace) -> int:
     ok, _build, fields = dev_gate.gate(
         VICTORY_DIR, REPO_ROOT, COORD_DIR, DEV_DIR / "test.log", args.crate, build_slot("test"),
         lambda: wait_for_game_room("test"),
-        card_tests("test"),
+        gate_card_guard("test", getattr(args, "card", False), []),
     )
     print(_dev_line("test", ok, fields))
     return 0 if ok else 1
@@ -2334,6 +2338,9 @@ def build_parser() -> argparse.ArgumentParser:
         "test", help="Build, then run every workspace test binary, cargo xtask policy and pytest at once."
     )
     p_test.add_argument("--crate", help="Limit cargo tests to a single workspace crate (-p).")
+    p_test.add_argument("--card", action="store_true",
+                        help="Wait for the gpu lock and run the hardware card tests; by default, while a game run "
+                             "holds the card, they skip.")
     p_test.set_defaults(func=cmd_test)
 
     p_gate = sub.add_parser("gate", help="Merge gate: `test` over the whole workspace, failing on any warning.")

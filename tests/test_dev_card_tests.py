@@ -194,6 +194,8 @@ def test_while_a_game_run_holds_the_card_a_gate_does_not_wait_and_its_tests_skip
     monkeypatch.setattr(dev.dev_throttle, "resume_stale_builds", lambda *_a, **_k: None)
     monkeypatch.setattr(dev, "DEV_DIR", tmp_path)
     monkeypatch.delenv(dev.NO_CARD_ENV, raising=False)
+    monkeypatch.setattr(dev, "wait_for_game_room", lambda _name: None)
+    monkeypatch.setenv("ANYXBOXX_SEED", "0")
     held = [True]
     monkeypatch.setattr(dev.dev_throttle, "held_by_other", lambda _p: held[0])
     monkeypatch.setattr(dev.dev_throttle, "card_tests",
