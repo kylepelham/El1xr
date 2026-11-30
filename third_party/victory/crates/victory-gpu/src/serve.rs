@@ -98,6 +98,25 @@ fn answer(
     out
 }
 
+/// [`answer`] for a request file's bytes: one that is not UTF-8 runs
+/// nothing and is answered as failed, so it is not read again forever.
+fn answer_bytes(
+    id: &str,
+    bytes: Vec<u8>,
+    run: &mut dyn FnMut(&Command) -> Result<String, String>,
+) -> Vec<String> {
+    match String::from_utf8(bytes) {
+        Ok(text) => answer(id, &text, run),
+        Err(e) => vec![
+            format!(
+                "serve: request {id} read failed (not UTF-8 at byte {}; nothing run)",
+                e.utf8_error().valid_up_to()
+            ),
+            format!("serve: request {id} done"),
+        ],
+    }
+}
+
 fn take(dir: &Path) -> Vec<PathBuf> {
     let mut reqs: Vec<PathBuf> = std::fs::read_dir(dir)
         .map(|rd| {
@@ -117,11 +136,11 @@ fn serve(dir: PathBuf) {
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            let text = match std::fs::read_to_string(&req) {
-                Ok(t) => t,
+            let bytes = match std::fs::read(&req) {
+                Ok(b) => b,
                 Err(_) => continue,
             };
-            let lines = answer(&id, &text, &mut run_one);
+            let lines = answer_bytes(&id, bytes, &mut run_one);
             for l in &lines {
                 tracing::info!("{l}");
             }
@@ -198,6 +217,25 @@ mod tests {
         );
         assert_eq!(out[2], "serve: request 0007 snap failed (snaps off)");
         assert_eq!(out[3], "serve: request 0007 done");
+    }
+
+    #[test]
+    fn a_request_that_is_not_utf8_runs_nothing_and_is_answered() {
+        let mut ran = 0;
+        let out = answer_bytes("0009", b"mark a\n\xff\xfeexit\n".to_vec(), &mut |_| {
+            ran += 1;
+            Ok(String::new())
+        });
+        assert_eq!(ran, 0);
+        assert_eq!(
+            out,
+            [
+                "serve: request 0009 read failed (not UTF-8 at byte 7; nothing run)",
+                "serve: request 0009 done"
+            ]
+        );
+        let out = answer_bytes("0010", b"mark a\n".to_vec(), &mut |_| Ok(String::new()));
+        assert_eq!(out[0], "serve: request 0010 mark a ok");
     }
 
     #[test]
