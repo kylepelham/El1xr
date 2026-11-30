@@ -123,6 +123,8 @@ mod indirect_prof;
 #[cfg(windows)]
 mod table_miss;
 #[cfg(windows)]
+mod heap_mirror_why;
+#[cfg(windows)]
 mod bake_watch;
 #[cfg(windows)]
 mod bake_whole;

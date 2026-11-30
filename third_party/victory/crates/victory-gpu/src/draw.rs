@@ -2466,7 +2466,11 @@ impl State {
             STORES.set(t.stores);
             {
                 let _lap = BindLap::start(2);
+                let why = crate::heap_mirror_why::on().then(std::time::Instant::now);
                 self.tables(list, &t.tables, compute, &mut made);
+                if let Some(began) = why {
+                    crate::heap_mirror_why::bind(began, !made.is_empty());
+                }
             }
             STORES.set(true);
             if list.take_plane_clobbered() {
@@ -5217,6 +5221,10 @@ impl State {
             if needs_snapshot {
                 fresh.insert(slot);
                 fresh_count += 1;
+            }
+            if crate::heap_mirror_why::on() {
+                let heap = table.and_then(|t| self.heap_of(t));
+                crate::heap_mirror_why::table_group(group, table, heap, needs_snapshot);
             }
         }
         if !(fast_alloc_on && fresh_count == plan.groups.len()) {
