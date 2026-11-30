@@ -43,9 +43,30 @@ pub(crate) fn cap() -> u64 {
     CAP.get()
 }
 
+/// `VICTORY_HEAP_PASS_CAP_INDEX=1` (live): slots shaders pick by index are always taken in the
+/// pass they fall due, whatever the cap; the cap bounds only slots left to their draws (a
+/// table's). Without it an index-picked slot over the cap waits a pass or more, showing its
+/// previous view meanwhile; the `heap pass cap:` line counts those (`index_left`).
+pub(crate) fn index_all() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_INDEX.get() {
+        return on;
+    }
+    static ON: victory_core::settings::Live =
+        victory_core::settings::Live::new("VICTORY_HEAP_PASS_CAP_INDEX", |v| u64::from(v.is_some_and(|v| v.trim() == "1")));
+    ON.get_bool()
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_INDEX: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// The slots this pass takes in, from `due` (sorted) and what earlier passes left
-/// (`picked.carry`), at most [`cap`] of them, those `left_to_draws` says are a table's last.
-/// What is not taken stays in `picked.carry`. With no cap, everything left is taken at once.
+/// (`picked.carry`), at most [`cap`] of them, those `left_to_draws` says are a table's last
+/// (with [`index_all`], every index-picked one whatever the cap). What is not taken stays in
+/// `picked.carry`, with the capped pass it was first left at. With no cap, everything left is
+/// taken at once.
 pub(crate) fn cut<C>(
     picked: &mut crate::heap_pass::Picked<C>,
     due: Vec<u32>,
@@ -55,55 +76,88 @@ pub(crate) fn cut<C>(
     if cap == 0 && picked.carry.is_empty() {
         return due;
     }
-    let mut all = due;
+    picked.cap_passes += 1;
+    let now = picked.cap_passes;
+    let mut all: Vec<(u32, u64)> = due.into_iter().map(|s| (s, now)).collect();
     if !picked.carry.is_empty() {
         all.append(&mut picked.carry);
+        // By slot, the oldest first; one of each slot, which keeps its oldest pass.
         all.sort_unstable();
-        all.dedup();
+        all.dedup_by_key(|e| e.0);
     }
     if cap == 0 || all.len() as u64 <= cap {
-        return all;
+        return all.into_iter().map(|e| e.0).collect();
     }
-    let (mut taken, mut tabled): (Vec<u32>, Vec<u32>) =
-        all.into_iter().partition(|&s| !left_to_draws(s));
+    let (mut taken, mut tabled): (Vec<(u32, u64)>, Vec<(u32, u64)>) =
+        all.into_iter().partition(|&(s, _)| !left_to_draws(s));
     let cap = cap as usize;
+    let mut index_left = Vec::new();
+    // What waits longest is taken first (then by slot), so no slot is left for good.
+    let by_age = |v: &mut Vec<(u32, u64)>| v.sort_unstable_by_key(|&(s, at)| (at, s));
     if taken.len() > cap {
-        let rest = taken.split_off(cap);
-        tabled.splice(0..0, rest);
+        if !index_all() {
+            by_age(&mut taken);
+            index_left = taken.split_off(cap);
+        }
     } else {
         let room = cap - taken.len();
+        by_age(&mut tabled);
         let rest = tabled.split_off(room.min(tabled.len()));
         taken.append(&mut tabled);
         tabled = rest;
     }
+    let oldest = |v: &[(u32, u64)]| v.iter().map(|e| now - e.1).max().unwrap_or(0);
+    note(Note {
+        taken: taken.len(),
+        left: tabled.len() + index_left.len(),
+        index_left: index_left.len(),
+        index_oldest: oldest(&index_left),
+        oldest: oldest(&tabled).max(oldest(&index_left)),
+    });
+    let mut carry = index_left;
+    carry.append(&mut tabled);
+    carry.sort_unstable();
+    picked.carry = carry;
     // The pass takes its slots in index order, as uncapped.
+    let mut taken: Vec<u32> = taken.into_iter().map(|e| e.0).collect();
     taken.sort_unstable();
-    tabled.sort_unstable();
-    note(taken.len(), tabled.len());
-    picked.carry = tabled;
     taken
+}
+
+struct Note {
+    taken: usize,
+    left: usize,
+    index_left: usize,
+    index_oldest: u64,
+    oldest: u64,
 }
 
 static PASSES: AtomicU64 = AtomicU64::new(0);
 static TAKEN: AtomicU64 = AtomicU64::new(0);
 static LEFT_MOST: AtomicU64 = AtomicU64::new(0);
+static INDEX_LEFT_MOST: AtomicU64 = AtomicU64::new(0);
+static INDEX_PASSES: AtomicU64 = AtomicU64::new(0);
+static INDEX_OLDEST: AtomicU64 = AtomicU64::new(0);
+static OLDEST: AtomicU64 = AtomicU64::new(0);
 static LAST_MS: AtomicU64 = AtomicU64::new(0);
 static LINES: AtomicU64 = AtomicU64::new(0);
 
-fn note(taken: usize, left: usize) {
+fn note(n: Note) {
     PASSES.fetch_add(1, Relaxed);
-    TAKEN.fetch_add(taken as u64, Relaxed);
-    LEFT_MOST.fetch_max(left as u64, Relaxed);
+    TAKEN.fetch_add(n.taken as u64, Relaxed);
+    LEFT_MOST.fetch_max(n.left as u64, Relaxed);
+    INDEX_LEFT_MOST.fetch_max(n.index_left as u64, Relaxed);
+    if n.index_left > 0 {
+        INDEX_PASSES.fetch_add(1, Relaxed);
+    }
+    INDEX_OLDEST.fetch_max(n.index_oldest, Relaxed);
+    OLDEST.fetch_max(n.oldest, Relaxed);
     if cfg!(test) {
         return;
     }
     let now = crate::host::now_ms();
     let last = LAST_MS.load(Relaxed);
-    if now < last + 1000
-        || LAST_MS
-            .compare_exchange(last, now, Relaxed, Relaxed)
-            .is_err()
-    {
+    if now < last + 1000 || LAST_MS.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
         return;
     }
     if LINES.fetch_add(1, Relaxed) >= LINES_MOST {
@@ -113,9 +167,14 @@ fn note(taken: usize, left: usize) {
         capped_passes = PASSES.swap(0, Relaxed),
         taken = TAKEN.swap(0, Relaxed),
         left_most = LEFT_MOST.swap(0, Relaxed),
-        left_now = left,
+        left_now = n.left,
+        oldest_passes = OLDEST.swap(0, Relaxed),
+        index_left_most = INDEX_LEFT_MOST.swap(0, Relaxed),
+        index_left_passes = INDEX_PASSES.swap(0, Relaxed),
+        index_oldest_passes = INDEX_OLDEST.swap(0, Relaxed),
+        index_all = index_all(),
         cap = cap(),
-        "heap pass cap: capped passes in the last second, slots they took, most left for later (VICTORY_HEAP_PASS_CAP)"
+        "heap pass cap: capped passes in the last second, slots they took, most left for later, the longest a left slot waited (passes, about frames); of the left, index-picked ones (VICTORY_HEAP_PASS_CAP, _INDEX)"
     );
 }
 
@@ -217,6 +276,40 @@ mod tests {
             vec![7, 9],
             "off: as uncapped"
         );
+        TEST_CAP.set(None);
+    }
+
+    /// Index-picked slots over the cap wait, oldest first; with `_INDEX` they never wait.
+    #[test]
+    fn index_picked_slots_wait_only_without_the_index_switch() {
+        TEST_CAP.set(Some(10));
+        let mut p: Picked<u32> = Picked::new(false);
+        let none_tabled = |_: u32| false;
+        assert_eq!(cut(&mut p, (0..25).collect(), none_tabled), (0..10).collect::<Vec<_>>());
+        assert_eq!(p.carry.len(), 15, "index-picked slots carried");
+        assert!(p.carry.iter().all(|&(_, at)| at == 1));
+        let next = cut(&mut p, vec![5_000, 1], none_tabled);
+        assert_eq!(next, (10..20).collect::<Vec<_>>(), "the oldest first, not the lowest slots");
+        // A table slot of a high index is not left for good behind new low ones.
+        let mut r: Picked<u32> = Picked::new(false);
+        let all_tabled = |_: u32| true;
+        TEST_CAP.set(Some(1));
+        assert_eq!(cut(&mut r, vec![900, 901], all_tabled), vec![900]);
+        assert!(r.carry.iter().any(|e| e.0 == 901));
+        let mut waited = 0;
+        while r.carry.iter().any(|e| e.0 == 901) {
+            cut(&mut r, vec![waited as u32 % 50, 50 + waited as u32 % 50], all_tabled);
+            waited += 1;
+            assert!(waited < 5, "slot 901 starved");
+        }
+        TEST_CAP.set(Some(10));
+        TEST_INDEX.set(Some(true));
+        let mut q: Picked<u32> = Picked::new(false);
+        let tabled = |s: u32| s >= 20;
+        let all = cut(&mut q, (0..40).collect(), tabled);
+        assert_eq!(all, (0..20).collect::<Vec<_>>(), "every index-picked slot, the cap all used");
+        assert_eq!(q.carry.iter().map(|e| e.0).collect::<Vec<_>>(), (20..40).collect::<Vec<_>>());
+        TEST_INDEX.set(None);
         TEST_CAP.set(None);
     }
 

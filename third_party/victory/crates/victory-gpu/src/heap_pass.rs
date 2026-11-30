@@ -134,8 +134,11 @@ pub(crate) struct Picked<C> {
     /// The slots of the net under way that are left (sorted), from `net_next` on, and the
     /// first slot index the next part covers.
     net_left: Vec<u32>,
-    /// Due slots a capped pass left for the next (`crate::heap_pass_cap`).
-    pub(crate) carry: Vec<u32>,
+    /// Due slots a capped pass left for the next, with the pass of the cap they were first
+    /// left at (`crate::heap_pass_cap`).
+    pub(crate) carry: Vec<(u32, u64)>,
+    /// Capped passes so far (`crate::heap_pass_cap`).
+    pub(crate) cap_passes: u64,
     net_next: usize,
     net_from: u32,
     /// Parts of the net under way: done, and how many in all; whether the last plan took one.
@@ -168,6 +171,7 @@ impl<C: Clone> Picked<C> {
             net_spread: 0,
             net_left: Vec::new(),
             carry: Vec::new(),
+            cap_passes: 0,
             net_next: 0,
             net_from: 0,
             net_parts: (0, 0),
