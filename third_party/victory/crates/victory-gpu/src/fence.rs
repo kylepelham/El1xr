@@ -129,19 +129,35 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         return S_OK;
     }
     if event.is_null() {
+        // (auditfix #506) `VICTORY_FENCE_NULL_BLOCK`: blocks until the value is reached.
+        #[cfg(windows)]
+        if let Some(cap) = crate::fence_block::cap() {
+            drop(waiters);
+            let since = std::time::Instant::now();
+            if crate::host::late() {
+                crate::host::settle_for_fence();
+            }
+            let reached = wait_until(&fence.value, value, cap);
+            crate::fence_block::waited(value, since.elapsed(), reached, true);
+            return if reached { S_OK } else { E_NOTIMPL };
+        }
         // With submissions sent to the card and not waited for
         // (`crate::host::late`) the signal may be behind them: they are
         // settled, which sets it.
         #[cfg(windows)]
         if crate::host::late() {
             drop(waiters);
+            let since = std::time::Instant::now();
             crate::host::settle_for_fence();
-            if wait_until(&fence.value, value, std::time::Duration::from_millis(250)) {
+            let reached = wait_until(&fence.value, value, std::time::Duration::from_millis(250));
+            crate::fence_block::waited(value, since.elapsed(), reached, false);
+            if reached {
                 return S_OK;
             }
             tracing::warn!(value, "blocking fence wait timed out");
             return E_NOTIMPL;
         }
+        crate::fence_block::waited(value, std::time::Duration::ZERO, false, false);
         // shortcut: a null event means "block until reached"; nothing can
         // reach it while no GPU work runs, so fail instead of hanging.
         tracing::warn!(value, "blocking fence wait not implemented");
@@ -310,6 +326,40 @@ mod tests {
         assert_eq!(slot::<Flags>(queried, 0x58)(queried), 0x2);
         assert_eq!(slot::<Release>(queried, 0x10)(queried), 1);
         assert_eq!(slot::<Release>(f, 0x10)(f), 0);
+    }
+
+    /// (auditfix #506) With `VICTORY_FENCE_NULL_BLOCK` a null event blocks the caller until
+    /// another thread moves the fence there, and gives up at the cap.
+    #[cfg(windows)]
+    #[test]
+    fn a_null_event_blocks_until_the_value_is_reached() {
+        use victory_core::settings::{Applied, set};
+        let _one = crate::fence_block::tests::ONE.lock().unwrap_or_else(|e| e.into_inner());
+        if std::env::var_os("VICTORY_FENCE_NULL_BLOCK").is_some() {
+            return;
+        }
+        let mut f = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), 1, 0, &FENCE_IIDS[0], &mut f), S_OK);
+        let addr = f as usize;
+        let wait = slot::<extern "system" fn(This, u64, *mut c_void) -> HRESULT>(f, 0x48);
+        let before = crate::fence_block::taken();
+        assert_eq!(set("VICTORY_FENCE_NULL_BLOCK", "2000"), Ok(Applied::Now));
+        let signaller = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            signal(addr as This, 5);
+        });
+        let hr = wait(f, 5, std::ptr::null_mut());
+        let reached = completed(f);
+        assert_eq!(set("VICTORY_FENCE_NULL_BLOCK", "40"), Ok(Applied::Now));
+        let gave_up = wait(f, 9, std::ptr::null_mut());
+        assert_eq!(set("VICTORY_FENCE_NULL_BLOCK", ""), Ok(Applied::Now));
+        signaller.join().unwrap();
+        assert_eq!(hr, S_OK);
+        assert_eq!(reached, 5, "returned before the value was reached");
+        assert_eq!(gave_up, E_NOTIMPL);
+        let after = crate::fence_block::taken();
+        assert!(after[0] >= before[0] + 2 && after[1] > before[1]);
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 0);
     }
 
     #[cfg(windows)]

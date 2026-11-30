@@ -70,7 +70,11 @@ struct State {
 impl Group {
     fn run(&self, job: Job) {
         let started = Instant::now();
-        job();
+        // (auditfix #506) A check that panics still closes: the joining thread waits for
+        // `open` to reach 0.
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
+            tracing::warn!("an early texture check panicked");
+        }
         self.thread_us
             .fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -310,6 +314,19 @@ mod tests {
     fn test_pool() -> &'static Pool {
         static POOL: OnceLock<&'static Pool> = OnceLock::new();
         POOL.get_or_init(|| new_pool(4))
+    }
+
+    /// (auditfix #506) A check that panics still lets the join return.
+    #[test]
+    fn a_panicking_check_does_not_hang_the_join() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut early = Early::default();
+            early.start_on(test_pool(), Box::new(|| panic!("a check that fails")));
+            early.start_on(test_pool(), Box::new(|| {}));
+            tx.send(early.join().map(|j| j.checks)).unwrap();
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)).expect("the join hung"), Some(2));
     }
 
     #[test]

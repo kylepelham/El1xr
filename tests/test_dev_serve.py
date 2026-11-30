@@ -592,3 +592,65 @@ def test_queue_full_caps_per_job_and_total(tmp_path, monkeypatch):
     (root / "queue" / "20261130T100000002-heapcap.json").write_text("{}")
     assert "the queue holds 3 requests" in dev_serve.queue_full(root, "lowmem")
     assert dev_serve.queue_full(root, "coord") is None
+
+
+
+
+
+def step_line(text):
+    return f"2026-11-29T13:00:00Z  INFO victory_gpu::modmenu::script: trainer script: {text} at_s=1 (x)\n"
+
+
+def stuck_request(tmp_path, script):
+    s, printed = server(tmp_path)
+    root = tmp_path / "serve"
+    game = Game(root)
+    req = ask(root, script=script, settle="none")
+    s.feed(window(), 30.0)
+    s.feed(game.answer(), 31.0)
+    assert s.job.phase == "trainer" and s.job.trainer.pushed == 31.0
+    return s, root, req
+
+
+def test_a_stuck_trainer_step_fails_the_request_a_minute_after_its_time_not_at_the_whole_scripts_cap(tmp_path):
+    """2026-11-30: 8 requests waited TRAINER_WAIT_S + their last @N (158-290 s) for steps the game never reported.
+    The same script: before, it failed at 31 + 120 + 40 = 191 s; now 60 s after the stuck step's time (@20)."""
+    script = "teleport=1,2,3;vehicle=x@20;state@40"
+    s, root, req = stuck_request(tmp_path, script)
+    assert s.job.trainer.wait_s == 160.0, "the old cap: 120 + the last @N"
+    s.feed(step_line("teleport=1,2,3 ok"), 33.0)
+    s.feed("", 110.0)
+    assert s.job is not None, "under STEP_STALL_S past @20"
+    s.feed("", 112.0)
+    assert s.job is None
+    r = json.loads((root / "results" / f"{req['id']}.json").read_text())
+    assert not r["ok"] and "'vehicle=x' not reported 61 s after its time (@20)" in r["error"]
+    assert r["phases_s"]["trainer"] == 81.0, "was 160 s"
+
+
+def test_any_step_line_or_a_running_finder_keeps_a_slow_runner_alive(tmp_path):
+    s, root, req = stuck_request(tmp_path, "vehicle=x@5;state@400")
+    # Steps left over from an earlier request run first: each line shows the runner moving.
+    for t in (60.0, 110.0, 160.0):
+        s.feed(step_line("teleport=9,9,9 ok"), t)
+    s.feed("2026-11-29T13:00:00Z  INFO x: trainer state: at_s=9 pos=1,2,3\n", 200.0)
+    assert s.job.trainer.moved == 160.0, "an every-state line is not a step of this runner moving"
+    assert s.job is not None and s.job.trainer.steps == ["vehicle=x", "state"]
+    s.feed("2026-11-29T13:00:00Z  INFO x: trainer script: finder heading started at_s=170.0 (for vehicle=x)\n", 215.0)
+    s.feed("", 500.0)
+    assert s.job is not None, "a finder may take FINDER_STALL_S"
+    s.feed("2026-11-29T13:00:00Z  INFO x: trainer script: finder heading done at_s=470.0 in 300.0 s (ok)\n", 520.0)
+    s.feed(step_line("vehicle=x ok"), 521.0)
+    s.feed("2026-11-29T13:00:00Z  INFO x: trainer state: at_s=480 pos=1,2,3\n", 522.0)
+    s.feed("", 523.0)
+    r = json.loads((root / "results" / f"{req['id']}.json").read_text())
+    assert r["ok"], r
+
+
+def test_a_launch_timed_step_has_no_stall_check():
+    t = dev_serve.Trainer.of("state@launch+90")
+    t.pushed = 10.0
+    assert t.at_s == [None] and t.stalled(10_000.0) is None
+    t = dev_serve.Trainer.of("state@3")
+    t.pushed = 10.0
+    assert t.stalled(72.9) is None and "not reported" in t.stalled(73.1)

@@ -41,18 +41,56 @@ pub(super) fn write(table: &Option<(ID3D12Resource, u64, usize)>, index: u32, vi
         return;
     }
     let at = title_address(view);
-    // SAFETY: inside the mapping; shaders read it while we write (each dword is one the slot
-    // had or has).
-    unsafe {
-        let pair = (*data as *mut u32).add(2 * index as usize);
-        pair.write_volatile(at as u32);
-        pair.add(1).write_volatile((at >> 32) as u32);
-    }
+    // SAFETY: inside the mapping, 8-byte aligned (the mapping is, and each pair is 8 bytes).
+    unsafe { store((*data as *mut u64).add(index as usize), at) }
+}
+
+/// (auditfix #506) Writes a pair as one aligned 8-byte store: shaders read it while we write,
+/// and two dword stores let one see the old low half with the new high half (a TraceShadowRays
+/// base that is neither address).
+///
+/// # Safety
+/// `pair` is 8-byte aligned and writable.
+unsafe fn store(pair: *mut u64, at: u64) {
+    // SAFETY: as the caller promises; little-endian, so the low dword comes first as before.
+    unsafe { (*pair.cast::<std::sync::atomic::AtomicU64>()).store(at, std::sync::atomic::Ordering::Release) }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (auditfix #506) A reader of the whole pair never sees half of one address and half of
+    /// the other.
+    #[test]
+    fn a_reader_never_sees_a_torn_address() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        let cell = std::sync::Arc::new(AtomicU64::new(0));
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let (a, b) = (0x0000_0001_0000_0000u64, 0x0000_0000_ffff_ff00u64);
+        let writer = {
+            let (cell, stop) = (cell.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let pair = cell.as_ptr();
+                for i in 0..2_000_000u32 {
+                    unsafe { store(pair, if i % 2 == 0 { a } else { b }) };
+                }
+                stop.store(true, Ordering::Release);
+            })
+        };
+        let mut torn = 0u64;
+        while !stop.load(Ordering::Acquire) {
+            let v = cell.load(Ordering::Acquire);
+            if v != 0 && v != a && v != b {
+                torn += 1;
+            }
+        }
+        writer.join().unwrap();
+        assert_eq!(torn, 0);
+        let mut pair = 0u64;
+        unsafe { store(&mut pair, 0x12_5678_9a00) };
+        assert_eq!(pair.to_ne_bytes(), [0x00, 0x9a, 0x78, 0x56, 0x12, 0, 0, 0], "low dword first, as shaders read it");
+    }
 
     #[test]
     fn a_structure_view_gives_its_location_and_others_nothing() {

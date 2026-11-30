@@ -121,6 +121,15 @@ fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
     while out.last() == Some(&backslash) {
         out.pop();
     }
+    for part in parts(tail) {
+        out.push(backslash);
+        out.extend_from_slice(part);
+    }
+    out
+}
+
+/// The parts of a title's `tail`, with `.` and `..` resolved (`..` stops at the root).
+fn parts(tail: &[u16]) -> Vec<&[u16]> {
     let dot = u16::from(b'.');
     let mut parts: Vec<&[u16]> = Vec::new();
     for part in tail.split(|c| SEPARATORS.contains(c)) {
@@ -131,11 +140,13 @@ fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
             _ => parts.push(part),
         }
     }
-    for part in parts {
-        out.push(backslash);
-        out.extend_from_slice(part);
-    }
-    out
+    parts
+}
+
+/// Whether `tail` has a `..` part, which could climb out of the drive's root.
+fn climbs(tail: &[u16]) -> bool {
+    let dot = u16::from(b'.');
+    tail.split(|c| SEPARATORS.contains(c)).any(|part| part == [dot; 2])
 }
 
 /// The host path, NUL-terminated, for `path` (without its NUL) if it is on
@@ -163,6 +174,19 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
     }
     let mut out = prefix.to_vec();
     out.extend_from_slice(root);
+    // (#506) A `..` is resolved here and stops at the root, as in [`verbatim`]: the host's own
+    // clean-up would take `G:\..\x` out of the drive's folder.
+    if climbs(tail) {
+        while out.last() == Some(&u16::from(b'\\')) {
+            out.pop();
+        }
+        for part in parts(tail) {
+            out.push(b'\\'.into());
+            out.extend_from_slice(part);
+        }
+        out.push(0);
+        return Some(out);
+    }
     // `X:` and `X:name` are relative to the root.
     if !tail.first().is_some_and(|c| SEPARATORS.contains(c)) {
         out.push(b'\\'.into());
@@ -266,6 +290,7 @@ pub extern "system" fn CreateFileW(
     template: Handle,
 ) -> Handle {
     let p = wide(path);
+    note_write(p.1.as_deref(), access);
     host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
         p.ptr(),
         access,
@@ -307,6 +332,7 @@ pub extern "system" fn CreateFileA(
 ) -> Handle {
     match narrow(path) {
         Some(p) => {
+            note_write(Some(&p), access);
             host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
                 p.as_ptr(),
                 access,
@@ -331,6 +357,20 @@ pub extern "system" fn CreateFileA(
     }
 }
 
+/// (photomode #502) An open for writing of a title file on a virtual drive (`host`, with its
+/// NUL) goes to [`super::photo`], which looks for photos in it with `VICTORY_PHOTO_SAVE=1`.
+fn note_write(host: Option<&[u16]>, access: u32) {
+    const WRITES: u32 = 0x4000_0000 | 0x1000_0000 | 0x2 | 0x4; // GENERIC_WRITE, GENERIC_ALL, FILE_WRITE_DATA, FILE_APPEND_DATA
+    if let Some(host) = host
+        && access & WRITES != 0
+        && super::photo::enabled()
+    {
+        use std::os::windows::ffi::OsStringExt;
+        let host = host.strip_suffix(&[0]).unwrap_or(host);
+        super::photo::note_file_write(Path::new(&std::ffi::OsString::from_wide(host)));
+    }
+}
+
 /// Used by Bink.
 pub extern "system" fn CreateFile2(
     path: *const u16,
@@ -340,6 +380,7 @@ pub extern "system" fn CreateFile2(
     params: *const c_void,
 ) -> Handle {
     let p = wide(path);
+    note_write(p.1.as_deref(), access);
     host!("kernel32.dll", "CreateFile2": extern "system" fn(*const u16, u32, u32, u32, *const c_void) -> Handle)(
         p.ptr(),
         access,
@@ -895,6 +936,17 @@ mod tests {
             tr(format!(r"G:/a/./b/../{long}//f")),
             Some(format!(r"\\?\{}\a\{long}\f", package.path().display()))
         );
+        // (#506) Short ones too: `..` stops at the drive's root.
+        assert_eq!(
+            tr(r"G:\..\..\Windows\x".into()),
+            Some(format!(r"{}\Windows\x", package.path().display()))
+        );
+        assert_eq!(tr(r"G:/a/../b".into()), Some(format!(r"{}\b", package.path().display())));
+        assert_eq!(
+            tr(r"\\?\G:\..\y".into()),
+            Some(format!(r"\\?\{}\y", package.path().display()))
+        );
+        assert_eq!(tr(r"G:\a..b\c".into()), Some(format!(r"{}\a..b\c", package.path().display())));
         assert_eq!(
             verbatim(&w(r"\\server\share\")[..15], &w("/x/../../y")[..10]),
             w(r"\\?\UNC\server\share\y")[..22].to_vec()

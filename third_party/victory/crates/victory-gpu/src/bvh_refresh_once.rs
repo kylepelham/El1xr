@@ -20,21 +20,22 @@
 //! later list reads reaches it one frame late (a trace or a build of moved
 //! geometry one frame behind).
 
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// Whether lists refresh each copy once a frame.
 pub(crate) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("VICTORY_BVH_REFRESH_ONCE").is_ok_and(|v| v.trim() == "1");
-        if on {
+    static ON: victory_core::settings::Live =
+        victory_core::settings::Live::new("VICTORY_BVH_REFRESH_ONCE", |v| u64::from(v.is_some_and(|v| v.trim() == "1")));
+    let on = ON.get_bool();
+    if on {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
             tracing::info!(
                 "title memory by address: lists that only read it refresh each copy once a frame (VICTORY_BVH_REFRESH_ONCE=1)"
-            );
-        }
-        on
-    })
+            )
+        });
+    }
+    on
 }
 
 /// Whether copy `n`, last refreshed in frame `last`, is refreshed for a

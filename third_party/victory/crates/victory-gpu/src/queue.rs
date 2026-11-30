@@ -41,6 +41,50 @@ struct Queue {
 }
 const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
 
+/// (`VICTORY_STAGED_PREP`) The asking's ranges of the next submission the queue being run holds
+/// (looked at under the line's lock; nothing is taken or moved). `None`: none is queued.
+#[cfg(windows)]
+pub(crate) fn next_run() -> Option<(Vec<(usize, usize)>, crate::host::staged_stale::Snapshot)> {
+    let q = RUNNING.load(Ordering::Acquire);
+    if q == 0 {
+        return None;
+    }
+    // SAFETY: the queue being run (`RUNNING`), as `release_held` uses it.
+    let held = lock(unsafe { &(*(q as *const Queue)).held });
+    let (lists, order) = held.iter().find_map(|h| match h {
+        Held::Run(lists, order) => Some((lists, order)),
+        _ => None,
+    })?;
+    let hosts: Vec<&crate::host::HostList> = order.iter().map(|&i| lists[i].host()).collect();
+    Some((crate::host::ask::spans_for(&hosts), crate::host::staged_stale::snapshot(&hosts)))
+}
+
+/// (`VICTORY_ASK_SHARE_PROBE`) Each submission the queue being run holds, in order: its lists
+/// in the order they run (looked at under the line's lock; nothing is taken or moved).
+#[cfg(windows)]
+pub(crate) fn queued_runs(mut each: impl FnMut(&[&crate::host::HostList])) {
+    let q = RUNNING.load(Ordering::Acquire);
+    if q == 0 {
+        return;
+    }
+    // SAFETY: the queue being run (`RUNNING`), as `next_run` uses it.
+    let held = lock(unsafe { &(*(q as *const Queue)).held });
+    for h in held.iter() {
+        if let Held::Run(lists, order) = h {
+            let hosts: Vec<&crate::host::HostList> = order.iter().map(|&i| lists[i].host()).collect();
+            each(&hosts);
+        }
+    }
+}
+
+/// (`VICTORY_GATHER_AT_CLOSE`) The run's write-watch asking ranges, gathered now.
+#[cfg(windows)]
+fn gather_at_close(taken: &[crate::list::Detached]) {
+    let hosts: Vec<&crate::host::HostList> = taken.iter().map(crate::list::Detached::host).collect();
+    crate::host::ask_share::handed(&hosts);
+    crate::host::ask::gather_at_close(&hosts);
+}
+
 /// One thing a waiting queue holds back.
 #[cfg(windows)]
 enum Held {
@@ -62,6 +106,12 @@ enum Held {
 /// The queues that hold something (their addresses).
 #[cfg(windows)]
 static WAITING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+/// Held by the one [`release_held`] at work, so a queue's submissions keep their order,
+/// and by whatever else puts queues from [`WAITING`] or [`LATER`] to use; a queue's last
+/// release takes it to [`forget`] the queue.
+#[cfg(windows)]
+static RELEASING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// (Neptune) Whether a submission is prepared and sent by a thread of its own, and the
 /// title's call returns at once (`VICTORY_ASYNC_SUBMIT=1`; off by default).
@@ -103,6 +153,20 @@ struct Later {
     pending: bool,
     job: Option<Box<dyn FnOnce() + Send>>,
     next: Vec<(usize, Held)>,
+    /// (`VICTORY_PRESENTS_AHEAD` over 1, [`crate::presents_ahead`]) Presents behind the
+    /// one pending, each with what the title gave its queues after it, in order.
+    behind: std::collections::VecDeque<(Box<dyn FnOnce() + Send>, Vec<(usize, Held)>)>,
+}
+
+#[cfg(windows)]
+impl Later {
+    /// Where what the title gives its queues now is kept: behind the last present waiting.
+    fn tail(&mut self) -> &mut Vec<(usize, Held)> {
+        match self.behind.back_mut() {
+            Some((_, next)) => next,
+            None => &mut self.next,
+        }
+    }
 }
 
 // SAFETY: the pieces hold host lists and plain words; they are handed from the title's
@@ -112,7 +176,10 @@ unsafe impl Send for Later {}
 
 #[cfg(windows)]
 static LATER: (std::sync::Mutex<Later>, std::sync::Condvar) =
-    (std::sync::Mutex::new(Later { pending: false, job: None, next: Vec::new() }), std::sync::Condvar::new());
+    (
+        std::sync::Mutex::new(Later { pending: false, job: None, next: Vec::new(), behind: std::collections::VecDeque::new() }),
+        std::sync::Condvar::new(),
+    );
 
 /// Keeps `pieces` of queue `q` aside if a present waits its turn; gives them back if not.
 #[cfg(windows)]
@@ -124,7 +191,7 @@ fn later(q: usize, pieces: Vec<Held>) -> Option<Vec<Held>> {
     if !later.pending {
         return Some(pieces);
     }
-    later.next.extend(pieces.into_iter().map(|piece| (q, piece)));
+    later.tail().extend(pieces.into_iter().map(|piece| (q, piece)));
     None
 }
 
@@ -135,13 +202,28 @@ fn present_later() -> bool {
     let Some(job) = lock(&LATER.0).job.take() else {
         return false;
     };
-    job();
+    // (auditfix #506) A present that panics still frees the title's next one: `pending`
+    // left true would block every later present for good.
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
+        tracing::warn!("a present kept for later panicked on the lines' thread");
+    }
     crate::present_own::TURNS.ran();
-    // What the title gave its queues meanwhile, into their lines.
+    // What the title gave its queues meanwhile, into their lines (no queue is freed
+    // between taking it and putting it there: [`forget`]).
+    let _one = lock(&RELEASING);
     let next = {
         let mut later = lock(&LATER.0);
-        later.pending = false;
-        std::mem::take(&mut later.next)
+        match later.behind.pop_front() {
+            // The next present waits its turn now; what came after it stays aside.
+            Some((job, after)) => {
+                later.job = Some(job);
+                std::mem::replace(&mut later.next, after)
+            }
+            None => {
+                later.pending = false;
+                std::mem::take(&mut later.next)
+            }
+        }
     };
     LATER.1.notify_all();
     for (q, piece) in next {
@@ -168,6 +250,12 @@ static AGAIN: AtomicBool = AtomicBool::new(false);
 thread_local! {
     /// Whether this thread is the one that runs the lines ([`wake_releaser`]).
     static RELEASER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether this is the thread that runs the lines (it must not block on a fence: it moves them).
+#[cfg(windows)]
+pub(crate) fn on_lines_thread() -> bool {
+    RELEASER.with(std::cell::Cell::get)
 }
 
 /// Wakes the thread that runs the lines ([`async_submit`]), starting it the first time.
@@ -356,6 +444,7 @@ fn submit_cut(this: This, lists: &[This]) {
         let mut pieces: Vec<Held> = Vec::new();
         for (waits, taken, order) in parts {
             pieces.extend(waits.into_iter().map(Held::Value));
+            gather_at_close(&taken);
             pieces.push(Held::Run(taken, order));
         }
         let Some(pieces) = later(this as usize, pieces) else {
@@ -468,6 +557,7 @@ fn submit_split(this: This, lists: &[This]) {
             let waits: Vec<crate::list::ValueWait> = by[from..to].concat();
             pieces.extend(waits.into_iter().map(Held::Value));
             let (taken, order) = crate::list::detach(&lists[from..to]);
+            gather_at_close(&taken);
             pieces.push(Held::Run(taken, order));
             from = to;
         }
@@ -492,7 +582,7 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
     if async_present() {
         let mut later = lock(&LATER.0);
         if later.pending {
-            later.next.push((this as usize, what()));
+            later.tail().push((this as usize, what()));
             return true;
         }
     }
@@ -521,8 +611,6 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
 /// one.
 #[cfg(windows)]
 pub(crate) fn release_held(all: bool) {
-    // One caller at a time, so a queue's submissions keep their order.
-    static RELEASING: std::sync::Mutex<()> = std::sync::Mutex::new(());
     if lock(&WAITING).is_empty() {
         return;
     }
@@ -732,6 +820,7 @@ fn raise_behind(q: usize, held: &[Held]) {
     if async_present() {
         let later = lock(&LATER.0);
         later.next.iter().filter(|(of, _)| *of == q).for_each(|(_, h)| raise(h));
+        later.behind.iter().flat_map(|(_, n)| n).filter(|(of, _)| *of == q).for_each(|(_, h)| raise(h));
     }
 }
 
@@ -866,12 +955,27 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     )
 }
 extern "system" fn release(this: This) -> u32 {
-    let left = object::release_boxed::<Queue>(this);
-    #[cfg(windows)]
-    if left == 0 {
-        lock(&WAITING).retain(|&q| q != this as usize);
-    }
-    left
+    object::release_boxed_with::<Queue>(this, || {
+        #[cfg(windows)]
+        forget(this as usize);
+    })
+}
+
+/// (auditfix #506) Takes a queue the title has released for the last time off the lists
+/// the lines' runners read, before it is freed: [`WAITING`] and what is kept aside behind
+/// a present ([`LATER`]). Under [`RELEASING`], so no [`release_held`] or [`present_later`]
+/// is between reading those lists and using the queue.
+#[cfg(windows)]
+fn forget(q: usize) {
+    let _one = lock(&RELEASING);
+    lock(&WAITING).retain(|&w| w != q);
+    let dropped: Vec<(usize, Held)> = {
+        let mut later = lock(&LATER.0);
+        let (gone, kept) = std::mem::take(&mut later.next).into_iter().partition(|(of, _)| *of == q);
+        later.next = kept;
+        gone
+    };
+    drop(dropped);
 }
 
 /// Runs the lists' host lists and waits for them (decision 0007). A queue
@@ -1045,7 +1149,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
         let aside = async_present() && {
             let mut later = lock(&LATER.0);
             if later.pending && waits() {
-                later.next.push((this as usize, Held::Wait(crate::fence::FenceRef::retain(fence), value)));
+                later.tail().push((this as usize, Held::Wait(crate::fence::FenceRef::retain(fence), value)));
             }
             later.pending
         };
@@ -1198,19 +1302,26 @@ extern "system" fn present(
     #[cfg(windows)]
     if async_present() {
         let ticket = {
-            // One present at a time waits its turn: the title is not let more than a
-            // frame ahead of what has been sent.
+            // One present at a time waits its turn (`VICTORY_PRESENTS_AHEAD`: up to that
+            // many): the title is not let further ahead of what has been sent.
             let _turn = crate::hitch::span(crate::hitch::Phase::PresentTurn);
             let mut later = lock(&LATER.0);
-            while later.pending {
+            let began = std::time::Instant::now();
+            while later.pending && !crate::presents_ahead::room(later.behind.len()) {
                 later = LATER.1.wait(later).unwrap_or_else(|e| e.into_inner());
             }
+            crate::presents_ahead::waited(began, later.pending);
             // (texflicker #96) The last present has run: what the title recorded since is
             // this frame's (`VICTORY_FLICKER_CATCH_TITLE_CUT`).
             crate::flicker_catch::title_presents();
-            later.pending = true;
             let asked = std::time::Instant::now();
-            later.job = Some(Box::new(move || present_now(named, Some(asked))));
+            let job: Box<dyn FnOnce() + Send> = Box::new(move || present_now(named, Some(asked)));
+            if later.pending {
+                later.behind.push_back((job, Vec::new()));
+            } else {
+                later.pending = true;
+                later.job = Some(job);
+            }
             crate::present_own::TURNS.ask()
         };
         wake_releaser();
@@ -1428,7 +1539,12 @@ extern "system" fn copy_page_mappings(
         unsafe { std::slice::from_raw_parts(batches, count as usize) }
     });
     let mut ok = true;
+    let timed = crate::map_once::begin();
+    let (mut ranges_asked, mut pages_asked) = (0u64, 0u64);
     let later = alias_later_mapper(this);
+    // With `VICTORY_MAP_ONCE=1`: the ranges gathered and mapped at once ([`crate::map_once`]).
+    let once = if later.is_none() { crate::map_once::mapper() } else { None };
+    let merge = crate::map_merge::on();
     if later.is_none() {
         // What was asked for behind earlier calls lands first.
         crate::alias_later::drain();
@@ -1446,13 +1562,21 @@ extern "system" fn copy_page_mappings(
         }
     }
     let mut ops: Vec<crate::alias_later::AliasOp> = Vec::new();
-    let mut op = |to: u64, from: u64, len: u64, constant: bool| match (later, map_const) {
-        (Some(_), _) => {
-            ops.push(crate::alias_later::AliasOp { to, from, len, constant });
-            true
+    let mut op = |to: u64, from: u64, len: u64, constant: bool| {
+        ranges_asked += 1;
+        pages_asked += len / PAGE;
+        match (later, map_const) {
+            (Some(_), _) => {
+                ops.push(crate::alias_later::AliasOp { to, from, len, constant });
+                true
+            }
+            _ if once.is_some() => {
+                ops.push(crate::alias_later::AliasOp { to, from, len, constant });
+                true
+            }
+            (None, Some(fill)) if constant => fill(to, from, len),
+            _ => map(to, from, len),
         }
-        (None, Some(fill)) if constant => fill(to, from, len),
-        _ => map(to, from, len),
     };
     for b in batches.into_iter().flatten() {
         if b.ranges.is_null() {
@@ -1470,6 +1594,11 @@ extern "system" fn copy_page_mappings(
             let mut next = i + 1;
             match r.kind {
                 0 => {
+                    if merge {
+                        let run = ranges[i..].iter().take_while(|r| r.kind == 0).map(|r| (r.start, r.count));
+                        (pages, next) = crate::map_merge::run(run, pool_pages);
+                        next += i;
+                    }
                     let len = u64::from(pages) * PAGE;
                     let source = pool + u64::from(r.start) * PAGE;
                     ok &= inside(r.start, pages) && op(at, source, len, false);
@@ -1524,7 +1653,12 @@ extern "system" fn copy_page_mappings(
         && !ops.is_empty()
     {
         ok &= alias_later(this, later, &ops, map, map_const);
+    } else if let Some(once) = once
+        && !ops.is_empty()
+    {
+        ok &= crate::map_once::map(once, &ops, map, map_const);
     }
+    timed.end(ranges_asked, pages_asked, ok);
     if !ok {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::warn!(pool = format_args!("{pool:#x}"), "a page mapping failed"));
@@ -1795,5 +1929,57 @@ mod tests {
             assert_eq!(read(fence), 7);
             assert!(lock(&queue(q).held).is_empty());
         }
+    }
+
+    /// (auditfix #506) A present kept for later that panics still clears `pending` and wakes
+    /// the title's presents waiting on it.
+    #[cfg(windows)]
+    #[test]
+    fn a_panicking_later_present_frees_the_next() {
+        let _one = crate::alias_later::tests::ONE.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut later = lock(&LATER.0);
+            later.pending = true;
+            later.job = Some(Box::new(|| panic!("a present that fails")));
+        }
+        let ran = std::thread::spawn(present_later).join();
+        assert_eq!(ran.ok(), Some(true), "the panic left the lines' thread");
+        assert!(!lock(&LATER.0).pending);
+    }
+
+    /// (auditfix #506) A queue's last release waits for the lines' runner at work, and
+    /// takes the queue off [`WAITING`] and [`LATER`] before it is freed.
+    #[cfg(windows)]
+    #[test]
+    fn a_released_queue_leaves_the_lines_before_it_is_freed() {
+        let _one = crate::alias_later::tests::ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let null = std::ptr::null();
+        let desc = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 0 };
+        let mut q = null;
+        assert_eq!(create(null, &desc, &QUEUE_IIDS[0], &mut q), S_OK);
+        let mut fence = null;
+        assert_eq!(crate::fence::create(null, 0, 0, &crate::fence::FENCE_IIDS[0], &mut fence), S_OK);
+        let at = q as usize;
+        lock(&queue(q).held).push(Held::Wait(crate::fence::FenceRef::retain(fence), 1));
+        lock(&WAITING).push(at);
+        lock(&LATER.0).next.push((at, Held::Wait(crate::fence::FenceRef::retain(fence), 2)));
+        let runner = lock(&RELEASING);
+        let done = std::sync::Arc::new(AtomicBool::new(false));
+        let title = {
+            let done = done.clone();
+            std::thread::spawn(move || {
+                let q = at as This;
+                assert_eq!(slot::<extern "system" fn(This) -> u32>(q, 0x10)(q), 0);
+                done.store(true, Ordering::Release);
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!done.load(Ordering::Acquire), "freed while the lines' runner was at work");
+        drop(runner);
+        title.join().unwrap();
+        assert!(!lock(&WAITING).contains(&at));
+        assert!(lock(&LATER.0).next.iter().all(|(of, _)| *of != at));
+        let release = slot::<extern "system" fn(This) -> u32>(fence, 0x10);
+        assert_eq!(release(fence), 0, "the kept waits gave their fence back");
     }
 }

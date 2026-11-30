@@ -33,6 +33,11 @@ pub fn primary_display_size() -> Option<(u32, u32)> {
 const PLAIN: &[(&str, &str)] = &[
     ("VICTORY_UPSCALE_QUALITY", "With Stretch or DLSS: the share of the resolution rendered, then upscaled"),
     ("VICTORY_FRAME_GEN", "Adds generated frames between the rendered ones: AMD FSR or NVIDIA DLSS"),
+    ("VICTORY_REFLEX_ASIDE", "With DLSS frame generation: Reflex's wait on a thread of its own"),
+    ("VICTORY_FG_BLUR_RESET", "Frame generation starts over while a menu blurs the screen"),
+    ("VICTORY_FG_SHOW_GENERATED", "Diagnostic: only the frames frame generation makes are shown"),
+    ("VICTORY_FG_HUDLESS_AT_COMPOSITE", "Frame generation's picture without the HUD taken at the last HUD draw"),
+    ("VICTORY_FG_DEFORM_RESET", "Frames frame generation starts over for after a car is damaged; 0 off"),
     ("VICTORY_FRAME_GEN_MULT", "Frames shown per rendered one with DLSS, 2x to 6x; never above the card's most"),
     ("VICTORY_DLSS_PRESET", "Which DLSS model: K is the newest, Default lets DLSS choose"),
     ("VICTORY_PRESENT_SMOOTH_READY", "Pacing follows when frames were ready; 2 from the first world frame"),
@@ -44,6 +49,7 @@ const PLAIN: &[(&str, &str)] = &[
     ("VICTORY_DLSS_QUALITY", "The DLSS mode on its own; Quality above sets it for you"),
     ("VICTORY_FFX_SCALE", "FidelityFX render scale, 0.5 to 1.0; Quality above sets it for you"),
     ("VICTORY_UPSCALER", "The title's upscaler: its own, or FidelityFX (needed for DLSS)"),
+    ("VICTORY_SHARPEN", "Sharpens the picture after DLSS: 0 off, 0.3 mild, 1 the most"),
     ("VICTORY_DLSS_REACTIVE", "Gives DLSS the title's reactive mask, when the title has one"),
 ];
 
@@ -70,6 +76,11 @@ fn sized(
 ) -> Option<String> {
     if name == victory_core::settings::ray_tracing::NAME {
         let mode = victory_core::settings::ray_tracing::mode(get(name).as_deref());
+        if mode == victory_core::settings::ray_tracing::Mode::Off
+            && let Some(note) = victory_core::settings::rt_budget::fell_back()
+        {
+            return Some(note);
+        }
         let native_ok = victory_core::settings::ray_tracing::native_enabled(&get);
         let cache = crate::rt_cache::status(mode);
         return Some(ray_tracing_line_for(mode, native_ok, cache));

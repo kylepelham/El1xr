@@ -4,6 +4,9 @@
 
 use super::*;
 
+#[path = "host_signal_early.rs"]
+pub(super) mod signal_early;
+
 pub(super) fn stale_under_flights(runs: &[&HostList]) -> bool {
     use crate::card_prof::P;
     use std::sync::Arc;
@@ -341,6 +344,34 @@ unsafe fn wait_host_fence(fence: &ID3D12Fence, target: u64, event: HANDLE, conte
     }
 }
 
+/// What a landing that panicked leaves: no settling, nothing in hand.
+fn relay_unwound(line: &mut Line) {
+    line.settling = false;
+    line.in_hand.clear();
+}
+
+/// (auditfix #506) After a landing panicked, waiters on the line are not kept waiting.
+#[cfg(test)]
+#[test]
+fn a_panicked_landing_ends_its_settling() {
+    let mut line = Line {
+        line: Vec::new(),
+        written: Vec::new(),
+        lists: 0,
+        target: 0,
+        settling: true,
+        poke: false,
+        landed: Vec::new(),
+        in_hand: vec![(0x1000, crate::queue::Written::Value(1), 8)],
+        pushed: 0,
+        landed_seq: 0,
+    };
+    assert!(remap_waits(&line, 0, usize::MAX));
+    relay_unwound(&mut line);
+    assert!(!line.settling && line.in_hand.is_empty());
+    assert!(!remap_waits(&line, 0, usize::MAX));
+}
+
 /// A remap waits only for flights that may write what it remaps, or while a landing is in
 /// hand; the switch is off unless set.
 #[cfg(test)]
@@ -568,7 +599,8 @@ fn relay_worker() {
                     drop(line);
                     fail(format_args!("relay fence reported device removal"));
                 }
-                let n = landable(&fences, completed);
+                // (`VICTORY_SIGNAL_EARLY`) Up to the signals behind the first flights.
+                let n = signal_early::landing(&fences, landable(&fences, completed));
                 if n == 0 {
                     // The first thing is a flight the card has not run.
                     break Err(fences[0].unwrap_or(0));
@@ -586,7 +618,19 @@ fn relay_worker() {
             }
         };
         match next {
-            Ok(items) => host.relay_land(items, &mut fetch),
+            Ok(items) => {
+                // (auditfix #506) A landing that panics still ends the settling it began:
+                // `relay_wait` and `land_before_remap` wait for it to end.
+                let landed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    host.relay_land(items, &mut fetch)
+                }));
+                if landed.is_err() {
+                    tracing::error!("landing submissions sent ahead panicked (VICTORY_RELAY=1): its flights are lost");
+                    relay_unwound(&mut line());
+                    LINE_MOVED.notify_all();
+                    LINE_LANDED.notify_all();
+                }
+            }
             Err(target) => {
                 let waiting = std::time::Instant::now();
                 // SAFETY: the host's fence and this thread's event.
@@ -730,6 +774,7 @@ pub(crate) fn relay_hand_back_for_test(
 /// per frame since the last one.
 pub(super) fn late_line(frames: f64) {
     crate::cores::helpers_tick();
+    crate::card_compare_top::line(frames);
     crate::watch::port_guard_line(frames);
     crate::heap_rounds::line(frames);
     crate::round_share::line(frames);

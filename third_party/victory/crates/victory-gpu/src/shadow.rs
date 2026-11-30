@@ -33,6 +33,7 @@ mod builder_windows;
 pub(crate) mod stream_copy;
 /// (cpuhot, #469) `VICTORY_LAND_RUNS=1`: the copy-back opens title memory once per run of pieces.
 pub(crate) mod land_runs;
+pub(crate) mod window_census;
 mod placement;
 #[path = "shadow_pending.rs"]
 mod pending;
@@ -48,12 +49,16 @@ pub(crate) mod fast;
 pub(crate) mod pending_shared;
 #[path = "shadow_clean_lockfree.rs"]
 pub(crate) mod clean_lockfree;
+#[path = "shadow_partial_clean.rs"]
+pub(crate) mod partial_clean;
 #[path = "shadow_refresh_stamp.rs"]
 pub(crate) mod refresh_stamp;
 #[path = "shadow_merge_due.rs"]
 pub(crate) mod merge_due;
 #[path = "shadow_wide_wake.rs"]
 pub(crate) mod wide_wake;
+#[path = "shadow_wide_own.rs"]
+mod wide_own;
 #[path = "shadow_warm.rs"]
 pub(crate) mod warm;
 #[path = "shadow_run_lean.rs"]
@@ -64,6 +69,12 @@ mod lookup_span;
 /// (faultcut, #435) `VICTORY_REFRESH_GAPS=1`: one asking over the gaps between pending shader writes.
 #[path = "shadow_refresh_gaps.rs"]
 pub(crate) mod refresh_gaps;
+/// (watchcut, #448) `VICTORY_RELAY_BACK_PAGES=1`: the relay's copy-back writes only the pages it changed.
+#[path = "shadow_relay_pages.rs"]
+pub(crate) mod relay_pages;
+/// (watchcut, #448) `VICTORY_RELAY_SENT_INDEX=1`: the relay finds `sent` entries by binary search.
+#[path = "shadow_sent_index.rs"]
+pub(crate) mod sent_index;
 pub use lazy::LazyAccessHold;
 pub(crate) use lazy::{
     LAZY_ARMED_COUNT, LAZY_EAGER, LAZY_RESYNC, LazyRemapGuard, has_lazy_mapped_view_pages,
@@ -885,6 +896,9 @@ struct Card {
     sent: Mutex<Vec<(usize, usize, u64)>>,
     /// Lock-free mirror of `!sent.is_empty()` updated strictly under `sent`.
     has_sent: AtomicBool,
+    /// (`VICTORY_RELAY_SENT_INDEX`) `sent` sorted by offset, its longest entry's length plus one;
+    /// 0: not sorted. Changed strictly under `sent`.
+    sent_reach: std::sync::atomic::AtomicUsize,
     /// Sharded CPU-side lock for `self.data` (64 KiB stripes), replacing a
     /// single per-`Shadow` mutex so parallel `card_merge_relay` workers and
     /// `merge_under_writes` on disjoint regions of the same large buffer do not
@@ -1375,6 +1389,7 @@ pub(crate) fn card_dirty(sent_as: u64) -> (Vec<(Arc<Shadow>, Vec<(usize, usize)>
                     let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
                     sent.retain(|s| s.2 > fetched);
                     sent.extend(ranges.iter().map(|&(a, b)| (a, b, sent_as)));
+                    sent_index::drained(&mut sent, &c.sent_reach);
                     // Store `has_sent` BEFORE clearing `has_dirty` so a lock-free
                     // reader checking `has_dirty` then `has_sent` never sees both
                     // false while ranges transfer from `dirty` to `sent`.
@@ -3313,15 +3328,20 @@ fn wide(jobs: Vec<Job>) {
     });
     #[cfg(test)]
     let scope = lazy::lazy_test_scope_now();
+    // (`VICTORY_STAGED_PREP`) The kept threads work for the submission the caller works for.
+    let submission = crate::watch::per_submit::on().then(crate::watch::per_submit::current);
     let queued = jobs.len();
+    // `VICTORY_WIDE_OWN_JOBS=1`: this call's jobs, which it alone runs itself.
+    let own = wide_own::on().then(wide_own::Own::default);
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
         for job in jobs {
             let wait = wait.clone();
-            queue.push_back(Box::new(move || {
+            let job: Job = Box::new(move || {
                 {
                     #[cfg(test)]
                     let _scope = lazy::LazyTestScope::enter(scope);
+                    let _entered = submission.map(crate::watch::per_submit::enter);
                     let _guard = WideGuard::enter();
                     job();
                 }
@@ -3330,16 +3350,23 @@ fn wide(jobs: Vec<Job>) {
                     *done = true;
                     wait.cv.notify_all();
                 }
-            }));
+            });
+            queue.push_back(match &own {
+                Some(own) => own.add(job),
+                None => job,
+            });
         }
     }
     wide_wake::wake(&workers.more, queued, workers.threads);
     loop {
-        let job = workers
-            .jobs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pop_front();
+        let job = match &own {
+            Some(own) => own.take(),
+            None => workers
+                .jobs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop_front(),
+        };
         match job {
             Some(job) => job(),
             None => break,
@@ -3395,6 +3422,7 @@ pub(crate) fn wide_chunks<F: Fn(usize, usize) + Send + Sync + 'static>(
             }) as Job
         })
         .collect();
+    let _offered = crate::wide_help::offer(&next, total, chunk, work.clone() as Arc<dyn Fn(usize, usize) + Send + Sync>);
     wide(jobs);
 }
 
@@ -3439,6 +3467,7 @@ pub(crate) fn take_snapshots() {
     if snaps.is_empty() {
         return;
     }
+    crate::rt_budget::note_snapshots(snaps.iter().map(|&(_, _, len)| len as u64).sum());
     wide(copy_jobs(snaps));
 }
 
@@ -4507,6 +4536,14 @@ pub(crate) fn any_small_written() -> bool {
     SMALL_WRITTEN_LIVE.load(Ordering::Relaxed) != 0
 }
 
+/// (cpuhot) The write a list is to copy back for [`Shadow::gpu_writes`]: a range as it is, or
+/// one whose read-only parts `crate::gpu_ro` leaves out (its own `defer`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum GpuWrite {
+    Range(usize, usize),
+    ReadOnlyParts(u64, u64),
+}
+
 impl Drop for Shadow {
     fn drop(&mut self) {
         #[cfg(test)]
@@ -5147,6 +5184,11 @@ impl Shadow {
         self.window
     }
 
+    /// Whether shaders read the copy in the card's memory (a card side or a GPU upload heap).
+    pub(crate) fn on_card(&self) -> bool {
+        self.card.is_some() || self.rebar
+    }
+
     /// Whether a list's shaders were ever said to write the copy.
     pub(crate) fn shaders_wrote(&self) -> bool {
         self.shaders_wrote.load(Ordering::Relaxed)
@@ -5361,8 +5403,10 @@ impl Shadow {
         if let Some((from, to)) = san {
             list.with_san(|s| s.wrote(from, to));
         }
-        if let Some((at, n)) = gpu {
-            list.defer_gpu_write(self, at, n);
+        match gpu {
+            Some(GpuWrite::Range(at, n)) => list.defer_gpu_write(self, at, n),
+            Some(GpuWrite::ReadOnlyParts(at, n)) => crate::gpu_ro::defer(list, self, at, n),
+            None => {}
         }
     }
 
@@ -5373,13 +5417,22 @@ impl Shadow {
         #[cfg(feature = "diagnostics")]
         crate::trace_va::event("refresh asked", address, refresh_len, list as *const HostList as u64);
         let (san, gpu) = self.gpu_writes_plan(list, address, len);
-        list.defer_refresh_and_writes(self, (address as usize, refresh_len as usize), san, gpu);
+        let (direct, through_ro) = match gpu {
+            Some(GpuWrite::Range(at, n)) => (Some((at, n)), None),
+            Some(GpuWrite::ReadOnlyParts(at, n)) => (None, Some((at, n))),
+            None => (None, None),
+        };
+        list.defer_refresh_and_writes(self, (address as usize, refresh_len as usize), san, direct);
+        // (`crate::gpu_ro` splitting the range: its own lock trips, after the rest as before.)
+        if let Some((at, n)) = through_ro {
+            crate::gpu_ro::defer(list, self, at, n);
+        }
     }
 
     /// What [`Shadow::gpu_writes`] notes in the list: the sanitizer's written range, and the
     /// range to copy back (`defer_gpu_write`).
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    fn gpu_writes_plan(&self, list: &HostList, address: u64, len: u64) -> (Option<(usize, usize)>, Option<(usize, usize)>) {
+    fn gpu_writes_plan(&self, list: &HostList, address: u64, len: u64) -> (Option<(usize, usize)>, Option<GpuWrite>) {
         if !self.shaders_wrote.load(Ordering::Relaxed)
             && !self.shaders_wrote.swap(true, Ordering::Relaxed)
             && self.place.is_none()
@@ -5403,14 +5456,19 @@ impl Shadow {
             // (`crate::port_order::account_on`) In place: in the flights' account all the same.
             if self.place.is_some() && crate::port_order::account_on() {
                 crate::port_order::accounted();
-                return (san, Some((address as usize, len.min(self.left(address)) as usize)));
+                return (san, Some(GpuWrite::Range(address as usize, len.min(self.left(address)) as usize)));
             }
             return (san, None);
         }
         let len = len.min(self.left(address));
         #[cfg(feature = "diagnostics")]
         crate::trace_va::event("gpu writes asked", address, len, list as *const HostList as u64);
-        (san, Some((address as usize, len as usize)))
+        // (`crate::gpu_ro`) Read-only parts of the range are left out: through `gpu_ro::defer`
+        // unless it passes the range through whole.
+        if !crate::gpu_ro::passes_through() {
+            return (san, Some(GpuWrite::ReadOnlyParts(address, len)));
+        }
+        (san, Some(GpuWrite::Range(address as usize, len as usize)))
     }
 
     /// At submission, after the range's refresh: a submitted list's shaders
@@ -5595,6 +5653,7 @@ impl Shadow {
         len: usize,
         found: Option<Vec<(usize, usize)>>,
     ) -> usize {
+        let _break = crate::host::ask_share::BreakAfter::new(); // (`VICTORY_ASK_SHARE`) after the writes back
         if self.place.is_some() {
             return 0;
         }
@@ -5669,6 +5728,7 @@ impl Shadow {
                     continue;
                 };
                 let at = at + first;
+                crate::gpu_ro::checked(start + at, &runs);
                 if !by_run {
                     land_runs::open(start + at, n, 1);
                 }
@@ -5754,6 +5814,7 @@ impl Shadow {
         now: &mut Vec<u8>,
         title: &mut Vec<u8>,
     ) -> usize {
+        let _break = crate::host::ask_share::BreakAfter::new(); // (`VICTORY_ASK_SHARE`) after the writes back
         let start = self.start as usize;
         if self.card.is_some() || self.rebar || n == 0 || at + n > self.len as usize {
             return 0;
@@ -6759,6 +6820,15 @@ impl Shadow {
                         crate::watch::nothing_new(from, to, self.start as usize / PAGE, &copied.at)
                     }
                 };
+                // (`VICTORY_REFRESH_SKIP`) Asked earlier in this submission, nothing written since.
+                let clean = clean
+                    || (!skip
+                        && clean_lockfree::on()
+                        && crate::refresh_skip::skip(from, to, self.start as usize / PAGE, self.copied.atomic_at()))
+                    // (`VICTORY_PARTIAL_CLEAN`) Pages held in part by spans that hold the range.
+                    || (!skip
+                        && clean_lockfree::on()
+                        && partial_clean::clean(&self.copied, self.copied.atomic_at(), self.start as usize / PAGE, from, to));
                 if clean {
                     crate::refresh_prof::add(crate::refresh_prof::P::CleanCalls, 1);
                     crate::refresh_prof::finish(crate::refresh_prof::P::CleanUs, asking);
@@ -6782,6 +6852,7 @@ impl Shadow {
             crate::refresh_prof::finish(crate::refresh_prof::P::AskUs, asking);
             if let Some((now, written)) = answer {
                 self.watched.store(1, Ordering::Relaxed);
+                crate::refresh_skip::asked(from, to);
                 let stale = crate::refresh_prof::start();
                 // With `VICTORY_DIRTY_4K`: the 4 KiB pages the kernel found, read before the copy's lock.
                 // Counted only when the table is read (not with `VICTORY_SUBPAGES_SKIP` acting).
@@ -7540,6 +7611,7 @@ impl Shadow {
     }
 
     fn card_merge_inner(&self, at: usize, gpu: &[u8], title: &mut Vec<u8>) -> usize {
+        let _break = crate::host::ask_share::BreakAfter::new(); // (`VICTORY_ASK_SHARE`) after the writes back
         self.stamp.clear();
         let start = self.start as usize;
         if self.card.is_none() || self.transient() || at + gpu.len() > self.len as usize {
@@ -7633,6 +7705,7 @@ impl Shadow {
         fetched_after: u64,
         title: &mut Vec<u8>,
     ) -> usize {
+        let _break = crate::host::ask_share::BreakAfter::new(); // (`VICTORY_ASK_SHARE`) after the writes back
         let start = self.start as usize;
         let Some(card) = &self.card else {
             return 0;
@@ -7668,6 +7741,8 @@ impl Shadow {
             let sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
             if sent.is_empty() {
                 Vec::new()
+            } else if sent_index::on() {
+                sent_index::over(&sent, card.sent_reach.load(Ordering::Relaxed), at, n, fetched_after).collect()
             } else {
                 sent.iter()
                     .filter(|s| s.2 > fetched_after && s.0 < at + n && s.1 > at)
@@ -7679,6 +7754,14 @@ impl Shadow {
             let sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
             if dirty.is_empty() && sent.is_empty() {
                 Vec::new()
+            } else if sent_index::on() {
+                let reach = card.sent_reach.load(Ordering::Relaxed);
+                dirty
+                    .iter()
+                    .copied()
+                    .filter(|&(a, b)| a < at + n && b > at)
+                    .chain(sent_index::over(&sent, reach, at, n, fetched_after))
+                    .collect()
             } else {
                 dirty
                     .iter()
@@ -7701,7 +7784,15 @@ impl Shadow {
         // title's, and may have been written again since.
         let as_read = (mapped && merge_race_on()).then(|| title.to_vec());
         let mut changed = false;
-        if skip.is_empty() {
+        let mut pages = relay_pages::on().then(|| relay_pages::Pages::new(start + at, n));
+        if let Some(pages) = pages.as_mut() {
+            let skip = if skip.is_empty() { Vec::new() } else { joined(skip) };
+            let mut parts = Vec::new();
+            crate::shadow_under::outside_sorted_into(at, at + n, &skip, &mut parts);
+            for (a, b) in parts {
+                changed |= pages.merge(a - at, b - at, gpu, held, title, merge_piece);
+            }
+        } else if skip.is_empty() {
             changed = merge_piece(gpu, held, title);
         } else if crate::shadow_under::on() {
             let skip = joined(skip);
@@ -7755,6 +7846,16 @@ impl Shadow {
                 self.holds(&marks, &theirs);
                 return n;
             }
+        }
+        if let Some(pages) = pages {
+            merge_race(as_read.as_deref(), (self.start, self.len), start + at, &title[..], "card relay");
+            let runs = pages.runs();
+            relay_pages::count(n, &runs);
+            for &(a, b) in &runs {
+                crate::watch::writing(start + at + a, b - a);
+                crate::host::write_mapped((start + at + a) as *mut u8, title[a..].as_ptr(), b - a);
+            }
+            return runs.iter().map(|r| r.1 - r.0).sum();
         }
         crate::watch::writing(start + at, n);
         merge_race(
@@ -8209,6 +8310,7 @@ fn copied_buffer(key: (u64, usize), len: u64, size: u64) -> Option<Arc<Shadow>> 
                 has_dirty: AtomicBool::new(false),
                 sent: Mutex::default(),
                 has_sent: AtomicBool::new(false),
+                sent_reach: std::sync::atomic::AtomicUsize::new(0),
                 side: [const { Mutex::new(()) }; 64],
                 size,
             };
@@ -8642,6 +8744,7 @@ fn loose_copy(start: u64, len: u64, ask: Option<u64>) -> Option<Arc<Shadow>> {
             has_dirty: AtomicBool::new(false),
             sent: Mutex::default(),
             has_sent: AtomicBool::new(false),
+            sent_reach: std::sync::atomic::AtomicUsize::new(0),
             side: [const { Mutex::new(()) }; 64],
             size: len,
         };
@@ -8666,6 +8769,7 @@ fn loose_copy(start: u64, len: u64, ask: Option<u64>) -> Option<Arc<Shadow>> {
                     has_dirty: AtomicBool::new(false),
                     sent: Mutex::default(),
                     has_sent: AtomicBool::new(false),
+                    sent_reach: std::sync::atomic::AtomicUsize::new(0),
                     side: [const { Mutex::new(()) }; 64],
                     size: len,
                 };
@@ -8697,6 +8801,9 @@ fn loose_copy(start: u64, len: u64, ask: Option<u64>) -> Option<Arc<Shadow>> {
         TRANSIENT[0].fetch_add(1, Ordering::Relaxed);
     }
     let shadow = Arc::new(shadow);
+    if shadow.card.is_some() {
+        window_census::made(&shadow, WINDOW_CARD_BYTES.load(Ordering::Relaxed) > window_card_base());
+    }
     if let Some(card) = &shadow.card {
         let weak = Arc::downgrade(&shadow);
         let _ = card.me.set(weak.clone());
@@ -9369,6 +9476,7 @@ mod card_merge_tests {
                 has_dirty: std::sync::atomic::AtomicBool::new(false),
                 sent: Mutex::new(vec![(title_byte, title_byte + 1, 7)]),
                 has_sent: std::sync::atomic::AtomicBool::new(true),
+                sent_reach: std::sync::atomic::AtomicUsize::new(0),
                 side: [const { Mutex::new(()) }; 64],
                 // 0: no card bytes counted (`Drop` takes them off again).
                 size: 0,

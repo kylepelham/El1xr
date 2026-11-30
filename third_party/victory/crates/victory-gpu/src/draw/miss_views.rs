@@ -73,7 +73,7 @@ impl State {
     /// (`crate::ambient::after`). False if nothing was recorded.
     pub(super) fn ambient_miss(&self, list: &HostList, p: &HostPipeline) -> bool {
         let specular = crate::ambient::specular().is_some();
-        if !specular && crate::ambient_sky::sky_bound().is_none() {
+        if !specular && !crate::ambient_sky::any_bound() {
             return false;
         }
         let Some(t) = p.stages.first().map(|s| s.translated()) else {

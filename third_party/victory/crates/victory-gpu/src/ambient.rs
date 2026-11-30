@@ -150,6 +150,8 @@ pub(crate) const MISS_DEPTH: (u8, u32) = (0, 1000);
 /// The miss program's first root constant: which surfaces its rays are of.
 pub(crate) const MISS_OPAQUE: u32 = 0;
 pub(crate) const MISS_ALPHA: u32 = 1;
+/// Water's (`crate::ambient_sky::sky_bound_water`).
+pub(crate) const MISS_WATER: u32 = 2;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Set {
@@ -252,7 +254,8 @@ pub(crate) fn on(role: Role) -> bool {
                 victory_core::settings::ray_tracing::on(),
                 crate::rt_hit_only::reflections_walk(),
                 crate::rt_hit_only::probes_walk(),
-            ))
+            )
+            && !crate::rt_frost::keeps(role))
 }
 
 /// Whether the screen probes' rays find nothing ([`rays_find`] for the diffuse light), the
@@ -1017,6 +1020,28 @@ RWTexture2D<float3> reflected : register(u0);
 // luminance of the cells that send out anything: a window with the sunset in
 // it is a third of a cell's picture and 200 times the room, and the plain mean
 // is the window's; this one is the room's.
+#ifdef GEO_TILED
+// (`VICTORY_AMBIENT_GEO_TILED`, the tiled `mean`'s way) 256 threads each sum
+// every 256th cell's log and count, then a tree in group memory adds them up:
+// the same sums in another order.
+groupshared float2 g_geo[256];
+[RootSignature(RS)]
+[numthreads(256, 1, 1)]
+void geo_mean(uint gi : SV_GroupIndex) {
+    float2 part = 0;
+    for (uint i = gi; i < CELLS; i += 256) {
+        float l = dot(cells[i].rgb, LUMA);
+        if (l > 1e-5) part += float2(log(l), 1.0);
+    }
+    g_geo[gi] = part;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint s = 128; s > 0; s >>= 1) {
+        if (gi < s) g_geo[gi] += g_geo[gi + s];
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (gi != 0) return;
+    float logs = g_geo[0].x, lit = g_geo[0].y;
+#else
 [RootSignature(RS)]
 [numthreads(1, 1, 1)]
 void geo_mean() {
@@ -1025,6 +1050,7 @@ void geo_mean() {
         float l = dot(cells[i].rgb, LUMA);
         if (l > 1e-5) { logs += log(l); lit += 1.0; }
     }
+#endif
     float4 was = cells[GEOMEAN];
     float g = lit > 0.0 ? exp(logs / lit) : 0.0;
     cells[GEOMEAN] = float4(was.a > 0.0 ? lerp(was.r, g, follow) : g, 0.0, 0.0, 1.0);
@@ -1237,10 +1263,29 @@ fn raise_once_sub(pass: &Pass) -> Option<&'static ID3D12PipelineState> {
     late(&CELL, pass, "#define RAISE\n#define ONCE_SUB\n", s!("raise"))
 }
 
+/// `VICTORY_AMBIENT_GEO_TILED=1` (the idea of trustno1-coder/VIctory-NVIDIA#2359 for `mean`): the
+/// sky bound's geometric mean is summed by 256 threads and a tree in group memory instead of one
+/// thread over the 2,304 cells; the same sums in another order. Read at start.
+fn geo_tiled() -> bool {
+    static SET: OnceLock<bool> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let on = std::env::var("VICTORY_AMBIENT_GEO_TILED").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("VICTORY_AMBIENT_GEO_TILED=1: the sky bound's geometric mean is summed by 256 threads");
+        }
+        on
+    })
+}
+
+/// The defines of the geometric mean's pass.
+fn geo_defines(tiled: bool) -> &'static str {
+    if tiled { "#define SKY\n#define GEO_TILED\n" } else { "#define SKY\n" }
+}
+
 /// `VICTORY_AMBIENT_SKY_BOUND`'s geometric mean and bound.
 fn geo_mean(pass: &Pass) -> Option<&'static ID3D12PipelineState> {
     static CELL: OnceLock<Late> = OnceLock::new();
-    late(&CELL, pass, "#define SKY\n", s!("geo_mean"))
+    late(&CELL, pass, geo_defines(geo_tiled()), s!("geo_mean"))
 }
 
 struct LateRoot(Option<(ID3D12RootSignature, ID3D12PipelineState)>);
@@ -1383,7 +1428,7 @@ pub(crate) fn skin_light() -> Option<crate::skin_fill::Light<'static>> {
     if constant == 0.0 && !KEPT.load(std::sync::atomic::Ordering::Relaxed) {
         return None;
     }
-    Some(crate::skin_fill::Light { cells: &pass()?.cells, level, constant })
+    Some(crate::skin_fill::Light { cells: &pass()?.cells, level, constant, bound: 0.0 })
 }
 
 /// What the passes read and write, as views in the heap the list has set.
@@ -1533,7 +1578,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 };
                 run(keep.unwrap_or(&pass.keep), 8, 9, 1);
                 run(&pass.mean, 1, 1, 1);
-                if crate::ambient_sky::sky_bound().is_some()
+                if crate::ambient_sky::any_bound()
                     && let Some(geo) = geo_mean(pass)
                 {
                     run(geo, 1, 1, 1);
@@ -1759,7 +1804,19 @@ mod tests {
         let mut source = SOURCE.to_owned();
         for block in ["#ifdef REFLECT", "#ifdef BOUND", "#ifdef SKY", "#ifdef HOLD"] {
             let from = source.find(block).expect("the reflections' pass");
-            let to = from + source[from..].find("#endif\n").expect("its end") + "#endif\n".len();
+            // To its own `#endif`, past those of the blocks inside it.
+            let (mut depth, mut to) = (0, from);
+            for line in source[from..].split_inclusive('\n') {
+                to += line.len();
+                if line.starts_with("#if") {
+                    depth += 1;
+                } else if line == "#endif\n" {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+            }
             source = format!("{}{}", &source[..from], &source[to..]);
         }
         // `crate::ambient_sky`'s parts of the keep and the raise: what is

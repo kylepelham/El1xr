@@ -18,16 +18,21 @@
 //! - `prepare`: our thread preparing the submission that ended it.
 //!
 //! One line a second gives them per frame, beside the card clock's line.
+//!
+//! With `VICTORY_SEND_THREAD=1` the send that ends a stretch runs on `victory-send`, not on the
+//! thread that prepared it: the preparing thread hands its marks over with the job ([`hand`],
+//! [`adopt`]), and the part of `prepare` from the hand-over to the send is shown as the send
+//! thread's. Before, those stretches all fell under "ended by the relay's fetch".
 
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 /// `VICTORY_FENCE_TIMELINE=1`.
 pub(crate) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_FENCE_TIMELINE").is_some_and(|v| v == "1"))
+    static ON: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_FENCE_TIMELINE");
+    ON.get_bool()
 }
 
 /// How long title submissions and landings are kept for stretches still open.
@@ -47,8 +52,9 @@ static MARKS: Mutex<Marks> = Mutex::new(Marks {
 
 /// Since the last line: microseconds of `wake`, `landing`, `title`, `queued`, `prepare`;
 /// stretches; stretches of 1 ms and more; microseconds of stretches ended by a thread that
-/// prepares no submissions (the relay's copy-back fetch).
-static SUMS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// prepares no submissions (the relay's copy-back fetch); microseconds of `prepare` after the
+/// hand-over to the send thread.
+static SUMS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 
 /// Since the last line: microseconds of each preparing part (`crate::host::PREP_PARTS`) spent
 /// within `prepare`, the part's time in the submission scaled by the share of its preparing
@@ -137,6 +143,44 @@ thread_local! {
     /// When this thread got the submission lock, was past the wait for flights, and past the
     /// sweep, in its current preparing.
     static STEPS: Cell<[u64; 3]> = const { Cell::new([0; 3]) };
+}
+
+/// A preparing thread's marks, carried to the thread that sends its submission.
+#[derive(Clone, Copy)]
+pub(crate) struct Handed {
+    prep: (u64, usize),
+    at: ([u64; PARTS], [u64; 3]),
+    steps: [u64; 3],
+    closed: (u64, u64),
+    /// When it was handed over.
+    handed: u64,
+}
+
+thread_local! {
+    /// The hand-over time of the submission this thread sends now; 0 when it prepared it.
+    static HANDED_AT: Cell<u64> = const { Cell::new(0) };
+}
+
+/// This thread hands the submission it prepared to another thread to send.
+pub(crate) fn hand() -> Option<Handed> {
+    on().then(|| Handed {
+        prep: PREP.with(Cell::get),
+        at: PREP_AT.with(Cell::get),
+        steps: STEPS.with(Cell::get),
+        closed: CLOSED_AT.with(Cell::get),
+        handed: now(),
+    })
+}
+
+/// This thread sends a submission another thread prepared and [`hand`]ed over.
+pub(crate) fn adopt(handed: Option<Handed>) {
+    if let Some(h) = handed {
+        PREP.with(|p| p.set(h.prep));
+        PREP_AT.with(|p| p.set(h.at));
+        STEPS.with(|s| s.set(h.steps));
+        CLOSED_AT.with(|c| c.set(h.closed));
+        HANDED_AT.with(|c| c.set(h.handed));
+    }
 }
 
 /// This thread's preparing reached step `k` ([`Long::steps`]).
@@ -249,6 +293,10 @@ pub(crate) fn card_idle(idle: std::time::Duration) {
     for (sum, part) in SUMS.iter().zip(parts) {
         sum.fetch_add(part, Ordering::Relaxed);
     }
+    let handed = HANDED_AT.with(Cell::get);
+    if handed != 0 {
+        SUMS[8].fetch_add(within(handed.max(p), i1, i0, i1).min(parts[4]), Ordering::Relaxed);
+    }
     let (parts_at, flushed_at) = PREP_AT.with(Cell::get);
     let spent: [u64; PARTS] = {
         let now = prep_parts();
@@ -335,7 +383,8 @@ pub(crate) fn line(frames: f64) {
     let ms = |us: f64| us / 1000.0 / frames;
     tracing::info!(
         "card idle stretches per frame: {:.1} ({:.1} of 1 ms and more), {:.2} ms idle = wake {:.2} ms + landing {:.2} ms \
-         + title {:.2} ms + queued {:.2} ms + prepare {:.2} ms + ended by the relay's fetch {:.2} ms (VICTORY_FENCE_TIMELINE)",
+         + title {:.2} ms + queued {:.2} ms + prepare {:.2} ms (of it after the hand-over to the send thread {:.2} ms) \
+         + ended by the relay's fetch {:.2} ms (VICTORY_FENCE_TIMELINE)",
         s[5] / frames,
         s[6] / frames,
         ms(s[0] + s[1] + s[2] + s[3] + s[4] + s[7]),
@@ -344,6 +393,7 @@ pub(crate) fn line(frames: f64) {
         ms(s[2]),
         ms(s[3]),
         ms(s[4]),
+        ms(s[8]),
         ms(s[7]),
     );
     let p: Vec<f64> = PREP_IDLE
@@ -417,6 +467,23 @@ mod tests {
         assert_eq!(since_closed(&mut c, &[2, 3, 9], 1000), (950, 700));
         assert_eq!(c, vec![(1, 100)]);
         assert_eq!(since_closed(&mut c, &[9], 1000), (0, 0));
+    }
+
+    #[test]
+    fn a_handed_submission_is_split_on_the_sending_thread() {
+        let h = Handed { prep: (500, 2), at: ([0; PARTS], [0; 3]), steps: [1, 2, 3], closed: (7, 8), handed: 900 };
+        std::thread::spawn(move || {
+            assert_eq!(PREP.with(Cell::get), (0, 0));
+            adopt(Some(h));
+            assert_eq!(PREP.with(Cell::get), (500, 2));
+            assert_eq!(STEPS.with(Cell::get), [1, 2, 3]);
+            assert_eq!(CLOSED_AT.with(Cell::get), (7, 8));
+            assert_eq!(HANDED_AT.with(Cell::get), 900);
+            adopt(None);
+            assert_eq!(HANDED_AT.with(Cell::get), 900);
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

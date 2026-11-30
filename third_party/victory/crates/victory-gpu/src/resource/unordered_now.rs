@@ -37,15 +37,19 @@ pub(super) fn made_with_view(desc: &ResourceDesc, most: u64) -> bool {
     let Some((bytes, block)) = element(desc.format) else {
         return false;
     };
-    let first = desc.width.div_ceil(block)
-        * u64::from(desc.height).div_ceil(block)
-        * bytes
-        * u64::from(desc.depth_or_array_size.max(1))
-        * u64::from(desc.sample_count.max(1));
+    // (El1xr #425, audit r3) Saturating: a description past `u64` is over any limit (a plain
+    // product panicked in debug and wrapped small in release).
+    let first = desc
+        .width
+        .div_ceil(block)
+        .saturating_mul(u64::from(desc.height).div_ceil(block))
+        .saturating_mul(bytes)
+        .saturating_mul(u64::from(desc.depth_or_array_size.max(1)))
+        .saturating_mul(u64::from(desc.sample_count.max(1)));
     let all = if desc.mip_levels == 1 {
         first
     } else {
-        first + first / 3
+        first.saturating_add(first / 3)
     };
     all <= most
 }
@@ -207,6 +211,15 @@ mod tests {
             layout: 0,
             flags,
         }
+    }
+
+    /// A description whose size passes `u64` is over the limit, not wrapped under it.
+    #[test]
+    fn a_huge_description_is_over_the_limit() {
+        let mut huge = desc(28, 1 << 62, 1 << 20, 1, 0x4);
+        assert!(!made_with_view(&huge, u64::MAX - 1));
+        huge.mip_levels = 2;
+        assert!(!made_with_view(&huge, u64::MAX - 1));
     }
 
     /// The terrain's page table (256x256 R16_UINT, six levels: 170 KiB) is

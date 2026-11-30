@@ -448,6 +448,9 @@ pub(crate) fn render(stats: &Stats, frame_h: usize) -> Option<Bitmap> {
         ("RAM", format!("{:.1} GB  \u{b7}  {:.1} / {:.0} GB", stats.ram.0, stats.ram.1, stats.ram.2)),
         ("VRAM", stats.vram.map_or("n/a".into(), |(u, b)| format!("{u:.1} / {b:.1} GB"))),
     ];
+    if let Some(off) = victory_core::settings::rt_budget::fell_back_short() {
+        rows.push(("Ray tracing", off));
+    }
     // The split leads (after frame generation's row): where the frame's time goes reads first.
     if let Some(split) = &stats.split {
         rows.splice(0..0, crate::overlay_split::rows(split));

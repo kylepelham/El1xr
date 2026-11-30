@@ -14,6 +14,9 @@ use std::mem::offset_of;
 
 #[cfg(windows)]
 mod barrier_dedup;
+mod enhanced_barrier;
+#[cfg(windows)]
+mod buffer_barrier_skip;
 #[cfg(windows)]
 pub(crate) mod uav_clear;
 
@@ -383,7 +386,8 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
         drop(_uploads);
-        if !ran.contains(&i)
+        if crate::close_drop::let_go(&host)
+            || !ran.contains(&i)
             || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= idle_most().0
         {
             continue;
@@ -800,6 +804,13 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         list.earlier.clear();
         list.gate.clear();
+        // (`VICTORY_CLOSE_DROP`) a host list that would not close is let go for a fresh one
+        if list.host.as_ref().is_some_and(crate::close_drop::dead)
+            && let Some(fresh) = fresh_list()
+        {
+            crate::fresh_open::leave_open(&fresh);
+            list.host.replace(fresh).inspect(|dead| _ = crate::close_drop::let_go(dead));
+        }
         // Before `host_list` below: a list left open is not closed for it.
         if let Some(host) = list.host.as_ref() {
             crate::fresh_open::title_reset(host);
@@ -920,14 +931,30 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             .collect();
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
-        if barriers.iter().any(|b| {
+        let on_buffer = |b: &&Barrier| {
             b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
-        }) {
+        };
+        let skip_mode = buffer_barrier_skip::mode();
+        let list_at = std::ptr::from_ref(list) as usize;
+        if barriers.iter().any(|b| on_buffer(&b))
+            && !(skip_mode != 0 && {
+                use buffer_barrier_skip as skip;
+                let changes = list.changes.load(std::sync::atomic::Ordering::Relaxed);
+                let reads = barriers.iter().filter(on_buffer);
+                let reads = reads.map(|b| skip::read_to_read(b.kind, b.flags, b.second, b.last));
+                skip::note(skip::decide(reads, skip::quiet_since_global(list_at, changes)))
+            })
+        {
             host.push(UAV_BARRIER);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         }
         barrier_dedup::apply(&mut host);
+        barrier_dedup::apply_uav_dedup(&mut host);
+        if skip_mode != 0 && host.iter().any(|b| b.kind == 2 && b.first.is_null()) {
+            let changes = list.changes.load(std::sync::atomic::Ordering::Relaxed);
+            buffer_barrier_skip::global_at(list_at, changes);
+        }
         if !host.is_empty() {
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
             const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
@@ -1049,8 +1076,9 @@ fn card_copy(list: &crate::host::HostList, to: *mut u8, from: *const u8, len: u6
     // (Neptune) A buffer changes at this place in the list (see `HostList::changes`).
     list.changes
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_CARD_COPIES").is_none_or(|v| v != "0"))
+    static ON: victory_core::settings::Live =
+        victory_core::settings::Live::new("VICTORY_CARD_COPIES", |v| u64::from(v != Some("0")));
+    if !ON.get_bool()
         || len == 0
     {
         return false;
@@ -1298,6 +1326,8 @@ extern "system" fn copy_texture_region(
         let mut from = src;
         // Both sides are the same subresource of one host texture (set below).
         let mut same = false;
+        // (`VICTORY_MIP_COPY_STATE`) Two subresources of one host texture: the source's.
+        let mut between_mips = None;
         let _upload; // keeps the source alive while this call records it
         #[cfg(feature = "diagnostics")]
         let mut read = None;
@@ -1332,6 +1362,16 @@ extern "system" fn copy_texture_region(
                 && src.kind != FOOTPRINT
                 && dst.kind != FOOTPRINT
                 && src.footprint.offset as u32 == dst.footprint.offset as u32;
+            if crate::mip_copy::on()
+                && crate::mip_copy::between(
+                    texture.as_raw() == to.as_raw() && src.kind != FOOTPRINT && dst.kind != FOOTPRINT,
+                    src.footprint.offset as u32,
+                    dst.footprint.offset as u32,
+                    crate::resource::host_copy(dst.resource).map_or(0, |c| c.legal(COPY_DEST)),
+                )
+            {
+                between_mips = Some(src.footprint.offset as u32);
+            }
             list.twin_use(src.resource, false, false);
             if crate::texture::title_written(texture) {
                 crate::texture::upload(list, src.resource, texture);
@@ -1435,7 +1475,7 @@ extern "system" fn copy_texture_region(
             assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
         // SAFETY: an open list; both locations in the host's layout, naming
         // live resources; the box is the title's (same layout).
-        unsafe {
+        let copy = || unsafe {
             list.list.CopyTextureRegion(
                 (&raw const to_location).cast(),
                 x,
@@ -1445,6 +1485,11 @@ extern "system" fn copy_texture_region(
                 host_box,
             )
         };
+        match between_mips {
+            // SAFETY: an open list; `to` is live and in COPY_DEST as a whole (just above).
+            Some(sub) => unsafe { crate::mip_copy::around(&list.list, to, sub, copy) },
+            None => copy(),
+        }
         if crate::copykeep::on() && dst.kind != FOOTPRINT && crate::texture::title_written(to) {
             crate::copykeep::copied(list, dst.resource, to, Some(dst.footprint.offset as u32));
         }
@@ -2584,6 +2629,9 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     {
         #[cfg(feature = "diagnostics")]
         crate::trace_va::list_op("barrier groups", list as *const crate::host::HostList as usize, u64::from(count));
+        if enhanced_barrier::try_emit(list, count, groups) {
+            return;
+        }
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
         // SAFETY: the same layout; no resource named.
         let barrier =

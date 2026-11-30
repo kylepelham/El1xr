@@ -33,7 +33,7 @@ fn entry_found(start: u64, len: u64, at: usize, v: u32, what: &str) -> String {
 }
 
 /// The title memory a constant or buffer view shows: start and bytes.
-fn buffer_memory(view: &View) -> Option<(u64, u64)> {
+pub(super) fn buffer_memory(view: &View) -> Option<(u64, u64)> {
     const BUFFER: u32 = 1;
     match view {
         View::Constant(address, size) => Some((*address, u64::from(*size))),

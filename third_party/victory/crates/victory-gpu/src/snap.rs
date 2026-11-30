@@ -307,7 +307,10 @@ fn write(pending: &Pending, folder: &Path, full: bool) {
         if pending.buffer.0.Map(0, None, Some(&mut data)).is_err() || data.is_null() {
             return;
         }
-        let rows = std::slice::from_raw_parts(data.cast::<u8>(), pitch * h);
+        let rows = std::slice::from_raw_parts(
+            data.cast::<u8>(),
+            crate::screenshot::readback_len(&pending.buffer.0, pitch, h),
+        );
         let rgb = crate::screenshot::to_rgb(f.Format.0 as u32, w, h, pitch, rows);
         pending.buffer.0.Unmap(0, None);
         rgb

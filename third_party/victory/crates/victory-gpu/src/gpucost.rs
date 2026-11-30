@@ -52,6 +52,23 @@ fn level() -> u8 {
     })
 }
 
+/// `VICTORY_GPU_COST_TOP`: lines of the top tables (`gpu cost top`, `gpu pass top`); unset
+/// or 0 keeps each table's own `default`.
+pub(crate) fn top(default: usize) -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    match *N.get_or_init(|| parse_top(std::env::var("VICTORY_GPU_COST_TOP").ok().as_deref())) {
+        0 => default,
+        n => n,
+    }
+}
+
+/// At most 500 lines; anything unreadable is 0 (the default).
+fn parse_top(value: Option<&str>) -> usize {
+    value
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(0, |n| n.min(500))
+}
+
 /// Whether the breakdown is on (or the table by pipeline).
 pub(crate) fn on() -> bool {
     level() > 0 || crate::gpucost_pass::on()
@@ -110,7 +127,7 @@ static TOTALS: Mutex<Option<HashMap<Label, (u64, u64, u64)>>> = Mutex::new(None)
 
 /// Since the last line: each counted list run's first and last stamp, and
 /// its first label (what kind of list it is).
-static INTERVALS: Mutex<Vec<(u64, u64, Label)>> = Mutex::new(Vec::new());
+static INTERVALS: Mutex<Vec<(u64, u64, Label, Option<crate::submit_gap::Sent>)>> = Mutex::new(Vec::new());
 
 /// Since the last line: list runs not counted, by why and list kind.
 static SKIPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
@@ -119,6 +136,21 @@ static SKIPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 /// run, or stamps out of order).
 static RUNS: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// (auditfix #506) `list` is gone: its stamps go with it (their query heap and readback
+/// buffer were kept for good, and a later list at the same address took them over).
+pub(crate) fn forget(list: &ID3D12GraphicsCommandList) {
+    let mut lists = LISTS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(l) = lists.as_mut() {
+        l.remove(&key(list));
+    }
+}
+
+/// The lists [`LISTS`] holds stamps for.
+#[cfg(test)]
+pub(crate) fn held() -> usize {
+    LISTS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, HashMap::len)
+}
 
 fn key(list: &ID3D12GraphicsCommandList) -> usize {
     list.as_raw() as usize
@@ -214,13 +246,14 @@ fn frequency() -> u64 {
 }
 
 /// Adds the last run's stamps of `s` to [`TOTALS`] (its run is over).
-fn collect(s: &mut Stamps) {
+fn collect(s: &mut Stamps, key: usize) {
     let labels = std::mem::take(&mut s.labels);
     let calls = std::mem::take(&mut s.calls);
     let closed = std::mem::replace(&mut s.closed, false);
     if labels.is_empty() || !closed {
         return;
     }
+    let sent = crate::submit_gap::taken(key);
     let n = labels.len() + 1;
     let mut data = std::ptr::null_mut();
     // SAFETY: the list's resolve into the read-back buffer has finished.
@@ -268,6 +301,9 @@ fn collect(s: &mut Stamps) {
         None
     };
     if let Some(why) = why {
+        if why == "not run" && sent.is_some() {
+            crate::submit_gap::not_read();
+        }
         RUNS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let kind = labels[0].split(" (").next().unwrap_or(&labels[0]).to_owned();
         *SKIPS
@@ -293,7 +329,7 @@ fn collect(s: &mut Stamps) {
     INTERVALS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push((stamps[0], stamps[n - 1], labels[0].clone()));
+        .push((stamps[0], stamps[n - 1], labels[0].clone(), sent));
     let mut totals = TOTALS.lock().unwrap_or_else(|e| e.into_inner());
     let totals = totals.get_or_insert_with(HashMap::new);
     for (label, w) in labels.into_iter().zip(stamps.windows(2)) {
@@ -319,14 +355,15 @@ pub(crate) fn begin_as(list: &ID3D12GraphicsCommandList, label: impl Into<Label>
     }
     let mut lists = LISTS.lock().unwrap_or_else(|e| e.into_inner());
     let lists = lists.get_or_insert_with(HashMap::new);
-    let s = match lists.entry(key(list)) {
+    let k = key(list);
+    let s = match lists.entry(k) {
         std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
         std::collections::hash_map::Entry::Vacant(e) => match make() {
             Some(s) => e.insert(s),
             None => return,
         },
     };
-    collect(s);
+    collect(s, k);
     if !crate::gpucost_pass::sampling(level() > 0) {
         return;
     }
@@ -410,9 +447,12 @@ pub(crate) fn log(frames: f64, frame_ms: f64) {
     let ms = |ticks: u64| ticks as f64 * 1e3 / frequency() as f64 / frames;
     let mut rows: Vec<(Label, (u64, u64, u64))> = totals.into_iter().collect();
     let all: u64 = rows.iter().map(|r| r.1.1).sum();
-    let (gaps, long, span, busy) = gaps();
+    let (gaps, long, span, busy, submit_gap) = gaps();
     // The gaps are of the runs up to a second before the last one seen (a
-    // list's stamps are read at its next reset): per frame of that span.
+    // list's stamps are read at its next reset): per frame of that span,
+    // less the gaps over 100 ms left out. A list reset again only seconds
+    // later brings a run that old: counting the span from it put the union
+    // at a third of the card's busy time (perfaudit, #422).
     let per_span = |ticks: u64| {
         let f = span as f64 * 1e3 / frequency() as f64 / frame_ms.max(1.0);
         ticks as f64 * frames / f.max(1.0)
@@ -422,6 +462,9 @@ pub(crate) fn log(frames: f64, frame_ms: f64) {
         .map(|(l, (n, t, m))| (l, (n, per_span(t) as u64, m)))
         .collect();
     let idle: u64 = gaps.iter().map(|g| g.1.1).sum();
+    if let Some(sums) = submit_gap {
+        crate::submit_gap::line(&sums, &|t| ms(per_span(t) as u64), frames);
+    }
     let busy = per_span(busy) as u64;
     let mut skips: Vec<(String, u64)> = SKIPS
         .lock()
@@ -504,7 +547,7 @@ pub(crate) fn log(frames: f64, frame_ms: f64) {
             .collect::<Vec<_>>()
             .join(", ")
     );
-    for (i, (label, (n, ticks, most))) in rows.iter().take(TOP).enumerate() {
+    for (i, (label, (n, ticks, most))) in rows.iter().take(top(TOP)).enumerate() {
         tracing::info!(
             "gpu cost top {:>2}: {:6.2} ms/frame {:5.1}% in {:7.1}/frame (longest {:.2} ms): {}",
             i + 1,
@@ -525,34 +568,66 @@ pub(crate) fn log(frames: f64, frame_ms: f64) {
 /// kinds of the lists before and after (stretches, ticks, longest), and how
 /// many gaps of over 100 ms were left out (lists counted late, or the title
 /// not submitting).
-fn gaps() -> (HashMap<Label, (u64, u64, u64)>, u64, u64, u64) {
-    let mut runs = {
+#[allow(clippy::type_complexity)]
+fn gaps() -> (
+    HashMap<Label, (u64, u64, u64)>,
+    u64,
+    u64,
+    u64,
+    Option<crate::submit_gap::Sums>,
+) {
+    let runs = {
         let mut all = INTERVALS.lock().unwrap_or_else(|e| e.into_inner());
         let Some(cut) = all.iter().map(|r| r.1).max().map(|m| m.saturating_sub(frequency()))
         else {
-            return (HashMap::new(), 0, 0, 0);
+            return (HashMap::new(), 0, 0, 0, None);
         };
         let (old, keep): (Vec<_>, Vec<_>) = all.drain(..).partition(|r| r.1 <= cut);
         *all = keep;
         old
     };
+    fold(runs, frequency() / 10)
+}
+
+/// [`gaps`] of `runs` (start, end, label), gaps over `most` ticks left out:
+/// the idle by kinds, how many were left out, the span without them, the
+/// busy union.
+#[allow(clippy::type_complexity)]
+fn fold(
+    mut runs: Vec<(u64, u64, Label, Option<crate::submit_gap::Sent>)>,
+    most: u64,
+) -> (
+    HashMap<Label, (u64, u64, u64)>,
+    u64,
+    u64,
+    u64,
+    Option<crate::submit_gap::Sums>,
+) {
     runs.sort_by_key(|r| r.0);
+    let submit_gap = crate::submit_gap::account(
+        &runs
+            .iter()
+            .map(|r| (r.0, r.1, &*r.2, r.3))
+            .collect::<Vec<_>>(),
+        frequency(),
+    );
     let span = match (runs.first(), runs.iter().map(|r| r.1).max()) {
         (Some(f), Some(l)) => l - f.0,
         _ => 0,
     };
+    let mut left_out = 0u64;
     let mut busy = 0u64;
-    let most = frequency() / 10;
     let kind = |l: &Label| l.split(" (").next().unwrap_or(l).to_owned();
     let mut out: HashMap<Label, (u64, u64, u64)> = HashMap::new();
     let mut long = 0;
     let mut end = None::<(u64, &Label)>;
-    for (from, to, label) in &runs {
+    for (from, to, label, _) in &runs {
         if let Some((last, before)) = end {
             if *from > last {
                 let gap = from - last;
                 if gap > most {
                     long += 1;
+                    left_out += gap;
                 } else {
                     let key = Cow::Owned(format!(
                         "idle: after {} before {}",
@@ -572,5 +647,62 @@ fn gaps() -> (HashMap<Label, (u64, u64, u64)>, u64, u64, u64) {
             end = Some((*to, label));
         }
     }
-    (out, long, span, busy)
+    (out, long, span - left_out, busy, submit_gap)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stale_run_read_late_does_not_stretch_the_span() {
+        let l = |s: &'static str| Cow::Borrowed(s);
+        // A run seconds old (0-10), then 1000-1040 and 1050-1100 with a 10 tick gap.
+        let (idle, long, span, busy, _) = fold(vec![(1050, 1100, l("b"), None), (0, 10, l("old"), None), (1000, 1040, l("a"), None)], 100);
+        assert_eq!(long, 1);
+        assert_eq!(busy, 100);
+        assert_eq!(span, 110);
+        assert_eq!(idle.values().map(|v| v.1).sum::<u64>(), 10);
+        // Overlapping runs count once.
+        let (_, _, span, busy, _) = fold(vec![(0, 50, l("a"), None), (20, 60, l("b"), None)], 100);
+        assert_eq!((span, busy), (60, 60));
+    }
+
+    #[test]
+    fn top_lines_unset_or_zero_or_junk_keep_the_default_and_are_capped() {
+        assert_eq!(parse_top(None), 0);
+        assert_eq!(parse_top(Some("0")), 0);
+        assert_eq!(parse_top(Some("x")), 0);
+        assert_eq!(parse_top(Some(" 40 ")), 40);
+        assert_eq!(parse_top(Some("9999")), 500);
+    }
+}
+
+#[cfg(test)]
+mod gone_tests {
+    use super::*;
+
+    /// (auditfix #506) A list that goes takes its stamps with it.
+    #[test]
+    fn a_gone_list_takes_its_stamps() {
+        let Some(device) = crate::inplace::tests::warp() else {
+            return;
+        };
+        // SAFETY: plain creation on WARP.
+        let (list, heap): (ID3D12GraphicsCommandList, ID3D12QueryHeap) = unsafe {
+            let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+            let mut heap: Option<ID3D12QueryHeap> = None;
+            device
+                .CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0 }, &mut heap)
+                .unwrap();
+            (list, heap.unwrap())
+        };
+        let back = crate::indirect::card_budget::zeroed_buffer(&device, 256).unwrap().0;
+        let stamps = Stamps { heap, back, labels: Vec::new(), calls: Vec::new(), closed: false, id: 0 };
+        LISTS.lock().unwrap().get_or_insert_with(HashMap::new).insert(key(&list), stamps);
+        let before = held();
+        forget(&list);
+        assert_eq!(held(), before - 1);
+    }
 }

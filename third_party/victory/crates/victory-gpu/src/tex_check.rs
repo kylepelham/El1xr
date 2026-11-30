@@ -166,7 +166,16 @@ pub(crate) fn log(frames: f64) {
     use std::sync::atomic::Ordering::Relaxed;
     crate::texture::blind_hash::log(frames);
     crate::texture::staged_ask::log(frames);
+    crate::texture::stage_first::log();
+    crate::texture::detile_retry::log();
     crate::descriptor::host::host_textures::log(frames);
+    crate::descriptor::host::safe_show::log(frames);
+    crate::pick_own::log(frames);
+    crate::twin_close::log(frames);
+    crate::mip_copy::log(frames);
+    crate::heap_order::log(frames);
+    crate::texback::log_lost();
+    crate::texpool::trim_later::log();
     crate::descriptor::host::queue_marks::log(frames);
     crate::descriptor::host::queue_inbox::log(frames);
     crate::shadow::stream_copy::log(frames);

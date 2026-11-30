@@ -2343,8 +2343,25 @@ fn a_format_load_read_as_halves_loads_the_integer() {
 
 #[test]
 fn v_mul_legacy_f32_treats_denormals_as_zero() {
+    v_mul_legacy_f32_cases(false);
+}
+
+/// `VICTORY_LEGACY_MUL_MIN=1`: the min-of-magnitudes zero test gives the same bits.
+#[test]
+fn v_mul_legacy_f32_min_test_matches() {
+    let off = build_valu_cs(&vop3(0x107, 0, vgpr(1), vgpr(2), vgpr(0)));
+    super::lower::halves::LEGACY_MUL_MIN_HERE.set(Some(true));
+    let on = build_valu_cs(&vop3(0x107, 0, vgpr(1), vgpr(2), vgpr(0)));
+    super::lower::halves::LEGACY_MUL_MIN_HERE.set(None);
+    assert_ne!(off.dxil, on.dxil, "the switch changes the translation");
+    v_mul_legacy_f32_cases(true);
+}
+
+fn v_mul_legacy_f32_cases(min_test: bool) {
     // v_mul_legacy_f32 v0, v1, v2 (VOP2 opcode 0x007 in its VOP3 encoding)
+    super::lower::halves::LEGACY_MUL_MIN_HERE.set(Some(min_test));
     let shader = build_valu_cs(&vop3(0x107, 0, vgpr(1), vgpr(2), vgpr(0)));
+    super::lower::halves::LEGACY_MUL_MIN_HERE.set(None);
     let f = f32::to_bits;
     let (denorm, neg_denorm, min_normal) = (0x0000_0001u32, 0x8040_0000u32, 0x0080_0000u32);
 
@@ -2361,6 +2378,12 @@ fn v_mul_legacy_f32_treats_denormals_as_zero() {
         // Ordinary products.
         (f(1.5), f(-4.0), f(-6.0)),
         (f(3.0), f(0.5), f(1.5)),
+        // A signed zero factor is +0; non-finite factors without a zero keep IEEE rules.
+        (f(-0.0), f(-3.0), f(0.0)),
+        (f(-3.0), f(0.0), f(0.0)),
+        (f(f32::INFINITY), f(-2.0), f(f32::NEG_INFINITY)),
+        (f(f32::NEG_INFINITY), min_normal, f(f32::NEG_INFINITY)),
+        (f(0.0), denorm, f(0.0)),
     ];
 
     let inputs: Vec<[u32; 4]> = cases.iter().map(|&(a, b, _)| [a, b, 0, 0]).collect();
@@ -2530,6 +2553,32 @@ fn legacy_multiply_adds_fuse_their_product_and_flush_their_sources() {
 /// `v_mad_legacy_f32` preserve `+0.0`, `-0.0`, subnormals, `±inf`, and `NaN`
 /// with the plain product/fma fast paths.
 #[test]
+fn fast_legacy_mul_drops_guard_chains_and_validates() {
+    use crate::emit::lower::halves::TEST_FAST_LEGACY_MUL;
+    let off_mul = build_valu_cs(&[vop2(0x07, 0, vgpr(1), 2)]);
+    let off_mad = build_valu_cs(&vop3(0x140, 0, vgpr(1), vgpr(2), vgpr(3)));
+
+    TEST_FAST_LEGACY_MUL.with(|c| c.set(Some(true)));
+    let on_mul = build_valu_cs(&[vop2(0x07, 0, vgpr(1), 2)]);
+    let on_mad = build_valu_cs(&vop3(0x140, 0, vgpr(1), vgpr(2), vgpr(3)));
+    TEST_FAST_LEGACY_MUL.with(|c| c.set(None));
+
+    // Fast path strips the denorm-flush & zero-guard select chains (build_valu_cs already runs Validator).
+    assert!(
+        on_mul.dxil.len() < off_mul.dxil.len(),
+        "fast legacy mul should shrink DXIL: {} vs {}",
+        on_mul.dxil.len(),
+        off_mul.dxil.len()
+    );
+    assert!(
+        on_mad.dxil.len() < off_mad.dxil.len(),
+        "fast legacy mad should shrink DXIL: {} vs {}",
+        on_mad.dxil.len(),
+        off_mad.dxil.len()
+    );
+}
+
+#[test]
 fn legacy_square_and_zero_fastpaths_match_full_semantics() {
     let mul_sq = build_valu_cs(&[vop2(0x07, 0, vgpr(1), 1)]);
     let mad_sq = build_valu_cs(&vop3(0x140, 0, vgpr(1), vgpr(1), vgpr(2)));
@@ -2691,6 +2740,34 @@ fn lds_out_of_bounds_reads_zero_and_drops_writes_and_atomics() {
                 got, want,
                 "{backend}: LDS atomic case {i} = {got:#x}, want {want:#x}"
             );
+        },
+    );
+}
+
+/// `VICTORY_LDS_BOUNDS_EXEMPT`: a named program's shared memory runs on past its header (512
+/// bytes here) up to `face_lds::EXEMPT_DWORDS`: a write there is read back; past that a read
+/// still gives 0.
+#[test]
+fn an_exempt_program_keeps_shared_memory_past_its_header() {
+    let ds = |op: u32, addr: u32, data0: u32, vdst: u32| -> [u32; 2] {
+        [0xD800_0000 | (op << 18), (vdst << 24) | (data0 << 8) | addr]
+    };
+    let mut body = Vec::new();
+    body.extend_from_slice(&ds(0x0D, 1, 2, 0)); // ds_write_b32 v1, v2
+    body.extend_from_slice(&ds(0x36, 1, 0, 0)); // ds_read_b32 v0, v1
+    let shader = super::face_lds::with_here_for_test(|| build_cs(&body, 64, 512));
+    let end = super::face_lds::EXEMPT_DWORDS * 4;
+    run_cases(
+        &shader,
+        &[
+            [4, 0x1234_5678, 0, 0],
+            [512, 0xDEAD_BEEF, 0, 0],
+            [end - 4, 0x0BAD_F00D, 0, 0],
+            [end, 0xDEAD_BEEF, 0, 0],
+        ],
+        |backend, i, _, got| {
+            let want = [0x1234_5678, 0xDEAD_BEEF, 0x0BAD_F00D, 0][i];
+            assert_eq!(got, want, "{backend}: exempt LDS case {i} = {got:#x}, want {want:#x}");
         },
     );
 }

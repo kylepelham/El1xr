@@ -1,7 +1,7 @@
-//! (watchcut, #448) `VICTORY_HEAP_SYNC_4K=1` (read at start; off by default): the pass over
+//! (watchcut, #448) `VICTORY_HEAP_SYNC_4K=1` (live; off by default): the pass over
 //! records the title copies into its descriptor heaps as bytes (`descriptor::sync_heaps`)
 //! takes, of a changed 64 KiB heap page, only the 4 KiB pages written since it last took the
-//! page ([`Tracked::take_4k`]), where the journal knows them (`VICTORY_WATCH_4K=1`: the
+//! page ([`Tracked::take_4k_pages`]), where the journal knows them (`VICTORY_WATCH_4K=1`: the
 //! kernel's and the 4 KiB guards' answers). A page it does not know them of is taken whole,
 //! as before.
 //!
@@ -18,10 +18,11 @@
 use super::*;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-/// Whether the heap-sync pass takes written 4 KiB pages only.
+/// Whether the heap-sync pass takes written 4 KiB pages only (live: `descriptor::sync_4k`
+/// starts every slot pending when it turns on).
 pub(crate) fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_SYNC_4K").is_some_and(|v| v == "1"))
+    static ON: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_HEAP_SYNC_4K");
+    ON.get_bool()
 }
 
 /// 4 KiB pages to a 64 KiB page.
@@ -43,6 +44,12 @@ static PARTLY: Mutex<Option<std::collections::HashMap<usize, BTreeMap<usize, Par
 /// Since the last line: pages taken newer, of them in part, the 4 KiB pages taken of those,
 /// 4 KiB pages found by a recheck.
 static TOLD: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Since the last line, of [`Tracked::take_4k_pages`]: ns asking (the journal or the kernel or
+/// the guards, `watch::writes`), ns walking the pages it returned, pages returned (ever
+/// written), takes, 4 KiB pages of the ranges asked about, takes of view memory the guards hold
+/// (asked of the guards, not the kernel).
+static TAKE_PARTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// The 4 KiB pages of `subs` stamped after `at`.
 fn above(subs: &[u64; SUBS_PER_PAGE], at: u64) -> u16 {
@@ -117,56 +124,56 @@ fn stamps(page: usize) -> ([u64; SUBS_PER_PAGE], u64) {
     (subs, whole)
 }
 
-/// Appends the 4 KiB pages `mask` of `page` cut to `[from, to)` to `out`, joining touching
-/// ranges.
-pub(crate) fn push_mask(
-    out: &mut Vec<(usize, usize)>,
-    page: usize,
-    mask: u16,
-    from: usize,
-    to: usize,
-) {
-    let mut k = 0;
-    while k < SUBS_PER_PAGE {
-        if mask & (1 << k) == 0 {
-            k += 1;
-            continue;
-        }
-        let first = k;
-        while k < SUBS_PER_PAGE && mask & (1 << k) != 0 {
-            k += 1;
-        }
-        let a = (page * PAGE + first * KERNEL_PAGE).max(from);
-        let b = (page * PAGE + k * KERNEL_PAGE).min(to);
-        if a >= b {
-            continue;
-        }
-        match out.last_mut() {
-            Some((_, last)) if *last == a => *last = b,
-            _ => out.push((a, b)),
-        }
-    }
-}
+/// Whether [`PARTLY`] may hold pages (set by a take with the switch).
+static ANY_PARTLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 impl Tracked {
-    /// [`Tracked::take`], with the pages narrowed to their 4 KiB pages written since the last
-    /// take ([`pick`]): the ranges are 4 KiB-aligned within the page. Pages not wholly inside
-    /// `[from, to)` are taken whole and stay changed, as `take` leaves them.
-    pub(crate) fn take_4k(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
+    /// With the switch off (turned off live): the pages last taken in part are made changed
+    /// again, so the whole-page take reads them whole once (notes that landed after their last
+    /// take at the same stamp are found as the switch would have found them).
+    pub(crate) fn drop_partly(&self) {
+        if !ANY_PARTLY.load(Relaxed) {
+            return;
+        }
+        let mut held = PARTLY.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pages) = held.as_mut().and_then(|all| all.remove(&self.start)) else {
+            return;
+        };
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        for page in pages.keys() {
+            seen.remove(page);
+        }
+    }
+
+    /// [`Tracked::take`], with each page narrowed to its 4 KiB pages written since the last
+    /// take ([`pick`]): the changed pages and their 4 KiB pages (bit k: the k-th; [`ALL`]:
+    /// whole). Pages not wholly inside `[from, to)` are taken whole and stay changed, as `take`
+    /// leaves them.
+    pub(crate) fn take_4k_pages(&self, from: usize, to: usize) -> Vec<(usize, u16)> {
         let (from, to) = (from.max(self.start), to.min(self.end));
         if from >= to {
             return Vec::new();
         }
+        if super::is_known_view(from) {
+            TAKE_PARTS[5].fetch_add(1, Relaxed);
+        }
+        let asking = std::time::Instant::now();
         let Some((_, pages)) = writes(from, to, true) else {
             return Vec::new();
         };
+        let walking = std::time::Instant::now();
+        TAKE_PARTS[0].fetch_add((walking - asking).as_nanos() as u64, Relaxed);
+        TAKE_PARTS[2].fetch_add(pages.len() as u64, Relaxed);
+        TAKE_PARTS[3].fetch_add(1, Relaxed);
+        TAKE_PARTS[4].fetch_add(((to - from) / KERNEL_PAGE) as u64, Relaxed);
         let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
         let mut held = PARTLY.lock().unwrap_or_else(|e| e.into_inner());
+        ANY_PARTLY.store(true, Relaxed);
         let partly = held
             .get_or_insert_with(Default::default)
             .entry(self.start)
             .or_default();
-        let mut out: Vec<(usize, usize)> = Vec::new();
+        let mut out: Vec<(usize, u16)> = Vec::new();
         let mut told = [0u64; 4];
         for (page, write) in pages {
             let last = seen.get(&page).copied();
@@ -201,13 +208,16 @@ impl Tracked {
             } else {
                 told[3] += u64::from(mask.count_ones());
             }
-            push_mask(&mut out, page, mask, from, to);
+            if mask != 0 {
+                out.push((page, mask));
+            }
         }
         for (cell, n) in TOLD.iter().zip(told) {
             if n > 0 {
                 cell.fetch_add(n, Relaxed);
             }
         }
+        TAKE_PARTS[1].fetch_add(walking.elapsed().as_nanos() as u64, Relaxed);
         out
     }
 }
@@ -221,6 +231,13 @@ pub(crate) fn line(frames: f64) {
     tracing::info!(
         "heap-sync pages taken per frame (VICTORY_HEAP_SYNC_4K=1): {newer:.1} changed, {part:.1} of them \
          narrowed to {subs:.1} written 4 KiB pages (the rest whole), {late:.1} 4 KiB pages found by a recheck"
+    );
+    let [ask, walk, returned, takes, asked, views] = TAKE_PARTS.each_ref().map(|n| n.swap(0, Relaxed) as f64 / frames);
+    tracing::info!(
+        "heap-sync takes per frame (VICTORY_HEAP_SYNC_4K=1): {takes:.1} takes ({views:.1} of view memory the guards hold) over {asked:.0} pages of 4 KiB; asking \
+         (journal, kernel or guards) {:.2} ms, walking {returned:.0} pages ever written {:.2} ms",
+        ask / 1e6,
+        walk / 1e6
     );
 }
 
@@ -296,17 +313,53 @@ mod tests {
         assert_eq!(pick(Some(8), 8, None, &subs(&[(2, 8), (7, 8)]), 0).0, 0);
     }
 
+    /// `cargo test -p victory-gpu --release --lib watch::heap_4k::tests::take_cost -- --ignored
+    /// --nocapture`: one take of a 32 MiB write-watched heap with 500 64 KiB pages written
+    /// before and 4 written since the last take: the asking (`writes`) against the walk.
     #[test]
-    fn masks_become_4k_ranges_cut_and_joined() {
-        let mut out = Vec::new();
-        push_mask(&mut out, 1, 0b1000_0000_0000_0111, PAGE + 100, 2 * PAGE);
-        push_mask(&mut out, 2, 0b1, 0, usize::MAX);
-        assert_eq!(
-            out,
-            vec![
-                (PAGE + 100, PAGE + 3 * KERNEL_PAGE),
-                (PAGE + 15 * KERNEL_PAGE, 2 * PAGE + KERNEL_PAGE),
-            ]
+    #[ignore = "CPU microbenchmark"]
+    fn take_cost() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        const PAGES: usize = 512;
+        // SAFETY: a fresh write-watched allocation, written below only.
+        let at = unsafe {
+            VirtualAlloc(std::ptr::null(), PAGES * PAGE, MEM_RESERVE | MEM_COMMIT | 0x200000, PAGE_READWRITE)
+        } as usize;
+        assert!(at != 0);
+        let write = |page: usize| unsafe { ((at + page * PAGE) as *mut u8).write_volatile(1) };
+        for page in 0..500 {
+            write(page);
+        }
+        let tracked = track(at, PAGES * PAGE, true).expect("tracked");
+        tracked.take(at, at + PAGES * PAGE);
+        let rounds = 2000;
+        let (mut t_ask, mut t_take, mut t_4k) = (0f64, 0f64, 0f64);
+        for r in 0..rounds {
+            for k in 0..4 {
+                write((r * 7 + k * 101) % PAGES);
+            }
+            let t = std::time::Instant::now();
+            std::hint::black_box(writes(at, at + PAGES * PAGE, true));
+            t_ask += t.elapsed().as_secs_f64();
+            for k in 0..4 {
+                write((r * 7 + k * 101 + 3) % PAGES);
+            }
+            let t = std::time::Instant::now();
+            std::hint::black_box(tracked.take(at, at + PAGES * PAGE));
+            t_take += t.elapsed().as_secs_f64();
+            for k in 0..4 {
+                write((r * 7 + k * 101 + 5) % PAGES);
+            }
+            let t = std::time::Instant::now();
+            std::hint::black_box(tracked.take_4k_pages(at, at + PAGES * PAGE));
+            t_4k += t.elapsed().as_secs_f64();
+        }
+        let us = |t: f64| t / rounds as f64 * 1e6;
+        eprintln!(
+            "take of a 32 MiB heap: writes() alone {:.1} us, take {:.1} us, take_4k_pages {:.1} us",
+            us(t_ask),
+            us(t_take),
+            us(t_4k)
         );
     }
 }

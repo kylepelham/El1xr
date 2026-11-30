@@ -13,8 +13,9 @@
 //! copy is zero bytes (never looked at, or zero whenever looked at), or its print is the print of
 //! its copy. A record equal to its copy is then a record the print test skips too. Slots not asked
 //! about (left to their draws) are not written: their copies only make a block unequal, never
-//! skip a slot that is asked about. Read at start, not live: a copy begun mid-run would not match
-//! the prints. Not in any cache key.
+//! skip a slot that is asked about. Live with `VICTORY_HOT_SWITCHES=1`: turned on mid-run, a
+//! heap whose prints were made without a copy keeps the print test; turned off, its copy is let
+//! go, so a copy never falls behind its prints. Not in any cache key.
 
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::Relaxed;
@@ -27,8 +28,8 @@ pub(crate) fn on() -> bool {
     if let Some(forced) = FORCED.get() {
         return forced;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SYNC_SHADOW").is_some_and(|v| v == "1"))
+    static ON: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_SYNC_SHADOW");
+    ON.get_bool()
 }
 
 #[cfg(test)]
@@ -71,15 +72,21 @@ pub(super) fn find_new(
     changed: &mut Vec<(u32, u64)>,
 ) {
     let step_usize = step as usize;
+    let on = on();
     let fresh = prints.is_empty();
     if fresh {
         prints.resize(count as usize, 0);
     }
-    if fresh && on() {
+    if fresh && on {
         shadow.clear();
         shadow.resize(count as usize * step_usize, 0);
     }
-    if !on() || shadow.len() != count as usize * step_usize || step_usize == 0 {
+    if !on && !shadow.is_empty() {
+        // Turned off while running (`VICTORY_HOT_SWITCHES=1`): the prints move on without the
+        // copy, which would no longer match them if the switch came back.
+        shadow.clear();
+    }
+    if !on || shadow.len() != count as usize * step_usize || step_usize == 0 {
         by_print(prints, count, start, step, from, page_bytes, asked, changed);
         return;
     }
@@ -206,6 +213,17 @@ mod tests {
     /// pages that start and end mid-record and mid-block.
     #[test]
     fn the_same_records_are_found_new_with_and_without_the_copy() {
+        same_as_without_the_copy(|_| true);
+    }
+
+    /// `VICTORY_HOT_SWITCHES=1`: the switch turned on and off between looks (every 13 rounds,
+    /// and every round for a stretch) finds the same records as it off all along.
+    #[test]
+    fn the_same_records_are_found_new_when_the_switch_flips_while_running() {
+        same_as_without_the_copy(|round| if (100..140).contains(&round) { round % 2 == 0 } else { (round / 13) % 2 == 0 });
+    }
+
+    fn same_as_without_the_copy(b_on: fn(u64) -> bool) {
         for (seed, step) in [
             (0x9e37_79b9u64, 32u64),
             (0x1234_5678, 32),
@@ -266,7 +284,7 @@ mod tests {
                     &asked,
                     &mut changed_a,
                 );
-                FORCED.set(Some(true));
+                FORCED.set(Some(b_on(round)));
                 find_new(
                     &mut prints_b,
                     &mut shadow_b,

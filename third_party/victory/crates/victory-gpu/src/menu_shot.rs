@@ -217,5 +217,8 @@ mod tests {
         let shot = include_str!("screenshot.rs");
         assert!(shot.contains("texture: &ID3D12Resource) -> Option<Shot>"));
         assert!(include_str!("menu/window.rs").contains("crate::menu_shot::ask("));
+        // The one other picture path, VICTORY_FG_CAPTURE (Kyle, 2026-11-30): it reads the game's
+        // own frames from Streamline's native swap chain buffers, never the screen or desktop.
+        assert!(include_str!("fg_capture.rs").contains("native.GetBuffer(index)"));
     }
 }

@@ -156,6 +156,12 @@ pub fn dlss_dll_present(dir: &Path) -> bool {
 /// otherwise a plain bilinear stretch (`crate::stretch`). Returns `false` if
 /// nothing was recorded (the caller may fall back to the title's DLL).
 #[cfg(windows)]
+/// The title made its FidelityFX context: with `VICTORY_DLSS_EARLY=1` and
+/// DLSS asked for at start, NGX starts now on a thread of its own.
+pub fn context_made() {
+    crate::dlss_early::start();
+}
+
 pub fn upscale(this: *const std::ffi::c_void, up: &Upscale) -> bool {
     use crate::object::This;
 
@@ -222,6 +228,9 @@ pub fn upscale(this: *const std::ffi::c_void, up: &Upscale) -> bool {
                 frame_ms: up.frame_ms,
             };
             done = crate::dlss::record(&host.device, &list.list, &inputs);
+            if done {
+                crate::sharpen::after_dlss(&host.device, list, to);
+            }
         }
 
         if !done {

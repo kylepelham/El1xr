@@ -25,6 +25,7 @@ mod no_card;
 mod card_skip_compare;
 mod card_sync_upload;
 #[cfg_attr(not(windows), allow(dead_code))]
+mod close_drop;
 mod cold_skip;
 pub mod console;
 #[cfg(windows)]
@@ -40,10 +41,13 @@ mod vram_cap;
 mod wait_mask;
 #[cfg(windows)]
 mod heap_pass_cap;
+mod host_reads;
 #[cfg(windows)]
 mod targets_settle;
 #[cfg(windows)]
 mod heap_trim;
+#[cfg(windows)]
+mod resalloc;
 #[cfg(windows)]
 mod inplace_free;
 #[cfg(windows)]
@@ -67,6 +71,8 @@ pub mod device;
 #[cfg(windows)]
 mod alloc_backoff;
 #[cfg(windows)]
+mod refusal_relief;
+#[cfg(windows)]
 mod stack_commit;
 #[cfg(windows)]
 mod buffer_ahead;
@@ -83,6 +89,16 @@ mod ambient_places;
 mod ambient_reflect;
 #[cfg(windows)]
 mod ambient_sky;
+#[cfg(windows)]
+mod reflect_fallback;
+#[cfg(windows)]
+mod pick_own;
+#[cfg(windows)]
+mod mip_copy;
+#[cfg(windows)]
+mod heap_order;
+mod twin_close;
+mod query_guard;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod bake_ahead;
 mod boot_prof;
@@ -117,10 +133,19 @@ mod brlock;
 mod table_cbv_fast;
 mod table_prof;
 mod indirect_prof;
+mod ready_split;
 #[cfg(windows)]
 mod table_miss;
 #[cfg(windows)]
+mod heap_mirror_why;
+#[cfg(windows)]
+mod heap_mirror;
+#[cfg(windows)]
+mod heap_mirror_pool;
+#[cfg(windows)]
 mod bake_watch;
+#[cfg(windows)]
+mod bake_whole;
 #[cfg(windows)]
 mod bake_why;
 #[cfg(windows)]
@@ -136,7 +161,11 @@ mod consumer_gate;
 #[cfg(windows)]
 mod hang_watch;
 #[cfg(windows)]
+pub mod freeze_guard;
+#[cfg(windows)]
 mod raw_watch;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod drop_split;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod drop_why;
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -151,6 +180,10 @@ pub mod dxgi;
 #[cfg(windows)]
 pub mod external;
 pub mod fence;
+mod fence_block;
+mod dispatch_guard;
+mod host_finished;
+mod host_list_gone;
 #[cfg(windows)]
 mod flight_settle;
 pub mod frame;
@@ -227,6 +260,9 @@ mod hold_frame;
 mod flicker_catch;
 #[cfg(windows)]
 mod present_own;
+mod presents_ahead;
+#[cfg(windows)]
+mod present_pace;
 #[cfg(windows)]
 mod send_own;
 mod raw_except;
@@ -245,6 +281,8 @@ mod rt_bind;
 mod rt_diag;
 #[cfg(windows)]
 mod rt_hit_only;
+#[cfg(windows)]
+mod rt_frost;
 pub mod object;
 pub mod pipeline;
 #[cfg(windows)]
@@ -252,14 +290,32 @@ mod primitive;
 mod heap_pass;
 /// (feedcard, #88) `VICTORY_HEAP_PASS_SPLIT`: the heap-buffers pass's slots looked at on helper threads.
 mod heap_pass_split;
+/// (heappass, #481; mandy `d367675c`) `VICTORY_HEAP_SPAN_COUNTS`: heap buffer spans worked out again less often.
+mod heap_span_counts;
 pub mod query;
 pub mod queue;
 /// (mandy 6e80eb8648) `VICTORY_ALIAS_LATER=1`: page-mapping copies mapped behind the title's call.
 pub mod alias_later;
+/// (trustno1 #3850) `VICTORY_MAP_ONCE=1`: a page-mapping copy's ranges mapped under locks taken once.
+pub mod map_once;
+/// (speed audit round 5 #21) `VICTORY_MAP_MERGE=1`: a page-mapping copy's pool ranges that follow on mapped as one.
+mod map_merge;
 pub mod resource;
 pub mod root;
+/// (trustno1 #3689) `VICTORY_SHARPEN=0..1`: NIS sharpening after DLSS.
+#[cfg(windows)]
+mod sharpen;
 #[cfg(windows)]
 mod stretch;
+/// (upscale60) `VICTORY_UPSCALE_MIP_BIAS`: a texture LOD bias for the render scale.
+#[cfg(windows)]
+mod upscale_bias;
+/// (upscale60) `VICTORY_DLSS_EARLY=1`: NGX started on its own thread, not at the first upscale.
+#[cfg(windows)]
+mod dlss_early;
+/// (upscale60) `VICTORY_DLSS_SAFE_RELEASE=1`: replaced DLSS features retired, a refused one stretches its key only.
+#[cfg(windows)]
+mod dlss_release;
 #[cfg(windows)]
 mod table_defer;
 #[cfg(windows)]
@@ -274,6 +330,10 @@ mod dlss;
 pub mod framegen;
 #[cfg(windows)]
 mod dlssg;
+mod dlssg_aside;
+mod fg_capture;
+mod fg_hudless_order;
+mod fg_mv_dump;
 mod dlssg_status;
 #[cfg(windows)]
 mod streamline;
@@ -296,6 +356,7 @@ pub mod camera_mv;
 mod sampler;
 #[cfg(windows)]
 pub mod shader_cache;
+pub mod rt_budget;
 pub mod rt_cache;
 #[cfg(windows)]
 mod shader_pack;
@@ -313,6 +374,8 @@ mod exposure_reset_skip;
 #[cfg(windows)]
 mod exposure_watch;
 #[cfg(windows)]
+mod record_dump;
+#[cfg(windows)]
 mod target_reuse;
 #[cfg(windows)]
 mod skin_watch;
@@ -323,6 +386,8 @@ mod tile_args_watch;
 mod material_demand;
 #[cfg(windows)]
 mod char_keep;
+#[cfg(windows)]
+mod full_card_char;
 #[cfg(windows)]
 mod memory;
 #[cfg(windows)]
@@ -345,6 +410,16 @@ mod shadow;
 mod copy_profile;
 #[cfg(windows)]
 mod copy_again;
+#[cfg(windows)]
+mod card_compare_top;
+#[cfg(windows)]
+mod send_own_copied;
+#[cfg(windows)]
+mod wide_help;
+#[cfg(windows)]
+mod refresh_skip;
+#[cfg(windows)]
+mod staged_prep;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod trace_va;
 #[cfg(windows)]
@@ -373,6 +448,8 @@ mod fresh_open;
 mod scratch_landing;
 #[cfg(windows)]
 mod submit_chunk;
+mod submit_gap;
+mod send_coalesce;
 #[cfg(windows)]
 mod timeline;
 /// (critpath #88) The title's thread placement calls; `VICTORY_OWN_CPUS`, `VICTORY_TITLE_BOOST`.
@@ -384,6 +461,10 @@ mod title_waits;
 mod title_path;
 #[cfg(windows)]
 mod merge_runs;
+#[cfg(all(test, windows))]
+mod hot_switches_tests;
+#[cfg(windows)]
+mod hot_shaders;
 #[cfg(windows)]
 mod windowup;
 #[cfg(windows)]
@@ -404,8 +485,14 @@ mod texstore;
 mod texture;
 #[cfg(windows)]
 pub mod titlemem;
+pub mod gpu_ro;
+#[cfg(windows)]
+mod scratch_card;
 #[cfg(windows)]
 mod ccd_place;
+/// `VICTORY_CCD_SPLIT`: our threads placed by die, live.
+#[cfg(windows)]
+mod ccd_split;
 /// (cpuhot, #469) `VICTORY_SPLIT_CCD`: the process's threads placed on the two CCDs by name.
 mod split_ccd;
 #[cfg(windows)]
@@ -444,6 +531,16 @@ mod default_back;
 #[cfg(windows)]
 mod machine_load;
 mod stall_test;
+#[cfg(windows)]
+mod ws_trim;
+#[cfg(windows)]
+mod cache_files;
+#[cfg(windows)]
+mod driver_quiet;
+#[cfg(windows)]
+mod residency_priority;
+#[cfg(windows)]
+mod held_wake;
 
 #[cfg(windows)]
 pub fn place_process() {
@@ -470,6 +567,8 @@ pub use defrag::log_defrag_counters;
 #[cfg(windows)]
 pub use host::on_failure;
 #[cfg(windows)]
+pub use screenshot::request_photo;
+#[cfg(windows)]
 pub use inplace::{before_virtual_free, free_hook_on, free_with_eviction, note_err87, title_memory_freeing, title_memory_section, title_memory_view};
 #[cfg(windows)]
 pub use wc_skip::title_memory_reserved;
@@ -480,6 +579,6 @@ pub use watch::remap_split::line as remap_split_line;
 pub use watch::{
     Remapping, notify_view_writes, title_memory_reading, title_memory_reading_longest_wait_us, title_memory_reading_range, title_memory_readers_waiting, title_memory_remapped,
     title_pages_committed,
-    title_memory_remapping, title_memory_remapping_range, title_memory_remapping_try, title_memory_written, writing as kernel_will_write,
+    title_memory_remapping, title_memory_remapping_range, title_memory_remapping_ranges, title_memory_remapping_try, title_memory_written, writing as kernel_will_write,
     writing_hold as kernel_will_write_hold, written_through_view,
 };

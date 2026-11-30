@@ -155,7 +155,7 @@ pub(crate) fn create_committed_castable(
     let mut resource: Option<ID3D12Resource> = None;
     // SAFETY: a valid description, castable format list and out pointer.
     let made = unsafe {
-        dev10.CreateCommittedResource3(
+        crate::resalloc::timed(crate::resalloc::Site::Castable, || dev10.CreateCommittedResource3(
             &heap,
             D3D12_HEAP_FLAG_NONE,
             &desc1,
@@ -164,7 +164,7 @@ pub(crate) fn create_committed_castable(
             None,
             Some(&castable),
             &mut resource,
-        )
+        ))
     };
     if let Err(e) = made {
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -213,6 +213,48 @@ pub(crate) fn note_left_out() {
             "VICTORY_ALIAS_CAST: alias copies"
         );
     }
+}
+
+/// Why a placed `R9G9B9E5_SHAREDEXP` texture kept its own host copy
+/// (`crate::resource` `cast_adopt::source`).
+#[derive(Clone, Copy)]
+pub(crate) enum Refused {
+    /// No target texture at its memory (`alias_of`).
+    NoTarget,
+    /// The target is another size, level count or layer count.
+    Shape,
+    /// The target's host copy was locked by another thread.
+    Busy,
+    /// The target had no host copy yet (the view's texture came first).
+    TargetNotMade,
+    /// The target has a twin.
+    Twin,
+    /// The target is tiled.
+    Tiled,
+    /// The target's host copy is not castable (made before the switch, or by
+    /// a path [`create`] does not cover, or refused by the device).
+    NotCastable,
+}
+
+/// Counts of [`Refused`], by its order.
+static REFUSED: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// A placed texture kept its own host copy, for `why`.
+pub(crate) fn note_refused(why: Refused) {
+    REFUSED[why as usize].fetch_add(1, Relaxed);
+}
+
+/// One line a frame window with the switch on: the counts so far.
+pub(crate) fn line(frames: f64) {
+    if frames <= 0.0 || !on() {
+        return;
+    }
+    let s = STATS.each_ref().map(|a| a.load(Relaxed));
+    let r = REFUSED.each_ref().map(|a| a.load(Relaxed));
+    tracing::info!(
+        "VICTORY_ALIAS_CAST: totals: targets_castable={} placed_shared={} copies_left_out={} copied={} stale_shared={}; placed RGB9E5 kept apart: no_target={} shape={} busy={} target_not_made={} twin={} tiled={} not_castable={}",
+        s[0], s[1], s[2], s[3], s[4], r[0], r[1], r[2], r[3], r[4], r[5], r[6],
+    );
 }
 
 /// An alias copy made with the switch on between a castable pair's formats.

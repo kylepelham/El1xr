@@ -506,9 +506,13 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
             let Some(Operand::Vector { reg: dreg, .. }) = v.dst else {
                 continue;
             };
+            // (#506) No pair past v255 (the translation refuses it).
+            let Some(dhi) = dreg.checked_add(1) else {
+                continue;
+            };
             let pair = |op: Option<&Operand>| -> Vec<Option<Pair>> {
                 let (lo, hi) = match op {
-                    Some(&Operand::Vector { reg, .. }) => (
+                    Some(&Operand::Vector { reg, .. }) if reg < u8::MAX => (
                         lanes(&Operand::Vector { reg, dwords: 1 }, &vec, &uni),
                         lanes(&Operand::Vector { reg: reg + 1, dwords: 1 }, &vec, &uni),
                     ),
@@ -524,7 +528,7 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
             let (a, b) = (pair(v.src.first()), pair(v.src.get(1)));
             let follows = !modifiers && v.dpp.is_none();
             let old = |r: u8| lanes(&Operand::Vector { reg: r, dwords: 1 }, &vec, &uni);
-            let (old_lo, old_hi) = (old(dreg), old(dreg + 1));
+            let (old_lo, old_hi) = (old(dreg), old(dhi));
             let (mut lo, mut hi) = (Vec::with_capacity(wave as usize), Vec::with_capacity(wave as usize));
             for l in 0..wave as usize {
                 let sum = match (a[l], b[l]) {
@@ -539,7 +543,7 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
             if let Some(w) = inst.write(Reg::V(dreg)) {
                 vec.insert(w, lo);
             }
-            if let Some(w) = inst.write(Reg::V(dreg + 1)) {
+            if let Some(w) = inst.write(Reg::V(dhi)) {
                 vec.insert(w, hi);
             }
             continue;

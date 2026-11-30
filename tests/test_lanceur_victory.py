@@ -32,7 +32,7 @@ REGLAGES = {
     "VICTORY_WAVE_LDS_LOOSE": "0",
     "VICTORY_WINDOW_KB": "1024",
     "VICTORY_CARD_BUFFERS_MB": "1536", "VICTORY_CARD_WINDOW_UPLOAD": "1", "VICTORY_DROP_DXIL": "1",
-    "VICTORY_DESC_DATA": "1", "VICTORY_VRAM_IDLE_MS": "8000,2000,1000",
+    "VICTORY_VRAM_IDLE_MS": "8000,2000,1000",
     "VICTORY_TEXTURE_ROOM_PERCENT": "93", "VICTORY_HEAP_PASS_DIRTY": "1", "VICTORY_COPY_COALESCE": "1024",
     "VICTORY_REAPER": "1", "VICTORY_GUARD_HOT": "0",
     "VICTORY_AMBIENT": "0.8", "VICTORY_AMBIENT_AIR": "1.5", "VICTORY_AMBIENT_MOST": "1.2",
@@ -675,6 +675,29 @@ def test_mute_switch_sets_victory_mute_and_allows_override(tmp_path, faux_outil)
     assert _valeurs(fini.stdout)["VICTORY_MUTE"] == "0"
 
 
+def test_fps60_preset_lowers_the_render_scale_under_dlss_and_allows_override(tmp_path, faux_outil):
+    texte = _lanceur()
+    assert "[switch]$Fps60" in texte
+    noms = ("VICTORY_UPSCALE", "VICTORY_UPSCALE_QUALITY", "VICTORY_DLSS_PRESET", "VICTORY_SHARPEN")
+    assert all(n not in _table(texte) for n in noms)
+
+    fini, _, _, _ = _lancer(tmp_path / "default", faux_outil, echo=noms)
+    assert fini.returncode == CODE_SORTIE_VICTORY, fini.stderr
+    assert all(_valeurs(fini.stdout)[n] == "unset" for n in noms)
+
+    fini, _, _, _ = _lancer(tmp_path / "fps60", faux_outil, options=("-Fps60",), echo=noms)
+    assert fini.returncode == CODE_SORTIE_VICTORY, fini.stderr
+    valeurs = _valeurs(fini.stdout)
+    assert [valeurs[n] for n in noms] == ["dlss", "performance", "k", "0.3"]
+
+    fini, _, _, _ = _lancer(
+        tmp_path / "override", faux_outil, echo=noms,
+        commande="-Fps60 -Override @{ VICTORY_UPSCALE_QUALITY = 'ultra_performance' }",
+    )
+    assert fini.returncode == CODE_SORTIE_VICTORY, fini.stderr
+    assert _valeurs(fini.stdout)["VICTORY_UPSCALE_QUALITY"] == "ultra_performance"
+
+
 def test_window_mode_sets_victory_window_mode_and_allows_override(tmp_path, faux_outil):
     texte = _lanceur()
     assert "[ValidateSet('windowed', 'borderless')][string]$WindowMode" in texte
@@ -894,3 +917,28 @@ def test_a_run_leaves_the_calling_powershell_environment_as_it_found_it(tmp_path
     assert fini.returncode == CODE_SORTIE_VICTORY, fini.stderr
     assert appels[-1].startswith("victory run"), appels
     assert "after: dred=[] game=[] discord=[] target=[True]" in fini.stdout, fini.stdout
+
+
+def test_freeze_guard_starts_the_watcher_and_keeps_the_game_log(tmp_path, faux_outil):
+    # freezeguard #514: -FreezeGuard turns its three switches on, starts `victory guard` beside the game and writes
+    # the game's log into the guard's folder too; the exit code still passes through. Off by default.
+    assert "[switch]$FreezeGuard" in _lanceur()
+    dossier = tmp_path / "guard"
+    noms = ("VICTORY_FREEZE_GUARD", "VICTORY_FREEZE_GUARD_KEY", "VICTORY_FREEZE_GUARD_RESUME")
+    fini, appels, _, jeu = _lancer(
+        tmp_path / "on",
+        faux_outil,
+        echo=noms,
+        commande=f"-FreezeGuard -Override @{{ VICTORY_FREEZE_GUARD_DIR = '{dossier}' }}",
+    )
+    assert fini.returncode == CODE_SORTIE_VICTORY, fini.stderr
+    vals = _valeurs(fini.stdout)
+    assert [vals[n] for n in noms] == ["1", "ctrl+alt+end", "1"]
+    assert f"victory run {jeu / 'game_scarlett_master.exe'} --execute" in appels
+    # The watcher is started with Start-Process and stopped when the game ends: it may not have logged its call yet.
+    assert f"Freeze guard: watching (window 'victory guard', folder {dossier})" in fini.stdout, fini.stdout
+    assert "VICTORY_FREEZE_GUARD=1" in (dossier / "game.log").read_text(encoding="utf-8")
+
+    fini, appels, _, _ = _lancer(tmp_path / "off", faux_outil)
+    assert fini.returncode == CODE_SORTIE_VICTORY, fini.stderr
+    assert not any(a.startswith("victory guard") for a in appels), appels

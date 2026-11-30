@@ -130,9 +130,6 @@ pub unsafe fn write(
     script: &Site,
     rate: Option<u32>,
 ) -> Vec<Done> {
-    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let all = sites.iter().map(|s| (s, false)).chain([(script, true)]);
     all.map(|(site, is_script)| {
         if site
@@ -152,27 +149,98 @@ pub unsafe fn write(
         if is_script && at % 8 != 0 {
             return Done::Failed("not 8-aligned");
         }
-        let mut old = 0;
         // SAFETY: the site's bytes, made writable for this and put back.
-        unsafe {
-            if VirtualProtect(at as *const _, 8, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
-                return Done::Failed("Windows would not make it writable");
-            }
-            if is_script {
-                // One aligned store: a thread running it sees the old code
-                // or the new, never half of each.
-                let mut word = (at as *const u64).read_volatile().to_le_bytes();
-                word[..6].copy_from_slice(&new);
-                (at as *mut u64).write_volatile(u64::from_le_bytes(word));
-            } else {
-                std::ptr::copy_nonoverlapping(new.as_ptr(), at as *mut u8, new.len());
-            }
-            VirtualProtect(at as *const _, 8, old, &mut old);
-            FlushInstructionCache(GetCurrentProcess(), at as *const _, 8);
+        let written = unsafe {
+            crate::code_patch::with_writable(at, 8, || {
+                if is_script {
+                    // One aligned store: a thread running it sees the old code
+                    // or the new, never half of each.
+                    let mut word = (at as *const u64).read_volatile().to_le_bytes();
+                    word[..6].copy_from_slice(&new);
+                    (at as *mut u64).write_volatile(u64::from_le_bytes(word));
+                } else {
+                    store_live(at as *mut u8, &there[..new.len()], &new);
+                }
+            })
+        };
+        if !written {
+            return Done::Failed("Windows would not make it writable");
         }
         Done::Done
     })
     .collect()
+}
+
+/// (auditfix #506) How a site's bytes `there` become `new` at `at` while a title thread may
+/// run them (the setting is live).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Store {
+    Same,
+    /// The bytes that differ lie in one aligned 8-byte word: one store of it (another rate's
+    /// immediate).
+    OneWord,
+    /// A `jmp $` over the first two bytes (one aligned word), the rest, then the first two:
+    /// a thread that comes meanwhile waits on the jump, never runs half of each.
+    JumpFirst,
+    /// No aligned word holds the first two bytes: plain copy, as before.
+    Copy,
+}
+
+fn store_plan(at: usize, there: &[u8], new: &[u8]) -> Store {
+    let differs = |i: &usize| there[*i] != new[*i];
+    let (Some(first), Some(last)) = ((0..new.len()).find(differs), (0..new.len()).rev().find(differs)) else {
+        return Store::Same;
+    };
+    if (at + first) / 8 == (at + last) / 8 {
+        Store::OneWord
+    } else if at % 8 <= 6 {
+        Store::JumpFirst
+    } else {
+        Store::Copy
+    }
+}
+
+/// Writes `new` over `bytes.len()` of `bytes` at `at` within the aligned word holding them,
+/// with one 8-byte store.
+///
+/// # Safety
+/// `at..at + bytes.len()` lies in one aligned word, readable and writable.
+unsafe fn store_word(at: *mut u8, bytes: &[u8]) {
+    let word = (at as usize & !7) as *mut u64;
+    let from = at as usize % 8;
+    // SAFETY: as the caller promises.
+    unsafe {
+        let mut w = word.read_volatile().to_le_bytes();
+        w[from..from + bytes.len()].copy_from_slice(bytes);
+        word.write_volatile(u64::from_le_bytes(w));
+    }
+}
+
+/// Makes `there` (the bytes at `at`) `new`, as [`store_plan`] says.
+///
+/// # Safety
+/// `at..at + new.len()` and the aligned words around it are readable and writable.
+unsafe fn store_live(at: *mut u8, there: &[u8], new: &[u8]) {
+    // SAFETY: as the caller promises; each word store stays inside one aligned word.
+    unsafe {
+        match store_plan(at as usize, there, new) {
+            Store::Same => {}
+            Store::OneWord => {
+                let differs = |i: &usize| there[*i] != new[*i];
+                let first = (0..new.len()).find(differs).unwrap_or(0);
+                let last = (0..new.len()).rev().find(differs).unwrap_or(0);
+                store_word(at.add(first), &new[first..=last]);
+            }
+            Store::JumpFirst => {
+                store_word(at, &[0xeb, 0xfe]);
+                std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                std::ptr::copy_nonoverlapping(new[2..].as_ptr(), at.add(2), new.len() - 2);
+                std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                store_word(at, &new[..2]);
+            }
+            Store::Copy => std::ptr::copy_nonoverlapping(new.as_ptr(), at, new.len()),
+        }
+    }
 }
 
 /// Makes the title's frame time and shortest step again of `rate`, as it
@@ -285,6 +353,34 @@ pub unsafe fn arm(base: usize, size: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (auditfix #506) Another rate changes only the immediate, in one aligned word at every
+    /// site; the title's bytes back (or ours first) go behind a `jmp $`, and come out whole.
+    #[test]
+    fn a_live_rate_change_is_one_aligned_store() {
+        for site in SITES {
+            let ours = |r| replacement(site.kind, r);
+            let (a, b) = (ours(30), ours(60));
+            assert_eq!(store_plan(site.at, &a, &b), Store::OneWord, "{:#x}", site.at);
+            assert_eq!(store_plan(site.at, &a, &a), Store::Same);
+            let back = store_plan(site.at, &b, &site.bytes[..a.len()]);
+            assert!(matches!(back, Store::OneWord | Store::JumpFirst), "{:#x}: {back:?}", site.at);
+        }
+        assert_eq!(store_plan(7, &[1, 2, 3], &[4, 2, 3]), Store::OneWord);
+        assert_eq!(store_plan(7, &[1, 2, 3], &[4, 5, 3]), Store::Copy);
+        for at in 0..16 {
+            for (from, to) in [(vec![1u8, 2, 3, 4, 5, 6, 7], vec![1u8, 9, 9, 9, 9, 6, 7]), (vec![1; 7], vec![2; 7])] {
+                let mut buf = [0u64; 4];
+                let base = buf.as_mut_ptr() as *mut u8;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(from.as_ptr(), base.add(at), 7);
+                    store_live(base.add(at), &from, &to);
+                    assert_eq!(std::slice::from_raw_parts(base.add(at), 7), &to[..], "at {at}");
+                    assert!(std::slice::from_raw_parts(base, at).iter().all(|&b| b == 0));
+                }
+            }
+        }
+    }
 
     #[test]
     fn rates_parse() {

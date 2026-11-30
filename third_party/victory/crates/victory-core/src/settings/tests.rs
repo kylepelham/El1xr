@@ -99,6 +99,9 @@ fn switches_in_the_shader_cache_key_are_retranslate() {
         "VICTORY_NATIVE_VBUFFER_NEAR",
         "VICTORY_HEAP_VIEW_ADDRESS",
         "VICTORY_MASK_ELSEWHERE",
+        "VICTORY_DIV_INF_ZERO",
+        "VICTORY_LOOP_KEEP",
+        "VICTORY_LOOP_ROOM",
         "VICTORY_LOOP_CAP_WATCH",
         "VICTORY_HALF_VIEWS_OFF",
         "VICTORY_F16_ROUND_MODE",
@@ -111,6 +114,8 @@ fn switches_in_the_shader_cache_key_are_retranslate() {
         "VICTORY_RT_GLASS_SKY",
         "VICTORY_PROBE_MISS_SKY",
         "VICTORY_SCRUB_KEEP_INT",
+        "VICTORY_NAN_SCRUB_BITS",
+        "VICTORY_UAV_ORDER",
     ] {
         assert_eq!(info(name).unwrap().apply, Apply::Retranslate, "{name}");
     }
@@ -653,7 +658,10 @@ fn every_live_setting_is_read_through_a_live_cell_or_a_hook() {
         .collect::<String>()
         .split_whitespace()
         .collect();
-    for i in infos().iter().filter(|i| i.apply == Apply::Live) {
+    for i in infos()
+        .iter()
+        .filter(|i| i.apply == Apply::Live || hot::listed(i.name))
+    {
         assert!(
             text.contains(&format!("Live::new(\"{}\"", i.name))
                 || text.contains(&format!("Live::flag(\"{}\"", i.name))
@@ -750,7 +758,9 @@ fn default_on_var_os_bool_switches_declare_default_one_in_table() {
         let compact: String = text.split_whitespace().collect();
         for entry in table::TABLE.iter().filter(|i| i.kind == Kind::Bool) {
             let needle = format!("var_os(\"{}\").is_none_or(|v|v!=\"0\")", entry.name);
-            if compact.contains(&needle) && entry.default != "1" {
+            // (auditfix #506) `init` puts the safe value of these into the environment.
+            let safe = safe_defaults::SAFE.iter().any(|(n, v)| *n == entry.name && *v == entry.default);
+            if compact.contains(&needle) && entry.default != "1" && !safe {
                 bad.push((entry.name, entry.default, file.display().to_string()));
             }
         }
@@ -759,4 +769,83 @@ fn default_on_var_os_bool_switches_declare_default_one_in_table() {
         bad.is_empty(),
         "default-on Bool switches with non-\"1\" default in table.rs: {bad:?}"
     );
+}
+
+#[test]
+fn hot_switches_are_sorted_registered_restart_settings() {
+    assert!(hot::HOT.windows(2).all(|w| w[0] < w[1]), "sorted, unique");
+    for name in hot::HOT {
+        let info = info(name).unwrap_or_else(|| panic!("{name} is not a setting"));
+        assert_eq!(info.apply, Apply::Restart, "{name}: only Restart switches are made hot");
+    }
+    hot::force(Some(false));
+    assert_eq!(apply_of("VICTORY_MERGE_SUBMISSIONS"), Some(Apply::Restart));
+    hot::force(Some(true));
+    assert_eq!(apply_of("VICTORY_MERGE_SUBMISSIONS"), Some(Apply::Live));
+    assert_eq!(apply_of("VICTORY_CARD_WINDOWS_MB"), Some(Apply::Restart), "not listed");
+    hot::force(None);
+}
+
+#[test]
+fn a_hot_switch_follows_a_change_only_with_the_master_switch() {
+    static ON: Live = Live::flag("VICTORY_JOINED_APART");
+    static OTHER: Live = Live::flag("VICTORY_OVERLAY");
+    if std::env::var_os("VICTORY_JOINED_APART").is_some()
+        || std::env::var_os("VICTORY_OVERLAY").is_some()
+    {
+        return;
+    }
+    hot::force(Some(false));
+    assert!(!ON.get_bool());
+    assert_eq!(set("VICTORY_JOINED_APART", "1"), Ok(Applied::OnRestart));
+    // Another setting's change makes every cell read again: the restart one keeps its value.
+    assert_eq!(set("VICTORY_OVERLAY", "0"), Ok(Applied::Now));
+    assert!(!OTHER.get_bool());
+    assert!(!ON.get_bool(), "a change waiting for the next start is not read");
+    set("VICTORY_JOINED_APART", "").unwrap();
+    hot::force(Some(true));
+    assert!(check_live("VICTORY_JOINED_APART", "1", || ON.get_bool(), false, true));
+    hot::force(None);
+    set("VICTORY_OVERLAY", "").unwrap();
+}
+
+/// (auditfix #506) A reader that parsed before a live change and stores after the new value
+/// was kept does not pin the old value as current.
+#[test]
+fn a_late_stale_reader_does_not_pin_the_old_value() {
+    static CELL: Live = Live::new("VICTORY_TEST_LIVE_KEEP_ORDER", |v| v.map_or(7, |_| 9));
+    let now = GENERATION.load(Ordering::Acquire) + 1;
+    CELL.keep(now + 1, 42);
+    CELL.keep(now, 7);
+    assert_eq!(CELL.seen.load(Ordering::Acquire), now + 1);
+    assert_eq!(CELL.bits.load(Ordering::Acquire), 42);
+}
+
+/// Many threads reading through live changes: after the last change every reader sees it.
+#[test]
+fn readers_racing_a_change_all_end_on_it() {
+    static CELL: Live = Live::new("VICTORY_TEST_LIVE_RACE", |v| v.and_then(|v| v.parse().ok()).unwrap_or(0));
+    for round in 1..=50u64 {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        std::hint::black_box(CELL.get());
+                    }
+                })
+            })
+            .collect();
+        // (train) Live changes reach only table switches here, so the race is driven through the environment.
+        unsafe { std::env::set_var("VICTORY_TEST_LIVE_RACE", round.to_string()) };
+        GENERATION.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        stop.store(true, Ordering::Relaxed);
+        for r in readers {
+            r.join().unwrap();
+        }
+        assert_eq!(CELL.get(), round, "round {round}");
+    }
+    unsafe { std::env::remove_var("VICTORY_TEST_LIVE_RACE") };
 }

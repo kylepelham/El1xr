@@ -40,20 +40,25 @@
 //! to `%LOCALAPPDATA%\victory\spots.txt`; the script's `spot=` goes back to one.
 
 pub mod candidates;
+pub mod campin;
+pub mod camtypes;
 pub mod census;
 pub mod cheat;
 pub mod clock;
 pub mod finder;
 pub mod found;
 pub mod god;
+pub mod direct;
 pub mod guard;
 pub mod jump;
 pub mod model;
 pub mod names;
 pub mod natives;
+pub mod pc_context;
 pub mod ped;
 pub mod pedspawn;
 pub mod pins;
+pub mod place;
 pub mod rawcall;
 pub mod scriptctx;
 pub mod spawn;
@@ -63,9 +68,14 @@ pub mod queue;
 pub mod script;
 pub mod spot;
 pub mod stats;
+pub mod survey;
+pub mod actions;
 pub mod teleport;
 pub mod vehicle;
 pub mod vmcall;
+pub mod wanted;
+pub mod weapons;
+pub mod wrapper;
 pub mod weather;
 
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering::Relaxed};
@@ -287,7 +297,7 @@ pub fn game_tick() {
         // SAFETY: a handler the scan found in the mapped image, on the title's thread; the
         // options, scripts and finders pass each native the slots its shape takes.
         let run = || unsafe { natives::invoke(table.base + rva as usize, args) };
-        let r = if pins::lends(hash) || rawcall::lends(hash) {
+        let r = if pins::lends(hash) || rawcall::lends(hash) || campin::lends(hash) {
             // SAFETY: the game-thread hook runs on a title thread.
             match unsafe { scriptctx::with(table.base, run) } {
                 Ok(r) => r,
@@ -324,7 +334,9 @@ pub fn game_tick() {
     }
     pedspawn::tick_read(TICKS.load(Relaxed), table.base);
     script::tick(&mut native);
+    campin::tick(&mut native);
     spot::tick(&mut native);
+    pc_context::tick(&mut native);
     ped::tick(&mut native);
     clock::tick(&mut native);
     god::hold(TICKS.load(Relaxed), stats::god_on(), &mut native);
@@ -332,10 +344,15 @@ pub fn game_tick() {
     pedspawn::tick(&mut native);
     spawn::tick(&mut native);
     cheat::tick();
+    survey::tick(&mut native);
+    actions::tick(&mut native);
+    weapons::tick(&mut native);
     if rawcall::allowed() {
         rawcall::tick(&mut native);
     }
     finder::tick(&mut native);
+    #[cfg(windows)]
+    crate::freeze_guard::resume::tick(&mut native);
     if jump::on() {
         jump::tick(&mut native);
     }

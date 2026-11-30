@@ -62,6 +62,9 @@ pub(crate) mod batch_send;
 mod bench;
 pub(crate) mod join;
 pub(crate) mod serial;
+pub(crate) mod reuse_full;
+pub(crate) mod shrink;
+mod show_whole;
 
 /// The card's tile: 64 KiB.
 const TILE: u64 = 64 << 10;
@@ -185,6 +188,10 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
         return out;
     }
     drop(pool);
+    // (`VICTORY_TILES_REUSE_FULL`) Existing holes only: no new heap.
+    if !reuse_full::may_grow() {
+        return None;
+    }
     let made = make_heap(device)?;
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(index) = pool.iter().position(|h| h.as_ref().is_some_and(|h| h.free_tiles() >= count)) {
@@ -423,7 +430,28 @@ impl Tiled {
         let named = held | card;
         // The levels the card itself writes are few and are not kept
         // waiting: a write of the card's into no memory is lost.
-        let changed = self.give_locked(&mut given, queue, device, texture, named, if room { named } else { card });
+        // (lowmem #463, `VICTORY_TEXTURE_SHRINK`) Near the line the large levels get none, and at
+        // it the small ones still do (they got none: black).
+        let cap = shrink::cap();
+        let grant = if room {
+            card | shrink::allowed(&self.standard, named, cap)
+        } else if cap != 0 && shrink::under_hard() {
+            card | shrink::allowed(&self.standard, named, cap)
+        } else {
+            card
+        };
+        let mut changed = self.give_locked(&mut given, queue, device, texture, named, grant);
+        // (lowmem #463, `VICTORY_TILES_REUSE_FULL`) Without room the rest of the held levels
+        // (under the shrink cap if one is on) from existing holes only.
+        if !room && reuse_full::on() {
+            let rest = shrink::allowed(&self.standard, held, cap) & self.without_locked(&given, held);
+            if rest != 0 {
+                changed |= reuse_full::existing_only(|| {
+                    self.give_locked(&mut given, queue, device, texture, named, rest)
+                });
+                reuse_full::mapped(rest & !self.without_locked(&given, rest));
+            }
+        }
         let missing = self.without_locked(&given, named) != 0;
         (changed, missing)
     }
@@ -551,7 +579,7 @@ impl Tiled {
             ahead::no_room();
             return 0;
         }
-        let held = held & self.every_level();
+        let held = shrink::allowed(&self.standard, held & self.every_level(), shrink::cap());
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
         let mapped = ahead::on_ahead(|| self.map_locked(&mut given, queue, device, texture, held));
         given.fresh |= mapped;
@@ -671,6 +699,7 @@ impl Tiled {
         if self.packed > 0 && !given.packed && (first_packed..self.levels).any(now) {
             wanted.push((first_packed, self.packed, None));
         }
+        reuse_full::order(&mut wanted);
         struct HeapBatch {
             heap: ID3D12Heap,
             index: usize,
@@ -843,6 +872,7 @@ impl Tiled {
         crate::host::send_thread::wait_idle();
         ahead::waited(began);
         let mut mapped = 0u32;
+        crate::submit_gap::op(crate::submit_gap::Op::Tiles);
         for (_, mut batch) in batches {
             let began = serial::call(serial::on(), || {
                 let began = std::time::Instant::now();
@@ -879,6 +909,24 @@ impl Tiled {
     /// (the title's or the card's own): the first of them that has tiles
     /// and was written since they were given. Whether it changed.
     fn shown_locked(&self, given: &Given, named: u32) -> bool {
+        let old = self.shown_by(given, named, false);
+        // `VICTORY_TILES_SHOW_WHOLE=1`: never past a smaller level without written tiles.
+        let shown = if show_whole::on() {
+            let whole = self.shown_by(given, named, true);
+            show_whole::note(old, whole);
+            whole
+        } else {
+            old
+        };
+        let changed = self.shown.swap(shown, Ordering::Release) != shown;
+        if changed {
+            crate::resource::bump_view_epoch();
+        }
+        changed
+    }
+
+    /// The first level a view may show by [`show_whole::first`]'s rule (`whole`).
+    fn shown_by(&self, given: &Given, named: u32, whole: bool) -> u32 {
         let has = |level: u32| level < 32 && named & (1 << level) != 0;
         let first_packed = self.standard.len() as u32;
         let with_tiles = |level: u32| {
@@ -889,12 +937,7 @@ impl Tiled {
             };
             given_tiles && given.fresh & (1 << level) == 0
         };
-        let shown = (0..self.levels).find(|&level| has(level) && with_tiles(level)).unwrap_or(u32::MAX);
-        let changed = self.shown.swap(shown, Ordering::Release) != shown;
-        if changed {
-            crate::resource::bump_view_epoch();
-        }
-        changed
+        show_whole::first(self.levels, whole, |level| has(level) && with_tiles(level))
     }
 
     /// The first level a view of the texture may show; `None` while no

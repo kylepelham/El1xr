@@ -44,7 +44,7 @@ pub fn on() -> bool {
         return true;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SELECT_ARMS").is_some_and(|v| v == "1"))
+    crate::hot::flag("VICTORY_SELECT_ARMS", &ON, |v| v == Some("1"))
 }
 
 fn meet(a: Ctx, b: Ctx) -> Ctx {

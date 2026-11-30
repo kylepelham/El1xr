@@ -92,16 +92,17 @@ pub(crate) enum Look<C> {
 pub(crate) type Pre<C> = Option<(u64, Look<C>)>;
 
 /// Looks at `slots` on `threads` threads (this one among them) with
-/// `look`, which only reads; the results in the order of `slots`.
-pub(crate) fn pre_look<C: Send>(
+/// `look`, which only reads; the results in the order of `slots`. (Also
+/// `descriptor::host::pass_threads`, whose `look` makes views.)
+pub(crate) fn pre_look<T: Send>(
     slots: &[u32],
     threads: usize,
-    look: impl Fn(u32) -> Pre<C> + Sync,
-) -> Vec<Pre<C>> {
+    look: impl Fn(u32) -> T + Sync,
+) -> Vec<T> {
     let n = slots.len();
     let next = AtomicUsize::new(0);
     let work = || {
-        let mut mine: Vec<(usize, Vec<Pre<C>>)> = Vec::new();
+        let mut mine: Vec<(usize, Vec<T>)> = Vec::new();
         loop {
             let piece = next.fetch_add(1, Ordering::Relaxed);
             let from = piece * CHUNK;
@@ -170,6 +171,8 @@ pub(crate) fn run<C>(
 pub(crate) struct Times {
     /// Which slots (`heap_pass::Picked::plan_in_ranges`).
     pub(crate) plan: u64,
+    /// Of `plan`, the cap's cut (`heap_pass_cap::cut`).
+    pub(crate) cut: u64,
     /// Host copies made ahead (`buffer_ahead`).
     pub(crate) ahead: u64,
     /// Slots looked at beside the pass ([`pre_look`]).
@@ -218,7 +221,7 @@ pub(crate) fn line(
     }
     let ms = |us: u64| us as f64 / 1000.0;
     tracing::info!(
-        "heap buffers pass: {slots} slots{}{} in {:.1} ms: plan {:.1}, copies made ahead {:.1}, looked at beside {:.1} \
+        "heap buffers pass: {slots} slots{}{} in {:.1} ms: plan {:.1} (cap's cut {:.1}), copies made ahead {:.1}, looked at beside {:.1} \
          on {threads} threads, taken in {:.1} ({} as looked at, {} one by one), spans {:.1} over {copies} copies \
          (VICTORY_HEAP_PASS_SPLIT; {} long passes not named)",
         match (all, net_in_place()) {
@@ -229,6 +232,7 @@ pub(crate) fn line(
         net.map_or(String::new(), |(part, parts)| format!(" (safety net part {part}/{parts}, VICTORY_HEAP_NET_SPREAD)")),
         ms(buffers),
         ms(t.plan),
+        ms(t.cut),
         ms(t.ahead),
         ms(t.look),
         ms(t.keep),
