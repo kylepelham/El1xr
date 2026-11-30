@@ -4507,7 +4507,7 @@ impl HostHeap {
         {
             copy_first::make_copy(&view);
         }
-        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        let mut made = super::mirror_wait::made(&self.made);
         self.mirror_with_made(&mut made, index, handle, for_draw, record_change, None)
     }
 

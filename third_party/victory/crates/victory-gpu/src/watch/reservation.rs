@@ -13,6 +13,8 @@ mod hot;
 pub(super) mod quiet;
 /// (watchcut, #448) `VICTORY_ASK_GAP_COST=1`: pieces joined in one kernel call only across gaps cheaper than a call.
 mod gap_cost;
+/// (watchcut, #448) How much of what the askings walk a frame was walked already and unchanged.
+mod repeat;
 
 pub(super) fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -42,7 +44,9 @@ pub(crate) fn line(frames: f64) {
     quiet::line(frames);
     super::look_skip::line(frames);
     gap_cost::line(frames);
+    repeat::line();
     super::per_submit::line(frames);
+    super::ask_share::line(frames);
     if stats() && frames > 0.0 {
         let _journal = JOURNAL.read().unwrap_or_else(|e| e.into_inner());
         let [calls, pages, regions] = STATS.each_ref().map(|n| n.swap(0, Relaxed) as f64 / frames);
@@ -359,6 +363,7 @@ fn run(j: &mut Journal, pieces: &[(usize, usize)]) {
         if let Some(found) = found {
             hot.judge(first, last, found);
             quiet.judge(first, last, &j.found[..found]);
+            repeat::note(first, last, &j.found[..found]);
         }
         found.is_some()
     });

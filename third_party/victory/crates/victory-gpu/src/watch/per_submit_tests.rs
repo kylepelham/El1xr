@@ -20,7 +20,7 @@ fn write(at: usize) {
 }
 
 /// These tests one at a time: each asks and ends the journal's one asking.
-static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(in crate::watch) static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 struct Forced(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
 impl Forced {
