@@ -659,6 +659,8 @@ def test_worst_case_and_fit():
                                     + 3 * dev_serve.SNAP_WAIT_S)
     assert dev_gpud.fits(live, 100, 100 + dev_gpud.worst_s(live) + dev_gpud.EXIT_MARGIN_S)
     assert not dev_gpud.fits(live, 101, 100 + dev_gpud.worst_s(live) + dev_gpud.EXIT_MARGIN_S)
+    drive = {"script": "teleport=1,2,3@30;teleport=4,5,6@900", "settle": "none", "measure_s": 0, "snaps": 1}
+    assert dev_gpud.worst_s(drive) == dev_serve.SEND_WAIT_S + 10 + dev_serve.TRAINER_WAIT_S + 900 + dev_serve.SNAP_WAIT_S
     cap = dev_gpud.group_cap(30, [live, tp], 900)
     assert cap == 30 + 900 + 2 * dev_gpud.BOOT_EST_S + dev_gpud.EXIT_MARGIN_S + dev_gpud.worst_s(live) + dev_gpud.worst_s(tp)
 

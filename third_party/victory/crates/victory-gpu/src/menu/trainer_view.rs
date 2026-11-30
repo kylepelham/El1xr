@@ -461,6 +461,7 @@ pub const VALUE_CHARS: usize = 44;
 /// states, the first part of a long status.
 pub fn plain_value(name: &str, raw: &str) -> String {
     // The full menu capitalises a choice's value: match the trainer's own words.
+    let original = raw.trim();
     let mut c = raw.trim().chars();
     let lowered: String = c.next().map(|f| f.to_lowercase().chain(c).collect()).unwrap_or_default();
     let raw = lowered.as_str();
@@ -471,7 +472,7 @@ pub fn plain_value(name: &str, raw: &str) -> String {
         return "Not run".into();
     }
     let special = match name {
-        "MOD_VEHICLE_MODEL" => vehicle_pick(raw),
+        "MOD_VEHICLE_MODEL" => vehicle_pick(raw).map(|v| keep_case(&v, original)),
         "MOD_VEHICLE_SPAWN" => vehicle_spawn(raw),
         "MOD_TP_NATIVE" if raw.split_whitespace().next().is_some_and(hexy) => Some("Ready".into()),
         "MOD_WEATHER_NOW" if hexy(raw) => Some("Unknown weather".into()),
@@ -533,6 +534,16 @@ fn vehicle_pick(raw: &str) -> Option<String> {
     } else {
         format!("{label} ({at} of {of})")
     })
+}
+
+/// `v` with an upper-case first letter when `original` has one (`HVY Airtug` keeps its case).
+fn keep_case(v: &str, original: &str) -> String {
+    match (v.chars().next(), original.chars().next()) {
+        (Some(a), Some(b)) if b.is_uppercase() && a.to_lowercase().eq(b.to_lowercase()) => {
+            format!("{b}{}", &v[a.len_utf8()..])
+        }
+        _ => v.to_string(),
+    }
 }
 
 /// The Spawn vehicle row: what was spawned, never its handle or the create native.
@@ -643,6 +654,7 @@ mod tests {
             "Vehicle 12 of 340"
         );
         assert_eq!(v("MOD_VEHICLE_MODEL", "adder (3/340)"), "adder (3 of 340)");
+        assert_eq!(v("MOD_VEHICLE_MODEL", "HVY Airtug (3/327)"), "HVY Airtug (3 of 327)");
         assert_eq!(
             v(
                 "MOD_VEHICLE_MODEL",

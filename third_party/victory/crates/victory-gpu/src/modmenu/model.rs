@@ -10,7 +10,9 @@ use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use super::queue::{Call, Outcome, Queue, Script};
-use super::{clock, finder, ped, pedspawn, rawcall, spot, stats, teleport, vehicle, weather};
+use super::{
+    clock, finder, names, ped, pedspawn, rawcall, spawn, spot, stats, teleport, vehicle, weather,
+};
 use crate::menu::model::{Applied, Apply, Info, Kind, MenuModel, SetError};
 
 /// What an option does.
@@ -430,8 +432,8 @@ pub const OPTIONS: &[Opt] = &[
             Kind::Choice(REFILL),
         ),
         effect: Effect::Own {
-            get: stats::refill_get,
-            set: stats::refill_set,
+            get: spawn::heal_get,
+            set: spawn::heal_set,
         },
         verified: false,
     },
@@ -444,8 +446,8 @@ pub const OPTIONS: &[Opt] = &[
             Kind::Choice(ON_OFF),
         ),
         effect: Effect::Own {
-            get: stats::god_get,
-            set: stats::god_set,
+            get: spawn::god_get,
+            set: spawn::god_set,
         },
         verified: false,
     },
@@ -528,8 +530,8 @@ pub const OPTIONS: &[Opt] = &[
             Kind::Text,
         ),
         effect: Effect::Own {
-            get: ped::weapon_get,
-            set: ped::weapon_set,
+            get: spawn::weapon_get,
+            set: spawn::weapon_set,
         },
         verified: false,
     },
@@ -543,7 +545,7 @@ pub const OPTIONS: &[Opt] = &[
         ),
         effect: Effect::Own {
             get: ped::last_get,
-            set: ped::seat_set,
+            set: spawn::seat_set,
         },
         verified: false,
     },
@@ -586,8 +588,8 @@ pub const OPTIONS: &[Opt] = &[
             Kind::Choice(stats::WANTED_LEVELS),
         ),
         effect: Effect::Own {
-            get: stats::wanted_level_get,
-            set: stats::wanted_level_set,
+            get: spawn::wanted_get,
+            set: spawn::wanted_set,
         },
         verified: false,
     },
@@ -628,8 +630,8 @@ pub const OPTIONS: &[Opt] = &[
             Kind::Choice(vehicle::SPAWN_CHOICES),
         ),
         effect: Effect::Own {
-            get: vehicle::spawn_get,
-            set: vehicle::spawn_set,
+            get: spawn::vehicle_get,
+            set: spawn::vehicle_set,
         },
         verified: false,
     },
@@ -638,12 +640,12 @@ pub const OPTIONS: &[Opt] = &[
             "MOD_VEHICLE_MODEL",
             "Player",
             "Vehicle model (unverified)",
-            "Picks the model Spawn vehicle spawns from the title's own vehicle registry (left and right step through it); named when the hash is a known name, else shown as its hash.",
+            "Picks a vehicle model by name from the 327 this build has (left and right step through them, sorted by name).",
             Kind::Choice(vehicle::PICK_CHOICES),
         ),
         effect: Effect::Own {
-            get: vehicle::pick_get,
-            set: vehicle::pick_set,
+            get: names::vehicle_get,
+            set: names::vehicle_set,
         },
         verified: false,
     },
@@ -657,7 +659,7 @@ pub const OPTIONS: &[Opt] = &[
         ),
         effect: Effect::Own {
             get: vehicle::name_get,
-            set: vehicle::name_set,
+            set: spawn::vehicle_name_set,
         },
         verified: false,
     },
@@ -708,12 +710,12 @@ pub const OPTIONS: &[Opt] = &[
             "MOD_PED_MODEL",
             "Player",
             "Ped model (unverified)",
-            "Picks the model Spawn ped spawns from the title's model registry (left and right step through it), shown as its hash.",
+            "Picks a ped model by name from the 800 named ones this build has (left and right step through them).",
             Kind::Choice(pedspawn::PICK_CHOICES),
         ),
         effect: Effect::Own {
-            get: pedspawn::pick_get,
-            set: pedspawn::pick_set,
+            get: names::ped_get,
+            set: names::ped_set,
         },
         verified: false,
     },
@@ -726,8 +728,8 @@ pub const OPTIONS: &[Opt] = &[
             Kind::Choice(pedspawn::SPAWN_CHOICES),
         ),
         effect: Effect::Own {
-            get: pedspawn::spawn_get,
-            set: pedspawn::spawn_set,
+            get: spawn::ped_get,
+            set: spawn::ped_set,
         },
         verified: false,
     },
