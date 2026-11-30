@@ -326,6 +326,8 @@ fn attempt(
                     if found.dirty.len() < NAMED {
                         found.dirty.push((entry, caller));
                     }
+                    // Not clean: resume everything now rather than walk the rest.
+                    break;
                 }
             }
             _ => {}
