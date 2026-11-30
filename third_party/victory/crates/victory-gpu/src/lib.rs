@@ -86,6 +86,7 @@ mod ambient_sky;
 mod reflect_fallback;
 #[cfg(windows)]
 mod pick_own;
+mod twin_close;
 mod query_guard;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod bake_ahead;

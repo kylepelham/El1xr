@@ -439,6 +439,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_TRAINER_VMCALL", "Trainer spawns and weapon gives run on a game script."),
     ("VICTORY_TREE_CULL_WIDE", "Runs the four tree instance-culling compute shaders wave-wide."),
     ("VICTORY_TRIM_IDLE_RINGS", "Trims idle upload, staging, scratch, and spare rings every 5 seconds."),
+    ("VICTORY_TWIN_CLOSE_COPY", "Copies a written depth into its twin at list close (stale depth reads)."),
     ("VICTORY_TYPELESS_VIEW_DESC", "Fixes typeless RTV/DSV dimensions and Format=0 views on typeless copies."),
     ("VICTORY_TYPELESS_WHOLE_VIEW", "Views with no description of typeless copies show it, not null."),
     ("VICTORY_U32_CLAMP", "Clamped unsigned adds saturate as on the console, instead of a refusal."),
