@@ -102,3 +102,7 @@ mod tests {
         victory_core::settings::check_live("VICTORY_TABLE_NAMED_READY", "1", on, false, true);
     }
 }
+
+#[cfg(test)]
+#[path = "table_named_tests.rs"]
+mod hit_tests;

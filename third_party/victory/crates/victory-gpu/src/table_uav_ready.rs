@@ -231,4 +231,4 @@ mod tests {
 
 #[cfg(test)]
 #[path = "table_uav_ready_tests.rs"]
-mod buffer_tests;
+pub(crate) mod buffer_tests;
