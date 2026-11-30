@@ -1449,3 +1449,29 @@ def test_a_session_under_the_commit_floor_is_ended_and_its_request_failed_by_nam
     s2, _ = serve_server(tmp_path / "off")
     mon2 = dev_gpud.Monitor(s2, None, commit_free=lambda: 0.1)
     assert all(mon2.feed("", t) is None for t in (30.0, 60.0, 90.0)), "0 turns the watchdog off"
+
+
+def test_every_gpud_launch_holds_never_wanted_before_its_first_request(tmp_path, monkeypatch, capsys):
+    from test_dev_hold import DONE_ON
+    root = tmp_path / "serve"
+    dev_serve.dirs(root)
+    (root / "base.env").write_text("VICTORY_TRAINER_DIRECT=1\n", encoding="utf-8")
+    seen = {}
+
+    def script(n, mon, game):
+        if n == 1:
+            seen["req"] = submit_at(root, time.time(), script="teleport=-2755.4,-2914.8,12.3", settle="none")
+            mon.feed(window(), 30.0)
+            game.answer()
+            seen["held"] = mon.server.job is None
+            mon.feed(DONE_ON, 31.0)
+            seen["taken"] = mon.server.job is not None
+            seen["sent"] = game.seen[0]
+            mon.feed(game.answer(), 32.0)
+        (root / "stop").write_text("stop")
+        mon.feed("", 40.0)
+        return {"boot_s": 28.0}
+
+    rc, root, launches = daemon(tmp_path, monkeypatch, script)
+    assert rc == 0, capsys.readouterr().out
+    assert seen["held"] and seen["taken"] and seen["sent"] == ["script direct=never:on"]
