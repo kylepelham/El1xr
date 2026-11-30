@@ -216,6 +216,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_MAP_THREADS_ALL", "Runs the remaining memory mapping calls on the mapping threads too."),
     ("VICTORY_MASK_ELSEWHERE", "Computes lane masks read as numbers from their operands, not refusing."),
     ("VICTORY_MASK_MOVES", "Wave64 lane masks copied a word at a time keep their lanes."),
+    ("VICTORY_MASK_PARTIAL_GROUP", "Lane masks count missing lanes in 96-thread groups as the console does."),
     ("VICTORY_MATERIAL_TEXTURE_DEMAND", "Loads character material textures first in the next texture pass."),
     ("VICTORY_MEET_PRUNE", "Shader translator proves more loops uniform, avoiding slow fallbacks."),
     ("VICTORY_MEMORY_DIR_VRAM", "Keeps the raw-address page directory in card memory, not system RAM."),
