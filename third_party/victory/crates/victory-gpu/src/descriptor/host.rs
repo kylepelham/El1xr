@@ -3983,7 +3983,7 @@ impl HostHeap {
                     continue;
                 };
                 if (at as usize) < guard.1.len {
-                    given += guard.1.clear_taken(at as usize, n as usize);
+                    given += guard.1.clear_taken_with(at as usize, n as usize, |_| {});
                 }
             }
             if given != 0 {
