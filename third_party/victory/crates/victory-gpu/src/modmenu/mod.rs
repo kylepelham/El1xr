@@ -68,6 +68,8 @@ pub mod actions;
 pub mod teleport;
 pub mod vehicle;
 pub mod vmcall;
+pub mod wanted;
+pub mod weapons;
 pub mod wrapper;
 pub mod weather;
 
@@ -337,6 +339,7 @@ pub fn game_tick() {
     cheat::tick();
     survey::tick(&mut native);
     actions::tick(&mut native);
+    weapons::tick(&mut native);
     if rawcall::allowed() {
         rawcall::tick(&mut native);
     }

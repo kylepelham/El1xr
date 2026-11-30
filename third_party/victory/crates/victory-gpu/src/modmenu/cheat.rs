@@ -489,6 +489,9 @@ pub fn extra(v: &str) {
     }
     lock(&STATE).result = None;
     let raw = v.trim();
+    if super::weapons::word(&t, raw) {
+        return;
+    }
     if raw
         .get(..6)
         .is_some_and(|p| p.eq_ignore_ascii_case("equip "))
@@ -1202,8 +1205,13 @@ pub fn tick() {
                 Want::NeverWanted(on) => {
                     s.never_wanted = on;
                     let r = player_ref(base).and_then(|p| clear_or_set_wanted(base, p, 0, on));
+                    let flag = if super::wanted::on() {
+                        format!("; wanted component {:?}", super::wanted::apply(base, on))
+                    } else {
+                        String::new()
+                    };
                     s.note = format!("Never wanted {}", if on { "on" } else { "off" });
-                    let l = format!("never wanted {on}: {:?}", r.as_ref().map(|_| ()));
+                    let l = format!("never wanted {on}: {:?}{flag}", r.as_ref().map(|_| ()));
                     done(&mut s, r.is_ok(), &l);
                     log.push(l);
                 }
@@ -1251,6 +1259,12 @@ pub fn tick() {
             if let Ok(p) = player_ref(base) {
                 if never && tick % NEVER_WANTED_TICKS == 0 {
                     let _ = clear_or_set_wanted(base, p, 0, true);
+                    if super::wanted::on() {
+                        match super::wanted::apply(base, true) {
+                            Ok(d) if d.is_empty() => {}
+                            r => log.push(format!("never wanted hold: {r:?}")),
+                        }
+                    }
                 }
                 if fast {
                     let _ = native(
