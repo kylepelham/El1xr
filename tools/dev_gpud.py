@@ -327,6 +327,45 @@ def fail_request(root: Path, req: dict, why: str, extra: dict | None = None) -> 
     dev_serve.write_result(root, {"id": req["id"], "job": req.get("job"), "ok": False, "error": why, **(extra or {})})
 
 
+def park_gpu_end(root: Path, why: str, log_path: Path, key: tuple | None, culprit: dict | None,
+                 train: Path = DEFAULT_TRAIN) -> list[str]:
+    """A launch ended in a driver reset, hang or device removed (gpud stops): its request is never launched again
+    (2026-11-30 19:27: gpud restarted, took the same rtsafe request first and removed the device again). The request
+    in hand (`culprit`) and, for a group launch (`key`), every queued request with the same session key (build, save,
+    restart set) are answered as failed with `why` and the log, and moved to SERVE_DIR/parked (a job resubmits to try
+    again). Live requests of a base session are left queued: only the one in hand is the suspect. The ids parked."""
+    parked = root / "parked"
+    parked.mkdir(parents=True, exist_ok=True)
+    msg = (f"device removed or driver reset ({why}) in this request's launch; log {log_path}; parked in "
+           f"{parked}, not launched again: resubmit to retry")
+    done = []
+
+    def park(req: dict, src: Path | None) -> None:
+        old = dev_serve.read_json(root / "results" / f"{req['id']}.json") or {}
+        fail_request(root, req, msg, {k: v for k, v in old.items() if k not in ("id", "job", "ok", "error")}
+                     | {"parked": str(parked / f"{req['id']}.json"), "gpu_end": why, "log": str(log_path)})
+        dev_serve.write_whole(parked / f"{req['id']}.json", json.dumps({**req, "parked_why": msg}, indent=1))
+        if src is not None:
+            src.unlink(missing_ok=True)
+        (root / "queue" / f"{req['id']}.taken").unlink(missing_ok=True)
+        done.append(req["id"])
+
+    if culprit is not None:
+        park(culprit, None)
+    if key is not None:
+        for p in sorted([*(root / "queue").glob("*.json"), *(root / "queue").glob("*.taken")]):
+            r = dev_serve.read_json(p)
+            if not r or r.get("id") in done or not is_session(r):
+                continue
+            try:
+                same = group_key(r, train) == key
+            except GpudError:
+                continue
+            if same:
+                park(r, p)
+    return done
+
+
 # Settings a build does not know yet ----------------------------------------------------------------------------------
 
 
@@ -1312,13 +1351,18 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
         if reset:
             why = f"driver reset (resets {before} -> {after})"
         culprit = server.job.req["id"] if server.job is not None else None
+        culprit_req = dict(server.job.req) if server.job is not None else None
         server.abandon(why or "the session ended while serving it")
         if group is not None:
             group.finish(session_numbers(stats, log_path, key, bin_dir, server.ended), why, culprit)
         out(f"DEV gpud: launch {launches} ended: boot_s={float(stats.get('boot_s') or 0):.1f} "
             f"served={len(server.served)} ({(server.ended or {}).get('why') or why or 'cap'})")
         if kind_end == "gpu":
-            rc, reason = stopped(f"{why}: stop game runs and tell the coordinator; log {log_path}", 1, launches)
+            parked = park_gpu_end(root, why, log_path, key if kind != "base" else None, culprit_req, train)
+            if parked:
+                out(f"DEV gpud: parked {', '.join(parked)} ({why}): answered as failed, not launched again")
+            rc, reason = stopped(f"{why}: stop game runs and tell the coordinator; log {log_path}"
+                                 + (f"; parked {', '.join(parked)}" if parked else ""), 1, launches)
             if reset:
                 out(f"WARNING: the GPU driver reset during a gpud launch ({before} -> {after}).")
             break
