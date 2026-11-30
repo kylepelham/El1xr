@@ -35,6 +35,8 @@ pub mod prepare;
 pub mod resolution;
 pub mod resolve;
 pub mod sim_step;
+pub mod sim_target;
+pub mod sim_watch;
 pub mod target_pool;
 pub mod title_heap;
 #[cfg(windows)]

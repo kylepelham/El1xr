@@ -345,6 +345,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_SHARED_CONVERSIONS", "A shader two threads miss at once is translated once and shared."),
     ("VICTORY_SHARED_POOL_SPLIT", "Windows of title memory get pool blocks of their own, so idle ones free them."),
     ("VICTORY_SIM_MAX_STEP_MS", "Longest step game time takes per frame; longer frames run slow."),
+    ("VICTORY_SIM_TARGET_FPS", "The title's frame rate, with game time kept at real speed."),
     ("VICTORY_SKIN_FILL", "Fills skin's probe radiance atlas with ambient light before skin draws."),
     ("VICTORY_SKIN_WATCH", "Logs per frame how skin lighting passes ran and what they wrote."),
     ("VICTORY_SKIN_WATCH_TARGET", "Makes the skin watch read skin lighting draws' target N, not the first."),

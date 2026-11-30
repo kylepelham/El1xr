@@ -211,6 +211,13 @@ pub fn run(
         // longest step its game timers take per frame.
         // SAFETY: as above; the image stays mapped for the run.
         unsafe { victory_loader::sim_step::arm(image.base(), size) };
+        // VICTORY_SIM_TARGET_FPS (Live; the title's 30 without it): its frame
+        // rate, with the shortest step and the scripts' rate to match.
+        // SAFETY: as above.
+        unsafe { victory_loader::sim_target::arm(image.base(), size) };
+        // VICTORY_SIM_STEP_WATCH=1 (Live diagnostic): the game timer once a second.
+        // SAFETY: as above.
+        unsafe { victory_loader::sim_watch::arm(image.base(), size) };
         // The settings that can then change live (the in-game menu's).
         crate::live_hooks::register(take && upscale_mode.is_some(), live_res);
         // VICTORY_UPSCALE_LIVE_TEST (off without it): live upscale changes on a timer.
@@ -232,14 +239,16 @@ pub fn run(
     // (avatarmanz/VIctory-7900XTX PR #449)
     #[cfg(windows)]
     if execute && let Some(load) = victory_loader::frame_rate::asked_load_rate() {
-        use victory_loader::frame_rate::{PLAYING_RATE, Patched, SITES, apply, change};
+        use victory_loader::frame_rate::{Patched, SITES, apply, change};
+        use victory_loader::sim_target::playing_rate;
         let size = image.info().size_of_image as usize;
         let base = image.base();
         // SAFETY: the image stays mapped and nothing of it has run yet.
         let done = unsafe { apply(base, size, load, &SITES) };
         let patched = done.iter().filter(|d| **d == Patched::Done).count();
         println!(
-            "frame rate: the title's rate {load} while it loads, {PLAYING_RATE} after ({patched} of {} reads of its setting patched)",
+            "frame rate: the title's rate {load} while it loads, {} after ({patched} of {} reads of its setting patched)",
+            playing_rate(),
             SITES.len()
         );
         if patched > 0 {
@@ -248,8 +257,9 @@ pub fn run(
                     std::thread::sleep(std::time::Duration::from_millis(250));
                 }
                 // SAFETY: the title's image, mapped for the run.
-                let changed = unsafe { change(base, size, load, PLAYING_RATE, &SITES) };
-                println!("frame rate: loading over, the title's rate {PLAYING_RATE} from now ({changed} sites)");
+                let rate = playing_rate();
+                let changed = unsafe { change(base, size, load, rate, &SITES) };
+                println!("frame rate: loading over, the title's rate {rate} from now ({changed} sites)");
             });
         }
     }
