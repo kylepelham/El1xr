@@ -36,7 +36,6 @@ pub const LOAD_COLLISION: u64 = 0x12b7_f8d1_6461_1ce5;
 pub const ON_GROUND: u64 = 0xfe1f_80ad_8d9c_ccda;
 pub const ACTIVATE_PHYSICS: u64 = 0x0f1d_f8cf_8efc_ee52;
 pub const IN_WATER: u64 = 0x53bb_98dc_221a_3eda;
-pub const PROBE_WATER: u64 = 0xe1ce_bd1d_d4cb_ae05;
 /// Ground this low is the canal's or the sea's floor (r36: the water natives said "no water" over
 /// the canal shallows at z -0.7 to -1.8, and the ambulances and the sanchez were placed there).
 pub const SEA_FLOOR: f32 = 0.3;
@@ -105,13 +104,6 @@ fn water(call: &mut Call, x: f32, y: f32, from: f32) -> Option<f32> {
     (r[0] & 0xff != 0 && w.is_finite()).then_some(w)
 }
 
-/// The game's vertical probe against every water body (the canals too).
-fn probe_water(call: &mut Call, x: f32, y: f32, from: f32) -> bool {
-    let mut h = [0f32; 4];
-    let [a, b] = pack([x, y, from]);
-    call(PROBE_WATER, &[a, b, 0x7, h.as_mut_ptr() as u64]).is_some_and(|r| r[0] & 0xff != 0)
-}
-
 /// What a footprint must keep clear of: points (the player, earlier vehicles) and their radius.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Keep {
@@ -167,7 +159,9 @@ pub fn fits(
     if g < SEA_FLOOR {
         return Err("below sea level");
     }
-    if water(call, c[0], c[1], from).is_some() || probe_water(call, c[0], c[1], from) {
+    // The vertical water probe also meets the water under a pier's deck (r36b refused every
+    // deck spot and left the cars in the canal): the sea-level floor above covers the shallows.
+    if water(call, c[0], c[1], from).is_some() {
         return Err("water");
     }
     let over = g + half[2] + HEADROOM;
@@ -394,10 +388,27 @@ pub fn place(call: &mut Call, player: [u64; 2], vehicle: [u64; 2]) -> String {
             let _ = call(SET_ENTITY_HEADING, &[v0, v1, f(h)]);
             format!("moved to {} ({how}, heading {h:.0})", show(s))
         }
-        Err(e) => format!(
-            "left where the spawn put it: no spot near {} ({e})",
-            show(p)
-        ),
+        // Never leave it where the spawn put it (r36b: in the canal, the player seated under
+        // water): the player's own spot, which holds the player, is the last resort.
+        Err(e) => {
+            let g = ground(call, p[0], p[1], p[2] + PROBE_UP)
+                .filter(|g| *g >= SEA_FLOOR && *g <= p[2] + LAND_ABOVE);
+            match g {
+                Some(g) => {
+                    let [a, b] = pack([p[0], p[1], g + LIFT]);
+                    let _ = call(SET_ENTITY_COORDS, &[v0, v1, a, b, 0, 0, 0, 0, 0]);
+                    let _ = call(SET_ENTITY_HEADING, &[v0, v1, f(heading)]);
+                    format!(
+                        "moved to the player's own spot {} (no room around: {e})",
+                        show([p[0], p[1], g])
+                    )
+                }
+                None => format!(
+                    "left where the spawn put it: no spot near {} and no ground under the player ({e})",
+                    show(p)
+                ),
+            }
+        }
     };
     {
         let mut placed = PLACED.lock().unwrap_or_else(|e| e.into_inner());
