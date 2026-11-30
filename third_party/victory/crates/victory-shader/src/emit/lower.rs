@@ -2505,6 +2505,7 @@ impl<'a> Lower<'a> {
             self.tail[b] = Some(self.cur);
             self.exchange_exit(b);
         }
+        self.exchange_phis();
         self.fill_phis()?;
         // (the paired form: the other lane's joins too; filling one lane's can ask for lane
         // masks joined in either lane, until neither has any left)
