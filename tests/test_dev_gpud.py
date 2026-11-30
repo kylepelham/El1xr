@@ -1787,7 +1787,7 @@ def test_fold_moves_live_restart_switches_to_sets_only_for_requests_with_numbers
     own_build = dev_fold.fold(_sreq({"VICTORY_B": "0"}, build="mine"), KINDS, train=False)
     assert own_build["session"]["build"] == "mine", "its own build still needs its own launch"
     for req, why in ((_sreq({"VICTORY_R": "1", "VICTORY_S": "1"}), None),
-                     (_sreq({"VICTORY_B": "1"}, measure_s=0), "numbers or PNG of its own"),
+                     (_sreq({"VICTORY_B": "1"}, measure_s=0), "numbers, PNG or --grep of its own"),
                      (_sreq({"VICTORY_B": "1"}, seconds=90.0), "timeline"),
                      (_sreq({"VICTORY_B": "1"}, until="steady+20"), "timeline"),
                      (_sreq({"VICTORY_B": "1"}, snaps_at=[60.0]), "timeline"),
@@ -1796,7 +1796,10 @@ def test_fold_moves_live_restart_switches_to_sets_only_for_requests_with_numbers
         assert why is None or why in dev_fold.why_not(req)
     snap = {**_sreq({"VICTORY_B": "1"}, measure_s=0), "snap": True}
     assert dev_fold.fold(snap, KINDS)["folded"] == {"VICTORY_B": "1"}, "judged by its own PNG"
-    assert dev_fold.fold({**snap, "grep": "x"}, KINDS) is None, "--grep: judged by the launch's log"
+    assert dev_fold.fold({**snap, "grep": "x"}, KINDS)["folded"] == {"VICTORY_B": "1"}, "--grep: its own window"
+    grep_only = {**_sreq({"VICTORY_B": "1", "VICTORY_R": "1"}, measure_s=0), "grep": "my counter"}
+    g = dev_fold.fold(grep_only, KINDS)
+    assert g["set"]["VICTORY_B"] == "1" and g["session"]["restart"] == {"VICTORY_R": "1"}, "SPEED: grep folds too"
     abab = _sreq({"VICTORY_B": "1"}, measure_s=0)
     abab["abab"] = {"name": "VICTORY_C"}
     assert dev_fold.fold(abab, KINDS)["folded"] == {"VICTORY_B": "1"}
@@ -2545,3 +2548,37 @@ def test_the_six_hour_status_splits_the_wall_and_counts_served_per_hour(tmp_path
     assert lines[0].startswith("last 6 h wall min (of 360.0): serving 178.0 boot 1.0 settle 121.0 exit 0.5 idle 9.7 "
                                "held 0.3 ram_refused 49.5")
     assert lines[1] == "last 6 h served per hour, oldest first: 4 0 0 0 0 1 (5 served, 3.0 min inside requests)"
+
+
+def test_grep_requests_differing_in_a_live_switch_share_one_launch_each_with_its_own_value(tmp_path, monkeypatch,
+                                                                                            capsys):
+    """SPEED (2026-11-30 22:10): --grep requests folded too; R stays at boot, B goes per request."""
+    reqs, seen = {}, []
+
+    def script(n, mon, game):
+        root = mon.server.root
+        if n == 1:
+            _table(tmp_path / "train")
+            for name, v in (("off", "0"), ("on", "1")):
+                reqs[name] = submit_at(root, time.time(), settle="none", snap=False, grep="my counter",
+                                       session={**SESSION, "restart": {"VICTORY_R": "1", "VICTORY_B": v}})
+            serve_some(mon, game, n=2)
+            return {"boot_s": 20.0}
+        if n == 2:
+            Path(mon.server.facts["log"]).write_text(window() + "my counter 7\n", encoding="utf-8")
+            serve_some(mon, game, n=10)
+            seen.extend(game.seen)
+            return {"boot_s": 20.0}
+        (root / "stop").write_text("stop")
+        serve_some(mon, game, n=1)
+        return {"boot_s": 20.0}
+
+    rc, root, launches = daemon(tmp_path, monkeypatch, script)
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert [x["restart"] for x in launches][:3] == [None, "1", None], "one launch for both arms"
+    off, on = (result(root, reqs[k]["id"]) for k in ("off", "on"))
+    assert off["ok"] and on["ok"] and off["folded"] == {"VICTORY_B": "0"} and on["folded"] == {"VICTORY_B": "1"}
+    assert off["log"] == on["log"] and off["session"]["restart"] == {"VICTORY_R": "1"}
+    assert "session_grep" not in off, "a whole-launch grep would mix the arms"
+    assert any("set VICTORY_B=0" in x for x in seen) and any("set VICTORY_B=1" in x for x in seen)
