@@ -60,6 +60,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_BOOT_CPU", "Ends each boot prof second with the CPU of our, title and other threads."),
     ("VICTORY_BUDGET_END_NO_WAIT", "Indirect budget end pass skips a wait the clamps already made."),
     ("VICTORY_BUDGET_ON_CARD", "Keeps indirect clamp budgets in card memory: no PCIe atomics per draw."),
+    ("VICTORY_BUFFER_BARRIER_SKIP", "Read-to-read buffer barriers no longer wait for every shader write."),
     ("VICTORY_BUFFER_BLOCK_THREAD", "Makes buffer blocks ahead on a thread of their own, not when binding."),
     ("VICTORY_BVH_DESC_BOUNDS", "BVH node tests honor descriptor box growing ULPs and size bounds."),
     ("VICTORY_BVH_NAN_INACTIVE", "BVH node tests miss inactive lanes with NaN rays or Inf origin."),

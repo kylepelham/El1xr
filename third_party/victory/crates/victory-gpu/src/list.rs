@@ -15,6 +15,8 @@ use std::mem::offset_of;
 #[cfg(windows)]
 mod barrier_dedup;
 #[cfg(windows)]
+mod buffer_barrier_skip;
+#[cfg(windows)]
 pub(crate) mod uav_clear;
 
 use crate::object::{
@@ -920,14 +922,29 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             .collect();
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
-        if barriers.iter().any(|b| {
+        let on_buffer = |b: &&Barrier| {
             b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
-        }) {
+        };
+        let skip_mode = buffer_barrier_skip::mode();
+        let list_at = std::ptr::from_ref(list) as usize;
+        if barriers.iter().any(|b| on_buffer(&b))
+            && !(skip_mode != 0 && {
+                use buffer_barrier_skip as skip;
+                let changes = list.changes.load(std::sync::atomic::Ordering::Relaxed);
+                let reads = barriers.iter().filter(on_buffer);
+                let reads = reads.map(|b| skip::read_to_read(b.kind, b.flags, b.second, b.last));
+                skip::note(skip::decide(reads, skip::quiet_since_global(list_at, changes)))
+            })
+        {
             host.push(UAV_BARRIER);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         }
         barrier_dedup::apply(&mut host);
+        if skip_mode != 0 && host.iter().any(|b| b.kind == 2 && b.first.is_null()) {
+            let changes = list.changes.load(std::sync::atomic::Ordering::Relaxed);
+            buffer_barrier_skip::global_at(list_at, changes);
+        }
         if !host.is_empty() {
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
             const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
