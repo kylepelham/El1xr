@@ -25,6 +25,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -39,6 +40,11 @@ STEP_TIMEOUT_S = 900.0
 # every worktree test executable for its length (15 min for `bench --longrun`), which used to time
 # out a gate's shards while they stood still.
 STEP_POLL_S = 1.0
+# In a shard (one test thread) a test that prints nothing for this many seconds of running is taken as hung: the shard
+# is killed, the test fails, and its tests that had not run yet go on in a new process. A hung card test used to hold
+# the card (and gpud's launch) for the whole STEP_TIMEOUT_S.
+TEST_STALL_S = 240.0
+TEST_LINE_RE = re.compile(r"^test (\S+) \.\.\. ?(ok|FAILED|ignored)?", re.M)
 CARGO_RESULT_RE = re.compile(r"test result: (?:ok|FAILED)\.\s*(\d+) passed;\s*(\d+) failed;")
 PYTEST_COUNT_RE = re.compile(r"\b(\d+) (passed|failed|error|errors)\b")
 SUMMARY_WARNING_RE = re.compile(r"^\d+ warnings? emitted")
@@ -221,43 +227,91 @@ def suspended(pid: int) -> bool:
 
 
 def wait_running(
-    proc: subprocess.Popen, timeout_s: float, poll_s: float = STEP_POLL_S,
-    is_suspended: Callable[[int], bool] = suspended,
-) -> tuple[str, bool]:
-    """`proc`'s output once it exits, and whether it ran out of `timeout_s` seconds of running
-    (suspended seconds do not count): then it is killed and its output so far returned."""
-    ran = 0.0
+    proc: subprocess.Popen, timeout_s: float, poll_s: float | None = None,
+    is_suspended: Callable[[int], bool] = suspended, stall_s: float | None = None,
+) -> tuple[str, str | None]:
+    """`proc`'s output once it exits, and None, or why it was killed: "timeout" once it ran `timeout_s` seconds, or
+    "stall" once it printed no line for `stall_s` seconds of running (suspended seconds count for neither)."""
+    poll_s = STEP_POLL_S if poll_s is None else poll_s
+    lines: list[str] = []
+    reader = threading.Thread(target=lambda: lines.extend(iter(proc.stdout.readline, "")), daemon=True)
+    reader.start()
+    ran = quiet = 0.0
+    seen = 0
+    why = None
     while True:
         try:
-            out, _ = proc.communicate(timeout=poll_s)
-            return out or "", False
+            proc.wait(timeout=poll_s)
+            break
         except subprocess.TimeoutExpired:
-            if not is_suspended(proc.pid):
-                ran += poll_s
-            if ran >= timeout_s:
-                proc.kill()
-                out, _ = proc.communicate()
-                return out or "", True
+            pass
+        if is_suspended(proc.pid):
+            continue
+        ran += poll_s
+        quiet = 0.0 if len(lines) != seen else quiet + poll_s
+        seen = len(lines)
+        if ran >= timeout_s:
+            why = "timeout"
+        elif stall_s is not None and quiet >= stall_s:
+            why = "stall"
+        if why:
+            proc.kill()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=60)
+            break
+    reader.join(timeout=10)
+    return "".join(lines), why
+
+
+def shard_names(cmd: list[str]) -> list[str]:
+    """The test names a shard's command runs (after `--exact`), or [] for a whole binary."""
+    return cmd[cmd.index("--exact") + 1:] if "--exact" in cmd else []
+
+
+def tally(output: str) -> tuple[int, int]:
+    """(passed, failed) of a libtest run cut off before its result line, from its per-test lines."""
+    done = [m.group(2) for m in TEST_LINE_RE.finditer(output)]
+    return done.count("ok"), done.count("FAILED")
 
 
 def run_step(step: Step) -> Step:
     t0 = time.monotonic()
-    proc = subprocess.Popen(
-        step.cmd, cwd=str(step.cwd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        text=True, encoding="utf-8", errors="replace",
-    )
-    step.output, timed_out = wait_running(proc, STEP_TIMEOUT_S)
-    if timed_out:
-        step.output += f"\n(timed out after {STEP_TIMEOUT_S:.0f} s of running)\n"
+    names = shard_names(step.cmd)
+    cmd = step.cmd
+    step.ok = True
+    while True:
+        proc = subprocess.Popen(
+            cmd, cwd=str(step.cwd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, encoding="utf-8", errors="replace",
+        )
+        out, why = wait_running(proc, STEP_TIMEOUT_S, stall_s=TEST_STALL_S if names else None)
+        step.output += out
+        if why is None:
+            if proc.returncode != 0:
+                step.ok = False
+                step.output += f"\n(exit code {proc.returncode})\n"
+            passed, failed = count_results(step.kind, out)
+            if step.kind == "cargo" and proc.returncode != 0 and failed == 0:
+                failed = 1  # crashed: no result line
+            step.passed += passed
+            step.failed += failed
+            break
         step.ok = False
-    else:
-        step.ok = proc.returncode == 0
-        if not step.ok:
-            step.output += f"\n(exit code {proc.returncode})\n"
+        passed, failed = tally(out)
+        step.passed += passed
+        step.failed += failed + 1
+        if why == "timeout":
+            step.output += f"\n(timed out after {STEP_TIMEOUT_S:.0f} s of running)\n"
+            break
+        done = TEST_LINE_RE.findall(out)
+        hung = done[-1][0] if done and not done[-1][1] else "?"
+        rest = [n for n in shard_names(cmd) if n not in {name for name, _ in done}]
+        step.output += (f"\n(test {hung} printed nothing for {TEST_STALL_S:.0f} s of running: killed as hung; "
+                        f"{len(rest)} of the shard's tests go on in a new process)\n")
+        if not rest:
+            break
+        cmd = cmd[:cmd.index("--exact") + 1] + rest
     step.secs = time.monotonic() - t0
-    step.passed, step.failed = count_results(step.kind, step.output)
-    if step.kind == "cargo" and not step.ok and step.failed == 0:
-        step.failed = 1  # crashed or hung: no result line
     return step
 
 
