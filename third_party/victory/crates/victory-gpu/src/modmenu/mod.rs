@@ -189,6 +189,13 @@ pub unsafe fn init(base: usize, size: usize) {
                     ),
                 }
             }
+            if vmcall::enabled() {
+                // SAFETY: the caller's contract (the title has not started).
+                match unsafe { vmcall::install(base, size) } {
+                    Ok(()) => tracing::info!("mod menu: script call hooked ({}=1)", vmcall::VAR),
+                    Err(e) => tracing::warn!("mod menu: script call not hooked ({e})"),
+                }
+            }
             for line in pins::apply(image) {
                 tracing::info!("mod menu: {line}");
             }
@@ -219,6 +226,14 @@ pub unsafe fn init(base: usize, size: usize) {
 pub fn image_base() -> Option<usize> {
     match TABLE.get() {
         Some(Ok(t)) => Some(t.base),
+        _ => None,
+    }
+}
+
+/// The handler of native `hash` in the mapped image, when the scan found it and it may be called.
+pub fn native_entry(hash: u64) -> Option<usize> {
+    match TABLE.get() {
+        Some(Ok(t)) if may_call(hash) => t.scan.find(hash).map(|rva| t.base + rva as usize),
         _ => None,
     }
 }

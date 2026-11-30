@@ -1,68 +1,54 @@
-//! (El1xr) `VICTORY_TRAINER_VMCALL=1` (default off, needs `VICTORY_TRAINER_RAW=1`): calls a
-//! script function of the game's module `native` through the title's own script call, the way
-//! the game's scripts create peds. The create natives return a `Task<T>`; called directly from
-//! outside a script they need a task type of the calling program and fault without one (part
-//! 26c). The module's wrapper (`native` +0x18247 for peds) passes its own closed task type.
+//! (El1xr) `VICTORY_TRAINER_VMCALL=1` (default off; its steps need `VICTORY_TRAINER_RAW=1`):
+//! runs trainer work on a script thread, right after the game's own outermost script call on
+//! that thread returns, the way the game's scripts create peds. Natives called from the
+//! game-input hook instead can hang the game thread until the watchdog ends the run
+//! (`GET_ENTITY_MODEL`, `_GET_PARTNER_PED`, part 26d), and the create natives that return a
+//! `Task<T>` fault there without a task type of a calling program (part 26c).
 //!
-//! The steps, every address pinned for 1.0.2.1 and checked against the code before the first use
-//! (ideas from modpapi/scripthook-vi docs/TRAINER.md section 5; none of its code):
-//! 1. a script thread: the instance this title thread keeps in its engine block (`+0xf80`, one
-//!    per kind), else the oldest live one ([`super::scriptctx::borrow`]); its story thread is
-//!    instance `+0x388`, idle when its call depth (`+0x60`) is 0 and it is not running;
-//! 2. the module: the instance's program (`+0x380`) imports `native` (name `0x48391b87`);
-//! 3. script heap 2 entered around the call (`+0x644b10` / `+0x644920`): the task's pooled type
-//!    has a region only in heaps 1 and 2, and heap 1 crashed the game in their runs;
-//! 4. the thread marked running (`+0x10` = 1), then script call (`+0x3de1f10`);
-//! 5. the task pinned with a strong handle (`+0x381a110`, released by `+0x205d410`): the native
-//!    registers it in the weak handle table, and the runtime frees it on the next tick;
-//! 6. each tick the task's status (`+0x12`: 3 working, 5 done) and the entity it made (`+0x28`,
-//!    a 16-byte reference, the two slots natives take).
+//! [`install`] puts a jump at the start of the title's script call (`+0x3de1f10`) to a thunk of
+//! ours near the image: it calls the original and then [`after_call`] with the script thread.
+//! There, when a job waits and the call was the outermost (call depth `+0x60` back at 0):
+//! - `%offset`: a script function of the game's module `native` (`0x48391b87`, imported by the
+//!   thread's root program `+0x20`; `+0x18247` creates a ped and passes its own task type) is
+//!   called on that thread under script heap 2 (`+0x644b10` / `+0x644920`: the task's pooled type
+//!   has no region in heap 0), the thread marked running (`+0x10` = 1); the task it returns is
+//!   pinned with a strong handle (`+0x381a110`, released by `+0x205d410`; the native registers it
+//!   only weakly and the runtime would free it on the next tick). A task already done with no
+//!   entity was refused (no owning script on that thread): it is retried on later calls;
+//! - `^hash`: a native, with that script thread as the running one.
+//!
+//! [`poll`] (game-input hook) reads the task: status `+0x12` (5 = done) and the entity at
+//! `+0x28` (16 bytes, the two slots natives take). Every address is pinned for 1.0.2.1 and its
+//! bytes checked before the hook goes in. Ideas from modpapi/scripthook-vi docs/TRAINER.md
+//! section 5; none of its code.
 
+use std::cell::Cell;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
-use super::scriptctx::{self, CONTEXT_AT};
+use super::scriptctx::{self, ALWAYS, CONTEXT_AT, KILLED, THREAD_STATE as INST_STATE, VT_MAY_ACT};
 use super::vehicle::{Read, live_read};
 
 pub const VAR: &str = "VICTORY_TRAINER_VMCALL";
 
 pub const SCRIPT_CALL: usize = 0x3de_1f10;
+/// The script call's prologue: `push r15; push r14; push r12; push rsi` (moved to the
+/// trampoline), then `push rdi; push rbp; push rbx; sub rsp, 0x30`.
+pub const SCRIPT_CALL_HEAD: [u8; 14] = [
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x30,
+];
+pub const MOVED: usize = 7;
 pub const HEAP_ENTER: usize = 0x64_4b10;
 pub const HEAP_LEAVE: usize = 0x64_4920;
 pub const PIN: usize = 0x381_a110;
 pub const UNPIN: usize = 0x205_d410;
-/// The first bytes of each function above, as pinned.
-pub const PROLOGUES: [(usize, [u8; 12]); 5] = [
-    (
-        SCRIPT_CALL,
-        [
-            0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83,
-        ],
-    ),
-    (
-        HEAP_ENTER,
-        [
-            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
-        ],
-    ),
-    (
-        HEAP_LEAVE,
-        [
-            0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec,
-        ],
-    ),
-    (
-        PIN,
-        [
-            0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec,
-        ],
-    ),
-    (
-        UNPIN,
-        [
-            0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec,
-        ],
-    ),
+/// The first bytes of the functions called, as pinned.
+pub const PROLOGUES: [(usize, [u8; 8]); 4] = [
+    (HEAP_ENTER, [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54]),
+    (HEAP_LEAVE, [0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57]),
+    (PIN, [0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57]),
+    (UNPIN, [0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57]),
 ];
 pub const TASK_HEAP: u32 = 2;
 
@@ -75,12 +61,9 @@ pub const PED_WRAPPER_CODE: [u8; 35] = [
     0xb5, 0x8d, 0xe6,
 ];
 
-pub const BLOCK_INSTANCES: usize = 0xf80;
-pub const BLOCK_KINDS: usize = 8;
-pub const INST_PROGRAM: usize = 0x380;
-pub const INST_THREAD: usize = 0x388;
 pub const THREAD_OWNER: usize = 0x08;
 pub const THREAD_STATE: usize = 0x10;
+pub const THREAD_ROOT: usize = 0x20;
 pub const THREAD_DEPTH: usize = 0x60;
 pub const RUNNING: u8 = 1;
 pub const PROGRAM_NAME: usize = 0x10;
@@ -95,6 +78,10 @@ pub const TASK_STATUS: usize = 0x12;
 pub const TASK_RESULT: usize = 0x28;
 pub const DONE: u8 = 5;
 pub const WATCH: Duration = Duration::from_secs(90);
+/// Refused creations tried again on later calls, and calls on unusable threads before a job
+/// gives up.
+pub const TRIES: u32 = 30;
+pub const SKIPS: u32 = 20_000;
 
 fn le(read: Read, at: usize, n: usize) -> Option<u64> {
     let b = read(at, n)?;
@@ -105,8 +92,11 @@ pub fn enabled() -> bool {
     std::env::var(VAR).is_ok_and(|v| v.trim() == "1")
 }
 
-/// Whether every pinned function starts as pinned.
+/// Whether the script call and every function called start as pinned.
 pub fn check(read: Read, base: usize) -> Result<(), String> {
+    if read(base + SCRIPT_CALL, SCRIPT_CALL_HEAD.len()).as_deref() != Some(&SCRIPT_CALL_HEAD[..]) {
+        return Err(format!("+{SCRIPT_CALL:#x} is not as pinned"));
+    }
     for (rva, code) in PROLOGUES {
         if read(base + rva, code.len()).as_deref() != Some(&code[..]) {
             return Err(format!("+{rva:#x} is not as pinned"));
@@ -138,41 +128,181 @@ pub fn import(read: Read, program: usize, name: u32) -> Option<usize> {
     })
 }
 
-/// A script thread to call on: (instance, thread, program), idle, its owner the instance.
-pub fn thread_of(read: Read, instance: usize) -> Option<(usize, usize, usize)> {
-    let thread = le(read, instance + INST_THREAD, 8)? as usize;
-    let program = le(read, instance + INST_PROGRAM, 8)? as usize;
-    (thread != 0
-        && le(read, thread + THREAD_OWNER, 8)? as usize == instance
-        && le(read, thread + THREAD_DEPTH, 4)? == 0
-        && le(read, thread + THREAD_STATE, 1)? as u8 != RUNNING
-        && program_name(read, program).is_some())
-    .then_some((instance, thread, program))
+/// Whether `thread`'s instance may own what a native makes: alive, and its may-act check the
+/// title's default (`+0x4f61e80` asks it).
+pub fn may_own(read: Read, base: usize, thread: usize) -> bool {
+    let Some(inst) = le(read, thread + THREAD_OWNER, 8).map(|i| i as usize) else {
+        return false;
+    };
+    inst != 0
+        && le(read, inst + INST_STATE, 1).is_some_and(|s| s as u8 != KILLED)
+        && le(read, inst, 8)
+            .and_then(|vt| le(read, vt as usize + VT_MAY_ACT, 8))
+            .is_some_and(|f| f as usize == base + ALWAYS)
 }
 
-/// The instances this title thread keeps in its engine block.
-pub fn own_instances(read: Read, block: usize) -> Vec<usize> {
-    (0..BLOCK_KINDS)
-        .filter_map(|k| le(read, block + BLOCK_INSTANCES + 8 * k, 8))
-        .map(|i| i as usize)
-        .filter(|&i| i != 0)
-        .collect()
+/// The trampoline (the moved prologue, then a jump back) and the hook, as placed at `at`.
+pub fn thunks(at: usize, target: usize, after: usize) -> Option<(Vec<u8>, usize)> {
+    let mut t = SCRIPT_CALL_HEAD[..MOVED].to_vec();
+    let back = i32::try_from((target + MOVED) as i64 - (at + MOVED + 5) as i64).ok()?;
+    t.push(0xe9);
+    t.extend(back.to_le_bytes());
+    t.resize(32, 0xcc);
+    let hook = at + t.len();
+    let tramp = i32::try_from(at as i64 - (hook + 0x22) as i64).ok()?;
+    let mut h = vec![
+        0x53, // push rbx
+        0x57, // push rdi
+        0x48, 0x83, 0xec, 0x38, // sub rsp, 0x38
+        0x48, 0x89, 0xcb, // mov rbx, rcx
+        0x48, 0x8b, 0x44, 0x24, 0x70, // mov rax, [rsp+0x70]  (fifth argument)
+        0x48, 0x89, 0x44, 0x24, 0x20, // mov [rsp+0x20], rax
+        0x48, 0x8b, 0x44, 0x24, 0x78, // mov rax, [rsp+0x78]  (sixth)
+        0x48, 0x89, 0x44, 0x24, 0x28, // mov [rsp+0x28], rax
+        0xe8, // call trampoline
+    ];
+    debug_assert_eq!(h.len(), 0x1e);
+    h.extend(tramp.to_le_bytes());
+    h.extend([
+        0x48, 0x89, 0xc7, // mov rdi, rax
+        0x48, 0x89, 0xd9, // mov rcx, rbx
+        0x48, 0xb8, // mov rax, imm64
+    ]);
+    h.extend((after as u64).to_le_bytes());
+    h.extend([
+        0xff, 0xd0, // call rax
+        0x48, 0x89, 0xf8, // mov rax, rdi
+        0x48, 0x83, 0xc4, 0x38, // add rsp, 0x38
+        0x5f, // pop rdi
+        0x5b, // pop rbx
+        0xc3, // ret
+    ]);
+    t.extend(h);
+    Some((t, hook))
 }
 
-/// A finished or running request: its task, pin and the thread it ran on.
+/// The 7 bytes put at the script call: a jump to `hook`, then two `nop`s.
+pub fn jump(from: usize, hook: usize) -> Option<[u8; MOVED]> {
+    let rel = i32::try_from(hook as i64 - (from + 5) as i64).ok()?;
+    let r = rel.to_le_bytes();
+    Some([0xe9, r[0], r[1], r[2], r[3], 0x90, 0x90])
+}
+
+static BASE: AtomicUsize = AtomicUsize::new(0);
+static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
+/// Set while a job or an unpin waits: the hook does nothing else.
+static WANTED: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static INSIDE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Hooks the script call. Logs why not when it cannot.
+///
+/// # Safety
+/// `base..base + size` is the mapped title image and no title thread runs yet.
+#[cfg(windows)]
+pub unsafe fn install(base: usize, size: usize) -> Result<(), String> {
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    check(&live_read, base)?;
+    let region =
+        super::census::near_alloc(base, base + size, 0x1_0000).ok_or("no memory near the image")?;
+    let target = base + SCRIPT_CALL;
+    let (code, hook) =
+        thunks(region, target, after_call as *const () as usize).ok_or("thunk out of reach")?;
+    let jmp = jump(target, hook).ok_or("hook out of reach")?;
+    // SAFETY: the region is ours; the script call's first bytes were checked above, made
+    // writable for the patch and restored, before any title thread runs.
+    unsafe {
+        std::ptr::copy_nonoverlapping(code.as_ptr(), region as *mut u8, code.len());
+        let mut old = 0u32;
+        if VirtualProtect(target as *const _, MOVED, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+            return Err("the script call is not writable".into());
+        }
+        std::ptr::copy_nonoverlapping(jmp.as_ptr(), target as *mut u8, MOVED);
+        VirtualProtect(target as *const _, MOVED, old, &mut old);
+        FlushInstructionCache(GetCurrentProcess(), std::ptr::null(), 0);
+    }
+    BASE.store(base, Relaxed);
+    TRAMPOLINE.store(region, Relaxed);
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub unsafe fn install(_: usize, _: usize) -> Result<(), String> {
+    Err("needs Windows".into())
+}
+
+pub fn installed() -> bool {
+    TRAMPOLINE.load(Relaxed) != 0
+}
+
+/// Work for the hook.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Job {
+    Script {
+        offset: u32,
+        args: Vec<u64>,
+    },
+    Native {
+        hash: u64,
+        entry: usize,
+        args: Vec<u64>,
+    },
+}
+
+struct Pending {
+    job: Job,
+    tries: u32,
+    skips: u32,
+}
+
+/// A pinned task the game-input hook watches.
 struct Watch {
     task: usize,
-    thread: usize,
     holder: Box<[u32; 4]>,
-    pinned: bool,
     since: Instant,
     last: Option<(u8, [u64; 2])>,
+    release: bool,
 }
 
-static WATCH_NOW: Mutex<Option<Watch>> = Mutex::new(None);
+static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
+static WATCHED: Mutex<Option<Watch>> = Mutex::new(None);
+static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static RETURNED: Mutex<Option<[u64; 2]>> = Mutex::new(None);
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn say(line: String) {
+    lock(&LINES).push(line);
+}
+
+/// Queues `job` for the next outermost script call; refused while one waits or a task is
+/// watched.
+pub fn queue(job: Job) -> Result<(), String> {
+    if !installed() {
+        return Err(format!("the script call is not hooked (needs {VAR}=1)"));
+    }
+    let mut p = lock(&PENDING);
+    if p.is_some() || lock(&WATCHED).is_some() {
+        return Err("a job or a task is still in hand".into());
+    }
+    *p = Some(Pending {
+        job,
+        tries: 0,
+        skips: 0,
+    });
+    WANTED.store(true, Relaxed);
+    Ok(())
+}
+
+/// What the hook did since the last look, and the two slots a native call returned.
+pub fn take() -> (Vec<String>, Option<[u64; 2]>) {
+    (std::mem::take(&mut *lock(&LINES)), lock(&RETURNED).take())
 }
 
 #[repr(C)]
@@ -210,7 +340,7 @@ unsafe extern "C" {
     fn victory_mm_call6();
 }
 
-/// Calls the title function at `f` with up to six arguments under the fault guard.
+/// Calls the function at `f` with up to six arguments under the fault guard.
 ///
 /// # Safety
 /// `f` is a function of the mapped title taking these arguments, on a title thread.
@@ -224,153 +354,229 @@ unsafe fn call(f: usize, args: &[u64]) -> Result<u64, String> {
     let shim = victory_mm_call6 as *const () as usize;
     // SAFETY: the caller's contract; the shim reads the packet and calls `f`.
     unsafe { super::guard::call(shim, (&raw mut p).cast()) }
-        .map_err(|e| e.describe(super::image_base().unwrap_or(0)))?;
+        .map_err(|e| e.describe(BASE.load(Relaxed)))?;
     Ok(p.ret)
 }
 
 /// Runs `f` with `thread` as this title thread's running script thread.
 ///
 /// # Safety
-/// On a title thread; `block` is its engine block.
-unsafe fn as_script<R>(block: usize, thread: usize, f: impl FnOnce() -> R) -> R {
+/// On a title thread.
+unsafe fn as_script<R>(base: usize, thread: usize, f: impl FnOnce() -> R) -> Result<R, String> {
+    // SAFETY: the caller's contract.
+    let block = unsafe { scriptctx::thread_block(base) }?;
     let at = (block + CONTEXT_AT) as *mut usize;
-    // SAFETY: the caller's contract: the block is this thread's own.
+    // SAFETY: the block is this thread's own; the value is put back before returning.
     let old = unsafe { at.read() };
-    // SAFETY: as above; put back before returning.
     unsafe { at.write(thread) };
     let r = f();
-    // SAFETY: as above.
     unsafe { at.write(old) };
-    r
+    Ok(r)
 }
 
-/// Calls `native` + `offset` with `args` on an idle script thread under heap 2 and pins the task
-/// it returns; a line for the log. The task is watched by [`tick`].
-///
-/// # Safety
-/// From the game-thread hook (a title thread), `base` the mapped title image.
-pub unsafe fn spawn(base: usize, offset: u32, args: &[u64]) -> String {
+/// Called by the hook after every script call, with its script thread.
+extern "C" fn after_call(thread: usize) {
+    if !WANTED.load(Relaxed) || INSIDE.get() {
+        return;
+    }
     let read: Read = &live_read;
-    if let Err(e) = check(read, base) {
-        return format!("vm call: not called: {e}");
+    if le(read, thread + THREAD_DEPTH, 4) != Some(0) {
+        return;
     }
-    if lock(&WATCH_NOW).is_some() {
-        return "vm call: not called: a task is still watched".into();
-    }
-    // SAFETY: the caller's contract.
-    let block = match unsafe { scriptctx::thread_block(base) } {
-        Ok(b) => b,
-        Err(e) => return format!("vm call: not called: {e}"),
-    };
-    if le(read, block + CONTEXT_AT, 8) != Some(0) {
-        return "vm call: not called: this thread is inside a script".into();
-    }
-    let own = own_instances(read, block);
-    let picked = own
-        .iter()
-        .find_map(|&i| thread_of(read, i).map(|t| (t, "this thread's")));
-    let picked = picked.or_else(|| {
-        scriptctx::borrow(read, base)
-            .and_then(|(_, i)| thread_of(read, i).map(|t| (t, "a borrowed")))
-    });
-    let Some(((instance, thread, program), whose)) = picked else {
-        return format!(
-            "vm call: not called: no idle script thread (this thread's instances {own:x?})"
-        );
-    };
-    let Some(module) = import(read, program, NATIVE_MODULE) else {
-        return format!(
-            "vm call: not called: program {:#x} ({:#010x?}) does not import native",
-            program,
-            program_name(read, program)
-        );
-    };
-    let code = le(read, module + PROGRAM_CODE, 8).unwrap_or(0) as usize;
-    if offset == PED_WRAPPER
-        && read(code + offset as usize, PED_WRAPPER_CODE.len()).as_deref()
-            != Some(&PED_WRAPPER_CODE[..])
+    INSIDE.set(true);
+    let base = BASE.load(Relaxed);
+    if let Ok(mut w) = WATCHED.try_lock()
+        && w.as_ref().is_some_and(|w| w.release)
+        && let Some(mut done) = w.take()
     {
-        return format!(
-            "vm call: not called: the ped wrapper is not as pinned ({:02x?})",
-            read(code + offset as usize, PED_WRAPPER_CODE.len())
-        );
+        let hp = done.holder.as_mut_ptr() as u64;
+        // SAFETY: the hook runs on a title thread; the holder was filled by the pin.
+        let r = unsafe { as_script(base, thread, || call(base + UNPIN, &[hp])) };
+        say(format!(
+            "vm task {:#x} unpinned: {:?}",
+            done.task,
+            r.and_then(|r| r).map(|_| ())
+        ));
     }
-    let who = format!(
-        "{whose} instance {instance:#x} thread {thread:#x} program {:#010x} module {module:#x}",
-        program_name(read, program).unwrap_or(0)
+    if let Ok(mut p) = PENDING.try_lock()
+        && let Some(job) = p.as_mut()
+    {
+        // SAFETY: the hook runs on a title thread, after the thread's outermost script call.
+        match unsafe { run(base, thread, job) } {
+            Step::Wait => {
+                job.skips += 1;
+                if job.skips > SKIPS {
+                    say(format!(
+                        "vm job dropped: no usable script thread in {SKIPS} calls"
+                    ));
+                    *p = None;
+                }
+            }
+            Step::Again => {}
+            Step::Done => *p = None,
+        }
+    }
+    let busy = lock(&WATCHED).as_ref().is_some_and(|w| w.release);
+    WANTED.store(
+        busy || PENDING.try_lock().map_or(true, |p| p.is_some()),
+        Relaxed,
     );
-    let mut saved = [0u32; 16];
-    let fref: [u64; 2] = [u64::from(offset), module as u64];
-    let mut ret = [0u64; 2];
-    let state = (thread + THREAD_STATE) as *mut u8;
-    // SAFETY: the caller's contract; the pinned functions were checked above, the thread is
-    // idle and owned by an instance, and the heap is left on every path once entered.
-    let r = unsafe {
-        call(
-            base + HEAP_ENTER,
-            &[saved.as_mut_ptr() as u64, u64::from(TASK_HEAP)],
-        )
-        .and_then(|_| {
-            let old = state.read();
-            state.write(RUNNING);
-            let r = call(
-                base + SCRIPT_CALL,
-                &[
-                    thread as u64,
-                    fref.as_ptr() as u64,
-                    args.len() as u64,
-                    args.as_ptr() as u64,
-                    ret.as_mut_ptr() as u64,
-                    1,
-                ],
-            );
-            state.write(old);
-            let left = call(base + HEAP_LEAVE, &[saved.as_mut_ptr() as u64]);
-            r.and(left.map(|_| ()))
-        })
-    };
-    if let Err(e) = r {
-        return format!("vm call {offset:#x} on {who}: faulted ({e})");
-    }
-    let task = ret[0] as usize;
-    if task == 0 {
-        return format!("vm call {offset:#x} on {who}: no task came back");
-    }
-    let mut w = Watch {
-        task,
-        thread,
-        holder: Box::new([0; 4]),
-        pinned: false,
-        since: Instant::now(),
-        last: None,
-    };
-    let hp = w.holder.as_mut_ptr() as u64;
-    // SAFETY: as above; the holder lives in the watch until it is unpinned.
-    let pin = unsafe { as_script(block, thread, || call(base + PIN, &[hp, task as u64])) };
-    w.pinned = pin.is_ok() && w.holder[0] & 0xf == 2;
-    let line = format!(
-        "vm call {offset:#x} on {who}: task {task:#x} status {:?}, pin {} (holder {:08x?})",
-        le(read, task + TASK_STATUS, 1),
-        match &pin {
-            Ok(_) if w.pinned => "ok".to_string(),
-            Ok(_) => "refused".to_string(),
-            Err(e) => format!("faulted ({e})"),
-        },
-        *w.holder
-    );
-    *lock(&WATCH_NOW) = Some(w);
-    line
+    INSIDE.set(false);
 }
 
-/// The watched task's progress: a line when it changed, and the entity once it is made. Ends the
-/// watch (and unpins) when the task is done or after [`WATCH`].
-///
+enum Step {
+    /// This thread cannot take the job.
+    Wait,
+    /// Refused: try again on a later call.
+    Again,
+    Done,
+}
+
 /// # Safety
-/// From the game-thread hook, `base` the mapped title image.
-pub unsafe fn tick(base: usize) -> (Option<String>, Option<[u64; 2]>) {
+/// On a title thread, after `thread`'s outermost script call returned.
+unsafe fn run(base: usize, thread: usize, p: &mut Pending) -> Step {
     let read: Read = &live_read;
-    let mut g = lock(&WATCH_NOW);
-    let Some(w) = g.as_mut() else {
+    match &p.job {
+        Job::Native { hash, entry, args } => {
+            // SAFETY: the caller's contract; the entry is a handler the scan found.
+            let r = unsafe { as_script(base, thread, || super::natives::invoke(*entry, args)) };
+            let line = match r {
+                Ok(Ok(r)) => {
+                    if r[0] | r[1] != 0 {
+                        *lock(&RETURNED) = Some([r[0], r[1]]);
+                    }
+                    format!(
+                        "call {hash:#018x} args {args:x?} on script thread {thread:#x}: returned {:#x} {:#x} {:#x} {:#x}",
+                        r[0], r[1], r[2], r[3]
+                    )
+                }
+                Ok(Err(f)) => {
+                    super::add_faulted(*hash);
+                    format!(
+                        "call {hash:#018x} on script thread {thread:#x}: faulted ({}); not called again",
+                        f.describe(base)
+                    )
+                }
+                Err(e) => format!("call {hash:#018x}: not called ({e})"),
+            };
+            say(line);
+            Step::Done
+        }
+        Job::Script { offset, args } => {
+            if !may_own(read, base, thread) {
+                return Step::Wait;
+            }
+            let Some(root) = le(read, thread + THREAD_ROOT, 8).map(|r| r as usize) else {
+                return Step::Wait;
+            };
+            let Some(module) = import(read, root, NATIVE_MODULE) else {
+                return Step::Wait;
+            };
+            let code = le(read, module + PROGRAM_CODE, 8).unwrap_or(0) as usize;
+            if *offset == PED_WRAPPER
+                && read(code + *offset as usize, PED_WRAPPER_CODE.len()).as_deref()
+                    != Some(&PED_WRAPPER_CODE[..])
+            {
+                say(format!(
+                    "vm call: not called: the ped wrapper is not as pinned"
+                ));
+                return Step::Done;
+            }
+            let who = format!(
+                "thread {thread:#x} (program {:#010x}) module {module:#x}",
+                program_name(read, root).unwrap_or(0)
+            );
+            let mut saved = [0u32; 16];
+            let fref: [u64; 2] = [u64::from(*offset), module as u64];
+            let mut ret = [0u64; 2];
+            let tramp = TRAMPOLINE.load(Relaxed);
+            let state = (thread + THREAD_STATE) as *mut u8;
+            // SAFETY: the caller's contract; the functions were checked when the hook went in,
+            // the call depth is 0, and the heap is left on every path once entered.
+            let r = unsafe {
+                call(
+                    base + HEAP_ENTER,
+                    &[saved.as_mut_ptr() as u64, u64::from(TASK_HEAP)],
+                )
+                .and_then(|_| {
+                    let old = state.read();
+                    state.write(RUNNING);
+                    let r = call(
+                        tramp,
+                        &[
+                            thread as u64,
+                            fref.as_ptr() as u64,
+                            args.len() as u64,
+                            args.as_ptr() as u64,
+                            ret.as_mut_ptr() as u64,
+                            1,
+                        ],
+                    );
+                    state.write(old);
+                    let left = call(base + HEAP_LEAVE, &[saved.as_mut_ptr() as u64]);
+                    r.and(left.map(|_| ()))
+                })
+            };
+            if let Err(e) = r {
+                say(format!("vm call {offset:#x} on {who}: faulted ({e})"));
+                return Step::Done;
+            }
+            let task = ret[0] as usize;
+            if task == 0 {
+                say(format!("vm call {offset:#x} on {who}: no task came back"));
+                return Step::Done;
+            }
+            let status = le(read, task + TASK_STATUS, 1).map(|s| s as u8);
+            let made = le(read, task + TASK_RESULT, 8).unwrap_or(0);
+            if status == Some(DONE) && made == 0 {
+                p.tries += 1;
+                if p.tries == 1 || p.tries % 10 == 0 {
+                    say(format!(
+                        "vm call {offset:#x} on {who}: refused at once (try {})",
+                        p.tries
+                    ));
+                }
+                return if p.tries >= TRIES {
+                    Step::Done
+                } else {
+                    Step::Again
+                };
+            }
+            let mut holder = Box::new([0u32; 4]);
+            let hp = holder.as_mut_ptr() as u64;
+            // SAFETY: as above; the holder lives in the watch until it is unpinned.
+            let pin = unsafe { as_script(base, thread, || call(base + PIN, &[hp, task as u64])) };
+            let pinned = matches!(pin, Ok(Ok(_))) && holder[0] & 0xf == 2;
+            say(format!(
+                "vm call {offset:#x} on {who}: task {task:#x} status {status:?}, pin {} (holder {:08x?})",
+                match &pin {
+                    Ok(Ok(_)) if pinned => "ok".to_string(),
+                    Ok(Ok(_)) => "refused".to_string(),
+                    Ok(Err(e)) | Err(e) => format!("faulted ({e})"),
+                },
+                *holder
+            ));
+            *lock(&WATCHED) = Some(Watch {
+                task,
+                holder,
+                since: Instant::now(),
+                last: None,
+                release: false,
+            });
+            if !pinned {
+                lock(&WATCHED).as_mut().expect("just set").holder[0] = 0;
+            }
+            Step::Done
+        }
+    }
+}
+
+/// The watched task's progress (game-input hook): a line when it changed, and the entity once
+/// it is made. When the task is done, unreadable or older than [`WATCH`], the hook unpins it.
+pub fn poll() -> (Option<String>, Option<[u64; 2]>) {
+    let read: Read = &live_read;
+    let mut g = lock(&WATCHED);
+    let Some(w) = g.as_mut().filter(|w| !w.release) else {
         return (None, None);
     };
     let status = le(read, w.task + TASK_STATUS, 1).map(|s| s as u8);
@@ -392,17 +598,12 @@ pub unsafe fn tick(base: usize) -> (Option<String>, Option<[u64; 2]>) {
     }
     let entity = (made[0] != 0 && status == Some(DONE)).then_some(made);
     if status == Some(DONE) || status.is_none() || w.since.elapsed() > WATCH {
-        if w.pinned {
-            let hp = w.holder.as_mut_ptr() as u64;
-            // SAFETY: the caller's contract; the holder was filled by the pin.
-            let r = unsafe {
-                scriptctx::thread_block(base)
-                    .and_then(|block| as_script(block, w.thread, || call(base + UNPIN, &[hp])))
-            };
-            let l = format!("vm task {:#x} unpinned: {:?}", w.task, r.map(|_| ()));
-            line = Some(line.map_or(l.clone(), |x| format!("{x}; {l}")));
+        if w.holder[0] == 0 {
+            *g = None;
+        } else {
+            w.release = true;
+            WANTED.store(true, Relaxed);
         }
-        *g = None;
     }
     (line, entity)
 }
@@ -450,15 +651,16 @@ mod tests {
         );
         program(&mut m, 0x20_000, NATIVE_MODULE, &[]);
         program(&mut m, 0x30_000, 0x2222, &[]);
-        let r = mem(&m);
-        assert_eq!(import(&r, 0x10_000, NATIVE_MODULE), Some(0x20_000));
-        assert_eq!(
-            import(&r, 0x20_000, NATIVE_MODULE),
-            Some(0x20_000),
-            "itself"
-        );
-        assert_eq!(import(&r, 0x30_000, NATIVE_MODULE), None);
-        drop(r);
+        {
+            let r = mem(&m);
+            assert_eq!(import(&r, 0x10_000, NATIVE_MODULE), Some(0x20_000));
+            assert_eq!(
+                import(&r, 0x20_000, NATIVE_MODULE),
+                Some(0x20_000),
+                "itself"
+            );
+            assert_eq!(import(&r, 0x30_000, NATIVE_MODULE), None);
+        }
         put(&mut m, 0x20_000 + PROGRAM_VERSION, 110, 2);
         assert_eq!(
             import(&mem(&m), 0x10_000, NATIVE_MODULE),
@@ -468,38 +670,54 @@ mod tests {
     }
 
     #[test]
-    fn only_an_idle_thread_its_instance_owns_is_used() {
+    fn only_a_live_instance_with_the_default_check_may_own() {
         let mut m = HashMap::new();
-        let (inst, thread, prog) = (0x40_000, 0x50_000, 0x10_000);
-        program(&mut m, prog, 0x1111, &[]);
-        put(&mut m, inst + INST_THREAD, thread as u64, 8);
-        put(&mut m, inst + INST_PROGRAM, prog as u64, 8);
+        let (base, thread, inst, vt) = (0x1_0000_0000, 0x50_000, 0x40_000, 0x60_000);
         put(&mut m, thread + THREAD_OWNER, inst as u64, 8);
-        put(&mut m, thread + THREAD_DEPTH, 0, 4);
-        put(&mut m, thread + THREAD_STATE, 2, 1);
-        assert_eq!(thread_of(&mem(&m), inst), Some((inst, thread, prog)));
-        put(&mut m, thread + THREAD_STATE, u64::from(RUNNING), 1);
-        assert_eq!(thread_of(&mem(&m), inst), None, "running");
-        put(&mut m, thread + THREAD_STATE, 2, 1);
-        put(&mut m, thread + THREAD_DEPTH, 1, 4);
-        assert_eq!(thread_of(&mem(&m), inst), None, "inside a call");
-        put(&mut m, thread + THREAD_DEPTH, 0, 4);
-        put(&mut m, thread + THREAD_OWNER, 0x1234, 8);
-        assert_eq!(thread_of(&mem(&m), inst), None, "another owner");
+        put(&mut m, inst, vt as u64, 8);
+        put(&mut m, inst + INST_STATE, 2, 1);
+        put(&mut m, vt + VT_MAY_ACT, (base + ALWAYS) as u64, 8);
+        assert!(may_own(&mem(&m), base, thread));
+        put(&mut m, inst + INST_STATE, u64::from(KILLED), 1);
+        assert!(!may_own(&mem(&m), base, thread), "killed");
+        put(&mut m, inst + INST_STATE, 2, 1);
+        put(&mut m, vt + VT_MAY_ACT, 0x1234, 8);
+        assert!(!may_own(&mem(&m), base, thread), "its own check");
     }
 
     #[test]
-    fn own_instances_skip_empty_kinds() {
-        let mut m = HashMap::new();
-        for k in 0..BLOCK_KINDS {
-            put(
-                &mut m,
-                0x1000 + BLOCK_INSTANCES + 8 * k,
-                if k == 2 { 0x40_000 } else { 0 },
-                8,
-            );
-        }
-        assert_eq!(own_instances(&mem(&m), 0x1000), vec![0x40_000]);
+    fn the_hook_and_trampoline_are_laid_out_as_the_jumps_expect() {
+        let (at, target, after) = (
+            0x1_4000_0000usize,
+            0x1_3000_0000usize,
+            0x7ff6_0000_1000usize,
+        );
+        let (code, hook) = thunks(at, target, after).unwrap();
+        assert_eq!(&code[..MOVED], &SCRIPT_CALL_HEAD[..MOVED]);
+        assert_eq!(code[MOVED], 0xe9);
+        let back = i32::from_le_bytes(code[MOVED + 1..MOVED + 5].try_into().unwrap());
+        assert_eq!(
+            (at + MOVED + 5) as i64 + i64::from(back),
+            (target + MOVED) as i64
+        );
+        assert_eq!(hook, at + 32);
+        let h = &code[32..];
+        assert_eq!(h[0x1d], 0xe8);
+        let rel = i32::from_le_bytes(h[0x1e..0x22].try_into().unwrap());
+        assert_eq!(
+            (hook + 0x22) as i64 + i64::from(rel),
+            at as i64,
+            "calls the trampoline"
+        );
+        assert_eq!(
+            u64::from_le_bytes(h[0x2a..0x32].try_into().unwrap()),
+            after as u64
+        );
+        assert_eq!(*h.last().unwrap(), 0xc3);
+        let j = jump(target, hook).unwrap();
+        let rel = i32::from_le_bytes(j[1..5].try_into().unwrap());
+        assert_eq!((target + 5) as i64 + i64::from(rel), hook as i64);
+        assert!(thunks(at, at + (1 << 33), after).is_none(), "out of reach");
     }
 
     extern "C" fn add6(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
@@ -511,5 +729,47 @@ mod tests {
         // SAFETY: a plain function taking six integers.
         let r = unsafe { call(add6 as *const () as usize, &[1, 2, 3, 4, 5, 6]) };
         assert_eq!(r, Ok(1 + 4 + 9 + 16 + 25 + 36));
+    }
+
+    #[test]
+    fn the_hook_runs_the_original_and_then_ours() {
+        // A stand-in for the script call: the same prologue shape, six arguments, a result.
+        static SEEN: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn after(thread: usize) {
+            SEEN.store(thread, Relaxed);
+        }
+        let region = super::super::census::near_alloc(
+            add6 as *const () as usize,
+            add6 as *const () as usize,
+            0x1_0000,
+        )
+        .unwrap();
+        let fake = region + 0x800;
+        let body: Vec<u8> = [
+            &SCRIPT_CALL_HEAD[..],
+            &[
+                0x48, 0x8b, 0x84, 0x24, 0x90, 0x00, 0x00, 0x00, // mov rax, [rsp+0x90] (fifth)
+                0x48, 0x03, 0x84, 0x24, 0x98, 0x00, 0x00, 0x00, // add rax, [rsp+0x98] (sixth)
+                0x48, 0x01, 0xc8, // add rax, rcx
+                0x4c, 0x01, 0xc8, // add rax, r9
+                0x48, 0x83, 0xc4, 0x30, // add rsp, 0x30
+                0x5b, 0x5d, 0x5f, 0x5e, 0x41, 0x5c, 0x41, 0x5e, 0x41, 0x5f, // pops
+                0xc3,
+            ],
+        ]
+        .concat();
+        let (code, hook) = thunks(region, fake, after as *const () as usize).unwrap();
+        // SAFETY: our own executable region.
+        unsafe {
+            std::ptr::copy_nonoverlapping(code.as_ptr(), region as *mut u8, code.len());
+            std::ptr::copy_nonoverlapping(body.as_ptr(), fake as *mut u8, body.len());
+            let j = jump(fake, hook).unwrap();
+            std::ptr::copy_nonoverlapping(j.as_ptr(), fake as *mut u8, MOVED);
+        }
+        let f: extern "C" fn(u64, u64, u64, u64, u64, u64) -> u64 =
+            // SAFETY: the patched stand-in takes six integers.
+            unsafe { std::mem::transmute(fake) };
+        assert_eq!(f(1000, 0, 0, 4, 50, 600), 1654);
+        assert_eq!(SEEN.load(Relaxed), 1000);
     }
 }

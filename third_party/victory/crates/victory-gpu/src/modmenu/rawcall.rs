@@ -42,6 +42,8 @@ pub struct Spec {
     /// `%`: `hash` is a function offset in the game's script module `native`, run through the
     /// title's script call ([`super::vmcall`], `VICTORY_TRAINER_VMCALL=1`).
     pub script: bool,
+    /// `^`: `hash` is a native run on a script thread after its script call ([`super::vmcall`]).
+    pub hook: bool,
     pub args: Vec<Arg>,
 }
 
@@ -53,6 +55,10 @@ pub fn parse(v: &str) -> Result<Spec, String> {
         None => (false, h),
     };
     let (script, h) = match h.strip_prefix('%') {
+        Some(h) => (true, h),
+        None => (false, h),
+    };
+    let (hook, h) = match h.strip_prefix('^') {
         Some(h) => (true, h),
         None => (false, h),
     };
@@ -90,6 +96,7 @@ pub fn parse(v: &str) -> Result<Spec, String> {
         hash,
         lend,
         script,
+        hook,
         args,
     })
 }
@@ -430,16 +437,24 @@ pub fn tick(call: &mut Native) {
         tracing::info!("mod menu: {line}");
         *lock(&LINE) = Some(line);
     }
-    if let Some(base) = super::image_base() {
-        // SAFETY: the game-thread hook, on the mapped title image.
-        let (line, made) = unsafe { super::vmcall::tick(base) };
-        if let Some(e) = made {
-            *lock(&LAST) = e;
-        }
-        if let Some(line) = line {
-            let at = made.and_then(|e| coords(call, e));
-            tracing::info!("mod menu: {line}{}", at.map_or_else(String::new, |p| format!(", entity at {}", show(p))));
-        }
+    let (lines, returned) = super::vmcall::take();
+    if let Some(r) = returned {
+        *lock(&LAST) = r;
+    }
+    for l in lines {
+        tracing::info!("mod menu: {l}");
+        *lock(&LINE) = Some(l);
+    }
+    let (line, made) = super::vmcall::poll();
+    if let Some(e) = made {
+        *lock(&LAST) = e;
+    }
+    if let Some(line) = line {
+        let at = made.and_then(|e| coords(call, e));
+        tracing::info!(
+            "mod menu: {line}{}",
+            at.map_or_else(String::new, |p| format!(", entity at {}", show(p)))
+        );
     }
     let Some(spec) = lock(&WANT).take() else {
         return;
@@ -453,14 +468,25 @@ pub fn tick(call: &mut Native) {
             "call {:#018x}: an argument has no value now (no player?)",
             spec.hash
         ),
-        Some(args) if spec.script => match super::image_base() {
-            Some(base) if super::vmcall::enabled() && spec.hash <= u64::from(u32::MAX) => {
-                // SAFETY: the game-thread hook, on the mapped title image.
-                let l = unsafe { super::vmcall::spawn(base, spec.hash as u32, &args) };
-                format!("{l}; args {args:x?} at {}", ahead.map_or_else(|| "?".into(), show))
+        Some(args) if spec.script || spec.hook => {
+            let job = if spec.script {
+                u32::try_from(spec.hash).ok().map(|offset| super::vmcall::Job::Script { offset, args: args.clone() })
+            } else {
+                super::native_entry(spec.hash).map(|entry| super::vmcall::Job::Native {
+                    hash: spec.hash,
+                    entry,
+                    args: args.clone(),
+                })
+            };
+            match job.ok_or("not in this build".to_string()).and_then(super::vmcall::queue) {
+                Ok(()) => format!(
+                    "call {:#x} args {args:x?} at {}: queued for the next script call",
+                    spec.hash,
+                    ahead.map_or_else(|| "?".into(), show)
+                ),
+                Err(e) => format!("call {:#x}: not queued ({e})", spec.hash),
             }
-            _ => format!("vm call {:#x}: off (needs {}=1)", spec.hash, super::vmcall::VAR),
-        },
+        }
         Some(args) => {
             if spec.lend {
                 LENDING.store(spec.hash, Relaxed);
@@ -593,7 +619,8 @@ mod tests {
         );
         assert_eq!(parse("1:veh3,pedkey0").unwrap().args, vec![Arg::Veh(3), Arg::PedKey(0)]);
         let s = parse("%18247:0x6b13b6b43f959856,ahead,0f").unwrap();
-        assert!(s.script && !s.lend);
+        assert!(s.script && !s.lend && !s.hook);
+        assert!(parse("^338da2fb7665fb50:player").unwrap().hook);
         assert_eq!(s.hash, 0x1_8247);
         assert!(parse("zz:1").is_err());
         assert!(parse("12:what").is_err());
