@@ -56,6 +56,24 @@ pub fn next_present(timeout: Duration) -> Option<u64> {
     found
 }
 
+static TABLE_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// What [`table_handed_out`] calls (the doors' `door_tables`), set once at start.
+pub fn set_table_hook(hook: fn(usize)) {
+    TABLE_HOOK.store(hook as usize, Ordering::Release);
+}
+
+/// An object whose function table starts at `table` is handed to the title.
+#[inline]
+pub fn table_handed_out(table: *const *const ()) {
+    let hook = TABLE_HOOK.load(Ordering::Acquire);
+    if hook != 0 {
+        // SAFETY: stored from a `fn(usize)` by `set_table_hook`.
+        let hook: fn(usize) = unsafe { std::mem::transmute(hook) };
+        hook(table as usize);
+    }
+}
+
 /// Threads parked at once, at most.
 const SLOTS: usize = 256;
 static TIDS: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];

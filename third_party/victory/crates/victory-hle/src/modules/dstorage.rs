@@ -81,6 +81,7 @@ struct Instance<T> {
 
 impl<T> Instance<T> {
     fn create(base: Object, state: T) -> *mut c_void {
+        victory_core::quickresume::table_handed_out(base.vtable());
         Box::into_raw(Box::new(Instance {
             base,
             refs: AtomicU32::new(1),

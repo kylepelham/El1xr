@@ -103,6 +103,8 @@ pub(crate) fn answer(kind: usize, iid: *const Iid, found: Option<This>, out: *mu
     }
     let hr = match found {
         Some(object) => {
+            // SAFETY: one of our objects.
+            victory_core::quickresume::table_handed_out(unsafe { &*object }.table());
             add_ref(object);
             // SAFETY: checked non-null; the title passes room for a pointer.
             unsafe { out.write(object) };
