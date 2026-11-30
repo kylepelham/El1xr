@@ -58,6 +58,7 @@ pub(crate) mod buffer_ranges;
 /// (faultcut, #435) `VICTORY_SYNC_SHADOW=1`: heap-sync compares records against their last bytes.
 pub(crate) mod copied_shadow;
 pub(crate) mod view_cache;
+pub(crate) mod view_cache_fast;
 /// (watchcut, #448) `VICTORY_HEAP_SYNC_4K=1` tests: the prints' compare.
 #[cfg(test)]
 pub(crate) mod sync_4k_prints;

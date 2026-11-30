@@ -2041,6 +2041,24 @@ fn hosted_gen(this: This) -> Option<(Made, u64)> {
     Some((made, if same { generation } else { 0 }))
 }
 
+/// (tablereuse, `VICTORY_VIEW_CACHE_FAST`) Title texture `this`'s host copy lent to `f` (made now
+/// if not there, as [`host_copy`]) from this thread's generation-checked cache
+/// ([`host_side_fast`]), whatever `VICTORY_HOST_SIDE_FAST` says.
+#[cfg(windows)]
+pub(crate) fn with_host_copy_cached<R>(
+    this: This,
+    f: impl FnOnce(&std::sync::Arc<HostTexture>) -> R,
+) -> Option<R> {
+    if this.is_null() {
+        return None;
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER {
+        return None;
+    }
+    host_side_fast::with(this as usize, &r.host, |copy, _| f(copy), || hosted_gen(this))
+}
+
 /// Title texture `this`'s host copy and twin lent to `f` (made now if not there), as
 /// [`host_side`] gives them; without the texture's lock when `VICTORY_HOST_SIDE_FAST=1` and
 /// they are unchanged since this thread last read them ([`host_side_fast`]).
