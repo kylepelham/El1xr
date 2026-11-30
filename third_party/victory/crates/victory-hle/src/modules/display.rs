@@ -127,14 +127,36 @@ fn last_error() -> HRESULT {
     (0x8007_0000 | (code & 0xffff)) as i32
 }
 
-// shortcut: screenshots fail as if capture were unavailable. Taking one needs
-// a hook in the GPU side: the last presented frame read back as BGRA8 (size,
-// row pitch, bytes) on request, e.g. `victory_gpu::last_frame() ->
-// Option<Frame>`, copied from the back buffer after `PresentX`.
-extern "system" fn take_screenshot(_: This, _user: *const c_void, _result: *mut c_void) -> HRESULT {
+/// `XAppCaptureTakeScreenshot`. Fails as if capture were unavailable, unless
+/// `VICTORY_PHOTO_SAVE=1` (photomode #502): then the next presented frame goes
+/// to Pictures\GTA VI ([`super::photo`]) and the call succeeds, with a local
+/// id in the result.
+// shortcut: no screenshot stream (`XAppCaptureOpenScreenshotStream`) serves
+// the id, and `availableScreenshotFormats` is left as the title set it: its
+// offset follows the id's array, whose length is not in the public docs.
+extern "system" fn take_screenshot(_: This, _user: *const c_void, result: *mut c_void) -> HRESULT {
+    #[cfg(windows)]
+    if super::photo::enabled() {
+        let Some(path) = super::photo::screenshot_path() else {
+            tracing::warn!("photo save: screenshot not taken: no Pictures folder");
+            return NOT_SUPPORTED;
+        };
+        tracing::info!(path = %path.display(), "photo save: console screenshot asked");
+        victory_gpu::request_photo(path);
+        if !result.is_null() {
+            // SAFETY: the result starts with the id's char array, far longer
+            // than this id and its NUL.
+            unsafe { result.cast::<u8>().copy_from_nonoverlapping(SCREENSHOT_ID.as_ptr(), SCREENSHOT_ID.len()) };
+        }
+        return super::xgameruntime::S_OK;
+    }
+    let _ = result;
     tracing::info!("screenshot not taken");
     NOT_SUPPORTED
 }
+
+/// The local id of every screenshot taken with `VICTORY_PHOTO_SAVE=1`.
+const SCREENSHOT_ID: &[u8] = b"el1xr-photo\0";
 
 static HDR_VTABLE: Methods<5> = Methods([
     missing::<0> as *const (),
