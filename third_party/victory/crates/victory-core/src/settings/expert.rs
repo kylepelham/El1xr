@@ -388,6 +388,7 @@ pub(super) const EXPERT: &[(&str, Apply)] = &[
     ("VICTORY_SHADER_LOOP_LIMIT", Apply::Retranslate),
     ("VICTORY_SHADER_OPT", Apply::Retranslate),
     ("VICTORY_SHADER_SAVE", Apply::Restart),
+    ("VICTORY_SHARPEN_HDR", Apply::Restart),
     ("VICTORY_SHORT_REMAP_LOCK", Apply::Live),
     ("VICTORY_SIGNAL_NOW", Apply::Restart),
     ("VICTORY_SKIN_LAYERS", Apply::Restart),

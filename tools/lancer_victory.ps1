@@ -129,6 +129,13 @@
   the display refresh where the card and driver have it. Live: the menu's Frame generation multiplier changes it in game.
   Set before -Override, so -Override @{ VICTORY_FRAME_GEN_MULT = '2' } still wins.
 
+.PARAMETER Fps60
+  Optional. The card-time preset for 60 fps (job upscale60): the title's 3D scene drawn at half the output's width and
+  height and NVIDIA DLSS restoring the picture (VICTORY_UPSCALE=dlss, VICTORY_UPSCALE_QUALITY=performance: 1920x1080
+  at 4K output instead of the title's 2560x1440), DLSS model K (VICTORY_DLSS_PRESET=k) and NIS sharpening after DLSS
+  (VICTORY_SHARPEN=0.3). Card time only: the CPU side still limits the frame rate. Set after the settings file and
+  before -Override, so -Override @{ VICTORY_UPSCALE_QUALITY = 'ultra_performance' } goes lower and still wins.
+
 .PARAMETER StreamlineDir
   Optional. Folder with the Streamline DLLs (sl.interposer.dll); default: a vendor\streamline\bin\x64 folder next to
   this copy of El1xr or one of its parent folders.
@@ -162,6 +169,7 @@ param(
     [switch]$BatchCardRehash,
     [switch]$Quality,
     [switch]$Mute,
+    [switch]$Fps60,
     [switch]$SkipIntro,
     [ValidateSet('windowed', 'borderless')][string]$WindowMode,
     [switch]$FrameGen,
@@ -501,6 +509,12 @@ if ($env:VICTORY_RAY_TRACING -in @('on', 'native')) {
 }
 if ($Mute) {
     $env:VICTORY_MUTE = '1'
+}
+if ($Fps60) {
+    $env:VICTORY_UPSCALE = 'dlss'
+    $env:VICTORY_UPSCALE_QUALITY = 'performance'
+    $env:VICTORY_DLSS_PRESET = 'k'
+    $env:VICTORY_SHARPEN = '0.3'
 }
 if ($FrameGenMult) {
     $FrameGen = $true

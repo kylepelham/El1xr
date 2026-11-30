@@ -28,7 +28,7 @@ fn bilinear(visibility: D3D12_SHADER_VISIBILITY) -> D3D12_STATIC_SAMPLER_DESC {
 /// the runtime and not taken from a shader: the system compiler under Wine
 /// compiles a `[RootSignature]` attribute without writing the signature
 /// into the shader, and `CreateRootSignature` then fails on it (#188).
-fn root_signature(
+pub(crate) fn root_signature(
     device: &ID3D12Device,
     parameters: &[D3D12_ROOT_PARAMETER],
     sampler: D3D12_SHADER_VISIBILITY,
@@ -57,7 +57,7 @@ fn root_signature(
 }
 
 /// One descriptor range of one view at register 0, at `offset` in its table.
-fn range(kind: D3D12_DESCRIPTOR_RANGE_TYPE, offset: u32) -> D3D12_DESCRIPTOR_RANGE {
+pub(crate) fn range(kind: D3D12_DESCRIPTOR_RANGE_TYPE, offset: u32) -> D3D12_DESCRIPTOR_RANGE {
     D3D12_DESCRIPTOR_RANGE {
         RangeType: kind,
         NumDescriptors: 1,
@@ -69,7 +69,7 @@ fn range(kind: D3D12_DESCRIPTOR_RANGE_TYPE, offset: u32) -> D3D12_DESCRIPTOR_RAN
 
 /// A root parameter that is a table of `ranges`, for the stages `visibility`
 /// names.
-fn table(
+pub(crate) fn table(
     ranges: &[D3D12_DESCRIPTOR_RANGE],
     visibility: D3D12_SHADER_VISIBILITY,
 ) -> D3D12_ROOT_PARAMETER {
@@ -190,7 +190,7 @@ fn make_stretch(device: &ID3D12Device) -> windows::core::Result<Stretch> {
 }
 
 /// A typeless colour format as the typed one shaders read and write.
-fn typed(format: DXGI_FORMAT) -> DXGI_FORMAT {
+pub(crate) fn typed(format: DXGI_FORMAT) -> DXGI_FORMAT {
     DXGI_FORMAT(match format.0 {
         1 => 2,
         9 => 10,

@@ -273,6 +273,9 @@ pub mod queue;
 pub mod alias_later;
 pub mod resource;
 pub mod root;
+/// (trustno1 #3689) `VICTORY_SHARPEN=0..1`: NIS sharpening after DLSS.
+#[cfg(windows)]
+mod sharpen;
 #[cfg(windows)]
 mod stretch;
 #[cfg(windows)]
