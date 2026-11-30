@@ -4054,22 +4054,13 @@ pub(crate) fn placed_textures_under(start: u64, end: u64, most: usize) -> Vec<(T
         .collect()
 }
 
-/// The placed textures asked for with filler words set, as asked
-/// (address and description): for [`PLACED_TWINS`].
-#[cfg(windows)]
-static PLACED_RAW: std::sync::Mutex<std::collections::BTreeSet<(u64, [u32; 14])>> =
-    std::sync::Mutex::new(std::collections::BTreeSet::new());
-
 /// Placed textures asked for a second time with other filler words in
 /// their description: each was a second resource and host copy before the
-/// filler was left out of the key ([`texture_at`]).
-#[cfg(windows)]
-static PLACED_TWINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// See [`PLACED_TWINS`] (its reader is the diagnostics' memory line).
+/// filler was left out of the key ([`texture_at`]). Counted in diagnostics
+/// builds only (`placed_twins`); its reader is the diagnostics' memory line.
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn placed_filler_twins() -> u64 {
-    PLACED_TWINS.load(std::sync::atomic::Ordering::Relaxed)
+    crate::placed_twins::twins()
 }
 
 /// The bytes of title memory a texture with the resource description
@@ -4251,23 +4242,8 @@ fn texture_at_locked(address: u64, raw: [u32; 14], kept: bool) -> Option<This> {
     let desc = &key;
     let mut map = crate::lock_waits::lock(&PLACED_TEXTURES, crate::lock_waits::Which::Placed);
     // How many resources the filler alone would have added (a count for
-    // the log: `placed_filler_twins`).
-    if raw != key {
-        let mut seen = PLACED_RAW.lock().unwrap_or_else(|e| e.into_inner());
-        if seen.insert((address, raw)) {
-            let others = seen
-                .range((address, [0; 14])..=(address, [u32::MAX; 14]))
-                .filter(|(_, r)| {
-                    let mut blank = *r;
-                    blank[1] = 0;
-                    blank[13] = 0;
-                    blank == key
-                });
-            if others.count() > 1 {
-                PLACED_TWINS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
-    }
+    // the log: `placed_filler_twins`; diagnostics builds only).
+    crate::placed_twins::note(address, &raw, &key);
     if let Some(&r) = map.get(&(address, *desc)) {
         return Some(r as This);
     }

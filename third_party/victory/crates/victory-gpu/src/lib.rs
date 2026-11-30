@@ -424,6 +424,9 @@ mod lock_waits;
 /// (cpuhot, #469) `VICTORY_PLACED_SHARDS=1`: placed textures found again under shared locks (mandy `3472e6e6`).
 #[cfg(windows)]
 mod placed_shards;
+/// (cpuhot, #469) The placed-texture filler-twin count, kept in diagnostics builds only (audit #24).
+#[cfg(windows)]
+mod placed_twins;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod default_back;
 #[cfg(windows)]
