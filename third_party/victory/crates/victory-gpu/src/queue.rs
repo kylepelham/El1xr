@@ -63,6 +63,12 @@ enum Held {
 #[cfg(windows)]
 static WAITING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
 
+/// Held by the one [`release_held`] at work, so a queue's submissions keep their order,
+/// and by whatever else puts queues from [`WAITING`] or [`LATER`] to use; a queue's last
+/// release takes it to [`forget`] the queue.
+#[cfg(windows)]
+static RELEASING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// (Neptune) Whether a submission is prepared and sent by a thread of its own, and the
 /// title's call returns at once (`VICTORY_ASYNC_SUBMIT=1`; off by default).
 ///
@@ -135,9 +141,15 @@ fn present_later() -> bool {
     let Some(job) = lock(&LATER.0).job.take() else {
         return false;
     };
-    job();
+    // (auditfix #506) A present that panics still frees the title's next one: `pending`
+    // left true would block every later present for good.
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
+        tracing::warn!("a present kept for later panicked on the lines' thread");
+    }
     crate::present_own::TURNS.ran();
-    // What the title gave its queues meanwhile, into their lines.
+    // What the title gave its queues meanwhile, into their lines (no queue is freed
+    // between taking it and putting it there: [`forget`]).
+    let _one = lock(&RELEASING);
     let next = {
         let mut later = lock(&LATER.0);
         later.pending = false;
@@ -168,6 +180,12 @@ static AGAIN: AtomicBool = AtomicBool::new(false);
 thread_local! {
     /// Whether this thread is the one that runs the lines ([`wake_releaser`]).
     static RELEASER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether this is the thread that runs the lines (it must not block on a fence: it moves them).
+#[cfg(windows)]
+pub(crate) fn on_lines_thread() -> bool {
+    RELEASER.with(std::cell::Cell::get)
 }
 
 /// Wakes the thread that runs the lines ([`async_submit`]), starting it the first time.
@@ -521,8 +539,6 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
 /// one.
 #[cfg(windows)]
 pub(crate) fn release_held(all: bool) {
-    // One caller at a time, so a queue's submissions keep their order.
-    static RELEASING: std::sync::Mutex<()> = std::sync::Mutex::new(());
     if lock(&WAITING).is_empty() {
         return;
     }
@@ -866,12 +882,27 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     )
 }
 extern "system" fn release(this: This) -> u32 {
-    let left = object::release_boxed::<Queue>(this);
-    #[cfg(windows)]
-    if left == 0 {
-        lock(&WAITING).retain(|&q| q != this as usize);
-    }
-    left
+    object::release_boxed_with::<Queue>(this, || {
+        #[cfg(windows)]
+        forget(this as usize);
+    })
+}
+
+/// (auditfix #506) Takes a queue the title has released for the last time off the lists
+/// the lines' runners read, before it is freed: [`WAITING`] and what is kept aside behind
+/// a present ([`LATER`]). Under [`RELEASING`], so no [`release_held`] or [`present_later`]
+/// is between reading those lists and using the queue.
+#[cfg(windows)]
+fn forget(q: usize) {
+    let _one = lock(&RELEASING);
+    lock(&WAITING).retain(|&w| w != q);
+    let dropped: Vec<(usize, Held)> = {
+        let mut later = lock(&LATER.0);
+        let (gone, kept) = std::mem::take(&mut later.next).into_iter().partition(|(of, _)| *of == q);
+        later.next = kept;
+        gone
+    };
+    drop(dropped);
 }
 
 /// Runs the lists' host lists and waits for them (decision 0007). A queue
@@ -1163,6 +1194,7 @@ extern "system" fn present(
     _parameters: *const u8,
 ) -> HRESULT {
     crate::hitch::title_presents();
+    crate::stall_test::at_present();
     // (Neptune) What the title names, read now: the first plane's first resource, and a
     // second plane's if it is another one.
     #[cfg(windows)]
@@ -1794,5 +1826,57 @@ mod tests {
             assert_eq!(read(fence), 7);
             assert!(lock(&queue(q).held).is_empty());
         }
+    }
+
+    /// (auditfix #506) A present kept for later that panics still clears `pending` and wakes
+    /// the title's presents waiting on it.
+    #[cfg(windows)]
+    #[test]
+    fn a_panicking_later_present_frees_the_next() {
+        let _one = crate::alias_later::tests::ONE.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut later = lock(&LATER.0);
+            later.pending = true;
+            later.job = Some(Box::new(|| panic!("a present that fails")));
+        }
+        let ran = std::thread::spawn(present_later).join();
+        assert_eq!(ran.ok(), Some(true), "the panic left the lines' thread");
+        assert!(!lock(&LATER.0).pending);
+    }
+
+    /// (auditfix #506) A queue's last release waits for the lines' runner at work, and
+    /// takes the queue off [`WAITING`] and [`LATER`] before it is freed.
+    #[cfg(windows)]
+    #[test]
+    fn a_released_queue_leaves_the_lines_before_it_is_freed() {
+        let _one = crate::alias_later::tests::ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let null = std::ptr::null();
+        let desc = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 0 };
+        let mut q = null;
+        assert_eq!(create(null, &desc, &QUEUE_IIDS[0], &mut q), S_OK);
+        let mut fence = null;
+        assert_eq!(crate::fence::create(null, 0, 0, &crate::fence::FENCE_IIDS[0], &mut fence), S_OK);
+        let at = q as usize;
+        lock(&queue(q).held).push(Held::Wait(crate::fence::FenceRef::retain(fence), 1));
+        lock(&WAITING).push(at);
+        lock(&LATER.0).next.push((at, Held::Wait(crate::fence::FenceRef::retain(fence), 2)));
+        let runner = lock(&RELEASING);
+        let done = std::sync::Arc::new(AtomicBool::new(false));
+        let title = {
+            let done = done.clone();
+            std::thread::spawn(move || {
+                let q = at as This;
+                assert_eq!(slot::<extern "system" fn(This) -> u32>(q, 0x10)(q), 0);
+                done.store(true, Ordering::Release);
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!done.load(Ordering::Acquire), "freed while the lines' runner was at work");
+        drop(runner);
+        title.join().unwrap();
+        assert!(!lock(&WAITING).contains(&at));
+        assert!(lock(&LATER.0).next.iter().all(|(of, _)| *of != at));
+        let release = slot::<extern "system" fn(This) -> u32>(fence, 0x10);
+        assert_eq!(release(fence), 0, "the kept waits gave their fence back");
     }
 }

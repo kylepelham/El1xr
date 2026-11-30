@@ -274,17 +274,34 @@ impl Pack {
         if !inner.thread.swap(true, Relaxed) {
             let weak = Arc::downgrade(inner);
             let shared = Arc::clone(&inner.shared);
-            let spawned = std::thread::Builder::new()
-                .name("victory-shader-pack".into())
-                .spawn(move || run(&shared, &weak));
-            if spawned.is_err() {
+            let spawned = if refuse_spawn() {
+                Err(std::io::Error::other("refused for a test"))
+            } else {
+                std::thread::Builder::new()
+                    .name("victory-shader-pack".into())
+                    .spawn(move || run(&shared, &weak))
+            };
+            if let Err(e) = spawned {
+                // (auditfix #506) No thread appends what is queued: it goes, or `sync`
+                // would wait for it for good.
                 inner.thread.store(false, Relaxed);
+                let dropped = {
+                    let mut q = inner.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+                    let n = q.items.len() as u64;
+                    q.items.clear();
+                    q.keys.clear();
+                    q.bytes = 0;
+                    n
+                };
+                inner.counts[DROPPED].fetch_add(dropped, Relaxed);
+                inner.shared.idle.notify_all();
+                tracing::warn!(error = %e, dropped, "no thread for the shader pack: what was queued is not kept");
             }
         }
         inner.shared.bell.notify_one();
     }
 
-    /// Waits until everything queued is appended and the index written
+    /// Waits until everything queued is appended (or dropped) and the index written
     /// (tests, benches, and the end of `victory warm`).
     pub fn sync(&self) {
         let inner = &self.inner;
@@ -623,9 +640,44 @@ fn write_at(file: &File, buf: &[u8], at: u64) -> std::io::Result<()> {
     std::os::unix::fs::FileExt::write_all_at(file, buf, at)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Puts on this thread find the writer thread cannot be made.
+    static REFUSE_SPAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn refuse_spawn() -> bool {
+    #[cfg(test)]
+    if REFUSE_SPAWN.get() {
+        return true;
+    }
+    false
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+
+    /// (auditfix #506) A put whose writer thread cannot be made does not leave `sync` waiting.
+    #[test]
+    fn a_failed_writer_thread_does_not_hang_sync() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pack = Arc::new(Pack::open(tmp.path(), 1 << 30).unwrap());
+        REFUSE_SPAWN.set(true);
+        pack.put(&key(1), payload(1, 100));
+        REFUSE_SPAWN.set(false);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p = pack.clone();
+        std::thread::spawn(move || {
+            p.sync();
+            tx.send(()).unwrap();
+        });
+        assert!(rx.recv_timeout(Duration::from_secs(10)).is_ok(), "sync hung");
+        assert_eq!(pack.get(&key(1)), None);
+        pack.put(&key(2), payload(2, 100));
+        pack.sync();
+        assert_eq!(pack.get(&key(2)), Some(payload(2, 100)));
+    }
 
     fn key(n: u32) -> Key {
         *blake3::hash(&n.to_le_bytes()).as_bytes()

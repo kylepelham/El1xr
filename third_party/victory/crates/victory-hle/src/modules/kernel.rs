@@ -52,10 +52,8 @@ pub extern "system" fn GetModuleFileNameW(module: *mut c_void, out: *mut u16, si
         return host::get_module_file_name_w(module, out, size);
     };
     let wide: Vec<u16> = path.encode_utf16().collect();
-    // SAFETY: the title passes a buffer of `size` characters.
-    copy_truncated(&wide, unsafe {
-        std::slice::from_raw_parts_mut(out, size as usize)
-    })
+    // SAFETY: the title passes a buffer of `size` characters (or null).
+    copy_truncated(&wide, unsafe { title_buffer(out, size) })
 }
 
 /// See [`GetModuleFileNameW`].
@@ -63,10 +61,21 @@ pub extern "system" fn GetModuleFileNameA(module: *mut c_void, out: *mut u8, siz
     let Some(path) = title_path(module) else {
         return host::get_module_file_name_a(module, out, size);
     };
-    // SAFETY: the title passes a buffer of `size` bytes.
-    copy_truncated(path.as_bytes(), unsafe {
-        std::slice::from_raw_parts_mut(out, size as usize)
-    })
+    // SAFETY: the title passes a buffer of `size` bytes (or null).
+    copy_truncated(path.as_bytes(), unsafe { title_buffer(out, size) })
+}
+
+/// The title's buffer of `size` elements; empty for a null one (#506), so the call fails
+/// with `ERROR_INSUFFICIENT_BUFFER` instead of writing through null.
+///
+/// # Safety
+/// A non-null `out` points to `size` writable elements.
+unsafe fn title_buffer<'a, T>(out: *mut T, size: u32) -> &'a mut [T] {
+    if out.is_null() {
+        return &mut [];
+    }
+    // SAFETY: as the caller promises.
+    unsafe { std::slice::from_raw_parts_mut(out, size as usize) }
 }
 
 fn title_path(module: *mut c_void) -> Option<String> {
@@ -175,6 +184,9 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
         module
     };
     let Some(m) = registry().iter().find(|m| handle(m) == module) else {
+        if !module.is_null() && runtime::image_path(module as usize).is_some() {
+            return title_image_proc(module as usize, name);
+        }
         return host_override(module, name).unwrap_or_else(|| host::get_proc_address(module, name));
     };
     // Values below 0x10000 are ordinals; we export by name only.
@@ -194,6 +206,29 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
             tracing::warn!(module = m.name, %name, "GetProcAddress: not implemented");
             std::ptr::null_mut()
         }
+    }
+}
+
+/// (auditfix #506) `GetProcAddress` on a title image: the host's answer, or with
+/// `VICTORY_TITLE_GETPROC=1` the image's own export when the host has none.
+fn title_image_proc(base: usize, name: *const u8) -> *mut c_void {
+    use super::title_exports::{Wanted, find, missed, on};
+    let host = host::get_proc_address(base as *mut c_void, name);
+    if !host.is_null() {
+        return host;
+    }
+    let wanted = if (name as usize) < 0x1_0000 {
+        Wanted::Ordinal(name as u16)
+    } else {
+        // SAFETY: not an ordinal, so the title passes a NUL-terminated name.
+        Wanted::Name(unsafe { CStr::from_ptr(name.cast()) }.to_bytes())
+    };
+    // SAFETY: `base` is a title image the loader mapped.
+    let own = unsafe { find(base, wanted) };
+    missed(base, wanted, own.is_some());
+    match own {
+        Some(at) if on() => at as *mut c_void,
+        _ => std::ptr::null_mut(),
     }
 }
 
@@ -740,6 +775,18 @@ mod host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (#506) A null buffer with a size is an empty one: nothing is written and the call fails.
+    #[test]
+    fn a_null_name_buffer_fails_the_call() {
+        let out = unsafe { title_buffer::<u16>(std::ptr::null_mut(), 260) };
+        assert!(out.is_empty());
+        assert_eq!(copy_truncated_as(&[1u16, 2], out, false), 0);
+        let mut room = [0u8; 4];
+        let out = unsafe { title_buffer(room.as_mut_ptr(), 4) };
+        assert_eq!(copy_truncated_as(b"ab", out, false), 2);
+        assert_eq!(&room, b"ab\0\0");
+    }
 
     /// A title-chosen exit's line names the call, the code and the caller,
     /// and the code the host exits with. The text is the one the harness

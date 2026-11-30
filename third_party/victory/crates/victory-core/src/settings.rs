@@ -16,7 +16,9 @@
 //! read through a [`Live`] cell, which re-reads its value after [`set`].
 
 mod expert;
+pub mod frame_gen;
 pub mod ray_tracing;
+mod safe_defaults;
 pub mod schedule;
 mod table;
 
@@ -81,6 +83,8 @@ pub const NOT_SETTINGS: &[&str] = &[
     "VICTORY_BUILD",
     "VICTORY_SHADER_SOURCE_HASH",
     "VICTORY_SHADER_SWITCHES",
+    "VICTORY_SHADER_SWITCH_KINDS",
+    "VICTORY_KEY_NORMAL_PROBE",
     "VICTORY_TRANSLATOR",
     "VICTORY_A",
     "VICTORY_B",
@@ -207,12 +211,16 @@ pub struct Loaded {
     pub problems: Vec<String>,
     /// What `VICTORY_RAY_TRACING=on` added ([`ray_tracing`]).
     pub ray_tracing: Option<String>,
+    /// What `VICTORY_FRAME_GEN=dlss` added ([`frame_gen`]).
+    pub frame_gen: Option<String>,
+    /// The RTX 5090-safe defaults put into the environment ([`safe_defaults`]).
+    pub safe: Option<String>,
 }
 
 impl Loaded {
     /// The lines to log once logging is up; none when there was no file.
     pub fn lines(&self) -> Vec<String> {
-        let mut out: Vec<String> = self.ray_tracing.iter().cloned().collect();
+        let mut out: Vec<String> = self.ray_tracing.iter().chain(&self.frame_gen).chain(&self.safe).cloned().collect();
         let Some(path) = &self.path else {
             return out;
         };
@@ -237,8 +245,9 @@ impl Loaded {
 
 /// Reads the settings file and puts its values into the environment for
 /// the settings the environment leaves unset, then what
-/// `VICTORY_RAY_TRACING=on` adds ([`ray_tracing`]). Call it first in `main`,
-/// before any thread starts. Without a file and that switch nothing changes.
+/// `VICTORY_RAY_TRACING=on` adds ([`ray_tracing`]), then the RTX 5090-safe defaults the
+/// environment leaves unset ([`safe_defaults`]). Call it first in `main`, before any thread
+/// starts.
 pub fn init() -> Loaded {
     let mut loaded = read_file();
     let value = std::env::var(ray_tracing::NAME).ok();
@@ -251,6 +260,23 @@ pub fn init() -> Loaded {
         unsafe { std::env::set_var(name, v) };
     }
     loaded.ray_tracing = ray_tracing::line_with_native(value.as_deref(), native_allowed, &added);
+    let exe = std::env::current_exe().ok();
+    let frame_gen = frame_gen::expansion(
+        std::env::var(frame_gen::NAME).ok().as_deref(),
+        exe.as_deref().and_then(std::path::Path::parent),
+        |name| std::env::var_os(name).is_some(),
+    );
+    for (name, v) in &frame_gen {
+        // SAFETY: as above.
+        unsafe { std::env::set_var(name, v) };
+    }
+    loaded.frame_gen = frame_gen::line(&frame_gen);
+    let safe = safe_defaults::missing(|name| std::env::var_os(name).is_some());
+    for (name, v) in &safe {
+        // SAFETY: as above.
+        unsafe { std::env::set_var(name, v) };
+    }
+    loaded.safe = safe_defaults::line(&safe);
     loaded
 }
 
@@ -283,6 +309,8 @@ fn read_file() -> Loaded {
         overridden,
         problems,
         ray_tracing: None,
+        frame_gen: None,
+        safe: None,
     };
     let mut s = store();
     s.start = file.clone();
@@ -594,9 +622,22 @@ impl Live {
             return self.bits.load(Ordering::Relaxed);
         }
         let bits = (self.parse)(live_value(self.name).as_deref());
+        self.keep(generation, bits);
+        bits
+    }
+
+    /// (auditfix #506) Keeps `bits`, parsed at `generation`, unless the cell already holds a
+    /// value of a later generation: a reader that parsed before a [`set`] and stores after
+    /// another reader stored the new value would otherwise leave the old value marked current,
+    /// and the change would not take. One keeper at a time, so `bits` and `seen` agree.
+    fn keep(&self, generation: u64, bits: u64) {
+        static KEEPING: Mutex<()> = Mutex::new(());
+        let _one = KEEPING.lock().unwrap_or_else(|e| e.into_inner());
+        if self.seen.load(Ordering::Relaxed) > generation {
+            return;
+        }
         self.bits.store(bits, Ordering::Relaxed);
         self.seen.store(generation, Ordering::Release);
-        bits
     }
 
     pub fn get_bool(&self) -> bool {

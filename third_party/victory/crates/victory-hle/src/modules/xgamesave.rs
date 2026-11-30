@@ -77,7 +77,7 @@ fn saves_lock() -> std::sync::MutexGuard<'static, ()> {
 
 /// `name` as a file name: letters, digits, `-` and `_` stay, every other
 /// byte becomes `%XX`. The result never contains a dot.
-fn file_name(name: &str) -> String {
+pub(super) fn file_name(name: &str) -> String {
     name.bytes()
         .map(|b| match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' => (b as char).to_string(),
@@ -186,10 +186,27 @@ fn version_number(file: &str) -> Option<u64> {
     (n > 0 && format!("v{n}") == file).then_some(n)
 }
 
+/// (auditfix #506) `path`'s bytes; a file another program holds for a moment (a virus
+/// scanner, a backup: sharing violation, lock violation, access denied) is read again for up
+/// to a second before its error stands, which fails the whole container.
+fn read_held(path: &Path) -> std::io::Result<Vec<u8>> {
+    const HELD: [i32; 3] = [32, 33, 5];
+    let mut tries = 0;
+    loop {
+        match std::fs::read(path) {
+            Err(e) if tries < 20 && e.raw_os_error().is_some_and(|c| HELD.contains(&c)) => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            done => return done,
+        }
+    }
+}
+
 /// The names in version folder `dir`: container, display, blobs; `None` if
 /// its manifest is missing or does not parse.
 fn load(dir: &Path) -> std::io::Result<Option<(String, String, Vec<String>)>> {
-    let bytes = match std::fs::read(dir.join(MANIFEST)) {
+    let bytes = match read_held(&dir.join(MANIFEST)) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
@@ -678,6 +695,9 @@ extern "system" fn initialize_async(
     } else {
         Provider::open(&saves, text(config).as_deref()).map(|p| xasync::bytes(give(p)))
     };
+    if result.is_ok() {
+        super::xgamesave_files::containers_opened();
+    }
     xasync::finished_with(block, (&raw const INIT).cast(), result)
 }
 extern "system" fn initialize_result(
@@ -950,7 +970,7 @@ extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     xasync::XAsyncGetResult(block, (&raw const SUBMIT).cast(), 0, none, none.cast())
 }
 
-static VTABLE: Methods<30> = Methods([
+static VTABLE: Methods<40> = Methods([
     missing::<0> as *const (),
     add_ref as *const (),
     add_ref as *const (),
@@ -981,6 +1001,18 @@ static VTABLE: Methods<30> = Methods([
     missing::<27> as *const (),        // 0xd8 submit (blocking)
     submit_async as *const (),         // 0xe0
     submit_result as *const (),        // 0xe8
+    // (auditfix #506) The files family (`xgamesave_files`), then slots past the last we
+    // know: a call there is said instead of running whatever follows the table.
+    super::xgamesave_files::folder_async as *const (), // 0xf0
+    super::xgamesave_files::folder_result as *const (), // 0xf8
+    super::xgamesave_files::quota as *const (), // 0x100
+    missing::<33> as *const (),
+    missing::<34> as *const (),
+    missing::<35> as *const (),
+    missing::<36> as *const (),
+    missing::<37> as *const (),
+    missing::<38> as *const (),
+    missing::<39> as *const (),
 ]);
 
 #[cfg(test)]
@@ -990,6 +1022,23 @@ mod tests {
 
     use super::*;
     use crate::modules::xgameruntime::method;
+
+    /// (auditfix #506) A manifest another program holds for a moment is read once it lets go.
+    #[cfg(windows)]
+    #[test]
+    fn a_manifest_held_for_a_moment_is_read() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(MANIFEST), manifest("c", "d", &["b"])).unwrap();
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(dir.path().join(MANIFEST)).unwrap();
+        let free = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            drop(held);
+        });
+        let got = load(dir.path());
+        free.join().unwrap();
+        assert_eq!(got.unwrap(), Some(("c".into(), "d".into(), vec!["b".into()])));
+    }
 
     fn block() -> AsyncBlock {
         AsyncBlock {

@@ -3,7 +3,7 @@
 //! sRGB twins, depth formats and their readable views, the console's 16-bit depth and its
 //! own colour formats.
 
-use super::{DEPTH_FORMATS, SRGB, element, family, pc_format};
+use super::{DEPTH_FORMATS, SRGB, element, family, format_191_wide, pc_format};
 
 /// (format, bytes per element, element width in texels, typeless family) from DXGI's
 /// definitions (`dxgiformat.h`) and the console's (116-120, 189-191). A family of the format
@@ -186,4 +186,14 @@ fn the_console_16_bit_depth_maps_to_the_24_bit_one_plane_by_plane() {
     for format in (1..=115).chain([116, 117, 189, 190, 191]) {
         assert_eq!(pc_format(format), format, "{format} is the host's own");
     }
+}
+
+/// (auditfix #506) With `VICTORY_FORMAT_191_RGBA8=1`, format 191 is a 4-byte host format, as
+/// the console sizes it; off, the PC's 2-byte A4B4G4R4.
+#[test]
+fn format_191_matches_its_console_size_with_the_switch() {
+    let on = std::env::var_os("VICTORY_FORMAT_191_RGBA8").is_some_and(|v| v == "1");
+    assert_eq!(format_191_wide(), on);
+    assert_eq!(pc_format(191), if on { 28 } else { 191 });
+    assert_eq!(pc_format(28), 28);
 }

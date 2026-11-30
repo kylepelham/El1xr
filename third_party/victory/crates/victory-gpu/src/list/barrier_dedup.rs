@@ -11,11 +11,12 @@
 //! (`RESOURCE_BARRIER_DUPLICATE_SUBRESOURCE_TRANSITIONS`); what a driver
 //! does with it is its own. With the switch they become one transition
 //! from the first's before to the last's after, at the first's place; a
-//! round trip that ends where it began is dropped, or becomes an
-//! unordered access barrier on the texture when it began and ends in
-//! unordered access (the writes before still finish before the reads
-//! after), unless the call already has such a barrier on it or on every
-//! resource. The texture ends in the same state as without the switch.
+//! round trip that ends where it began through unordered access becomes an
+//! unordered access barrier on the texture (the writes before still finish
+//! before the reads after), unless the call already has such a barrier on it
+//! or on every resource; through any other state its transitions stay as the
+//! title gave them (auditfix #506: dropping one left render target writes
+//! unflushed for the shader reads after). The texture ends in the same state as without the switch.
 //!
 //! `VICTORY_BARRIER_DEDUP=count` changes nothing and counts the calls that
 //! hold duplicates. Line (both modes, at powers of two of such calls):
@@ -25,6 +26,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use super::Barrier;
+use crate::object::This;
 
 /// `D3D12_RESOURCE_STATE_UNORDERED_ACCESS`.
 const UNORDERED_ACCESS: u32 = 0x8;
@@ -55,12 +57,35 @@ struct Done {
     to_uav: u64,
 }
 
+/// (auditfix #506) The textures whose transitions in `host` would collapse into a round trip
+/// through a state other than unordered access (render target to shader read on one mip,
+/// back on another): dropping it would leave the writes before unflushed for the reads
+/// after, so their transitions stay as the title gave them (as without the switch).
+fn round_trips(host: &[Barrier]) -> Vec<This> {
+    let mut seen: Vec<(This, u32, u32, usize)> = Vec::new();
+    for b in host.iter().filter(|b| b.kind == TRANSITION) {
+        match seen.iter_mut().find(|(t, ..)| *t == b.first) {
+            Some(s) => {
+                s.2 = b.last as u32;
+                s.3 += 1;
+            }
+            None => seen.push((b.first, (b.second >> 32) as u32, b.last as u32, 1)),
+        }
+    }
+    seen.into_iter()
+        .filter(|&(_, before, after, n)| n > 1 && before == after && after != UNORDERED_ACCESS)
+        .map(|(t, ..)| t)
+        .collect()
+}
+
 /// The host barriers of one call with duplicate transitions collapsed.
 fn collapse(host: &mut Vec<Barrier>) -> Done {
     let mut done = Done::default();
+    let apart = round_trips(host);
     let mut out: Vec<Barrier> = Vec::with_capacity(host.len());
     for b in host.drain(..) {
         if b.kind == TRANSITION
+            && !apart.contains(&b.first)
             && let Some(earlier) = out
                 .iter_mut()
                 .find(|h| h.kind == TRANSITION && h.first == b.first)
@@ -153,7 +178,6 @@ pub(super) fn apply(host: &mut Vec<Barrier>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::object::This;
 
     fn t(texture: usize, before: u32, after: u32) -> Barrier {
         Barrier {
@@ -236,19 +260,22 @@ mod tests {
         assert_eq!(view(&host), [(UAV, 0, 0, 0)]);
     }
 
+    /// (auditfix #506) A round trip through another state is not dropped: the transitions
+    /// that flush the writes before the reads stay as the title gave them.
     #[test]
-    fn any_other_round_trip_is_dropped() {
-        let mut host = vec![t(0x10, 0x80, 0x4), t(0x10, 0x4, 0x80), t(0x20, 0x4, 0x80)];
+    fn any_other_round_trip_keeps_its_transitions() {
+        let before = vec![t(0x10, 0x4, 0x80), t(0x10, 0x80, 0x4), t(0x20, 0x4, 0x80)];
+        let mut host = before.clone();
+        assert_eq!(collapse(&mut host), Done::default());
+        assert_eq!(view(&host), view(&before));
+        // Another texture of the same call still collapses.
+        let mut host = vec![t(0x10, 0x4, 0x80), t(0x20, 0x4, 0x80), t(0x10, 0x80, 0x4), t(0x20, 0x80, 0x8)];
         let done = collapse(&mut host);
+        assert_eq!(done.merged, 1);
         assert_eq!(
-            done,
-            Done {
-                merged: 1,
-                dropped: 1,
-                to_uav: 0
-            }
+            view(&host),
+            [(TRANSITION, 0x10, 0x4, 0x80), (TRANSITION, 0x20, 0x4, 0x8), (TRANSITION, 0x10, 0x80, 0x4)]
         );
-        assert_eq!(view(&host), [(TRANSITION, 0x20, 0x4, 0x80)]);
     }
 
     #[test]

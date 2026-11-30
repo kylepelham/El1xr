@@ -12,6 +12,8 @@ mod run;
 mod shader;
 mod translate;
 mod discord;
+mod dump_out;
+mod exit_code;
 
 /// Counts the Rust heap's live bytes and their peak for the resident line. Not in diagnostics
 /// builds, where `victory-gpu`'s allocator does the counting. With the `mimalloc` feature the
@@ -30,7 +32,9 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
         let at = unsafe { INNER.alloc(layout) };
-        if !at.is_null() {
+        if at.is_null() {
+            refused(layout.size(), layout.align());
+        } else {
             victory_core::heapcount::grow(layout.size());
         }
         at
@@ -39,7 +43,9 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
     unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
         let at = unsafe { INNER.alloc_zeroed(layout) };
-        if !at.is_null() {
+        if at.is_null() {
+            refused(layout.size(), layout.align());
+        } else {
             victory_core::heapcount::grow(layout.size());
         }
         at
@@ -54,15 +60,25 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
     unsafe fn realloc(&self, at: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
         let moved = unsafe { INNER.realloc(at, layout, size) };
-        if !moved.is_null() {
-            if size > layout.size() {
-                victory_core::heapcount::grow(size - layout.size());
-            } else {
-                victory_core::heapcount::shrink(layout.size() - size);
-            }
+        if moved.is_null() {
+            refused(size, layout.align());
+        } else if size > layout.size() {
+            victory_core::heapcount::grow(size - layout.size());
+        } else {
+            victory_core::heapcount::shrink(layout.size() - size);
         }
         moved
     }
+}
+
+/// The heap refused a block: said with its callers (`victory_loader::report_alloc_failure`)
+/// before the standard library's `memory allocation of N bytes failed` ends the process.
+#[cfg(not(feature = "diagnostics"))]
+fn refused(size: usize, align: usize) {
+    #[cfg(windows)]
+    victory_loader::report_alloc_failure(size, align);
+    #[cfg(not(windows))]
+    let _ = (size, align);
 }
 
 #[cfg(not(feature = "diagnostics"))]
@@ -323,11 +339,15 @@ fn main() -> Result<()> {
             let console = resolve_console(console, env_console.as_deref());
             let result = run::run(&exe, unimplemented, strict, execute, console, &title_args);
             // The process's own end, as `main`'s Result maps it: Ok is 0,
-            // Err is 1. A title that ends the process itself logs its own
-            // line and never returns here.
-            let code = if result.is_ok() { 0 } else { 1 };
+            // Err is 1; with `VICTORY_TITLE_EXIT_CODE=1` the title's own code. A
+            // title that ends the process itself logs its own line and never
+            // returns here.
+            let code = exit_code::code(&result, exit_code::on());
             tracing::info!("runtime exit: code {code}");
-            result
+            if code != 0 && result.is_ok() {
+                std::process::exit(code);
+            }
+            result.map(|_| ())
         }
         Command::Config => show_config(),
     }
@@ -395,4 +415,14 @@ fn victory_console_env_overrides_flag_only_when_explicit() {
     assert_eq!(resolve_console(Console::SeriesX, None), Console::SeriesX);
     assert_eq!(resolve_console(Console::SeriesS, Some("")), Console::SeriesS);
     assert_eq!(resolve_console(Console::SeriesX, Some("unknown")), Console::SeriesX);
+}
+
+/// (lowmem #463) A block the heap refuses is reported (with its callers) and handed back as
+/// a failure: a caller that can do without it goes on.
+#[cfg(all(test, windows, not(feature = "diagnostics")))]
+#[test]
+fn a_refused_block_is_reported_and_the_caller_goes_on() {
+    let mut huge: Vec<u8> = Vec::new();
+    assert!(huge.try_reserve_exact(1 << 46).is_err());
+    assert!(huge.try_reserve_exact(16).is_ok());
 }

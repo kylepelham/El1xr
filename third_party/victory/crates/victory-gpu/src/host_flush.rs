@@ -487,7 +487,9 @@ pub(super) fn log(frames: f64) {
     crate::descriptor::host::miss_diag::line(frames);
     crate::resource::host_side_fast::line(frames);
     crate::shadow::refresh_stamp::line(frames);
+    crate::shadow::refresh_gaps::line(frames);
     super::scoped_flush::line(frames);
+    super::refresh_runs::line(frames);
     crate::compare_apart::line(frames);
     crate::shadow::wide_wake::line(frames);
     crate::scratch_landing::line(frames);
