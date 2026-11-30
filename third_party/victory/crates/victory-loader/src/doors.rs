@@ -105,6 +105,25 @@ pub fn repoint(door: usize, target: usize) -> bool {
     true
 }
 
+/// Points `door` at `target` without a lock or an allocation (safe while other threads are
+/// held): the slot is found from the door's own `jmp [rip+disp32]`. False if `door` does not
+/// start with that jump. The function-to-door map is not updated; call [`repoint`] after.
+///
+/// # Safety
+/// `door` must be a door [`make`] handed out (or readable code of 6 bytes).
+pub unsafe fn retarget(door: usize, target: usize) -> bool {
+    // SAFETY: the caller hands a door: 6 readable bytes of code.
+    let code = unsafe { std::slice::from_raw_parts(door as *const u8, 6) };
+    if code[..2] != [0xff, 0x25] {
+        return false;
+    }
+    let disp = i32::from_le_bytes([code[2], code[3], code[4], code[5]]) as isize;
+    let slot = (door as isize + 6 + disp) as *const AtomicU64;
+    // SAFETY: the door's slot, 8-byte aligned in a chunk that is never freed.
+    unsafe { &*slot }.store(target as u64, Ordering::Release);
+    true
+}
+
 /// Where `door` leads now, if it is a door.
 pub fn target(door: usize) -> Option<usize> {
     let doors = doors();
@@ -192,6 +211,9 @@ mod tests {
             add as *const () as usize,
             mul as *const () as usize
         ));
+        // SAFETY: a door from `make`.
+        assert!(unsafe { retarget(at, add as *const () as usize) });
+        assert_eq!(call(1, 2, 3, 4, 5, 6), 21);
     }
 
     #[test]
