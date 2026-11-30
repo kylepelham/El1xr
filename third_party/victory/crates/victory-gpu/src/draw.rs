@@ -1300,6 +1300,15 @@ fn held_skip_walk() -> bool {
 /// lets it go up anyway (`!room`, not an existing texture with reupload-when-full,
 /// not already prepared, and not allowed by bake room).
 #[inline]
+/// (lowmem #463, `VICTORY_FILL_FREE_PIECES`) Whether a texture the full card holds back is a
+/// placed one that fits in a free piece of the texture blocks (`crate::texpool::fill_free_fits`).
+fn fills_a_free_piece(view: &Option<View>) -> bool {
+    crate::texpool::fill_free_on()
+        && matches!(view, Some(View::Placed(false, resource, desc))
+            if crate::resource::placed_bytes_from(resource, crate::resource::first_mip(desc))
+                .is_some_and(crate::texpool::fill_free_fits))
+}
+
 const fn held_and_nothing_goes_up(
     room: bool,
     made: bool,
@@ -4352,6 +4361,9 @@ impl State {
             // had its colour only in the launches that entered the world
             // under the line. `VICTORY_REUPLOAD_WHEN_FULL=0`: refused, as
             // before.
+            // (`VICTORY_FILL_FREE_PIECES`) Held while this slot's texture is made only in a
+            // free piece of the texture blocks: it is that, or not made and held back.
+            let mut gap: Option<crate::texpool::FillFree> = None;
             if !room {
                 let reupload = reupload_when_full();
                 let made = reupload
@@ -4364,11 +4376,14 @@ impl State {
                 let prepared = is_ready;
                 // (`VICTORY_BAKE_ROOM=1`: a bake draw's own input is made all the same.)
                 // (`VICTORY_FULL_CARD_CHAR=1`: so is a slot a character draw read lately.)
-                // (`VICTORY_TEXTURE_SHRINK=1`: made anyway, with card memory for its small levels.)
                 let bake_room = crate::bake_fresh::room_lets(i < pinned)
-                    || crate::full_card_char::lets(index, frame)
-                    || crate::tiles::shrink::lets_new();
-                if held_and_nothing_goes_up(room, made, reupload, prepared, bake_room) {
+                    || crate::full_card_char::lets(index, frame);
+                let held = held_and_nothing_goes_up(room, made, reupload, prepared, bake_room);
+                if held && fills_a_free_piece(&seen_view) {
+                    gap = Some(crate::texpool::FillFree::new());
+                }
+                // (`VICTORY_TEXTURE_SHRINK=1`: made anyway, with card memory for its small levels.)
+                if held && gap.is_none() && !crate::tiles::shrink::lets_new() {
                     if skip_walk {
                         HEAP_TEXTURES_HELD_SKIP.fetch_add(1, Ordering::Relaxed);
                     }
@@ -4505,6 +4520,17 @@ impl State {
                 }
             }
             laps.lap(Laps::STAGE);
+            if let Some(gap) = gap.take() {
+                let made = crate::resource::host_copy_made(resource);
+                gap.outcome(made);
+                if !made {
+                    refused += 1;
+                    if full_card_pass() {
+                        host.texture_slot_held(index, write, frame + most);
+                    }
+                    continue;
+                }
+            }
             // A texture view the host refuses removes the device: name it.
             static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !GONE.load(Ordering::Relaxed)
