@@ -92,10 +92,11 @@ pub fn rtx_generation(name: &str) -> Option<u32> {
     Some(20)
 }
 
-/// The card the game will most likely run on: the one with the most video
-/// memory (Windows gives a game the high-performance card on laptops).
+/// The card the game runs on: VIctory makes its device on the default adapter
+/// (`D3D12CreateDevice(None, ..)`), DXGI's first, which Windows' graphics
+/// settings choose on a PC with two cards.
 pub fn pick(adapters: &[Adapter]) -> Option<&Adapter> {
-    adapters.iter().max_by_key(|a| a.vram_mb)
+    adapters.first()
 }
 
 #[cfg(test)]
@@ -147,11 +148,12 @@ mod tests {
     }
 
     #[test]
-    fn the_biggest_card_is_picked() {
+    fn the_default_adapter_is_picked_as_victory_does() {
         let mut igpu = card("Intel UHD", VENDOR_INTEL, 0);
         igpu.vram_mb = 128;
         let big = card("NVIDIA GeForce RTX 4090", VENDOR_NVIDIA, 11);
-        assert_eq!(pick(&[igpu, big.clone()]), Some(&big));
+        assert_eq!(pick(&[big.clone(), igpu.clone()]), Some(&big));
+        assert_eq!(pick(&[igpu.clone(), big]), Some(&igpu));
         assert_eq!(pick(&[]), None);
     }
 }

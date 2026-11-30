@@ -11,13 +11,10 @@ What you need
 1. Windows 10 or 11, 64-bit, and a DirectX 12 graphics card with an up-to-date driver. The settings
    were measured on one PC (RTX 5090, Ryzen 9 9950X3D); other cards have not been measured yet.
 2. Your own game folder: the folder of the Xbox Series 1.0.2.1 build that holds game_scarlett_master.exe.
-3. Microsoft Visual C++ Redistributable 2015-2022 (x64), from Microsoft:
-   https://aka.ms/vs/17/release/vc_redist.x64.exe
-   Most PCs already have it. Without it the game does not start.
-4. A Windows page file of 64 GB (48 GB is enough with 32 GB of RAM): Win+R, SystemPropertiesAdvanced,
+3. A Windows page file of 64 GB (48 GB is enough with 32 GB of RAM): Win+R, SystemPropertiesAdvanced,
    Performance Settings, Advanced, Virtual memory, Change. Untick "Automatically manage", pick a drive
    with room, Custom size 65536 and 65536, Set, OK, then restart Windows.
-5. Room on drive C: the shader cache in %LOCALAPPDATA%\victory\cache grows to several GB.
+4. Room on drive C: the shader cache in %LOCALAPPDATA%\victory\cache grows to several GB.
 
 Recommended: raise the Windows GPU timeout to 10 seconds, or a long GPU stall can end the game. In an
 administrator PowerShell, then restart Windows:

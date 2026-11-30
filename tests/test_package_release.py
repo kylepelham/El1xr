@@ -3,6 +3,7 @@ import hashlib
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -25,11 +26,10 @@ LAUNCHER_PARAM = "    [string]$VictoryExe,\r\n"
 def _depot(tmp_path, launcher_script=None):
     """A copy of what the package takes from the repository, with a launcher that takes -VictoryExe."""
     depot = tmp_path / "depot"
-    (depot / "tools" / "release").mkdir(parents=True)
+    (depot / "tools").mkdir(parents=True)
     for name in ("LICENSE", "THIRD_PARTY.md"):
         shutil.copy(RACINE / name, depot / name)
-    for path in (RACINE / "tools" / "release").iterdir():
-        shutil.copy(path, depot / "tools" / "release" / path.name)
+    shutil.copytree(RACINE / "tools" / "release", depot / "tools" / "release")
     if launcher_script is None:
         launcher_script = (RACINE / "tools" / "lancer_victory.ps1").read_bytes().decode("utf-8")
         if not pr.LAUNCHER_EXE_PARAM.search(launcher_script):
@@ -181,7 +181,8 @@ def test_player_files_keep_crlf_and_the_readme_names_no_game_file():
         assert b"\n" not in data.replace(b"\r\n", b"")
     text = readme.decode("utf-8")
     assert "[launcher]" in text and "[no-launcher]" in text and "{version}" in text
-    assert "vc_redist.x64.exe" in text and "does not contain the game" in text
+    # Both executables link the C runtime statically: no redistributable to install.
+    assert "vc_redist" not in text and "Redistributable" not in text and "does not contain the game" in text
     assert b"-VictoryExe" in play and b"-ExecutionPolicy Bypass" in play
 
 
@@ -211,13 +212,17 @@ def test_release_workflow_builds_packages_and_publishes_only_tags():
     runs = "\n".join(step.get("run", "") for step in package["steps"])
     assert "cargo build --release --locked -p victory" in runs
     assert "python tools/package_release.py --print-version" in runs
-    assert "python tools/package_release.py --crate-list --out dist" in runs
+    assert "python tools/package_release.py --crate-list --notices --out dist" in runs
+    assert "--check-imports" in runs
+    assert _workflow()["env"]["RUSTFLAGS"] == "-C target-feature=+crt-static"
     assert any("rust-cache" in step.get("uses", "") for step in package["steps"])
     launcher = [step for step in package["steps"] if "el1xr-launcher" in str(step.get("if", ""))]
     assert len(launcher) == 2
     assert publish["if"] == "github.ref_type == 'tag'" and publish["permissions"] == {"contents": "write"}
     publish_run = publish["steps"][-1]["run"]
     assert "gh release create" in publish_run and "--verify-tag" in publish_run
+    # A re-run adds only missing files and never replaces a published one.
+    assert "--clobber" not in publish_run
     # No expression of the event is expanded into a script: names reach it through env.
     for job in jobs.values():
         for step in job["steps"]:
@@ -271,3 +276,66 @@ def test_play_cmd_warms_once_per_version_then_starts_the_game(tmp_path, faux_vic
     appels = [ligne.split()[:2] for ligne in journal.read_text(encoding="utf-8").splitlines()]
     assert appels == [["victory", "warm"], ["victory", "warm"], ["victory", "run"], ["victory", "run"]]
     assert (tmp_path / "local" / "victory" / "el1xr-warmed-0.4.0.txt").is_file()
+
+
+def _pe(imports):
+    """A minimal PE32+ with one section holding an import directory naming `imports`."""
+    data = bytearray(0x400)
+    data[:2] = b"MZ"
+    struct.pack_into("<I", data, 0x3C, 0x80)
+    data[0x80:0x84] = b"PE\0\0"
+    struct.pack_into("<HH", data, 0x84, 0x8664, 1)
+    struct.pack_into("<H", data, 0x94, 240)
+    opt = 0x98
+    struct.pack_into("<H", data, opt, 0x20B)
+    struct.pack_into("<I", data, opt + 112 + 8, 0x1000)
+    section = opt + 240
+    struct.pack_into("<IIII", data, section + 8, 0x200, 0x1000, 0x200, 0x200)
+    names_at = 0x200 + 20 * (len(imports) + 1)
+    for i, name in enumerate(imports):
+        struct.pack_into("<I", data, 0x200 + 20 * i + 12, 0x1000 + names_at - 0x200)
+        data[names_at:names_at + len(name) + 1] = name.encode() + b"\0"
+        names_at += len(name) + 1
+    return bytes(data)
+
+
+def test_imports_are_read_and_the_vc_runtime_is_refused(tmp_path):
+    static = tmp_path / "static.exe"
+    static.write_bytes(_pe(["KERNEL32.dll", "d3d12.dll"]))
+    dynamic = tmp_path / "dynamic.exe"
+    dynamic.write_bytes(_pe(["KERNEL32.dll", "VCRUNTIME140.dll", "api-ms-win-crt-heap-l1-1-0.dll"]))
+    assert pr.pe_imports(static.read_bytes()) == ["KERNEL32.dll", "d3d12.dll"]
+    assert pr.check_imports([static]) == []
+    problems = pr.check_imports([static, dynamic])
+    assert len(problems) == 1 and "VCRUNTIME140.dll" in problems[0] and "crt-static" in problems[0]
+    assert pr.main(["--check-imports", str(static)]) == 0
+    assert pr.main(["--check-imports", str(dynamic)]) == 1
+
+
+def test_notices_carry_each_crates_licence_files_once_and_standard_texts(tmp_path):
+    def crate(name, files):
+        root = tmp_path / name
+        root.mkdir()
+        for file, text in files.items():
+            (root / file).write_text(text, encoding="utf-8")
+        return root / "Cargo.toml"
+
+    mit = "MIT License\nCopyright (c) A\n"
+    pkgs = [
+        {"name": "zeta", "version": "1.0.0", "license": "MIT", "manifest_path": str(crate("zeta", {"LICENSE-MIT": mit}))},
+        {"name": "alpha", "version": "0.2.0", "license": "MIT OR Apache-2.0",
+         "manifest_path": str(crate("alpha", {"LICENSE-MIT": mit, "NOTICE": "alpha notice", "README.md": "no"}))},
+        {"name": "bare", "version": "0.1.0", "license": "MIT/Apache-2.0", "authors": ["Someone"],
+         "manifest_path": str(crate("bare", {}))},
+    ]
+    text = pr.render_notices(pkgs, RACINE / "tools" / "release" / "licenses")
+    assert text.index("alpha 0.2.0") < text.index("bare 0.1.0") < text.index("zeta 1.0.0")
+    assert text.count("Copyright (c) A") == 1 and "the same text as alpha 0.2.0 LICENSE-MIT" in text
+    assert "alpha notice" in text and "README" not in text
+    assert "Authors: Someone" in text and "Standard Apache-2.0 text" in text and "Standard MIT text" in text
+
+
+def test_package_ships_the_notices_when_given(tmp_path):
+    depot, victory = _depot(tmp_path)
+    archive, _ = pr.build(depot, victory, None, "0.4.0", tmp_path / "dist", notices_text="notices\n")
+    assert [n.split("/", 1)[1] for n in _names(archive)] == sorted(BASE + ["licenses/THIRD_PARTY_NOTICES.txt"])

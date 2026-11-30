@@ -73,6 +73,30 @@ impl Install {
     }
 }
 
+/// A package's version (its `VERSION` file).
+pub fn package_version(dir: &Path) -> Option<String> {
+    std::fs::read_to_string(dir.join("VERSION")).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+/// play.cmd's marker of a version whose shaders were prepared:
+/// `%LOCALAPPDATA%\victory\el1xr-warmed-<version>.txt`. Shared, so either start prepares them once.
+pub fn warm_marker(local_app_data: &Path, version: &str) -> PathBuf {
+    local_app_data.join("victory").join(format!("el1xr-warmed-{version}.txt"))
+}
+
+/// Writes the marker as play.cmd does (`echo %VERSION%`).
+pub fn write_warm_marker(marker: &Path, version: &str) -> std::io::Result<()> {
+    if let Some(dir) = marker.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(marker, format!("{version}\r\n"))
+}
+
+/// Where F12 screenshots land: victory-gpu's screenshot.rs writes `%USERPROFILE%\Pictures\Neptune`.
+pub fn screenshot_dir(user_profile: &Path) -> PathBuf {
+    user_profile.join("Pictures").join("Neptune")
+}
+
 /// The El1xr version: `VERSION` beside this app, else the one the release build set, else `dev`.
 pub fn version() -> String {
     let beside = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("VERSION")));
@@ -105,11 +129,10 @@ pub fn check_game_dir(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Common places to look for the game folder before asking.
-pub fn guess_game_dir() -> Option<PathBuf> {
+/// Common places on `roots` (the fixed drives) to look for the game folder before asking.
+pub fn guess_game_dir(roots: &[PathBuf]) -> Option<PathBuf> {
     let mut candidates = Vec::new();
-    for drive in b'C'..=b'Z' {
-        let root = PathBuf::from(format!("{}:\\", drive as char));
+    for root in roots {
         for sub in ["Gta6\\Game", "GTA6\\Game", "Games\\GTA VI", "Games\\GTA6", "GTA VI", "GTA6"] {
             candidates.push(root.join(sub));
         }
@@ -188,6 +211,30 @@ mod tests {
         let found = Install::find(&inner).unwrap();
         assert_eq!(found, Install::Source { root: repo.clone() });
         assert!(LauncherInfo::parse(&found.launcher_text()).has("Quality"));
+    }
+
+    #[test]
+    fn the_game_is_guessed_on_the_given_drives_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let game = tmp.path().join("Games").join("GTA VI");
+        std::fs::create_dir_all(&game).unwrap();
+        assert_eq!(guess_game_dir(&[tmp.path().to_path_buf()]), None);
+        std::fs::write(game.join(GAME_EXE), b"").unwrap();
+        assert_eq!(guess_game_dir(&[tmp.path().to_path_buf()]), Some(game));
+        assert_eq!(guess_game_dir(&[]), None);
+    }
+
+    #[test]
+    fn the_warm_marker_is_play_cmds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = warm_marker(tmp.path(), "0.4.0");
+        assert_eq!(marker, tmp.path().join("victory").join("el1xr-warmed-0.4.0.txt"));
+        write_warm_marker(&marker, "0.4.0").unwrap();
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "0.4.0\r\n");
+        assert_eq!(package_version(tmp.path()), None);
+        std::fs::write(tmp.path().join("VERSION"), "0.4.0\r\n").unwrap();
+        assert_eq!(package_version(tmp.path()).as_deref(), Some("0.4.0"));
+        assert_eq!(screenshot_dir(Path::new(r"C:\Users\k")), Path::new(r"C:\Users\k\Pictures\Neptune"));
     }
 
     #[test]

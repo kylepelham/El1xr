@@ -14,7 +14,7 @@ mod widgets;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use el1xr_launcher::caps::{self, Adapter};
 use el1xr_launcher::config::{self, Config};
@@ -23,7 +23,7 @@ use el1xr_launcher::launch::{self, Plan, Runner};
 use el1xr_launcher::probe;
 use el1xr_launcher::process::{self, Running};
 use el1xr_launcher::source::Build;
-use el1xr_launcher::system::Memory;
+use el1xr_launcher::system::{self, Finding, Memory};
 use el1xr_launcher::textedit::TextEdit;
 use gpui::{
     AnimationExt, Context, FocusHandle, IntoElement, ParentElement, PathPromptOptions, Render, SharedString, Styled,
@@ -78,6 +78,16 @@ pub struct Pc {
     pub memory: Memory,
     pub tdr: Option<u32>,
     pub pictures: PathBuf,
+    /// The game folder found on a fixed drive, when none was chosen.
+    pub guessed_game: Option<PathBuf>,
+}
+
+/// What the running script does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunKind {
+    /// A package's first start of a version: `-Precompile -Warm -NoGame`, then the game.
+    Prepare,
+    Game,
 }
 
 /// A text being typed into an Advanced switch.
@@ -97,6 +107,14 @@ pub struct Launcher {
     /// What the launcher script gives the game with no choices made (`-PrintEnv`).
     pub baseline: BTreeMap<String, String>,
     pub running: Option<Running>,
+    pub run_kind: RunKind,
+    /// `victory.exe` processes this app did not start (a game from play.cmd, or one left over).
+    pub others: Vec<u32>,
+    /// Cached disk checks (never read during a render): the game folder, the PC findings.
+    pub game_check: Result<(), String>,
+    pub findings: Option<Vec<Finding>>,
+    checked_at: Instant,
+    others_at: Instant,
     pub last_log: Option<PathBuf>,
     pub ended: Option<String>,
     pub tail: Vec<String>,
@@ -112,10 +130,7 @@ pub struct Launcher {
 
 impl Launcher {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let mut cfg = Config::load(&config::config_path());
-        if cfg.game_dir.is_none() {
-            cfg.game_dir = install::guess_game_dir();
-        }
+        let (mut cfg, load_note) = Config::load_noting(&config::config_path());
         if cfg.el1xr_dir.is_none() {
             cfg.el1xr_dir = default_el1xr_dir();
         }
@@ -129,6 +144,12 @@ impl Launcher {
             info: LauncherInfo::parse(install::EMBEDDED_LAUNCHER),
             baseline: BTreeMap::new(),
             running: None,
+            run_kind: RunKind::Game,
+            others: Vec::new(),
+            game_check: Err(String::new()),
+            findings: None,
+            checked_at: Instant::now(),
+            others_at: Instant::now(),
             last_log: process::newest_log(&log_dir()),
             ended: None,
             tail: Vec::new(),
@@ -137,11 +158,13 @@ impl Launcher {
             focus: cx.focus_handle(),
             build: None,
             branches: None,
-            note: None,
+            note: load_note,
             motion: Motion::default(),
             version: install::version(),
         };
         this.find_install(cx);
+        this.refresh_checks();
+        this.others = probe::victory_processes();
         if !this.cfg.setup_done || this.missing().is_some() {
             this.view = View::FirstRun;
         }
@@ -177,22 +200,58 @@ impl Launcher {
     }
 
     fn probe(&mut self, cx: &mut Context<Self>) {
-        let task = cx.background_executor().spawn(async {
-            Pc { adapters: probe::adapters(), memory: probe::memory(), tdr: probe::tdr_delay(), pictures: probe::pictures_dir() }
+        let guess = self.cfg.game_dir.is_none();
+        let task = cx.background_executor().spawn(async move {
+            Pc {
+                adapters: probe::adapters(),
+                memory: probe::memory(),
+                tdr: probe::tdr_delay(),
+                pictures: probe::pictures_dir(),
+                guessed_game: if guess { install::guess_game_dir(&probe::fixed_drives()) } else { None },
+            }
         });
         cx.spawn(async move |this, cx| {
             let pc = task.await;
             let _ = this.update(cx, |this, cx| {
+                if this.cfg.game_dir.is_none() && pc.guessed_game.is_some() {
+                    this.cfg.game_dir = pc.guessed_game.clone();
+                }
                 this.pc = Some(pc);
+                this.refresh_checks();
                 cx.notify();
             });
         })
         .detach();
     }
 
+    /// Re-reads the folders and the PC findings (on a folder change, after the probe, every few seconds).
+    pub fn refresh_checks(&mut self) {
+        self.checked_at = Instant::now();
+        self.game_check = match &self.cfg.game_dir {
+            None => Err("Game folder not found".into()),
+            Some(dir) => install::check_game_dir(dir),
+        };
+        let source = self.install.as_ref().is_some_and(Install::is_source);
+        self.findings = self.pc.as_ref().map(|pc| {
+            let victory_dir = self.install.as_ref().map(Install::built_exe).and_then(|e| e.parent().map(PathBuf::from));
+            system::findings(&system::Pc {
+                card: caps::pick(&pc.adapters),
+                memory: pc.memory,
+                cache_free_mb: probe::free_disk_mb(&self.cache_dir()),
+                tdr_delay: pc.tdr,
+                dxil: source.then(|| probe::dxil_found(victory_dir.as_deref())),
+            })
+        });
+    }
+
+    pub fn cache_dir(&self) -> PathBuf {
+        self.cfg.cache_dir.clone().unwrap_or_else(|| local_app_data().join("victory").join("cache"))
+    }
+
     /// Reads the El1xr folder and what its launcher script can do.
     pub fn find_install(&mut self, cx: &mut Context<Self>) {
         self.install = self.cfg.el1xr_dir.as_deref().and_then(Install::find);
+        self.refresh_checks();
         let text = self.install.as_ref().map_or_else(|| install::EMBEDDED_LAUNCHER.to_string(), Install::launcher_text);
         self.info = LauncherInfo::parse(&text);
         let Ok(script) = self.script_path() else { return };
@@ -253,15 +312,37 @@ impl Launcher {
 
     fn tick(&mut self, cx: &mut Context<Self>) {
         let mut changed = false;
+        if self.checked_at.elapsed() >= Duration::from_secs(5) {
+            let before = (self.game_check.clone(), self.findings.clone());
+            self.refresh_checks();
+            changed |= before != (self.game_check.clone(), self.findings.clone());
+        }
+        // A process list every 2 s: cheap, and Play turns into Stop soon after a game starts elsewhere.
+        if self.others_at.elapsed() >= Duration::from_secs(2) {
+            self.others_at = Instant::now();
+            let others = self.other_victories();
+            changed |= others != self.others;
+            self.others = others;
+        }
         if let Some(run) = self.running.as_mut() {
-            self.tail = process::tail(&run.log, 4);
+            self.tail = process::tail(&run.log, 6);
             if let Some(status) = run.poll() {
-                self.ended = Some(match status.code() {
-                    Some(0) => "Game closed".into(),
-                    Some(c) => format!("The game stopped (code {c})"),
-                    None => "Stopped".into(),
-                });
                 self.running = None;
+                match (self.run_kind, status.code()) {
+                    (RunKind::Prepare, Some(0)) => {
+                        if let Some((marker, version)) = self.warm_marker() {
+                            let _ = install::write_warm_marker(&marker, &version);
+                        }
+                        self.start(RunKind::Game);
+                    }
+                    (RunKind::Prepare, code) => {
+                        self.ended = Some(format!("Preparing shaders stopped (code {}). See If it crashes", code.unwrap_or(-1)));
+                    }
+                    (RunKind::Game, Some(0)) => self.ended = Some("Game closed".into()),
+                    (RunKind::Game, Some(c)) => self.ended = Some(format!("The game stopped (code {c})")),
+                    (RunKind::Game, None) => self.ended = Some("Stopped".into()),
+                }
+                self.others = self.other_victories();
             }
             changed = true;
         }
@@ -284,10 +365,26 @@ impl Launcher {
     }
 
     pub fn game_ok(&self) -> Result<(), String> {
-        match &self.cfg.game_dir {
-            None => Err("Game folder not found".into()),
-            Some(dir) => install::check_game_dir(dir),
+        self.game_check.clone()
+    }
+
+    /// Running `victory.exe` processes this app did not start.
+    fn other_victories(&self) -> Vec<u32> {
+        if self.running.is_some() {
+            return Vec::new();
         }
+        probe::victory_processes()
+    }
+
+    /// A package's warm marker and version, when its shaders were not prepared yet.
+    fn warm_marker(&self) -> Option<(PathBuf, String)> {
+        let Some(Install::Package { dir, .. }) = &self.install else { return None };
+        let version = install::package_version(dir)?;
+        Some((install::warm_marker(&local_app_data(), &version), version))
+    }
+
+    pub fn needs_prepare(&self) -> bool {
+        self.warm_marker().is_some_and(|(m, _)| !m.is_file())
     }
 
     /// What stops Play, in a few words.
@@ -325,16 +422,32 @@ impl Launcher {
         if self.running.is_some() {
             return;
         }
+        self.refresh_checks();
         if let Some(m) = self.missing() {
             self.note = Some(m);
             return;
         }
+        self.others = probe::victory_processes();
+        if !self.others.is_empty() {
+            self.note = Some("El1xr is already running".into());
+            return;
+        }
+        // A package's first start of a version prepares the shaders first, as play.cmd does.
+        self.start(if self.needs_prepare() { RunKind::Prepare } else { RunKind::Game });
+    }
+
+    fn start(&mut self, kind: RunKind) {
         let Some(game) = self.cfg.game_dir.clone() else { return };
-        let started = self.script_path().and_then(|script| Running::start(&script, &game, &self.plan(), &log_dir()));
+        let mut plan = self.plan();
+        if kind == RunKind::Prepare {
+            plan.args.extend(["-Precompile", "-Warm", "-NoGame"].map(String::from));
+        }
+        let started = self.script_path().and_then(|script| Running::start(&script, &game, &plan, &log_dir()));
         match started {
             Ok(run) => {
                 self.last_log = Some(run.log.clone());
                 self.running = Some(run);
+                self.run_kind = kind;
                 self.ended = None;
                 self.note = None;
                 self.tail.clear();
@@ -343,15 +456,31 @@ impl Launcher {
         }
     }
 
-    /// `--demo-starting`: the starting state with a stand-in script that only waits (screenshots; no game).
-    pub fn demo_start(&mut self) {
+    /// Ends every `victory.exe` this app did not start (Play then works again).
+    pub fn stop_others(&mut self) {
+        for pid in std::mem::take(&mut self.others) {
+            process::kill_tree(pid);
+        }
+        self.others = probe::victory_processes();
+    }
+
+    /// `--demo-starting` / `--demo-prepare`: those states with a stand-in script that only prints and waits
+    /// (screenshots; no game, no victory.exe).
+    pub fn demo_start(&mut self, prepare: bool) {
         let dir = std::env::temp_dir().join("el1xr-demo");
         let script = dir.join("wait.ps1");
+        let body = if prepare {
+            "param([string]$GameDir)\r\nWrite-Host 'Warming the shader cache from 14 archives (about 7 minutes the first time)...'\r\n\
+             Write-Output '    96 s  18000 shaders'\r\nStart-Sleep 60\r\n"
+        } else {
+            "param([string]$GameDir)\r\nWrite-Output 'Starting VIctory'\r\nStart-Sleep 60\r\n"
+        };
         let started = std::fs::create_dir_all(&dir)
-            .and_then(|_| std::fs::write(&script, "param([string]$GameDir)\r\nWrite-Output 'Starting VIctory'\r\nStart-Sleep 60\r\n"))
+            .and_then(|_| std::fs::write(&script, body))
             .and_then(|_| Running::start(&script, &dir, &Plan::default(), &dir));
         if let Ok(run) = started {
             self.running = Some(run);
+            self.run_kind = if prepare { RunKind::Prepare } else { RunKind::Game };
         }
     }
 
@@ -371,6 +500,7 @@ impl Launcher {
             {
                 let _ = this.update(cx, |this, cx| {
                     then(this, path, cx);
+                    this.refresh_checks();
                     this.save();
                     cx.notify();
                 });
@@ -378,6 +508,10 @@ impl Launcher {
         })
         .detach();
     }
+}
+
+pub fn local_app_data() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default()
 }
 
 pub fn log_dir() -> PathBuf {

@@ -229,10 +229,37 @@ impl Config {
     }
 
     pub fn load(path: &Path) -> Config {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|text| toml::from_str(&text).ok())
-            .unwrap_or_default()
+        Config::load_noting(path).0
+    }
+
+    /// Reads the file, keeping every value it understands: a value of a wrong type or an unknown choice (a file
+    /// from a newer or older app) resets that value only. A file that is not TOML is set aside as
+    /// `launcher.toml.bad`. Returns a short note for the player when anything was dropped.
+    pub fn load_noting(path: &Path) -> (Config, Option<String>) {
+        let Ok(text) = std::fs::read_to_string(path) else { return (Config::default(), None) };
+        let table: toml::Table = match text.parse() {
+            Ok(t) => t,
+            Err(_) => {
+                let bad = path.with_extension("toml.bad");
+                let _ = std::fs::rename(path, &bad);
+                return (Config::default(), Some("The settings file was unreadable: defaults are used (old file kept as launcher.toml.bad)".into()));
+            }
+        };
+        if let Ok(cfg) = Config::deserialize(toml::Value::Table(table.clone())) {
+            return (cfg, None);
+        }
+        let mut kept = toml::Table::new();
+        let mut dropped = Vec::new();
+        for (key, value) in table {
+            let one = toml::Table::from_iter([(key.clone(), value.clone())]);
+            if Config::deserialize(toml::Value::Table(one)).is_ok() {
+                kept.insert(key, value);
+            } else {
+                dropped.push(key);
+            }
+        }
+        let cfg = Config::deserialize(toml::Value::Table(kept)).unwrap_or_default();
+        (cfg, Some(format!("Some settings were reset: {}", dropped.join(", "))))
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
@@ -281,10 +308,28 @@ mod tests {
         assert_eq!(Config::load(&dir.path().join("none.toml")), Config::default());
         let bad = dir.path().join("bad.toml");
         std::fs::write(&bad, "preset = 12\n[[").unwrap();
-        assert_eq!(Config::load(&bad), Config::default());
+        let (cfg, note) = Config::load_noting(&bad);
+        assert_eq!(cfg, Config::default());
+        assert!(note.unwrap().contains("launcher.toml.bad"));
+        assert!(!bad.exists() && dir.path().join("bad.toml.bad").exists());
         let partial = dir.path().join("partial.toml");
         std::fs::write(&partial, "ray_tracing = \"software\"\n").unwrap();
         assert_eq!(Config::load(&partial).ray_tracing, RayTracing::Software);
+    }
+
+    #[test]
+    fn values_it_does_not_understand_reset_alone_and_the_folders_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("launcher.toml");
+        let text = "game_dir = 'D:\\GTA VI'\npreset = 'low_memory'\nray_tracing = 'path_traced'\nframe_gen = 'four'\n\
+                    skip_intro = true\nsomething_new = 3\n";
+        std::fs::write(&path, text).unwrap();
+        let (cfg, note) = Config::load_noting(&path);
+        assert_eq!(cfg.game_dir.as_deref(), Some(Path::new("D:\\GTA VI")));
+        assert!(cfg.skip_intro);
+        assert_eq!((cfg.preset, cfg.ray_tracing, cfg.frame_gen), (Preset::Balanced, RayTracing::Off, 0));
+        assert_eq!(note.as_deref(), Some("Some settings were reset: frame_gen, preset, ray_tracing"));
+        assert!(path.exists());
     }
 
     #[test]

@@ -34,25 +34,23 @@ jobs:
       run:
         working-directory: apps/el1xr-launcher
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: toolchain (rust-toolchain.toml)
-        run: rustup show active-toolchain || rustup toolchain install
-      - uses: actions/cache@v4
+      - name: Rust toolchain (apps/el1xr-launcher/rust-toolchain.toml)
+        run: rustup toolchain install
+      # Keyed by OS, toolchain and Cargo.lock, with fallbacks to older caches of the same job.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            apps/el1xr-launcher/target
-          key: launcher-${{ hashFiles('apps/el1xr-launcher/Cargo.lock') }}
+          workspaces: apps/el1xr-launcher -> target
+          shared-key: launcher-ci
+          cache-on-failure: true
       - name: tests (logic and the launcher script's -PrintEnv)
         run: cargo test --locked --lib --no-default-features
       - name: release build
         run: cargo build --locked --release
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: El1xr-launcher
           path: apps/el1xr-launcher/target/release/El1xr.exe
           retention-days: 14
-

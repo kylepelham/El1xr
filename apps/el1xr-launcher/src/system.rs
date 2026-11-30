@@ -45,7 +45,8 @@ pub struct Pc<'a> {
     pub memory: Memory,
     pub cache_free_mb: Option<u64>,
     pub tdr_delay: Option<u32>,
-    pub dxil: bool,
+    /// Source checkouts only (its shader tests use dxil.dll; the game does not): `None` for a package.
+    pub dxil: Option<bool>,
 }
 
 pub fn findings(pc: &Pc) -> Vec<Finding> {
@@ -100,11 +101,11 @@ pub fn findings(pc: &Pc) -> Vec<Finding> {
         )),
     }
 
-    if !pc.dxil {
+    if pc.dxil == Some(false) {
         out.push(finding(
-            Level::Bad,
-            "Shader validator (dxil.dll) not found.",
-            "Install the Windows 11 SDK (Visual Studio Installer, or the SDK download).",
+            Level::Warn,
+            "Shader validator (dxil.dll) not found",
+            "Only the source's shader tests use it: install the Windows 11 SDK to run them.",
         ));
     }
     out
@@ -125,7 +126,7 @@ mod tests {
             memory: Memory { ram_mb: ram_gb * 1024, commit_limit_mb: commit_gb * 1024, commit_free_mb: 0 },
             cache_free_mb: Some(500 * 1024),
             tdr_delay: Some(10),
-            dxil: true,
+            dxil: None,
         }
     }
 
@@ -157,10 +158,13 @@ mod tests {
         let mut p = pc(Some(&amd), 64, 128);
         p.cache_free_mb = Some(10 * 1024);
         p.tdr_delay = None;
-        p.dxil = false;
+        p.dxil = Some(false);
         let f = findings(&p);
-        assert_eq!(levels(&f), [Level::Warn, Level::Ok, Level::Warn, Level::Warn, Level::Bad]);
+        assert_eq!(levels(&f), [Level::Warn, Level::Ok, Level::Warn, Level::Warn, Level::Warn]);
         assert_eq!(f[3].what, "GPU timeout 2 s");
         assert_eq!(findings(&pc(None, 64, 128))[0].level, Level::Bad);
+        // A package never reports the validator: the game does not load it.
+        p.dxil = None;
+        assert_eq!(findings(&p).len(), 4);
     }
 }

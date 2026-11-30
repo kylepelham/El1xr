@@ -1,9 +1,7 @@
 //! Settings, Folders and PC: the folders and what this PC needs. Source: an El1xr checkout's options.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use el1xr_launcher::install::Install;
-use el1xr_launcher::probe;
 use el1xr_launcher::source::{self, Build};
 use el1xr_launcher::system::{self, Finding, Level};
 use gpui::prelude::FluentBuilder;
@@ -13,22 +11,8 @@ use super::widgets::{act, button, group, link, section_title, setting, status_wo
 use super::{Launcher, log_dir, theme};
 use theme::{S2, S3, S4};
 
-pub fn cache_dir(l: &Launcher) -> PathBuf {
-    l.cfg.cache_dir.clone().unwrap_or_else(|| {
-        std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default().join("victory").join("cache")
-    })
-}
-
 pub fn findings(l: &Launcher) -> Option<Vec<Finding>> {
-    let pc = l.pc.as_ref()?;
-    let victory_dir = l.install.as_ref().map(Install::built_exe).and_then(|e| e.parent().map(PathBuf::from));
-    Some(system::findings(&system::Pc {
-        card: l.card(),
-        memory: pc.memory,
-        cache_free_mb: probe::free_disk_mb(&cache_dir(l)),
-        tdr_delay: pc.tdr,
-        dxil: probe::dxil_found(victory_dir.as_deref()),
-    }))
+    l.findings.clone()
 }
 
 pub fn folder_rows(l: &mut Launcher, cx: &mut Context<Launcher>) -> Vec<AnyElement> {
@@ -55,7 +39,7 @@ pub fn folder_rows(l: &mut Launcher, cx: &mut Context<Launcher>) -> Vec<AnyEleme
 
 pub fn render(l: &mut Launcher, cx: &mut Context<Launcher>) -> AnyElement {
     let mut rows = folder_rows(l, cx);
-    let cache = cache_dir(l);
+    let cache = l.cache_dir();
     let custom = l.cfg.cache_dir.is_some();
     rows.push(setting(
         "Shader cache",

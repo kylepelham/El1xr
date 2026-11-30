@@ -147,14 +147,25 @@ pub fn format_amount(v: f32) -> String {
     s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
-/// PowerShell's single-quoted string.
+/// PowerShell's single-quoted string. PowerShell also takes U+2018..U+201B as single quotes, so
+/// those are doubled too.
 pub fn ps_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for c in s.chars() {
+        if matches!(c, '\'' | '\u{2018}'..='\u{201B}') {
+            out.push(c);
+        }
+        out.push(c);
+    }
+    out.push('\'');
+    out
 }
 
 /// The `-Command` text that runs `script` for `game_dir` with `plan`, plus `extra` parameters.
 pub fn command(script: &Path, game_dir: &Path, plan: &Plan, extra: &[&str]) -> String {
-    let mut cmd = format!("& {} -GameDir {}", ps_quote(&script.display().to_string()), ps_quote(&game_dir.display().to_string()));
+    // UTF-8 output: paths and names outside ASCII come back as they are.
+    let mut cmd = format!("[Console]::OutputEncoding = [Text.Encoding]::UTF8; & {} -GameDir {}", ps_quote(&script.display().to_string()), ps_quote(&game_dir.display().to_string()));
     for arg in &plan.args {
         cmd.push(' ');
         if arg.starts_with('-') && !arg.contains(' ') {

@@ -6,6 +6,7 @@ mod ui;
 use gpui::{App, AppContext, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 
 fn main() {
+    install_panic_hook();
     Application::new().run(|cx: &mut App| {
         // 1200 x 760, or less on a small display (it leaves room for the taskbar).
         let screen = cx.primary_display().map(|d| d.bounds().size);
@@ -24,12 +25,15 @@ fn main() {
                 let mut launcher = ui::Launcher::new(cx);
                 launcher.start_at(tab);
                 if std::env::args().any(|a| a == "--demo-starting") {
-                    launcher.demo_start();
+                    launcher.demo_start(false);
+                } else if std::env::args().any(|a| a == "--demo-prepare") {
+                    launcher.demo_start(true);
                 }
                 launcher
             })
         });
-        if made.is_err() {
+        if let Err(e) = made {
+            fail(&format!("El1xr could not open its window: {e:#}\n\nUpdate your graphics driver, then try again."));
             cx.quit();
             return;
         }
@@ -58,4 +62,31 @@ fn start_tab() -> ui::Start {
         Some("help") => ui::Start::Settings(ui::Section::Help),
         _ => ui::Start::Default,
     }
+}
+
+/// A line in `%APPDATA%\El1xr\logs\launcher.log` and an error box: the app has no console.
+fn fail(text: &str) {
+    let dir = el1xr_launcher::config::app_dir().join("logs");
+    let _ = std::fs::create_dir_all(&dir);
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let line = format!("{stamp} El1xr {}: {}\r\n", el1xr_launcher::install::version(), text.replace('\n', " "));
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("launcher.log")) {
+        use std::io::Write;
+        let _ = f.write_all(line.as_bytes());
+    }
+    el1xr_launcher::probe::error_box(text);
+}
+
+/// A panic (the release build aborts on one) is written down and shown before the app ends.
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let place = info.location().map(|l| format!(" at {}:{}", l.file(), l.line())).unwrap_or_default();
+        let what = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        fail(&format!("El1xr stopped on an error{place}: {what}\n\nThe log is in %APPDATA%\\El1xr\\logs\\launcher.log."));
+    }));
 }

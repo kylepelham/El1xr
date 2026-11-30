@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
-use windows::Win32::Foundation::ERROR_SUCCESS;
+use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12CreateDevice, D3D12_FEATURE_D3D12_OPTIONS5, D3D12_FEATURE_DATA_D3D12_OPTIONS5, ID3D12Device,
@@ -12,11 +12,15 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1,
 };
-use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::UI::Shell::{FOLDERID_Pictures, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
 use windows::core::{HSTRING, Interface, w};
 
 use crate::caps::{Adapter, VENDOR_NVIDIA};
@@ -24,7 +28,8 @@ use crate::system::Memory;
 
 const MB: u64 = 1024 * 1024;
 
-/// Every hardware graphics card.
+/// Every hardware graphics card, in DXGI's order: the first is the default adapter, the one
+/// VIctory's device is made on (`D3D12CreateDevice(None, ..)` in victory-gpu's host.rs).
 pub fn adapters() -> Vec<Adapter> {
     // SAFETY: plain DXGI calls; every returned interface is owned and released on drop.
     unsafe {
@@ -133,7 +138,8 @@ pub fn pictures_dir() -> PathBuf {
     std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default().join("Pictures")
 }
 
-/// Whether the shader validator VIctory needs is on this PC (the Windows SDK's, or one beside victory.exe).
+/// Whether the shader validator is on this PC (the Windows SDK's, or one beside victory.exe). Only a source
+/// checkout's shader tests use it; the game does not load it.
 pub fn dxil_found(victory_dir: Option<&Path>) -> bool {
     if victory_dir.is_some_and(|d| d.join("dxil.dll").is_file()) || std::env::var_os("VICTORY_DXIL").is_some() {
         return true;
@@ -141,4 +147,44 @@ pub fn dxil_found(victory_dir: Option<&Path>) -> bool {
     std::fs::read_dir(r"C:\Program Files (x86)\Windows Kits\10\bin")
         .map(|it| it.filter_map(Result::ok).any(|e| e.path().join(r"x64\dxil.dll").is_file()))
         .unwrap_or(false)
+}
+
+/// The roots of the fixed drives (no network, removable or optical drive is touched).
+pub fn fixed_drives() -> Vec<PathBuf> {
+    const DRIVE_FIXED: u32 = 3;
+    // SAFETY: plain queries on drive letters.
+    let mask = unsafe { GetLogicalDrives() };
+    (0..26u8)
+        .filter(|i| mask & (1 << i) != 0)
+        .map(|i| PathBuf::from(format!("{}:\\", (b'A' + i) as char)))
+        .filter(|root| unsafe { GetDriveTypeW(&HSTRING::from(root.as_os_str())) } == DRIVE_FIXED)
+        .collect()
+}
+
+/// The process ids of every running `victory.exe`.
+pub fn victory_processes() -> Vec<u32> {
+    let mut out = Vec::new();
+    // SAFETY: a process snapshot walked with a sized entry, closed after.
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return out };
+        let mut entry = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut more = Process32FirstW(snap, &mut entry).is_ok();
+        while more {
+            let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+            if String::from_utf16_lossy(&entry.szExeFile[..len]).eq_ignore_ascii_case("victory.exe") {
+                out.push(entry.th32ProcessID);
+            }
+            more = Process32NextW(snap, &mut entry).is_ok();
+        }
+        let _ = CloseHandle(snap);
+    }
+    out
+}
+
+/// A plain error box, for failures before or outside the window.
+pub fn error_box(text: &str) {
+    // SAFETY: two NUL-terminated strings; no owner window.
+    unsafe {
+        MessageBoxW(None, &HSTRING::from(text), &HSTRING::from("El1xr"), MB_OK | MB_ICONERROR);
+    }
 }

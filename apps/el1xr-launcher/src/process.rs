@@ -13,8 +13,14 @@ use crate::launch::{self, Plan};
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// `%SystemRoot%\System32\<rel>`: never a same-named program from the current folder or PATH.
+pub fn system32(rel: &str) -> PathBuf {
+    let root = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+    root.join("System32").join(rel)
+}
+
 fn powershell(command_text: &str, env: &BTreeMap<String, String>) -> Command {
-    let mut cmd = Command::new("powershell.exe");
+    let mut cmd = Command::new(system32(r"WindowsPowerShell\v1.0\powershell.exe"));
     cmd.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command_text]);
     // Only what this launch sets: never a VICTORY_* left in the app's own environment.
     for (k, _) in std::env::vars_os().filter(|(k, _)| k.to_string_lossy().starts_with("VICTORY_")) {
@@ -71,17 +77,21 @@ impl Running {
 
     /// Ends the script and every process it started (the game, a build).
     pub fn stop(&mut self) {
-        let pid = self.child.id().to_string();
-        let mut kill = Command::new("taskkill");
-        kill.args(["/PID", &pid, "/T", "/F"]).stdout(Stdio::null()).stderr(Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            kill.creation_flags(CREATE_NO_WINDOW);
-        }
-        let _ = kill.status();
+        kill_tree(self.child.id());
         let _ = self.child.wait();
     }
+}
+
+/// Ends process `pid` and every process it started.
+pub fn kill_tree(pid: u32) {
+    let mut kill = Command::new(system32("taskkill.exe"));
+    kill.args(["/PID", &pid.to_string(), "/T", "/F"]).stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        kill.creation_flags(CREATE_NO_WINDOW);
+    }
+    let _ = kill.status();
 }
 
 /// The last `lines` lines of a log, reading at most its last 64 KiB.
@@ -97,6 +107,30 @@ pub fn tail(path: &Path, lines: usize) -> Vec<String> {
     all[all.len().saturating_sub(lines)..].iter().map(|s| s.to_string()).collect()
 }
 
+/// What the shader preparation (`-Precompile -Warm -NoGame`) is doing, from its last lines:
+/// the step and the shaders translated so far (victory warm prints `   120 s  4000 shaders`).
+pub fn prepare_progress(lines: &[String]) -> String {
+    let mut step = "Preparing shaders";
+    let mut count = None;
+    for line in lines {
+        if line.contains("Warming the shader cache") {
+            step = "Reading the game's archives";
+        } else if line.contains("Precompiling the ray tracing") {
+            step = "Preparing ray tracing shaders";
+        } else if line.contains("Precompiling") {
+            step = "Preparing shaders";
+        }
+        let mut words = line.split_whitespace();
+        if let (Some(_), Some("s"), Some(n), Some("shaders")) = (words.next(), words.next(), words.next(), words.next()) {
+            count = n.parse::<u64>().ok();
+        }
+    }
+    match count {
+        Some(n) => format!("{step}: {n} done"),
+        None => step.to_string(),
+    }
+}
+
 /// The newest `game-*.log` in `log_dir`.
 pub fn newest_log(log_dir: &Path) -> Option<PathBuf> {
     std::fs::read_dir(log_dir)
@@ -110,6 +144,17 @@ pub fn newest_log(log_dir: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preparation_progress_reads_the_warm_lines() {
+        let lines = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(prepare_progress(&[]), "Preparing shaders");
+        assert_eq!(
+            prepare_progress(&lines(&["Warming the shader cache from 12 archives (about 7 minutes the first time)...", "    41 s  6000 shaders"])),
+            "Reading the game's archives: 6000 done"
+        );
+        assert_eq!(prepare_progress(&lines(&["Precompiling the shaders of shaders.rpf, the game and its DLLs into the cache..."])), "Preparing shaders");
+    }
 
     #[test]
     fn tail_keeps_the_last_lines() {

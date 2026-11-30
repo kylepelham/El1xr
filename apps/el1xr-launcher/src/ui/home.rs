@@ -1,8 +1,8 @@
 //! Home: one decision. Play, a status line, how it should look, ray tracing.
 
 use el1xr_launcher::config::{Preset, RayTracing};
-use el1xr_launcher::system::{self, Level};
-use el1xr_launcher::probe;
+use el1xr_launcher::process;
+use el1xr_launcher::system::Level;
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnimationExt, AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
@@ -11,7 +11,7 @@ use gpui::{
 
 use super::motion::{FAST, anim};
 use super::widgets::{act, choice_rows, clickable, hover_fill, link, switch};
-use super::{Launcher, Section, View, theme};
+use super::{Launcher, RunKind, Section, View, theme};
 use theme::{R_LG, S1, S2, S3, S4, S5, S6, S7};
 
 pub fn render(l: &mut Launcher, cx: &mut Context<Launcher>) -> Div {
@@ -72,18 +72,21 @@ fn sunset() -> Div {
     div().absolute().top(px(32.)).right(px(80.)).size(px(size)).child(sun).child(horizon)
 }
 
-/// Starting, building or running, from the script's last lines.
-fn phase(l: &Launcher) -> Option<&'static str> {
+/// Preparing shaders, building, starting or running, from the run's kind and the script's last lines.
+fn phase(l: &Launcher) -> Option<String> {
     let run = l.running.as_ref()?;
+    if l.run_kind == RunKind::Prepare {
+        return Some(process::prepare_progress(&l.tail));
+    }
     let last = l.tail.join("\n");
     Some(if last.contains("Compiling") || last.contains("Building VIctory") {
-        "Building El1xr"
+        "Building El1xr".into()
     } else if last.contains("Precompiling") || last.contains("Warming") {
-        "Preparing shaders"
+        process::prepare_progress(&l.tail)
     } else if run.started.elapsed().as_secs() < 20 {
-        "Starting"
+        "Starting".into()
     } else {
-        "Running"
+        "Running".into()
     })
 }
 
@@ -105,6 +108,19 @@ fn play_button(l: &mut Launcher, cx: &mut Context<Launcher>) -> AnyElement {
             .child(label("Stop", theme::text()))
             .when(working, |d| d.child(shimmer()));
         return hover_fill(l, "stop".into(), theme::chosen(), theme::hover(), el, cx);
+    }
+    if !l.others.is_empty() {
+        // A game this app did not start (play.cmd, or one left over): Play would start a second one.
+        let el = clickable("stop-others", cx, act(|l, _| l.stop_others()))
+            .w(px(220.))
+            .h(px(58.))
+            .rounded(px(theme::R_MD))
+            .flex()
+            .items_center()
+            .justify_center()
+            .shadow(theme::lift())
+            .child(label("Stop", theme::text()));
+        return hover_fill(l, "stop-others".into(), theme::chosen(), theme::hover(), el, cx);
     }
     if l.missing().is_some() {
         return base.bg(theme::raised()).child(label("Play", theme::faint())).into_any_element();
@@ -155,6 +171,8 @@ fn status(l: &mut Launcher, cx: &mut Context<Launcher>) -> Div {
     let (text, color): (String, gpui::Rgba) = if let Some(p) = phase(l) {
         let s = l.running.as_ref().map_or(0, |r| r.started.elapsed().as_secs());
         (format!("{p}  {}:{:02}", s / 60, s % 60), theme::text())
+    } else if !l.others.is_empty() {
+        ("El1xr is already running".into(), theme::text())
     } else if let Some(m) = l.missing() {
         (m, theme::warn())
     } else if let Some(n) = l.note.clone() {
@@ -173,6 +191,8 @@ fn status(l: &mut Launcher, cx: &mut Context<Launcher>) -> Div {
             l.step = 0;
             l.go(View::FirstRun);
         })));
+    } else if l.running.is_some() && l.run_kind == RunKind::Prepare {
+        col = col.child(div().text_size(px(theme::T_SMALL)).text_color(theme::faint()).child("Once per version, about 10 minutes"));
     } else if let Some(line) = l.tail.last().filter(|_| l.running.is_some()) {
         col = col.child(div().max_w(px(420.)).truncate().font_family(theme::MONO).text_size(px(12.)).text_color(theme::faint()).child(line.clone()));
     }
@@ -219,13 +239,7 @@ fn pc_card(l: &mut Launcher, cx: &mut Context<Launcher>) -> AnyElement {
     let (title, line, color) = match &l.pc {
         None => ("Reading this PC".to_string(), String::new(), theme::muted()),
         Some(pc) => {
-            let found = system::findings(&system::Pc {
-                card: l.card(),
-                memory: pc.memory,
-                cache_free_mb: None,
-                tdr_delay: pc.tdr,
-                dxil: probe::dxil_found(l.install.as_ref().and_then(|i| i.built_exe().parent().map(|p| p.to_path_buf())).as_deref()),
-            });
+            let found = l.findings.clone().unwrap_or_default();
             let worst = found.iter().map(|f| f.level).max_by_key(|lv| match lv {
                 Level::Ok => 0,
                 Level::Warn => 1,

@@ -1,6 +1,6 @@
 //! If it crashes: the log, copying it, the folders, and what fixes most crashes.
 
-use el1xr_launcher::process;
+use el1xr_launcher::{install, process};
 use gpui::{AnyElement, ClipboardItem, Context, IntoElement, ParentElement, Styled, div, px};
 
 use super::widgets::{act, button, group, section_title, setting};
@@ -37,6 +37,13 @@ pub fn render(l: &mut Launcher, cx: &mut Context<Launcher>) -> AnyElement {
         Some(p) if p.is_dir() => cx.open_with_system(p),
         _ => l.note = Some("No photos yet".into()),
     }));
+    // F12 screenshots: victory-gpu's screenshot.rs writes %USERPROFILE%\Pictures\Neptune (not the shell's
+    // Pictures folder, which OneDrive may move).
+    let shots = std::env::var_os("USERPROFILE").map(|p| install::screenshot_dir(std::path::Path::new(&p)));
+    let open_shots = button(l, "open-shots", "Open", cx, act(move |l, cx| match &shots {
+        Some(p) if p.is_dir() => cx.open_with_system(p),
+        _ => l.note = Some("No screenshots yet: F12 in the game takes one".into()),
+    }));
     let open_crash = button(l, "open-crashes", "Open", cx, act(move |l, cx| {
         if crashes.is_file() {
             cx.open_with_system(&crashes);
@@ -70,7 +77,8 @@ pub fn render(l: &mut Launcher, cx: &mut Context<Launcher>) -> AnyElement {
             setting("Last game", last, copy),
             setting("Logs", "", open_logs),
             setting("Crash log", "", open_crash),
-            setting("Photos", "Pictures\\GTA VI", open_photos),
+            setting("Photos", "Photo Studio, Pictures\\GTA VI", open_photos),
+            setting("Screenshots", "F12, Pictures\\Neptune", open_shots),
         ]))
         .child(section_title("What to try"))
         .child(group(tip_rows))

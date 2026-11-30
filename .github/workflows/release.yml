@@ -18,6 +18,9 @@ concurrency:
 env:
   CARGO_INCREMENTAL: "0"
   CARGO_TERM_COLOR: never
+  # Both executables link the C runtime statically: players need no Visual C++ Redistributable.
+  # Only this workflow sets it; development builds (python tools/dev.py build) are unchanged.
+  RUSTFLAGS: "-C target-feature=+crt-static"
 
 jobs:
   package:
@@ -65,8 +68,11 @@ jobs:
         if: hashFiles('apps/el1xr-launcher/Cargo.toml') != ''
         working-directory: apps/el1xr-launcher
         run: cargo build --release --locked
+      - name: No Visual C++ runtime import (static CRT)
+        shell: pwsh
+        run: python tools/package_release.py --check-imports third_party/victory/target/release/victory.exe apps/el1xr-launcher/target/release/El1xr.exe
       - name: Package (file list and forbidden files checked)
-        run: python tools/package_release.py --crate-list --out dist
+        run: python tools/package_release.py --crate-list --notices --out dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: El1xr-${{ steps.version.outputs.version }}-win64
@@ -107,7 +113,17 @@ jobs:
           prerelease=()
           case "$TAG" in *-*) prerelease=(--prerelease) ;; esac
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-            gh release upload "$TAG" "dist/$zip" "dist/$zip.sha256" --clobber --repo "$GITHUB_REPOSITORY"
+            # A re-run never replaces a published file: it adds only what is missing, else fails.
+            have=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets -q '.assets[].name')
+            missing=()
+            for f in "$zip" "$zip.sha256"; do
+              grep -qxF "$f" <<< "$have" || missing+=("dist/$f")
+            done
+            if [ ${#missing[@]} -eq 0 ]; then
+              echo "::error::$TAG already has $zip; delete it on the release page to publish again" >&2
+              exit 1
+            fi
+            gh release upload "$TAG" "${missing[@]}" --repo "$GITHUB_REPOSITORY"
           else
             gh release create "$TAG" "dist/$zip" "dist/$zip.sha256" --repo "$GITHUB_REPOSITORY" --verify-tag \
               --title "El1xr $VERSION" --notes-file notes.md --generate-notes "${prerelease[@]}"

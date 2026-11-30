@@ -113,8 +113,10 @@ fn the_command_quotes_paths_and_values() {
     let text = command(Path::new(r"C:\x\lancer_victory.ps1"), Path::new(r"D:\GTA VI"), &p, &["-PrintEnv"]);
     assert_eq!(
         text,
-        r"& 'C:\x\lancer_victory.ps1' -GameDir 'D:\GTA VI' -VictoryExe 'C:\Kyle''s games\victory.exe' -Quality -PrintEnv -Override @{ VICTORY_AMBIENT_DAY = '0.25,cap=8' }; exit $LASTEXITCODE"
+        r"[Console]::OutputEncoding = [Text.Encoding]::UTF8; & 'C:\x\lancer_victory.ps1' -GameDir 'D:\GTA VI' -VictoryExe 'C:\Kyle''s games\victory.exe' -Quality -PrintEnv -Override @{ VICTORY_AMBIENT_DAY = '0.25,cap=8' }; exit $LASTEXITCODE"
     );
+    assert_eq!(ps_quote("D:\\It\u{2019}s [1]"), "'D:\\It\u{2019}\u{2019}s [1]'");
+    assert_eq!(ps_quote("\u{2018}a\u{201B}'"), "'\u{2018}\u{2018}a\u{201B}\u{201B}'''");
     assert_eq!(format_amount(0.3), "0.3");
     assert_eq!(format_amount(1.0), "1");
     assert_eq!(format_amount(0.0), "0");
@@ -134,7 +136,8 @@ mod script {
     }
 
     fn fake() -> Fake {
-        let dir = tempfile::tempdir().unwrap();
+        // A curly apostrophe (a PowerShell quote), brackets (a PowerShell wildcard) and non-ASCII in every path.
+        let dir = tempfile::Builder::new().prefix("El1xr It\u{2019}s [1] \u{e9}t\u{e9} ").tempdir().unwrap();
         let script = dir.path().join("lancer_victory.ps1");
         std::fs::write(&script, EMBEDDED_LAUNCHER).unwrap();
         let game = dir.path().join("game");
