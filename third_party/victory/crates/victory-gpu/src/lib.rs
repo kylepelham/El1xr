@@ -340,6 +340,8 @@ mod shadow;
 mod copy_profile;
 #[cfg(windows)]
 mod copy_again;
+#[cfg(windows)]
+mod card_compare_top;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod trace_va;
 #[cfg(windows)]
