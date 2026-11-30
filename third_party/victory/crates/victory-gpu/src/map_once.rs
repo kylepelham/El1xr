@@ -80,29 +80,55 @@ pub fn took_lock() {
 }
 
 /// [calls, ranges, pages, locks, µs in all, longest µs, calls of 5 ms or more,
-/// calls mapped at once] since the last line.
-static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// calls mapped at once, µs draining earlier copies, µs landing card writes,
+/// longest drain µs, longest landing µs] since the last line.
+static COUNTS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 const ONCE: usize = 7;
 
-/// A copy being timed (`VICTORY_REMAP_TIMING=1`).
-pub(crate) struct Timed(Option<(Instant, u64)>);
+/// What a copy does before it maps ([`Timed::mark`]).
+#[derive(Clone, Copy)]
+pub(crate) enum Before {
+    /// Copies asked for behind earlier calls mapped (`crate::alias_later::drain`).
+    Drain = 0,
+    /// Card writes to the pages landed (`VICTORY_LAND_BEFORE_REMAP`).
+    Land = 1,
+}
+
+/// A copy being timed (`VICTORY_REMAP_TIMING=1`): when it began, the locks
+/// taken on its thread then, when the last [`Timed::mark`] was, and the µs of
+/// each [`Before`] step.
+pub(crate) struct Timed(Option<(Instant, u64, Instant, [u64; 2])>);
 
 pub(crate) fn begin() -> Timed {
-    Timed(timing().then(|| (Instant::now(), TAKEN.with(Cell::get))))
+    Timed(timing().then(|| {
+        let now = Instant::now();
+        (now, TAKEN.with(Cell::get), now, [0; 2])
+    }))
 }
 
 impl Timed {
+    /// The step `step` before mapping ended (its time is from the last mark).
+    pub(crate) fn mark(&mut self, step: Before) {
+        if let Some((_, _, last, steps)) = &mut self.0 {
+            let now = Instant::now();
+            steps[step as usize] += now.duration_since(*last).as_micros() as u64;
+            *last = now;
+        }
+    }
+
     /// The copy ended: `ranges` ranges of `pages` pages in all.
     pub(crate) fn end(self, ranges: u64, pages: u64, ok: bool) {
-        let Some((began, taken)) = self.0 else {
+        let Some((began, taken, _, [drain, land])) = self.0 else {
             return;
         };
         let us = began.elapsed().as_micros() as u64;
         let locks = TAKEN.with(Cell::get) - taken;
-        for (i, n) in [(0, 1), (1, ranges), (2, pages), (3, locks), (4, us)] {
+        for (i, n) in [(0, 1), (1, ranges), (2, pages), (3, locks), (4, us), (8, drain), (9, land)] {
             COUNTS[i].fetch_add(n, Relaxed);
         }
-        COUNTS[5].fetch_max(us, Relaxed);
+        for (i, n) in [(5, us), (10, drain), (11, land)] {
+            COUNTS[i].fetch_max(n, Relaxed);
+        }
         if us >= SLOW.as_micros() as u64 {
             COUNTS[6].fetch_add(1, Relaxed);
         }
@@ -113,6 +139,9 @@ impl Timed {
                 locks,
                 ok,
                 ms = us as f64 / 1e3,
+                drain_ms = drain as f64 / 1e3,
+                land_ms = land as f64 / 1e3,
+                map_ms = us.saturating_sub(drain + land) as f64 / 1e3,
                 "slow page-mapping copy (VICTORY_REMAP_TIMING)"
             );
         }
@@ -143,7 +172,7 @@ fn line() {
 }
 
 /// The 5 s line from the counts.
-fn summary(c: &[u64; 8], secs: f64) -> String {
+fn summary(c: &[u64; 12], secs: f64) -> String {
     let per_call = |n: u64| {
         if c[0] == 0 {
             0.0
@@ -152,7 +181,7 @@ fn summary(c: &[u64; 8], secs: f64) -> String {
         }
     };
     format!(
-        "page-mapping copies over {secs:.0} s (VICTORY_REMAP_TIMING): {} calls, {} ranges ({:.1} a call), {} pages, {} locks taken ({:.1} a call), {:.1} ms in them, the longest {:.2} ms, {} of 5 ms or more, {} mapped at once (VICTORY_MAP_ONCE)",
+        "page-mapping copies over {secs:.0} s (VICTORY_REMAP_TIMING): {} calls, {} ranges ({:.1} a call), {} pages, {} locks taken ({:.1} a call), {:.1} ms in them, the longest {:.2} ms, {} of 5 ms or more, {} mapped at once (VICTORY_MAP_ONCE); before mapping: {:.1} ms draining earlier copies (the longest {:.2} ms), {:.1} ms landing card writes (the longest {:.2} ms)",
         c[0],
         c[1],
         per_call(c[1]),
@@ -163,6 +192,10 @@ fn summary(c: &[u64; 8], secs: f64) -> String {
         c[5] as f64 / 1e3,
         c[6],
         c[ONCE],
+        c[8] as f64 / 1e3,
+        c[10] as f64 / 1e3,
+        c[9] as f64 / 1e3,
+        c[11] as f64 / 1e3,
     )
 }
 
@@ -172,7 +205,7 @@ mod tests {
 
     #[test]
     fn the_line_says_ranges_and_locks_a_call() {
-        let line = summary(&[4, 10, 40, 22, 12_500, 9_000, 1, 3], 5.0);
+        let line = summary(&[4, 10, 40, 22, 12_500, 9_000, 1, 3, 600, 8_000, 400, 7_500], 5.0);
         assert!(
             line.contains("4 calls, 10 ranges (2.5 a call), 40 pages, 22 locks taken (5.5 a call)"),
             "{line}"
@@ -183,7 +216,24 @@ mod tests {
             ),
             "{line}"
         );
-        assert!(summary(&[0; 8], 5.0).contains("0 ranges (0.0 a call)"));
+        assert!(
+            line.contains("0.6 ms draining earlier copies (the longest 0.40 ms), 8.0 ms landing card writes (the longest 7.50 ms)"),
+            "{line}"
+        );
+        assert!(summary(&[0; 12], 5.0).contains("0 ranges (0.0 a call)"));
+    }
+
+    #[test]
+    fn marks_charge_the_time_since_the_last_mark() {
+        let mut timed = Timed(Some((Instant::now(), 0, Instant::now(), [0; 2])));
+        std::thread::sleep(Duration::from_millis(3));
+        timed.mark(Before::Drain);
+        timed.mark(Before::Land);
+        let [drain, land] = timed.0.unwrap().3;
+        assert!(drain >= 3_000 && land < drain, "{drain} {land}");
+        let mut off = Timed(None);
+        off.mark(Before::Land);
+        assert!(off.0.is_none());
     }
 
     #[test]

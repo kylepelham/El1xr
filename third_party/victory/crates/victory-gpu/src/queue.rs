@@ -1562,7 +1562,7 @@ extern "system" fn copy_page_mappings(
         unsafe { std::slice::from_raw_parts(batches, count as usize) }
     });
     let mut ok = true;
-    let timed = crate::map_once::begin();
+    let mut timed = crate::map_once::begin();
     let (mut ranges_asked, mut pages_asked) = (0u64, 0u64);
     let later = alias_later_mapper(this);
     // With `VICTORY_MAP_ONCE=1`: the ranges gathered and mapped at once ([`crate::map_once`]).
@@ -1571,6 +1571,7 @@ extern "system" fn copy_page_mappings(
     if later.is_none() {
         // What was asked for behind earlier calls lands first.
         crate::alias_later::drain();
+        timed.mark(crate::map_once::Before::Drain);
         // With `VICTORY_LAND_BEFORE_REMAP=1`: and the flights sent ahead whose shaders may write
         // the pages (`crate::host::land_before_remap`).
         #[cfg(windows)]
@@ -1583,6 +1584,7 @@ extern "system" fn copy_page_mappings(
             let len: u64 = ranges.iter().map(|r| u64::from(r.count) * PAGE).sum();
             crate::host::land_before_remap(b.destination, len);
         }
+        timed.mark(crate::map_once::Before::Land);
     }
     let mut ops: Vec<crate::alias_later::AliasOp> = Vec::new();
     let mut op = |to: u64, from: u64, len: u64, constant: bool| {
