@@ -87,6 +87,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_CHAR_KEEP_STRICT", "Character texture slots never show another texture while they load."),
     ("VICTORY_CLAMP_NO_GLOBAL_UAV", "Drops redundant global UAV barrier after indirect argument clamps."),
     ("VICTORY_CLEAN_LOCKFREE", "Clean checks read atomic page stamps with no lock on the host copy."),
+    ("VICTORY_CLOSE_DROP", "Drops a frame's work when its list will not close instead of ending."),
     ("VICTORY_COMPARE_APART", "Runs the card copy compare in its own submission after the game's lists."),
     ("VICTORY_COMPUTE_QUAD_LOD", "Compute texture samples pick their mip from lane quads, not level 0."),
     ("VICTORY_CONSOLE_FORMATS", "Targets in console-only colour formats get a host stand-in, not none."),
