@@ -62,6 +62,7 @@ pub(crate) mod batch_send;
 mod bench;
 pub(crate) mod join;
 pub(crate) mod serial;
+mod show_whole;
 
 /// The card's tile: 64 KiB.
 const TILE: u64 = 64 << 10;
@@ -879,6 +880,24 @@ impl Tiled {
     /// (the title's or the card's own): the first of them that has tiles
     /// and was written since they were given. Whether it changed.
     fn shown_locked(&self, given: &Given, named: u32) -> bool {
+        let old = self.shown_by(given, named, false);
+        // `VICTORY_TILES_SHOW_WHOLE=1`: never past a smaller level without written tiles.
+        let shown = if show_whole::on() {
+            let whole = self.shown_by(given, named, true);
+            show_whole::note(old, whole);
+            whole
+        } else {
+            old
+        };
+        let changed = self.shown.swap(shown, Ordering::Release) != shown;
+        if changed {
+            crate::resource::bump_view_epoch();
+        }
+        changed
+    }
+
+    /// The first level a view may show by [`show_whole::first`]'s rule (`whole`).
+    fn shown_by(&self, given: &Given, named: u32, whole: bool) -> u32 {
         let has = |level: u32| level < 32 && named & (1 << level) != 0;
         let first_packed = self.standard.len() as u32;
         let with_tiles = |level: u32| {
@@ -889,12 +908,7 @@ impl Tiled {
             };
             given_tiles && given.fresh & (1 << level) == 0
         };
-        let shown = (0..self.levels).find(|&level| has(level) && with_tiles(level)).unwrap_or(u32::MAX);
-        let changed = self.shown.swap(shown, Ordering::Release) != shown;
-        if changed {
-            crate::resource::bump_view_epoch();
-        }
-        changed
+        show_whole::first(self.levels, whole, |level| has(level) && with_tiles(level))
     }
 
     /// The first level a view of the texture may show; `None` while no

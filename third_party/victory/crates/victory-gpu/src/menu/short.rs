@@ -368,6 +368,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_TILES_BATCH_SEND", "Queues tile mapping calls onto victory-send without waiting per texture."),
     ("VICTORY_TILES_JOIN", "Joins consecutive mip regions and heap ranges in tile mapping calls."),
     ("VICTORY_TILES_SERIAL", "Makes tile mapping calls one at a time instead of side by side."),
+    ("VICTORY_TILES_SHOW_WHOLE", "Textures never show a mip level that has no memory yet (dark skin on full cards)."),
     ("VICTORY_TILE_ARGS_WATCH", "Logs the indirect records skin lighting draws ran with, per draw."),
     ("VICTORY_TILE_ARGS_WATCH_RESOLVE", "Adds the skin scattering resolve draws to the tile args watch."),
     ("VICTORY_TITLE_BOOST", "Keeps the priority boost on when the title asks to turn it off."),
