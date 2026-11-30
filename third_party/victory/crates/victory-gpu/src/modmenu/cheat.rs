@@ -342,6 +342,15 @@ enum Phase {
         seat: bool,
         since: Instant,
     },
+    /// Made; [`super::place`] is placing it (outside this state's lock) before the seat.
+    Placing {
+        label: String,
+        seat: bool,
+        since: Instant,
+        handle: u32,
+        vehicle: [u64; 2],
+        asked: Instant,
+    },
 }
 
 #[derive(Debug)]
@@ -953,6 +962,48 @@ unsafe fn give_call<B>(
 }
 
 /// The game-thread step (the title thread that reads input).
+/// How long a spawn waits for [`super::place`] (two placements and their upright checks).
+pub const PLACE_MAX: Duration = Duration::from_secs(8);
+
+/// A vehicle made (and placed): seats the player when asked and ends the request.
+///
+/// # Safety
+/// On the title thread, the image checked.
+#[allow(clippy::too_many_arguments)]
+unsafe fn made(
+    s: &mut State,
+    base: usize,
+    label: &str,
+    seat: bool,
+    since: Instant,
+    h: u32,
+    v: [u64; 2],
+    log: &mut Vec<String>,
+) {
+    let seated = if seat {
+        unsafe { put_in(base, v) }
+    } else {
+        String::new()
+    };
+    s.note = format!(
+        "Spawned {label}{}",
+        if seat {
+            format!(", {seated}")
+        } else {
+            String::new()
+        }
+    );
+    let line = format!(
+        "vehicle {label}: made, handle {h:#x}, reference {:#x} {:#x} after {} ms {seated}",
+        v[0],
+        v[1],
+        since.elapsed().as_millis()
+    );
+    let ok = !seat || line.contains("in the driver's seat");
+    done(s, ok, &line);
+    log.push(line);
+}
+
 pub fn tick() {
     if !enabled() {
         return;
@@ -1038,52 +1089,37 @@ pub fn tick() {
                 let handle = (base + LAST_SPAWNED) as *const u32;
                 let h = handle.read();
                 if h & NO_HANDLE != NO_HANDLE {
-                    let line = match vehicle_ref(base, h) {
+                    match vehicle_ref(base, h) {
                         Ok(v) => {
                             s.vehicle = Some(v);
                             super::rawcall::note(None, Some(v));
-                            let placed = if super::place::on() {
-                                match player_ref(base) {
-                                    Ok(p) => {
-                                        let mut call = |hash: u64, a: &[u64]| {
-                                            let e = super::native_entry(hash)?;
-                                            // A scanned handler, on the title thread (the block's contract).
-                                            super::natives::invoke(e, a).ok()
-                                        };
-                                        super::place::place(&mut call, p, v)
+                            match (super::place::on(), player_ref(base)) {
+                                (true, Ok(p)) => {
+                                    super::place::request(p, v);
+                                    s.phase = Phase::Placing {
+                                        label,
+                                        seat,
+                                        since,
+                                        handle: h,
+                                        vehicle: v,
+                                        asked: Instant::now(),
+                                    };
+                                }
+                                (on, p) => {
+                                    if on && let Err(e) = p {
+                                        log.push(format!("vehicle {label}: placement: {e}"));
                                     }
-                                    Err(e) => format!("placement: {e}"),
+                                    made(&mut s, base, &label, seat, since, h, v, &mut log);
                                 }
-                            } else {
-                                String::new()
-                            };
-                            if !placed.is_empty() {
-                                log.push(format!("vehicle {label}: {placed}"));
                             }
-                            let seated = if seat { put_in(base, v) } else { String::new() };
-                            s.note = format!(
-                                "Spawned {label}{}",
-                                if seat {
-                                    format!(", {seated}")
-                                } else {
-                                    String::new()
-                                }
-                            );
-                            format!(
-                                "vehicle {label}: made, handle {h:#x}, reference {:#x} {:#x} after {} ms {seated}",
-                                v[0],
-                                v[1],
-                                since.elapsed().as_millis()
-                            )
                         }
                         Err(e) => {
                             s.note = format!("Spawned {label}");
-                            format!("vehicle {label}: made, handle {h:#x}, {e}")
+                            let line = format!("vehicle {label}: made, handle {h:#x}, {e}");
+                            done(&mut s, !seat, &line);
+                            log.push(line);
                         }
-                    };
-                    let ok = !seat || line.contains("in the driver's seat");
-                    done(&mut s, ok, &line);
-                    log.push(line);
+                    }
                 } else if since.elapsed() > SPAWN_WAIT {
                     s.note = format!("{label} did not appear");
                     let l = format!("{label} did not appear");
@@ -1096,6 +1132,36 @@ pub fn tick() {
                     s.phase = Phase::Spawning { label, seat, since };
                 }
             }
+            Phase::Placing {
+                label,
+                seat,
+                since,
+                handle,
+                vehicle,
+                asked,
+            } => match super::place::take_done(vehicle) {
+                Some(l) => {
+                    log.push(format!("vehicle {label}: {l}"));
+                    made(&mut s, base, &label, seat, since, handle, vehicle, &mut log);
+                }
+                None if asked.elapsed() > PLACE_MAX => {
+                    log.push(format!(
+                        "vehicle {label}: placement not done in {} s, seated where it is",
+                        PLACE_MAX.as_secs()
+                    ));
+                    made(&mut s, base, &label, seat, since, handle, vehicle, &mut log);
+                }
+                None => {
+                    s.phase = Phase::Placing {
+                        label,
+                        seat,
+                        since,
+                        handle,
+                        vehicle,
+                        asked,
+                    }
+                }
+            },
             p => s.phase = p,
         }
         let wants = std::mem::take(&mut s.wants);
@@ -1138,7 +1204,12 @@ pub fn tick() {
                 Want::Seat => {
                     let last = s.vehicle;
                     let line = match (&mut s.phase, last) {
-                        (Phase::Loading { seat, .. } | Phase::Spawning { seat, .. }, _) => {
+                        (
+                            Phase::Loading { seat, .. }
+                            | Phase::Spawning { seat, .. }
+                            | Phase::Placing { seat, .. },
+                            _,
+                        ) => {
                             *seat = true;
                             "seat once the vehicle is made".into()
                         }

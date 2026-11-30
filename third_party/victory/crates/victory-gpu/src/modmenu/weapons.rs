@@ -287,6 +287,8 @@ unsafe fn slot_of(base: usize, inv: usize, victim: u32) -> Option<u32> {
 
 /// A weapons step longer than this is logged (it holds the title thread).
 pub const SLOW: Duration = Duration::from_millis(20);
+/// How often waiting jobs are stepped (each step walks the inventory once).
+pub const RETRY_EVERY: Duration = Duration::from_millis(150);
 pub const EQUIP_TRIES: Duration = Duration::from_secs(4);
 pub const DROP_WAIT: Duration = Duration::from_millis(1500);
 /// How long after [`DROP_WAIT`] a swap waits for the drawn weapon to reach the hand.
@@ -340,12 +342,15 @@ struct State {
     /// Jobs, and whether each is quiet (led to by another: logged, not reported).
     jobs: Vec<(Job, bool)>,
     items: Vec<Item>,
+    /// When the jobs were last stepped.
+    stepped: Option<Instant>,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
     checked: None,
     jobs: Vec::new(),
     items: Vec::new(),
+    stepped: None,
 });
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -452,7 +457,12 @@ pub fn word(t: &str, raw: &str) -> bool {
         },
         _ => return false,
     };
-    lock(&STATE).jobs.push((job, false));
+    let mut s = lock(&STATE);
+    // A menu asks for the list or the inventory again while the last ask waits: one is enough.
+    if matches!(job, Job::List | Job::Inventory) && s.jobs.iter().any(|(j, _)| *j == job) {
+        return true;
+    }
+    s.jobs.push((job, false));
     true
 }
 
@@ -1045,6 +1055,16 @@ pub fn tick(native: &mut Native) {
     if s.jobs.is_empty() {
         return;
     }
+    // Only jobs waiting for their time or retrying (equip, drop, after): no inventory walk more
+    // often than every RETRY_EVERY.
+    let waiting = s
+        .jobs
+        .iter()
+        .all(|(j, _)| matches!(j, Job::Equip { .. } | Job::Drop { .. } | Job::After { .. }));
+    if waiting && s.stepped.is_some_and(|t| t.elapsed() < RETRY_EVERY) {
+        return;
+    }
+    s.stepped = Some(Instant::now());
     let Some(base) = super::image_base() else {
         return;
     };

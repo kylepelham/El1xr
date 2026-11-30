@@ -344,6 +344,7 @@ pub fn game_tick() {
     pedspawn::tick(&mut native);
     spawn::tick(&mut native);
     cheat::tick();
+    place::tick();
     survey::tick(&mut native);
     actions::tick(&mut native);
     weapons::tick(&mut native);
