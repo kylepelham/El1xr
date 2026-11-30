@@ -1135,3 +1135,94 @@ def test_a_moving_request_forgets_the_spot_and_a_slow_settle_is_recorded(tmp_pat
     s.feed(window(), 130.0)
     s.feed(game.answer(), 131.0)
     assert game.seen[-1][-1] == "script teleport=1,2,3", "gpud --no-same-spot"
+
+
+# gpud --status throughput (tools/dev_gpudstat.py) -------------------------------------------------------------------
+
+
+def test_the_serve_loop_writes_its_states_and_requests_to_the_history(tmp_path):
+    import dev_gpudstat
+    root = tmp_path / "serve"
+    now = [5000.0]
+    s = dev_serve.Server(root, float("inf"), tmp_path / "snaps", {"log": "x", "launch": 3}, out=lambda line: None,
+                         clock=lambda: now[0])
+    s.ready = True
+    game = Game(root)
+    r = submit(root, script="teleport=1,2,3", snap=False)
+    now[0] = 5010.0
+    s.feed(window(), 30.0)
+    s.feed(game.answer(), 31.0)
+    s.feed(TRAINER_OK, 32.0)
+    now[0] = 5100.0
+    s.feed(DS.format(mbs=400.0), 32.0 + dev_serve.SETTLE_WAIT_S + 1)
+    assert s.job is None
+    now[0] = 5130.0
+    s.feed("", 120.0)
+    st = json.loads((root / "status.json").read_text())
+    assert st["state"] == "idle" and st["state_since"] == 5130.0
+    hist = [json.loads(x) for x in (root / "history.jsonl").read_text().splitlines()]
+    assert [(e["kind"], e.get("state")) for e in hist] == [("state", "boot"), ("request", None), ("state", "serving")]
+    assert hist[0]["launch"] == 3 and hist[2] == {"kind": "state", "state": "serving", "t0": 5010.0, "t1": 5130.0,
+                                                    "launch": 3, "served": 1}
+    req = hist[1]
+    assert req["id"] == r["id"] and req["ok"] and req["settle_timeout_s"] == 45.0 and req["phases_s"]["settle"] == 46.0
+    lines = dev_gpudstat.throughput_lines(root, st, [{"job": "a"}, {"job": "b"}, {"job": "a"}], now=5200.0)
+    assert "served 1 (1 ok, 0 failed, 0 abab)" in lines[0] and "settle timeouts 1" in lines[0]
+    assert lines[-1] == "queued per job: a 2, b 1"
+
+
+def test_the_throughput_lines_split_game_and_wall_time_and_count_the_waste(tmp_path):
+    import dev_gpudstat
+    root = tmp_path / "serve"
+    root.mkdir()
+    now = 100000.0
+    ev = [
+        {"kind": "state", "state": "serving", "t0": now - 7200, "t1": now - 3000, "launch": 1, "served": 30},
+        {"kind": "state", "state": "waiting for card tests to end", "t0": now - 3000, "t1": now - 2880, "launch": 1},
+        {"kind": "state", "state": "switching", "t0": now - 2880, "t1": now - 2800, "launch": 1},
+        {"kind": "state", "state": "boot", "t0": now - 2800, "t1": now - 2600, "launch": 2, "served": 0},
+        {"kind": "state", "state": "ended", "t0": now - 2600, "t1": now - 2590, "launch": 2, "served": 0},
+        {"kind": "state", "state": "yielding to card tests", "t0": now - 2590, "t1": now - 2290, "launch": 2},
+        {"kind": "state", "state": "boot", "t0": now - 2290, "t1": now - 2200, "launch": 3, "served": 0},
+        {"kind": "request", "t": now - 4000, "id": "old", "ok": True, "phases_s": {"measure": 999}},
+        {"kind": "request", "t": now - 1000, "id": "a", "job": "x", "ok": True, "served_s": 100,
+         "phases_s": {"send": 1, "trainer": 9, "settle": 30, "measure": 50, "snap": 10}},
+        {"kind": "request", "t": now - 500, "id": "b", "job": "x", "ok": True, "served_s": 100, "same_spot": True,
+         "phases_s": {"send": 1, "settle": 0, "abab": 88, "snap": 0}, "settle_timeout_s": None},
+        {"kind": "request", "t": now - 400, "id": "c", "job": "y", "ok": False, "error": "refused: VICTORY_Q: unknown",
+         "requeued": True, "served_s": 12, "phases_s": {"send": 12}},
+        {"kind": "request", "t": now - 300, "id": "d", "job": "y", "ok": False, "error": "refused: VICTORY_R: Restart",
+         "served_s": 48, "phases_s": {"send": 3, "trainer": 45}, "settle_timeout_s": 45.0},
+    ]
+    (root / "history.jsonl").write_text("".join(json.dumps(e) + "\n" for e in ev) + "not json\n")
+    status = {"state": "serving", "state_since": now - 2200, "launch": 3, "served": 3}
+    s = dev_gpudstat.summarize(dev_gpudstat.read_history(root, now - 3600), status, now)
+    assert s["served"] == 2 + 1 and s["ok"] == 2 and s["failed"] == 1 and s["requeued"] == 1 and s["abab"] == 1
+    assert s["per_h"] == pytest.approx(3.0) and s["covered_s"] == 3600
+    assert s["game"] == {"trainer": 71.0, "settle": 30.0, "measure": 148.0}
+    assert s["settle_timeouts"] == 1 and s["same_spot"] == 1 and s["refused"] == 2 and s["refused_s"] == 60
+    assert s["wall"] == {"serving": 600 + 2200, "drain": 120, "boot": 80 + 200 + 90, "exit": 10, "handover": 300}
+    assert (s["launches"], s["empty"], s["empty_s"]) == (3, 1, 210), "launch 2 booted and served nothing"
+    lines = dev_gpudstat.throughput_lines(root, status, [], now=now)
+    assert lines[0].startswith("throughput (last 60.0 of 60 min): served 3 (2 ok, 1 failed, 1 abab) = 3.0/h; "
+                               "game time 4.2 min: measure 59% settle 12% trainer 29% other 0%")
+    assert lines[1] == "wall min: serving 46.7 boot 6.2 idle 0.0 exit 0.2 drain 2.0 handover 5.0 lock 0.0 other 0.0"
+    assert lines[2] == ("waste: refused 2 (1.0 min, 1 put back), empty launches 1/3 (3.5 min), card-test drain 2.0 "
+                        "min, hand-over 5.0 min, lock wait 0.0 min")
+    assert lines[3] == "queued per job: none"
+    assert dev_gpudstat.throughput_lines(tmp_path, {}, [], now=now)[0].endswith("no history yet "
+                                                                                f"({tmp_path / 'history.jsonl'})")
+
+
+def test_gpud_status_carries_the_throughput_lines_and_write_status_notes_its_states(tmp_path):
+    root = tmp_path / "serve"
+    root.mkdir()
+    dev_gpud.write_status(root, "waiting for the gpu lock", {"launch": 0})
+    dev_gpud.write_status(root, "waiting for the gpu lock", {"launch": 0})
+    assert not (root / "history.jsonl").exists(), "the same state again: nothing ended"
+    dev_gpud.write_status(root, "switching", {"launch": 0})
+    hist = [json.loads(x) for x in (root / "history.jsonl").read_text().splitlines()]
+    assert [e["state"] for e in hist] == ["waiting for the gpu lock"] and hist[0]["served"] is None
+    assert json.loads((root / "status.json").read_text())["state_since"] == pytest.approx(hist[0]["t1"], abs=0.1)
+    text = "\n".join(dev_gpud.status_lines(root, worktree(tmp_path / "train")))
+    assert "throughput (last" in text and "waste: refused 0" in text and "queued per job: none" in text

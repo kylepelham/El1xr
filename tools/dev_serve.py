@@ -101,6 +101,11 @@ BAR_FILLED = 0.98
 # What this server's request protocol does beyond the first one; `ask` checks it before it queues such a request.
 FEATURES = ("abab",)
 
+HISTORY = "history.jsonl"
+HISTORY_MAX_BYTES = 4 << 20
+# root -> (state, since, launch, served): the state status.json holds, per serve folder (`note_state`).
+_STATES: dict[str, tuple] = {}
+
 PACING_FULL_RE = re.compile(
     r"frame pacing: (\d+) frames in ([0-9.]+) s \(([0-9.]+) fps\), frame time p50 ([0-9.]+) ms "
     r"p95 ([0-9.]+) ms p99 ([0-9.]+) ms max ([0-9.]+) ms.*?, (\d+) over 100 ms, .*?; ([0-9.]+) draws/frame"
@@ -112,6 +117,38 @@ SNAP_SAVED_RE = re.compile(r"snap saved path=(.+?\.png)")
 def teleports(script: str | None) -> bool:
     """Whether a trainer script moves the player (teleport= or spot=)."""
     return any(t.strip().lower().startswith(("teleport=", "spot=")) for t in (script or "").split(";"))
+
+
+def _history(root: Path, entry: dict) -> None:
+    """One line on SERVE_DIR/history.jsonl (`dev_gpudstat` reads it); past HISTORY_MAX_BYTES its older half goes."""
+    path = root / HISTORY
+    with contextlib.suppress(OSError):
+        if path.exists() and path.stat().st_size > HISTORY_MAX_BYTES:
+            lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+            write_whole(path, "".join(lines[len(lines) // 2:]))
+        with path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(entry) + "\n")
+
+
+def note_state(root: Path, state: str, launch, served, now: float) -> float:
+    """status.json's state is now `state`: a change appends the state that ended to the history. When the open
+    state began (status.json `state_since`)."""
+    prev = _STATES.get(str(root))
+    if prev is not None and prev[0] == state and prev[2] == launch:
+        _STATES[str(root)] = (state, prev[1], launch, served if served is not None else prev[3])
+        return prev[1]
+    _STATES[str(root)] = (state, now, launch, served)
+    if prev is not None:
+        _history(root, {"kind": "state", "state": prev[0], "t0": round(prev[1], 1), "t1": round(now, 1),
+                        "launch": prev[2], "served": prev[3]})
+    return now
+
+
+def note_request(root: Path, result: dict, requeued: bool, now: float) -> None:
+    _history(root, {"kind": "request", "t": round(now, 1), "id": result.get("id"), "job": result.get("job"),
+                    "ok": result.get("ok"), "error": result.get("error"), "requeued": requeued,
+                    "served_s": result.get("served_s"), "phases_s": result.get("phases_s") or {},
+                    "settle_timeout_s": result.get("settle_timeout_s"), "same_spot": bool(result.get("same_spot"))})
 
 
 def placement(script: str | None) -> str | None:
@@ -477,8 +514,11 @@ class Server:
             self._status(state, job)
 
     def _status(self, state: str, job: Job | None) -> None:
+        now = self.clock()
+        since = note_state(self.root, state, self.facts.get("launch"), len(self.served), now)
         write_whole(self.root / "status.json", json.dumps({
-            "pid": os.getpid(), "state": state, "updated": self.clock(), "elapsed_s": round(self.elapsed, 1),
+            "pid": os.getpid(), "state": state, "updated": now, "state_since": since,
+            "elapsed_s": round(self.elapsed, 1),
             "world_at": self.world_at, "ready": self.ready, "cutscene": self.cutscene,
             "current": job.req["id"] if job else None,
             "phase": job.phase if job else None, "queue": len(queued(self.root)), "served": len(self.served),
@@ -871,7 +911,9 @@ class Server:
             self.seq += 1
             job.seq = self.seq
             self._send([f"set {k}=" for k in job.req["set"]])
-        if error is not None and self.requeue is not None and self.requeue(job.result, job.req):
+        requeued = error is not None and self.requeue is not None and self.requeue(job.result, job.req)
+        note_request(self.root, job.result, bool(requeued), self.clock())
+        if requeued:
             error = f"{error}; queued again"
         elif self.defer is None or not self.defer(job.result, job.req):
             write_result(self.root, job.result)

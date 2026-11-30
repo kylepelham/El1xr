@@ -66,6 +66,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import dev_abab
+import dev_gpudstat
 import dev_serve
 import dev_until
 
@@ -476,6 +477,7 @@ def status_lines(root: Path, train: Path = DEFAULT_TRAIN, last: int = 5) -> list
     ]
     if st.get("train_pending"):
         lines.append(f"train build {st['train_pending']} waiting: taken at the next session boundary")
+    lines += dev_gpudstat.throughput_lines(root, st if alive else {}, [r for _, r in load_queue(root)])
     cur = None
     if sess.get("key"):
         cur = tuple(sess["key"][:2]) + (tuple(tuple(x) for x in sess["key"][2]),)
@@ -500,9 +502,11 @@ def status_lines(root: Path, train: Path = DEFAULT_TRAIN, last: int = 5) -> list
 
 def write_status(root: Path, state: str, facts: dict) -> None:
     import contextlib
+    now = time.time()
+    since = dev_serve.note_state(root, state, facts.get("launch"), None, now)
     with contextlib.suppress(PermissionError):
         dev_serve.write_whole(root / "status.json", json.dumps({
-            "pid": os.getpid(), "state": state, "updated": time.time(), **facts}, indent=1))
+            "pid": os.getpid(), "state": state, "updated": now, "state_since": since, **facts}, indent=1))
 
 
 def bump(root: Path, rid: str, priority: str | None = None) -> bool:
