@@ -148,18 +148,19 @@ pub(crate) fn handed(lists: &[&HostList]) {
     }
 }
 
-/// (`VICTORY_ASK_SHARE`, not with `VICTORY_STAGED_PREP`) A submission's one asking, sharing:
-/// its own ranges and those of the submissions queued behind it, or the shared asking it keeps.
-/// False with nothing done: the caller asks as before.
+/// (`VICTORY_ASK_SHARE`) A submission's one asking, sharing: its own ranges and those of the
+/// submissions queued behind it, or the shared asking it keeps (`staged_prep::ask_shared`, by
+/// `watch::per_submit::ask_shared` with `VICTORY_STAGED_PREP`). False with nothing done: the
+/// caller asks as before.
 pub(crate) fn ask(runs: &[&HostList], own: &[(usize, usize)]) -> bool {
-    if !crate::watch::ask_share::on() || crate::staged_prep::on() {
+    if !crate::watch::ask_share::on() {
         return false;
     }
     let after = runs.first().map_or(0, |l| l.deferred().share_after);
     let mut queued = Vec::new();
     #[cfg(windows)]
     crate::queue::queued_runs(|hosts| queued.extend(super::ask::spans_for(hosts)));
-    crate::watch::ask_share::ask_once_shared(own, &joined(queued), after);
+    crate::staged_prep::ask_shared(own, &joined(queued), after);
     true
 }
 
