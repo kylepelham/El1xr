@@ -44,6 +44,10 @@ pub(crate) fn on() -> bool {
 /// Frames presented, and those of them sampled since the last line.
 static FRAME: AtomicU64 = AtomicU64::new(0);
 static SAMPLED: AtomicU64 = AtomicU64::new(0);
+/// Frames presented since the last line, and whether lists were timed in every frame
+/// (`VICTORY_GPU_COST` on): then every frame is a sampled one.
+static PRESENTED: AtomicU64 = AtomicU64::new(0);
+static ALL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// A frame was presented.
 pub(crate) fn presented() {
@@ -51,6 +55,7 @@ pub(crate) fn presented() {
         return;
     }
     let next = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
+    PRESENTED.fetch_add(1, Ordering::Relaxed);
     if next % every() == 0 {
         SAMPLED.fetch_add(1, Ordering::Relaxed);
     }
@@ -59,7 +64,20 @@ pub(crate) fn presented() {
 /// Whether lists begun now are timed: in a sampled frame, or always with `VICTORY_GPU_COST`
 /// (`all`).
 pub(crate) fn sampling(all: bool) -> bool {
+    if all && on() {
+        ALL.store(true, Ordering::Relaxed);
+    }
     all || !on() || FRAME.load(Ordering::Relaxed) % every() == 0
+}
+
+/// The frames a line's times are over, and one in how many frames was timed: the sampled
+/// frames, or every frame presented when every frame was timed.
+fn frames_timed(sampled: u64, presented: u64, all: bool) -> (u64, u64) {
+    if all {
+        (presented, 1)
+    } else {
+        (sampled, every())
+    }
 }
 
 /// Since the last line, by pipeline: commands, ticks, and the command kinds seen.
@@ -109,7 +127,7 @@ pub(crate) fn add(stretches: impl Iterator<Item = (Label, u32, u64)>) {
 
 /// The table's lines: per sampled frame, from `rows` over `sampled` frames at `frequency`
 /// ticks a second.
-fn lines(rows: HashMap<String, Row>, sampled: u64, frequency: u64) -> Vec<String> {
+fn lines(rows: HashMap<String, Row>, sampled: u64, period: u64, frequency: u64) -> Vec<String> {
     let frames = sampled.max(1) as f64;
     let ms = |t: u64| t as f64 * 1e3 / frequency.max(1) as f64 / frames;
     let mut rows: Vec<(String, Row)> = rows.into_iter().collect();
@@ -123,7 +141,7 @@ fn lines(rows: HashMap<String, Row>, sampled: u64, frequency: u64) -> Vec<String
     let mut out = vec![format!(
         "gpu pass times (VICTORY_GPU_PASS_TIMES, 1 frame in {}): {:.2} ms timed per sampled frame, \
          the title's {:.2} ms, ours {:.2} ms; {} sampled frames, {} pipelines",
-        every(),
+        period,
         ms(all),
         ms(title),
         ms(all - title),
@@ -161,11 +179,15 @@ pub(crate) fn log(frequency: u64) {
         .unwrap_or_else(|e| e.into_inner())
         .take()
         .unwrap_or_default();
-    let sampled = SAMPLED.swap(0, Ordering::Relaxed);
+    let (sampled, period) = frames_timed(
+        SAMPLED.swap(0, Ordering::Relaxed),
+        PRESENTED.swap(0, Ordering::Relaxed),
+        ALL.swap(false, Ordering::Relaxed),
+    );
     if rows.is_empty() {
         return;
     }
-    for line in lines(rows, sampled, frequency) {
+    for line in lines(rows, sampled, period, frequency) {
         tracing::info!("{line}");
     }
 }
@@ -201,6 +223,14 @@ mod tests {
         assert_eq!(split("draw"), ("", "draw"));
     }
 
+    /// With `VICTORY_GPU_COST` every frame is timed: the times are per frame presented, not per
+    /// one-in-N sampled frame (a pipeline run once a frame read 5.5-12 calls a frame).
+    #[test]
+    fn every_frame_timed_divides_by_the_frames_presented() {
+        assert_eq!(frames_timed(5, 40, true), (40, 1));
+        assert_eq!(frames_timed(5, 40, false), (5, every()));
+    }
+
     #[test]
     fn rows_sum_a_pipeline_over_its_kinds_and_rank_by_time() {
         let mut rows: HashMap<String, Row> = HashMap::new();
@@ -218,7 +248,7 @@ mod tests {
         put("dispatch [compute c]", 1, 6_000);
         put("ours: draw setup", 12, 500);
         // 1,000,000 ticks a second over 2 frames: 1,000 ticks are 0.5 ms a frame.
-        let out = lines(rows, 2, 1_000_000);
+        let out = lines(rows, 2, 8, 1_000_000);
         assert!(out[0].contains("5.25 ms timed"), "{}", out[0]);
         assert!(
             out[0].contains("the title's 5.00 ms, ours 0.25 ms"),
