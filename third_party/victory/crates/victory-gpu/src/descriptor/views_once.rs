@@ -1,4 +1,4 @@
-//! `VICTORY_TABLE_VIEWS_ONCE=1` (restart; off unless `1`): a descriptor table a draw makes (or
+//! `VICTORY_TABLE_VIEWS_ONCE=1` (Live since tablereuse #434; off unless `1`): a descriptor table a draw makes (or
 //! makes ready again) has its slots' views looked up under one hold of the descriptor lookup
 //! lock's read side ([`VIEWS`]), not one hold per slot.
 //!
@@ -12,10 +12,12 @@
 
 use super::{VIEW_TAG, View, Views, view_with};
 
-/// The switch, read once.
+static ON: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_TABLE_VIEWS_ONCE");
+
+/// The switch (Live: a table filled while it was on is read from its views until its end; one
+/// filled while off is looked up slot by slot, as before).
 pub(crate) fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_VIEWS_ONCE").is_some_and(|v| v == "1"))
+    ON.get_bool()
 }
 
 /// The views of one table's slots, looked up together (kept in the draw state, reused).
@@ -83,6 +85,11 @@ mod tests {
 
     /// Records as the title's slots hold them: views of resources, a constant buffer, nothing,
     /// a stale generation; each looked up together gives what `view` gives alone.
+    #[test]
+    fn the_switch_is_live_and_off_by_default() {
+        victory_core::settings::check_live("VICTORY_TABLE_VIEWS_ONCE", "1", super::on, false, true);
+    }
+
     #[test]
     fn a_table_looked_up_together_gives_what_each_slot_gives() {
         let views = [
