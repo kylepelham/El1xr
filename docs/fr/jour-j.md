@@ -2,53 +2,6 @@
 
 # Premier lancement d'un exécutable console
 
-Marche à suivre quand l'exécutable du paquet (par exemple `game_scarlett_master.exe`) est disponible. Tout se lance depuis la racine d'El1xr.
+Cette page décrivait le diagnostic de premier lancement de l'ancien prototype : `tools/jour_j.py`, le rapport sous Unicorn (`scarlett.py --rapport`, `--lancer`), le lanceur natif `anyxboxx.exe` avec les DLL console de TomBox, et les imports Windows que le mode natif demandait à l'hôte. Ce prototype a été retiré le 2026-11-30 (#513), car rien sur le chemin de GTA VI ne s'en servait ; la page et ses outils restent dans l'historique git avant ce changement.
 
-## 1. Préparer (une fois)
-
-```powershell
-git submodule update --init
-cmake -S runtime -B runtime/build -A x64
-cmake --build runtime/build --config Release
-cargo build --release --manifest-path rust/Cargo.toml
-python tools/build_tombox.py d3d12_xs xg_xs xmem
-```
-
-## 2. Diagnostic sans risque
-
-```powershell
-python tools/jour_j.py ..
-```
-
-L'outil :
-
-- fait l'inventaire de l'exécutable : empreinte SHA-256, en-têtes, sections, TLS et imports ;
-- indique pour chaque fonction importée qui la fournit : le paquet, El1xr, TomBox, Windows ou personne ;
-- lance `--rapport` et `--lancer`, qui exécutent le programme dans Unicorn, isolé du PC.
-
-Le rapport est écrit dans `%LOCALAPPDATA%\AnyXboxX\jour-j\<date>\rapport.md`, hors du dépôt : il nomme des fonctions du jeu et ne doit pas être versionné.
-
-## 3. Lancement réel (facultatif)
-
-```powershell
-python tools/jour_j.py .. --natif --duree 120
-```
-
-`anyxboxx.exe` exécute alors le code du jeu directement sur le processeur, avec les DLL console de TomBox (`ANYXBOXX_TOMBOX_DIR`) et la trace des appels (`ANYXBOXX_TRACE=1`).
-
-Le rapport natif présente les objets d'état de pipeline (PSO) à partir des créations et rejets échantillonnés par TomBox, ainsi que le dernier relevé des compteurs graphiques quand il est disponible. Chaque lancement de diagnostic fixe `TOMBOX_LOG` vers un nouveau fichier sous le dossier du rapport. Le rapport indique ce journal local lorsque TomBox l'écrit.
-
-**Ce mode n'isole pas le jeu.** Il est réservé à un exécutable dont la provenance est connue.
-
-### Ce que l'hôte Windows doit fournir
-
-Le mode natif lie certains imports à Windows lui-même, pas à El1xr. Quand l'un d'eux manque, `anyxboxx.exe` s'arrête avant le point d'entrée et le nomme (`dll!fonction` ou `dll!#ordinal`).
-
-- **GameInput** (`GameInput.dll!#1`). Le titre importe `GameInputCreate` par l'ordinal 1, comme le lie la bibliothèque GameInput du GDK. El1xr ne le sert pas, volontairement : le runtime GameInput de l'hôte donne les vraies manettes, et tout runtime GameInput accepte l'interface v0 que crée ce `GameInputCreate` ([GameInputCreate](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/input/gameinput/functions/gameinputcreate), [versions de l'API](https://learn.microsoft.com/en-us/gaming/gdk/docs/features/common/input/overviews/input-version-interop)). Les versions récentes de Windows l'incluent (`System32\GameInput.dll`) ; s'il manque, installer le redistribuable avec `winget install Microsoft.GameInput` ([GameInput NuGet](https://learn.microsoft.com/en-us/gaming/gdk/docs/features/common/input/overviews/input-nuget)).
-- **API sets et bibliothèques Windows sans équivalent console dans El1xr** : `api-ms-win-core-psm-appnotify-*` (`RegisterAppStateChangeNotification` et `RegisterAppConstrainedChangeNotification`, appelées juste après le démarrage du GDK), `ext-ms-win-rtcore-ntuser-*`, Media Foundation (`MFPlat.dll`) et Winsock (`WS2_32.dll`, importé par ordinal). L'exécutable 1.0.2.1 n'a été mesuré que sous Windows 11, où tous se résolvent. Windows décide, appareil par appareil, quels contrats d'API set existent, quel que soit leur préfixe `api-` ou `ext-` ([Windows API sets](https://learn.microsoft.com/en-us/windows/win32/apiindex/windows-apisets)), et les éditions N de Windows sont livrées sans Media Foundation tant que le [Media Feature Pack](https://support.microsoft.com/windows/media-feature-pack-for-windows-n-8622b390-4ce6-43c9-9b42-549e5328e407) n'est pas installé. Utiliser un Windows 11 récent qui ne soit pas une édition N, ou installer ce pack.
-
-## 4. Après le diagnostic
-
-- Les fonctions **manquantes** du rapport deviennent des issues, une par DLL.
-- Les **shaders** du jeu passent par `--rdna2 … --liste` puis `--hlsl` ; le cache (`emu/shader_cache.py`) évite de les recompiler.
-- Rien du jeu n'entre dans le dépôt : ni l'exécutable, ni ses shaders, ni ses données. Seuls des noms de fonctions et des constats peuvent être publiés.
+Pour lancer le jeu aujourd'hui, suivez [lancer-gta6.md](lancer-gta6.md) : `tools/lancer_victory.ps1` compile El1xr (VIctory, `third_party/victory`), traduit les shaders du jeu et lance le titre. Rien du jeu n'entre dans le dépôt : ni l'exécutable, ni ses shaders, ni ses données.

@@ -184,7 +184,7 @@ python tools/dev.py gate       # 全部测试，出现任何警告即失败
 
 | 数字 | 内容 |
 |---|---|
-| 4700+ 项测试通过 | Rust crate（`cargo test`）和 Python 工具（`pytest`），由 `dev.py gate` 运行（4,712 项通过，0 项警告） |
+| 3700+ 项测试通过 | Rust crate（`cargo test`）和 Python 工具（`pytest`），由 `dev.py gate` 运行（3,795 项通过，0 项警告） |
 | 26,148 个着色器程序 | 从 RDNA 2 翻译为 DXIL，缓存在磁盘上；有 6 个尚无法翻译 |
 | 25,751 条 GPU 管线 | 由 `dev.py prewarm` 在游戏开始前构建 |
 | 0 个被拒绝的管线 | 在 RTX 5090 上，使用启动器默认配置的预热运行中 |
@@ -203,4 +203,4 @@ python tools/dev.py gate       # 全部测试，出现任何警告即失败
 
 ## 许可证
 
-El1xr 以 [GNU GPL 3.0 或更高版本](../../LICENSE) 发布。第三方部分保留各自的许可证：libHttpClient 的 `Task` 模块（MIT，`runtime/third_party/libhttpclient-task`），以及根据 LLVM 公开编码测试生成的 RDNA 2 表（Apache 2.0 with LLVM exception，`PrototypeScarlett/emu/rdna2_ops.py` 和 `rdna2_shapes.py`）。
+El1xr 以 [GNU GPL 3.0 或更高版本](../../LICENSE) 发布。第三方部分保留各自的许可证，列于 [THIRD_PARTY.md](../../THIRD_PARTY.md)。
