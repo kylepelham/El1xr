@@ -491,6 +491,12 @@ mod stall_test;
 mod ws_trim;
 #[cfg(windows)]
 mod cache_files;
+#[cfg(windows)]
+mod driver_quiet;
+#[cfg(windows)]
+mod residency_priority;
+#[cfg(windows)]
+mod held_wake;
 
 #[cfg(windows)]
 pub fn place_process() {

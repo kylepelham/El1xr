@@ -13,6 +13,11 @@
 //! Port of KyleS98/VIctory-Neo bc395603 (GPL-3.0; there 33,049 -> 27,144 and 16,555 -> 737 MB
 //! in 0.8-1.0 s, frames unchanged; off by default there for one run in seven that stood still
 //! 7 s after its pass). Line: `driver shader cache files taken out`.
+//!
+//! Neo later traced a 101 s stand-still to exactly this (18231b9b, c14deeac: the driver's
+//! `NvMemMapStoragex.dll` holding its lock over these files' pages just taken out, while
+//! pipelines were made) and withdrew it. A pass here waits until no host pipeline was made or
+//! loaded for [`QUIET_MS`] and none waits (`driver_quiet`); still not advised.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -26,6 +31,8 @@ static BUSY: AtomicBool = AtomicBool::new(false);
 static NEXT: AtomicU64 = AtomicU64::new(0);
 static PASSES: AtomicU64 = AtomicU64::new(0);
 
+/// The driver left alone this long before a pass (Neo's minute).
+const QUIET_MS: u64 = 60_000;
 const FIRST: u64 = 90_000;
 const EVERY: u64 = 300_000;
 /// Mappings smaller than this are not asked about.
@@ -57,7 +64,7 @@ fn is_cache(name: &str) -> bool {
 }
 
 /// Asked every few seconds (the commit line).
-pub(crate) fn look() {
+pub(crate) fn look(quiet: u64) {
     if !ON.get_bool() {
         NEXT.store(0, Relaxed);
         return;
@@ -68,7 +75,7 @@ pub(crate) fn look() {
         NEXT.store(now + times().0, Relaxed);
         return;
     }
-    if now < next || BUSY.swap(true, Relaxed) {
+    if now < next || quiet < QUIET_MS || BUSY.swap(true, Relaxed) {
         return;
     }
     NEXT.store(now + times().1, Relaxed);

@@ -208,6 +208,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_HEAP_VIEW_ADDRESS", "Shaders that read a heap view's address as numbers get it from the host."),
     ("VICTORY_HEAP_WARM", "Prepares view heap buffers on the loading screen for a faster first frame."),
     ("VICTORY_HELD_SKIP_WALK", "Held texture slots skip the walk of their memory."),
+    ("VICTORY_HELD_WAKE", "On a full card, held texture slots wake in batches below the line, not every pass."),
     ("VICTORY_HELPERS_ANY_CORE", "Lets the refresh helper threads run on any core, not only the cache die."),
     ("VICTORY_HELPER_PRIORITY", "Priority of the helper threads a frame waits on, from -2 to 2."),
     ("VICTORY_HITCH_BIND", "Ends each hitch line with that frame's binding split and new pipelines."),
@@ -357,6 +358,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_REMAP_LOCK_RUNS", "Takes the remap lock per run of pages, not for a whole title call."),
     ("VICTORY_REMAP_TELL_JOINED", "Tells the GPU side once per run of remapped views, not per view."),
     ("VICTORY_RESET_ASIDE", "Resets finished lists on a separate thread, not the submitting one."),
+    ("VICTORY_RESIDENCY_PRIORITY", "Render targets keep the card's memory before textures when it is full."),
     ("VICTORY_RESIDENT_LINE_SKIP", "Skips the 30 s address-space walk behind the resident line (periodic hitches)."),
     ("VICTORY_RESULT_RING", "Returns card compare result space as soon as it is read."),
     ("VICTORY_ROOT_VIEW_MEMO", "Reuses a root view a list already bound and refreshed."),
@@ -510,6 +512,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_WREXEC_SCC", "Waterfall loops leave SCC false after them, instead of a refusal."),
     ("VICTORY_WS_TRIM", "Hands untouched memory back to Windows when the PC runs short."),
     ("VICTORY_WS_TRIM_MB", "Free memory (MB) under which the working set trim runs; 0: a tenth."),
+    ("VICTORY_WS_TRIM_QUIET_S", "Seconds without pipelines being made before the working set trim runs."),
     ("VICTORY_XMEM_OWN_SEARCH", "Title reservations placed by our own address search, not the kernel's."),
     ("VICTORY_ZERO_OUT", "Listed shader programs clear their outputs instead of running."),
 ];

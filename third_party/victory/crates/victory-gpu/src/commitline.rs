@@ -259,8 +259,9 @@ pub(crate) fn log(card: [u64; 4], private: u64, peak_private: u64) {
     crate::texpool::shared_split_tick();
     {
         let m = memory_status();
-        crate::ws_trim::look(m.ullAvailPhys, m.ullTotalPhys);
-        crate::cache_files::look();
+        let quiet = crate::driver_quiet::quiet_ms();
+        crate::ws_trim::look(m.ullAvailPhys, m.ullTotalPhys, quiet);
+        crate::cache_files::look(quiet);
     }
     if let Some(line) = crate::tiles::shrink::summary() {
         tracing::info!("{line}");

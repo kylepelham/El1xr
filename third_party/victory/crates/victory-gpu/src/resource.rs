@@ -1962,6 +1962,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             MADE_AFTER_NO_ROOM.fetch_add(1, Relaxed);
         }
         let twin = twin_texture(&r.desc, &texture);
+        crate::residency_priority::made(&texture);
         // One line per depth texture with unordered access: its address is
         // the one target dumps and the captured frame's list of commands
         // name.

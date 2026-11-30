@@ -1534,6 +1534,13 @@ pub(crate) fn presented(frame: u64) {
     make::presented(frame);
 }
 
+/// Host pipelines created or loaded from the library since the start (`driver_quiet`).
+#[cfg(windows)]
+pub(crate) fn made_so_far() -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    library::MADE.load(Relaxed) + library::LOADED.load(Relaxed)
+}
+
 /// Host pipelines queued and not made yet.
 #[cfg(windows)]
 pub(crate) fn making() -> u64 {
