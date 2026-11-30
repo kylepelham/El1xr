@@ -92,6 +92,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_CONST_TABLE_TRIM", "Shrinks a shader's constant table to start where its code ends."),
     ("VICTORY_COPIED_SHARED", "Read-only checks of a host copy share its lock instead of queuing."),
     ("VICTORY_COPY_DEST_KEEP", "Stops late CPU uploads from overwriting GPU-copied decal textures."),
+    ("VICTORY_COPY_DEST_REHASH", "Copy-kept textures see a CPU rewrite within a frame."),
     ("VICTORY_CS_STORE_CLAMP", "Compute float image stores keep infinities bright instead of black."),
     ("VICTORY_CS_STORE_CLAMP_ONLY", "Which compute programs the store clamp covers: all, glass or a list."),
     ("VICTORY_D16_INT", "Preserves 16-bit integer values on d16 texture loads instead of converting as f16."),

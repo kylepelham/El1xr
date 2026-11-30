@@ -558,6 +558,28 @@ struct From {
     serial: u64,
     from_card: bool,
     frame: u64,
+    /// The frame the title's bytes were last found unchanged (`VICTORY_COPY_DEST_REHASH`).
+    checked: u64,
+}
+
+/// (auditfix #506) `VICTORY_COPY_DEST_REHASH=1` (Live, off: as before): a cached verdict to
+/// copy from the card holds only while the title's bytes are unchanged, looked at once a
+/// frame. Off, it holds `JUDGED_FRAMES` frames whatever the title writes meanwhile, and the
+/// card's stale bytes stand for that long.
+fn rehash() -> bool {
+    static ON: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_COPY_DEST_REHASH");
+    ON.get_bool()
+}
+
+/// Whether the cached verdict `f` stands at `frame`; `unchanged` hashes the title's bytes.
+fn cached_stands(f: &From, frame: u64, rehash: bool, unchanged: impl FnOnce() -> bool) -> bool {
+    if frame >= f.frame + JUDGED_FRAMES {
+        return false;
+    }
+    if !(rehash && f.from_card) || f.checked == frame {
+        return true;
+    }
+    unchanged()
 }
 
 static FROM: LazyLock<Mutex<HashMap<usize, From>>> = LazyLock::new(Mutex::default);
@@ -677,9 +699,16 @@ pub(crate) fn from_card(list: &HostList, resource: This, texture: &ID3D12Resourc
         .get(&key)
         .copied()
         .filter(|f| f.source == c.resource && f.serial == c.serial);
+    let rehash = rehash();
     if let Some(f) = before
-        && frame < f.frame + JUDGED_FRAMES
+        && cached_stands(&f, frame, rehash, || print(start, c.bytes) == c.print)
     {
+        if rehash
+            && f.from_card
+            && let Some(kept) = lock(&FROM).get_mut(&key)
+        {
+            kept.checked = frame;
+        }
         if f.from_card {
             count(N::Current);
         }
@@ -698,6 +727,7 @@ pub(crate) fn from_card(list: &HostList, resource: This, texture: &ID3D12Resourc
                 serial: c.serial,
                 from_card,
                 frame,
+                checked: frame,
             },
         );
     };
@@ -829,7 +859,22 @@ pub(crate) fn line() {
 
 #[cfg(test)]
 mod tests {
-    use super::{Alias, Race, alias_verdict, parse_on, print_of};
+    use super::{Alias, From, Race, alias_verdict, cached_stands, parse_on, print_of, rehash};
+
+    /// (auditfix #506) With the switch a cached copy-from-card verdict falls once the title's
+    /// bytes change, looked at once a frame; off, it stands its 30 frames as before.
+    #[test]
+    fn a_cached_verdict_falls_when_the_title_rewrites() {
+        let f = From { source: 1, serial: 1, from_card: true, frame: 100, checked: 100 };
+        assert!(cached_stands(&f, 105, false, || false), "off: stands");
+        assert!(!cached_stands(&f, 105, true, || false), "on: the rewrite is seen");
+        assert!(cached_stands(&f, 105, true, || true));
+        assert!(cached_stands(&f, 100, true, || unreachable!("looked at this frame")));
+        assert!(!cached_stands(&f, 130, false, || true), "judged again after 30 frames");
+        let left = From { from_card: false, ..f };
+        assert!(cached_stands(&left, 105, true, || unreachable!("only card verdicts")));
+        victory_core::settings::check_live("VICTORY_COPY_DEST_REHASH", "1", rehash, false, true);
+    }
 
     #[test]
     fn the_switch_is_off_by_default() {
