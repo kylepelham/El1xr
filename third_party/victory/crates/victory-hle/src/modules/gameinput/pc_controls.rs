@@ -240,9 +240,22 @@ pub struct Config {
 pub const YAW_CURVE: &str = "0.29:0 0.35:0.34 0.45:2.4 0.6:9.0 0.7:15.7 0.8:24.2 0.9:34.7 1.0:90";
 pub const PITCH_CURVE: &str = "0.3:0 0.35:0.26 0.45:1.37 0.6:5.7 0.7:11.2 0.8:19.7 0.9:27.7 1.0:60";
 
+/// The line that marks `controls.txt` as written by this version ([`DEFAULT_TEXT`]).
+pub const VERSION_LINE: &str = "# version 3 ";
+
+/// The line every `controls.txt` the controls wrote begins with.
+pub const HEADER: &str = "# El1xr PC controls (VICTORY_PC_CONTROLS=1).";
+
+/// Whether `text` is a `controls.txt` an older version wrote: it set the look speed and curves
+/// of its day as plain lines, which would pin them over the built-in ones.
+pub fn outdated(text: &str) -> bool {
+    text.starts_with(HEADER) && !text.lines().any(|l| l.starts_with(VERSION_LINE))
+}
+
 /// The defaults, as written to `controls.txt`.
 pub const DEFAULT_TEXT: &str = "\
 # El1xr PC controls (VICTORY_PC_CONTROLS=1). Lines: <context> <key> = <pad output>[ <pad output>...]
+# version 3 (a file written by an older version is set aside as controls.txt.bak and rewritten)
 # context: foot, vehicle or all. Keys: letters, digits, F1-F12, Space Enter Esc Tab Back Up Down
 # Left Right Home End LShift RShift LCtrl RCtrl LAlt RAlt Tilde, mouse LMB RMB MMB X1 X2, or 0x..
 # Pad outputs: A B X Y LB RB LS RS MENU VIEW UP DOWN LEFT RIGHT LT RT LX+ LX- LY+ LY- RX+ RX- RY+
@@ -296,13 +309,14 @@ vehicle I = RY+
 vehicle K = RY-
 vehicle J = RX-
 vehicle L = RX+
-# Settings: name = value.
-set deg_per_count = 0.03
-set invert_y = 0
-set walk = 0.45
-set enter_s = 2.5
-set context_key = Home
-set look_window_s = 0.05
+# Settings: set <name> = <value>; the built-in values are shown, remove the # to change one.
+# Mouse look speed and invert are also in the F9 menu (Game tab).
+# set deg_per_count = 0.03
+# set invert_y = 0
+# set walk = 0.45
+# set enter_s = 2.5
+# set context_key = Home
+# set look_window_s = 0.05
 # The title's stick response, measured in game and built in; set these only to override it
 # (stick:degrees per second, rising; the first point is the dead zone).
 # set yaw_curve = 0.29:0 0.5:5 0.9:50
@@ -729,6 +743,14 @@ mod tests {
         assert!((c.look.yaw.stick_for(9.0) - 0.6).abs() < 1e-4);
         assert!((c.look.pitch.stick_for(5.7) - 0.6).abs() < 1e-4);
         assert_eq!(c.look.deg_per_count, 0.03);
+    }
+
+    #[test]
+    fn a_file_an_older_version_wrote_is_outdated() {
+        assert!(!outdated(DEFAULT_TEXT));
+        let old = "# El1xr PC controls (VICTORY_PC_CONTROLS=1). Lines: x\nall Esc = MENU\nset deg_per_count = 0.08\n";
+        assert!(outdated(old));
+        assert!(!outdated("foot G = A\n"), "a file of the player's own");
     }
 
     #[test]

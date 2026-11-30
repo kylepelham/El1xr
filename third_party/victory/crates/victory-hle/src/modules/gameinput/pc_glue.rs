@@ -58,7 +58,13 @@ fn config() -> Config {
         .join("victory")
         .join("controls.txt");
     let text = match std::fs::read_to_string(&path) {
-        Ok(t) => t,
+        Ok(t) if !super::pc_controls::outdated(&t) => t,
+        Ok(t) => {
+            let bak = path.with_extension("txt.bak");
+            let wrote = std::fs::write(&bak, t).and_then(|()| std::fs::write(&path, DEFAULT_TEXT));
+            tracing::info!(path = %path.display(), bak = %bak.display(), ok = wrote.is_ok(), "PC controls: controls.txt from an older version set aside; wrote the current defaults");
+            DEFAULT_TEXT.to_owned()
+        }
         Err(_) => {
             let wrote = std::fs::create_dir_all(path.parent().unwrap_or(&path))
                 .and_then(|()| std::fs::write(&path, DEFAULT_TEXT));
