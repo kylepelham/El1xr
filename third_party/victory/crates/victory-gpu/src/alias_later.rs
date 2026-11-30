@@ -160,7 +160,9 @@ fn worker() {
             }
         };
         let began = Instant::now();
-        let ok = work();
+        // (auditfix #506) A mapping that panics still finishes its batch: the title's
+        // waits for it (and every later one) would never return, and the thread would end.
+        let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or(false);
         STATS[BATCHES].fetch_add(1, Relaxed);
         STATS[MAP_US].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
         if !ok {
@@ -291,6 +293,21 @@ pub(crate) mod tests {
 
     /// One test at a time drives the mapping thread (its numbers are global).
     pub(crate) static ONE: Mutex<()> = Mutex::new(());
+
+    /// (auditfix #506) A mapping that panics still finishes its batch, and the thread goes on.
+    #[test]
+    fn a_panicking_mapping_still_finishes() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let bad = send(Box::new(|| panic!("a mapping that fails")), vec![(0x7000_0000, 0x7000_1000)]).ok().unwrap();
+        let good = send(Box::new(|| true), vec![]).ok().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            wait_for(good);
+            tx.send(()).unwrap();
+        });
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(10)).is_ok(), "hung");
+        assert!(done(bad) && done(good));
+    }
 
     #[test]
     fn touched_ranges_join_and_meet() {
