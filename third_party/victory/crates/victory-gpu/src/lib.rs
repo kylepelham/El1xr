@@ -289,6 +289,8 @@ pub mod queue;
 pub mod alias_later;
 /// (trustno1 #3850) `VICTORY_MAP_ONCE=1`: a page-mapping copy's ranges mapped under locks taken once.
 pub mod map_once;
+/// (speed audit round 5 #21) `VICTORY_MAP_MERGE=1`: a page-mapping copy's pool ranges that follow on mapped as one.
+mod map_merge;
 pub mod resource;
 pub mod root;
 /// (trustno1 #3689) `VICTORY_SHARPEN=0..1`: NIS sharpening after DLSS.

@@ -1543,6 +1543,7 @@ extern "system" fn copy_page_mappings(
     let later = alias_later_mapper(this);
     // With `VICTORY_MAP_ONCE=1`: the ranges gathered and mapped at once ([`crate::map_once`]).
     let once = if later.is_none() { crate::map_once::mapper() } else { None };
+    let merge = crate::map_merge::on();
     if later.is_none() {
         // What was asked for behind earlier calls lands first.
         crate::alias_later::drain();
@@ -1592,6 +1593,11 @@ extern "system" fn copy_page_mappings(
             let mut next = i + 1;
             match r.kind {
                 0 => {
+                    if merge {
+                        let run = ranges[i..].iter().take_while(|r| r.kind == 0).map(|r| (r.start, r.count));
+                        (pages, next) = crate::map_merge::run(run, pool_pages);
+                        next += i;
+                    }
                     let len = u64::from(pages) * PAGE;
                     let source = pool + u64::from(r.start) * PAGE;
                     ok &= inside(r.start, pages) && op(at, source, len, false);

@@ -266,6 +266,7 @@ pub(super) const EXPERT: &[(&str, Apply)] = &[
     ("VICTORY_MAPPED_BY_PAGE", Apply::Restart),
     ("VICTORY_MAPPED_BY_VIEWS", Apply::Live),
     ("VICTORY_MAPPED_HOLES", Apply::Live),
+    ("VICTORY_MAP_MERGE", Apply::Live),
     ("VICTORY_MAP_ONCE", Apply::Live),
     ("VICTORY_MEET_POLLS", Apply::Retranslate),
     ("VICTORY_MEMORY_MAP", Apply::Restart),
