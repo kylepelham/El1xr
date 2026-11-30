@@ -178,6 +178,7 @@ pub(super) fn heap(
     });
     let cover = page_cover(&ranges, s, e);
     super::host::heap_cap::note_writes(&cover, start, step, host.count(), heap.desc.count);
+    crate::heap_mirror::note_writes(&cover, heap, host);
     super::host::buffer_ranges::note_writes(host, &cover, start, step, heap.desc.count);
     super::host::buffer_ranges::refresh(start, step, host, heap.desc.count);
     let (mut looked, mut mirrored, mut read) = (0u64, 0u64, 0u64);

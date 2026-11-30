@@ -279,6 +279,7 @@ pub(crate) fn sync_heaps() {
             retries.include_due(crate::frame::current(), start as usize, end as usize, &mut ranges);
         }
         host::heap_cap::note_writes(&ranges, start, step, host.count(), heap.desc.count);
+        crate::heap_mirror::note_writes(&ranges, heap, host);
         host::buffer_ranges::note_writes(host, &ranges, start, step, heap.desc.count);
         host::buffer_ranges::refresh(start, step, host, heap.desc.count);
         for (range_from, range_end) in ranges {

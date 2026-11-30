@@ -7020,6 +7020,44 @@ impl<'a> Lower<'a> {
         slot
     }
 
+    /// (heapmirror, `VICTORY_HEAP_MIRROR=2`) The view index at table byte address `addr`, in the
+    /// current block: with `MIRROR_FLAG` set (the host bound the title's own table), the host
+    /// slot the mirror table (`SLOT_MIRROR`) gives for the title slot; without, the slot as
+    /// before. The table is read whatever the flag (clamped inside it), the choice is a select.
+    fn mirror_index(&mut self, addr: V) -> V {
+        use super::shader::{MIRROR_FLAG, MIRROR_SLOTS, SLOT_MIRROR};
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let low = self.s.m.i32(!MIRROR_FLAG);
+        let bare = self.s.m.bin(c, Bin::And, addr, low);
+        let five = self.s.m.i32(5);
+        let index = self.s.m.bin(c, Bin::LShr, bare, five);
+        let last = self.s.m.i32(MIRROR_SLOTS - 1);
+        let k = self
+            .s
+            .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
+        self.s.m.tag(k, Tag::Clamp);
+        let two = self.s.m.i32(2);
+        let byte = self.s.m.bin(c, Bin::Shl, k, two);
+        let h = self.s.root_srv_handle(SLOT_MIRROR);
+        let iu = self.s.m.undef(i32t);
+        let mask = self.s.m.i8(1);
+        let align = self.s.m.i32(4);
+        let r = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[h, byte, iu, mask, align],
+        );
+        let f = self.s.m.extract(c, r, 0);
+        let mirrored = self.as_int(f);
+        let zero = self.s.m.i32(0);
+        let flagged = self.s.m.cmp(c, pred::SLT, addr, zero);
+        self.s.m.select(c, flagged, mirrored, index)
+    }
+
     /// (heapcap) Dword `k` of the remap table (`SLOT_REMAP`), in the current block.
     fn remap_entry(&mut self, k: V) -> V {
         let c = self.cur;
@@ -7147,6 +7185,9 @@ impl<'a> Lower<'a> {
             .m
             .i32((offset as i32 as u32).wrapping_add(4 * u32::from(first)));
         at = self.s.m.bin(c, Bin::Add, at, k);
+        if root == Some(RootType::Table) && !sampler && super::shader::table_mirror() {
+            return Ok(self.mirror_index(at));
+        }
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
         let index = self.s.m.bin(c, Bin::LShr, at, shift);
         Ok(if root == Some(RootType::ResourceHeap) && !sampler {
@@ -7192,6 +7233,9 @@ impl<'a> Lower<'a> {
         if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
             let so = self.operand(li, soffset)?;
             addr = self.s.m.bin(c, Bin::Add, addr, so);
+        }
+        if root == Some(RootType::Table) && !sampler && super::shader::table_mirror() {
+            return Ok(self.mirror_index(addr));
         }
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
         let index = self.s.m.bin(c, Bin::LShr, addr, shift);

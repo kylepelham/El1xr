@@ -8286,6 +8286,7 @@ impl Meter {
         crate::port::log(frames);
         crate::port_cbv::log(frames);
         crate::heap_mirror_why::log(frames);
+        crate::heap_mirror::log(frames);
         crate::tex_check::log(frames);
         crate::gpu_audit::log(frames);
         crate::query_real::log();

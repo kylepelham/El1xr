@@ -2426,6 +2426,9 @@ impl State {
             {
                 let _lap = BindLap::start(2);
                 let why = crate::heap_mirror_why::on().then(std::time::Instant::now);
+                crate::heap_mirror::allow(
+                    !p.is_bake && stage.shader.ambient.is_none() && stage.shader.hdr.is_none(),
+                );
                 self.tables(list, &t.tables, compute, &mut made);
                 if let Some(began) = why {
                     crate::heap_mirror_why::bind(began, !made.is_empty());
@@ -2563,6 +2566,23 @@ impl State {
                                 param,
                                 RootResource::Srv(m.directory),
                             );
+                        }
+                        continue;
+                    }
+                    if srv && slot == victory_shader::emit::SLOT_MIRROR {
+                        // (heapmirror) Ours: the host slot showing each title view slot.
+                        let root = self
+                            .heaps
+                            .iter()
+                            .filter(|&&h| h != 0)
+                            .map(|&h| crate::descriptor::heap(h as This))
+                            .find(|h| !h.samplers())
+                            .and_then(|h| h.host().and_then(|host| crate::heap_mirror::root(list, h, host)));
+                        match root {
+                            Some(gpu) => {
+                                self.bind_resource(list, compute, param, RootResource::Srv(gpu))
+                            }
+                            None => once!("a shader reads the heap mirror table without a view heap"),
                         }
                         continue;
                     }
@@ -5083,6 +5103,8 @@ impl State {
         let cbv_fast_on = crate::table_cbv_fast::on();
         let mut fresh = root_slots::RootSlots::default();
         let mut fresh_count = 0usize;
+        let mut mirrored = root_slots::RootSlots::default();
+        let mirror_on = crate::heap_mirror::mode() == 2 && crate::heap_mirror::allowed();
         let mut group_info: [Option<(
             u64,
             &'static crate::descriptor::Heap,
@@ -5135,6 +5157,35 @@ impl State {
                     needs_snapshot = true;
                 }
             }
+            if needs_snapshot
+                && mirror_on
+                && !compute
+                && !group.has_cbv
+                && !group.has_uav
+                && group.half.is_empty()
+                && group.indexed.is_empty()
+                && group.entries.iter().all(|u| u.kind == ResourceType::Srv)
+                && let Some(table) = table
+                && let Some(heap) = self.heap_of(table)
+                && let Some(host) = heap.host()
+                && !heap.samplers()
+                && let Some(max) = group.max_dword
+                && let Ok(offset) = crate::heap_mirror::bind_table(
+                    heap,
+                    host,
+                    table,
+                    max / 8 + 1,
+                    group.entries.iter().map(|u| u.table_offset_dwords),
+                    |low, view| {
+                        readable(list, ResourceType::Srv, view);
+                        host.texture_slot_tabled(low, true);
+                    },
+                )
+            {
+                needs_snapshot = false;
+                mirrored.insert(slot);
+                made.push((slot, offset));
+            }
             if needs_snapshot {
                 fresh.insert(slot);
                 fresh_count += 1;
@@ -5147,7 +5198,7 @@ impl State {
         if !(fast_alloc_on && fresh_count == plan.groups.len()) {
             for &(g, e) in &plan.direct {
                 let group = &plan.groups[g];
-                if !fresh.contains(group.slot) {
+                if !fresh.contains(group.slot) && !mirrored.contains(group.slot) {
                     if fast_alloc_on
                         && g < group_info.len()
                         && let Some((table, heap, host)) = group_info[g]

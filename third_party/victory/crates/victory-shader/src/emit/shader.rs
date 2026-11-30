@@ -99,6 +99,17 @@ pub const REMAP_LEN: u32 = SLOT_STRIDES_COUNT - REMAP_BASE - 1;
 /// ([`title_remap_full`]): dword `i` the host slot of title view slot `i`; indices at or past
 /// the last read the last, a null slot.
 pub const FULL_REMAP: u32 = 1 << 21;
+/// (heapmirror, `VICTORY_HEAP_MIRROR=2`) The root SRV `t<SLOT_MIRROR>` in [`ROOT_CBV_SPACE`] of
+/// a shader translated with [`table_mirror`]: dword `i` the host view slot showing title view
+/// slot `i`, [`MIRROR_SLOTS`] of them (indices past the last read the last). Read only for a
+/// table whose byte offset carries [`MIRROR_FLAG`]; any other table reads its slots as before.
+pub const SLOT_MIRROR: u8 = 245;
+/// (heapmirror) Dwords of the [`SLOT_MIRROR`] table: every title view slot.
+pub const MIRROR_SLOTS: u32 = 1 << 21;
+/// (heapmirror) Set by the host in a table's user-data byte offset: the table is the title's own
+/// (its slots past the host heap's), read through the [`SLOT_MIRROR`] table. Title view heaps
+/// are far below 2^26 slots, so a byte offset plus the shader's own never reaches this bit.
+pub const MIRROR_FLAG: u32 = 1 << 31;
 /// (heapcap, `VICTORY_HEAP_CAP=5`) A whole-heap table entry with this bit set asks for a fault
 /// note: the shader still reads the host slot in the other bits, and writes the title slot to
 /// the fault buffer ([`title_fault_slot`]).
@@ -309,6 +320,31 @@ pub fn title_fault_slot() -> u32 {
         return slot;
     }
     TITLE_FAULT_SLOT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// (heapmirror, `VICTORY_HEAP_MIRROR=2`) Table view reads go through the [`SLOT_MIRROR`] table
+/// when the table's byte offset carries [`MIRROR_FLAG`]. Set by the host; part of the
+/// translation fingerprint when on.
+static TABLE_MIRROR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone: [`table_mirror`].
+    pub(crate) static TABLE_MIRROR_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// See [`TABLE_MIRROR`].
+pub fn set_table_mirror(on: bool) {
+    TABLE_MIRROR.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`TABLE_MIRROR`].
+pub fn table_mirror() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TABLE_MIRROR_HERE.get() {
+        return on;
+    }
+    TABLE_MIRROR.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// See [`TITLE_REMAP_FULL`].
