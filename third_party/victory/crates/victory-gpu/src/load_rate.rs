@@ -80,7 +80,12 @@ pub(crate) fn world_frame() {
     victory_core::WORLD_SEEN.store(true, Ordering::Relaxed);
     if !WORLD.load(Ordering::Relaxed) {
         let at = crate::host::now_ms() + 1;
-        let _ = WORLD_AT.compare_exchange(0, at, Ordering::Relaxed, Ordering::Relaxed);
+        if WORLD_AT.compare_exchange(0, at, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            // (hitchfree) Whether this run's translations came from the cache: a new translator
+            // fingerprint (`shader_cache::build`) translates every shader again.
+            let (cached, translated) = crate::shader_cache::counts();
+            tracing::info!(cached, translated, "shaders from the cache and translated before the world's first frame");
+        }
     }
     if !WORLD.swap(true, Ordering::Relaxed) && (end_at_world() || unpaced_loading()) {
         if unpaced_loading() {
