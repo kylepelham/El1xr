@@ -235,6 +235,12 @@ if ($SkipBuild) {
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed (exit code $LASTEXITCODE)." }
 }
 
+# Every variable from here on goes into this PowerShell's own environment for victory.exe: a second run in the same
+# console would inherit them (-Dred would leave DRED on). They are put back as they were when the script ends.
+$envBefore = @{}
+Get-ChildItem Env: | ForEach-Object { $envBefore[$_.Name] = $_.Value }
+try {
+
 # No victory.toml is needed: VIctory reads the game folder from VICTORY_GAME_DIR.
 $env:VICTORY_GAME_DIR = $GameDir
 # Neptune's Discord Rich Presence stays off (our copy also needs VICTORY_DISCORD=1 to turn it on).
@@ -462,6 +468,7 @@ if (-not $NoTunedSettings) {
         VICTORY_RAMLINE_BESIDE           = '1'
         VICTORY_HEAP_PASS_CAP            = '2048'
         VICTORY_HEAP_PASS_CAP_INDEX      = '1'
+        VICTORY_SWEEP_ASYNC              = '1'
         VICTORY_MENU                     = '1'         # in-game settings menu: F9 (or View+Menu held 1 s); inert while closed
         VICTORY_MENU_PLAYER              = '1'         # F9 opens the player menu (Display/Performance/Game); the full menu is under Advanced
     }
@@ -654,4 +661,14 @@ try {
 } finally {
     $ErrorActionPreference = $prevErrorAction
 }
-exit $LASTEXITCODE
+$launcherExit = $LASTEXITCODE
+} finally {
+    Get-ChildItem Env: | Where-Object { -not $envBefore.ContainsKey($_.Name) } |
+        ForEach-Object { Remove-Item -LiteralPath "Env:$($_.Name)" -ErrorAction SilentlyContinue }
+    foreach ($name in @($envBefore.Keys)) {
+        if ([Environment]::GetEnvironmentVariable($name) -cne $envBefore[$name]) {
+            Set-Item -LiteralPath "Env:$name" -Value $envBefore[$name]
+        }
+    }
+}
+exit $launcherExit

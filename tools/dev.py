@@ -23,6 +23,7 @@ from datetime import UTC, datetime, timezone
 from pathlib import Path
 from typing import Iterator, NamedTuple
 
+import dev_abab
 import dev_autovis
 import dev_driver
 import dev_early
@@ -43,6 +44,7 @@ import dev_train
 import dev_gpud
 import dev_seed
 import dev_serve
+import dev_session
 import dev_trainer
 import dev_until
 import dev_verdict
@@ -160,7 +162,10 @@ def gpud_owns_card() -> dict | None:
 
 
 @contextlib.contextmanager
-def acquire_gpu_lock(tag: str, timeout_s: float = 4 * 3600.0) -> Iterator[None]:
+def acquire_gpu_lock(tag: str, timeout_s: float = 4 * 3600.0, clear_tests: bool = True) -> Iterator[None]:
+    """The gpu lock. Test runs on the card are stopped on taking it (`clear_card_tests`) unless `clear_tests` is
+    False: gpud taking the card back after a hand-over lets the runs it handed the card to finish
+    (`dev_gpud._drain_card_tests`) and stops only those still running after DRAIN_MAX_S."""
     if GPU_LOCK_HELD:
         yield
         return
@@ -173,7 +178,7 @@ def acquire_gpu_lock(tag: str, timeout_s: float = 4 * 3600.0) -> Iterator[None]:
         raise SystemExit(3)
     ensure_coord_dirs()
     with dev_throttle.hold_first_free([LOCKS_DIR / GPU_LOCK.name], tag, timeout_s):
-        if not builds_free():
+        if clear_tests and not builds_free():
             dev_throttle.clear_card_tests(LOCKS_DIR, tag, out=lambda line: print(line, flush=True))
         yield
 
@@ -1240,7 +1245,8 @@ def cmd_gpud(args: argparse.Namespace) -> int:
 
 
 def _ask_session(args: argparse.Namespace) -> dict | None:
-    if not (args.build or args.save or args.restart or args.until or args.seconds):
+    times = dev_session.parse_times(args.snaps_at)
+    if not (args.build or args.save or args.restart or args.until or args.seconds or times):
         return None
     if args.build and args.build != "train":
         build = dev_gpud.build_dir(args.build)
@@ -1250,7 +1256,9 @@ def _ask_session(args: argparse.Namespace) -> dict | None:
         if why:
             raise dev_gpud.GpudError(f"--build {args.build}: {why}")
     return {"build": args.build or "train", "save": args.save or dev_serve.SERVE_SAVE,
-            "restart": parse_overrides(args.restart), "until": args.until or "", "seconds": float(args.seconds or 0)}
+            "restart": parse_overrides(args.restart), "until": args.until or "",
+            "seconds": max(float(args.seconds or 0), dev_session.least_seconds(times)), **(
+                {"snaps_at": times} if times else {}), **({"at_boot": True} if getattr(args, "at_boot", False) else {})}
 
 
 def _print_answer(result: dict, rid: str, total: float | None) -> int:
@@ -1260,6 +1268,13 @@ def _print_answer(result: dict, rid: str, total: float | None) -> int:
         print(f"  snap {path}")
     for line in (result.get("grep") or {}).get("first") or []:
         print(f"  grep {line[:200]}")
+    for snap in result.get("session_snaps") or []:
+        print(f"  session snap {snap['at_s']:g}s {snap.get('path') or snap.get('note')}")
+    if result.get("session_grep"):
+        sg = result["session_grep"]
+        print(f"  session_grep lines={sg.get('lines')} file={sg.get('file') or sg.get('error')}")
+    for line in (result.get("abab") or {}).get("table") or []:
+        print(f"  {line}")
     if result.get("error"):
         print(f"  error: {result['error']}")
     out = SERVE_DIR / "results" / f"{rid}.json"
@@ -1296,9 +1311,13 @@ def cmd_ask(args: argparse.Namespace) -> int:
             script = dev_trainer.join_scripts(dev_trainer.spot_script(args.spot, text, at=0.0), script)
         sets = parse_overrides(args.set)
         snap = args.snap or (not args.no_snap and not args.snaps)
+        abab = None
+        if args.abab:
+            abab = dev_abab.parse_spec(args.abab, args.segments, args.segment_s)
+            dev_abab.check_live(abab["name"], [dev_warm.apply_kinds(REPO_ROOT), dev_warm.apply_kinds(Path(args.train))])
         req = dev_serve.make_request(JOB or "main", script, sets, args.steady, snap, args.measure, args.timeout,
                                      settle=args.settle, priority=args.priority, unset=args.unset, snaps=args.snaps,
-                                     grep=args.grep, session=_ask_session(args))
+                                     grep=args.grep, session=_ask_session(args), abab=abab)
     except (ValueError, OSError) as exc:
         print(f"error: {exc}")
         print("DEV ask FAIL reason=request")
@@ -1309,12 +1328,27 @@ def cmd_ask(args: argparse.Namespace) -> int:
               f"{dev_serve.ALIVE_S:.0f} s): `--submit` queues it for later, or use bench/capture")
         print("DEV ask FAIL reason=no_server")
         return 1
+    if req.get("abab") and alive is not None and "abab" not in (alive.get("features") or []):
+        print(f"error: the running gpud (pid {alive.get('pid')}) predates --abab: it would serve this as one plain "
+              "request. Ask the coordinator to deploy it, or judge with 4 requests (--set A, B, A, B).")
+        print("DEV ask FAIL reason=no_abab")
+        return 1
     if req.get("session") and (alive or {}).get("daemon") != "gpud" and not args.submit:
         print("error: a session request (--build/--save/--restart/--until/--seconds) needs gpud, not `dev.py serve`")
         print("DEV ask FAIL reason=no_gpud")
         return 1
+    full = dev_serve.queue_full(SERVE_DIR, req["job"])
+    if full:
+        print(f"error: {full}")
+        print("DEV ask FAIL reason=queue_full")
+        return 1
     began = time.monotonic()
-    dev_serve.queue_request(SERVE_DIR, req)
+    try:
+        dev_serve.queue_request(SERVE_DIR, req)
+    except dev_serve.UnsafeRequest as exc:
+        print(f"error: {exc}")
+        print("DEV ask FAIL reason=unsafe_value")
+        return 1
     if args.submit:
         note = "" if alive else " (no gpud alive now: it waits in the queue)"
         print(f"DEV ask SUBMITTED id={req['id']}{note}")
@@ -1465,12 +1499,19 @@ def _print_hang_lines(log_path: Path) -> None:
         print(f"DEV hang: {line}")
 
 
+def fresh_cap_dir(cap_dir: Path) -> None:
+    """`cap_<tag>/`, emptied of an earlier run's PNGs, so `frames=` counts only this run's (#506)."""
+    cap_dir.mkdir(parents=True, exist_ok=True)
+    for old in cap_dir.glob("*.png"):
+        old.unlink()
+
+
 def cmd_capture(args: argparse.Namespace) -> int:
     tag = args.tag or datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     safe_tag = re.sub(r"[^A-Za-z0-9_.-]+", "_", tag)
     cap_dir = DEV_DIR / f"cap_{safe_tag}"
     log_path = DEV_DIR / f"capture_{safe_tag}.log"
-    cap_dir.mkdir(parents=True, exist_ok=True)
+    fresh_cap_dir(cap_dir)
     try:
         game_dir = resolve_game_dir(args.game_dir)
         skip_build = should_skip_build(args, diag=True, profile="release")
@@ -2446,6 +2487,20 @@ def build_parser() -> argparse.ArgumentParser:
                        help="Session request: a restart-only or shader-key switch for its launch.")
     p_ask.add_argument("--until", metavar="EVENT[+S]", help="Session request: keep the launch until world/steady(+S).")
     p_ask.add_argument("--seconds", type=float, default=0.0, help="Session request: keep the launch at least S s.")
+    p_ask.add_argument("--at-boot", action="store_true",
+                       help="Session request: keep every --restart switch at boot (gpud otherwise sets the Live ones per "
+                            "request, sharing the launch, when the request measures; tools/dev_fold.py).")
+    p_ask.add_argument("--snaps-at", metavar="S,S,...", help="Session request: PNGs at these seconds of the pad "
+                       "script's clock (its @N), between requests, for the whole launch (result session_snaps).")
+    p_ask.add_argument("--abab", metavar="VICTORY_X=A,B",
+                       help="One-request ABAB of a Live switch: one teleport and settle, then --segments segments of "
+                            "--segment-s s, the switch A, B, A, B, ...; each segment measured and snapped "
+                            "(tools/dev_abab.py). A|B when a value holds commas.")
+    p_ask.add_argument("--segments", type=int, default=dev_abab.SEGMENTS, help="With --abab: how many segments (4).")
+    p_ask.add_argument("--segment-s", type=float, default=dev_abab.SEGMENT_S,
+                       help="With --abab: each segment's seconds (20; the first 5 s after a change are not measured).")
+    p_ask.add_argument("--train", default=str(dev_gpud.DEFAULT_TRAIN),
+                       help="With --abab: the train worktree whose settings table also tells Live switches.")
     p_ask.set_defaults(func=cmd_ask)
 
     p_gpud = sub.add_parser("gpud", help="The one GPU owner: serves `dev.py ask` requests (tools/dev_gpud.py).")
@@ -2460,6 +2515,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_gpud.add_argument("--group-cap-s", type=float, default=900.0, help="A group session's cap beyond its seconds.")
     p_gpud.add_argument("--lock-wait-s", type=float, default=4 * 3600.0, help="Wait this long for the gpu file lock.")
     p_gpud.add_argument("--ready-s", type=float, default=dev_serve.READY_S, help="As serve --ready-s.")
+    p_gpud.add_argument("--no-fold", action="store_true",
+                        help="Launch every session request's restart set as asked (no Live switch set per request).")
+    p_gpud.add_argument("--no-same-spot", action="store_true",
+                        help="Teleport and settle every request, even one placing the player where the last left them.")
     add_bench_args(p_gpud)
     p_gpud.set_defaults(func=cmd_gpud, save=dev_serve.SERVE_SAVE)
 
