@@ -83,15 +83,56 @@ def test_a_step_times_out_on_running_seconds_only_not_while_a_quiet_run_suspends
     def held(pid):
         polls.append(pid)
         return len(polls) <= 3  # suspended for the first three polls
-    _, timed_out = dev_gate.wait_running(proc, timeout_s=0.2, poll_s=0.1, is_suspended=held)
-    assert timed_out and len(polls) == 5, "3 suspended polls did not count, then 2 running ones"
+    _, why = dev_gate.wait_running(proc, timeout_s=0.2, poll_s=0.1, is_suspended=held)
+    assert why == "timeout" and len(polls) == 5, "3 suspended polls did not count, then 2 running ones"
     quick = subprocess.Popen(
         [sys.executable, "-c", "print('done')"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
     )
-    out, timed_out = dev_gate.wait_running(quick, timeout_s=30, poll_s=0.1, is_suspended=lambda _: False)
-    assert (out.strip(), timed_out) == ("done", False)
+    out, why = dev_gate.wait_running(quick, timeout_s=30, poll_s=0.1, is_suspended=lambda _: False)
+    assert (out.strip(), why) == ("done", None)
     assert dev_gate.suspended(2**31 - 1) is False, "no such process"
 
+
+# A one-thread libtest shard: runs the names after --exact in order; `b_hang` never ends.
+FAKE_SHARD = """
+import sys, time
+names = sys.argv[sys.argv.index("--exact") + 1:]
+print(f"running {len(names)} tests", flush=True)
+for n in names:
+    print(f"test {n} ... ", end="", flush=True)
+    if n == "b_hang":
+        time.sleep(120)
+    print("FAILED" if n.startswith("bad") else "ok", flush=True)
+bad = sum(n.startswith("bad") for n in names)
+print(f"test result: {'FAILED' if bad else 'ok'}. {len(names) - bad} passed; {bad} failed; 0 ignored")
+sys.exit(101 if bad else 0)
+"""
+
+
+def test_a_hung_test_fails_its_shard_quickly_and_the_rest_of_the_shard_still_runs(tmp_path, monkeypatch):
+    monkeypatch.setattr(dev_gate, "STEP_POLL_S", 0.05)
+    monkeypatch.setattr(dev_gate, "TEST_STALL_S", 1.0)
+    names = ["a_one", "b_hang", "bad_c", "d_four"]
+    step = dev_gate.Step("victory_gpu#1", [sys.executable, "-c", FAKE_SHARD, "--test-threads=1", "--exact", *names],
+                         tmp_path, "cargo")
+    dev_gate.run_step(step)
+    assert not step.ok and step.secs < 30, "killed after the stall, not the step timeout"
+    assert (step.passed, step.failed) == (2, 2), "a_one and d_four passed; b_hang hung; bad_c failed"
+    assert "(test b_hang printed nothing for 1 s of running: killed as hung; 2 of the shard's tests go on" in step.output
+    assert step.output.count("test a_one ...") == 1, "a test that ran is not run again"
+
+
+def test_a_slow_test_that_keeps_printing_or_a_whole_binary_is_not_cut_by_the_stall_limit(tmp_path, monkeypatch):
+    monkeypatch.setattr(dev_gate, "STEP_POLL_S", 0.05)
+    monkeypatch.setattr(dev_gate, "TEST_STALL_S", 1.0)
+    slow = "import time\nfor i in range(4):\n    print(i, flush=True); time.sleep(0.5)\nprint('test result: ok. 1 passed; 0 failed;')"
+    step = dev_gate.Step("victory_gpu#1", [sys.executable, "-c", slow, "--exact", "x"], tmp_path, "cargo")
+    dev_gate.run_step(step)
+    assert step.ok and (step.passed, step.failed) == (1, 0)
+    quiet = "import time; time.sleep(2); print('test result: ok. 3 passed; 0 failed;')"
+    step = dev_gate.Step("victory_hle", [sys.executable, "-c", quiet], tmp_path, "cargo")
+    dev_gate.run_step(step)
+    assert step.ok and step.passed == 3, "unsharded binaries run many threads: silence is no hang there"
 
 def test_unsharded_binaries_run_on_the_default_and_pytest_on_xdist_workers(tmp_path, monkeypatch):
     monkeypatch.setattr(dev_gate, "pytest_command", lambda python: [python, "-m", "pytest", "-q", "-n", "4"])
