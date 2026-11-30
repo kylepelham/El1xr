@@ -13,7 +13,7 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-use super::cheat::{self, joaat};
+use super::cheat;
 use super::survey::{self, GET_CARRIED_WEAPONS, HAS_PED_GOT_WEAPON};
 use super::teleport::{Native, player};
 use super::vmcall::{self, GIVE, Job as VmJob};
@@ -232,6 +232,7 @@ pub fn tick(call: &mut Native) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::modmenu::cheat::joaat;
 
     #[test]
     fn items_parse_with_an_optional_count() {
