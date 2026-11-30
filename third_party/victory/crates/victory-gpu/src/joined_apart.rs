@@ -10,12 +10,11 @@
 //!
 //! With `VICTORY_RUN_SPLIT=1` the joins are timed for that line.
 
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 pub(crate) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_JOINED_APART").is_some_and(|v| v == "1"))
+    static ON: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_JOINED_APART");
+    ON.get_bool()
 }
 
 /// Whether `ranges` are in order and none overlaps or touches the next:
@@ -37,8 +36,8 @@ pub(crate) fn lap(n: usize) -> Lap {
 
 /// `VICTORY_RUN_SPLIT=1` (`host::run_split`, which prints the line).
 fn timed() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_RUN_SPLIT").is_some_and(|v| v == "1"))
+    static ON: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_RUN_SPLIT");
+    ON.get_bool()
 }
 
 impl Lap {

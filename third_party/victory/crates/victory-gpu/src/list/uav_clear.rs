@@ -71,6 +71,38 @@ extern "system" fn clear<const FLOAT: bool>(
     }
 }
 
+/// (hitchfree, audit round 3 #24) `VICTORY_UAV_CLEAR_REUSE=1`, Live, off unless set: [`record`]
+/// writes the clear's CPU descriptor into one non-shader-visible slot kept per recording thread
+/// instead of creating and destroying a one-slot heap for every console UAV clear and every
+/// `VICTORY_ZERO_OUT` clear. A clear and `CopyDescriptorsSimple` read that slot when they are
+/// recorded, so the next clear on the thread may write it again.
+static REUSE: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_UAV_CLEAR_REUSE");
+
+thread_local! {
+    static KEPT: std::cell::OnceCell<ID3D12DescriptorHeap> = const { std::cell::OnceCell::new() };
+}
+
+/// The one-slot CPU heap a clear's descriptor is written to: this thread's kept one with
+/// `reuse`, else one made for this clear (dropped after it, as before the switch).
+fn slot(device: &ID3D12Device, reuse: bool) -> Option<ID3D12DescriptorHeap> {
+    if reuse && let Some(kept) = KEPT.with(|k| k.get().cloned()) {
+        return Some(kept);
+    }
+    let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        NumDescriptors: 1,
+        ..Default::default()
+    };
+    // SAFETY: one CPU-only slot, consumed when recording the clear.
+    let made = unsafe { device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&desc) }.ok()?;
+    if reuse {
+        KEPT.with(|k| {
+            let _ = k.set(made.clone());
+        });
+    }
+    Some(made)
+}
+
 /// Records on `list` a clear of `view` to `values` (`rects`: all of it when empty); `gpu` is
 /// where the title keeps the view, in the heap `state` has bound. `resource`: the resource
 /// the view is of, for a texture's state (`None`: only a buffer view with a host copy is
@@ -89,16 +121,7 @@ pub(crate) fn record(
     let Some(host) = crate::host::host() else {
         return false;
     };
-    let desc = D3D12_DESCRIPTOR_HEAP_DESC {
-        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-        NumDescriptors: 1,
-        ..Default::default()
-    };
-    // SAFETY: one CPU-only slot, consumed when recording the clear.
-    let Ok(staging) = (unsafe {
-        host.device
-            .CreateDescriptorHeap::<ID3D12DescriptorHeap>(&desc)
-    }) else {
+    let Some(staging) = slot(&host.device, REUSE.get_bool()) else {
         return false;
     };
     let cpu = unsafe { staging.GetCPUDescriptorHandleForHeapStart() };
@@ -131,7 +154,7 @@ pub(crate) fn record(
     // SAFETY: both descriptors describe backing. The recording owns the
     // bound heap and its allocated slot. `Rect` is laid out as `RECT`.
     unsafe {
-        host.device.CopyDescriptorsSimple(1, copy, cpu, desc.Type);
+        host.device.CopyDescriptorsSimple(1, copy, cpu, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         let rects: &[windows::Win32::Foundation::RECT] =
             std::slice::from_raw_parts(rects.as_ptr().cast(), rects.len());
         if float {
@@ -153,6 +176,46 @@ pub(crate) fn record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_reuse_switch_is_live() {
+        victory_core::settings::check_live("VICTORY_UAV_CLEAR_REUSE", "1", || REUSE.get_bool(), false, true);
+    }
+
+    fn warp() -> Option<ID3D12Device> {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
+        // SAFETY: a WARP device for the test.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+            let warp: IDXGIAdapter1 = factory.EnumWarpAdapter().ok()?;
+            let mut dev: Option<ID3D12Device> = None;
+            crate::no_card::D3D12CreateDevice(&warp, D3D_FEATURE_LEVEL_12_0, &mut dev).ok()?;
+            dev
+        }
+    }
+
+    #[test]
+    fn a_thread_keeps_one_slot_only_with_reuse() {
+        let Some(dev) = warp() else { return };
+        std::thread::spawn(move || {
+            let raw = |h: &ID3D12DescriptorHeap| windows::core::Interface::as_raw(h) as usize;
+            let a = slot(&dev, false).unwrap();
+            let b = slot(&dev, false).unwrap();
+            assert_ne!(raw(&a), raw(&b), "without the switch a heap per clear");
+            let c = slot(&dev, true).unwrap();
+            let d = slot(&dev, true).unwrap();
+            assert_eq!(raw(&c), raw(&d), "with it one heap per thread");
+            assert_eq!(unsafe { d.GetDesc() }.NumDescriptors, 1);
+            let other = std::thread::spawn({
+                let dev = dev.clone();
+                move || windows::core::Interface::as_raw(&slot(&dev, true).unwrap()) as usize
+            });
+            assert_ne!(other.join().unwrap(), raw(&c), "another thread has its own");
+        })
+        .join()
+        .unwrap();
+    }
 
     #[test]
     fn integer_and_float_clear_have_the_same_slots_in_both_layouts() {
