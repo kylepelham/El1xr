@@ -32,6 +32,32 @@ pub fn enabled() -> bool {
 
 /// How many rows Page Up / Page Down move.
 pub const PAGE: usize = 10;
+/// The footer's (control, what it does) pairs in the menu v2.
+pub fn hints(device: super::input::Device, hotkey: &str, typing: bool) -> Vec<(String, &'static str)> {
+    let list: &[(&str, &'static str)] = match (device, typing) {
+        (super::input::Device::Keys, true) => &[("Type", "search"), ("\u{2191}\u{2193}", "select"), ("Enter", "spawn"), ("Esc", "back")],
+        (super::input::Device::Keys, false) => &[
+            ("\u{2191}\u{2193}", "select"),
+            ("Enter", "open"),
+            ("Esc", "back"),
+            ("F", "favourite"),
+            ("/", "search"),
+        ],
+        (super::input::Device::Pad, _) => &[
+            ("D-pad", "select"),
+            ("A", "open"),
+            ("B", "back"),
+            ("X", "favourite"),
+            ("LB RB", "page"),
+        ],
+    };
+    let mut v: Vec<(String, &'static str)> = list.iter().map(|&(c, w)| (c.to_string(), w)).collect();
+    if device == super::input::Device::Keys {
+        v.push((hotkey.to_string(), "close"));
+    }
+    v
+}
+
 /// Seconds after a spawn the engine is started (the spawn waits for its model first).
 pub const ENGINE_AFTER_S: u64 = 6;
 /// How many search results show.
@@ -410,10 +436,17 @@ pub fn rows(model: &dyn MenuModel, page: Page, search: &str) -> Vec<Row> {
                 Act::Say("Type part of a vehicle name on the keyboard".into()),
             )];
             if !q.is_empty() {
-                let hits = data::vehicles()
+                // A word starting with the text first (`air`: Airtug before Wheelchair).
+                let starts = |v: &data::Vehicle| {
+                    v.model.starts_with(&q)
+                        || v.name.to_ascii_lowercase().split([' ', '-']).any(|w| w.starts_with(&q))
+                };
+                let mut hits: Vec<data::Vehicle> = data::vehicles()
                     .into_iter()
                     .filter(|v| v.name.to_ascii_lowercase().contains(&q) || v.model.contains(&q))
-                    .take(RESULTS);
+                    .collect();
+                hits.sort_by_key(|v| !starts(v));
+                hits.truncate(RESULTS);
                 v.extend(vehicle_rows(hits, &favs));
             }
             v

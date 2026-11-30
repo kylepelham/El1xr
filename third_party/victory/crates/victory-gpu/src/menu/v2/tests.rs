@@ -272,3 +272,22 @@ fn no_row_holds_debug_words_and_empty_pages_say_so() {
         }
     }
 }
+
+#[test]
+fn search_puts_word_starts_first_and_hints_follow_the_page() {
+    let mut menu = open();
+    let mut m = Fake::new(true);
+    go(&mut menu, &mut m, &[Action::FocusSearch]);
+    for c in "air".chars() {
+        menu.act(&mut m, Action::SearchChar(c));
+    }
+    let hits = labels(&menu, &m);
+    let chair = hits.iter().position(|l| l == "Wheelchair").unwrap();
+    let tug = hits.iter().position(|l| l.contains("Airtug")).unwrap();
+    assert!(tug < chair, "{hits:?}");
+    use crate::menu::input::Device;
+    let keys = hints(Device::Keys, "F8", true);
+    assert!(keys.iter().any(|(c, w)| c == "Esc" && *w == "back"));
+    assert!(!keys.iter().any(|(_, w)| *w == "tabs"));
+    assert!(hints(Device::Pad, "F8", false).iter().any(|(c, w)| c == "B" && *w == "back"));
+}
