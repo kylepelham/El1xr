@@ -56,6 +56,7 @@ mod staging_flight;
 pub(crate) mod stream_ahead;
 pub(crate) mod take_by_table;
 pub(crate) mod written_shared;
+mod through_fits;
 pub(crate) mod zero_skip;
 
 macro_rules! once {
@@ -260,6 +261,19 @@ unsafe impl Sync for Through {}
 /// The copy buffers of [`alias`], by the placed view's texture.
 static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
 
+/// (`VICTORY_ALIAS_REFIT`) Drops the layouts kept for `view` if they were made for other textures
+/// than `from` and `to` are now (trustno1 #3776).
+fn through_fits_or_drop(map: &mut HashMap<usize, Arc<Through>>, view: usize, from: &ID3D12Resource, to: &ID3D12Resource) {
+    let Some(through) = map.get(&view) else { return };
+    // SAFETY: live textures.
+    let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
+    let direct = reinterpret::on() && reinterpret::direct(of_from.Format, of_to.Format);
+    if !through_fits::fits(&through.parts, through.buffer.is_some(), &of_from, &of_to, direct) {
+        through_fits::stale(view, &through.parts, &of_from, &of_to);
+        map.remove(&view);
+    }
+}
+
 /// Brings `placed`, the texture of a view the title placed in the memory
 /// of `source` in another format (`crate::resource::alias_of`), up to date
 /// with what the host wrote to `source`: the texels of every level and
@@ -323,6 +337,9 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     } else {
         let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
         let map = map.get_or_insert_with(HashMap::new);
+        if through_fits::on() {
+            through_fits_or_drop(map, placed as usize, from, to);
+        }
         match map.get(&(placed as usize)) {
             Some(through) => through.clone(),
             None => {
