@@ -742,3 +742,13 @@ def test_a_live_request_too_long_for_any_base_launch_is_refused_not_left_waiting
     long = submit_at(root, 1.0, sets={"VICTORY_A": "1"}, settle="none", measure=4000)
     ok = submit_at(root, 2.0, sets={"VICTORY_A": "1"}, settle="none", measure=20)
     assert [r["id"] for _, r in dev_gpud.too_long(root, 3600 + 300)] == [long["id"]] and ok
+
+
+def test_a_worktree_exe_older_than_its_last_commit_is_refused(tmp_path):
+    exe = dev_gpud.exe_of(tmp_path)
+    assert "does not exist" in dev_gpud.stale_build(tmp_path, 0.0)
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"MZ")
+    os.utime(exe, (1000.0, 1000.0))
+    assert dev_gpud.stale_build(tmp_path, 999.0) is None
+    assert "older than" in dev_gpud.stale_build(tmp_path, 1001.0)
