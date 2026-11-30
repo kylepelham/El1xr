@@ -475,6 +475,8 @@ pub(super) fn log(frames: f64) {
     crate::shadow::run_lean::line(frames);
     super::send_thread::line(frames);
     super::card_rec::line(frames);
+    crate::texture::reinterpret::line(frames);
+    crate::texture::alias_cast::line(frames);
     crate::land_aside::line(frames);
     crate::refresh_prof::log(frames);
     crate::read_back_pool::line(frames);
@@ -487,6 +489,7 @@ pub(super) fn log(frames: f64) {
     crate::descriptor::host::miss_diag::line(frames);
     crate::resource::host_side_fast::line(frames);
     crate::shadow::refresh_stamp::line(frames);
+    crate::shadow::refresh_gaps::line(frames);
     super::scoped_flush::line(frames);
     crate::compare_apart::line(frames);
     crate::shadow::wide_wake::line(frames);

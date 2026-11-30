@@ -1763,6 +1763,16 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         if !make || r.host.refused.load(Relaxed) {
             return None;
         }
+        // (`VICTORY_ALIAS_CAST=1`) The target first, outside this lock.
+        if crate::texture::alias_cast::on() && r.host.placed.load(Relaxed) {
+            drop(made);
+            cast_adopt::make_target(this, r);
+            made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            if made.is_some() {
+                r.host.used.store(crate::host::moment(), Relaxed);
+                return made.clone();
+            }
+        }
         // (`VICTORY_ALIAS_CAST=1`) A placed view's texture over a castable
         // target is that target on the host: kept as the host's own contents.
         if crate::texture::alias_cast::on()
@@ -2801,7 +2811,10 @@ pub(crate) fn let_go_idle() {
                 None
             }
         };
-        if let Some((host, _)) = gone {
+        if let Some((host, twin)) = gone {
+            if let Some(twin) = twin {
+                crate::reap_idle::hand(twin);
+            }
             r.host.gone.store(true, Relaxed);
             KINDS[2].fetch_add(1, Relaxed);
             KINDS[3].fetch_add(host.bytes, Relaxed);
