@@ -466,6 +466,8 @@ fn settle(action: &Action) -> u32 {
         Action::Invincible(_) => 15,
         Action::SpotSave => spot::WAIT_TICKS + 5,
         Action::Jump(_) => super::jump::SCRIPT_TICKS,
+        // A survey asks [`super::survey::PER_TICK`] names a tick: about 15 ticks for the lists.
+        Action::Extra(v) if v.trim().starts_with("survey") => 60,
         _ => 5,
     }
 }
