@@ -2800,13 +2800,12 @@ pub(crate) fn let_go_idle() {
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
-    let all = textures();
-    for &at in all.iter() {
-        // SAFETY: a texture leaves the table before it is freed, under the
-        // lock held here (`Drop for Resource`).
+    let mut try_evict = |at: usize, to_retire: &mut Vec<std::sync::Arc<HostTexture>>| {
+        // SAFETY: caller holds `textures()`, and a texture leaves the table
+        // before it is freed (`Drop for Resource`).
         let r = unsafe { &*(at as *const Resource) };
         if !fills(&r.desc) || crate::texture::host_wrote(at) {
-            continue;
+            return;
         }
         let gone = {
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
@@ -2854,11 +2853,49 @@ pub(crate) fn let_go_idle() {
             if first.is_none() {
                 first = Some(at);
             }
-            crate::host::retire(host);
+            to_retire.push(host);
         }
+    };
+    if crate::host_sweep_async::on() {
+        const SCAN_CHUNK: usize = 2048;
+        let mut cursor = 0usize;
+        let mut to_retire = Vec::new();
+        loop {
+            let last_key = {
+                let all = textures();
+                let mut last = None;
+                for &at in all.range(cursor..).take(SCAN_CHUNK) {
+                    last = Some(at);
+                    try_evict(at, &mut to_retire);
+                }
+                last
+            };
+            for host in to_retire.drain(..) {
+                crate::host::retire(host);
+            }
+            match crate::host_sweep_async::next_chunk_cursor(last_key) {
+                Some(next) => {
+                    cursor = next;
+                    std::thread::yield_now();
+                }
+                None => break,
+            }
+        }
+        let all = textures();
+        slot_evict(&all, video, idle_ms, IDLE_FRAMES);
+        drop(all);
+    } else {
+        let mut to_retire = Vec::new();
+        let all = textures();
+        for &at in all.iter() {
+            try_evict(at, &mut to_retire);
+            for host in to_retire.drain(..) {
+                crate::host::retire(host);
+            }
+        }
+        slot_evict(&all, video, idle_ms, IDLE_FRAMES);
+        drop(all);
     }
-    slot_evict(&all, video, idle_ms, IDLE_FRAMES);
-    drop(all);
     // (El1xr) VICTORY_IDLE_EVICT_S: copies only table slots show, on a thread of its own.
     crate::idle_evict::start();
     if floor {
