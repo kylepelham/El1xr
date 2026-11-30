@@ -1066,8 +1066,9 @@ def test_status_stays_fresh_while_a_launch_makes_room_and_boots(tmp_path):
         until(lambda st: st["updated"] > first["updated"], "rewritten while nothing is fed")
         mon.feed("mapped at 0x0\n", 1.0)
         until(lambda st: st["state"] == "boot", "the server's own status from the first text")
-        boot = until(lambda st: True, "")
-    assert dev_serve.read_json(status)["state"] == "boot" and boot["state"] == "boot", "no 'starting' after it"
+    # The heartbeat has stopped: every later read (each retried while a write renames over it, `until`) says boot.
+    for _ in range(5):
+        assert until(lambda st: True, "status.json readable")["state"] == "boot", "no 'starting' after it"
 
 
 def test_gpud_taking_the_card_back_lets_handed_over_tests_finish_and_stops_only_hangers(tmp_path, monkeypatch):
@@ -1905,3 +1906,142 @@ def test_gpud_holds_a_lone_group_request_in_the_base_session_and_launches_it_whe
         assert res["ok"] and res["log"].endswith("gpud_2.log"), "all three in one launch"
 
 
+# A launch that removed the device: its requests are parked, never launched again -------------------------------------
+
+
+def test_a_group_launch_that_removes_the_device_parks_its_session_key_and_a_restart_does_not_launch_it(
+        tmp_path, monkeypatch, capsys):
+    import contextlib
+    dev = load_dev()
+    root = tmp_path / "serve"
+    monkeypatch.setattr(dev, "SERVE_DIR", root)
+    monkeypatch.setattr(dev, "DEV_DIR", tmp_path / "dev")
+    monkeypatch.setattr(dev, "LOCKS_DIR", tmp_path / "locks")
+    monkeypatch.setattr(dev, "acquire_gpu_lock", lambda tag, timeout_s=0.0, clear_tests=True: contextlib.nullcontext())
+    train = worktree(tmp_path / "train")
+    bad = {**SESSION, "restart": {"VICTORY_R": "0"}}
+    a = submit(root, measure=5, session=bad)
+    b = submit(root, measure=5, session=bad)
+    other = submit(root, measure=5, session={**SESSION, "restart": {"VICTORY_R": "2"}})
+    launches = []
+
+    def fake_bench(args, overrides, log_path, snap_dir, what):
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text("x", encoding="utf-8")
+        launches.append(overrides.get("VICTORY_R"))
+        if len(launches) == 1:
+            return {"boot_s": 0.0, "died_why": "device_removed"}, 87, 88, 0
+        (root / "stop").write_text("stop")
+        mon = args.monitor
+        mon.server.ready = True
+        mon.feed(window(), 30.0)
+        return {"boot_s": 20.0}, 88, 88, 0
+
+    monkeypatch.setattr(dev, "run_bench", fake_bench)
+    assert dev.main(["gpud", "--train", str(train)]) == 1
+    out = capsys.readouterr().out
+    assert launches == ["0"], "it died at boot of the VICTORY_R=0 group"
+    for r in (a, b):
+        res = json.loads((root / "results" / f"{r['id']}.json").read_text())
+        assert not res["ok"] and "device removed or driver reset" in res["error"] and "gpud_1.log" in res["error"]
+        assert "not launched again" in res["error"] and res["gpu_end"].startswith("driver reset (resets 87 -> 88)")
+        assert (root / "parked" / f"{r['id']}.json").exists()
+        assert not (root / "queue" / f"{r['id']}.json").exists() and not (root / "queue" / f"{r['id']}.taken").exists()
+    assert (root / "queue" / f"{other['id']}.json").exists(), "another session key stays"
+    st = json.loads((root / "status.json").read_text())
+    assert "parked" in st["stopped"] and a["id"] in st["stopped"]
+    assert f"parked {a['id']}, {b['id']}" in out or f"parked {b['id']}, {a['id']}" in out
+    (root / "status.json").unlink()  # the stopped daemon's pid is this test's own, still alive
+    rc = dev.main(["gpud", "--train", str(train)])
+    assert rc == 0, capsys.readouterr().out[-1500:]
+    assert launches[1:] and "0" not in launches[1:], "the restart never launches the parked set again"
+
+
+def test_park_gpu_end_parks_the_request_in_hand_of_a_base_session_only(tmp_path):
+    root = tmp_path / "serve"
+    train = worktree(tmp_path / "train")
+    dev_serve.dirs(root)
+    hand = submit(root, sets={"VICTORY_A": "1"}, measure=5)
+    (root / "queue" / f"{hand['id']}.json").rename(root / "queue" / f"{hand['id']}.taken")
+    dev_serve.write_result(root, {"id": hand["id"], "ok": False, "error": "game died: device_removed", "game": ["x"]})
+    waiting = submit(root, sets={"VICTORY_A": "2"}, measure=5)
+    ids = dev_gpud.park_gpu_end(root, "game died: device_removed", tmp_path / "gpud_3.log", None, hand, train)
+    assert ids == [hand["id"]]
+    res = json.loads((root / "results" / f"{hand['id']}.json").read_text())
+    assert not res["ok"] and res["game"] == ["x"] and "gpud_3.log" in res["error"]
+    assert json.loads((root / "parked" / f"{hand['id']}.json").read_text())["id"] == hand["id"]
+    assert not (root / "queue" / f"{hand['id']}.taken").exists()
+    assert (root / "queue" / f"{waiting['id']}.json").exists()
+
+
+# picture=dark: a lit sky over flat black geometry (heapcap r10, VICTORY_XMEM_OWN_SEARCH=1) ------------------------
+
+
+def _frame(path, lower="flat", sky=210):
+    import numpy as np
+    from PIL import Image
+    rng = np.random.default_rng(7)
+    h, w = 270, 480
+    a = np.full((h, w, 3), sky, np.uint8)
+    a[: h // 3] = np.clip(sky + rng.normal(0, 6, (h // 3, w, 1)), 0, 255).astype(np.uint8)
+    if lower == "flat":
+        a[h // 3:] = (18, 22, 34)
+    elif lower == "textured":
+        a[h // 3:] = np.clip(30 + rng.normal(0, 12, (h - h // 3, w, 1)), 0, 255).astype(np.uint8)
+    else:
+        a[h // 3:] = np.clip(120 + rng.normal(0, 25, (h - h // 3, w, 1)), 0, 255).astype(np.uint8)
+    Image.fromarray(a).save(path)
+    return path
+
+
+def test_a_lit_sky_over_flat_black_geometry_is_picture_dark_and_textured_shadow_is_not(tmp_path):
+    flat = dev_serve.picture_facts(_frame(tmp_path / "flat.png"))
+    assert flat["picture"] == "dark" and flat["dark_share"] == 1.0 and flat["sky"] >= 200
+    assert dev_serve.picture(_frame(tmp_path / "shadow.png", "textured")) == "clear", "real shadow keeps texture"
+    assert dev_serve.picture(_frame(tmp_path / "dusk.png", "flat", sky=60)) == "clear", "a dark sky: night, a room"
+    assert dev_serve.picture(_frame(tmp_path / "day.png", "lit")) == "clear"
+
+
+HEAPCAP = Path("E:/Gta6/AnyXboxX-coord/serve/results")
+BROKEN = HEAPCAP / "20261130T183409796-heapcap" / "snap-0076s-f7086.png"
+GOOD = HEAPCAP / "20261130T190535196-heapcap" / "snap-0041s-f4000.png"
+
+
+@pytest.mark.skipif(not (BROKEN.is_file() and GOOD.is_file()), reason="heapcap r10's PNGs are on the game PC only")
+def test_the_real_black_world_png_is_dark_and_a_good_one_is_clear():
+    broken = dev_serve.picture_facts(BROKEN)
+    assert broken["picture"] == "dark" and broken["dark_share"] > 0.35, broken
+    good = dev_serve.picture_facts(GOOD)
+    assert good["picture"] == "clear" and good["dark_share"] < 0.1, good
+
+
+def test_an_abab_side_far_darker_than_the_other_is_called_dark():
+    import dev_abab
+    flip = dev_abab.Flip(dev_abab.parse_spec("VICTORY_A=0,1"))
+    for i, share in enumerate((0.05, 0.4, 0.06, 0.42)):
+        seg = flip.start(10.0 * i, i)
+        seg.picture, seg.dark_share = "clear", share
+    assert dev_abab.dark_side(flip, dev_serve.DARK_JUMP) == "B"
+    assert [s.picture for s in flip.segments] == ["clear", "dark", "clear", "dark"]
+    assert [s["dark_share"] for s in flip.result()["segments"]] == [0.05, 0.4, 0.06, 0.42]
+    same = dev_abab.Flip(dev_abab.parse_spec("VICTORY_A=0,1"))
+    for i, share in enumerate((0.3, 0.35, 0.3, 0.33)):
+        seg = same.start(10.0 * i, i)
+        seg.picture, seg.dark_share = "clear", share
+    assert dev_abab.dark_side(same, dev_serve.DARK_JUMP) is None
+
+
+def test_a_dark_snap_is_noted_in_the_result(tmp_path):
+    root = tmp_path / "serve"
+    s = server(tmp_path, root)
+    game = Game(root)
+    r = submit(root, sets={"VICTORY_A": "1"}, snap=True)
+    s.feed(window(), 30.0)
+    s.feed(game.answer(), 31.0)
+    s.feed("", 32.0)
+    game.answer()
+    (tmp_path / "snaps").mkdir(exist_ok=True)
+    s.feed(saved(_frame(tmp_path / "snaps" / "snap-1.png")), 33.0)
+    res = result(root, r["id"])
+    assert res["picture"] == "dark" and res["dark_share"] == 1.0
+    assert any("picture=dark" in n for n in res["notes"])
