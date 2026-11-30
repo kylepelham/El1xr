@@ -735,6 +735,11 @@ pub(crate) fn pipeline(
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
     let wide = HSTRING::from(name);
+    // A compile: draws waiting for it may stop (`make::compile_begins`).
+    let create = || {
+        super::make::compile_begins();
+        create()
+    };
     if super::library_beside::around(LIBRARY.get().is_some()) {
         MADE.fetch_add(1, Ordering::Relaxed);
         return create();
