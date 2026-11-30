@@ -1983,7 +1983,7 @@ impl Staging {
         let read = self.refresh_timed(&mut blind, &mut behind);
         if let Some(expect) = behind {
             let staging = Arc::clone(self);
-            hash_behind::queue(move || staging.look_behind(expect));
+            hash_behind::queue(move || hash_behind::guarded(|| staging.look_behind(expect), || staging.look_failed(expect)));
         }
         let us = whole.elapsed().as_micros() as u64;
         REFRESH_WAITS[3].fetch_add(us, std::sync::atomic::Ordering::Relaxed);
@@ -2016,6 +2016,14 @@ impl Staging {
         let last = &mut *last;
         let stood = hash_behind::landed(&mut last.behind, last.hash, expect, seen);
         hash_backoff::landed(&mut last.quiet, stood, seen);
+    }
+
+    /// A look behind against `expect` that panicked (`VICTORY_HASH_BEHIND_CATCH`): taken as one
+    /// that could not read the memory, so the next check reads the texture whole.
+    fn look_failed(&self, expect: blake3::Hash) {
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        let last = &mut *last;
+        hash_behind::landed(&mut last.behind, last.hash, expect, hash_behind::Seen::Unread);
     }
 
     /// `blind` says whether the texture was read although no write to it was
