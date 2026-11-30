@@ -2710,3 +2710,90 @@ def test_a_bumped_request_beats_aged_ones_and_bumped_ones_go_in_bump_order(tmp_p
     assert order == [later["id"], late["id"], aged["id"], aged_fps["id"], fresh["id"]]
     assert dev_gpud.bumped_session_first([(None, r) for r in (dev_serve.read_json(
         root / "queue" / f"{late['id']}.json"),)], now)
+
+
+def test_ccd_split_puts_the_game_on_the_vcache_ccd_and_builds_on_the_other(monkeypatch):
+    import contextlib as cl
+    import dev_throttle
+    # This PC (2026-11-30): L3 96 MB on 0-15, 32 MB on 16-31.
+    groups = [(32 << 20, tuple(range(16, 32))), (96 << 20, tuple(range(16)))]
+    assert dev_throttle.ccd_cpus(groups) == (tuple(range(16)), tuple(range(16, 32)))
+    assert dev_throttle.ccd_cpus([]) == (tuple(range(16)), tuple(range(16, 32))), "no answer: this PC's layout"
+    if os.name == "nt":
+        found = dev_throttle.l3_groups()
+        assert found and all(len(cpus) for _, cpus in found)
+
+    class Proc:
+        aff = list(range(32))
+
+        def cpu_affinity(self, cpus=None):
+            if cpus is None:
+                return list(Proc.aff)
+            Proc.aff = list(cpus)
+    fake = types.SimpleNamespace(Process=Proc)
+    monkeypatch.delenv(dev_throttle.SPLIT_CCD_ENV, raising=False)
+    with dev_throttle.game_on_vcache(fake, cpus=(0, 1)) as got:
+        assert got is None and Proc.aff == list(range(32)), "off by default"
+    monkeypatch.setenv(dev_throttle.SPLIT_CCD_ENV, "1")
+    with dev_throttle.game_on_vcache(fake, cpus=tuple(range(16))) as got:
+        assert got == tuple(range(16)) and Proc.aff == list(range(16)), "the launcher and game inherit it"
+    assert Proc.aff == list(range(32)), "its own affinity back after"
+    dev = load_dev()
+    seen = []
+
+    @cl.contextmanager
+    def aside(cpus, lower):
+        seen.append((cpus, lower))
+        yield 3
+    monkeypatch.setattr(dev.dev_throttle, "builds_aside", aside)
+    monkeypatch.setattr(dev.dev_throttle, "game_on_vcache", lambda cpus: cl.nullcontext(cpus))
+    monkeypatch.setattr(dev.dev_throttle, "ccd_cpus", lambda: (tuple(range(16)), tuple(range(16, 32))))
+    monkeypatch.setattr(dev.dev_throttle, "resume_stale_builds", lambda *a, **k: [])
+    monkeypatch.setattr(dev, "builds_free", lambda: True)
+    with dev._quiet(types.SimpleNamespace(quiet=False), "gpud"):
+        pass
+    assert seen == [(tuple(range(16, 32)), False)], "builds at their own priority on CCD1, even with builds free"
+
+
+def test_fps_freeze_suspends_builds_only_while_an_fps_request_measures_and_always_resumes(monkeypatch):
+    import contextlib as cl
+    import dev_throttle
+    events, t = [], [0.0]
+
+    @cl.contextmanager
+    def suspend():
+        events.append("suspend")
+        try:
+            yield 7
+        finally:
+            events.append("resume")
+    fz = dev_throttle.FpsFreeze(None, suspend=suspend, clock=lambda: t[0], out=events.append, max_s=100.0)
+    fz.want(False)
+    assert events == []
+    fz.want(True)
+    fz.want(True)
+    assert events[0] == "suspend" and "7 build/tool processes suspended" in events[1] and len(events) == 2
+    fz.want(False)
+    assert events[-1] == "resume"
+    fz.want(True)
+    t[0] = 150.0
+    fz.want(True)
+    assert events[-2:] == ["DEV gpud: builds resumed: frozen 100 s (watchdog)", "resume"]
+    fz.want(True)
+    assert events[-1] == "resume", "not frozen again until the request stops measuring"
+    fz.want(False)
+    fz.want(True)
+    mon = dev_gpud.Monitor(types.SimpleNamespace(job=None), None, commit_free=lambda: None)
+    mon.freeze = fz
+    mon.close()
+    assert events[-1] == "resume", "the launch's end always resumes"
+    job = types.SimpleNamespace(req={"abab": {"name": "X"}}, phase="abab", flip=types.SimpleNamespace(state="run"))
+    assert dev_gpud.fps_measuring(types.SimpleNamespace(job=job))
+    job.flip.state = "snap"
+    assert not dev_gpud.fps_measuring(types.SimpleNamespace(job=job))
+    pair = types.SimpleNamespace(req={"pair": {"id": "p"}}, phase="measure")
+    assert dev_gpud.fps_measuring(types.SimpleNamespace(job=pair))
+    plain = types.SimpleNamespace(req={"measure_s": 30}, phase="measure")
+    assert not dev_gpud.fps_measuring(types.SimpleNamespace(job=plain)), "only abab and pair"
+    monkeypatch.delenv(dev_throttle.FREEZE_ENV, raising=False)
+    assert not dev_throttle.freeze_for_fps()
