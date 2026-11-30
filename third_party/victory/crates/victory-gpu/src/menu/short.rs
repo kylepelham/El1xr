@@ -338,6 +338,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_SHARDED_READ_LOCKS", "View lookups and buffer finds take a lock shard of their own thread."),
     ("VICTORY_SHARED_CONVERSIONS", "A shader two threads miss at once is translated once and shared."),
     ("VICTORY_SHARED_POOL_SPLIT", "Windows of title memory get pool blocks of their own, so idle ones free them."),
+    ("VICTORY_SIGNAL_EARLY", "The relay tells the title as soon as the flights ahead of its signals have landed."),
     ("VICTORY_SIM_MAX_STEP_MS", "Longest step game time takes per frame; longer frames run slow."),
     ("VICTORY_SIM_TARGET_FPS", "The title's frame rate, with game time kept at real speed."),
     ("VICTORY_SKIN_FILL", "Fills skin's probe radiance atlas with ambient light before skin draws."),
