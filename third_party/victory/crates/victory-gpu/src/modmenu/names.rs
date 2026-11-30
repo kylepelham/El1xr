@@ -254,7 +254,11 @@ mod tests {
         let p = Pick::new();
         assert_eq!(p.get(list), "327 models: press to pick");
         p.set(list, "prev");
-        assert_eq!(p.picked(list).expect("first").0, 0, "the first press picks the first");
+        assert_eq!(
+            p.picked(list).expect("first").0,
+            0,
+            "the first press picks the first"
+        );
         p.set(list, "prev");
         assert_eq!(p.picked(list).expect("wrapped").0, 326);
         p.set(list, "next");
