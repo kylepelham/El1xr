@@ -37,6 +37,8 @@ pub mod prepare;
 pub mod door_tables;
 pub mod doors;
 #[cfg(windows)]
+pub mod engine;
+#[cfg(windows)]
 pub mod quickresume_hold;
 #[cfg(windows)]
 pub mod quickresume_probe;
