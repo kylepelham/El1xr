@@ -1196,7 +1196,7 @@ pub(crate) fn ready_pass(host: &super::HostHeap, mut ready: impl FnMut(&View) ->
         .enumerate()
     {
         if started.elapsed() >= budget.1 || bytes >= budget.2 {
-            left = n.min(made.len());
+            left = not_reached(made.len(), n);
             break;
         }
         if !again {
@@ -1230,6 +1230,12 @@ pub(crate) fn ready_pass(host: &super::HostHeap, mut ready: impl FnMut(&View) ->
     let us = started.elapsed().as_micros() as u64;
     packed.counts.ready_us += us;
     packed.counts.ready_max_us = packed.counts.ready_max_us.max(us);
+}
+
+/// Made views a [`ready_pass`] that stopped at item `stopped_at` (made views first, then shown
+/// ones) did not reach: the last this many of `made`, put back with [`Packed::untake`].
+fn not_reached(made: usize, stopped_at: usize) -> usize {
+    made.saturating_sub(stopped_at)
 }
 
 /// The element stride shaders read for host slot `slot` (the strides buffer).
@@ -1302,6 +1308,20 @@ mod tests {
     use super::*;
 
     const NULL_SLOT: u32 = 737_855;
+
+    /// A pass out of budget at item `n` readied `made[..n]`; `made[n..]` go back, and nothing of
+    /// `made` once it stopped among the shown ones (audit round 3 #4).
+    #[test]
+    fn a_pass_out_of_budget_puts_back_the_made_views_it_did_not_reach() {
+        let made = [10u32, 11, 12, 13, 14];
+        for n in 0..=8 {
+            let left = not_reached(made.len(), n);
+            let back = &made[made.len() - left..];
+            let want: &[u32] = if n < made.len() { &made[n..] } else { &[] };
+            assert_eq!(back, want, "stopped at {n}");
+        }
+        assert_eq!(not_reached(0, 3), 0);
+    }
 
     fn make_at(p: Placed) -> (u32, u64) {
         match p {
