@@ -63,6 +63,11 @@ static CARD: Mutex<Pool<Mem>> = Mutex::new(Pool::fresh(KEPT, &ALIVE[0]));
 static SHARED: Mutex<Pool<Mem>> = Mutex::new(Pool::new(KEPT, &ALIVE[1]).capped());
 static UPLOAD: Mutex<Pool<Mem>> = Mutex::new(Pool::new(KEPT, &ALIVE[2]).capped());
 
+/// (lowmem #463) The `shared pool split:` line (`VICTORY_SHARED_POOL_SPLIT`), from the commit line.
+pub(crate) fn shared_split_tick() {
+    super::shared_split::tick(&SHARED);
+}
+
 /// (El1xr) Blocks alive: card, shared, upload.
 pub(super) fn blocks_alive() -> [u64; 3] {
     ALIVE.each_ref().map(|a| a.load(Ordering::Relaxed))
@@ -396,6 +401,9 @@ fn placed(device: &ID3D12Device, kind: Kind, size: u64) -> Option<(ID3D12Resourc
     let started = std::time::Instant::now();
     if kind == Kind::Card {
         card_reuse(device);
+    }
+    if kind == Kind::Shared {
+        super::shared_split::configure(&SHARED);
     }
     if thread::on() {
         thread::adopt(kind);
