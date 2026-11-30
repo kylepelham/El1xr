@@ -54,6 +54,7 @@ pub mod pedspawn;
 pub mod pins;
 pub mod rawcall;
 pub mod scriptctx;
+pub mod spawn;
 pub mod places;
 pub mod probe;
 pub mod queue;
@@ -62,6 +63,7 @@ pub mod spot;
 pub mod stats;
 pub mod teleport;
 pub mod vehicle;
+pub mod vmcall;
 pub mod weather;
 
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering::Relaxed};
@@ -190,6 +192,13 @@ pub unsafe fn init(base: usize, size: usize) {
                     ),
                 }
             }
+            if vmcall::enabled() {
+                // SAFETY: the caller's contract (the title has not started).
+                match unsafe { vmcall::install(base, size) } {
+                    Ok(()) => tracing::info!("mod menu: script call hooked ({}=1)", vmcall::VAR),
+                    Err(e) => tracing::warn!("mod menu: script call not hooked ({e})"),
+                }
+            }
             for line in pins::apply(image) {
                 tracing::info!("mod menu: {line}");
             }
@@ -220,6 +229,14 @@ pub unsafe fn init(base: usize, size: usize) {
 pub fn image_base() -> Option<usize> {
     match TABLE.get() {
         Some(Ok(t)) => Some(t.base),
+        _ => None,
+    }
+}
+
+/// The handler of native `hash` in the mapped image, when the scan found it and it may be called.
+pub fn native_entry(hash: u64) -> Option<usize> {
+    match TABLE.get() {
+        Some(Ok(t)) if may_call(hash) => t.scan.find(hash).map(|rva| t.base + rva as usize),
         _ => None,
     }
 }
@@ -304,6 +321,7 @@ pub fn game_tick() {
     god::hold(TICKS.load(Relaxed), stats::god_on(), &mut native);
     vehicle::spawn_tick(&mut native);
     pedspawn::tick(&mut native);
+    spawn::tick(&mut native);
     if rawcall::allowed() {
         rawcall::tick(&mut native);
     }

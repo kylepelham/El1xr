@@ -39,6 +39,11 @@ pub enum Arg {
 pub struct Spec {
     pub hash: u64,
     pub lend: bool,
+    /// `%`: `hash` is a function offset in the game's script module `native`, run through the
+    /// title's script call ([`super::vmcall`], `VICTORY_TRAINER_VMCALL=1`).
+    pub script: bool,
+    /// `^`: `hash` is a native run on a script thread after its script call ([`super::vmcall`]).
+    pub hook: bool,
     pub args: Vec<Arg>,
 }
 
@@ -46,6 +51,14 @@ pub fn parse(v: &str) -> Result<Spec, String> {
     let (h, a) = v.split_once(':').unwrap_or((v, ""));
     let h = h.trim();
     let (lend, h) = match h.strip_prefix('!') {
+        Some(h) => (true, h),
+        None => (false, h),
+    };
+    let (script, h) = match h.strip_prefix('%') {
+        Some(h) => (true, h),
+        None => (false, h),
+    };
+    let (hook, h) = match h.strip_prefix('^') {
         Some(h) => (true, h),
         None => (false, h),
     };
@@ -64,14 +77,14 @@ pub fn parse(v: &str) -> Result<Spec, String> {
             _ if t.starts_with("pedkey") && t[6..].parse::<usize>().is_ok() => {
                 Arg::PedKey(t[6..].parse().expect("checked"))
             }
-            _ if t.ends_with('f') && !t.starts_with("0x") => Arg::Float(
+            _ if t.starts_with("0x") || t.starts_with("0X") => {
+                Arg::Int(u64::from_str_radix(&t[2..], 16).map_err(|_| format!("{t}: not hex"))?)
+            }
+            _ if t.ends_with('f') => Arg::Float(
                 t[..t.len() - 1]
                     .parse()
                     .map_err(|_| format!("{t}: not a float"))?,
             ),
-            _ if t.starts_with("0x") => {
-                Arg::Int(u64::from_str_radix(&t[2..], 16).map_err(|_| format!("{t}: not hex"))?)
-            }
             _ => Arg::Int(
                 t.parse::<i64>()
                     .map(|n| n as u64)
@@ -79,7 +92,13 @@ pub fn parse(v: &str) -> Result<Spec, String> {
             ),
         });
     }
-    Ok(Spec { hash, lend, args })
+    Ok(Spec {
+        hash,
+        lend,
+        script,
+        hook,
+        args,
+    })
 }
 
 static WANT: Mutex<Option<Spec>> = Mutex::new(None);
@@ -356,6 +375,17 @@ pub fn lends(hash: u64) -> bool {
     hash != 0 && LENDING.load(Relaxed) == hash
 }
 
+/// What [`super::vmcall`] did (read by [`super::spawn::tick`]): the line for the script's check
+/// and the two slots it returned, as `last`.
+pub fn note(line: Option<String>, last: Option<[u64; 2]>) {
+    if let Some(l) = line {
+        *lock(&LINE) = Some(l);
+    }
+    if let Some(r) = last {
+        *lock(&LAST) = r;
+    }
+}
+
 pub fn queue(spec: Spec) {
     *lock(&LINE) = None;
     *lock(&WANT) = Some(spec);
@@ -430,6 +460,25 @@ pub fn tick(call: &mut Native) {
             "call {:#018x}: an argument has no value now (no player?)",
             spec.hash
         ),
+        Some(args) if spec.script || spec.hook => {
+            let job = if spec.script {
+                u32::try_from(spec.hash).ok().map(|offset| super::vmcall::Job::Script { offset, args: args.clone() })
+            } else {
+                super::native_entry(spec.hash).map(|entry| super::vmcall::Job::Native {
+                    hash: spec.hash,
+                    entry,
+                    args: args.clone(),
+                })
+            };
+            match job.ok_or("not in this build".to_string()).and_then(super::vmcall::queue) {
+                Ok(()) => format!(
+                    "call {:#x} args {args:x?} at {}: queued for the next script call",
+                    spec.hash,
+                    ahead.map_or_else(|| "?".into(), show)
+                ),
+                Err(e) => format!("call {:#x}: not queued ({e})", spec.hash),
+            }
+        }
         Some(args) => {
             if spec.lend {
                 LENDING.store(spec.hash, Relaxed);
@@ -556,7 +605,15 @@ mod tests {
         assert_eq!(a[3], u64::from(1.5f32.to_bits()));
         assert_eq!(a[4], u64::MAX);
         assert_eq!(parse("1:0xc703db5f").unwrap().args, vec![Arg::Int(0xc703_db5f)]);
+        assert_eq!(
+            parse("1:0xd058819f,0XFF,0xf,2f").unwrap().args,
+            vec![Arg::Int(0xd058_819f), Arg::Int(0xff), Arg::Int(0xf), Arg::Float(2.0)]
+        );
         assert_eq!(parse("1:veh3,pedkey0").unwrap().args, vec![Arg::Veh(3), Arg::PedKey(0)]);
+        let s = parse("%18247:0x6b13b6b43f959856,ahead,0f").unwrap();
+        assert!(s.script && !s.lend && !s.hook);
+        assert!(parse("^338da2fb7665fb50:player").unwrap().hook);
+        assert_eq!(s.hash, 0x1_8247);
         assert!(parse("zz:1").is_err());
         assert!(parse("12:what").is_err());
     }
