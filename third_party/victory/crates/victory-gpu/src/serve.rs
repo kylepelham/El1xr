@@ -13,6 +13,9 @@
 //! - `snap`: one picture at the next present, into the timed snaps' folder ([`crate::snap::request`];
 //!   needs `VICTORY_SNAP_EVERY_S`).
 //! - `mark <text>`: only the log line, for `dev.py` to cut a measured window at.
+//! - `drive <plan>`: (gpudflip #503, `VICTORY_SERVE_PAD=1`) the trainer window's
+//!   `VICTORY_MENU_V2_DRIVE` walk starts again now with this plan, its times counted from when the
+//!   window takes it in ([`crate::menu::v2_drive::request`]); an empty plan stops it.
 //! - `pad <script>`: (gpudflip #503, `VICTORY_SERVE_PAD=1`, live; refused while off) the pad script
 //!   (`VICTORY_PAD_SCRIPT` syntax) starts again now with these spans, their times counted from
 //!   when the input thread takes it in ([`take_pad`]); an empty script stops it. Lets `dev.py`
@@ -36,6 +39,7 @@ enum Command {
     Script(String),
     Snap,
     Mark(String),
+    Drive(String),
     Pad(String),
     Exit,
 }
@@ -71,6 +75,7 @@ fn command(line: &str) -> Result<Command, String> {
         }
         "snap" if rest.is_empty() => Ok(Command::Snap),
         "mark" => Ok(Command::Mark(rest.to_string())),
+        "drive" => Ok(Command::Drive(rest.to_string())),
         "pad" => Ok(Command::Pad(rest.to_string())),
         "exit" if rest.is_empty() => Ok(Command::Exit),
         _ => Err(format!(
@@ -99,6 +104,13 @@ fn run_one(c: &Command) -> Result<String, String> {
             *PAD.lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(text.clone());
             Ok("pad script starts again at the next input poll".into())
+        }
+        Command::Drive(plan) => {
+            if !pad_on() {
+                return Err("VICTORY_SERVE_PAD is off".into());
+            }
+            crate::menu::v2_drive::request(plan)
+                .map(|n| format!("{n} drive steps start again when the trainer window ticks"))
         }
         Command::Exit => {
             crate::modmenu::script::request_exit();
@@ -225,6 +237,11 @@ mod tests {
             "off by default: nothing reaches the input thread"
         );
         assert_eq!(take_pad(), None);
+        assert_eq!(command("drive 1:open"), Ok(Command::Drive("1:open".into())));
+        assert_eq!(
+            run_one(&Command::Drive("1:open".into())),
+            Err("VICTORY_SERVE_PAD is off".into())
+        );
         assert_eq!(command("mark begin 3"), Ok(Command::Mark("begin 3".into())));
         assert_eq!(
             command("script teleport=1,2,3@2;state@5"),
