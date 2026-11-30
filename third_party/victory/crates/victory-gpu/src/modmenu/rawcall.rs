@@ -375,6 +375,17 @@ pub fn lends(hash: u64) -> bool {
     hash != 0 && LENDING.load(Relaxed) == hash
 }
 
+/// What [`super::vmcall`] did (read by [`super::spawn::tick`]): the line for the script's check
+/// and the two slots it returned, as `last`.
+pub fn note(line: Option<String>, last: Option<[u64; 2]>) {
+    if let Some(l) = line {
+        *lock(&LINE) = Some(l);
+    }
+    if let Some(r) = last {
+        *lock(&LAST) = r;
+    }
+}
+
 pub fn queue(spec: Spec) {
     *lock(&LINE) = None;
     *lock(&WANT) = Some(spec);
@@ -436,25 +447,6 @@ pub fn tick(call: &mut Native) {
         MODELS.store(false, Relaxed);
         tracing::info!("mod menu: {line}");
         *lock(&LINE) = Some(line);
-    }
-    let (lines, returned) = super::vmcall::take();
-    if let Some(r) = returned {
-        *lock(&LAST) = r;
-    }
-    for l in lines {
-        tracing::info!("mod menu: {l}");
-        *lock(&LINE) = Some(l);
-    }
-    let (line, made) = super::vmcall::poll();
-    if let Some(e) = made {
-        *lock(&LAST) = e;
-    }
-    if let Some(line) = line {
-        let at = made.and_then(|e| coords(call, e));
-        tracing::info!(
-            "mod menu: {line}{}",
-            at.map_or_else(String::new, |p| format!(", entity at {}", show(p)))
-        );
     }
     let Some(spec) = lock(&WANT).take() else {
         return;

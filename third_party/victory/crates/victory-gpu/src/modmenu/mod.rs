@@ -52,6 +52,7 @@ pub mod pedspawn;
 pub mod pins;
 pub mod rawcall;
 pub mod scriptctx;
+pub mod spawn;
 pub mod places;
 pub mod probe;
 pub mod queue;
@@ -316,6 +317,7 @@ pub fn game_tick() {
     god::hold(TICKS.load(Relaxed), stats::god_on(), &mut native);
     vehicle::spawn_tick(&mut native);
     pedspawn::tick(&mut native);
+    spawn::tick(&mut native);
     if rawcall::allowed() {
         rawcall::tick(&mut native);
     }

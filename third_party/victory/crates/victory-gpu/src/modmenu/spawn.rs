@@ -1,0 +1,286 @@
+//! (El1xr) Spawn vehicle, Spawn ped and Give weapon through [`super::vmcall`] when
+//! `VICTORY_TRAINER_VMCALL=1` hooked the script call; the rows keep their earlier paths otherwise.
+//!
+//! - Spawn vehicle: the game's vehicle create (`%ffffff01`) with the 12-cell setup block the
+//!   game's own initializer leaves (model `+0x00`, -1 `+0x1c`, position `+0x20`, heading `+0x30`,
+//!   bytes `+0x3a` and `+0x45` = 1, -1.0 `+0x54`), for the model picked in Vehicle model;
+//! - Spawn ped: the game's ped wrapper (`native` `+0x18247`) for the model picked in Ped model;
+//! - Give weapon: `_GIVE_WEAPON_COLLECTION_TO_PED` (player, collection, type `0x066532dd`), the
+//!   synchronous give: a collection replaces what the player carries (a player carries about
+//!   two guns), so the row gives one weapon set by name.
+//!
+//! Each runs on a script thread after its script call; the entity a create makes is followed by
+//! the trainer's raw-call log (`vm task ...`).
+
+use std::sync::Mutex;
+
+use super::names::{self, Named};
+use super::teleport::{Native, coords, pack, player, show};
+use super::vmcall::{self, Job};
+use super::{ped, pedspawn, vehicle};
+
+pub const GIVE_COLLECTION: u64 = 0x338d_a2fb_7665_fb50;
+pub const COLLECTION_TYPE: u64 = 0x0665_32dd;
+/// The mission default collections the shipped scripts give (scripthook-vi nativedb names).
+pub const COLLECTIONS: [(&str, u32); 6] = [
+    ("pistol", 0x8db3_5c42),
+    ("carbine", 0x17f4_910c),
+    ("shotgun", 0x2eb5_fe5b),
+    ("smg", 0x6484_b32e),
+    ("rifle", 0xb718_0766),
+    ("revolver", 0x4bd7_8a34),
+];
+/// Spawns go this far apart along the camera so two in a row do not overlap.
+pub const VEHICLE_AHEAD: f32 = 2.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Want {
+    Vehicle(u64),
+    Ped(u64),
+    Collection(u32),
+}
+
+static WANT: Mutex<Option<Want>> = Mutex::new(None);
+static LAST: Mutex<String> = Mutex::new(String::new());
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn on() -> bool {
+    vmcall::installed()
+}
+
+fn picked(list: &'static [Named], pick: &names::Pick) -> Option<&'static Named> {
+    pick.picked(list).map(|(_, e)| e)
+}
+
+pub fn vehicle_set(v: &str) {
+    if !on() {
+        return vehicle::spawn_set(v);
+    }
+    *lock(&LAST) = match picked(names::vehicles(), &names::VEHICLE) {
+        Some(e) => {
+            *lock(&WANT) = Some(Want::Vehicle(e.key));
+            format!("Spawning {}", e.label)
+        }
+        None => "Pick a model in Vehicle model first".into(),
+    };
+}
+
+pub fn vehicle_get() -> String {
+    if !on() {
+        return vehicle::spawn_get();
+    }
+    let last = lock(&LAST).clone();
+    if !last.is_empty() {
+        return last;
+    }
+    picked(names::vehicles(), &names::VEHICLE)
+        .map_or("Pick a model in Vehicle model first".into(), |e| {
+            format!("Spawn {}", e.label)
+        })
+}
+
+pub fn ped_set(v: &str) {
+    if !on() {
+        return pedspawn::spawn_set(v);
+    }
+    *lock(&LAST) = match picked(names::peds(), &names::PED) {
+        Some(e) => {
+            *lock(&WANT) = Some(Want::Ped(e.key));
+            format!("Spawning {}", e.label)
+        }
+        None => "Pick a model in Ped model first".into(),
+    };
+}
+
+pub fn ped_get() -> String {
+    if !on() {
+        return pedspawn::spawn_get();
+    }
+    let last = lock(&LAST).clone();
+    if !last.is_empty() {
+        return last;
+    }
+    picked(names::peds(), &names::PED).map_or("Pick a model in Ped model first".into(), |e| {
+        format!("Spawn {}", e.label)
+    })
+}
+
+/// A weapon set by name (`pistol`, `carbine`, ...) or a `0x` collection hash.
+pub fn collection(v: &str) -> Option<u32> {
+    let v = v.trim();
+    if let Some(h) = v.strip_prefix("0x") {
+        return u32::from_str_radix(h, 16).ok();
+    }
+    COLLECTIONS
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case(v))
+        .map(|&(_, h)| h)
+}
+
+pub fn weapon_set(v: &str) {
+    if !on() {
+        return ped::weapon_set(v);
+    }
+    *lock(&LAST) = match collection(v) {
+        Some(c) => {
+            *lock(&WANT) = Some(Want::Collection(c));
+            format!("Giving {}", v.trim())
+        }
+        None => format!("{}: want {}", v.trim(), names_list()),
+    };
+}
+
+fn names_list() -> String {
+    COLLECTIONS
+        .iter()
+        .map(|(n, _)| *n)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+pub fn weapon_get() -> String {
+    if !on() {
+        return ped::weapon_get();
+    }
+    format!("{} or 0x hash", names_list())
+}
+
+/// The arguments of the vehicle create for `model` at `at`.
+pub fn vehicle_args(model: u64, at: [f32; 3], heading: f32) -> Vec<u64> {
+    let [xy, z] = pack(at);
+    vec![
+        model,
+        0,
+        0,
+        0xffff_ffff << 32,
+        xy,
+        z,
+        u64::from(heading.to_bits()),
+        1 << 16,
+        1 << 40,
+        0,
+        u64::from((-1.0f32).to_bits()) << 32,
+        0,
+        0,
+    ]
+}
+
+/// The arguments of the ped wrapper for `model` at `at`.
+pub fn ped_args(model: u64, at: [f32; 3], heading: f32) -> Vec<u64> {
+    let [xy, z] = pack(at);
+    vec![
+        model,
+        xy,
+        z,
+        u64::from(heading.to_bits()),
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+    ]
+}
+
+/// The game-thread step: logs what the hook did and the task it watches, then queues the wanted
+/// job with the player's position now.
+pub fn tick(call: &mut Native) {
+    if !on() {
+        return;
+    }
+    let (lines, returned) = vmcall::take();
+    for l in lines {
+        tracing::info!("mod menu: {l}");
+        super::rawcall::note(Some(l), None);
+    }
+    super::rawcall::note(None, returned);
+    let (line, made) = vmcall::poll();
+    if let Some(line) = line {
+        let at = made.and_then(|e| coords(call, e));
+        tracing::info!(
+            "mod menu: {line}{}",
+            at.map_or_else(String::new, |p| format!(", entity at {}", show(p)))
+        );
+        if let Some(p) = at {
+            *lock(&LAST) = format!("Spawned at {:.0} {:.0} {:.0}", p[0], p[1], p[2]);
+        }
+    }
+    super::rawcall::note(None, made);
+    let Some(want) = *lock(&WANT) else { return };
+    let Some(me) = player(call) else { return };
+    let job = match want {
+        Want::Collection(c) => super::native_entry(GIVE_COLLECTION).map(|entry| Job::Native {
+            hash: GIVE_COLLECTION,
+            entry,
+            args: vec![me[0], me[1], u64::from(c), COLLECTION_TYPE],
+        }),
+        Want::Vehicle(m) | Want::Ped(m) => {
+            let Some(p) = coords(call, me) else { return };
+            let ahead = vehicle::in_view(p, vehicle::camera_forward());
+            match want {
+                Want::Vehicle(_) => {
+                    let far = [
+                        p[0] + (ahead[0] - p[0]) * VEHICLE_AHEAD,
+                        p[1] + (ahead[1] - p[1]) * VEHICLE_AHEAD,
+                        ahead[2],
+                    ];
+                    Some(Job::Script {
+                        offset: vmcall::VEHICLE,
+                        args: vehicle_args(m, far, 0.0),
+                    })
+                }
+                _ => Some(Job::Script {
+                    offset: vmcall::PED_WRAPPER,
+                    args: ped_args(m, ahead, 0.0),
+                }),
+            }
+        }
+    };
+    *lock(&WANT) = None;
+    let line = match job
+        .ok_or_else(|| "the give native is not in this build".to_string())
+        .and_then(vmcall::queue)
+    {
+        Ok(()) => format!(
+            "{want:x?} queued for the next script call at {}",
+            coords(call, me).map_or("?".into(), show)
+        ),
+        Err(e) => format!("{want:x?} not queued: {e}"),
+    };
+    tracing::info!("mod menu: {line}");
+    if line.contains("not queued") {
+        *lock(&LAST) = "Busy: try again in a moment".into();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collections_by_name_or_hash() {
+        assert_eq!(collection("Pistol"), Some(0x8db3_5c42));
+        assert_eq!(collection(" carbine "), Some(0x17f4_910c));
+        assert_eq!(collection("0x2eb5fe5b"), Some(0x2eb5_fe5b));
+        assert_eq!(collection("bazooka"), None);
+    }
+
+    #[test]
+    fn create_arguments_are_thirteen_cells_as_the_game_lays_them() {
+        let v = vehicle_args(0xf5cc_db99_2ca0_bfd0, [1.0, 2.0, 3.0], 0.0);
+        assert_eq!(v.len(), 13);
+        assert_eq!(v[0], 0xf5cc_db99_2ca0_bfd0);
+        assert_eq!([v[4], v[5]], pack([1.0, 2.0, 3.0]));
+        assert_eq!(v[3], 0xffff_ffff_0000_0000);
+        assert_eq!(v[10], 0xbf80_0000_0000_0000);
+        let p = ped_args(0x6b13_b6b4_3f95_9856, [1.0, 2.0, 3.0], 0.0);
+        assert_eq!(p.len(), 13);
+        assert_eq!((p[6], p[10]), (1, 1));
+    }
+}

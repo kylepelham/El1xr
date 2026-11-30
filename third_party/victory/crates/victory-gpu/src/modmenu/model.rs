@@ -10,7 +10,9 @@ use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use super::queue::{Call, Outcome, Queue, Script};
-use super::{clock, finder, names, ped, pedspawn, rawcall, spot, stats, teleport, vehicle, weather};
+use super::{
+    clock, finder, names, ped, pedspawn, rawcall, spawn, spot, stats, teleport, vehicle, weather,
+};
 use crate::menu::model::{Applied, Apply, Info, Kind, MenuModel, SetError};
 
 /// What an option does.
@@ -528,8 +530,8 @@ pub const OPTIONS: &[Opt] = &[
             Kind::Text,
         ),
         effect: Effect::Own {
-            get: ped::weapon_get,
-            set: ped::weapon_set,
+            get: spawn::weapon_get,
+            set: spawn::weapon_set,
         },
         verified: false,
     },
@@ -628,8 +630,8 @@ pub const OPTIONS: &[Opt] = &[
             Kind::Choice(vehicle::SPAWN_CHOICES),
         ),
         effect: Effect::Own {
-            get: vehicle::spawn_get,
-            set: vehicle::spawn_set,
+            get: spawn::vehicle_get,
+            set: spawn::vehicle_set,
         },
         verified: false,
     },
@@ -726,8 +728,8 @@ pub const OPTIONS: &[Opt] = &[
             Kind::Choice(pedspawn::SPAWN_CHOICES),
         ),
         effect: Effect::Own {
-            get: pedspawn::spawn_get,
-            set: pedspawn::spawn_set,
+            get: spawn::ped_get,
+            set: spawn::ped_set,
         },
         verified: false,
     },
