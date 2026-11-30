@@ -396,6 +396,8 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_VIEW_MISS_DIAG", "Logs why fresh tables' views are made rather than copied."),
     ("VICTORY_VIEW_REPOINT", "Streamed textures left out by a neighbour show as soon as their data lands."),
     ("VICTORY_VOLUMETRICS_WIDE", "Water volumetrics run wave-wide on 32-lane cards (1 untiled, 2 all 3)."),
+    ("VICTORY_WAIT_MASK", "Memory-value waits use the mask the title passes."),
+    ("VICTORY_WAIT_MASK_LOG", "Logs the masks of the title's memory-value waits."),
     ("VICTORY_WAIT_SPIN", "How long a thread spins for helpers before sleeping, in microseconds."),
     ("VICTORY_WATCHDOG_S", "Seconds without a frame before the title ends the run (its own: 30)."),
     ("VICTORY_WATER_LIGHT", "Draws the water's tiled lights; off removes dark blocks on open water."),
