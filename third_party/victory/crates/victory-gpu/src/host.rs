@@ -2959,6 +2959,8 @@ struct Deferred {
     /// (`VICTORY_GATHER_AT_CLOSE`) The asking's ranges of the run this list opens, gathered at
     /// the title's submit (empty on the run's other lists).
     gathered: Option<Vec<(usize, usize)>>,
+    /// (`VICTORY_ASK_SHARE_PROBE`) The asking the run this list opens was first seen queued at.
+    share_seen: u64,
     refresh_map: crate::bind_hash::Map<usize, usize>,
     /// Exact `(shadow, address, len)` refreshes for ReBAR windows only.
     rebar_refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
@@ -9625,6 +9627,8 @@ mod keep_ahead;
 mod prelude_send;
 #[path = "host_run_wait.rs"]
 mod run_wait;
+#[path = "host_ask_share.rs"]
+pub(crate) mod ask_share;
 #[path = "host_ask.rs"]
 pub(crate) mod ask;
 /// (critpath #88) `VICTORY_ASK_ASIDE=1`: the submission's asking beside the walk of its lists.
