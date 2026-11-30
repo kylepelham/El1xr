@@ -586,6 +586,7 @@ fn control_regions(st: &Structured, skip_wide: bool) -> Option<Vec<(usize, Vec<b
         }
     }
     let mut regions = Vec::new();
+    let bodies = super::lane_loops::on().then(|| super::lane_loops::bodies(&succ));
     for (d, e) in st.exits.iter().enumerate() {
         let LaneExit::Branch { when, .. } = *e else { continue };
         // (a branch each host wave takes for itself separates the halves of a console wave)
@@ -594,17 +595,9 @@ fn control_regions(st: &Structured, skip_wide: bool) -> Option<Vec<(usize, Vec<b
         {
             continue; // a wave-wide or uniform branch: all lanes go the same way
         }
-        // blocks reachable from the lane branch that do not post-dominate it
-        let mut seen = vec![false; n];
-        let mut stack: Vec<usize> = succ[d].clone();
-        while let Some(b) = stack.pop() {
-            if seen[b] || pdom[d][b / 64] >> (b % 64) & 1 == 1 {
-                continue;
-            }
-            seen[b] = true;
-            stack.extend(succ[b].iter().copied());
-        }
-        regions.push((d, seen));
+        // blocks reachable from the lane branch that do not post-dominate it (and with
+        // `VICTORY_LANE_LOOP_REGIONS=1` the loops it splits, [`super::lane_loops`])
+        regions.push((d, super::lane_loops::region(&succ, &pdom, d, bodies.as_deref())));
     }
     Some(regions)
 }

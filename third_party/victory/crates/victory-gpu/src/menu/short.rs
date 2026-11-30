@@ -221,6 +221,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_KEEP_AHEAD", "Title-memory copies keep non-overlapping refreshed buffer ranges on the list."),
     ("VICTORY_KEEP_PER_LIST", "Fresh tables' resources are held once per list, not by each slot."),
     ("VICTORY_LAND_BEFORE_REMAP", "Flights writing texture pages land before the title remaps them."),
+    ("VICTORY_LANE_LOOP_REGIONS", "Halves of a wave stop meeting inside loops some lanes leave early."),
     ("VICTORY_LDS_INIT_HOIST", "Hoists constant identity LDS accumulator stores into shader entry."),
     ("VICTORY_LDS_PRIVATE", "Wave64 compute with per-lane LDS runs in waves of 32, no barriers."),
     ("VICTORY_LDS_PRIVATE_WHY", "Logs why each wave64 LDS program is not proven lane-private."),
