@@ -952,16 +952,21 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
             server.ready = True
         checked = {"at": -1e9}
 
+        def tests_turn(elapsed: float, server=server, facts=facts) -> bool:
+            """Card tests wait and get the card now (checked between requests, so a base session busy with live
+            asks still hands over: it takes no request, then `base_end` ends it)."""
+            if elapsed - checked.get("tests", -1e9) >= TESTS_CHECK_S:
+                checked["tests"] = elapsed
+                facts["tests_waiting"] = tests_waiting(dev)
+            up = elapsed - (server.world_at or elapsed)
+            return bool(facts.get("tests_waiting")) and (up >= TESTS_MIN_UP_S or not load_queue(root))
+
         def base_end(elapsed: float, server=server, facts=facts) -> str | None:
             if (root / "stop").exists():
                 return "stop requested"
             if session_first(root):
                 return "a session request is next"
-            if elapsed - checked.get("tests", -1e9) >= TESTS_CHECK_S:
-                checked["tests"] = elapsed
-                facts["tests_waiting"] = tests_waiting(dev)
-            up = elapsed - (server.world_at or elapsed)
-            if facts.get("tests_waiting") and (up >= TESTS_MIN_UP_S or not load_queue(root)):
+            if tests_turn(elapsed):
                 return f"card tests waiting (pids {facts['tests_waiting']})"
             if elapsed - checked["at"] >= 30:
                 checked["at"] = elapsed
@@ -998,7 +1003,9 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
 
             exe = bin_dir / "target" / bins.profile / "victory.exe"
 
-            def pick_base(paths, fit=fit, exe=exe, name=bin_dir.name) -> list[Path]:
+            def pick_base(paths, fit=fit, exe=exe, name=bin_dir.name, server=server) -> list[Path]:
+                if tests_turn(server.elapsed):
+                    return []
                 out_paths = []
                 for p in pick_live(root, paths):
                     r = dev_serve.read_json(p) or {}
