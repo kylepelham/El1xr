@@ -227,6 +227,7 @@ fn host_waiting(label: &str, warp: bool) -> Result<Host, String> {
             Err(e)
                 if !e.starts_with("the default device is the software adapter")
                     && !e.starts_with("the device supports SM")
+                    && e != super::host::NO_CARD
                     && !GAVE_UP.load(std::sync::atomic::Ordering::Relaxed) =>
             {
                 if start.elapsed() >= DEVICE_WAIT {
