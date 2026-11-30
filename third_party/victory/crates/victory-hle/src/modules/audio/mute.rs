@@ -20,6 +20,9 @@ static STARTED: AtomicBool = AtomicBool::new(false);
 static STOP: AtomicBool = AtomicBool::new(false);
 #[cfg(windows)]
 static HANDLE: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+/// How long the daemon parks between polls: before it first muted a session, and after.
+#[cfg(windows)]
+const POLL: [Duration; 2] = [Duration::from_millis(100), Duration::from_secs(1)];
 
 /// Whether a `VICTORY_MUTE` value enables muting (`"1"` or `"true"`, case-insensitive).
 pub fn is_enabled_value(value: Option<&str>) -> bool {
@@ -47,7 +50,7 @@ pub fn start() {
         STOP.store(false, Ordering::Release);
         match std::thread::Builder::new()
             .name("victory-mute".into())
-            .spawn(|| run_daemon_until(&STOP))
+            .spawn(|| run_daemon_until(&STOP, POLL))
         {
             Ok(handle) => {
                 *HANDLE.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
@@ -109,7 +112,7 @@ fn create_enumerator() -> windows::core::Result<windows::Win32::Media::Audio::IM
 }
 
 #[cfg(windows)]
-fn run_daemon_until(stop: &AtomicBool) {
+fn run_daemon_until(stop: &AtomicBool, poll: [Duration; 2]) {
     let _com = match ComGuard::init_mta() {
         Ok(guard) => guard,
         Err(e) => {
@@ -158,14 +161,14 @@ fn run_daemon_until(stop: &AtomicBool) {
         if stop.load(Ordering::Acquire) {
             break;
         }
-        let interval = if muted_once {
-            Duration::from_secs(1)
-        } else {
-            Duration::from_millis(100)
-        };
+        let interval = poll[usize::from(muted_once)];
         #[cfg(test)]
         PARKS.fetch_add(1, Ordering::AcqRel);
         std::thread::park_timeout(interval);
+    }
+    #[cfg(test)]
+    {
+        *STOPPED.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
     }
     // Drop `enumerator` explicitly before `_com` runs `CoUninitialize`.
     drop(enumerator);
@@ -174,6 +177,10 @@ fn run_daemon_until(stop: &AtomicBool) {
 /// Times the daemon reached its park, for a test to know its first poll is done.
 #[cfg(all(windows, test))]
 static PARKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// When the daemon last saw its stop, before its cleanup, for a test to time the wake alone.
+#[cfg(all(windows, test))]
+static STOPPED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 
 #[cfg(windows)]
 fn mute_process_sessions(
@@ -280,7 +287,11 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
         let parks = super::PARKS.load(Ordering::Acquire);
-        let handle = std::thread::spawn(move || super::run_daemon_until(&stop_flag));
+        super::STOPPED.lock().unwrap_or_else(|e| e.into_inner()).take();
+        // Polls far apart, so a stop that does not unpark the daemon leaves it parked past
+        // every bound below (at the real 100 ms poll a missing wake would go unnoticed).
+        let poll = [Duration::from_secs(600); 2];
+        let handle = std::thread::spawn(move || super::run_daemon_until(&stop_flag, poll));
         // Wait for the daemon to finish its first poll (COM start, the enumerator, one scan: over
         // a second on a loaded machine) and reach its park; only the wake on stop is timed.
         let polled = Instant::now() + Duration::from_secs(60);
@@ -292,11 +303,23 @@ mod tests {
         let start = Instant::now();
         stop.store(true, Ordering::Release);
         handle.thread().unpark();
+        // The wake is timed to when the daemon saw the stop, not through its COM cleanup; the
+        // bounds only have to sit well under the park a missing wake would cost, and allow a
+        // starved machine.
+        let bound = Duration::from_secs(60);
+        let woke = loop {
+            if let Some(woke) = *super::STOPPED.lock().unwrap_or_else(|e| e.into_inner()) {
+                break woke;
+            }
+            assert!(!handle.is_finished(), "mute daemon exited without seeing its stop");
+            assert!(start.elapsed() < bound, "mute daemon did not wake on stop");
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert!(woke - start < bound, "daemon should wake promptly on stop, took {:?}", woke - start);
+        while !handle.is_finished() {
+            assert!(woke.elapsed() < bound, "mute daemon did not exit after its stop");
+            std::thread::sleep(Duration::from_millis(1));
+        }
         handle.join().expect("mute daemon panicked on shutdown");
-        assert!(
-            start.elapsed() < Duration::from_secs(1),
-            "daemon should wake promptly on stop, took {:?}",
-            start.elapsed()
-        );
     }
 }
