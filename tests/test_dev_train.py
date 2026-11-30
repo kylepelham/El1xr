@@ -106,7 +106,7 @@ def test_a_json_plan_with_its_own_order_and_default_bench_options(tmp_path):
         ({"sets": {"on": {}, "off": {}}, "baseline": "x"}, "baseline"),
         ({"sets": {"on": {"VICTORY_X": [1]}, "off": {}}}, "string, number or boolean"),
         ({"sets": {"../on": {}, "off": {}}, "order": ["off"]}, "usable name"),
-        ({"sets": {"on": {}, "off": {}}, "profile": "lto"}, "profile: one of release, release-lto, not 'lto'"),
+        ({"sets": {"on": {}, "off": {}}, "profile": "lto"}, "profile: one of release, release-lto, release-dev, not 'lto'"),
         ({"sets": {"on": {"profile": "diag"}, "off": {}}}, "sets.on.profile: one of"),
     ],
 )
