@@ -328,7 +328,6 @@ pub(super) const EXPERT: &[(&str, Apply)] = &[
     ("VICTORY_PC_MENU_GUARD", Apply::Live),
     ("VICTORY_PC_SCRIPT", Apply::Live),
     ("VICTORY_PC_TRACE", Apply::Live),
-    ("VICTORY_PHOTO_SAVE", Apply::Live),
     ("VICTORY_PIPELINE_COMPUTE_WAIT", Apply::Live),
     ("VICTORY_PIPELINE_DUMP", Apply::Restart),
     ("VICTORY_PIPELINE_EAGER", Apply::Restart),

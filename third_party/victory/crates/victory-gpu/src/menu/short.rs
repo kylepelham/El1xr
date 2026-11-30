@@ -344,6 +344,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_PC_INVERT_Y", "PC controls: mouse up looks down."),
     ("VICTORY_PC_MOUSE_SENS", "PC controls: how fast the camera turns for a mouse move."),
     ("VICTORY_PENDING_SHARED", "Read-only looks at pending shader writes share the lock across threads."),
+    ("VICTORY_PHOTO_SAVE", "Photo Studio photos (hold A) are saved to Pictures\\GTA VI."),
     ("VICTORY_PICKED_OWN_SHOW", "Shows host-owned textures picked by index (terrain page table: black shore)."),
     ("VICTORY_PIPELINE_COMPILE_NO_WAIT", "Draws skip a pipeline being compiled instead of freezing the frame."),
     ("VICTORY_PIPELINE_COMPILE_NO_WAIT_BACKLOG", "Waits again for pipelines while many are queued (cold cache)."),
