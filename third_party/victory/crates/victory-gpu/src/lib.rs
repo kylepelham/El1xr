@@ -25,6 +25,7 @@ mod no_card;
 mod card_skip_compare;
 mod card_sync_upload;
 #[cfg_attr(not(windows), allow(dead_code))]
+mod close_drop;
 mod cold_skip;
 pub mod console;
 #[cfg(windows)]
@@ -126,6 +127,8 @@ mod table_miss;
 #[cfg(windows)]
 mod bake_watch;
 #[cfg(windows)]
+mod bake_whole;
+#[cfg(windows)]
 mod bake_why;
 #[cfg(windows)]
 mod bake_zero;
@@ -141,6 +144,8 @@ mod consumer_gate;
 mod hang_watch;
 #[cfg(windows)]
 mod raw_watch;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod drop_split;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod drop_why;
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -330,6 +335,8 @@ mod material_demand;
 #[cfg(windows)]
 mod char_keep;
 #[cfg(windows)]
+mod full_card_char;
+#[cfg(windows)]
 mod memory;
 #[cfg(windows)]
 pub mod bvh_premap;
@@ -390,6 +397,10 @@ mod title_waits;
 mod title_path;
 #[cfg(windows)]
 mod merge_runs;
+#[cfg(all(test, windows))]
+mod hot_switches_tests;
+#[cfg(windows)]
+mod hot_shaders;
 #[cfg(windows)]
 mod windowup;
 #[cfg(windows)]
@@ -488,6 +499,8 @@ pub fn off_the_frames_cores() -> usize {
 pub use defrag::log_defrag_counters;
 #[cfg(windows)]
 pub use host::on_failure;
+#[cfg(windows)]
+pub use screenshot::request_photo;
 #[cfg(windows)]
 pub use inplace::{before_virtual_free, free_hook_on, free_with_eviction, note_err87, title_memory_freeing, title_memory_section, title_memory_view};
 #[cfg(windows)]

@@ -209,84 +209,10 @@ fn note_limit(c: &'static str, n: usize) {
     l.push((c, n));
 }
 
-pub const REMOVE_BY_GUID: u64 = 0x6e7e_eb7a_ae3c_48ea;
-pub const REMOVE_REASON: &str = "REMOVE_REASON_DEFAULT";
-
-/// Takes inventory item `item` away from the player with the game's remove-by-GUID: the item's
-/// 16-byte key as scripts pass it (one u32 a cell), else as the game keeps it. What it did.
-fn remove(
-    native: &mut Native,
-    p: [u64; 2],
-    item: usize,
-    inv: usize,
-    victim: u32,
-) -> (bool, String) {
-    let Some(k) = live_read(item + ITEM_KEY, 16) else {
-        return (false, "no key".into());
-    };
-    let w = |i: usize| {
-        u64::from(u32::from_le_bytes(
-            k[i * 4..i * 4 + 4].try_into().unwrap_or_default(),
-        ))
-    };
-    let cells = [w(0), w(1), w(2), w(3)];
-    let reason = u64::from(joaat(REMOVE_REASON));
-    let gone = || walk(inv).is_some_and(|h| !h.contains_key(&victim));
-    let a = native(REMOVE_BY_GUID, &[p[0], p[1], cells.as_ptr() as u64, reason]);
-    if gone() {
-        return (true, format!("removed by key cells ({a:x?})"));
-    }
-    let b = native(
-        REMOVE_BY_GUID,
-        &[p[0], p[1], (item + ITEM_KEY) as u64, reason],
-    );
-    if gone() {
-        return (true, format!("removed by key ({b:x?})"));
-    }
-    // The game's own drop of an inventory weapon (no draw: r36 showed the draw refused by the
-    // canal, where the game keeps weapons holstered), a metre beside the player.
-    let at = native(super::place::GET_ENTITY_COORDS, &[p[0], p[1], 0]).map(super::teleport::unpack);
-    let c = at.map(|q| {
-        let [x, y] = super::teleport::pack([q[0] + 1.0, q[1], q[2]]);
-        native(
-            DROPS_INVENTORY_WEAPON,
-            &[p[0], p[1], u64::from(victim), x, y, 0],
-        )
-    });
-    if gone() {
-        return (true, format!("dropped from the inventory ({c:x?})"));
-    }
-    (
-        false,
-        format!("remove by key cells {a:x?}, by key {b:x?}, inventory drop {c:x?}: still carried"),
-    )
-}
-
-pub const DROPS_INVENTORY_WEAPON: u64 = 0xff80_3f19_df75_e777;
-
-/// The inventory slot weapon `victim` sits in, from the game's find (`None`: not found).
-///
-/// # Safety
-/// The checked image, on the title thread.
-unsafe fn slot_of(base: usize, inv: usize, victim: u32) -> Option<u32> {
-    let (mut slot, mut mode) = (-1i32, -1i32);
-    let item = unsafe {
-        call(
-            base + FIND_ITEM_BY_DEF,
-            &[
-                inv as u64,
-                (&raw const victim) as u64,
-                (&raw mut slot) as u64,
-                (&raw mut mode) as u64,
-            ],
-        )
-    }
-    .unwrap_or(0);
-    (item != 0 && slot >= 0).then_some(slot as u32)
-}
-
 /// A weapons step longer than this is logged (it holds the title thread).
 pub const SLOW: Duration = Duration::from_millis(20);
+/// How often waiting jobs are stepped (each step walks the inventory once).
+pub const RETRY_EVERY: Duration = Duration::from_millis(150);
 pub const EQUIP_TRIES: Duration = Duration::from_secs(4);
 pub const DROP_WAIT: Duration = Duration::from_millis(1500);
 /// How long after [`DROP_WAIT`] a swap waits for the drawn weapon to reach the hand.
@@ -320,17 +246,20 @@ enum Job {
         until: Instant,
     },
     /// A swap: the victim was equipped at `at`; drop it, then give `hash`.
+    /// `bound`: the player ped and inventory at the swap's start; another one ends the swap.
     Drop {
         victim: u32,
         hash: u32,
         at: Instant,
+        bound: (usize, usize),
     },
     /// A swap after its drop: give `hash` once `victim` has left the inventory and the game has
-    /// settled (from `at`).
+    /// settled (from `at`), to the same player still able to take it.
     After {
         victim: u32,
         hash: u32,
         at: Instant,
+        bound: (usize, usize),
     },
     Inventory,
 }
@@ -340,12 +269,15 @@ struct State {
     /// Jobs, and whether each is quiet (led to by another: logged, not reported).
     jobs: Vec<(Job, bool)>,
     items: Vec<Item>,
+    /// When the jobs were last stepped.
+    stepped: Option<Instant>,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
     checked: None,
     jobs: Vec::new(),
     items: Vec::new(),
+    stepped: None,
 });
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -422,6 +354,13 @@ pub fn word(t: &str, raw: &str) -> bool {
         "inventory" => Job::Inventory,
         _ if t.starts_with("give ") || t.starts_with("swap ") => {
             let replace = t.starts_with("swap ");
+            if replace
+                && (swapping(&lock(&STATE).jobs)
+                    || SWAP_BUSY.load(std::sync::atomic::Ordering::Relaxed))
+            {
+                cheat::report(false, &format!("{raw}: a swap is in progress"));
+                return true;
+            }
             match resolve(&items, &arg(5), false) {
                 Some(hash) => Job::Give {
                     hash,
@@ -452,7 +391,12 @@ pub fn word(t: &str, raw: &str) -> bool {
         },
         _ => return false,
     };
-    lock(&STATE).jobs.push((job, false));
+    let mut s = lock(&STATE);
+    // A menu asks for the list or the inventory again while the last ask waits: one is enough.
+    if matches!(job, Job::List | Job::Inventory) && s.jobs.iter().any(|(j, _)| *j == job) {
+        return true;
+    }
+    s.jobs.push((job, false));
     true
 }
 
@@ -733,8 +677,11 @@ unsafe fn step(
         *items = registry(base);
     }
     for i in items.iter_mut().filter(|i| i.group == 0) {
+        // 0 (no group) is stored as u32::MAX so it is not asked again every step.
         i.group = native(super::survey::GET_WEAPONTYPE_GROUP, &[u64::from(i.hash)])
-            .map_or(u32::MAX, |r| r[0] as u32);
+            .map(|r| r[0] as u32)
+            .filter(|&g| g != 0)
+            .unwrap_or(u32::MAX);
     }
     let held = walk(inv);
     // Without a walk, carried marks would cost a game call per weapon item: left as they were.
@@ -862,64 +809,21 @@ unsafe fn step(
                     format!("swap: {refused}, and no carried {cls} to replace{allowed}"),
                 ));
             };
+            // r36/r36c: remove-by-GUID, the inventory drop and a give into the victim's slot all
+            // returned 0; draw, drop once in hand, settle, then give is the one path proven (and
+            // the review asked that nothing else remove the weapon in hand without the settle).
             let item = unsafe { find_item(base, inv, held.as_ref(), victim) };
-            let Some(p) = player(native) else {
-                return Some((false, "swap: no player reference".into()));
-            };
-            let (gone, how) = if item == 0 {
-                (false, "not found".into())
-            } else {
-                remove(native, p, item, inv, victim)
-            };
-            if gone {
-                let again = unsafe { add(base, inv, hash) };
-                let ok = matches!(again, Ok(t) if t != 0);
-                if ok {
-                    lock(&GIVEN).push(hash);
-                    if equip {
-                        next.push((
-                            Job::Equip {
-                                hash,
-                                until: Instant::now() + EQUIP_TRIES,
-                            },
-                            false,
-                        ));
-                    }
-                }
+            if item == 0 {
                 return Some((
-                    ok,
+                    false,
                     format!(
-                        "swap {}: replaced {} ({how}); transaction {again:x?}{allowed}",
+                        "swap {}: {} not found in the inventory",
                         name(items, hash),
                         name(items, victim)
                     ),
                 ));
             }
-            // The remove did not take: give into the victim's slot (a pickup's replace), if the game
-            // says which.
-            if let Some(slot) = unsafe { slot_of(base, inv, victim) } {
-                let t = unsafe { add_in(base, inv, hash, slot) };
-                if matches!(t, Ok(t) if t != 0) {
-                    lock(&GIVEN).push(hash);
-                    if equip {
-                        next.push((
-                            Job::Equip {
-                                hash,
-                                until: Instant::now() + EQUIP_TRIES,
-                            },
-                            false,
-                        ));
-                    }
-                    return Some((
-                        true,
-                        format!(
-                            "swap {}: given into the slot {slot:#x} of {} ({how}); transaction {t:x?}{allowed}",
-                            name(items, hash),
-                            name(items, victim)
-                        ),
-                    ));
-                }
-            }
+            let how = "draw and drop";
             // Else draw the victim and drop it, then give.
             let r = unsafe { draw(base, id, item) };
             next.push((
@@ -927,13 +831,14 @@ unsafe fn step(
                     victim,
                     hash,
                     at: Instant::now() + DROP_WAIT,
+                    bound: (ped, inv),
                 },
                 false,
             ));
             Some((
                 true,
                 format!(
-                    "swap {}: {why}; remove of {} failed ({how}); drawing it to drop it ({r:?}){allowed}",
+                    "swap {}: {why}; replacing {} ({how}): drawing it ({r:?}){allowed}",
                     name(items, hash),
                     name(items, victim)
                 ),
@@ -957,37 +862,86 @@ unsafe fn step(
                 format!("equip {}: item {item:#x}, request {r:?}", name(items, hash)),
             ))
         }
-        Job::After { victim, hash, at } => {
-            let now = Instant::now();
-            let still = held.as_ref().is_none_or(|h| h.contains_key(&victim));
-            if now < at || (still && now < at + GONE_MAX) {
-                next.push((Job::After { victim, hash, at }, true));
+        Job::After {
+            victim,
+            hash,
+            at,
+            bound,
+        } => {
+            let gone = held.as_ref().is_some_and(|h| !h.contains_key(&victim));
+            let state = fit(native, (ped, inv), bound);
+            match after_step(Instant::now(), at, gone, state) {
+                AfterStep::Wait => {
+                    next.push((
+                        Job::After {
+                            victim,
+                            hash,
+                            at,
+                            bound,
+                        },
+                        true,
+                    ));
+                    None
+                }
+                AfterStep::Abort(why) => Some((
+                    false,
+                    format!("swap {}: {why}: nothing given", name(items, hash)),
+                )),
+                AfterStep::Give => {
+                    // Given here, to the bound player, not through a queued Give a tick later.
+                    let ok = unsafe { can_take(base, inv, hash) };
+                    let t = match ok {
+                        Ok(true) => unsafe { add(base, inv, hash) },
+                        Ok(false) => Err("the inventory still cannot take it".into()),
+                        Err(e) => Err(e),
+                    };
+                    let given = matches!(t, Ok(t) if t != 0);
+                    if given {
+                        lock(&GIVEN).push(hash);
+                        next.push((
+                            Job::Equip {
+                                hash,
+                                until: Instant::now() + EQUIP_TRIES,
+                            },
+                            false,
+                        ));
+                    }
+                    Some((
+                        given,
+                        format!(
+                            "swap {}: given after the drop, transaction {t:x?}",
+                            name(items, hash)
+                        ),
+                    ))
+                }
+            }
+        }
+        Job::Drop {
+            victim,
+            hash,
+            at,
+            bound,
+        } => {
+            if Instant::now() < at {
+                next.push((
+                    Job::Drop {
+                        victim,
+                        hash,
+                        at,
+                        bound,
+                    },
+                    true,
+                ));
                 return None;
             }
-            if still {
+            if let Err(why) = fit(native, (ped, inv), bound) {
                 return Some((
                     false,
                     format!(
-                        "swap {}: {} still carried after the drop: nothing given",
-                        name(items, hash),
-                        name(items, victim)
+                        "swap {}: {why}: nothing dropped, nothing given",
+                        name(items, hash)
                     ),
                 ));
-            }
-            next.push((
-                Job::Give {
-                    hash,
-                    equip: true,
-                    replace: false,
-                },
-                false,
-            ));
-            None
-        }
-        Job::Drop { victim, hash, at } => {
-            if Instant::now() < at {
-                next.push((Job::Drop { victim, hash, at }, true));
-                return None;
             }
             let p = match player(native) {
                 Some(p) => p,
@@ -999,7 +953,15 @@ unsafe fn step(
             // what is in hand; give only after it has gone and the game has settled.
             if hand != Some(victim) {
                 if Instant::now() < at + DRAW_MAX {
-                    next.push((Job::Drop { victim, hash, at }, true));
+                    next.push((
+                        Job::Drop {
+                            victim,
+                            hash,
+                            at,
+                            bound,
+                        },
+                        true,
+                    ));
                     return None;
                 }
                 return Some((
@@ -1018,6 +980,7 @@ unsafe fn step(
                     victim,
                     hash,
                     at: Instant::now() + SETTLE,
+                    bound,
                 },
                 false,
             ));
@@ -1034,6 +997,74 @@ unsafe fn step(
     }
 }
 
+pub const IS_ENTITY_DEAD: u64 = 0x18af_b445_82a4_e077;
+pub const IN_ANY_VEHICLE: u64 = 0xe2da_35f4_6685_4298;
+pub const SWITCH_IN_PROGRESS: u64 = 0xad68_86e2_12df_34e0;
+pub const LOADING_SCREEN: u64 = 0x6f9a_64f3_8e2b_40a7;
+
+/// Whether a swap's later steps may touch the player: the same ped and inventory as at its start,
+/// alive, on foot, no character switch or loading screen.
+fn fit(
+    native: &mut Native,
+    now: (usize, usize),
+    bound: (usize, usize),
+) -> Result<(), &'static str> {
+    if now != bound {
+        return Err("the player changed (death, respawn or load)");
+    }
+    let Some(p) = player(native) else {
+        return Err("no player reference");
+    };
+    let yes = |r: Option<[u64; 4]>| r.is_some_and(|r| r[0] & 0xff != 0);
+    if yes(native(IS_ENTITY_DEAD, &[p[0], p[1]])) {
+        return Err("the player is dead");
+    }
+    if yes(native(IN_ANY_VEHICLE, &[p[0], p[1], 0, 0, 0])) {
+        return Err("the player is in a vehicle");
+    }
+    if yes(native(SWITCH_IN_PROGRESS, &[])) || yes(native(LOADING_SCREEN, &[])) {
+        return Err("a switch or loading screen is on");
+    }
+    Ok(())
+}
+
+/// What a swap's last step does now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AfterStep {
+    Wait,
+    Give,
+    Abort(String),
+}
+
+/// The give comes only after the settle (`at`), once the dropped weapon is gone, to a fit player;
+/// a player no longer fit ends the swap at once, a weapon not gone [`GONE_MAX`] after `at` too.
+pub fn after_step(now: Instant, at: Instant, gone: bool, fit: Result<(), &str>) -> AfterStep {
+    if let Err(e) = fit {
+        return AfterStep::Abort(e.to_string());
+    }
+    if now < at {
+        return AfterStep::Wait;
+    }
+    match (gone, now < at + GONE_MAX) {
+        (true, _) => AfterStep::Give,
+        (false, true) => AfterStep::Wait,
+        (false, false) => AfterStep::Abort("the dropped weapon is still carried".into()),
+    }
+}
+
+/// Whether a swap is asked or under way among `jobs`.
+fn swapping<'a>(jobs: impl IntoIterator<Item = &'a (Job, bool)>) -> bool {
+    jobs.into_iter().any(|(j, _)| {
+        matches!(
+            j,
+            Job::Give { replace: true, .. } | Job::Drop { .. } | Job::After { .. }
+        )
+    })
+}
+
+/// A swap is being stepped (its jobs are out of the queue during [`tick`]).
+static SWAP_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub const ITEMS_FILE: &str = "trainer_weapon_items.txt";
 
 /// The game-thread step (the title thread that reads input).
@@ -1045,6 +1076,16 @@ pub fn tick(native: &mut Native) {
     if s.jobs.is_empty() {
         return;
     }
+    // Only jobs waiting for their time or retrying (equip, drop, after): no inventory walk more
+    // often than every RETRY_EVERY.
+    let waiting = s
+        .jobs
+        .iter()
+        .all(|(j, _)| matches!(j, Job::Equip { .. } | Job::Drop { .. } | Job::After { .. }));
+    if waiting && s.stepped.is_some_and(|t| t.elapsed() < RETRY_EVERY) {
+        return;
+    }
+    s.stepped = Some(Instant::now());
     let Some(base) = super::image_base() else {
         return;
     };
@@ -1070,11 +1111,17 @@ pub fn tick(native: &mut Native) {
         }
     };
     let jobs = std::mem::take(&mut s.jobs);
+    SWAP_BUSY.store(swapping(&jobs), std::sync::atomic::Ordering::Relaxed);
     let mut items = std::mem::take(&mut s.items);
     drop(s);
     let mut next = Vec::new();
     let mut lines = Vec::new();
     for (job, quiet) in jobs {
+        let now = Instant::now();
+        if matches!(&job, Job::Drop { at, .. } | Job::After { at, .. } if now < *at) {
+            next.push((job, quiet));
+            continue;
+        }
         let mut led = Vec::new();
         let t = Instant::now();
         let what = format!("{job:?}");
@@ -1094,6 +1141,7 @@ pub fn tick(native: &mut Native) {
     let mut s = lock(&STATE);
     s.items = items;
     s.jobs.extend(next);
+    SWAP_BUSY.store(swapping(&s.jobs), std::sync::atomic::Ordering::Relaxed);
     drop(s);
     for ((ok, l), quiet) in lines {
         tracing::info!("mod menu: {l}");
@@ -1181,6 +1229,78 @@ mod tests {
         assert_eq!(pick_victim(&carried, 0x1234, &[13], 20), None);
         assert_eq!(class(PISTOL), class(SMG));
         assert_ne!(class(PISTOL), class(RIFLE));
+    }
+
+    #[test]
+    fn a_swap_gives_only_after_the_settle_to_the_same_live_player() {
+        let t0 = Instant::now();
+        let at = t0 + SETTLE;
+        // Before the settle: wait, even with the weapon gone (a remove that "worked" at once).
+        assert_eq!(after_step(t0, at, true, Ok(())), AfterStep::Wait);
+        assert_eq!(after_step(at, at, true, Ok(())), AfterStep::Give);
+        assert_eq!(after_step(at, at, false, Ok(())), AfterStep::Wait);
+        assert!(matches!(
+            after_step(at + GONE_MAX, at, false, Ok(())),
+            AfterStep::Abort(_)
+        ));
+        // Died, respawned or loaded mid-swap: nothing given, at once.
+        assert!(matches!(
+            after_step(
+                at,
+                at,
+                true,
+                Err("the player changed (death, respawn or load)")
+            ),
+            AfterStep::Abort(_)
+        ));
+        assert!(matches!(
+            after_step(t0, at, false, Err("the player is dead")),
+            AfterStep::Abort(_)
+        ));
+    }
+
+    #[test]
+    fn a_second_swap_is_refused_while_one_is_queued_or_running() {
+        let t = Instant::now();
+        let give = |replace| {
+            (
+                Job::Give {
+                    hash: 1,
+                    equip: true,
+                    replace,
+                },
+                false,
+            )
+        };
+        assert!(!swapping(&[give(false)]));
+        assert!(swapping(&[give(true)]));
+        let drop = (
+            Job::Drop {
+                victim: 1,
+                hash: 2,
+                at: t,
+                bound: (1, 2),
+            },
+            true,
+        );
+        let after = (
+            Job::After {
+                victim: 1,
+                hash: 2,
+                at: t,
+                bound: (1, 2),
+            },
+            true,
+        );
+        assert!(swapping(&[drop]) && swapping(&[after]));
+        STATE.lock().unwrap().jobs.push(give(true));
+        assert!(word("swap 0x10", "swap 0x10"));
+        assert_eq!(
+            STATE.lock().unwrap().jobs.len(),
+            1,
+            "the second swap was not queued"
+        );
+        STATE.lock().unwrap().jobs.clear();
     }
 
     #[test]

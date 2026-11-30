@@ -8,3 +8,5 @@ __pycache__/
 # Paramètres et worktrees Claude Code personnels
 .claude/settings.local.json
 .claude/worktrees/
+# Paquet joueur de tools/package_release.py
+/dist/

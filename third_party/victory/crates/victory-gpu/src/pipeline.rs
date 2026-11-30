@@ -92,6 +92,13 @@ pub(crate) struct Shader {
     /// This shader's masked twins, one for each `SV_Position` row form requested.
     #[cfg(windows)]
     masked_twins: Mutex<Vec<Arc<Shader>>>,
+    /// (hotswap) A twin translated under hot translator switches (`crate::hot_shaders`): their
+    /// key and values; `None` for the title's own shader.
+    #[cfg(windows)]
+    pub(crate) hot: Option<(u64, Arc<victory_shader::hot::Overlay>)>,
+    /// This shader's hot twins, by key.
+    #[cfg(windows)]
+    hot_twins: Mutex<Vec<(u64, Arc<Shader>)>>,
 }
 
 impl Shader {
@@ -258,6 +265,10 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 mask: None,
                 #[cfg(windows)]
                 masked_twins: Mutex::new(Vec::new()),
+                #[cfg(windows)]
+                hot: None,
+                #[cfg(windows)]
+                hot_twins: Mutex::new(Vec::new()),
             })
         })
         .clone()
@@ -287,6 +298,10 @@ pub fn warm(stage: &'static str, container: &[u8], compute: bool) -> (bool, Opti
         loop_cap: OnceLock::new(),
         mask: None,
         masked_twins: Mutex::new(Vec::new()),
+        #[cfg(windows)]
+        hot: None,
+        #[cfg(windows)]
+        hot_twins: Mutex::new(Vec::new()),
     });
     let translated = shader.translated().is_some();
     let made = (translated && compute)
@@ -400,14 +415,15 @@ impl Shader {
     /// (a hit in the shader cache) after [`Shader::release_dxil`].
     pub(crate) fn dxil(&self) -> Option<Arc<Vec<u8>>> {
         let mask = self.mask;
-        self.dxil_with(|c| {
+        let overlay = self.overlay();
+        self.dxil_with(|c| victory_shader::hot::with(overlay, || {
             match mask {
                 Some(mask) => crate::shader_cache::host_shader_masked(c, mask),
                 None => crate::shader_cache::host_shader(c),
             }
             .ok()
             .map(|h| h.dxil)
-        })
+        }))
     }
 
     /// The translation if it is already made, without triggering translation on this thread.
@@ -436,9 +452,46 @@ impl Shader {
             loop_cap: OnceLock::new(),
             mask: Some(mask),
             masked_twins: Mutex::new(Vec::new()),
+            #[cfg(windows)]
+            hot: None,
+            #[cfg(windows)]
+            hot_twins: Mutex::new(Vec::new()),
         });
         twins.push(twin.clone());
         twin
+    }
+
+    /// (hotswap) This shader translated under the hot translator switches `overlay` (key `key`,
+    /// `crate::hot_shaders`), made once per key.
+    pub(crate) fn hot_twin(&self, key: u64, overlay: &Arc<victory_shader::hot::Overlay>) -> Arc<Shader> {
+        let mut twins = self.hot_twins.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, twin)) = twins.iter().find(|(k, _)| *k == key) {
+            return twin.clone();
+        }
+        let twin = Arc::new(Shader {
+            stage: self.stage,
+            hash: self.hash.clone(),
+            container: self.container.clone(),
+            ambient: self.ambient,
+            hdr: self.hdr,
+            translated: OnceLock::new(),
+            skin: OnceLock::new(),
+            zero: OnceLock::new(),
+            bake: OnceLock::new(),
+            chain: OnceLock::new(),
+            loop_cap: OnceLock::new(),
+            mask: self.mask,
+            masked_twins: Mutex::new(Vec::new()),
+            hot: Some((key, overlay.clone())),
+            hot_twins: Mutex::new(Vec::new()),
+        });
+        twins.push((key, twin.clone()));
+        twin
+    }
+
+    /// The hot overlay this shader translates under (`None`: the launch values).
+    fn overlay(&self) -> Option<&Arc<victory_shader::hot::Overlay>> {
+        self.hot.as_ref().map(|(_, o)| o)
     }
 
     /// Like [`Shader::dxil`], taking the reloader (for disk-cache reload tests).
@@ -503,10 +556,10 @@ impl Shader {
         let done = self.translated
             .get_or_init(|| {
                 let _hitch = crate::hitch::span(crate::hitch::Phase::ShaderTranslate);
-                let done = translate(&self.container, self.mask);
+                let done = victory_shader::hot::with(self.overlay(), || translate(&self.container, self.mask));
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
-                if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
+                if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE").filter(|_| self.hot.is_none()) {
                     let dir = std::path::PathBuf::from(dir);
                     let _ = std::fs::create_dir_all(&dir);
                     let masked = match self.mask {
@@ -546,6 +599,13 @@ impl Shader {
                         samplers = t.host.samplers.len(),
                         "shader translated"
                     ),
+                    #[cfg(windows)]
+                    Err(e) if self.hot.is_some() => tracing::info!(
+                        stage = self.stage,
+                        hash = %self.hash,
+                        error = %e,
+                        "hot shaders: a shader does not translate under the hot values; its pipeline keeps its launch form"
+                    ),
                     Err(e) if self.mask.is_some() => tracing::warn!(
                         hash = %self.hash,
                         error = %e,
@@ -568,7 +628,7 @@ impl Shader {
                     Err(e) => self.log_refused(e),
                 }
                 #[cfg(windows)]
-                if done.is_err() {
+                if done.is_err() && self.hot.is_none() {
                     pieces::note_untranslated(&self.container);
                 }
                 done.ok()
@@ -1330,6 +1390,9 @@ struct Pipeline {
     /// (`victory_shader::emit::shadow_auto_binding`, [`ray_views`]).
     #[cfg(windows)]
     auto_shadow: Option<victory_shader::emit::ShadowBinding>,
+    /// (hotswap) Its variants under hot translator switches (`crate::hot_shaders`).
+    #[cfg(windows)]
+    hot: crate::hot_shaders::Variants,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -1414,7 +1477,11 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     if this.is_null() {
         return None;
     }
-    make::ready(&pipeline(this).host)
+    let p = pipeline(this);
+    if let Some(variant) = crate::hot_shaders::pick(&p.hot, &p.shaders, &p.host) {
+        return Some(variant);
+    }
+    make::ready(&p.host)
 }
 
 /// The host pipeline of a title pipeline for a draw under `OMSetSampleMaskX`: its pixel shader
@@ -1739,6 +1806,8 @@ fn hand_out(
             .iter()
             .filter(|s| s.stage == "compute")
             .find_map(|s| victory_shader::emit::shadow_auto_binding(&s.container)),
+        #[cfg(windows)]
+        hot: Default::default(),
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
@@ -1950,7 +2019,7 @@ mod library_cap;
 #[cfg(windows)]
 pub(crate) mod samplers;
 #[cfg(windows)]
-mod make;
+pub(crate) mod make;
 /// The shader this thread asks for is translated afresh: a compile for
 /// the pipelines that wait for it (`make::translation_fresh`).
 #[cfg(windows)]
@@ -2293,6 +2362,10 @@ mod tests {
             loop_cap: OnceLock::new(),
             mask: None,
             masked_twins: Mutex::new(Vec::new()),
+            #[cfg(windows)]
+            hot: None,
+            #[cfg(windows)]
+            hot_twins: Mutex::new(Vec::new()),
         };
 
         // 3. Dropping DXIL frees the resident bytes and updates KEPT[3].
