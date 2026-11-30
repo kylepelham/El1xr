@@ -81,6 +81,7 @@ pub(crate) fn queued_runs(mut each: impl FnMut(&[&crate::host::HostList])) {
 #[cfg(windows)]
 fn gather_at_close(taken: &[crate::list::Detached]) {
     let hosts: Vec<&crate::host::HostList> = taken.iter().map(crate::list::Detached::host).collect();
+    crate::host::ask_share::handed(&hosts);
     crate::host::ask::gather_at_close(&hosts);
 }
 

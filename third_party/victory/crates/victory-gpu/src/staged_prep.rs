@@ -84,6 +84,8 @@ static STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// A landing (`Host::settle`) runs.
 pub(crate) fn settled() {
     SETTLES.fetch_add(1, Relaxed);
+    // (`VICTORY_ASK_SHARE`) The landing writes title memory: no asking made before is kept.
+    crate::watch::ask_share::share_break();
 }
 
 fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {

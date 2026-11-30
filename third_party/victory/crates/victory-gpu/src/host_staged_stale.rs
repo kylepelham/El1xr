@@ -83,7 +83,9 @@ pub(crate) fn ask(runs: &[&HostList], ranges: &[(usize, usize)]) {
     };
     TOUCHED.with(|t| *t.borrow_mut() = set);
     let t = std::time::Instant::now();
-    crate::staged_prep::ask(ranges);
+    if !super::ask_share::ask(runs, ranges) {
+        crate::staged_prep::ask(ranges);
+    }
     super::ask_share::at_ask(runs, ranges, t.elapsed().as_micros() as u64);
 }
 

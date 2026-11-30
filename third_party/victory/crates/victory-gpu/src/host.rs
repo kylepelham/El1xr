@@ -2967,6 +2967,8 @@ struct Deferred {
     gathered: Option<Vec<(usize, usize)>>,
     /// (`VICTORY_ASK_SHARE_PROBE`) The asking the run this list opens was first seen queued at.
     share_seen: u64,
+    /// (`VICTORY_ASK_SHARE`) The stamp of the run's hand-over (`watch::ask_share::handed_over`).
+    share_after: u64,
     refresh_map: crate::bind_hash::Map<usize, usize>,
     /// Exact `(shadow, address, len)` refreshes for ReBAR windows only.
     rebar_refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
@@ -6665,6 +6667,7 @@ impl HostList {
                     // submission's one asking ends, later refreshes ask anew.
                     if matches!(step, Step::Run(_)) {
                         crate::watch::ask_once_end();
+                        crate::watch::ask_share::share_break();
                         if check_heap_writes {
                             wrote_heap = true;
                         }
