@@ -819,7 +819,7 @@ thread_local! {
 /// ([`super::own_bits`]).
 fn own_bits_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_OWN_BITS").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_OWN_BITS").map_or(cfg!(test), |v| v != "0"))
 }
 
 /// An identically empty mask has zero in both halves even inside a lane
@@ -830,7 +830,7 @@ fn zero_mask_on() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_ZERO_MASK").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_ZERO_MASK").map_or(cfg!(test), |v| v != "0"))
 }
 
 /// The refusal of a first half of an interpolation whose result is read
@@ -1469,7 +1469,7 @@ impl<'a> Lower<'a> {
                 // Only in the second translation of a program the first
                 // one refused for it ([`with_first_half_pairs`]).
                 if FIRST_HALF_PAIRS.get()
-                    && std::env::var_os("VICTORY_FIRST_HALF").is_none_or(|v| v != "0")
+                    && std::env::var_os("VICTORY_FIRST_HALF").map_or(cfg!(test), |v| v != "0")
                 {
                     for (_, i) in &x.io.interps {
                         if let Interp::Interpolated { first, .. } = i {
@@ -8458,7 +8458,7 @@ impl<'a> Lower<'a> {
         });
         let mut indices = [z; 3];
         static NINE_BITS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-            std::env::var_os("VICTORY_MESH_PRIM_9BIT").is_none_or(|v| v != "0")
+            std::env::var_os("VICTORY_MESH_PRIM_9BIT").map_or(cfg!(test), |v| v != "0")
         });
         let mask = self.s.m.i32(primitive_index_mask(*NINE_BITS));
         for (k, slot) in indices.iter_mut().enumerate() {

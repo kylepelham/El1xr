@@ -86,6 +86,8 @@
 mod bitcode;
 mod container;
 mod denorm;
+mod key_normal;
+mod was_on;
 pub mod glass_record;
 pub(crate) mod glass_splice;
 pub(crate) mod shadow_splice;
@@ -328,14 +330,7 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.extend_from_slice(env!("VICTORY_SHADER_SOURCE_HASH").as_bytes());
     out.push(u8::from(cfg!(feature = "diagnostics")));
     out.push(u8::from(cfg!(debug_assertions)));
-    for name in env!("VICTORY_SHADER_SWITCHES").split(',').filter(|n| !n.is_empty()) {
-        out.extend_from_slice(name.as_bytes());
-        out.push(b'=');
-        if let Some(value) = std::env::var_os(name) {
-            out.extend_from_slice(value.as_encoded_bytes());
-        }
-        out.push(0);
-    }
+    key_normal::switches(&mut out, |name| std::env::var_os(name), key_normal::on());
     out.extend_from_slice(&lower::host_max_wave().to_le_bytes());
     out.extend_from_slice(&shader::view_heap_limit().to_le_bytes());
     // (heapcap) only when set: translations made without it keep their key
@@ -866,7 +861,7 @@ fn loop_skips_kept<F>(
     deep: bool,
     form: &impl Fn(Option<ir::Program>) -> Option<F>,
 ) -> Option<F> {
-    if !crate::loop_skips::on() || std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_some_and(|v| v == "0") {
+    if !crate::loop_skips::on() || std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").map_or(!cfg!(test), |v| v == "0") {
         return None;
     }
     let kept = crate::loop_skips::with_kept(|| ir::without_skips(p, true));
@@ -923,7 +918,7 @@ fn emit_forms(
         let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
         // Each host wave as a wave of its own (`lower::with_local_waves`),
         // for programs still stopped where not every lane runs.
-        let local_on = std::env::var_os("VICTORY_WAVE_LOCAL").is_none_or(|v| v != "0");
+        let local_on = std::env::var_os("VICTORY_WAVE_LOCAL").map_or(cfg!(test), |v| v != "0");
         // Where the wave operations are the allocation idiom
         // ([`idiom::wave_local`]) that is exact. Other programs are taken
         // the same way last of all, each half-wave giving its own results
@@ -1089,7 +1084,7 @@ fn emit_forms(
                 // ([`ir::without_skips`], `deep`): most of the body is then code every
                 // lane runs, where the two host waves can exchange.
                 // (`VICTORY_WAVE_DEEP_SKIPS=0` and `VICTORY_WAVE_WIDE=0` turn the two off.)
-                let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
+                let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").map_or(cfg!(test), |v| v != "0");
                 let deep = if deep_on { form(ir::without_skips(p, true)) } else { None };
                 if let Some((p, st, io, res)) = &deep {
                     let again = emit_program(c, native, p, st, io, res);
@@ -1171,7 +1166,7 @@ fn emit_forms(
         // one lane-branch region, ordered between the two host waves only where the region
         // is entered and left (`lower::with_loose_lds`, approximate). A 32-lane host refuses
         // the 64-lane form outright, which drops every dispatch of the program.
-        let loose_on = std::env::var_os("VICTORY_WAVE_LDS_LOOSE").is_none_or(|v| v != "0");
+        let loose_on = std::env::var_os("VICTORY_WAVE_LDS_LOOSE").map_or(cfg!(test), |v| v != "0");
         if loose_on && !strict {
             let bases = [forms[0].1.as_ref(), forms[1].1.as_ref()];
             for (name, f) in [("without early-outs", bases[0]), ("without skips", bases[1])] {
@@ -1197,7 +1192,7 @@ fn emit_forms(
             }
         }
         if wide_last {
-            let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
+            let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").map_or(cfg!(test), |v| v != "0");
             let deep = if deep_on { form(ir::without_skips(p, true)) } else { None };
             let bases = [
                 deep.as_ref().map(|f| &f.0),

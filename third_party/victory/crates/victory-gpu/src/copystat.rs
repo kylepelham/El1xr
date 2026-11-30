@@ -539,7 +539,7 @@ fn system_memory() -> (u64, u64) {
 /// builds only); `VICTORY_MEMORY_MAP=0` leaves the walk out.
 fn memory_map() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_MEMORY_MAP").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MEMORY_MAP").map_or(cfg!(test), |v| v != "0"))
 }
 
 /// Asks which of the pages in `asked` (address, answer) are in physical

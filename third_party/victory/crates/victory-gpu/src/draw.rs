@@ -196,7 +196,7 @@ fn parse_mb_bytes(val: &str) -> Option<u64> {
 
 /// `VICTORY_TEXTURE_CATCHUP=0`: a long queue keeps the plain budget. Live.
 static TEXTURE_CATCHUP: victory_core::settings::Live =
-    victory_core::settings::Live::new("VICTORY_TEXTURE_CATCHUP", |v| u64::from(v.is_none_or(|v| v != "0")));
+    victory_core::settings::Live::new("VICTORY_TEXTURE_CATCHUP", |v| u64::from(v.map_or(cfg!(test), |v| v != "0")));
 
 /// Live: each pass takes the budgets as they are when it begins.
 fn early_pass_config() -> EarlyPassConfig {
@@ -225,7 +225,7 @@ fn early_pass_config() -> EarlyPassConfig {
             pass_bytes_override: live_var("VICTORY_TEXTURE_PASS_MB")
                 .as_deref()
                 .and_then(parse_mb_bytes),
-            loading_drain: live_var("VICTORY_LOADING_DRAIN").is_none_or(|v| v != "0"),
+            loading_drain: live_var("VICTORY_LOADING_DRAIN").map_or(cfg!(test), |v| v != "0"),
         }
     });
     CFG.get()
@@ -357,7 +357,7 @@ pub(crate) static EARLY_TEXTURE_PASSES: [AtomicU64; 2] = [AtomicU64::new(0), Ato
 /// every such range, as before.
 fn write_skip() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WRITE_SKIP").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WRITE_SKIP").map_or(cfg!(test), |v| v != "0"))
 }
 
 /// A run of indirect records clamped in one pass ([`windows`]): the host
@@ -431,7 +431,7 @@ const WINDOW_MOST: u64 = 64;
 /// in place before the draw, as before.
 fn clamp_ahead() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_CLAMP_AHEAD").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CLAMP_AHEAD").map_or(cfg!(test), |v| v != "0"))
 }
 
 /// (Neptune) Since the last frame line: indirect records clamped ahead in
@@ -447,7 +447,7 @@ pub(crate) static TABLES: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 /// (`VICTORY_TABLES_BY_CONTENT=0`: by their address too, as before).
 fn tables_by_content() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLES_BY_CONTENT").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLES_BY_CONTENT").map_or(cfg!(test), |v| v != "0"))
 }
 
 /// (Neptune) `VICTORY_INDIRECT_RAW=2`: see `State::execute_indirect`.
@@ -472,7 +472,7 @@ fn windows() -> bool {
 /// records every bind onto the host list.
 fn bind_cache() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BIND_CACHE").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BIND_CACHE").map_or(cfg!(test), |v| v != "0"))
 }
 
 /// Resolved render-target and depth-stencil views currently bound on the host
@@ -680,7 +680,7 @@ enum RootResource {
 /// emit every setter unconditionally.
 fn root_bind_cache() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_ROOT_BIND_CACHE").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ROOT_BIND_CACHE").map_or(cfg!(test), |v| v != "0"))
 }
 
 fn bind_constants(
@@ -1026,7 +1026,7 @@ pub(crate) static BIND_NS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// Whether [`BIND_NS`] is kept (`VICTORY_BIND_SPLIT`, on unless `0`).
 pub(crate) fn bind_split() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BIND_SPLIT").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BIND_SPLIT").map_or(cfg!(test), |v| v != "0"))
 }
 
 /// Adds the time from its start to its drop to [`BIND_NS`]`[part]`.
@@ -1047,6 +1047,9 @@ impl Drop for BindLap {
             BIND_NS[part].fetch_add(ns, Ordering::Relaxed);
             if part == 0 {
                 BIND_NS[4].fetch_add(1, Ordering::Relaxed);
+                if crate::indirect_prof::on() {
+                    crate::indirect_prof::bound(ns);
+                }
             }
             crate::hitch_bind::lap(part, ns);
         }
@@ -1056,6 +1059,9 @@ impl Drop for BindLap {
 /// With the frame line: [`BIND_NS`] per frame over `frames`, taken.
 pub(crate) fn bind_split_line(frames: f64) {
     crate::table_prof::line(frames);
+    crate::table_miss::line(frames);
+    crate::indirect_prof::line(frames);
+    crate::descriptor::host::null_copy::line(frames);
     crate::root_memo::stats::line(frames);
     crate::descriptor::host::mirror_known::line(frames);
     if !bind_split() {
@@ -1145,7 +1151,7 @@ pub(crate) static HEAP_TEXTURES_RECHECKED: [AtomicU64; 3] = [const { AtomicU64::
 /// (`VICTORY_HEAP_RECHECK=0`: no).
 fn heap_recheck() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_RECHECK").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_RECHECK").map_or(cfg!(test), |v| v != "0"))
 }
 
 /// Uploads of textures already on the card made while it had no room for
@@ -1163,7 +1169,7 @@ pub(crate) static HEAP_TEXTURES_REUPLOADED_FULL: AtomicU64 = AtomicU64::new(0);
 /// card has room is the same either way.
 fn full_card_pass() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_FULL_CARD_PASS").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FULL_CARD_PASS").map_or(cfg!(test), |v| v != "0"))
 }
 
 /// Whether a texture that has its host copy is still brought up to date
@@ -1171,7 +1177,7 @@ fn full_card_pass() -> bool {
 /// no).
 fn reupload_when_full() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_REUPLOAD_WHEN_FULL").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REUPLOAD_WHEN_FULL").map_or(cfg!(test), |v| v != "0"))
 }
 /// Times a placed texture's slot was passed over because its memory is not
 /// mapped.
@@ -3093,6 +3099,8 @@ impl State {
             crate::descriptor::record_entry,
             dirty_slots.as_deref(),
         );
+        // `VICTORY_HEAP_PASS_CAP`: at most N due slots this pass, the rest the next.
+        let slots = crate::heap_pass_cap::cut(ranges, slots, |i| host.left_to_draws_now(i));
         // Whether the device was there before the pass: a view that removes
         // it is named below.
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -3629,7 +3637,7 @@ impl State {
         host: &crate::descriptor::host::HostHeap,
     ) {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_TEXTURES").is_none_or(|v| v != "0")) {
+        if !*ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_TEXTURES").map_or(cfg!(test), |v| v != "0")) {
             return;
         }
         let entered = std::time::Instant::now();
@@ -5261,6 +5269,10 @@ impl State {
             };
             let cbv_epoch = *cbv_epoch.get_or_insert_with(|| list.cbv_epoch());
             let here = (table, n, key.2);
+            let miss_seen = crate::table_miss::on().then(|| {
+                // SAFETY: `[table, table + n * 32)` lies inside `heap` (checked above).
+                unsafe { crate::table_miss::look(key, std::ptr::from_ref(list) as usize, table, n) }
+            });
             if let Some(&(first, epoch)) = self.fresh_tables.get(&key)
                 && epoch.is_none_or(|e| e == cbv_epoch)
             {
@@ -5404,6 +5416,10 @@ impl State {
                 crate::table_prof::done(crate::table_prof::P::Again, prof);
                 made.push((slot, first * 32));
                 continue;
+            }
+            if let Some(seen) = &miss_seen {
+                // SAFETY: as for `look`.
+                unsafe { crate::table_miss::made(seen, self.fresh_tables.contains_key(&key), table, n) };
             }
             let Some(first) = self.alloc_dynamic(std::ptr::from_ref(heap) as usize, host, n)
             else {
@@ -7017,7 +7033,7 @@ fn depth_state(texture: &ID3D12Resource, desc: Option<&D3D12_DEPTH_STENCIL_VIEW_
 /// (`VICTORY_READY_TABLES=0`: its views are made ready again for every draw, as before).
 fn ready_tables_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_READY_TABLES").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_READY_TABLES").map_or(cfg!(test), |v| v != "0"))
 }
 
 /// (heapcap) Readies a packed view as `heap_textures` readies a slot: the

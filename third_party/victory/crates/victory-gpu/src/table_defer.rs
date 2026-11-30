@@ -46,7 +46,7 @@ pub(crate) fn on() -> bool {
 }
 
 fn switch(value: Option<&std::ffi::OsStr>) -> bool {
-    value.is_none_or(|v| v != "0")
+    value.map_or(cfg!(test), |v| v != "0")
 }
 
 /// The bytes a frame may hand out, as the texture pass's

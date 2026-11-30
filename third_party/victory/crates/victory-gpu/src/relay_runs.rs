@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock};
 
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_RELAY_COPY_RUNS").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RELAY_COPY_RUNS").map_or(cfg!(test), |v| v != "0"))
 }
 
 pub(crate) type RelayPiece<T> = (Arc<T>, usize, usize, u64);

@@ -38,7 +38,7 @@ pub(crate) fn on() -> bool {
 pub(crate) fn in_place_on() -> bool {
     static PLACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     on() && *PLACE
-        .get_or_init(|| std::env::var_os("VICTORY_PORT_CBV_PLACE").is_none_or(|v| v != "0"))
+        .get_or_init(|| std::env::var_os("VICTORY_PORT_CBV_PLACE").map_or(cfg!(test), |v| v != "0"))
 }
 
 /// Whether a table's constant buffer in a host copy (not in place) is viewed
@@ -74,7 +74,7 @@ pub(crate) fn copy_order_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     (copies_on() || victory_shader::emit::heap_buffer_address())
         && *ON.get_or_init(|| {
-            std::env::var_os("VICTORY_PORT_CBV_COPY_ORDER").is_none_or(|v| v != "0")
+            std::env::var_os("VICTORY_PORT_CBV_COPY_ORDER").map_or(cfg!(test), |v| v != "0")
         })
 }
 

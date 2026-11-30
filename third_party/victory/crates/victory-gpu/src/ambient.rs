@@ -339,7 +339,7 @@ pub(crate) fn specular() -> Option<Specular> {
 /// in a dark room mirrored the bright sky without it).
 pub(crate) fn specular_alpha() -> bool {
     static SET: victory_core::settings::Live = victory_core::settings::Live::new("VICTORY_AMBIENT_SPECULAR_ALPHA", |v| {
-        u64::from(!v.is_some_and(|v| v.trim() == "0"))
+        u64::from(v.map_or(cfg!(test), |v| v.trim() != "0"))
     });
     SET.get_bool()
 }

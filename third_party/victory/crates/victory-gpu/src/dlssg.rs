@@ -64,6 +64,8 @@ const HUDLESS_STATE: u32 = crate::camera_copy::HUDLESS_STATE.0 as u32;
 /// DLSS-G on, and `frames_per_present`: frames shown for the last real one,
 /// 2 with one generated frame).
 const WINDOW: Duration = Duration::from_secs(5);
+/// How often [`crate::dlssg_status`] is refreshed.
+const STATUS_EVERY: Duration = Duration::from_secs(1);
 /// The project id DLSS is started with (`ngx.rs`).
 const PROJECT_ID: &std::ffi::CStr = c"5e2f9a3c-1b7d-4c8e-9a6f-0d3b2c1e4f57";
 
@@ -95,6 +97,18 @@ struct Session {
     reflex_cap_us: u32,
     /// Generating now (mode on).
     on: bool,
+    /// `DLSSGState::numFramesToGenerateMax` (0: not read yet) and
+    /// `bIsDynamicMFGSupported`.
+    max_generated: u32,
+    dynamic_ok: bool,
+    /// The (mode, generated frames) last logged as `DLSS-G: multiplier`.
+    told_mult: Option<(u32, u32)>,
+    /// This second's real presents and those with DLSS-G on, for
+    /// [`crate::dlssg_status`]; the last window's frames per present.
+    st_real: u64,
+    st_generating: u64,
+    st_since: Instant,
+    last_fpp: u32,
     reset_next: bool,
     last: Option<Upscaled>,
     /// An upscale tagged this frame's depth and motion.
@@ -172,15 +186,104 @@ fn signs() -> (f32, f32) {
 }
 
 fn sleep_on() -> bool {
-    std::env::var_os("VICTORY_DLSSG_SLEEP").is_none_or(|v| v != "0")
+    std::env::var_os("VICTORY_DLSSG_SLEEP").map_or(cfg!(test), |v| v != "0")
 }
 
-/// Generated frames per real one: `VICTORY_DLSSG_FRAMES` (1 to 3), default 1.
+/// The most frames Streamline generates per real one (6x).
+const MAX_GENERATED: u32 = 5;
+/// [`MULT`]'s bits for `VICTORY_FRAME_GEN_MULT=auto`.
+const MULT_AUTO: u64 = 0;
+
+/// Generated frames per real one: `VICTORY_DLSSG_FRAMES` (1 to 5), default 1.
 fn frames_to_generate() -> u32 {
     std::env::var("VICTORY_DLSSG_FRAMES")
         .ok()
         .and_then(|v| v.trim().parse::<u32>().ok())
-        .map_or(1, |n| n.clamp(1, 3))
+        .map_or(1, |n| n.clamp(1, MAX_GENERATED))
+}
+
+/// `VICTORY_FRAME_GEN_MULT=2..6|auto` as generated frames per real one
+/// (multiplier - 1), [`MULT_AUTO`] for auto; unset: `VICTORY_DLSSG_FRAMES`.
+fn mult_bits(value: Option<&str>) -> u64 {
+    let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return u64::from(frames_to_generate());
+    };
+    if value.eq_ignore_ascii_case("auto") {
+        return MULT_AUTO;
+    }
+    match value.parse::<u32>() {
+        Ok(m) if (2..=MAX_GENERATED + 1).contains(&m) => u64::from(m - 1),
+        _ => {
+            tracing::warn!(value, "DLSS-G: VICTORY_FRAME_GEN_MULT is not 2 to 6 or auto; VICTORY_DLSSG_FRAMES or 2x");
+            u64::from(frames_to_generate())
+        }
+    }
+}
+
+static MULT: victory_core::settings::Live =
+    victory_core::settings::Live::new("VICTORY_FRAME_GEN_MULT", mult_bits);
+
+/// Generated frames per real one asked for now (`VICTORY_FRAME_GEN_MULT`,
+/// live); `None`: auto (Dynamic Multi Frame Generation).
+fn asked_frames() -> Option<u32> {
+    match MULT.get() {
+        MULT_AUTO => None,
+        n => Some(n as u32),
+    }
+}
+
+/// The DLSS-G mode and generated frames to send while generating: what was
+/// asked, never more than the device's `max` (0: not known yet, so 1). Auto
+/// is Dynamic MFG where the device has it, else the device's most.
+fn pick_frames(asked: Option<u32>, max: u32, dynamic_ok: bool) -> (u32, u32) {
+    let cap = max.clamp(1, MAX_GENERATED);
+    match asked {
+        None if dynamic_ok => (sl::DLSSG_MODE_DYNAMIC, cap),
+        None => (sl::DLSSG_MODE_ON, cap),
+        Some(n) => (sl::DLSSG_MODE_ON, n.clamp(1, cap)),
+    }
+}
+
+/// The multiplier as the log writes it: `2x`..`6x`, or `dynamic`.
+fn mult_name(mode: u32, frames: u32) -> String {
+    if mode == sl::DLSSG_MODE_DYNAMIC {
+        "dynamic".to_owned()
+    } else {
+        format!("{}x", frames + 1)
+    }
+}
+
+/// This second's frames for the overlay and the menu, then a new second.
+fn publish_status(s: &mut Session) {
+    let secs = s.st_since.elapsed().as_secs_f64();
+    let (mode, frames) = (s.options.mode, s.options.num_frames_to_generate);
+    let mult = if mode == sl::DLSSG_MODE_DYNAMIC && s.last_fpp > 0 {
+        s.last_fpp
+    } else {
+        frames + 1
+    };
+    crate::dlssg_status::publish(crate::dlssg_status::Status {
+        on: s.st_generating * 2 > s.st_real,
+        mult: mult_name(mode, frames),
+        shown_fps: crate::dlssg_status::shown(s.st_real, s.st_generating, mult, secs),
+        real_fps: s.st_real as f64 / secs.max(1e-3),
+        why: s.off_why.clone(),
+    });
+    (s.st_real, s.st_generating, s.st_since) = (0, 0, Instant::now());
+}
+
+/// Reads the device's most generated frames and Dynamic MFG support into
+/// the session; Streamline's answer.
+fn refresh_caps(s: &mut Session) -> i32 {
+    let mut state = sl::DlssgState::new();
+    // SAFETY: on the presenting thread; an out structure.
+    let r = unsafe { (s.get_state)(&viewport(), &mut state, std::ptr::null()) };
+    if r == sl::OK {
+        s.max_generated = state.num_frames_to_generate_max;
+        s.dynamic_ok = state.is_dynamic_mfg_supported == sl::TRUE;
+        crate::dlssg_status::set_caps(s.max_generated, s.dynamic_ok);
+    }
+    r
 }
 
 unsafe extern "C" fn log_message(ty: u32, msg: *const std::ffi::c_char) {
@@ -218,6 +321,7 @@ pub(crate) fn create_swap_chain(
                 why,
                 "DLSS-G: Streamline not loaded (VICTORY_STREAMLINE_DIR); frame generation stays off"
             );
+            crate::dlssg_status::not_started(&format!("Streamline not loaded ({why})"));
             return None;
         }
     };
@@ -225,6 +329,7 @@ pub(crate) fn create_swap_chain(
         Ok(chain) => Some(chain),
         Err(why) => {
             tracing::warn!("DLSS-G: {why}; frame generation stays off, presenting without it");
+            crate::dlssg_status::not_started(&why);
             None
         }
     }
@@ -337,7 +442,7 @@ fn start_after_init(
             .map_err(|e| format!("the proxy swap chain is not IDXGISwapChain3: {e}"))?;
         let mut options = sl::DlssgOptions::new();
         options.mode = sl::DLSSG_MODE_OFF;
-        options.num_frames_to_generate = frames_to_generate();
+        options.num_frames_to_generate = 1;
         options.flags = sl::DLSSG_FLAG_RETAIN_RESOURCES_WHEN_OFF;
         options.num_back_buffers = desc.BufferCount;
         options.color_width = desc.Width;
@@ -348,7 +453,14 @@ fn start_after_init(
             "slGetNewFrameToken",
             (api.get_new_frame_token)(&mut token, &0),
         )?;
-        let frames = options.num_frames_to_generate;
+        let mut state = sl::DlssgState::new();
+        let caps = get_state(&viewport(), &mut state, std::ptr::null());
+        let (max_generated, dynamic_ok) = if caps == sl::OK {
+            (state.num_frames_to_generate_max, state.is_dynamic_mfg_supported == sl::TRUE)
+        } else {
+            (0, false)
+        };
+        crate::dlssg_status::set_caps(max_generated, dynamic_ok);
         REFLEX_PACING.store(false, Ordering::Relaxed);
         *SESSION.lock().unwrap_or_else(|e| e.into_inner()) = Some(Session {
             api,
@@ -363,6 +475,13 @@ fn start_after_init(
             simulating: None,
             reflex_cap_us: 0,
             on: false,
+            max_generated,
+            dynamic_ok,
+            told_mult: None,
+            st_real: 0,
+            st_generating: 0,
+            st_since: Instant::now(),
+            last_fpp: 0,
             reset_next: true,
             last: None,
             upscaled_now: false,
@@ -391,7 +510,10 @@ fn start_after_init(
             loaded,
             sl = ?(version.sl.major, version.sl.minor, version.sl.build),
             ngx = ?(version.ngx.major, version.ngx.minor, version.ngx.build),
-            frames_to_generate = frames,
+            asked = %asked_frames().map_or("auto".to_owned(), |n| format!("{}x", n + 1)),
+            caps = sl::result_name(caps),
+            max_mult = max_generated + 1,
+            dynamic_ok,
             "DLSS-G: Streamline proxy swap chain (VICTORY_FRAME_GEN=dlss, manual hooking, Reflex low latency)"
         );
         Ok(chain)
@@ -689,14 +811,31 @@ fn before_present_with(latest: Option<std::sync::Arc<FrameCamera>>) {
         s.off_why.clone_from(why);
     }
     let want = consts.is_ok();
-    if want != s.on {
-        s.options.mode = if want {
-            sl::DLSSG_MODE_ON
-        } else {
-            sl::DLSSG_MODE_OFF
-        };
+    if want && !s.on && s.max_generated == 0 {
+        refresh_caps(s);
+    }
+    let asked = asked_frames();
+    let (on_mode, frames) = pick_frames(asked, s.max_generated, s.dynamic_ok);
+    let mode = if want { on_mode } else { sl::DLSSG_MODE_OFF };
+    let mut r = sl::OK;
+    if mode != s.options.mode || frames != s.options.num_frames_to_generate {
+        s.options.mode = mode;
+        s.options.num_frames_to_generate = frames;
         // SAFETY: on the presenting thread, before its present.
-        let r = unsafe { (s.set_options)(&viewport(), &s.options) };
+        r = unsafe { (s.set_options)(&viewport(), &s.options) };
+    }
+    if want && s.told_mult != Some((mode, frames)) {
+        s.told_mult = Some((mode, frames));
+        tracing::info!(
+            requested = %asked.map_or("auto".to_owned(), |n| format!("{}x", n + 1)),
+            used = %mult_name(mode, frames),
+            max_mult = s.max_generated + 1,
+            dynamic_ok = s.dynamic_ok,
+            result = sl::result_name(r),
+            "DLSS-G: multiplier (VICTORY_FRAME_GEN_MULT, never above the device's most)"
+        );
+    }
+    if want != s.on {
         s.on = want;
         s.reset_next |= want;
         s.switches += 1;
@@ -824,10 +963,21 @@ pub(crate) fn after_present() {
         s.camera_tags += u64::from(!s.upscaled_now && s.camera_render.is_some());
         s.upscaled_now = false;
         s.camera_render = None;
+        s.st_real += 1;
+        s.st_generating += u64::from(s.on);
+        if s.st_since.elapsed() >= STATUS_EVERY {
+            publish_status(s);
+        }
         if s.since.elapsed() >= WINDOW {
             let mut state = sl::DlssgState::new();
             // SAFETY: on the presenting thread; an out structure.
             let r = unsafe { (s.get_state)(&viewport(), &mut state, std::ptr::null()) };
+            if r == sl::OK {
+                s.max_generated = state.num_frames_to_generate_max;
+                s.dynamic_ok = state.is_dynamic_mfg_supported == sl::TRUE;
+                s.last_fpp = state.num_frames_actually_presented;
+                crate::dlssg_status::set_caps(s.max_generated, s.dynamic_ok);
+            }
             let secs = s.since.elapsed().as_secs_f64();
             tracing::info!(
                 result = sl::result_name(r),
@@ -844,6 +994,7 @@ pub(crate) fn after_present() {
                 off_why = %s.off_why,
                 status = %sl::dlssg_status(state.status),
                 max_generated = state.num_frames_to_generate_max,
+                multiplier = %mult_name(s.options.mode, s.options.num_frames_to_generate),
                 vram_mb = state.estimated_vram_usage_in_bytes >> 20,
                 "DLSS-G: window"
             );

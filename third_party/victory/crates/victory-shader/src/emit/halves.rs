@@ -214,7 +214,7 @@ fn half_views_off_reads_one_or_loads() {
 /// `VICTORY_NAN_SCRUB` (on unless `0`): see [`Lower::scrub_nan`].
 pub(crate) fn nan_scrub() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_NAN_SCRUB").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NAN_SCRUB").map_or(cfg!(test), |v| v != "0"))
 }
 
 #[cfg(test)]
@@ -245,7 +245,7 @@ impl<'a> Lower<'a> {
     // shortcut: raw buffer stores are left as they are (no type to go by).
     pub(super) fn nan_guard(&mut self, f: V, strict: bool) -> V {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var_os("VICTORY_NAN_GUARD").is_none_or(|v| v != "0")) {
+        if !*ON.get_or_init(|| std::env::var_os("VICTORY_NAN_GUARD").map_or(cfg!(test), |v| v != "0")) {
             return f;
         }
         let c = self.cur;

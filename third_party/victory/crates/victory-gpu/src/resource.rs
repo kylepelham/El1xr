@@ -553,7 +553,7 @@ fn twin_texture(
         return None;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_DEPTH_TWINS").is_none_or(|v| v != "0")) {
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_DEPTH_TWINS").map_or(cfg!(test), |v| v != "0")) {
         return None;
     }
     // R32G8X24 and R24G8 typeless: depth with a stencil plane, whose twin
@@ -1377,6 +1377,7 @@ pub(crate) mod find_facts;
 #[cfg(windows)]
 pub(crate) mod idle_sweep;
 pub(crate) mod host_side_fast;
+pub(crate) mod view_gen;
 pub(crate) mod console_formats;
 #[cfg(test)]
 mod format_table_tests;
@@ -1522,7 +1523,7 @@ pub(crate) fn alias_of(this: This) -> Option<Held> {
     use std::sync::atomic::Ordering::Relaxed;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if this.is_null()
-        || !*ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_COPY").is_none_or(|v| v != "0"))
+        || !*ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_COPY").map_or(cfg!(test), |v| v != "0"))
     {
         return None;
     }
@@ -1604,7 +1605,7 @@ fn same_shape(o: &ResourceDesc, r: &ResourceDesc, one: impl Fn(&ResourceDesc) ->
 #[cfg(windows)]
 fn lazy() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LAZY_TEXTURES").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LAZY_TEXTURES").map_or(cfg!(test), |v| v != "0"))
 }
 
 /// Whether a texture described by `desc` takes its contents from title
@@ -1735,7 +1736,7 @@ pub(crate) fn test_let_go_host_copy(this: This) {
         crate::texture::unstage(this);
         let gone = made.take();
         r.host.made_gen.store(host_side_fast::next_gen(), std::sync::atomic::Ordering::Release);
-        bump_view_epoch();
+        view_gen::let_go(this as usize);
         gone
     };
     if gone.is_some() {
@@ -1984,6 +1985,24 @@ fn hosted_gen(this: This) -> Option<(Made, u64)> {
     drop(held);
     // Changed in between: used once, not cached (generation 0 never matches).
     Some((made, if same { generation } else { 0 }))
+}
+
+/// (tablereuse, `VICTORY_VIEW_CACHE_FAST`) Title texture `this`'s host copy lent to `f` (made now
+/// if not there, as [`host_copy`]) from this thread's generation-checked cache
+/// ([`host_side_fast`]), whatever `VICTORY_HOST_SIDE_FAST` says.
+#[cfg(windows)]
+pub(crate) fn with_host_copy_cached<R>(
+    this: This,
+    f: impl FnOnce(&std::sync::Arc<HostTexture>) -> R,
+) -> Option<R> {
+    if this.is_null() {
+        return None;
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER {
+        return None;
+    }
+    host_side_fast::with(this as usize, &r.host, |copy, _| f(copy), || hosted_gen(this))
 }
 
 /// Title texture `this`'s host copy and twin lent to `f` (made now if not there), as
@@ -2752,7 +2771,7 @@ pub(crate) fn let_go_idle() {
     card_kept::tick();
     crate::bake_reuse::keep::tick();
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").map_or(cfg!(test), |v| v != "0")) {
         return;
     }
     let video = crate::host::host().and_then(|h| h.video_memory());
@@ -2795,13 +2814,16 @@ pub(crate) fn let_go_idle() {
                 crate::texture::unstage(at as This);
                 let gone = made.take();
                 r.host.made_gen.store(host_side_fast::next_gen(), std::sync::atomic::Ordering::Release);
-                bump_view_epoch();
+                view_gen::let_go(at);
                 gone
             } else {
                 None
             }
         };
-        if let Some((host, _)) = gone {
+        if let Some((host, twin)) = gone {
+            if let Some(twin) = twin {
+                crate::reap_idle::hand(twin);
+            }
             r.host.gone.store(true, Relaxed);
             KINDS[2].fetch_add(1, Relaxed);
             KINDS[3].fetch_add(host.bytes, Relaxed);
@@ -2968,7 +2990,7 @@ fn slot_evict_with(all: &std::collections::BTreeSet<usize>, need: u64, idle_ms: 
                     .store(crate::host::moment().max(1), Relaxed);
                 let gone = made.take();
                 r.host.made_gen.store(host_side_fast::next_gen(), std::sync::atomic::Ordering::Release);
-                bump_view_epoch();
+                view_gen::let_go(at);
                 gone
             } else {
                 None

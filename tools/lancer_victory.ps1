@@ -123,6 +123,12 @@
   22 real in batch 5. The menu's Frame generation = dlss does the same at the next launch. Either way the launcher
   adds what it needs when unset: VICTORY_CAMERA_CAPTURE=1, VICTORY_DLSSG_EVERY_FRAME=1 and VICTORY_STREAMLINE_DIR.
 
+.PARAMETER FrameGenMult
+  Optional. Frame generation multiplier, 2 to 6 or auto (VICTORY_FRAME_GEN_MULT); implies -FrameGen. Never above what
+  the card can do: an RTX 40 shows 2x whatever is asked, an RTX 50 up to 6x; auto is Dynamic Multi Frame Generation to
+  the display refresh where the card and driver have it. Live: the menu's Frame generation multiplier changes it in game.
+  Set before -Override, so -Override @{ VICTORY_FRAME_GEN_MULT = '2' } still wins.
+
 .PARAMETER StreamlineDir
   Optional. Folder with the Streamline DLLs (sl.interposer.dll); default: a vendor\streamline\bin\x64 folder next to
   this copy of El1xr or one of its parent folders.
@@ -159,6 +165,7 @@ param(
     [switch]$SkipIntro,
     [ValidateSet('windowed', 'borderless')][string]$WindowMode,
     [switch]$FrameGen,
+    [ValidateSet('2', '3', '4', '5', '6', 'auto')][string]$FrameGenMult,
     [string]$StreamlineDir,
     [string]$DataDir,
     [string[]]$TitleArgs = @(),
@@ -198,6 +205,17 @@ if ($useDiag) {
 # Always ask cargo unless -SkipBuild is passed: cargo does nothing when victory.exe is current, and rebuilds it after
 # a pull that changes third_party/victory (an old victory.exe would ignore the settings the new tree reads).
 Write-Host 'El1xr by Bone/Nevaa, running on VIctory (Marvisak and contributors).'
+# Windows resets the GPU after 2 s without a response (TDR); some of the title's GPU work (shader warm-up, the BVH
+# builder, long compute chains) can run longer on the first frames, which ends the run with DXGI_ERROR_DEVICE_HUNG
+# (0x887A0006). 10 s is what the maintainers run with.
+$tdrKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers'
+$tdr = (Get-ItemProperty -LiteralPath $tdrKey -Name TdrDelay -ErrorAction SilentlyContinue).TdrDelay
+if ($null -eq $tdr -or $tdr -lt 10) {
+    Write-Warning ("GPU timeout (TdrDelay) is $(if ($null -eq $tdr) { 'the Windows default of 2 s' } else { "$tdr s" }): " +
+        'a long GPU stall can end the game with DXGI_ERROR_DEVICE_HUNG (0x887A0006). To raise it to 10 s, run in an ' +
+        'administrator PowerShell, then reboot: ' +
+        "Set-ItemProperty '$tdrKey' TdrDelay 10 -Type DWord; Set-ItemProperty '$tdrKey' TdrDdiDelay 10 -Type DWord")
+}
 if ($SkipBuild) {
     if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
         throw "-SkipBuild requested but '$exe' does not exist (build it first with dev.py build or cargo build)."
@@ -403,6 +421,148 @@ if (-not $NoTunedSettings) {
         VICTORY_SCC_SIGNED_ADD           = '1'         # bug phase (#398): signed overflow SCC on s_add_i32/s_sub_i32/s_addk_i32 (tn1 #1421, 7 shaders)
         VICTORY_WAVE_PROVENANCE          = '1'         # bug phase (#398): track VGPR source-lane provenance in whole-wave symbolic simulation (tn1 #1885)
         VICTORY_WATER_VBUFFER_MISS       = '1'         # bug phase (#385 r2): run CS_RaytraceVBuffer clean miss after CS_RayPrePass_Water* (fixes water blotches & restores near-water sky reflections)
+        VICTORY_SAMPLE_MASK_X            = '1'         # bug phase (#404): honor OMSetSampleMaskX 2x2 quad dithering + PSO reset (565-850 calls/f; fixes foliage/LOD cross-fade)
+        VICTORY_COPY_DEST_KEEP           = '1'         # bug phase (#404): keep GPU copy destinations from late CPU uploads (33,942 blocked; fixes printed shirt / BC3 decals)
+        VICTORY_FILTER_3D                = '1'         # bug phase (#404): 8-tap trilinear 3D LUT in PS_CompositeNMB (sky colors 1.6k-3.7k -> 12.2k; fixes green/magenta banding)
+        VICTORY_AMBIENT_ALPHA            = '1'         # bug phase (#404): bound 32x16x64 transparent/particle frustum volume (eliminates indoor floating white particle specks)
+        VICTORY_CLAMP_NO_GLOBAL_UAV      = '1'         # batch 6 (#405): drop redundant global NULL UAV barrier after record_clamp_as (-1.2 to -2.6 ms gpu_busy, -9 ms cw_p99)
+        VICTORY_INDIRECT_WIDE            = '1'         # batch 7 (r15 #3, trustno1 #2045): indirect dispatches over 65,535 groups run in full (dark blocks at 1440p/4K on NVIDIA; dock pair clean, gpu_busy -2.8 ms)
+        VICTORY_BCPACK_BC7_FIX           = '1'         # batch 7 (#415, tn1 f9de61c5 / mandy b589e0fe): BCPack BC7 dictionary indices read in order (73% of BC7 blocks wrong upstream; dock pair clean)
+        VICTORY_PRESENT_SMOOTH_READY     = '2'         # no smoothing hold before the first world frame: boot ~4.6 s shorter (itspeed r3)
+        VICTORY_FAULT_TRUST              = '1'         # batch 9 live ABAB: title-thread fault time -22..34%
+        VICTORY_DS_MARK                  = '1'         # batch 9: with FAULT_TRUST/REFRESH_GAPS
+        VICTORY_REFRESH_GAPS             = '1'         # batch 9: with FAULT_TRUST/DS_MARK
+        VICTORY_TABLE_VIEW_CACHE         = '1'         # batch 9: binding -7 ms/frame summed, no stale PNGs
+        VICTORY_TABLE_VIEW_CACHE_BUFFERS = '1'         # batch 9: with TABLE_VIEW_CACHE
+        VICTORY_TABLE_VIEW_MEMO          = '1'         # batch 9: with TABLE_VIEW_CACHE
+        VICTORY_TABLE_VIEW_MEMO_KEEP     = '1'         # batch 9: with TABLE_VIEW_CACHE
+        VICTORY_PRELUDE_SEND             = '1'         # batch 9: run_other -1.5 ms, 0 prelude waits (needs SEND_THREAD)
+        VICTORY_REAP_IDLE                = '1'         # batch 9: idle staging/twins dropped on the reaper
+        VICTORY_SYNC_SHADOW              = '1'         # batch 9 restart arm: heap-sync skips unchanged blocks (records 84,961 -> 346 fingerprinted, guard wait 2.6-3.9 -> 1.7 ms)
+        VICTORY_TEXTURE_HASH_BACKOFF     = '16'        # batch 10 KEEP: hash-behind 5.09 -> 0.46 ms/frame, 0 textures found changed
+        VICTORY_STAGING_ZERO_SKIP        = '1'         # batch 10 KEEP: zeroing a taken buffer 0.6-0.76 -> 0 ms/frame
+        VICTORY_ASK_GAP_COST             = '1'         # batch 10 KEEP: ask_once 5.4 -> 5.0 ms, pages walked -3.5%
+        VICTORY_READ_BACK_POOL           = '1'         # batch 10 KEEP: committed creations on title threads 172 -> 0 per window
+        VICTORY_MERGE_SUBMISSIONS        = '1'         # batch 10 KEEP: batch_flush -1.2..-1.7 ms in four OFF/ON pairs, no visual change
+        VICTORY_ALIAS_DIRECT             = '1'         # batch 10 KEEP (picked at boot): alias copies 1.45-1.61 -> 0.50-0.61 ms card time
+        VICTORY_CARD_SKIP_COMPARE        = '1'         # cardbatch r2 live ABAB: card check 2.28 -> 1.84 ms, ours 7.16 -> 6.85 ms, PNGs clean
+        VICTORY_RESIDENT_LINE_SKIP       = '1'         # hitchfree r3: no 30 s whole-address-space walk (0.9-1.7 s each; hitches 3.2x denser inside walks); diag line only
+        VICTORY_SIM_MAX_STEP_MS          = '100'       # physdetach r3: frames under 15 fps keep game speed (ABAB 0.92/0.89 -> 0.97/0.98)
+        VICTORY_TRAINER_TELEPORT         = '1'         # modux r1: F8 Teleport tab works without Find (map marker, places, saved spots kept across launches)
+        VICTORY_TRAINER_VMCALL           = '1'         # modmenu r28/r29: F8 Spawn ped / Spawn vehicle run on a script thread (proven 27a/27c)
+        VICTORY_HELPERS_ANY_CORE         = '1'         # submitpipe: refresh helpers on any core (ABAB flush wait -1.3/-1.8 ms, fps 17.5 -> 22.4)
+        VICTORY_MEMO_TEXTURE_GEN         = '1'         # tablereuse r2: a texture let-go stales only its memo entries (ABAB -6..-23% us/bind)
+        VICTORY_MEMO_WIDE                = '1'         # tablereuse r3: 64k-slot per-thread view memo (wraps -90%, misses -2..-5 pts)
+        VICTORY_SIM_FREE_STEP            = '1'
+        VICTORY_SHADER_KEY_NORMAL        = '1'
+        VICTORY_PIPELINE_COMPILE_NO_WAIT = '1'
+        VICTORY_PIPELINE_COMPILE_NO_WAIT_BACKLOG = '200'
+        VICTORY_VIEW_CACHE_FAST          = '1'
+        VICTORY_WATCHDOG_S               = '300'
+        VICTORY_RAMLINE_BESIDE           = '1'
+        VICTORY_HEAP_PASS_CAP            = '2048'
+        VICTORY_HEAP_PASS_CAP_INDEX      = '1'
+        VICTORY_ALIAS_COPY               = '2'         # defaultsoff #510: on before by code default, now off unless set; same values as before
+        VICTORY_ALIAS_RUNS               = '1'
+        VICTORY_AMBIENT_SPECULAR_ALPHA   = '1'
+        VICTORY_ASK_SPREAD               = '1'
+        VICTORY_ASYNC_HEAP_SYNC          = '1'
+        VICTORY_ASYNC_PRESENT            = '1'
+        VICTORY_BIND_CACHE               = '1'
+        VICTORY_BIND_SPLIT               = '1'
+        VICTORY_CARD_BUFFERS             = '1'
+        VICTORY_CARD_CHANGED_LIST        = '1'
+        VICTORY_CARD_COPIES              = '1'
+        VICTORY_CARD_ROOM_FOR_BUFFERS    = '1'
+        VICTORY_CBV_SNAPSHOT_REUSE       = '1'
+        VICTORY_CLAMP_AHEAD              = '1'
+        VICTORY_CONSOLE_UAV_CLEAR        = '1'
+        VICTORY_COPY_OVER_TITLE          = '1'
+        VICTORY_CUT_WAITS                = '1'
+        VICTORY_DEPTH_TWINS              = '1'
+        VICTORY_DIRECT_WRITES            = '1'
+        VICTORY_DLSSG_SLEEP              = '1'
+        VICTORY_DSTORAGE_OWN_HANDLES     = '1'
+        VICTORY_DYNAMIC_WAIT_MS          = '30'
+        VICTORY_EXACT_REUSE              = '1'
+        VICTORY_FAST_COPY                = '1'
+        VICTORY_FIRST_HALF               = '1'
+        VICTORY_FOLD_BUFFERS             = '1'
+        VICTORY_FULL_CARD_PASS           = '1'
+        VICTORY_GUARD_HOLES              = '1'
+        VICTORY_HEAP_EARLY_ROUNDS        = '1'
+        VICTORY_HEAP_RECHECK             = '1'
+        VICTORY_HEAP_SYNC                = '1'
+        VICTORY_HEAP_SYNC_BLOCKS         = '1'
+        VICTORY_HEAP_TEXTURES            = '1'
+        VICTORY_KEEP_OTHER_VIEWS         = '1'
+        VICTORY_KEEP_VIEWS               = '1'
+        VICTORY_LATE_WAIT_WRITES         = '1'
+        VICTORY_LAZY_PRELUDE             = '1'
+        VICTORY_LAZY_TEXTURES            = '1'
+        VICTORY_LIBRARY_HANDLE           = '1'
+        VICTORY_LIBRARY_MAP              = '1'
+        VICTORY_LIBRARY_TRIM             = '1'
+        VICTORY_LIGHT_REFRESH            = '1'
+        VICTORY_LIST_POOL                = '1'
+        VICTORY_LIST_REAP                = '1'
+        VICTORY_LIVE_QUADS               = '1'
+        VICTORY_LIVE_TEXTURES            = '1'
+        VICTORY_LOADING_DRAIN            = '1'
+        VICTORY_LOOKUP_CACHE             = '1'
+        VICTORY_MEMORY_MAP               = '1'
+        VICTORY_MESH_PRIM_9BIT           = '1'
+        VICTORY_NAN_GUARD                = '1'
+        VICTORY_PACE                     = '1'
+        VICTORY_PARALLEL_REFRESH         = '1'
+        VICTORY_PATCH_CLZERO             = '1'
+        VICTORY_PATCH_WAITS              = '1'
+        VICTORY_PORT_CBV_COPY_ORDER      = '1'
+        VICTORY_PORT_CBV_PLACE           = '1'
+        VICTORY_QUEUE_WAIT               = '1'
+        VICTORY_QUIET_BACK_TOGETHER      = '1'
+        VICTORY_READY_TABLES             = '1'
+        VICTORY_READ_BACK                = '1'
+        VICTORY_RELAY_COPY_RUNS          = '1'
+        VICTORY_REMAP_SAME               = '1'
+        VICTORY_RESINFO_D16              = '1'
+        VICTORY_RESINFO_MIP_BOUNDS       = '1'
+        VICTORY_RESINFO_MSAA             = '1'
+        VICTORY_RESINFO_SHAPE            = '1'
+        VICTORY_REUPLOAD_WHEN_FULL       = '1'
+        VICTORY_ROOT_BIND_CACHE          = '1'
+        VICTORY_SCRATCH_ANY_SIZE         = '1'
+        VICTORY_SCRATCH_POOL             = '1'
+        VICTORY_SETTLE_ROOM              = '1'
+        VICTORY_SPLIT_WAITS              = '1'
+        VICTORY_STALE_TEXTURES           = '1'
+        VICTORY_STEP_INDEX               = '1'
+        VICTORY_SWEEP                    = '1'
+        VICTORY_TABLES_BY_CONTENT        = '1'
+        VICTORY_TABLE_DEFER              = '1'
+        VICTORY_TEXTURE_CATCHUP          = '1'
+        VICTORY_TEXTURE_GUARD            = '1'
+        VICTORY_TEXTURE_SWEEP            = '1'
+        VICTORY_TITLE_COPY_PLAIN         = '1'
+        VICTORY_TRAIL                    = '1'
+        VICTORY_VIEW_EXTENT              = '1'
+        VICTORY_VIEW_GUARD               = '1'
+        VICTORY_VIEW_INLINE              = '1'
+        VICTORY_VIEW_OWN_COPY            = '1'
+        VICTORY_VRAM_IDLE_BY_ROOM        = '1'
+        VICTORY_WAIT_FORCE               = '1'
+        VICTORY_WAIT_RESIDENT            = '1'
+        VICTORY_WATCH_ALIAS_BATCH        = '1'
+        VICTORY_WATCH_COALESCE           = '1'
+        VICTORY_WATCH_SINGLE_LOCK        = '1'
+        VICTORY_WATCH_SKIP_VIEWS         = '1'
+        VICTORY_WAVE_DEEP_SKIPS          = '1'
+        VICTORY_WAVE_LOCAL               = '1'
+        VICTORY_WAVE_OWN_BITS            = '1'
+        VICTORY_WAVE_ZERO_MASK           = '1'
+        VICTORY_WIDE_BACK                = '1'
+        VICTORY_WRITE_SKIP               = '1'
+        VICTORY_XMEM_PERSISTENT_VIEW     = '1'
         VICTORY_MENU                     = '1'         # in-game settings menu: F9 (or View+Menu held 1 s); inert while closed
         VICTORY_MENU_PLAYER              = '1'         # F9 opens the player menu (Display/Performance/Game); the full menu is under Advanced
     }
@@ -446,6 +606,10 @@ if ($settingsFile -and $settingsFile -ne 'none' -and (Test-Path -LiteralPath $se
 }
 if ($Mute) {
     $env:VICTORY_MUTE = '1'
+}
+if ($FrameGenMult) {
+    $FrameGen = $true
+    $env:VICTORY_FRAME_GEN_MULT = $FrameGenMult
 }
 if ($FrameGen) {
     $env:VICTORY_FRAME_GEN = 'dlss'

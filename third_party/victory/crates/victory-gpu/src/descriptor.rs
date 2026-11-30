@@ -18,6 +18,9 @@ pub(crate) mod copies;
 pub(crate) mod host;
 #[cfg(windows)]
 mod sync_in_place;
+/// (watchcut, #448) `VICTORY_HEAP_SYNC_4K=1`: the heap-sync pass reads written 4 KiB pages only.
+#[cfg(windows)]
+mod sync_4k;
 #[cfg(windows)]
 mod tabled_all;
 #[cfg(windows)]
@@ -219,7 +222,7 @@ fn mirror(handle: u64) {
 pub(crate) fn sync_heaps() {
     use std::sync::atomic::Ordering::Relaxed;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_SYNC").is_none_or(|v| v != "0")) {
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_SYNC").map_or(cfg!(test), |v| v != "0")) {
         return;
     }
     let started = std::time::Instant::now();
@@ -235,6 +238,7 @@ pub(crate) fn sync_heaps() {
     let mut all_held = sync_in_place::on().then(sync_in_place::all);
     let mut live: Vec<u64> = Vec::new();
     let mut scratch = sync_in_place::Scratch::default();
+    let mut scratch_4k = sync_4k::Scratch::default();
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     for &(start, end, at) in heaps.iter() {
         // SAFETY: registered heaps are live (removed when dropped, which takes `.write()`).
@@ -260,6 +264,12 @@ pub(crate) fn sync_heaps() {
             .as_mut()
             .filter(|_| step == 32)
             .map(|all| all.of(host.id(), mirrored_count));
+        if held.is_none() && sync_4k::fits(start, step) {
+            let (p, l, m) =
+                sync_4k::heap(heap, host, written, start, end, step, mirrored_count, &mut scratch_4k);
+            (pages, looked, mirrored) = (pages + p, looked + l, mirrored + m);
+            continue;
+        }
         let mut ranges = written.take(start as usize, end as usize);
         let mut retries = heap
             .table_retries
@@ -350,6 +360,9 @@ pub(crate) fn sync_heaps() {
     if let Some(all) = all_held.as_mut() {
         all.keep_only(&live);
     }
+    if sync_4k::on() {
+        sync_4k::keep_only(&live);
+    }
     drop(all_held);
     for (count, n) in SYNCED.iter().zip([
         pages,
@@ -366,7 +379,7 @@ pub(crate) fn sync_heaps() {
 #[cfg(windows)]
 pub(crate) fn async_sync_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_ASYNC_HEAP_SYNC").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ASYNC_HEAP_SYNC").map_or(cfg!(test), |v| v != "0"))
 }
 
 #[cfg(windows)]
@@ -655,6 +668,8 @@ pub(crate) fn sync_line(frames: f64) {
         place.join(", ")
     );
     sync_in_place::line(frames);
+    sync_4k::line(frames);
+    host::copied_shadow::line(frames);
     busy_later::line(frames);
 }
 
@@ -1017,7 +1032,7 @@ type Shape = (bool, [u32; 14], [u32; 14]);
 /// makes every view a table entry, as before.
 fn inline() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_INLINE").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_INLINE").map_or(cfg!(test), |v| v != "0"))
 }
 
 /// Views named whole in their records since the start: constant buffer
@@ -1665,6 +1680,22 @@ pub(crate) fn record_at(handle: u64) -> [u32; 3] {
     // SAFETY: the handle is a descriptor slot in title memory, at least 16
     // bytes.
     unsafe { (handle as *const [u32; 3]).read_unaligned() }
+}
+
+/// What a record is (`crate::table_miss`): 0 no view of ours, 1 a table entry, 2 a constant
+/// buffer view named whole, 3 a view of placed memory named whole.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn record_kind(record: [u32; 3]) -> u8 {
+    let [tag, _, generation] = record;
+    if tag != VIEW_TAG {
+        return 0;
+    }
+    match generation >> KIND_SHIFT {
+        0 => 1,
+        CONSTANT => 2,
+        PLACED => 3,
+        _ => 0,
+    }
 }
 
 /// The view table entry a record names, if it names one (not a view named

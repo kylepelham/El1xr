@@ -341,7 +341,7 @@ fn stale(pushed_at: impl Iterator<Item = u64>, now: u64, max_age: u64) -> usize 
 #[cfg(windows)]
 fn pools() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_POOL").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_POOL").map_or(cfg!(test), |v| v != "0"))
 }
 
 /// A host list open for recording: one that has run, as a title's list is
@@ -1050,7 +1050,7 @@ fn card_copy(list: &crate::host::HostList, to: *mut u8, from: *const u8, len: u6
     list.changes
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_CARD_COPIES").is_none_or(|v| v != "0"))
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_CARD_COPIES").map_or(cfg!(test), |v| v != "0"))
         || len == 0
     {
         return false;
@@ -1357,6 +1357,7 @@ extern "system" fn copy_texture_region(
             *OVER.get_or_init(
                 || match std::env::var("VICTORY_COPY_OVER_TITLE").as_deref() {
                     Ok("0") => 0,
+                    Err(_) if !cfg!(test) => 0,
                     Ok("2" | "zeros") => 2,
                     _ => 1,
                 },
@@ -1470,7 +1471,7 @@ fn read_back(
     use windows::core::Interface;
     const FOOTPRINT: u32 = 1;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_READ_BACK").is_none_or(|v| v != "0")) {
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_READ_BACK").map_or(cfg!(test), |v| v != "0")) {
         return Err("switched off");
     }
     if dst.kind != FOOTPRINT || src.kind == FOOTPRINT {
@@ -1946,7 +1947,14 @@ extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mu
     if this.is_null() || !align.is_power_of_two() {
         return std::ptr::null_mut();
     }
-    let mut block = vec![0u8; len];
+    // (lowmem #463) Null, as for a bad request, when the heap has no block
+    // that large: `vec!` ended the process.
+    let mut block = Vec::new();
+    if block.try_reserve_exact(len).is_err() {
+        tracing::warn!(size, alignment, "list upload memory refused: the heap has no block that large");
+        return std::ptr::null_mut();
+    }
+    block.resize(len, 0);
     let start = block.as_mut_ptr();
     // SAFETY: the offset is below `align`, so `size` bytes fit after it.
     let at = unsafe { start.add(start.align_offset(align)) };
@@ -2299,6 +2307,7 @@ extern "system" fn execute_indirect(
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
+    let _lap = crate::indirect_prof::Lap::start(args.first().map_or(u32::MAX, |a| a[0]));
     let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
     let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
     crate::drop_why::signature(args, stride, max, !count.is_null());
@@ -2378,6 +2387,8 @@ pub(crate) struct ValueWait {
     comparison: u32,
     reference: u64,
     wide: bool,
+    /// A 32-bit wait's mask (`crate::wait_mask`); all ones for a 64-bit one.
+    mask: u32,
 }
 
 impl ValueWait {
@@ -2442,7 +2453,7 @@ impl ValueWait {
         let (value, reference) = if self.wide {
             (value, self.reference)
         } else {
-            (value & 0xFFFF_FFFF, self.reference & 0xFFFF_FFFF)
+            crate::wait_mask::compared(value, self.reference, self.mask)
         };
         match self.comparison {
             1 => false,
@@ -2501,12 +2512,13 @@ pub(crate) fn waits_by_list(lists: &[This]) -> Vec<Vec<ValueWait>> {
     by
 }
 
-fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: bool) {
+fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: bool, mask: u32) {
     let wait = ValueWait {
         address,
         comparison,
         reference,
         wide,
+        mask,
     };
     static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
@@ -2515,6 +2527,7 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
             comparison,
             reference,
             wide,
+            mask = format_args!("{mask:#x}"),
             met = wait.met(),
             "a list waits for a memory value"
         );
@@ -2539,11 +2552,12 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
         .unwrap_or_else(|e| e.into_inner())
         .push((this as usize, wait));
 }
-extern "system" fn wait_value(this: This, address: u64, comparison: u32, reference: u64) {
-    wait_for(this, address, comparison, reference, false);
+extern "system" fn wait_value(this: This, address: u64, comparison: u32, reference: u64, mask: u32, flags: u32) {
+    crate::wait_mask::note(address, comparison, reference, mask, flags);
+    wait_for(this, address, comparison, reference, false, mask);
 }
 extern "system" fn wait_value64(this: This, address: u64, comparison: u32, reference: u64) {
-    wait_for(this, address, comparison, reference, true);
+    wait_for(this, address, comparison, reference, true, u32::MAX);
 }
 
 /// The enhanced barriers `(group count, groups)`: buffer, texture and
@@ -2807,7 +2821,7 @@ fn list_functions(newer: bool) -> &'static Table<160> {
     #[cfg(windows)]
     {
         static CLEARS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-            std::env::var_os("VICTORY_CONSOLE_UAV_CLEAR").is_none_or(|v| v != "0")
+            std::env::var_os("VICTORY_CONSOLE_UAV_CLEAR").map_or(cfg!(test), |v| v != "0")
         });
         if *CLEARS {
             static OLD: Table<160> = Table(uav_clear::table(false));
@@ -2893,6 +2907,7 @@ mod tests {
             allocate_upload(list, 8, 0x30).is_null(),
             "not a power of two"
         );
+        assert!(allocate_upload(list, 1 << 46, 16).is_null(), "more than the heap gives");
         assert_eq!(reset(list, allocator, null), S_OK);
         // SAFETY: the list is ours.
         assert!(

@@ -54,6 +54,12 @@ pub(crate) mod wide_wake;
 pub(crate) mod warm;
 #[path = "shadow_run_lean.rs"]
 pub(crate) mod run_lean;
+/// (faultcut, #435) `VICTORY_LOOKUP_SPAN=1`: big parent buffers found past 64 buffers inside them.
+#[path = "shadow_lookup_span.rs"]
+mod lookup_span;
+/// (faultcut, #435) `VICTORY_REFRESH_GAPS=1`: one asking over the gaps between pending shader writes.
+#[path = "shadow_refresh_gaps.rs"]
+pub(crate) mod refresh_gaps;
 pub use lazy::LazyAccessHold;
 pub(crate) use lazy::{
     LAZY_ARMED_COUNT, LAZY_EAGER, LAZY_RESYNC, LazyRemapGuard, has_lazy_mapped_view_pages,
@@ -982,7 +988,7 @@ impl Card {
 /// range holds its piece (before: never).
 pub(crate) fn cards() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_BUFFERS").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_BUFFERS").map_or(cfg!(test), |v| v != "0"))
 }
 
 /// The smallest title buffer whose copy goes to the card's memory, and the
@@ -1046,7 +1052,7 @@ static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// and the room of a copy turned down is given up ([`CARD_REFUSED`]).
 fn card_room_kept_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_ROOM_FOR_BUFFERS").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_ROOM_FOR_BUFFERS").map_or(cfg!(test), |v| v != "0"))
 }
 
 /// Title buffers big enough for a copy in the card's memory that were
@@ -1084,7 +1090,7 @@ static CARD_CHANGED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new()
 
 fn card_changed_list() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_CHANGED_LIST").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_CHANGED_LIST").map_or(cfg!(test), |v| v != "0"))
 }
 
 /// Since the last frame line: bytes copied to card sides and the ranges
@@ -3170,7 +3176,7 @@ unsafe fn copy_wide(src: *const u8, dst: *mut u8, len: usize) {
 pub(crate) fn wide_back() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // On by default; `VICTORY_WIDE_BACK=0` turns it off.
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_BACK").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_BACK").map_or(cfg!(test), |v| v != "0"))
 }
 
 type Job = Box<dyn FnOnce() + Send>;
@@ -6352,6 +6358,11 @@ impl Shadow {
             // (in the world most submissions have such ranges; copying the
             // gaps whole cost ~1 s per frame).
             busy.sort_unstable();
+            if refresh_gaps::on()
+                && let Some(bytes) = self.update_gaps(&refresh_gaps::gaps(from, to, &busy), &busy)
+            {
+                return bytes;
+            }
             let (mut at, mut bytes) = (from, 0);
             for &(a, e) in &busy {
                 if a > at {
@@ -6840,6 +6851,7 @@ impl Shadow {
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
+        crate::copy_again::note(self.id, from, to);
         // (Neptune) A transient window has no CPU side: the whole pages go into a chunk of
         // pooled upload memory, to be sent as they are (no byte compare, no snapshot).
         if self.transient() {
@@ -7565,7 +7577,7 @@ thread_local! {
 /// threads' working time.
 fn lookup_cache() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LOOKUP_CACHE").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LOOKUP_CACHE").map_or(cfg!(test), |v| v != "0"))
 }
 
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
@@ -7603,6 +7615,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
     let mut map = buffers();
+    lookup_span::registered(resource, start, len);
     map.insert(
         (start, resource),
         Entry {
@@ -7618,6 +7631,7 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
 pub(crate) fn unregister(resource: usize, start: u64) {
     let removed = {
         let mut map = buffers();
+        lookup_span::unregistered(resource, start);
         let removed = map.remove(&(start, resource)).and_then(|e| e.shadow);
         bump_view_epoch();
         removed
@@ -7635,12 +7649,9 @@ pub(crate) fn unregister(resource: usize, start: u64) {
 /// its copy (diagnostics: which buffer a dropped program's root view names).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
-    buffers()
-        .range(..=(address, usize::MAX))
-        .rev()
-        .take(64)
-        .find(|(_, e)| e.end > address)
-        .map(|(k, e)| (k.0, e.end - k.0))
+    let map = buffers();
+    let key = lookup_span::holding(&map, address, address.saturating_add(1))?;
+    map.get(&key).map(|e| (key.0, e.end - key.0))
 }
 
 /// Title memory `[at, at + len)` is about to show something else or be
@@ -7672,6 +7683,15 @@ pub(crate) fn in_place_take(at: u64, len: u64) -> Vec<Arc<Shadow>> {
         let before = gone.len();
         for (_, entry) in map.range_mut(..(end, 0)).rev().take(256) {
             if entry.end > at && entry.shadow.as_ref().is_some_and(|s| s.place.is_some()) {
+                gone.extend(entry.shadow.take());
+            }
+        }
+        // `VICTORY_LOOKUP_SPAN=1`: big buffers found further back than these 256.
+        for key in lookup_span::overlapping(at, end) {
+            if let Some(entry) = map.get_mut(&key)
+                && entry.end > at
+                && entry.shadow.as_ref().is_some_and(|s| s.place.is_some())
+            {
                 gone.extend(entry.shadow.take());
             }
         }
@@ -7725,12 +7745,7 @@ pub(crate) fn find_existing(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
     {
         let map = BUFFERS.read();
-        if let Some((_, entry)) = map
-            .range(..=(address, usize::MAX))
-            .rev()
-            .take(64)
-            .find(|(_, e)| e.end >= end)
-        {
+        if let Some(entry) = lookup_span::holding(&map, address, end).and_then(|k| map.get(&k)) {
             return entry.shadow.clone();
         }
     }
@@ -7776,13 +7791,8 @@ fn lookup_tables(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // (Neptune) The buffer's copy is there already, the usual case: found beside the
         // other readers.
         let map = BUFFERS.read();
-        match map
-            .range(..=(address, usize::MAX))
-            .rev()
-            .take(64)
-            .find(|(_, e)| e.end >= end)
-        {
-            Some((_, entry)) => {
+        match lookup_span::holding(&map, address, end).and_then(|k| map.get(&k)) {
+            Some(entry) => {
                 if let Some(shadow) = &entry.shadow {
                     return Some(shadow.clone());
                 }
@@ -7794,12 +7804,7 @@ fn lookup_tables(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         }
     }
     let mut map = buffers();
-    let key = map
-        .range(..=(address, usize::MAX))
-        .rev()
-        .take(64)
-        .find(|(_, e)| e.end >= end)
-        .map(|(k, _)| *k);
+    let key = lookup_span::holding(&map, address, end);
     let Some(key) = key else {
         drop(map);
         return loose(address, end, len <= 1, any);
@@ -7958,7 +7963,7 @@ fn copied_buffer(key: (u64, usize), len: u64, size: u64) -> Option<Arc<Shadow>> 
 /// 179.2 -> 160.1 ms a frame, settles 4.5 -> 1.0 a frame.
 fn fold_buffers() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_FOLD_BUFFERS").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FOLD_BUFFERS").map_or(cfg!(test), |v| v != "0"))
 }
 
 /// Buffers folded into windows so far ([`fold_buffers`]).
@@ -8098,7 +8103,7 @@ fn window_of(address: u64, end: u64, grid: u64) -> (u64, u64) {
 /// with a length in the same cell makes the whole cell's window, and the
 /// tail is that.
 fn tails_enabled(val: Option<&std::ffi::OsStr>) -> bool {
-    val.is_none_or(|v| v != "0")
+    val.map_or(cfg!(test), |v| v != "0")
 }
 
 fn tails() -> bool {
@@ -8319,14 +8324,17 @@ fn loose_copy(start: u64, len: u64, ask: Option<u64>) -> Option<Arc<Shadow>> {
         None
     };
     let rebar_made = rebar.is_some();
-    let transient = if window_upload() && rebar.is_none() {
+    // (El1xr) A window the structure builder writes is made as without window
+    // upload (`builder_windows::keeps_cpu_side`).
+    let upload = window_upload() && !(rebar.is_none() && builder_windows::keeps_cpu_side(start, len));
+    let transient = if upload && rebar.is_none() {
         window_card_for(start, len)
     } else {
         None
     };
     // (El1xr) Without `window_upload` the card side is asked for after the
     // CPU side is made: such a window may still get one, so it is not tried.
-    let card = rebar_made || transient.is_some() || (!window_upload() && cards() && window_card_most() > 0);
+    let card = rebar_made || transient.is_some() || (!upload && cards() && window_card_most() > 0);
     if let Some(placed) = crate::inplace::place_window(start, len, ask, card) {
         return Some(Arc::new(Shadow::placed(placed, start, len, true)));
     }
@@ -8354,7 +8362,7 @@ fn loose_copy(start: u64, len: u64, ask: Option<u64>) -> Option<Arc<Shadow>> {
         };
         (on_card, std::ptr::null_mut(), Some(card))
     } else {
-        let (buffer, data) = host()?.shared_buffer(len)?;
+        let (buffer, data) = crate::texpool::shared_as_window(|| host()?.shared_buffer(len))?;
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
         // With room for windows on the card (`window_card_most`): shaders get a
         // buffer there, and the one just made is the CPU's side.
@@ -8510,7 +8518,7 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
             spare
         }
         None => {
-            let made = host()?.shared_buffer(width)?;
+            let made = crate::texpool::shared_as_window(|| host()?.shared_buffer(width))?;
             EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
             made
         }
@@ -8543,7 +8551,7 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
 /// (`VICTORY_EXACT_REUSE`, on unless `0`).
 fn exact_reuse() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_EXACT_REUSE").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EXACT_REUSE").map_or(cfg!(test), |v| v != "0"))
 }
 
 /// Submissions past those begun when a spare was let go of that must have
@@ -9000,7 +9008,7 @@ mod card_merge_tests {
             let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
             let adapter: IDXGIAdapter = factory.EnumWarpAdapter().ok()?;
             let mut device: Option<ID3D12Device> = None;
-            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).ok()?;
+            crate::no_card::D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).ok()?;
             let device = device?;
             let heap = D3D12_HEAP_PROPERTIES {
                 Type: D3D12_HEAP_TYPE_DEFAULT,

@@ -50,7 +50,13 @@ mod sweep_fast;
 pub(crate) mod view_ages;
 mod view_addresses;
 pub(crate) mod buffer_ranges;
+/// (faultcut, #435) `VICTORY_SYNC_SHADOW=1`: heap-sync compares records against their last bytes.
+pub(crate) mod copied_shadow;
 pub(crate) mod view_cache;
+pub(crate) mod view_cache_fast;
+pub(crate) mod null_copy;
+/// (watchcut, #448) `VICTORY_HEAP_SYNC_4K=1`: slots looked at and not compared whose record may be new.
+pub(crate) mod sync_4k_prints;
 pub(crate) mod fast_alloc;
 pub(crate) mod keep_per_list;
 pub(crate) mod miss_diag;
@@ -218,6 +224,8 @@ pub(crate) struct HostHeap {
     /// records copied in as bytes last looked at it
     /// ([`HostHeap::mirror_copied`]; 0: never looked at). Made on first use.
     copied: Mutex<Vec<u64>>,
+    /// (#435) `VICTORY_SYNC_SHADOW=1`: the bytes behind `copied`'s prints; locked inside it.
+    copied_shadow: Mutex<Vec<u8>>,
     /// The host resource each slot views, held while the slot does: shaders
     /// index heaps directly, so a slot the title has not rewritten since it
     /// released the resource may still be read, and a freed host resource
@@ -391,7 +399,7 @@ pub(crate) fn show_after() -> bool {
 }
 
 fn show_after_from(value: Option<&std::ffi::OsStr>) -> bool {
-    value.is_none_or(|v| v != std::ffi::OsStr::new("0"))
+    value.map_or(cfg!(test), |v| v != std::ffi::OsStr::new("0"))
 }
 
 /// Commits a texture view slot whose host descriptor was held back by
@@ -954,7 +962,7 @@ pub(crate) static STALE: [std::sync::atomic::AtomicU64; 5] =
 /// makes those stale; `VICTORY_STALE_TEXTURES=0` leaves them as they are.
 fn stale_out() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_STALE_TEXTURES").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STALE_TEXTURES").map_or(cfg!(test), |v| v != "0"))
 }
 
 /// The runtime mapped or unmapped title memory `[at, at + len)`, or is
@@ -1123,7 +1131,7 @@ pub(crate) struct Recheck {
 /// its luma and chroma planes each waited 12-44 frames on their own count.
 fn live_textures() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LIVE_TEXTURES").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIVE_TEXTURES").map_or(cfg!(test), |v| v != "0"))
 }
 
 /// Unchanged looks in a row after which a live slot goes back to the plain
@@ -2100,6 +2108,7 @@ impl HostHeap {
             sampler,
             made: Mutex::new(vec![0; count as usize]),
             copied: Mutex::new(Vec::new()),
+            copied_shadow: Mutex::new(Vec::new()),
             made_too: (0..count)
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
@@ -2904,6 +2913,7 @@ impl HostHeap {
         static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
         let mode = *MODE.get_or_init(|| match std::env::var("VICTORY_TEXTURE_SWEEP").as_deref() {
             Ok("0") => 0,
+            Err(_) if !cfg!(test) => 0,
             Ok("count") => 1,
             _ => 2,
         });
@@ -3526,7 +3536,7 @@ impl HostHeap {
         if !tabled_out()
             || self.tabled_stamp(index) == 0
             || !*ON.get_or_init(|| {
-                std::env::var_os("VICTORY_HEAP_SYNC_BLOCKS").is_none_or(|v| v != "0")
+                std::env::var_os("VICTORY_HEAP_SYNC_BLOCKS").map_or(cfg!(test), |v| v != "0")
             })
         {
             return false;
@@ -3550,6 +3560,12 @@ impl HostHeap {
     /// draw bound lately is left too, and `retry_at` is made the first
     /// frame in which one so left is left no longer, if that is before the
     /// frame it holds: the caller reads the page again then.
+    /// (`VICTORY_HEAP_PASS_CAP`, `crate::heap_pass_cap`) Whether slot `index` is left to its
+    /// draws now ([`HostHeap::left_to_draws`]): its draws mirror it when they bind its table.
+    pub(crate) fn left_to_draws_now(&self, index: u32) -> bool {
+        self.left_to_draws(index, crate::frame::current())
+    }
+
     pub(crate) fn not_left_to_draws(
         &self,
         slots: std::ops::Range<u64>,
@@ -3580,7 +3596,7 @@ impl HostHeap {
         let any_frames = super::tabled_all::frames();
         static BLOCKS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let blocks = *BLOCKS
-            .get_or_init(|| std::env::var_os("VICTORY_HEAP_SYNC_BLOCKS").is_none_or(|v| v != "0"));
+            .get_or_init(|| std::env::var_os("VICTORY_HEAP_SYNC_BLOCKS").map_or(cfg!(test), |v| v != "0"));
         let now = (frame as u32).wrapping_add(1) & !TABLED_READ;
         let lately = |stamp: u32| stamp != 0 && u64::from(now.wrapping_sub(stamp)) <= TABLED_FRAMES;
         let n = slots.len();
@@ -4284,34 +4300,20 @@ impl HostHeap {
         changed: &mut Vec<(u32, u64)>,
     ) -> u64 {
         changed.clear();
-        let step_usize = step as usize;
         {
             let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-            if copied.is_empty() {
-                copied.resize(self.count as usize, 0);
-            }
-            for &index in asked {
-                if index >= self.count {
-                    continue;
-                }
-                let handle = start + u64::from(index) * step;
-                let Some(at) = (handle as usize).checked_sub(from) else {
-                    continue;
-                };
-                let Some(record) = page_bytes.get(at..at + step_usize) else {
-                    continue;
-                };
-                let last = &mut copied[index as usize];
-                if *last == 0 && record_is_zero(record) {
-                    continue;
-                }
-                let print = record_print(record) | 1;
-                if *last == print {
-                    continue;
-                }
-                *last = print;
-                changed.push((index, handle));
-            }
+            let mut shadow = self.copied_shadow.lock().unwrap_or_else(|e| e.into_inner());
+            copied_shadow::find_new(
+                &mut copied,
+                &mut shadow,
+                self.count,
+                start,
+                step,
+                from,
+                page_bytes,
+                asked,
+                changed,
+            );
         }
         let compared = super::sync_in_place::now();
         let mirrored = self.mirror_changed(changed);
@@ -4386,6 +4388,8 @@ impl HostHeap {
             if copied.is_empty() {
                 copied.resize(self.count as usize, 0);
             }
+            let mut shadow = self.copied_shadow.lock().unwrap_or_else(|e| e.into_inner());
+            copied_shadow::noted(&mut shadow, index, u64::from(self.step), record);
             let Some(last) = copied.get_mut(index as usize) else {
                 return false;
             };
@@ -5038,7 +5042,7 @@ pub(crate) fn buffer_extent(view: &View) -> Option<(u64, u64)> {
 /// copy up by the view's range alone, as before.
 fn view_extent() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_EXTENT").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_EXTENT").map_or(cfg!(test), |v| v != "0"))
 }
 
 /// The host copy buffer view `view` reads, and the title range (address,
@@ -5174,7 +5178,7 @@ fn record_print(record: &[u8]) -> u64 {
 /// before).
 fn own_copy_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_OWN_COPY").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_OWN_COPY").map_or(cfg!(test), |v| v != "0"))
 }
 
 /// The title memory (start, bytes) of a buffer view that cannot be made on
@@ -6328,7 +6332,7 @@ pub(crate) static KEPT_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::
 /// `VICTORY_KEEP_VIEWS=0` makes it null at once, as before.
 fn keep_views() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_KEEP_VIEWS").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_KEEP_VIEWS").map_or(cfg!(test), |v| v != "0"))
 }
 
 /// (Neptune) Writes of a slot with a view of another texture than the one it showed, since
@@ -6340,7 +6344,7 @@ pub(crate) static KEPT_OTHER_VIEWS: std::sync::atomic::AtomicU64 =
 /// showed until the new one is made (`VICTORY_KEEP_OTHER_VIEWS=0`: null at once, as before).
 fn keep_other_views() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_KEEP_OTHER_VIEWS").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_KEEP_OTHER_VIEWS").map_or(cfg!(test), |v| v != "0"))
 }
 
 /// (Neptune) Whether the view is a shader's view of a texture: one the title placed in
@@ -6418,7 +6422,7 @@ fn magenta_for(desc: &[u32], at: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
 
 /// Live, as are the next two: each use takes them as they are.
 static DYNAMIC_WAIT_MS: victory_core::settings::Live = victory_core::settings::Live::new("VICTORY_DYNAMIC_WAIT_MS", |v| {
-    v.and_then(|v| v.trim().parse().ok()).unwrap_or(30)
+    v.and_then(|v| v.trim().parse().ok()).unwrap_or(if cfg!(test) { 30 } else { 0 })
 });
 
 #[cfg(test)]
@@ -6595,6 +6599,14 @@ fn null_uav_desc(dimension: Option<u32>) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
 /// A buffer view that reads zeros (raw, as translated shaders mostly read
 /// buffers).
 fn null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    if null_copy::copied(at, null_copy::Shape::Buffer) {
+        return;
+    }
+    made_null_buffer_view(at);
+}
+
+/// [`null_buffer_view`] made by the device.
+fn made_null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
     let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT_R32_TYPELESS,
@@ -6622,6 +6634,14 @@ fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     if !TEXTURES.contains(&words[1]) {
         return null_view(at);
     }
+    if null_copy::copied(at, null_copy::Shape::Dimension(words[1])) {
+        return;
+    }
+    made_null_like(words, at);
+}
+
+/// [`null_like`] made by the device (`words[1]` a texture dimension).
+fn made_null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
     // One mip, one slice or cube, plane 0: fields a null view still checks.
     let mut w = [0u32; 10];
@@ -6647,6 +6667,14 @@ fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 /// view; null buffer views there did not stop the world's low-address
 /// page faults (2026-11-24, run w10), so they are not the cause.
 fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    if null_copy::copied(at, null_copy::Shape::Plain) {
+        return;
+    }
+    made_null_view(at);
+}
+
+/// [`null_view`] made by the device.
+fn made_null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
     let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -6670,16 +6698,17 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 mod tests {
     use super::*;
 
-    /// The registry's default is what an unset `VICTORY_SHOW_AFTER` does
-    /// (the menu showed it off while it ran on).
+    /// The registry's default is what an unset `VICTORY_SHOW_AFTER` does outside the unit
+    /// tests (#510: off unless set; the tests read unset as the launcher sets it, on).
     #[test]
-    fn show_after_is_on_unless_zero_as_the_registry_says() {
+    fn show_after_is_off_unless_set_as_the_registry_says() {
         use std::ffi::OsStr;
         assert!(show_after_from(None));
         assert!(show_after_from(Some(OsStr::new("1"))));
         assert!(!show_after_from(Some(OsStr::new("0"))));
         let default = victory_core::settings::info("VICTORY_SHOW_AFTER").unwrap().default;
-        assert_eq!(show_after_from(Some(OsStr::new(default))), show_after_from(None));
+        assert_eq!(default, "0");
+        assert!(!show_after_from(Some(OsStr::new(default))));
     }
 
     #[test]

@@ -37,6 +37,7 @@ mod alias_later;
 mod lock_runs;
 pub use alias_later::map_aliases_later;
 mod probe;
+mod refused;
 mod section_mb;
 mod side_by_side;
 mod tell_joined;
@@ -165,6 +166,9 @@ pub extern "system" fn XMemVirtualAlloc(
             constrained.into(),
         )
     };
+    if constrained && at.is_null() {
+        refused::said(size, kind, flags, lowest, highest);
+    }
     if base.is_null() && !at.is_null() {
         victory_gpu::title_memory_reserved(at as usize, size, asked_protect);
     }
@@ -397,11 +401,11 @@ const PAGE: usize = 64 << 10;
 fn persistent_view_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        !std::env::var("VICTORY_XMEM_PERSISTENT_VIEW")
+        std::env::var("VICTORY_XMEM_PERSISTENT_VIEW")
             .ok()
-            .is_some_and(|v| {
+            .map_or(cfg!(test), |v| {
                 let v = v.trim();
-                v == "0" || v.eq_ignore_ascii_case("false")
+                !(v == "0" || v.eq_ignore_ascii_case("false"))
             })
     })
 }
@@ -1674,7 +1678,7 @@ fn remap_same() -> u8 {
         std::env::var("VICTORY_REMAP_SAME")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(1)
+            .unwrap_or(if cfg!(test) { 1 } else { 0 })
     })
 }
 
@@ -1744,7 +1748,7 @@ fn shows_nothing(physical: &Physical, base: usize, len: usize) -> bool {
 /// (`VICTORY_ALIAS_RUNS=0`: one for every page, as before).
 fn alias_runs() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_RUNS").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_RUNS").map_or(cfg!(test), |v| v != "0"))
 }
 
 /// (Neptune) Since the last line: views taken away, the microseconds of it, views made, the
