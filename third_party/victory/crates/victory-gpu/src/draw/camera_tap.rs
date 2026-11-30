@@ -45,6 +45,9 @@ pub(super) enum Role {
     SceneOut,
     /// A Scaleform UI draw (HUD, menus).
     UiDraw,
+    /// `PS_GaussianAberrativePrePass`: the full-screen blur behind a menu
+    /// (weapon wheel), for `VICTORY_FG_BLUR_RESET`.
+    ScreenBlur,
 }
 
 /// What a shader of this program name is to the camera.
@@ -59,6 +62,8 @@ pub(super) fn role_of(name: &str) -> Role {
         Role::Ui
     } else if name.starts_with("PS_TAA2_SpatialUpscale") {
         Role::SceneOut
+    } else if name.starts_with("PS_GaussianAberrativePrePass") {
+        Role::ScreenBlur
     } else if crate::camera_diag::is_scaleform(name) {
         Role::UiDraw
     } else {
@@ -137,6 +142,7 @@ impl State {
                 Role::Ui => self.camera_ui(list, stage, compute),
                 Role::SceneOut => self.camera_scene_out(list, compute),
                 Role::UiDraw => self.camera_ui_draw(list, compute),
+                Role::ScreenBlur => crate::dlssg::note_screen_blur(),
                 r => {
                     self.camera_velocity(stage, compute);
                     self.camera_targets(list, stage, compute, r);
@@ -336,6 +342,8 @@ mod tests {
     #[test]
     fn roles_follow_the_program_names() {
         assert_eq!(role_of("PS_VelocityFill_4f86a26b_Wrapped"), Role::VelocityFill);
+        assert_eq!(role_of("PS_GaussianAberrativePrePass_63207683_Wrapped"), Role::ScreenBlur);
+        assert_eq!(role_of("PS_LateComposite_f0b98a13_Wrapped"), Role::None);
         assert_eq!(
             role_of("deferred_to_gbuffer_fill:CS_2GBufFixupAndClearTemp_Velocity_2b5e7808_Wrapped"),
             Role::VelocityCs

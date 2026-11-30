@@ -299,6 +299,22 @@ fn the_multiplier_never_goes_above_the_device() {
 }
 
 #[test]
+fn the_menu_blur_counts_for_its_frame_and_the_two_after() {
+    assert!(!blur_recent(0, 0));
+    assert!(!blur_recent(0, 5));
+    // Drew in frame 10 (stored 11).
+    assert!(blur_recent(11, 10));
+    assert!(blur_recent(11, 11));
+    assert!(blur_recent(11, 12));
+    assert!(!blur_recent(11, 13));
+}
+
+#[test]
+fn blur_reset_is_live() {
+    victory_core::settings::check_live("VICTORY_FG_BLUR_RESET", "1", blur_reset_on, false, true);
+}
+
+#[test]
 fn the_multiplier_is_live() {
     victory_core::settings::check_live("VICTORY_FRAME_GEN_MULT", "6", asked_frames, Some(frames_to_generate()), Some(5));
 }
