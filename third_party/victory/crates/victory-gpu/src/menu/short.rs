@@ -310,6 +310,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_SHADER_PACK", "Reads translated shaders from one pack file, not a million loose files."),
     ("VICTORY_SHADER_PREFETCH", "Threads that read the last boot's shaders ahead from the disk cache."),
     ("VICTORY_SHADOW_FAST", "Fused AVX2 word diff/copy, linear stale-page scan, and sorted ahead ranges."),
+    ("VICTORY_SHADOW_RAYS_BLOCKED", "Counts the title's shadow rays as blocked, not lit, when rays always miss."),
     ("VICTORY_SHADOW_RASTER_TILES", "Sends sun shadow tiles to the shadow maps when rays always miss."),
     ("VICTORY_SHADOW_TILE_WATCH", "Logs sun-shadow tile programs that changed path between frames."),
     ("VICTORY_SHADOW_TRACE_IDLE", "Without ray hits, the sun shadow trace runs no groups (no lit tiles)."),

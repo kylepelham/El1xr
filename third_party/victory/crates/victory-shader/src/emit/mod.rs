@@ -137,6 +137,7 @@ mod ray_query_warp_tests;
 mod rect;
 mod sampler;
 mod shader;
+mod shadow_blocked;
 mod shadow_raster;
 mod store_hold;
 mod sync_full;
@@ -193,6 +194,7 @@ pub use vbuffer_near::{native_vbuffer_near, native_vbuffer_near_level};
 pub use walk_splice::{native_shadow_auto, native_vbuffer, shadow_auto_binding};
 pub use shadow_patch::{ShadowBinding, shadow_binding};
 pub use miss_sky::miss_sky_key;
+pub use shadow_blocked::shadow_blocked_key;
 pub use shadow_raster::shadow_raster_key;
 pub use hit_only::with_rays_missed;
 pub use shader::{
@@ -576,7 +578,9 @@ pub fn emit(
 ) -> Result<HostShader, ShaderError> {
     sync_full::with_container(c, || {
         shadow_raster::with_container(c, || {
-            miss_sky::with_container(c, || emit_listed(c, native, p, st, io, res))
+            shadow_blocked::with_container(c, || {
+                miss_sky::with_container(c, || emit_listed(c, native, p, st, io, res))
+            })
         })
     })
 }
