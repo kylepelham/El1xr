@@ -4511,6 +4511,7 @@ impl State {
             crate::rt_diag::builder(false);
             crate::drop_why::set("ray-tracing structure builder off");
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::drop_split::dispatch_left_out();
             crate::drop_why::count_of("dispatch", self.pipeline);
             #[cfg(feature = "diagnostics")]
             {
@@ -6244,11 +6245,13 @@ impl State {
             );
             RT_SKIN_SKIPPED.fetch_add(1, Ordering::Relaxed);
             crate::drop_why::set("ray-only pass left out");
+            crate::drop_split::indirect_left_out();
             return false;
         }
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             crate::rt_diag::builder(false);
             crate::drop_why::set("ray-tracing structure builder off");
+            crate::drop_split::indirect_left_out();
             return false;
         }
         const DRAW: u32 = 0;
