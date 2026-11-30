@@ -74,6 +74,21 @@ static TOLD: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 #[allow(dead_code)] // submitpipe's staged preparation (#482) calls it
 pub fn ask(id: u64, ranges: &[(usize, usize)]) {
     super::ask_once(ranges);
+    keep(id);
+}
+
+/// [`ask`] with [`super::ask_share::ask_once_shared`] in place of `ask_once`: the ranges of the
+/// submissions handed over behind `id` (`queued`) and `id`'s hand-over stamp. True: kept the
+/// shared asking.
+#[allow(dead_code)] // submitpipe's host side (#448) calls it
+pub fn ask_shared(id: u64, own: &[(usize, usize)], queued: &[(usize, usize)], submitted_after: u64) -> bool {
+    let kept = super::ask_share::ask_once_shared(own, queued, submitted_after);
+    keep(id);
+    kept
+}
+
+/// The journal's asking that stands, kept as submission `id`'s record.
+fn keep(id: u64) {
     if !on() || id == 0 {
         return;
     }
@@ -193,4 +208,4 @@ pub(super) fn line(frames: f64) {
 
 #[cfg(test)]
 #[path = "per_submit_tests.rs"]
-mod tests;
+pub(in crate::watch) mod tests;

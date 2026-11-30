@@ -99,6 +99,8 @@ pub(crate) mod heap_4k;
 pub(crate) mod take_path;
 /// (watchcut, #448) `VICTORY_WATCH_PER_SUBMIT=1`: one write-watch asking record per submission.
 pub(crate) mod per_submit;
+/// (watchcut, #448) `VICTORY_ASK_SHARE=1`: queued submissions keep one asking made for them all.
+pub(crate) mod ask_share;
 
 struct Journal {
     /// Room for the kernel's answer.
