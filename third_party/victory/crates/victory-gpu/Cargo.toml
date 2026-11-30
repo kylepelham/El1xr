@@ -17,6 +17,7 @@ victory-formats.workspace = true
 victory-pipeline.workspace = true
 victory-shader.workspace = true
 victory-core.workspace = true
+victory-menu-abi = { path = "../victory-menu-abi" }
 
 [dev-dependencies]
 tempfile.workspace = true

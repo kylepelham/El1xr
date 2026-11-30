@@ -38,6 +38,8 @@ mod compact_draw;
 #[cfg(windows)]
 mod draw;
 #[cfg(windows)]
+mod hot_layer;
+#[cfg(windows)]
 mod trainer_draw;
 #[cfg(windows)]
 mod window;
@@ -236,6 +238,7 @@ pub fn key_name(vk: u8) -> String {
 /// `VICTORY_MOD_MENU=1`; first call only).
 #[cfg(windows)]
 pub(crate) fn start(hwnd: windows::Win32::Foundation::HWND) {
+    crate::hot_menu::start();
     if enabled() {
         window::start(hwnd.0 as usize, &SETTINGS);
     }
