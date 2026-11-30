@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use super::queue::{Call, Outcome, Queue, Script};
 use super::{
-    clock, finder, names, ped, pedspawn, rawcall, spawn, spot, stats, teleport, vehicle, weather,
+    clock, finder, jump, names, ped, pedspawn, rawcall, spawn, spot, stats, teleport, vehicle, weather,
 };
 use crate::menu::model::{Applied, Apply, Info, Kind, MenuModel, SetError};
 
@@ -432,8 +432,8 @@ pub const OPTIONS: &[Opt] = &[
             Kind::Choice(REFILL),
         ),
         effect: Effect::Own {
-            get: stats::refill_get,
-            set: stats::refill_set,
+            get: spawn::heal_get,
+            set: spawn::heal_set,
         },
         verified: false,
     },
@@ -446,8 +446,8 @@ pub const OPTIONS: &[Opt] = &[
             Kind::Choice(ON_OFF),
         ),
         effect: Effect::Own {
-            get: stats::god_get,
-            set: stats::god_set,
+            get: spawn::god_get,
+            set: spawn::god_set,
         },
         verified: false,
     },
@@ -545,7 +545,7 @@ pub const OPTIONS: &[Opt] = &[
         ),
         effect: Effect::Own {
             get: ped::last_get,
-            set: ped::seat_set,
+            set: spawn::seat_set,
         },
         verified: false,
     },
@@ -588,8 +588,8 @@ pub const OPTIONS: &[Opt] = &[
             Kind::Choice(stats::WANTED_LEVELS),
         ),
         effect: Effect::Own {
-            get: stats::wanted_level_get,
-            set: stats::wanted_level_set,
+            get: spawn::wanted_get,
+            set: spawn::wanted_set,
         },
         verified: false,
     },
@@ -659,7 +659,7 @@ pub const OPTIONS: &[Opt] = &[
         ),
         effect: Effect::Own {
             get: vehicle::name_get,
-            set: vehicle::name_set,
+            set: spawn::vehicle_name_set,
         },
         verified: false,
     },
@@ -758,10 +758,21 @@ pub const OPTIONS: &[Opt] = &[
     },
     Opt {
         info: info(
+            "MOD_TP_JUMP",
+            "Teleport",
+            "Last jump",
+            "What the last map marker, place, spot or vehicle jump did.",
+            Kind::Text,
+        ),
+        effect: Effect::Status(jump::status),
+        verified: true,
+    },
+    Opt {
+        info: info(
             "MOD_TP_SAVE_1",
             "Teleport",
             "Save spot 1 (unverified)",
-            "Saves where the player stands as spot 1 (kept until the game closes). Shows the spot.",
+            "Saves where the player stands as spot 1. Shows the spot.",
             Kind::Choice(teleport::SAVE),
         ),
         effect: Effect::Own {
@@ -775,7 +786,7 @@ pub const OPTIONS: &[Opt] = &[
             "MOD_TP_SAVE_2",
             "Teleport",
             "Save spot 2 (unverified)",
-            "Saves where the player stands as spot 2 (kept until the game closes). Shows the spot.",
+            "Saves where the player stands as spot 2. Shows the spot.",
             Kind::Choice(teleport::SAVE),
         ),
         effect: Effect::Own {
@@ -789,7 +800,7 @@ pub const OPTIONS: &[Opt] = &[
             "MOD_TP_SAVE_3",
             "Teleport",
             "Save spot 3 (unverified)",
-            "Saves where the player stands as spot 3 (kept until the game closes). Shows the spot.",
+            "Saves where the player stands as spot 3. Shows the spot.",
             Kind::Choice(teleport::SAVE),
         ),
         effect: Effect::Own {
@@ -855,6 +866,76 @@ pub const OPTIONS: &[Opt] = &[
         effect: Effect::Own {
             get: finder::tp_get,
             set: finder::tp_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_TP_WAYPOINT",
+            "Teleport",
+            "To map marker (unverified)",
+            "Takes the player to the map marker, set down on the ground there.",
+            Kind::Choice(teleport::GO),
+        ),
+        effect: Effect::Own {
+            get: jump::waypoint_get,
+            set: jump::waypoint_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_TP_PLACE",
+            "Teleport",
+            "Place (unverified)",
+            "The named place Go to place takes the player to.",
+            Kind::Text,
+        ),
+        effect: Effect::Own {
+            get: jump::place_get,
+            set: jump::place_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_TP_PLACE_GO",
+            "Teleport",
+            "Go to place (unverified)",
+            "Takes the player to the place picked in Place.",
+            Kind::Choice(teleport::GO),
+        ),
+        effect: Effect::Own {
+            get: jump::place_go_get,
+            set: jump::place_go_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_TP_VEHICLE",
+            "Teleport",
+            "Into last vehicle (unverified)",
+            "Seats the player in the last vehicle they used, else sets them beside it.",
+            Kind::Choice(teleport::GO),
+        ),
+        effect: Effect::Own {
+            get: jump::vehicle_get,
+            set: jump::vehicle_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_TP_MARKER",
+            "Teleport",
+            "Set map marker (unverified)",
+            "Puts the map marker at x,y,z (for tests: the marker a player sets on the map).",
+            Kind::Text,
+        ),
+        effect: Effect::Own {
+            get: jump::marker_get,
+            set: jump::marker_set,
         },
         verified: false,
     },
@@ -1465,7 +1546,7 @@ mod tests {
             "no ped, no read"
         );
         assert!(
-            working_status().starts_with("7 of 53 confirmed"),
+            working_status().starts_with("7 of 58 confirmed"),
             "{}",
             working_status()
         );

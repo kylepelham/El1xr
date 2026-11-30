@@ -17,6 +17,9 @@
 //! `spot` saves the spot ([`super::spot`]: position, heading, the renderer's camera) to the spots
 //! file; `spot=<number, last or a spot line>` goes back: a teleport with the spot's heading (else
 //! its camera yaw). The camera itself is not set.
+//! The Teleport tab's jumps ([`super::jump`], `VICTORY_TRAINER_TELEPORT=1`): `waypoint`,
+//! `place=<name>`, `lastvehicle`, `gospot=<1..3>`; `savespot=<1..3>` saves a spot and
+//! `marker=<x>,<y>,<z>` puts the map marker there.
 //! Heading, weapons and the seat come from [`super::ped`]'s finders.
 //!
 //! Before the first step the script runs the finders its actions need that the finds cache
@@ -71,6 +74,12 @@ pub enum Action {
     Cam(super::campin::Step),
     /// Save this spot.
     SpotSave,
+    /// A jump from the Teleport tab: the rows it sets.
+    Jump(Vec<(&'static str, String)>),
+    /// Puts the map marker at x, y, z; the check reads it back.
+    Marker([f32; 3]),
+    /// Save spot 1..3 of the Teleport tab.
+    SaveSpot(usize),
     Where,
     State,
     /// End the title cleanly (suspend, keep the pipeline cache, end the process), as a window close does.
@@ -266,6 +275,36 @@ fn action(name: &str, value: Option<&str>) -> Result<Action, String> {
             }
         },
         "where" => none(Action::Where)?,
+        "waypoint" => none(Action::Jump(vec![("MOD_TP_WAYPOINT", "go".into())]))?,
+        "lastvehicle" => none(Action::Jump(vec![("MOD_TP_VEHICLE", "go".into())]))?,
+        "place" => {
+            let v = need()?;
+            let p = places::find(v)
+                .filter(|p| p.at.is_some())
+                .ok_or_else(|| format!("{v}: no place with coordinates by that name"))?;
+            Action::Jump(vec![
+                ("MOD_TP_PLACE", p.name.into()),
+                ("MOD_TP_PLACE_GO", "go".into()),
+            ])
+        }
+        "gospot" | "savespot" => {
+            let v = need()?;
+            let n = v
+                .parse::<usize>()
+                .ok()
+                .filter(|n| (1..=teleport::SPOTS).contains(n))
+                .ok_or(format!("{v}: want 1 to {}", teleport::SPOTS))?;
+            if name == "gospot" {
+                let row = ["MOD_TP_GOTO_1", "MOD_TP_GOTO_2", "MOD_TP_GOTO_3"][n - 1];
+                Action::Jump(vec![(row, "go".into())])
+            } else {
+                Action::SaveSpot(n)
+            }
+        }
+        "marker" => {
+            let v = need()?;
+            Action::Marker(parse_xyz(v).ok_or(format!("{v}: want x,y,z"))?)
+        }
         "call" => {
             let v = need()?;
             super::rawcall::parse(v)?;
@@ -357,6 +396,12 @@ pub fn rows(action: &Action) -> Result<Vec<(&'static str, String)>, String> {
         Action::Camera(_) => return Err(NO_CAMERA.into()),
         Action::Cam(_) => Vec::new(),
         Action::SpotSave => vec![("MOD_SPOT_SAVE", "save".into())],
+        Action::Jump(rows) => rows.clone(),
+        Action::Marker([x, y, z]) => vec![("MOD_TP_MARKER", format!("{x},{y},{z}"))],
+        Action::SaveSpot(n) => vec![(
+            ["MOD_TP_SAVE_1", "MOD_TP_SAVE_2", "MOD_TP_SAVE_3"][n - 1],
+            "save".into(),
+        )],
     })
 }
 
@@ -365,6 +410,7 @@ pub fn needs(action: &Action) -> &'static [usize] {
     match action {
         Action::Teleport { heading: None, .. } => &[0],
         Action::Teleport { .. } => &[0, 6],
+        Action::Jump(_) => &[0],
         Action::Invincible(true) => &[0, 1, 5],
         Action::Wanted(_) | Action::HealthFull => &[1],
         Action::Weather(_) => &[2],
@@ -396,6 +442,7 @@ fn settle(action: &Action) -> u32 {
         Action::Invincible(_) => 15,
         Action::SpotSave => spot::WAIT_TICKS + 5,
         Action::Cam(_) => super::campin::VERIFY_TICKS + 6,
+        Action::Jump(_) => super::jump::SCRIPT_TICKS,
         _ => 5,
     }
 }
@@ -434,6 +481,13 @@ pub trait World {
     /// The camera pin's last line (taken).
     fn cam_line(&mut self) -> Option<Result<String, String>> {
         None
+    }
+    /// Whether a jump is asked for or in progress, and what the last one said.
+    fn jumping(&self) -> bool {
+        false
+    }
+    fn jump_said(&self) -> String {
+        String::new()
     }
 }
 
@@ -484,6 +538,12 @@ impl World for Live {
     }
     fn cam_line(&mut self) -> Option<Result<String, String>> {
         super::campin::take_line()
+    }
+    fn jumping(&self) -> bool {
+        super::jump::busy()
+    }
+    fn jump_said(&self) -> String {
+        super::jump::said()
     }
     fn save_finds(&mut self) -> String {
         let line = found::format();
@@ -798,7 +858,7 @@ impl Runner {
                 }
                 return;
             }
-            if job.settle > 0 {
+            if job.settle > 0 && !(matches!(step.action, Action::Jump(_)) && !world.jumping()) {
                 job.settle -= 1;
                 return;
             }
@@ -848,7 +908,7 @@ impl Runner {
         };
         match rows {
             Ok(rows) => {
-                if matches!(step.action, Action::Teleport { .. }) {
+                if matches!(step.action, Action::Teleport { .. } | Action::Jump(_)) {
                     world.landed();
                 }
                 if matches!(step.action, Action::Vehicle(_)) {
@@ -1081,6 +1141,25 @@ fn check(action: &Action, call: &mut Native, world: &mut dyn World) -> Result<St
                 Err(format!("landed {}, {off:.2} m from {}", xyz(now), xyz(aim)))
             }
         }
+        Action::Jump(_) => {
+            let said = world.jump_said();
+            let (aim, now) = world
+                .landed()
+                .ok_or_else(|| format!("no landing read back: {said}"))?;
+            let off = dist(now, aim);
+            if off <= TP_NEAR {
+                Ok(format!("landed {}, {off:.2} m off; {said}", xyz(now)))
+            } else {
+                Err(format!("landed {}, {off:.2} m from {}; {said}", xyz(now), xyz(aim)))
+            }
+        }
+        Action::Marker(_) => match super::jump::waypoint(call) {
+            Some(at) => Ok(format!("marker reads {}", xyz(at))),
+            None => Err(format!("no marker reads back; {}", world.jump_said())),
+        },
+        Action::SaveSpot(n) => teleport::saved(*n)
+            .map(|at| format!("spot {n} at {}", xyz(at)))
+            .ok_or_else(|| format!("spot {n} still empty")),
         Action::Time(h, m) => {
             let t = clock::now(call).ok_or("clock not readable")?;
             let want = i64::from(*h) * 60 + i64::from(*m);
