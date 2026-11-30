@@ -150,6 +150,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_FP32_DENORM", "Sets 32-bit denormals to flush, as the console does, or to keep."),
     ("VICTORY_FRESH_OPEN", "Leaves new host lists open for the game's next reset."),
     ("VICTORY_FULL_CARD_CHAR", "Character textures are made on a full card instead of showing another texture."),
+    ("VICTORY_GPU_COST_TOP", "Lines in the GPU cost and GPU pass top tables (0: 15 and 25)."),
     ("VICTORY_GPU_PASS_TIMES", "Logs the card's time per pipeline, top 25, in one frame of every 8."),
     ("VICTORY_GPU_RO_NO_BACK", "Skips copying back title memory the console lets the GPU only read."),
     ("VICTORY_GUARDS_SHARD", "Splits the guard lock into 64 address stripes."),

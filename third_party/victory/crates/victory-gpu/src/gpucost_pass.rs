@@ -131,7 +131,7 @@ fn lines(rows: HashMap<String, Row>, sampled: u64, frequency: u64) -> Vec<String
         rows.len()
     )];
     let mut sum = 0;
-    for (i, (pipeline, row)) in rows.iter().take(TOP).enumerate() {
+    for (i, (pipeline, row)) in rows.iter().take(super::gpucost::top(TOP)).enumerate() {
         sum += row.ticks;
         out.push(format!(
             "gpu pass top {:>2}: {:6.3} ms/frame {:5.1}% (cum {:5.1}%) calls {:8.1}/frame {}: {}",

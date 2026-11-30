@@ -240,7 +240,7 @@ fn a_job_signals_its_fence_from_the_thread_on_a_card() {
     // SAFETY: the card runs what follows only once the gate opens.
     unsafe { host.queue.Wait(&gate, 1).unwrap() };
     let fence = 1u64 << 41;
-    let job = Job { host, card: None, lists: vec![list.list.cast().ok()], apart: None, fence, signalled: false };
+    let job = Job { host, card: None, lists: vec![list.list.cast().ok()], apart: None, fence, signalled: false, timeline: None };
     assert!(s.hand_over(job).is_ok());
     s.wait_idle();
     // SAFETY: plain queries and our gate.
@@ -353,7 +353,7 @@ fn a_card_list_recorded_on_the_thread_writes_the_same_bytes() {
         }
         assert_eq!(card.is_some(), on_thread);
         let fence = (1u64 << 42) + k as u64;
-        let job = Job { host, card, lists: vec![prelude.1.cast().ok()], apart: None, fence, signalled: false };
+        let job = Job { host, card, lists: vec![prelude.1.cast().ok()], apart: None, fence, signalled: false, timeline: None };
         assert!(s.hand_over(job).is_ok());
         s.wait_idle();
         host.wait_fence(fence);
