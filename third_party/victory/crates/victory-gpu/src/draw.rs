@@ -4488,6 +4488,7 @@ impl State {
             once!("reflections' miss program left out for opaque and transparent surfaces (VICTORY_RAYMISS_LEAVE_OUT=1)");
             return;
         }
+        self.dispatch_views(p);
         if self.zero_out(list, p) {
             return;
         }
@@ -6249,6 +6250,9 @@ impl State {
             once!("reflections' miss program left out for opaque and transparent surfaces (VICTORY_RAYMISS_LEAVE_OUT=1)");
             return true;
         }
+        if kind == DISPATCH {
+            self.dispatch_views(p);
+        }
         if kind == DISPATCH && self.zero_out(list, p) {
             crate::flicker_catch::path(self.pipeline, crate::flicker_catch::Path::Zeroed);
             return true;
@@ -6928,6 +6932,7 @@ mod skin_views;
 mod skin_watch;
 mod tile_args_watch;
 mod zero_views;
+mod dispatch_views;
 mod hdr_views;
 
 /// The host command signature for one argument of `kind` with records
