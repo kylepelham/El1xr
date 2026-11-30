@@ -997,7 +997,6 @@ fn heap_pass_bind(
         h.next = aside::predict(h.last, now);
         h.last = now;
     }
-    ASIDE.passed();
     aside::line();
     core
 }

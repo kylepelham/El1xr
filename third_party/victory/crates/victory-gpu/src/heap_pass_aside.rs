@@ -46,8 +46,8 @@ struct State<T> {
 pub(crate) struct Aside<T> {
     state: Mutex<State<T>>,
     ended: Condvar,
-    /// Passes taken so far (aside or inline): an aside pass begun before the last of them is
-    /// stale.
+    /// Passes taken so far (aside or inline; counted under the state lock): an aside pass
+    /// begun before the last of them is stale.
     seq: AtomicU64,
 }
 
@@ -93,17 +93,13 @@ impl<T: Send + 'static> Aside<T> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// A pass was taken (inline or from aside).
-    pub(crate) fn passed(&self) {
-        self.seq.fetch_add(1, Relaxed);
-    }
-
     /// Begins `job` on a thread of its own for host heap `host`, unless one is running.
     pub(crate) fn begin(
         &'static self,
         host: u64,
         job: impl FnOnce() -> Option<T> + Send + 'static,
     ) -> bool {
+        let seq;
         {
             let mut s = self.state();
             if s.running {
@@ -111,9 +107,9 @@ impl<T: Send + 'static> Aside<T> {
             }
             s.running = true;
             s.done = None;
+            seq = self.seq.load(Relaxed);
         }
         COUNTS[BEGUN].fetch_add(1, Relaxed);
-        let seq = self.seq.load(Relaxed);
         let spawned = std::thread::Builder::new()
             .name("victory-heap-aside".into())
             .spawn(move || {
@@ -133,8 +129,12 @@ impl<T: Send + 'static> Aside<T> {
 
     /// For the first heap bind of a frame on host heap `host`: the aside pass's result, waited
     /// for at most `bound` while one runs.
+    /// Every take is a pass (aside or inline): it counts one under the state lock, so a pass
+    /// begun at a present while the bind still records the last one's copies is not stale
+    /// (round 8 at the dock: 9-39 of about 60 in 5 s were, with the count taken after the bind).
     pub(crate) fn take(&self, host: u64, bound: Duration) -> Taken<T> {
         let mut s = self.state();
+        let now = self.seq.fetch_add(1, Relaxed);
         if s.running {
             COUNTS[WAITED].fetch_add(1, Relaxed);
             let began = std::time::Instant::now();
@@ -153,7 +153,7 @@ impl<T: Send + 'static> Aside<T> {
             COUNTS[NOT_ASKED].fetch_add(1, Relaxed);
             return Taken::NotAsked;
         };
-        if done.host != host || done.seq != self.seq.load(Relaxed) {
+        if done.host != host || done.seq != now {
             COUNTS[if done.host != host { STALE_HEAP } else { STALE }].fetch_add(1, Relaxed);
             return Taken::Stale;
         }
@@ -245,19 +245,27 @@ mod tests {
     }
 
     #[test]
-    fn a_pass_for_another_heap_or_begun_before_another_pass_is_stale() {
+    fn a_pass_for_another_heap_is_stale() {
         let a = leak::<u32>();
         assert!(a.begin(7, || Some(1)));
         while a.state().running {
             std::thread::yield_now();
         }
         assert!(matches!(a.take(8, Duration::ZERO), Taken::Stale));
+    }
+
+    /// The present begins the next pass while the bind still records the copies of the one it
+    /// took: that pass is the next bind's.
+    #[test]
+    fn a_pass_begun_right_after_a_take_is_the_next_binds() {
+        let a = leak::<u32>();
+        assert!(a.begin(7, || Some(1)));
+        assert!(matches!(a.take(7, Duration::from_secs(10)), Taken::Ready(1)));
         assert!(a.begin(7, || Some(2)));
-        while a.state().running {
-            std::thread::yield_now();
-        }
-        a.passed();
-        assert!(matches!(a.take(7, Duration::ZERO), Taken::Stale));
+        assert!(matches!(a.take(7, Duration::from_secs(10)), Taken::Ready(2)));
+        assert!(matches!(a.take(7, Duration::ZERO), Taken::NotAsked));
+        assert!(a.begin(7, || Some(3)));
+        assert!(matches!(a.take(7, Duration::from_secs(10)), Taken::Ready(3)));
     }
 
     /// The aside thread stalls: the bind waits no longer than its bound, falls back, and a
@@ -285,8 +293,7 @@ mod tests {
             "{waited:?}"
         );
         assert!(!a.begin(7, || Some(1)), "one at a time");
-        // The frame went on inline.
-        a.passed();
+        // The frame went on inline: the timed-out take counted its pass.
         release.store(true, Relaxed);
         assert!(matches!(a.take(7, Duration::from_secs(10)), Taken::Stale));
     }
