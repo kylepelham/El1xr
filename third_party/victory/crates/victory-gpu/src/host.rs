@@ -2970,6 +2970,8 @@ struct Deferred {
     gathered: Option<Vec<(usize, usize)>>,
     /// (`VICTORY_ASK_SHARE_PROBE`) The asking the run this list opens was first seen queued at.
     share_seen: u64,
+    /// (`VICTORY_ASK_SHARE`) The stamp of the run's hand-over (`watch::ask_share::handed_over`).
+    share_after: u64,
     refresh_map: crate::bind_hash::Map<usize, usize>,
     /// Exact `(shadow, address, len)` refreshes for ReBAR windows only.
     rebar_refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
@@ -3619,6 +3621,8 @@ mod late;
 /// (cpuhot, #469) `VICTORY_BATCH_KEEP=1`: the submission's batch kept between submissions.
 #[path = "host_batch_keep.rs"]
 pub(crate) mod batch_keep;
+#[path = "host_declared_once.rs"]
+mod declared_once;
 #[path = "host_staged_stale.rs"]
 pub(crate) mod staged_stale;
 #[cfg(test)]
@@ -4939,7 +4943,8 @@ impl Host {
         }
         let t_card = std::time::Instant::now();
         let defer = late && send_thread::on() && card_rec::on();
-        let (card, mut card_order, mut card_pending) = self.card_before(runs, flown, defer);
+        let once = declared_once::on().then(|| declared_once::collect(runs));
+        let (card, mut card_order, mut card_pending) = self.card_before(runs, flown, defer, once.as_deref());
         if let Some(sync) = card.as_ref().and_then(|c| c.sync.clone()) {
             lists.insert(0, Some(sync));
             for f in firsts.iter_mut().skip(1) {
@@ -4963,7 +4968,7 @@ impl Host {
             PREP_PARTS[1].fetch_add(t_wait.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         let prepared = std::time::Instant::now();
-        let back = declared_writes(runs);
+        let back = once.unwrap_or_else(|| declared_writes(runs));
         if late {
             let t_exec = std::time::Instant::now();
             *submitted += 1;
@@ -6700,6 +6705,7 @@ impl HostList {
                     // submission's one asking ends, later refreshes ask anew.
                     if matches!(step, Step::Run(_)) {
                         crate::watch::ask_once_end();
+                        crate::watch::ask_share::share_break();
                         if check_heap_writes {
                             wrote_heap = true;
                         }

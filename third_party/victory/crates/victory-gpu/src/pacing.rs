@@ -307,7 +307,7 @@ fn present_paced(swap_chain: &IDXGISwapChain3, ready: Instant, ticket: Option<u6
     // The present goes to the host queue behind the frame's lists (`VICTORY_SEND_THREAD`).
     match ticket {
         Some(ticket) => crate::host::send_thread::wait_ticket(ticket),
-        None => crate::host::send_thread::wait_idle(),
+        None => crate::host::send_thread::wait_present(),
     }
     let dlssg = crate::dlssg::active();
     if dlssg {

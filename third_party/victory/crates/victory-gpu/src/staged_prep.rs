@@ -84,6 +84,8 @@ static STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// A landing (`Host::settle`) runs.
 pub(crate) fn settled() {
     SETTLES.fetch_add(1, Relaxed);
+    // (`VICTORY_ASK_SHARE`) The landing writes title memory: no asking made before is kept.
+    crate::watch::ask_share::share_break();
 }
 
 fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
@@ -153,9 +155,24 @@ fn enter_mine(id: u64) {
 
 /// A submission's one asking (in place of `watch::ask_once`).
 pub(crate) fn ask(ranges: &[(usize, usize)]) {
+    ask_with(ranges, None);
+}
+
+/// (`VICTORY_ASK_SHARE`) [`ask`], sharing the asking with the submissions queued behind
+/// (`queued`, their ranges; `after`, this submission's hand-over stamp).
+pub(crate) fn ask_shared(ranges: &[(usize, usize)], queued: &[(usize, usize)], after: u64) {
+    ask_with(ranges, Some((queued, after)));
+}
+
+fn ask_with(ranges: &[(usize, usize)], share: Option<(&[(usize, usize)], u64)>) {
     if !on() {
         finish_mine();
-        crate::watch::ask_once(ranges);
+        match share {
+            Some((queued, after)) => {
+                let _ = crate::watch::ask_share::ask_once_shared(ranges, queued, after);
+            }
+            None => crate::watch::ask_once(ranges),
+        }
         return;
     }
     let before = finish_mine();
@@ -170,7 +187,12 @@ pub(crate) fn ask(ranges: &[(usize, usize)]) {
         per_submit::finish(early.id);
     }
     let id = NEXT.fetch_add(1, Relaxed);
-    per_submit::ask(id, ranges);
+    match share {
+        Some((queued, after)) => {
+            let _ = per_submit::ask_shared(id, ranges, queued, after);
+        }
+        None => per_submit::ask(id, ranges),
+    }
     enter_mine(id);
 }
 

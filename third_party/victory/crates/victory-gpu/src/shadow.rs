@@ -5594,6 +5594,7 @@ impl Shadow {
         len: usize,
         found: Option<Vec<(usize, usize)>>,
     ) -> usize {
+        let _break = crate::host::ask_share::BreakAfter::new(); // (`VICTORY_ASK_SHARE`) after the writes back
         if self.place.is_some() {
             return 0;
         }
@@ -5754,6 +5755,7 @@ impl Shadow {
         now: &mut Vec<u8>,
         title: &mut Vec<u8>,
     ) -> usize {
+        let _break = crate::host::ask_share::BreakAfter::new(); // (`VICTORY_ASK_SHARE`) after the writes back
         let start = self.start as usize;
         if self.card.is_some() || self.rebar || n == 0 || at + n > self.len as usize {
             return 0;
@@ -7550,6 +7552,7 @@ impl Shadow {
     }
 
     fn card_merge_inner(&self, at: usize, gpu: &[u8], title: &mut Vec<u8>) -> usize {
+        let _break = crate::host::ask_share::BreakAfter::new(); // (`VICTORY_ASK_SHARE`) after the writes back
         self.stamp.clear();
         let start = self.start as usize;
         if self.card.is_none() || self.transient() || at + gpu.len() > self.len as usize {
@@ -7643,6 +7646,7 @@ impl Shadow {
         fetched_after: u64,
         title: &mut Vec<u8>,
     ) -> usize {
+        let _break = crate::host::ask_share::BreakAfter::new(); // (`VICTORY_ASK_SHARE`) after the writes back
         let start = self.start as usize;
         let Some(card) = &self.card else {
             return 0;

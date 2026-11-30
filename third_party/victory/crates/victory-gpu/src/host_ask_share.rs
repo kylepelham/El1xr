@@ -136,6 +136,53 @@ pub(crate) fn at_ask(runs: &[&HostList], own: &[(usize, usize)], asked_us: u64) 
     askings.push_back(Asking { n, union, settles });
 }
 
+/// (`VICTORY_ASK_SHARE`) The title hands over a run (`lists`, on its thread, after its
+/// writes): each list gets the hand-over's stamp, whichever opens the run when it is prepared.
+pub(crate) fn handed(lists: &[&HostList]) {
+    if !crate::watch::ask_share::on() {
+        return;
+    }
+    let stamp = crate::watch::ask_share::handed_over();
+    for list in lists {
+        list.deferred().share_after = stamp;
+    }
+}
+
+/// (`VICTORY_ASK_SHARE`) A submission's one asking, sharing: its own ranges and those of the
+/// submissions queued behind it, or the shared asking it keeps (`staged_prep::ask_shared`, by
+/// `watch::per_submit::ask_shared` with `VICTORY_STAGED_PREP`). False with nothing done: the
+/// caller asks as before.
+pub(crate) fn ask(runs: &[&HostList], own: &[(usize, usize)]) -> bool {
+    if !crate::watch::ask_share::on() {
+        return false;
+    }
+    let after = runs.first().map_or(0, |l| l.deferred().share_after);
+    let mut queued = Vec::new();
+    #[cfg(windows)]
+    crate::queue::queued_runs(|hosts| queued.extend(super::ask::spans_for(hosts)));
+    crate::staged_prep::ask_shared(own, &joined(queued), after);
+    true
+}
+
+/// (`VICTORY_ASK_SHARE`) Held over a write of ours back into title memory (a copy-back or a
+/// card merge, on the submitting or the land thread): when dropped, after the writes, no
+/// asking made before is kept (`watch::ask_share::share_break`).
+pub(crate) struct BreakAfter(Option<fn()>);
+
+impl BreakAfter {
+    pub(crate) fn new() -> Self {
+        Self(crate::watch::ask_share::on().then_some(crate::watch::ask_share::share_break as fn()))
+    }
+}
+
+impl Drop for BreakAfter {
+    fn drop(&mut self) {
+        if let Some(share_break) = self.0 {
+            share_break();
+        }
+    }
+}
+
 /// Once per frame line.
 pub(crate) fn line(frames: f64) {
     let s = STATS.each_ref().map(|a| a.swap(0, Relaxed) as f64);
@@ -186,6 +233,27 @@ mod tests {
         assert_eq!(served(&askings, 3, &[(90, 210)], 7), None, "a gap");
         assert_eq!(served(&askings, 4, &[(10, 60)], 8), None, "past the end");
         assert_eq!(served(&askings, 2, &[(0, 1)], 7), None, "no longer kept");
+    }
+
+    static BROKEN: AtomicU64 = AtomicU64::new(0);
+    fn count_break() {
+        BROKEN.fetch_add(1, Relaxed);
+    }
+
+    /// A write back breaks sharing once its writes are done (when the guard is dropped), not
+    /// before; with the switch off nothing is broken.
+    #[test]
+    fn a_write_back_breaks_after_its_writes() {
+        let before = BROKEN.load(Relaxed);
+        {
+            let _break = BreakAfter(Some(count_break));
+            assert_eq!(BROKEN.load(Relaxed), before, "not before the writes");
+        }
+        assert_eq!(BROKEN.load(Relaxed), before + 1);
+        if std::env::var_os("VICTORY_ASK_SHARE").is_none() {
+            assert!(BreakAfter::new().0.is_none(), "off: nothing to break");
+            assert!(!ask(&[], &[(0, 1)]), "off: the caller asks as before");
+        }
     }
 
     #[test]
