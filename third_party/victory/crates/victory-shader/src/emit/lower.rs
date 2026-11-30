@@ -92,6 +92,9 @@ pub(super) use half_meet::{half_meets, meet_lds_sites, meet_sites, with_half_mee
 
 #[path = "halves.rs"]
 pub(super) mod halves;
+/// Lane branch regions that take in the loops they split (`VICTORY_LANE_LOOP_REGIONS=1`).
+#[path = "lane_loops.rs"]
+pub(super) mod lane_loops;
 #[path = "f16_round.rs"]
 pub(super) mod f16_round;
 #[path = "fma16.rs"]
