@@ -113,6 +113,8 @@ mod brlock;
 mod table_cbv_fast;
 mod table_prof;
 #[cfg(windows)]
+mod heap_mirror_why;
+#[cfg(windows)]
 mod bake_watch;
 #[cfg(windows)]
 mod bake_why;
