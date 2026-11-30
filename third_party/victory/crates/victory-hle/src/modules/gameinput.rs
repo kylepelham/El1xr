@@ -723,6 +723,9 @@ pub extern "system" fn GameInputCreate(out: *mut This) -> HRESULT {
     if out.is_null() {
         return E_INVALIDARG;
     }
+    for table in [INPUT.0.as_ptr(), DEVICE.0.as_ptr(), READING.0.as_ptr()] {
+        victory_core::quickresume::table_handed_out(table);
+    }
     // SAFETY: checked non-null; the title passes room for a pointer.
     unsafe { out.write(&HUB.object) };
     S_OK

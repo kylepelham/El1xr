@@ -278,6 +278,7 @@ pub fn run(
     victory_loader::sample_profile::start();
     victory_loader::quickresume_probe::start();
     victory_loader::quickresume_hold::start();
+    victory_loader::door_tables::install();
     victory_hle::runtime::use_console_timers();
     victory_hle::modules::audio::mute::start();
     struct MuteStop;

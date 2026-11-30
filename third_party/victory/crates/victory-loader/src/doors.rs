@@ -5,9 +5,9 @@
 //! addresses it was given. One door per function, so the same function always has the same
 //! address (the title may compare them).
 //!
-//! Served now: the import tables of the title's images (`LoadedImage::bind_imports`, our
-//! imports only) and `GetProcAddress` on our modules (`victory_hle::modules::kernel`). Function
-//! tables of handed-out objects and the device come next.
+//! Served: the import tables of the title's images (`LoadedImage::bind_imports`, our imports
+//! only), `GetProcAddress` on our modules (`victory_hle::modules::kernel`), and the function
+//! tables of the objects we hand out ([`crate::door_tables`]).
 //!
 //! A door is a jump, not a call: it adds no frame, so stack walks and unwinding are unchanged
 //! and the cost is one indirect jump per call.
