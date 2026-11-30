@@ -88,6 +88,25 @@ impl HostList {
     }
 }
 
+impl HostList {
+    /// The list's refresh and write-back steps (0 refresh, 1 write back; address, bytes) and
+    /// the ranges noted written (tests).
+    #[cfg(test)]
+    pub(crate) fn write_steps_for_test(&self) -> (Vec<(u8, usize, usize)>, Vec<(usize, usize)>) {
+        let d = self.deferred();
+        let steps = d
+            .copies
+            .iter()
+            .filter_map(|s| match s {
+                Step::Refresh(_, a, n) => Some((0, *a, *n)),
+                Step::GpuWrite(_, a, n) => Some((1, *a, *n)),
+                _ => None,
+            })
+            .collect();
+        (steps, d.gpu_ranges.clone())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

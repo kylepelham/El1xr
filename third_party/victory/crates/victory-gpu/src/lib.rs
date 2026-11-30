@@ -434,6 +434,9 @@ mod local_counts;
 mod table_unready;
 /// (cpuhot, #469) `VICTORY_TABLE_NAMED_READY=1`: tables ready for the slots their shaders name.
 mod table_named;
+/// (cpuhot, #469) `VICTORY_UAV_TABLE_READY=1`: tables with written buffer slots remembered ready.
+#[cfg(windows)]
+mod table_uav_ready;
 /// (cpuhot, #469) `VICTORY_BUFFER_VIEW_MEMO=1`: table buffer views found again without their look-up.
 #[cfg(windows)]
 mod buffer_view_memo;

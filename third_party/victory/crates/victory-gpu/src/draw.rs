@@ -704,6 +704,9 @@ pub(crate) struct State {
     /// (cpuhot, `VICTORY_TABLE_NAMED_READY=1`) Of `ready_tables`, those made ready for some
     /// of their slots only: those slots (`table_named`). None: all of them.
     ready_named: crate::bind_hash::Map<(u64, u32, u64), crate::table_named::Mask>,
+    /// (cpuhot, `VICTORY_UAV_TABLE_READY=1`) Of `ready_tables`, those with slots shaders
+    /// write: what a hit notes written again (`table_uav_ready`).
+    ready_uav: crate::bind_hash::Map<(u64, u32, u64), crate::table_uav_ready::Notes>,
     /// (Neptune) The tables (address, slot count, contents) this list has seen, with tables
     /// told apart by their contents alone (`tables_by_content`): one at a new address whose
     /// contents another had takes that one's host slots, and only its own title slots'
@@ -872,6 +875,7 @@ impl State {
         crate::resource::host_side_fast::forget();
         self.ready_tables.clear();
         self.ready_named.clear();
+        self.ready_uav.clear();
         self.seen_tables.clear();
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
@@ -1530,6 +1534,7 @@ impl State {
             recording,
             ready_tables,
             ready_named,
+            ready_uav,
             seen_tables,
             dynamic,
             root_srv_slots,
@@ -1614,6 +1619,7 @@ impl State {
             ready_tables.shrink_to(1024);
         }
         ready_named.clear();
+        ready_uav.clear();
         seen_tables.clear();
         if seen_tables.capacity() > 4096 {
             seen_tables.shrink_to(1024);
@@ -5581,14 +5587,25 @@ impl State {
                 let covered = |key: &(u64, u32, u64)| {
                     !named || self.ready_named.get(key).is_none_or(|m| crate::table_named::covers(m, named_slots()))
                 };
+                // Written slots to note again on a hit: none to note, or the notes standing.
+                let uav_again: Option<Vec<crate::descriptor::host::BufferCopy>> = match self.ready_uav.get(&key) {
+                    None => Some(Vec::new()),
+                    Some(notes) if crate::table_uav_ready::on() => notes.stands(),
+                    Some(_) => None,
+                };
                 let miss_stat = match self.ready_tables.get(&key) {
                     Some((at, changes, ready_textures))
                         if ready_tables_on()
                             && *at == here
                             && *changes == list_changes
                             && (tested == 0 || !ready_textures.contains(&tested))
-                            && covered(&key) =>
+                            && covered(&key)
+                            && uav_again.is_some() =>
                     {
+                        // (`VICTORY_UAV_TABLE_READY`) Its written slots, noted again.
+                        for (shadow, address, len) in uav_again.iter().flatten() {
+                            buffer_ready(list, ResourceType::Uav, shadow, *address, *len, crate::buffer_view_memo::on());
+                        }
                         count_table(0, 1);
                         crate::table_prof::done(crate::table_prof::P::Ready, prof);
                         made.push((slot, first * 32));
@@ -5605,6 +5622,8 @@ impl State {
                 // textures without another texture's memory behind them.
                 let mut plain = true;
                 let mut why = None;
+                let uav_ready = crate::table_uav_ready::on();
+                let mut uav_notes = crate::table_uav_ready::Notes::new();
                 textures.clear();
                 // (cpuhot; speed audit round 5 #25) Gives the placed texture it
                 // found, so `readable_with` does not look it up again.
@@ -5612,8 +5631,13 @@ impl State {
                     // (A sampler needs nothing made ready; only what shaders write is not
                     // remembered.)
                     if kind == ResourceType::Uav {
-                        plain = false;
-                        why = crate::table_unready::first(why, crate::table_unready::Why::Uav);
+                        match uav_ready.then(|| crate::table_uav_ready::eligible(view)).flatten() {
+                            Some(copy) => uav_notes.push(&copy),
+                            None => {
+                                plain = false;
+                                why = crate::table_unready::first(why, crate::table_unready::Why::Uav);
+                            }
+                        }
                     }
                     let placed = crate::descriptor::host::placed_texture(view);
                     if let View::Shader(resource, _) = placed.as_ref().unwrap_or(view) {
@@ -5692,9 +5716,15 @@ impl State {
                             e.insert((here, changes, stored));
                         }
                     }
+                    if uav_notes.is_empty() {
+                        self.ready_uav.remove(&key);
+                    } else {
+                        self.ready_uav.insert(key, uav_notes);
+                    }
                 } else {
                     self.ready_tables.remove(&key);
                     self.ready_named.remove(&key);
+                    self.ready_uav.remove(&key);
                     crate::table_unready::left(why.unwrap_or(crate::table_unready::Why::Tested));
                 }
                 crate::table_prof::done(crate::table_prof::P::Again, prof);
@@ -5733,7 +5763,10 @@ impl State {
             let mut null_run_start = 0u32;
             let mut null_run_len = 0u32;
             let _keep_scope = crate::descriptor::host::keep_per_list::Scope::new(list);
-            let mut plain = ready_tables_on() && !group.has_uav;
+            // (`VICTORY_UAV_TABLE_READY`) Written slots looked at one by one below.
+            let uav_ready = crate::table_uav_ready::on();
+            let mut uav_notes = crate::table_uav_ready::Notes::new();
+            let mut plain = ready_tables_on() && (uav_ready || !group.has_uav);
             // (`VICTORY_TABLE_NAMED_READY`) The slots made ready, when some are not.
             let named = crate::table_named::on();
             let mut named_mask: Option<crate::table_named::Mask> = None;
@@ -5741,7 +5774,7 @@ impl State {
             let mut why = if !ready_tables_on() {
                 Some(crate::table_unready::Why::Off)
             } else {
-                group.has_uav.then_some(crate::table_unready::Why::Uav)
+                (group.has_uav && !uav_ready).then_some(crate::table_unready::Why::Uav)
             };
             let mut deferred = false;
             let mut skipped_cbvs = 0u64;
@@ -5956,8 +5989,13 @@ impl State {
                             let mut known = None;
                             if plain && kind != ResourceType::Cbv {
                                 if kind == ResourceType::Uav {
-                                    plain = false;
-                                    why = crate::table_unready::first(why, crate::table_unready::Why::Uav);
+                                    match uav_ready.then(|| crate::table_uav_ready::eligible(&view)).flatten() {
+                                        Some(copy) => uav_notes.push(&copy),
+                                        None => {
+                                            plain = false;
+                                            why = crate::table_unready::first(why, crate::table_unready::Why::Uav);
+                                        }
+                                    }
                                 } else {
                                     let placed = crate::descriptor::host::placed_texture(&view);
                                     if let View::Shader(resource, _) =
@@ -6069,14 +6107,21 @@ impl State {
                     } else {
                         self.ready_named.remove(&key);
                     }
+                    if uav_notes.is_empty() {
+                        self.ready_uav.remove(&key);
+                    } else {
+                        self.ready_uav.insert(key, uav_notes);
+                    }
                 } else {
                     self.ready_tables.remove(&key);
                     self.ready_named.remove(&key);
+                    self.ready_uav.remove(&key);
                     crate::table_unready::left(crate::table_unready::Why::Tested);
                 }
             } else {
                 self.ready_tables.remove(&key);
                 self.ready_named.remove(&key);
+                self.ready_uav.remove(&key);
                 crate::table_unready::left(why.unwrap_or(crate::table_unready::Why::Off));
             }
             crate::table_prof::done(crate::table_prof::P::Made, prof);
@@ -7390,6 +7435,46 @@ fn ready_packed(list: &HostList, view: &View) -> u64 {
     bytes
 }
 
+/// The buffer part of [`readable_with`]: a buffer view's range of `shadow` brought up to date
+/// at submission, and, read through unordered access, what shaders write noted to go back.
+/// (`VICTORY_UAV_TABLE_READY`) Also a ready hit's notes of a table's written slots.
+pub(crate) fn buffer_ready(list: &HostList, kind: ResourceType, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: u64, len: u64, memo: bool) {
+    #[cfg(feature = "diagnostics")]
+    crate::trace_va::view(kind == ResourceType::Uav, address, len);
+    crate::bake_watch::view(address as u64, len as u64, kind == ResourceType::Uav);
+    let writes = kind == ResourceType::Uav && (STORES.get() || !write_skip());
+    // (`VICTORY_ROOT_UAV_ONE_LOCK=1`) Refresh and written range under one lock.
+    let one_lock = writes && crate::host::one_lock::on();
+    if one_lock {
+        shadow.refresh_and_gpu_writes(list, address, len);
+    } else if !(memo
+        && crate::buffer_view_memo::refreshed(
+            (std::ptr::from_ref(list) as usize, list.reset_gen(), list.changes.load(Ordering::Relaxed)),
+            std::sync::Arc::as_ptr(&shadow) as usize,
+            address,
+            len,
+        ))
+    {
+        shadow.refresh(list, address, len);
+    }
+    if kind == ResourceType::Uav {
+        crate::descriptor::host::live_watch::uav_wrote(address as u64, len as u64);
+        // A shader that cannot store to buffers leaves the range as
+        // the title has it: nothing to find afterwards.
+        if writes {
+            if !one_lock {
+                shadow.gpu_writes(list, address, len);
+            }
+        } else {
+            #[cfg(feature = "diagnostics")]
+            {
+                crate::copystat::add(crate::copystat::C::GpuWritesLeftOut, 1);
+                crate::copystat::add(crate::copystat::C::GpuWritesLeftOutBytes, len);
+            }
+        }
+    }
+}
+
 fn readable(list: &HostList, kind: ResourceType, view: &View) {
     readable_with(list, kind, view, None);
 }
@@ -7397,7 +7482,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
 /// [`readable`]; `known`: what `placed_texture` gave for `view` when the
 /// caller asked it already in this bind (the same texture while nothing is
 /// taken out of the placed table, which only tests do).
-fn readable_with(list: &HostList, kind: ResourceType, view: &View, known: Option<Option<View>>) {
+pub(crate) fn readable_with(list: &HostList, kind: ResourceType, view: &View, known: Option<Option<View>>) {
     const UNORDERED_ACCESS: u32 = 0x8;
     // (`VICTORY_LIST_READABLE_ONCE`) Made ready earlier in this list, nothing changed since.
     if kind == ResourceType::Srv
@@ -7418,40 +7503,7 @@ fn readable_with(list: &HostList, kind: ResourceType, view: &View, known: Option
         crate::descriptor::host::buffer_copy(view)
     };
     if let Some((shadow, address, len)) = copy {
-        #[cfg(feature = "diagnostics")]
-        crate::trace_va::view(kind == ResourceType::Uav, address, len);
-        crate::bake_watch::view(address as u64, len as u64, kind == ResourceType::Uav);
-        let writes = kind == ResourceType::Uav && (STORES.get() || !write_skip());
-        // (`VICTORY_ROOT_UAV_ONE_LOCK=1`) Refresh and written range under one lock.
-        let one_lock = writes && crate::host::one_lock::on();
-        if one_lock {
-            shadow.refresh_and_gpu_writes(list, address, len);
-        } else if !(memo
-            && crate::buffer_view_memo::refreshed(
-                (std::ptr::from_ref(list) as usize, list.reset_gen(), list.changes.load(Ordering::Relaxed)),
-                std::sync::Arc::as_ptr(&shadow) as usize,
-                address,
-                len,
-            ))
-        {
-            shadow.refresh(list, address, len);
-        }
-        if kind == ResourceType::Uav {
-            crate::descriptor::host::live_watch::uav_wrote(address as u64, len as u64);
-            // A shader that cannot store to buffers leaves the range as
-            // the title has it: nothing to find afterwards.
-            if writes {
-                if !one_lock {
-                    shadow.gpu_writes(list, address, len);
-                }
-            } else {
-                #[cfg(feature = "diagnostics")]
-                {
-                    crate::copystat::add(crate::copystat::C::GpuWritesLeftOut, 1);
-                    crate::copystat::add(crate::copystat::C::GpuWritesLeftOutBytes, len);
-                }
-            }
-        }
+        buffer_ready(list, kind, &shadow, address, len, memo);
     }
     match (view, kind) {
         (View::Shader(resource, _), ResourceType::Srv) => {
