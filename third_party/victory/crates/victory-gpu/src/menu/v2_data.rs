@@ -3,52 +3,16 @@
 //! favourites, recent spawns and spawn options, kept in
 //! `%LOCALAPPDATA%\victory\trainer_menu.txt`.
 //!
-//! The catalogue is the interface agreed with the game side (modmenu ADDENDUM, 2026-11-30):
-//! vehicles with their display name and GTA class id (`GET_VEHICLE_CLASS`), individual weapons by
-//! group, and the carried inventory with its limit. Until that lands, vehicles come from the named
-//! list with no class, weapons from the mission loadouts the game gives today, and the carried
-//! weapons are unknown; the menu says so instead of guessing.
+//! The catalogue comes from the game side's survey ([`crate::modmenu::survey`], ordered and named
+//! by [`super::v2_catalog`]): this launch's lists, else its cache files from an earlier launch.
+//! With neither, opening Vehicles or Weapons asks for a survey once (it takes about a second)
+//! and lists vehicles by name meanwhile.
 
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard};
 
-/// The GTA vehicle classes by `GET_VEHICLE_CLASS` id, in the game's order.
-pub const CLASSES: [&str; 23] = [
-    "Compacts",
-    "Sedans",
-    "SUVs",
-    "Coupes",
-    "Muscle",
-    "Sports classics",
-    "Sports",
-    "Super",
-    "Motorcycles",
-    "Off-road",
-    "Industrial",
-    "Utility",
-    "Vans",
-    "Bicycles",
-    "Boats",
-    "Helicopters",
-    "Planes",
-    "Service",
-    "Emergency",
-    "Military",
-    "Commercial",
-    "Trains",
-    "Open wheel",
-];
-
-/// The weapon groups in the order the menu lists them.
-pub const GROUPS: [&str; 8] = [
-    "Pistols",
-    "SMGs",
-    "Rifles",
-    "Shotguns",
-    "Snipers",
-    "Heavy",
-    "Melee",
-    "Throwables",
-];
+use super::v2_catalog as cat;
+use crate::modmenu::{cheat, survey};
 
 /// One vehicle as the menu lists it.
 #[derive(Clone, Debug, PartialEq)]
@@ -56,64 +20,181 @@ pub struct Vehicle {
     /// The model name the spawn row takes.
     pub model: &'static str,
     pub name: String,
-    /// Index into [`CLASSES`], when the game side knows it.
-    pub class: Option<u8>,
+    /// The `GET_VEHICLE_CLASS` id, once surveyed.
+    pub class: Option<u32>,
 }
 
-/// One weapon the menu can give.
+/// One weapon the menu lists.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Weapon {
-    /// What the give row takes (`MOD_DIRECT_WEAPON`).
-    pub word: &'static str,
-    pub name: &'static str,
-    /// Index into [`GROUPS`].
-    pub group: u8,
+    /// The game's name (`WEAPONSPEC_PISTOL_MILITARY_DEFAULT`), what `give` and `equip` take.
+    pub game: String,
+    pub name: String,
+    /// Index into [`cat::GROUPS`].
+    pub group: usize,
+    pub carried: bool,
 }
 
-/// Every vehicle, sorted by name.
+/// Whether giving weapons works in this build: off until modmenu proves give and equip in game
+/// (r31); the rows say "Not working yet" meanwhile.
+pub const GIVE_WORKS: bool = false;
+
+/// How many weapons the player may carry; unmeasured (`None`: no replace slot yet).
+pub const CARRY_LIMIT: Option<u64> = None;
+
+#[cfg(test)]
+thread_local! {
+    /// Tests' stand-in for the cache files: (vehicle classes, weapons).
+    pub static TEST_CACHE: std::cell::RefCell<(String, String)> = const {
+        std::cell::RefCell::new((String::new(), String::new()))
+    };
+}
+
+fn cache_text(file: &str) -> Option<String> {
+    if cfg!(test) {
+        return test_cache(file);
+    }
+    let dir = crate::modmenu::found::file()?.parent()?.to_path_buf();
+    std::fs::read_to_string(dir.join(file)).ok()
+}
+
+#[cfg(test)]
+fn test_cache(file: &str) -> Option<String> {
+    Some(TEST_CACHE.with(|c| {
+        let c = c.borrow();
+        if file == survey::CLASSES_FILE { c.0.clone() } else { c.1.clone() }
+    }))
+}
+
+#[cfg(not(test))]
+fn test_cache(_: &str) -> Option<String> {
+    None
+}
+
+/// Asks for a survey once a launch, when the extras run.
+fn ask_survey(what: &'static str, asked: &AtomicBool) {
+    if cheat::extras_enabled() && !asked.swap(true, Relaxed) {
+        cheat::extra(what);
+    }
+}
+
+static ASKED_VEHICLES: AtomicBool = AtomicBool::new(false);
+static ASKED_WEAPONS: AtomicBool = AtomicBool::new(false);
+
+/// Every vehicle with its class when known, by name.
 pub fn vehicles() -> Vec<Vehicle> {
+    let mut classes: std::collections::HashMap<u64, u32> = survey::vehicles()
+        .iter()
+        .filter(|v| v.class != u32::MAX)
+        .map(|v| (v.key, v.class))
+        .collect();
+    if classes.is_empty() {
+        classes = cache_text(survey::CLASSES_FILE)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(cat::parse_class_line)
+            .map(|(k, c, _)| (k, c))
+            .collect();
+    }
+    if classes.is_empty() {
+        ask_survey("survey vehicles", &ASKED_VEHICLES);
+    }
     crate::modmenu::names::vehicles()
         .iter()
         .map(|n| Vehicle {
             model: n.model,
             name: n.label.clone(),
-            class: None,
+            class: classes.get(&n.key).copied(),
         })
         .collect()
 }
 
-/// The classes with a vehicle, in [`CLASSES`] order, with their counts.
-pub fn classes(list: &[Vehicle]) -> Vec<(u8, usize)> {
-    (0..CLASSES.len() as u8)
-        .map(|c| (c, list.iter().filter(|v| v.class == Some(c)).count()))
-        .filter(|&(_, n)| n > 0)
-        .collect()
+/// The classes with a vehicle, most played first, with their counts.
+pub fn classes(list: &[Vehicle]) -> Vec<(u32, usize)> {
+    cat::classes(&list.iter().map(|v| v.class).collect::<Vec<_>>())
 }
 
-/// The weapons the game can give today: its mission loadouts, one a weapon kind.
+/// A class's title; a class the menu has no name for takes its one model's name.
+pub fn class_title(c: u32, list: &[Vehicle]) -> String {
+    if let Some(n) = cat::class_name(c) {
+        return n.to_string();
+    }
+    let members: Vec<&Vehicle> = list.iter().filter(|v| v.class == Some(c)).collect();
+    match members.as_slice() {
+        [one] => one.name.clone(),
+        _ => format!("Other ({})", members.len()),
+    }
+}
+
+/// The vehicles of class `c`, popular first.
+pub fn in_class(c: u32) -> Vec<Vehicle> {
+    let mut v: Vec<Vehicle> = vehicles().into_iter().filter(|v| v.class == Some(c)).collect();
+    cat::popular_first(&mut v, |x| (x.model, x.name.as_str()));
+    v
+}
+
+/// The weapons the survey found, animals left out, by group then name.
 pub fn weapons() -> Vec<Weapon> {
-    const NAMES: [(&str, &str, u8); 10] = [
-        ("pistol", "Pistol", 0),
-        ("revolver", "Revolver", 0),
-        ("compact", "Compact revolver", 0),
-        ("smg", "Tactical SMG", 1),
-        ("micro", "Micro SMG", 1),
-        ("carbine", "Carbine rifle", 2),
-        ("rifle", "Assault rifle", 2),
-        ("shotgun", "Pump shotgun", 3),
-        ("sniper", "Sniper rifle", 4),
-        ("rocket", "Rocket launcher", 5),
-    ];
-    NAMES
+    let mut raw: Vec<(String, bool)> = survey::weapons()
+        .into_iter()
+        .map(|w| (w.name, w.carried))
+        .collect();
+    if raw.is_empty() {
+        raw = cache_text(survey::WEAPONS_FILE)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(cat::parse_weapon_line)
+            .map(|(_, c, n)| (n, c))
+            .collect();
+    }
+    if raw.is_empty() {
+        ask_survey("survey weapons", &ASKED_WEAPONS);
+    }
+    let names: Vec<&str> = raw.iter().map(|(n, _)| n.as_str()).collect();
+    let offered = cat::offered(&names);
+    let mut out: Vec<Weapon> = raw
         .iter()
-        .filter(|(w, ..)| crate::modmenu::cheat::LOADOUTS.iter().any(|(k, _)| k == w))
-        .map(|&(word, name, group)| Weapon { word, name, group })
-        .collect()
+        .filter(|(n, _)| offered.contains(&n.as_str()))
+        .filter_map(|(n, carried)| {
+            cat::plain(n).map(|(group, name)| Weapon {
+                game: n.clone(),
+                name,
+                group,
+                carried: *carried,
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| (a.group, &a.name).cmp(&(b.group, &b.name)));
+    out
 }
 
-/// What the player carries, when the game side can read it: names and the carry limit.
-pub fn carried() -> Option<(Vec<String>, Option<u8>)> {
-    None
+/// Re-reads what the player carries (a fresh weapon survey).
+pub fn refresh_carried() {
+    if cheat::extras_enabled() {
+        cheat::extra("survey weapons");
+    }
+}
+
+/// The weapons the player carries at the last read, and how many the game counted.
+pub fn carried() -> Option<(Vec<String>, Option<u64>)> {
+    let w = weapons();
+    if w.is_empty() {
+        return None;
+    }
+    let names = w.into_iter().filter(|w| w.carried).map(|w| w.name).collect();
+    Some((names, survey::inventory().1))
+}
+
+/// The words that give `game` (with GTA V's replace slot when the player is at the limit):
+/// drop the weapon in hand, give, equip.
+pub fn give_words(game: &str, at_limit: bool) -> Vec<String> {
+    let mut w = Vec::new();
+    if at_limit {
+        w.push("drop".to_string());
+    }
+    w.push(format!("give {game}"));
+    w.push(format!("equip {game}"));
+    w
 }
 
 /// How many recent spawns are kept.
@@ -127,6 +208,10 @@ pub struct Prefs {
     pub recent: Vec<String>,
     /// Spawn inside the vehicle (default on).
     pub inside: bool,
+    /// The next spawn removes the previous one.
+    pub replace: bool,
+    /// Start the engine after a spawn.
+    pub engine: bool,
     loaded: bool,
 }
 
@@ -144,6 +229,8 @@ impl Prefs {
                 }
                 Some(("recent", m)) if p.recent.len() < RECENT => p.recent.push(m.to_string()),
                 Some(("inside", v)) => p.inside = v.trim() != "0",
+                Some(("replace", v)) => p.replace = v.trim() == "1",
+                Some(("engine", v)) => p.engine = v.trim() == "1",
                 _ => {}
             }
         }
@@ -151,7 +238,11 @@ impl Prefs {
     }
 
     pub fn format(&self) -> String {
-        let mut out = vec![format!("inside {}", u8::from(self.inside))];
+        let mut out = vec![
+            format!("inside {}", u8::from(self.inside)),
+            format!("replace {}", u8::from(self.replace)),
+            format!("engine {}", u8::from(self.engine)),
+        ];
         out.extend(self.favourites.iter().map(|f| format!("fav {f}")));
         out.extend(self.recent.iter().map(|r| format!("recent {r}")));
         out.join("\n")
@@ -179,6 +270,8 @@ static PREFS: Mutex<Prefs> = Mutex::new(Prefs {
     favourites: Vec::new(),
     recent: Vec::new(),
     inside: true,
+    replace: false,
+    engine: false,
     loaded: false,
 });
 
@@ -243,32 +336,17 @@ mod tests {
     }
 
     #[test]
-    fn weapons_have_groups_and_classes_list_only_filled_ones() {
-        let w = weapons();
-        assert!(w.iter().all(|w| usize::from(w.group) < GROUPS.len()));
-        assert!(w.iter().any(|w| w.word == "pistol"));
-        let list = vec![
-            Vehicle {
-                model: "a",
-                name: "A".into(),
-                class: Some(7),
-            },
-            Vehicle {
-                model: "b",
-                name: "B".into(),
-                class: Some(7),
-            },
-            Vehicle {
-                model: "c",
-                name: "C".into(),
-                class: Some(0),
-            },
-            Vehicle {
-                model: "d",
-                name: "D".into(),
-                class: None,
-            },
-        ];
-        assert_eq!(classes(&list), vec![(0, 1), (7, 2)]);
+    fn classes_have_titles_and_give_takes_a_slot_at_the_limit() {
+        let v = |model: &'static str, class| Vehicle {
+            model,
+            name: model.to_uppercase(),
+            class,
+        };
+        let list = vec![v("a", Some(7)), v("b", Some(7)), v("c", Some(28)), v("d", None)];
+        assert_eq!(classes(&list), vec![(7, 2), (28, 1)]);
+        assert_eq!(class_title(7, &list), "Super");
+        assert_eq!(class_title(28, &list), "C", "named by its one model");
+        assert_eq!(give_words("WEAPON_SMG_MICRO", false), ["give WEAPON_SMG_MICRO", "equip WEAPON_SMG_MICRO"]);
+        assert_eq!(give_words("X", true)[0], "drop");
     }
 }
