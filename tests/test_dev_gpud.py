@@ -171,6 +171,7 @@ def server(tmp_path, root):
     s = dev_serve.Server(root, float("inf"), tmp_path / "snaps", {"log": "x"}, out=lambda line: None)
     s.ready = True
     s.early_s = 0.0
+    s.place_check = False
     return s
 
 
@@ -1362,7 +1363,7 @@ def test_the_serve_loop_writes_its_states_and_requests_to_the_history(tmp_path):
     now = [5000.0]
     s = dev_serve.Server(root, float("inf"), tmp_path / "snaps", {"log": "x", "launch": 3}, out=lambda line: None,
                          clock=lambda: now[0])
-    s.ready = True
+    s.ready, s.place_check = True, False
     game = Game(root)
     r = submit(root, script="teleport=1,2,3", snap=False)
     now[0] = 5010.0

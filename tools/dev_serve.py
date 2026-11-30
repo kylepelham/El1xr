@@ -24,7 +24,9 @@ served in these phases, each read back from the game log:
    (the default with --steady S): S seconds of steady pacing windows in a row (`dev_until` steady); `none`
    (the default for a request that does not move the player). At most SETTLE_WAIT_S, then `settled=no` and
    `settle_timeout_s`. `same_spot`: the request's script only places the player (PLACE_STEPS) where the last
-   request left them and its settle is the default `streaming`: 1 and 2 skip the script, 3 is skipped.
+   request left them and its settle is the default `streaming`: 1 and 2 skip the script, 3 is skipped. After the
+   settle, a request whose script places the player at a `teleport=x,y,z` reads where they are (`where`): put back
+   (the game can undo a teleport early in a launch), its script and settle run again (PLACE_RETRIES), then it fails.
 4. snap: one PNG at the next present, copied to SERVE_DIR/results/<id>/.
 5. measure: the pacing windows logged over measure_s seconds: fps, p50/p99/max frame ms, frames over 100 ms.
    With `abab` (`ask --abab VICTORY_X=A,B`), 4 and 5 are segments instead: one Live switch flipped A, B, A, B, ...,
@@ -90,6 +92,15 @@ SETTLE_WAIT_S = 45.0
 PLACE_STEPS = ("teleport", "tp", "spot", "time", "weather", "heading", "freeze", "pause", "where", "state", "god",
                "invincible", "wanted", "health")
 SETTLES = ("streaming", "steady", "none")
+# Early in a launch the game can put the player back where the save left them seconds after a teleport that
+# reported `landed ... 0.00 m off` (2026-11-30: 6 of 9 first dock teleports sent 5-8 s after the world, and 2 of 4
+# sent 14-15 s after it, snapped the house). After its settle, a request whose script places the player at a
+# `teleport=x,y,z` reads where they are (`where`); farther than PLACE_TOL_M from the spot, its script is sent and
+# settled again, up to PLACE_RETRIES times, then the request fails. No `trainer where:` in WHERE_WAIT_S: not checked.
+PLACE_TOL_M = 10.0
+PLACE_RETRIES = 2
+WHERE_WAIT_S = 20.0
+WHERE_RE = re.compile(r"trainer where: .*?pos=(-?[0-9.]+),(-?[0-9.]+),(-?[0-9.]+)")
 STREAM_IDLE_MBS = 15.0
 STREAM_DROP = 0.5
 STREAM_QUIET_WINDOWS = 2
@@ -176,6 +187,24 @@ def placement(script: str | None) -> str | None:
     if not teleports(script) or any(s.split("=", 1)[0].strip().lower() not in PLACE_STEPS for s in steps):
         return None
     return ";".join(steps)
+
+
+def teleport_target(script: str | None) -> tuple[float, float, float] | None:
+    """Where a placing script (`placement`) leaves the player: its last `teleport=x,y,z`; None when that is not
+    known (no such step, a `spot=` or `tp=` after it, or coordinates that are not three numbers)."""
+    target = None
+    for step in (placement(script) or "").split(";"):
+        name, _, value = step.partition("=")
+        name = name.strip().lower()
+        if name == "teleport":
+            try:
+                x, y, z = (float(v) for v in value.split(","))
+            except ValueError:
+                return None
+            target = (x, y, z)
+        elif name in ("spot", "tp"):
+            target = None
+    return target
 
 
 def picture(path: Path) -> str | None:
@@ -589,6 +618,7 @@ class Job:
     marks: dict[str, float] = field(default_factory=dict)
     flip: dev_abab.Flip | None = None
     same_spot: bool = False
+    where: tuple[float, float, float] | None = None
 
 
 class Server:
@@ -639,6 +669,8 @@ class Server:
         # request placing them there again skips its script and settle when `same_spot` (gpud --no-same-spot).
         self.spot: str | None = None
         self.same_spot = True
+        # After its settle, a teleport request checks the player is still at its spot (PLACE_TOL_M).
+        self.place_check = True
         for old in self.d["inbox"].glob("*"):
             old.unlink()
         self.status("boot")
@@ -749,6 +781,9 @@ class Server:
         m = SNAP_SAVED_RE.search(line)
         if m and job.phase == "snap":
             job.snaps.append(m.group(1).strip())
+        w = WHERE_RE.search(line) if job.phase == "place" else None
+        if w:
+            job.where = (float(w.group(1)), float(w.group(2)), float(w.group(3)))
         if job.phase == "measure" and elapsed >= job.measure_from:
             w = PACING_FULL_RE.search(line)
             if w:
@@ -853,7 +888,8 @@ class Server:
         write_whole(self.d["inbox"] / f"{seq:04d}.req", "\n".join(lines) + "\n")
 
     def _next(self, job: Job, phase: str, elapsed: float) -> None:
-        job.result.setdefault("phases_s", {})[job.phase] = round(elapsed - job.phase_at, 1)
+        phases = job.result.setdefault("phases_s", {})
+        phases[job.phase] = round(phases.get(job.phase, 0.0) + elapsed - job.phase_at, 1)
         job.phase, job.phase_at = phase, elapsed
 
     def _step(self, elapsed: float) -> None:
@@ -918,11 +954,11 @@ class Server:
                              f"{SETTLE_WAIT_S:.0f} s: going on")
                 if job.streaming is not None:
                     job.result["settle_mbs"] = job.streaming.mbs
-                if req.get("abab"):
-                    job.flip = dev_abab.Flip(req["abab"])
-                    self._abab_segment(job, elapsed)
-                else:
-                    self._snap_or_measure(job, elapsed)
+                self._check_place(job, elapsed)
+        if job.phase == "place":
+            self._place_step(job, elapsed)
+            if self.job is None:
+                return
         if job.phase == "snap":
             if len(job.snaps) < snap_count(req) and len(job.snaps) >= job.snaps_asked:
                 job.snaps_asked += 1
@@ -957,6 +993,60 @@ class Server:
             self._finish(None)
         if job.phase == "abab":
             self._abab_step(job, elapsed)
+
+    def _check_place(self, job: Job, elapsed: float) -> None:
+        """After the settle: a request that teleported asks where the player is (phase `place`); the rest go on."""
+        if self.place_check and job.trainer is not None and teleport_target(job.req.get("script")) is not None:
+            self.seq += 1
+            job.seq = self.seq
+            job.where = None
+            self._send(["script where"])
+            self._next(job, "place", elapsed)
+            return
+        self._settled(job, elapsed)
+
+    def _settled(self, job: Job, elapsed: float) -> None:
+        if job.req.get("abab"):
+            job.flip = dev_abab.Flip(job.req["abab"])
+            self._abab_segment(job, elapsed)
+        else:
+            self._snap_or_measure(job, elapsed)
+
+    def _place_step(self, job: Job, elapsed: float) -> None:
+        """The player still at the teleport's spot goes on; one put back is teleported and settled again, at most
+        PLACE_RETRIES times, then the request fails."""
+        req = job.req
+        if job.where is None:
+            if elapsed - job.phase_at <= WHERE_WAIT_S:
+                return
+            job.result.setdefault("notes", []).append(
+                f"where the player is after the settle was not reported in {WHERE_WAIT_S:.0f} s: not checked")
+            self._settled(job, elapsed)
+            return
+        target = teleport_target(req["script"])
+        pos = [round(v, 2) for v in job.where]
+        off = ((job.where[0] - target[0]) ** 2 + (job.where[1] - target[1]) ** 2) ** 0.5
+        job.result["where_after_settle"] = pos
+        if off <= PLACE_TOL_M:
+            self._settled(job, elapsed)
+            return
+        undone = job.result.setdefault("teleport_undone", [])
+        undone.append({"at_s": round(elapsed, 1), "world_s": round(elapsed - (self.world_at or 0.0), 1), "pos": pos,
+                       "off_m": round(off, 1)})
+        again = len(undone) <= PLACE_RETRIES
+        self.out(f"DEV serve: request {req['id']}: teleport undone, the player is at {pos} after the settle, "
+                 f"{off:.0f} m from the spot; " + ("sending it again" if again else "giving up"))
+        if not again:
+            self._finish(f"teleport undone {len(undone)} times: after each settle the player was back at {pos}, "
+                         f"{off:.0f} m from the spot (the game put them back where the save left them)")
+            return
+        self.seq += 1
+        job.seq = self.seq
+        job.steady = job.streaming = None
+        self._send([f"script {req['script']}"])
+        job.trainer = Trainer.of(req["script"])
+        job.trainer.pushed = elapsed
+        self._next(job, "trainer", elapsed)
 
     def _abab_segment(self, job: Job, elapsed: float) -> None:
         """Starts the next --abab segment: its mark line and, after the first (whose value went out with the

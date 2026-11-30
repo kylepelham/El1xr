@@ -60,6 +60,7 @@ def server(tmp_path, idle_s=300.0, ready=True):
     s = dev_serve.Server(tmp_path / "serve", idle_s, tmp_path / "snaps", {"log": "serve_1.log"}, out=printed.append)
     s.ready = ready
     s.early_s = 0.0
+    s.place_check = False
     return s, printed
 
 
@@ -470,6 +471,7 @@ def test_with_the_nudge_a_letterboxed_teleport_snap_is_a_cutscene(tmp_path):
     s = dev_serve.Server(tmp_path / "serve", 300, tmp_path / "snaps", {"log": "x", "nudge": True}, out=printed.append)
     s.ready = True
     s.early_s = 0.0
+    s.place_check = False
     root = tmp_path / "serve"
     game = Game(root)
     s.feed(window(), 30.0)
@@ -654,3 +656,106 @@ def test_a_launch_timed_step_has_no_stall_check():
     t = dev_serve.Trainer.of("state@3")
     t.pushed = 10.0
     assert t.stalled(72.9) is None and "not reported" in t.stalled(73.1)
+
+
+TP_OK = "2026-11-29T13:00:00Z  INFO x: trainer script: teleport=-2381.6,-5517.2,2.4 ok at_s=6 (landed -2381.60,-5517.20,2.40, 0.00 m off)\n"
+HOUSE = "2026-11-29T13:00:00Z  INFO x: trainer where: at_s=30.0 pos=-2350.13,-5529.22,7.00\n"
+DOCK = "2026-11-29T13:00:00Z  INFO x: trainer where: at_s=60.0 pos=-2381.60,-5517.20,2.40\n"
+
+
+def teleport_and_settle(s, game, t):
+    """The request's teleport lands (as the game reports it) and streaming settles; returns the time after."""
+    s.feed(TP_OK, t)
+    s.feed(DS.format(mbs=90.0), t + 5.0)
+    s.feed(DS.format(mbs=10.0), t + 10.0)
+    s.feed(DS.format(mbs=9.0), t + 15.0)
+    return t + 15.0
+
+
+def test_teleport_target_is_the_last_teleport_of_a_placing_script():
+    assert dev_serve.teleport_target("teleport=-2381.6,-5517.2,2.4") == (-2381.6, -5517.2, 2.4)
+    assert dev_serve.teleport_target("time=12:00@0;teleport=1,2,3@1") == (1.0, 2.0, 3.0)
+    assert dev_serve.teleport_target("teleport=1,2,3;spot=2") is None
+    assert dev_serve.teleport_target("teleport=1,2,3;vehicle=x") is None, "not a placing script"
+    assert dev_serve.teleport_target("spot=1") is None and dev_serve.teleport_target(None) is None
+
+
+def test_a_teleport_the_game_undid_is_sent_again_before_the_snap(tmp_path):
+    # 2026-11-30 (cpuhot 184709444): teleport sent 5.5 s after the world, reported landed 0.00 m off, every PNG
+    # showed the house the save starts in.
+    s, printed = server(tmp_path)
+    s.place_check = True
+    root = tmp_path / "serve"
+    game = Game(root)
+    req = ask(root, script="teleport=-2381.6,-5517.2,2.4", snap=True)
+    s.feed(window(), 30.0)
+    s.feed(game.answer(), 31.0)
+    t = teleport_and_settle(s, game, 32.0)
+    assert s.job.phase == "place", "after the settle the position is read, not snapped yet"
+    game.answer()
+    assert game.seen[-1] == ["script where"]
+    s.feed(HOUSE, t + 1.0)
+    assert s.job.phase == "trainer" and s.job.result["teleport_undone"][0]["off_m"] == 33.7
+    game.answer()
+    assert game.seen[-1] == ["script teleport=-2381.6,-5517.2,2.4"]
+    assert any("teleport undone" in p and "sending it again" in p for p in printed), printed
+    t = teleport_and_settle(s, game, t + 2.0)
+    assert s.job.phase == "place"
+    game.answer()
+    s.feed(DOCK, t + 1.0)
+    assert s.job.phase == "snap"
+    game.answer()
+    assert game.seen[-1] == ["snap"]
+    s.feed(saved(png(tmp_path / "snaps" / "snap-1.png")), t + 2.0)
+    r = json.loads((root / "results" / f"{req['id']}.json").read_text())
+    assert r["ok"] and r["where_after_settle"] == [-2381.6, -5517.2, 2.4] and len(r["teleport_undone"]) == 1
+    assert r["teleport_undone"][0]["pos"] == [-2350.13, -5529.22, 7.0]
+    assert r["phases_s"]["settle"] == 30.0, "both settles counted"
+
+
+def test_a_teleport_undone_every_time_fails_the_request(tmp_path):
+    s, _ = server(tmp_path)
+    s.place_check = True
+    root = tmp_path / "serve"
+    game = Game(root)
+    req = ask(root, script="teleport=-2381.6,-5517.2,2.4", snap=True)
+    s.feed(window(), 30.0)
+    s.feed(game.answer(), 31.0)
+    t = 32.0
+    for _ in range(dev_serve.PLACE_RETRIES + 1):
+        t = teleport_and_settle(s, game, t)
+        game.answer()
+        s.feed(HOUSE, t + 1.0)
+        game.answer()
+        t += 2.0
+    assert s.job is None
+    r = json.loads((root / "results" / f"{req['id']}.json").read_text())
+    assert not r["ok"] and "teleport undone 3 times" in r["error"] and not r.get("snaps")
+
+
+def test_a_position_never_reported_is_noted_and_the_request_goes_on(tmp_path):
+    s, _ = server(tmp_path)
+    s.place_check = True
+    root = tmp_path / "serve"
+    game = Game(root)
+    ask(root, script="teleport=1,2,3", snap=True)
+    s.feed(window(), 30.0)
+    s.feed(game.answer(), 31.0)
+    s.feed("2026-11-29T13:00:00Z  INFO x: trainer script: teleport=1,2,3 ok at_s=1 (landed)\n", 32.0)
+    s.feed(DS.format(mbs=9.0) + DS.format(mbs=9.0), 40.0)
+    assert s.job.phase == "place"
+    s.feed("", 40.0 + dev_serve.WHERE_WAIT_S + 0.5)
+    assert s.job.phase == "snap" and "not checked" in s.job.result["notes"][0]
+
+
+def test_a_request_without_a_known_spot_is_not_checked(tmp_path):
+    s, _ = server(tmp_path)
+    s.place_check = True
+    root = tmp_path / "serve"
+    game = Game(root)
+    ask(root, script="spot=1", snap=True)
+    s.feed(window(), 30.0)
+    s.feed(game.answer(), 31.0)
+    s.feed("2026-11-29T13:00:00Z  INFO x: trainer script: spot=1 ok at_s=1 (landed)\n", 32.0)
+    s.feed(DS.format(mbs=9.0) + DS.format(mbs=9.0), 40.0)
+    assert s.job.phase == "snap"

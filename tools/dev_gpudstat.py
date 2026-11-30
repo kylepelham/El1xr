@@ -21,7 +21,7 @@ from pathlib import Path
 
 WINDOW_S = 3600.0
 # phases_s keys (dev_serve `_next`) in each game time share.
-SHARES = {"measure": ("measure", "snap", "abab"), "settle": ("settle",), "trainer": ("send", "trainer")}
+SHARES = {"measure": ("measure", "snap", "abab"), "settle": ("settle", "place"), "trainer": ("send", "trainer")}
 # status.json states (gpud `write_status`, the serve loop's `status`) in each wall time share.
 WALL = {
     "serving": ("serving",),
