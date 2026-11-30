@@ -67,6 +67,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+import dev_abab
+import dev_gpudstat
 import dev_serve
 import dev_until
 
@@ -438,6 +440,8 @@ def estimate_s(req: dict) -> float:
     t = LIVE_EST_S + 2.0 * dev_serve.snap_count(req) + float(req.get("measure_s") or 0)
     if (req.get("settle") or "") != "none" and (dev_serve.teleports(req.get("script")) or req.get("steady_s")):
         t += SETTLE_EST_S
+    if req.get("abab"):
+        t += dev_abab.estimate_s(req["abab"])
     s = req.get("session") or {}
     return t + float(s.get("seconds") or 0)
 
@@ -482,6 +486,7 @@ def status_lines(root: Path, train: Path = DEFAULT_TRAIN, last: int = 5) -> list
     ]
     if st.get("train_pending"):
         lines.append(f"train build {st['train_pending']} waiting: taken at the next session boundary")
+    lines += dev_gpudstat.throughput_lines(root, st if alive else {}, [r for _, r in load_queue(root)])
     cur = None
     if sess.get("key"):
         cur = tuple(sess["key"][:2]) + (tuple(tuple(x) for x in sess["key"][2]),)
@@ -506,9 +511,11 @@ def status_lines(root: Path, train: Path = DEFAULT_TRAIN, last: int = 5) -> list
 
 def write_status(root: Path, state: str, facts: dict) -> None:
     import contextlib
+    now = time.time()
+    since = dev_serve.note_state(root, state, facts.get("launch"), None, now)
     with contextlib.suppress(PermissionError):
         dev_serve.write_whole(root / "status.json", json.dumps({
-            "pid": os.getpid(), "state": state, "updated": time.time(), **facts}, indent=1))
+            "pid": os.getpid(), "state": state, "updated": now, "state_since": since, **facts}, indent=1))
 
 
 def bump(root: Path, rid: str, priority: str | None = None) -> bool:
@@ -695,6 +702,8 @@ def worst_s(req: dict) -> float:
         t += dev_serve.trainer_wait_s(req["script"])
     if (req.get("settle") or "none") != "none" or float(req.get("steady_s") or 0) > 0:
         t += dev_serve.SETTLE_WAIT_S
+    if req.get("abab"):
+        t += dev_abab.worst_s(req["abab"], dev_serve.SNAP_WAIT_S, dev_serve.SEND_WAIT_S)
     return t + dev_serve.SNAP_WAIT_S * dev_serve.snap_count(req)
 
 
@@ -801,7 +810,8 @@ def run_daemon(dev, args) -> int:
     snap_dir = dev.DEV_DIR / "gpud_snaps"
     launches, rc, reason = 0, 0, ""
     bin_dir: Path | None = None
-    base_facts = {"daemon": "gpud", "worktree": str(dev.REPO_ROOT), "train": str(train), "nudge": True}
+    base_facts = {"daemon": "gpud", "worktree": str(dev.REPO_ROOT), "train": str(train), "nudge": True,
+                  "features": list(dev_serve.FEATURES)}
 
     def stopped(why: str, code: int, launches: int = 0) -> tuple[int, str]:
         write_status(root, "stopped", {**base_facts, "stopped": why, "launch": launches})
@@ -995,6 +1005,7 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
         facts = {**base_facts, "session": session, "launch": launches, "log": str(log_path),
                  "base_env": base_env}
         server = dev_serve.Server(root, float("inf"), snap_dir, facts, out=out, ready_s=args.ready_s)
+        server.same_spot = not args.no_same_spot
         if key[1] != dev_serve.SERVE_SAVE:
             server.ready = True
         checked = {"at": -1e9}
