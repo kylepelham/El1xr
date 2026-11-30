@@ -420,6 +420,9 @@ mod wc_skip;
 mod wc_floor;
 /// (cpuhot, #469) `VICTORY_LOCK_WAITS=1`: waits on the list threads' hot locks, counted.
 mod lock_waits;
+/// (cpuhot, #469) `VICTORY_PLACED_SHARDS=1`: placed textures found again under shared locks (mandy `3472e6e6`).
+#[cfg(windows)]
+mod placed_shards;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod default_back;
 #[cfg(windows)]
