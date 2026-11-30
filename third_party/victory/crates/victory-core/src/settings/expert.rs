@@ -357,6 +357,7 @@ pub(super) const EXPERT: &[(&str, Apply)] = &[
     ("VICTORY_REFRESH_CHECK", Apply::Restart),
     ("VICTORY_REF_PS", Apply::Retranslate),
     ("VICTORY_REF_VS", Apply::Retranslate),
+    ("VICTORY_RELAY_BACK_PAGES", Apply::Live),
     ("VICTORY_RELAY_COPY_RUNS", Apply::Restart),
     ("VICTORY_RELAY_KEPT_PIECES", Apply::Restart),
     ("VICTORY_REMAP_SAME", Apply::Restart),
