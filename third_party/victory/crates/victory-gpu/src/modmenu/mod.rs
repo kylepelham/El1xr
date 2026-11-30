@@ -347,6 +347,8 @@ pub fn game_tick() {
         rawcall::tick(&mut native);
     }
     finder::tick(&mut native);
+    #[cfg(windows)]
+    crate::freeze_guard::resume::tick(&mut native);
     if jump::on() {
         jump::tick(&mut native);
     }

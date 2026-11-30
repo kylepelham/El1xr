@@ -157,6 +157,8 @@ mod consumer_gate;
 #[cfg(windows)]
 mod hang_watch;
 #[cfg(windows)]
+pub mod freeze_guard;
+#[cfg(windows)]
 mod raw_watch;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod drop_split;

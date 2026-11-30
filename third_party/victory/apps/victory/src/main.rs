@@ -4,6 +4,8 @@
 //! the user's cache directory (outside the repository).
 
 mod census;
+#[cfg(windows)]
+mod guard;
 mod inspect;
 #[cfg(windows)]
 mod live_hooks;
@@ -206,6 +208,20 @@ enum Command {
     },
     /// Show the resolved configuration and check it.
     Config,
+    /// (freezeguard #514) Watch the running game for freezes (`VICTORY_FREEZE_GUARD=1`) and hold
+    /// its kill key (`VICTORY_FREEZE_GUARD_KEY`); the launcher starts it beside the game.
+    Guard {
+        /// End with this process (the launcher).
+        #[arg(long)]
+        launcher: Option<u32>,
+        /// The game's log, for the evidence's last lines.
+        #[arg(long)]
+        log: Option<PathBuf>,
+        /// The guard's folder (default `VICTORY_FREEZE_GUARD_DIR`, else
+        /// `%LOCALAPPDATA%\victory\freezeguard`).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -350,6 +366,10 @@ fn main() -> Result<()> {
             result.map(|_| ())
         }
         Command::Config => show_config(),
+        #[cfg(windows)]
+        Command::Guard { launcher, log, dir } => guard::run(launcher, log, dir),
+        #[cfg(not(windows))]
+        Command::Guard { .. } => anyhow::bail!("the freeze guard is Windows only"),
     }
 }
 
