@@ -20,7 +20,7 @@
 //! trustno1-coder/VIctory-NVIDIA #2655 (0x4e454f, `stream_written`: `BESIDE` set and `PUBLISHED`
 //! cleared instead of `open()` under the global mutex), rebuilt on our claims. Not in any cache key.
 
-use super::{ClaimOne, clean_set, guards_read, published_set};
+use super::{ClaimOne, clean_set, guards_shard, published_set};
 
 static ON: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_DS_MARK");
 
@@ -47,7 +47,7 @@ static COUNTS: [std::sync::atomic::AtomicU64; 3] =
 pub(super) fn mark(at: usize, end: usize) -> Option<u64> {
     use std::sync::atomic::Ordering::Relaxed;
     let (first, last) = (at / super::BLOCK, end.div_ceil(super::BLOCK));
-    let g = guards_read();
+    let g = guards_shard::read_range(first, last);
     COUNTS[0].fetch_add(1, Relaxed);
     if g.aliased.intersects(first, last) {
         COUNTS[2].fetch_add(1, Relaxed);
