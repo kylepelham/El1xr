@@ -652,9 +652,11 @@ fn full_table(
     if shared
         && let Some((buffer, gpu, data)) = SHARED.lock().unwrap_or_else(|e| e.into_inner()).clone()
     {
+        let live = packed_ids();
         let mut tables = FULL_TABLES.lock().unwrap_or_else(|e| e.into_inner());
         if tables.len() >= 16 {
-            tables.remove(0);
+            let drop = oldest_unpacked(tables.iter().map(|t| t.id), &live);
+            tables.remove(drop);
         }
         tables.push(FullTable {
             id: host.id,
@@ -689,10 +691,12 @@ fn full_table(
     }
     // SAFETY: as above.
     unsafe { table.add(dwords as usize - 1).write(if own == 0 { null } else { title_null }) };
+    let live = packed_ids();
     let mut tables = FULL_TABLES.lock().unwrap_or_else(|e| e.into_inner());
     // the newest heaps (the title makes a few); a list binding an older one holds it
     if tables.len() >= 16 {
-        tables.remove(0);
+        let drop = oldest_unpacked(tables.iter().map(|t| t.id), &live);
+        tables.remove(drop);
     }
     if shared {
         *SHARED.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -705,6 +709,26 @@ fn full_table(
         faults: faults.map(|f| f.0),
     });
     Some(table as usize)
+}
+
+/// Heaps with packed state: their table's mapping is written as views are packed, so their
+/// [`FULL_TABLES`] entry (which holds the buffer) must stay. Taken before `FULL_TABLES` is.
+fn packed_ids() -> Vec<u64> {
+    STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|p| p.id)
+        .collect()
+}
+
+/// The index of the table to drop from a full [`FULL_TABLES`] (ids oldest first): the oldest
+/// whose heap has no packed state (`live`), else the oldest. Dropping a packing heap's table
+/// freed the upload buffer its packed views are still put into (audit round 3 #3).
+fn oldest_unpacked(ids: impl Iterator<Item = u64>, live: &[u64]) -> usize {
+    ids.enumerate()
+        .find(|(_, id)| !live.contains(id))
+        .map_or(0, |(i, _)| i)
 }
 
 fn put(table: *mut u32, len: u32, entry: u32, value: u32) {
@@ -1308,6 +1332,18 @@ mod tests {
     use super::*;
 
     const NULL_SLOT: u32 = 737_855;
+
+    /// A full table list drops the oldest table of a heap that does not pack, never a packing
+    /// heap's while its state lives (audit round 3 #3).
+    #[test]
+    fn a_packing_heaps_table_is_not_dropped_while_it_packs() {
+        let ids = [7u64, 8, 9, 10];
+        assert_eq!(oldest_unpacked(ids.into_iter(), &[]), 0);
+        assert_eq!(oldest_unpacked(ids.into_iter(), &[7]), 1);
+        assert_eq!(oldest_unpacked(ids.into_iter(), &[7, 8, 10]), 2);
+        // all packing (cannot happen: 4 states, 16 tables): the oldest
+        assert_eq!(oldest_unpacked(ids.into_iter(), &ids), 0);
+    }
 
     /// A pass out of budget at item `n` readied `made[..n]`; `made[n..]` go back, and nothing of
     /// `made` once it stopped among the shown ones (audit round 3 #4).
