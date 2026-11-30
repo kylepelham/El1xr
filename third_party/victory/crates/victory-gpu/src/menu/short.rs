@@ -304,6 +304,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_SCRUB_KEEP_INT", "Skips NaN scrubbing on integer bitmask and packed R9G9B9E5 image stores."),
     ("VICTORY_SELECT_ARMS", "Guarded shader code skips selects its own guard already decides."),
     ("VICTORY_SEND_OWN", "Card copy uploads use bytes taken when the frame was prepared."),
+    ("VICTORY_SEND_OWN_COPIED", "Takes own send memory only for copies the title copied into lately."),
     ("VICTORY_SEND_THREAD", "Sends submissions to the card from a separate thread."),
     ("VICTORY_SETTLE_ROOM", "Allows more lists and changed runs in flight before settling."),
     ("VICTORY_SHADER_PACK", "Reads translated shaders from one pack file, not a million loose files."),
