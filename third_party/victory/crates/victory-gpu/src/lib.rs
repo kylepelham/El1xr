@@ -312,6 +312,7 @@ pub mod framegen;
 #[cfg(windows)]
 mod dlssg;
 mod dlssg_aside;
+mod fg_mv_dump;
 mod dlssg_status;
 #[cfg(windows)]
 mod streamline;

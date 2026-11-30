@@ -310,6 +310,30 @@ fn the_menu_blur_counts_for_its_frame_and_the_two_after() {
 }
 
 #[test]
+fn a_deformation_resets_for_its_frame_and_the_frames_after() {
+    assert!(!deform_recent(11, 10, 0), "off");
+    assert!(!deform_recent(0, 10, 8), "never deformed");
+    // Deformed in frame 10 (stored 11), 8 frames.
+    assert!(deform_recent(11, 10, 8));
+    assert!(deform_recent(11, 17, 8));
+    assert!(!deform_recent(11, 19, 8));
+}
+
+#[test]
+fn show_generated_sets_only_its_flag() {
+    let vram = sl::DLSSG_FLAG_REQUEST_VRAM_ESTIMATE;
+    assert_eq!(show_generated_flags(0, true), sl::DLSSG_FLAG_SHOW_ONLY_INTERPOLATED);
+    assert_eq!(show_generated_flags(vram | 1, false), vram);
+    assert_eq!(show_generated_flags(vram, true), vram | 1);
+    victory_core::settings::check_live("VICTORY_FG_SHOW_GENERATED", "1", show_generated_on, false, true);
+}
+
+#[test]
+fn deform_reset_is_live() {
+    victory_core::settings::check_live("VICTORY_FG_DEFORM_RESET", "8", deform_reset_frames, 0, 8);
+}
+
+#[test]
 fn blur_reset_is_live() {
     victory_core::settings::check_live("VICTORY_FG_BLUR_RESET", "1", blur_reset_on, false, true);
 }
