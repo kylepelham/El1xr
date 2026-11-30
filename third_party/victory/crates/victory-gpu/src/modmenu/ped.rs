@@ -236,6 +236,20 @@ impl WeaponFind {
         let want = joaat(TEST_WEAPON);
         let read = |call: &mut Native, g: u64| call(g, &ped).map(|r| r[0] as u32);
         let before: Vec<Option<u32>> = self.getters.iter().map(|&g| read(call, g)).collect();
+        if self.idx == 1 {
+            let unarmed = joaat("WEAPON_UNARMED");
+            let reads: Vec<String> = self
+                .getters
+                .iter()
+                .zip(&before)
+                .filter(|(_, b)| **b == Some(unarmed))
+                .map(|(g, _)| format!("{g:#018x}"))
+                .collect();
+            log(format!(
+                "weapon find: getters reading WEAPON_UNARMED ({unarmed:#010x}) before: {}",
+                if reads.is_empty() { "none".into() } else { reads.join(" ") }
+            ));
+        }
         log(format!(
             "weapon find try {}/{} {give:#018x}",
             self.idx,
