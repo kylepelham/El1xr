@@ -249,6 +249,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_OWN_CPUS", "Our threads run on the die the title does not pin its threads to."),
     ("VICTORY_PAGE_ASK", "A write fault asks about its one page, not the whole region around it."),
     ("VICTORY_PARALLEL_REFRESH", "Runs a submission's texture checks in parallel on helper threads."),
+    ("VICTORY_PARTIAL_CLEAN", "Refreshes of pages held in part skip the write-watch asking when nothing changed."),
     ("VICTORY_PARTIAL_WRITE_REREAD", "Partly mapped textures re-read at once when guards see a write."),
     ("VICTORY_PENDING_SHARED", "Read-only looks at pending shader writes share the lock across threads."),
     ("VICTORY_PIPELINE_COMPILE_NO_WAIT", "Draws skip a pipeline being compiled instead of freezing the frame."),
