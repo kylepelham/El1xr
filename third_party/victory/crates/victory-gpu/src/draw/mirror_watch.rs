@@ -63,6 +63,13 @@ impl State {
         ))
     }
 
+    /// (`VICTORY_MIRROR_FIX`) Whether the bound pipeline is a mirror pass whose descriptor
+    /// tables are made afresh for each draw from the title's records.
+    pub(super) fn mirror_fix_fresh(&self) -> bool {
+        self.mirror_watch_kind()
+            .is_some_and(|(kind, _)| crate::mirror_watch::fresh_tables(kind))
+    }
+
     /// After a draw, mesh dispatch, indirect call or dispatch (`how`) that ran (`ran`) or was
     /// dropped: noted if its pipeline is a mirror pass's.
     pub(super) fn mirror_watch(&self, ran: bool, how: &str) {

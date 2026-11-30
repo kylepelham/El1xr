@@ -5203,6 +5203,7 @@ impl State {
             &'static crate::descriptor::Heap,
             &'static crate::descriptor::host::HostHeap,
         )>; 16] = [None; 16];
+        let mirror_fresh = crate::mirror_watch::fix_on() && self.mirror_fix_fresh();
         for (gi, group) in plan.groups.iter().enumerate() {
             let slot = group.slot;
             let table = match self.roots_ref(compute).get(usize::from(slot)) {
@@ -5250,6 +5251,7 @@ impl State {
                     needs_snapshot = true;
                 }
             }
+            needs_snapshot |= mirror_fresh && table.is_some();
             if needs_snapshot {
                 fresh.insert(slot);
                 fresh_count += 1;
