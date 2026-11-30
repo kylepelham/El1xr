@@ -243,10 +243,46 @@ fn remove(
     if gone() {
         return (true, format!("removed by key ({b:x?})"));
     }
+    // The game's own drop of an inventory weapon (no draw: r36 showed the draw refused by the
+    // canal, where the game keeps weapons holstered), a metre beside the player.
+    let at = native(super::place::GET_ENTITY_COORDS, &[p[0], p[1], 0]).map(super::teleport::unpack);
+    let c = at.map(|q| {
+        let [x, y] = super::teleport::pack([q[0] + 1.0, q[1], q[2]]);
+        native(
+            DROPS_INVENTORY_WEAPON,
+            &[p[0], p[1], u64::from(victim), x, y, 0],
+        )
+    });
+    if gone() {
+        return (true, format!("dropped from the inventory ({c:x?})"));
+    }
     (
         false,
-        format!("remove by key cells {a:x?}, by key {b:x?}: still carried"),
+        format!("remove by key cells {a:x?}, by key {b:x?}, inventory drop {c:x?}: still carried"),
     )
+}
+
+pub const DROPS_INVENTORY_WEAPON: u64 = 0xff80_3f19_df75_e777;
+
+/// The inventory slot weapon `victim` sits in, from the game's find (`None`: not found).
+///
+/// # Safety
+/// The checked image, on the title thread.
+unsafe fn slot_of(base: usize, inv: usize, victim: u32) -> Option<u32> {
+    let (mut slot, mut mode) = (-1i32, -1i32);
+    let item = unsafe {
+        call(
+            base + FIND_ITEM_BY_DEF,
+            &[
+                inv as u64,
+                (&raw const victim) as u64,
+                (&raw mut slot) as u64,
+                (&raw mut mode) as u64,
+            ],
+        )
+    }
+    .unwrap_or(0);
+    (item != 0 && slot >= 0).then_some(slot as u32)
 }
 
 /// A weapons step longer than this is logged (it holds the title thread).
@@ -577,11 +613,19 @@ unsafe fn can_take(base: usize, inv: usize, hash: u32) -> Result<bool, String> {
 /// # Safety
 /// The checked image, on the title thread.
 unsafe fn add(base: usize, inv: usize, hash: u32) -> Result<u32, String> {
+    unsafe { add_in(base, inv, hash, NO_SLOT) }
+}
+
+/// [`add`] into slot `slot` ([`NO_SLOT`]: the game picks one).
+///
+/// # Safety
+/// The checked image, on the title thread.
+unsafe fn add_in(base: usize, inv: usize, hash: u32, slot: u32) -> Result<u32, String> {
     let mut req = [0u8; REQ_LEN];
     req[REQ_HASH..REQ_HASH + 4].copy_from_slice(&hash.to_le_bytes());
     req[REQ_SOURCE..REQ_SOURCE + 4].copy_from_slice(&SOURCE_PICKUP.to_le_bytes());
     req[REQ_AMMO..REQ_AMMO + 4].copy_from_slice(&AMMO.to_le_bytes());
-    req[REQ_SLOT..REQ_SLOT + 4].copy_from_slice(&NO_SLOT.to_le_bytes());
+    req[REQ_SLOT..REQ_SLOT + 4].copy_from_slice(&slot.to_le_bytes());
     let mut cb = [0u8; CALLBACK_LEN];
     let mut txn = 0u32;
     unsafe {
@@ -838,7 +882,32 @@ unsafe fn step(
                     ),
                 ));
             }
-            // The remove did not take: draw the victim and drop it, then give.
+            // The remove did not take: give into the victim's slot (a pickup's replace), if the game
+            // says which.
+            if let Some(slot) = unsafe { slot_of(base, inv, victim) } {
+                let t = unsafe { add_in(base, inv, hash, slot) };
+                if matches!(t, Ok(t) if t != 0) {
+                    lock(&GIVEN).push(hash);
+                    if equip {
+                        next.push((
+                            Job::Equip {
+                                hash,
+                                until: Instant::now() + EQUIP_TRIES,
+                            },
+                            false,
+                        ));
+                    }
+                    return Some((
+                        true,
+                        format!(
+                            "swap {}: given into the slot {slot:#x} of {} ({how}); transaction {t:x?}{allowed}",
+                            name(items, hash),
+                            name(items, victim)
+                        ),
+                    ));
+                }
+            }
+            // Else draw the victim and drop it, then give.
             let r = unsafe { draw(base, id, item) };
             next.push((
                 Job::Drop {

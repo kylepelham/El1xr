@@ -36,6 +36,13 @@ pub const LOAD_COLLISION: u64 = 0x12b7_f8d1_6461_1ce5;
 pub const ON_GROUND: u64 = 0xfe1f_80ad_8d9c_ccda;
 pub const ACTIVATE_PHYSICS: u64 = 0x0f1d_f8cf_8efc_ee52;
 pub const IN_WATER: u64 = 0x53bb_98dc_221a_3eda;
+pub const PROBE_WATER: u64 = 0xe1ce_bd1d_d4cb_ae05;
+/// Ground this low is the canal's or the sea's floor (r36: the water natives said "no water" over
+/// the canal shallows at z -0.7 to -1.8, and the ambulances and the sanchez were placed there).
+pub const SEA_FLOOR: f32 = 0.3;
+/// A vehicle's ground may lie this far below the player's feet at most (the deck's edge to the
+/// shallows under it was 2-3 m).
+pub const BELOW_FEET: f32 = 1.2;
 
 /// Distances tried around the player: clear of the player, not so far it is out of sight.
 pub const STEPS: [f32; 7] = [5.0, 7.0, 9.0, 12.0, 15.0, 19.0, 24.0];
@@ -98,6 +105,13 @@ fn water(call: &mut Call, x: f32, y: f32, from: f32) -> Option<f32> {
     (r[0] & 0xff != 0 && w.is_finite()).then_some(w)
 }
 
+/// The game's vertical probe against every water body (the canals too).
+fn probe_water(call: &mut Call, x: f32, y: f32, from: f32) -> bool {
+    let mut h = [0f32; 4];
+    let [a, b] = pack([x, y, from]);
+    call(PROBE_WATER, &[a, b, 0x7, h.as_mut_ptr() as u64]).is_some_and(|r| r[0] & 0xff != 0)
+}
+
 /// What a footprint must keep clear of: points (the player, earlier vehicles) and their radius.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Keep {
@@ -147,10 +161,13 @@ pub fn fits(
     }
     let from = feet + PROBE_UP;
     let g = ground(call, c[0], c[1], from).ok_or("no ground")?;
-    if g < feet - LAND_BELOW || g > feet + LAND_ABOVE {
+    if g < feet - LAND_BELOW.min(BELOW_FEET) || g > feet + LAND_ABOVE {
         return Err("ground not at the feet");
     }
-    if water(call, c[0], c[1], from).is_some() {
+    if g < SEA_FLOOR {
+        return Err("below sea level");
+    }
+    if water(call, c[0], c[1], from).is_some() || probe_water(call, c[0], c[1], from) {
         return Err("water");
     }
     let over = g + half[2] + HEADROOM;
@@ -551,6 +568,24 @@ mod tests {
         assert!(
             s[0] - AMBULANCE[1] >= 9.0 || s[0] + AMBULANCE[1] <= 3.0 || s[1].abs() > 0.0,
             "{s:?}"
+        );
+    }
+
+    #[test]
+    fn the_canal_shallows_are_refused_when_the_water_natives_miss_them() {
+        // r36: ground at -0.7 under the pier, both water natives said "no water".
+        let mut call = |addr: u64, a: &[u64]| match addr {
+            GROUND_Z => {
+                unsafe { (a[2] as *mut f32).write(-0.7) };
+                Some([1, 0, 0, 0])
+            }
+            _ => Some([0, 0, 0, 0]),
+        };
+        let keep = Keep::default();
+        assert!(fits(&mut call, [0.0, 0.0], 0.5, [0.0, 1.0], CAR, &keep).is_err());
+        assert_eq!(
+            fits(&mut call, [0.0, 0.0], -0.5, [0.0, 1.0], CAR, &keep),
+            Err("below sea level")
         );
     }
 
