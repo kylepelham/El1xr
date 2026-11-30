@@ -1103,11 +1103,19 @@ pub(crate) enum Written {
     GpuTimestamp,
     /// The CPU's performance counter.
     SystemTimestamp,
+    /// The bytes title memory holds at this address by then (a copy out of
+    /// a compacted-size slot: `crate::bvh_issue66`, `VICTORY_SLOT_COPY_LATE`).
+    CopyOf(usize),
 }
 
 impl Written {
     /// Stores the low `bytes` (4 or 8) of the value at `at`.
     pub(crate) fn write(self, at: *mut u8, bytes: usize) {
+        if let Written::CopyOf(from) = self {
+            #[cfg(windows)]
+            crate::host::copy_mapped(at, from as *const u8, bytes, true);
+            return;
+        }
         let value = match self {
             Written::Value(v) => v,
             Written::GpuTimestamp => {
@@ -1116,6 +1124,7 @@ impl Written {
                 (elapsed.as_nanos() / (1_000_000_000 / u128::from(TIMESTAMP_FREQUENCY))) as u64
             }
             Written::SystemTimestamp => system_timestamp(),
+            Written::CopyOf(_) => return,
         };
         // SAFETY: the title names writable GPU memory (unified with ours).
         unsafe {
@@ -1163,6 +1172,7 @@ extern "system" fn present(
     _parameters: *const u8,
 ) -> HRESULT {
     crate::hitch::title_presents();
+    crate::stall_test::at_present();
     // (Neptune) What the title names, read now: the first plane's first resource, and a
     // second plane's if it is another one.
     #[cfg(windows)]

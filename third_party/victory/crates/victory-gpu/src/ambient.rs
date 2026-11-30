@@ -252,7 +252,22 @@ pub(crate) fn on(role: Role) -> bool {
                 victory_core::settings::ray_tracing::on(),
                 crate::rt_hit_only::reflections_walk(),
                 crate::rt_hit_only::probes_walk(),
-            ))
+            )
+            && !crate::rt_frost::keeps(role))
+}
+
+/// (`VICTORY_RT_AIR`, `VICTORY_RT_FLOOR`, `crate::rt_frost`) Whether the
+/// diffuse stand-in of `role` runs only as far as those keep it: the
+/// probes' rays walk the structures.
+fn probes_traced(role: Role) -> bool {
+    matches!(role, Role::Resolve | Role::Radiance | Role::Air | Role::Alpha)
+        && crate::pipeline::builder_runs()
+        && rays_find(
+            role,
+            victory_core::settings::ray_tracing::on(),
+            crate::rt_hit_only::reflections_walk(),
+            crate::rt_hit_only::probes_walk(),
+        )
 }
 
 /// Whether the screen probes' rays find nothing ([`rays_find`] for the diffuse light), the
@@ -1416,7 +1431,12 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     let floor_set = crate::ambient_day::floor();
     let day = crate::ambient_day::day();
     let floor_on = floor_set != crate::ambient_day::Floor::Off || day.on();
+    // With the probes' rays: the air's bound and the estimate it needs, and
+    // with `VICTORY_RT_FLOOR` the resolve's floor; nothing else is written.
+    let rays = probes_traced(role);
     let (level, constant) = match (role, set(), specular()) {
+        (Role::Resolve, Set::Estimate(level), _) if rays && crate::rt_frost::floor() => (level, 0.0),
+        _ if rays => (0.0, 0.0),
         (Role::Miss, _, Some(s)) => (s.share, s.sky),
         (Role::Miss, _, None) => return false,
         (Role::Radiance, Set::Off, r) if r.is_some() || floor_on => (0.0, 0.0),
@@ -1487,7 +1507,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[6] = views.depth_size[0];
     words[7] = views.depth_size[1];
     words[8] = follow.to_bits();
-    words[9] = held.map_or_else(|| day.bound.unwrap_or_else(most), |h| h.1).to_bits();
+    // (With the probes' rays: a floor only, never a bound on their light.)
+    words[9] = if rays { 1.0e6f32 } else { held.map_or_else(|| day.bound.unwrap_or_else(most), |h| h.1) }.to_bits();
     words[10] = if role == Role::Alpha { alpha() } else { air() }.to_bits();
     words[11] = jump.to_bits();
     let (floor_level, floor_mode) = match floor_set {
@@ -1563,7 +1584,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     crate::ambient_sky::Once::Sub => raise_once_sub(pass),
                     crate::ambient_sky::Once::Off => None,
                 };
-                run(raise.unwrap_or(&pass.raise), views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                if !rays || crate::rt_frost::floor() {
+                    run(raise.unwrap_or(&pass.raise), views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                }
             }
             Role::Miss => {
                 // The points afresh, from this frame's depth: the diffuse

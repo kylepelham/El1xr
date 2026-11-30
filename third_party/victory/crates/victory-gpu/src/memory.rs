@@ -147,6 +147,9 @@ struct Memory {
     per_list_flag: Vec<bool>,
     /// Last frame on which all non-`per_list` copies were refreshed.
     per_frame_refreshed: u64,
+    /// Parallel to `copies`: the frame each was last refreshed for a list's
+    /// first draw (`crate::bvh_refresh_once`).
+    refreshed_frame: Vec<u64>,
     /// Last frame on which the `VICTORY_HEAP_BUFFER_ADDRESS=1` summary logged.
     hba_last_log: u64,
     /// Per host view heap (by address): the first slot of its run, and how
@@ -211,6 +214,7 @@ impl Memory {
             per_list: Vec::new(),
             per_list_flag: Vec::new(),
             per_frame_refreshed: u64::MAX,
+            refreshed_frame: Vec::new(),
             hba_last_log: 0,
             heaps: HashMap::new(),
             frame: u64::MAX,
@@ -283,6 +287,7 @@ impl Memory {
         self.copies.push(shadow.clone());
         let n = self.copies.len() - 1;
         self.added_frame.push(frame);
+        self.refreshed_frame.push(u64::MAX);
         self.per_list_flag.push(per_list);
         if per_list {
             self.per_list.push(n);
@@ -585,6 +590,28 @@ pub(crate) fn premap(addresses: &[u64]) {
     }
 }
 
+/// (`VICTORY_BVH_GEOMETRY`, `crate::bvh_issue66`) The pages of `ranges`
+/// (address, bytes) get their copies now, brought up to date by the next
+/// draw that reads title memory by address.
+pub(crate) fn premap_ranges(ranges: &[(u64, u64)]) {
+    let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        *guard = Memory::new();
+    }
+    let Some(m) = guard.as_mut() else {
+        return;
+    };
+    let before = m.copies.len();
+    for &(at, len) in ranges.iter().filter(|r| r.0 != 0 && r.1 != 0) {
+        for page in at / PAGE..=at.saturating_add(len - 1) / PAGE {
+            m.map(page * PAGE);
+        }
+    }
+    if m.copies.len() > before {
+        m.premapped = m.premapped.min(before);
+    }
+}
+
 /// (`VICTORY_BVH_DECLARE_OUTPUTS`, `crate::bvh_declare`) The builder hook
 /// names every range of a build (`named`) and which of them it writes
 /// (`outputs`: destination, scratch); copies already numbered around an
@@ -690,6 +717,9 @@ pub(crate) fn ready(
         if crate::bvh_declare::on() && frame.is_multiple_of(SAY_EVERY) {
             say(m);
         }
+        if crate::bvh_refresh_once::on() && frame.is_multiple_of(SAY_EVERY) {
+            crate::bvh_refresh_once::say(SAY_EVERY);
+        }
         m.maybe_say_hba(frame);
     }
     let numbered = m.copies.len().min(std::mem::replace(&mut m.premapped, usize::MAX));
@@ -733,14 +763,28 @@ pub(crate) fn ready(
         let prev_seen = list.memory_ready.seen.load(Ordering::Relaxed) as usize;
         m.refresh_for_list(list, frame, first_read, prev_seen.min(numbered));
     } else {
+        let once = crate::bvh_refresh_once::on();
+        if once && first_read {
+            crate::bvh_refresh_once::list(writes);
+        }
+        let mut counted = [0u64; 2];
         for (n, shadow) in m.copies.iter().enumerate() {
             let (start, len) = shadow.span();
-            if first_read || n >= numbered {
+            if (first_read || n >= numbered)
+                && crate::bvh_refresh_once::refresh(once, n >= numbered, m.refreshed_frame[n], frame)
+            {
+                m.refreshed_frame[n] = frame;
+                counted[0] += 1;
                 shadow.refresh(list, start, len);
+            } else if first_read {
+                counted[1] += 1;
             }
             if writes && !outputs && (first_write || n >= numbered) {
                 shadow.gpu_writes(list, start, len);
             }
+        }
+        if once {
+            crate::bvh_refresh_once::copies(counted[0], counted[1]);
         }
     }
     for n in declare {

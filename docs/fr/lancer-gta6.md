@@ -427,9 +427,9 @@ El1xr lui-même (voir la section Setup d'[AGENTS.md](../../AGENTS.md)) :
 
 ```powershell
 py -3.12 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt -r requirements-dev.txt
-.\.venv\Scripts\python.exe -m pytest
-.\.venv\Scripts\python.exe -m ruff check --select W605,F,E9 PrototypeScarlett tests tools
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+python tools/dev.py gate
+.\.venv\Scripts\python.exe -m ruff check --select W605,F,E9 tests tools
 ```
 
 ## Où signaler un problème
