@@ -197,6 +197,7 @@ mod overlay_split;
 mod pace_waits;
 mod pacing;
 mod present_probe;
+mod present_waitable;
 #[cfg(windows)]
 mod pixels;
 #[cfg(windows)]
