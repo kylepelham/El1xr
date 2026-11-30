@@ -85,6 +85,9 @@ STREAM_IDLE_MBS = 15.0
 STREAM_DROP = 0.5
 STREAM_QUIET_WINDOWS = 2
 STREAM_MIN_S = 5.0
+# The title adapts its exposure over a few seconds: a snap sooner than this after a teleport from a dark room
+# into daylight is washed out white (sunglare #490: 60% of pixels over 0.9 at 1 s, normal from 7 s).
+ADAPT_S = 6.0
 DSTORAGE_RE = re.compile(r"dstorage: last [0-9.]+ s.*?mb_per_s=([0-9.]+)")
 NUDGE_EVERY_S = 10.0
 NUDGE_FROM_S = 20.0
@@ -93,8 +96,13 @@ EXIT_WAIT_S = 30.0
 SNAP_EVERY_NEVER = 86400
 BASE_SCRIPT = "where@1"
 SERVE_SAVE = "house_spawn"
-READY_S = 10.0
-READY_RETRY_S = 10.0
+# The free-roam check's first snap this long after the world is up, then every READY_RETRY_S until clear (was 10 s
+# and 10 s: every launch spent ~11 s "settling" even when the world was steady at once).
+READY_S = 2.0
+READY_RETRY_S = 3.0
+# A measuring request taken this soon after the world came up, with no settle of its own, waits for streaming to go
+# quiet first (the 10 s ready wait used to cover the boot's own streaming).
+EARLY_S = 20.0
 READY_WAIT_S = 300.0
 BAR_SHARE = 0.04
 BAR_BLACK = 8
@@ -288,6 +296,13 @@ def make_request(job: str, script: str | None, sets: dict[str, str], steady_s: f
             raise AskError(str(exc)) from exc
         if any(c.event == "trainer" for c in conds):
             raise AskError("--until trainer is not for a session (its steps are live steps): use world or steady")
+    if session and session.get("snaps_at"):
+        times = session["snaps_at"]
+        if (not isinstance(times, list) or len(times) > 60
+                or not all(isinstance(t, (int, float)) and t >= 0 for t in times)):
+            raise AskError(f"--snaps-at {times!r}: 1 to 60 times, each 0 or more seconds")
+        if float(session.get("seconds") or 0) < max(times):
+            raise AskError(f"--snaps-at {max(times):g} s is past --seconds {session.get('seconds')}")
     if not (script or sets or unset or snap or snaps or measure_s > 0 or steady_s > 0 or grep or session or abab):
         raise AskError("the request asks nothing: give --teleport/--spot/--script, --set/--unset, --steady, --snap, "
                        "--measure, --grep or a session (--build/--save/--restart/--until/--seconds)")
@@ -316,6 +331,8 @@ def unsafe_values(req: dict) -> list[str]:
     fields = [("id", req.get("id")), ("script", req.get("script"))]
     fields += [(f"set {k}", f"{k}={v}") for k, v in (req.get("set") or {}).items()]
     fields += [(f"unset {k}", k) for k in (req.get("unset") or [])]
+    abab = req.get("abab") or {}
+    fields += [(f"abab {abab.get('name')}={v}", f"{abab.get('name')}={v}") for v in abab.get("values") or []]
     return [name for name, value in fields if value is not None and UNSAFE_RE.search(str(value))]
 
 
@@ -349,9 +366,39 @@ def queue_request(root: Path, req: dict) -> Path:
         raise UnsafeRequest(f"a line break or control character in {', '.join(bad)}: refused (it would inject "
                             "commands into the game)")
     d = dirs(root)
-    path = d["queue"] / f"{req['id']}.json"
+    path = claim_id(d, req)
     write_whole(path, json.dumps(req, indent=1))
+    (d["queue"] / f"{req['id']}.claim").unlink(missing_ok=True)
     return path
+
+
+def id_used(d: dict[str, Path], rid: str) -> bool:
+    """Whether a request id is queued, being served, deferred or answered."""
+    return any(p.exists() for p in (d["queue"] / f"{rid}.json", d["queue"] / f"{rid}.taken",
+                                    d["results"] / f"{rid}.json", d["results"] / rid))
+
+
+def claim_id(d: dict[str, Path], req: dict) -> Path:
+    """Makes `req["id"]` unique, `-2`, `-3`, ... after it when taken, and returns its queue path. Two asks of one job
+    in the same millisecond (OFF and ON) used to get one id, the second overwriting the first and both reading one
+    answer. A `<id>.claim` made with O_EXCL settles a race between two processes; queue_request drops it once the
+    request is written (the .json, then .taken and the result, keep the id taken from then on)."""
+    base = req["id"]
+    for n in range(1, 1000):
+        rid = base if n == 1 else f"{base}-{n}"
+        if id_used(d, rid):
+            continue
+        try:
+            fd = os.open(str(d["queue"] / f"{rid}.claim"), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            continue
+        os.close(fd)
+        if id_used(d, rid):
+            (d["queue"] / f"{rid}.claim").unlink(missing_ok=True)
+            continue
+        req["id"] = rid
+        return d["queue"] / f"{rid}.json"
+    raise AskError(f"no free request id after {base}-999")
 
 
 def server_alive(root: Path, now: float | None = None) -> dict | None:
@@ -499,6 +546,7 @@ class Job:
     grep_re: re.Pattern | None = None
     windows: list[tuple] = field(default_factory=list)
     measure_from: float = 0.0
+    steps_at: float | None = None
     marks: dict[str, float] = field(default_factory=dict)
     flip: dev_abab.Flip | None = None
     same_spot: bool = False
@@ -544,6 +592,10 @@ class Server:
         self.should_end = None
         self.defer = None
         self.requeue = None
+        # The never wanted hold (`dev_hold.Hold`, gpud sets it): changed only between requests.
+        self.hold = None
+        self.holding = False
+        self.early_s = EARLY_S
         # Where the last request left the player (`placement` of its script) while nothing since moved them; a
         # request placing them there again skips its script and settle when `same_spot` (gpud --no-same-spot).
         self.spot: str | None = None
@@ -605,6 +657,7 @@ class Server:
                 self.status("settling")
                 return None
         if self.job is None:
+            self.holding = False
             self._take(elapsed)
         if self.job is not None:
             self._step(elapsed)
@@ -625,12 +678,15 @@ class Server:
             self._send(["exit"])
             self.exiting_at = elapsed
             self.ended = {"how": "until", "why": f"idle {self.idle_s:.0f} s", "at_s": round(elapsed, 1)}
-        self.status("idle")
+        # One state while the never wanted hold settles (it flipped with idle every poll: 2 history lines a second).
+        self.status("holding never wanted" if self.holding else "idle")
         return None
 
     def _line(self, line: str, elapsed: float) -> None:
         if self.fatal is None:
             self.fatal = dev_early.fatal_line(line)
+        if self.hold is not None:
+            self.hold.line(line)
         if self.world_at is None:
             m = dev_early.PACING_RE.search(line)
             if m and float(m.group(6)) >= dev_until.dev_stats.WORLD_DRAWS_MIN:
@@ -694,6 +750,14 @@ class Server:
     def _take(self, elapsed: float) -> None:
         paths = queued(self.root)
         for path in (self.pick(paths) if self.pick is not None else paths):
+            if self.hold is not None:
+                peek = read_json(path)
+                if peek is None:
+                    continue
+                if not self.hold.ready(peek, elapsed, self._send):
+                    self.holding = True
+                    return
+                self.facts.update(self.hold.facts())
             taken = path.with_suffix(".taken")
             try:
                 os.replace(path, taken)
@@ -707,6 +771,8 @@ class Server:
             self.job = Job(req, self.seq, elapsed, phase_at=elapsed)
             self.job.result = {"id": req["id"], "job": req.get("job"), "waited_s": round(self.clock() - float(
                 req.get("queued_at", self.clock())), 1)}
+            if req.get("folded"):
+                self.job.result["folded"] = req["folded"]
             self.out(f"DEV serve: request {req['id']} taken ({len(queued(self.root))} more queued)")
             bad = unsafe_values(req)
             if bad:
@@ -780,9 +846,13 @@ class Server:
                     job.result["trainer"] = job.trainer.lines
                     if job.trainer.failed:
                         job.result["trainer_failed"] = job.trainer.failed
+                job.steps_at = elapsed
                 mode = req.get("settle") or ("steady" if float(req.get("steady_s", 0)) > 0 else "none")
                 if job.same_spot:
                     mode = "same_spot"
+                elif mode == "none" and measures(req) and elapsed - (self.world_at or elapsed) < self.early_s:
+                    mode = "streaming"
+                    job.result["settle_why"] = f"taken {elapsed - self.world_at:.0f} s after the world came up"
                 job.result["settle"] = mode
                 if mode == "steady":
                     job.steady = dev_until.Until([dev_until.Cond("steady", float(req["steady_s"]))])
@@ -930,6 +1000,7 @@ class Server:
 
     def _snap_or_measure(self, job: Job, elapsed: float) -> None:
         if snap_count(job.req) > 0:
+            note_adapting(job, elapsed)
             self.seq += 1
             job.seq = self.seq
             job.snaps_asked = 1
@@ -952,6 +1023,9 @@ class Server:
     def _finish(self, error: str | None) -> None:
         job = self.job
         self._next(job, "done", self.elapsed)
+        if self.hold is not None:
+            job.result.update(self.hold.facts())
+            self.hold.served(job.req)
         job.result.update(ok=error is None, error=error, served_s=round(self.elapsed - job.started, 1),
                           at_s=round(self.elapsed, 1), log=self.facts.get("log"))
         if job.req.get("script"):
@@ -988,9 +1062,27 @@ class Server:
         self.status("ended")
 
 
+def measures(req: dict) -> bool:
+    """Whether a request takes numbers of its own (a measured window or --abab segments)."""
+    return float(req.get("measure_s") or 0) > 0 or bool(req.get("abab"))
+
+
 def snap_count(req: dict) -> int:
     """How many snaps a request asks for (`snaps`, or 1 for `snap: true`)."""
     return int(req.get("snaps") or (1 if req.get("snap") else 0))
+
+
+def note_adapting(job: Job, elapsed: float) -> None:
+    """Records how long after the trainer steps the first snap was asked for, and notes a snap of a teleport
+    taken before the exposure can have adapted (ADAPT_S)."""
+    if job.steps_at is None or job.same_spot or not teleports(job.req.get("script")):
+        return
+    age = elapsed - job.steps_at
+    job.result["snap_after_steps_s"] = round(age, 1)
+    if age < ADAPT_S:
+        job.result.setdefault("notes", []).append(
+            f"snap {age:.1f} s after a teleport: the exposure is still adapting (a dark room to daylight is washed out"
+            f" white for a few seconds); judge the look from a snap {ADAPT_S:.0f} s or more after it")
 
 
 def write_result(root: Path, result: dict) -> None:
@@ -1019,6 +1111,8 @@ def result_fields(r: dict) -> str:
         parts.append(f"snaps={len(r['snaps'])}")
     if r.get("picture"):
         parts.append(f"picture={r['picture']}")
+    if r.get("snap_after_steps_s") is not None:
+        parts.append(f"snap_after_steps_s={r['snap_after_steps_s']}")
     if r.get("grep"):
         parts.append(f"grep_lines={r['grep']['lines']}")
     if r.get("abab"):

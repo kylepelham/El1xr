@@ -67,6 +67,10 @@ pub mod device;
 #[cfg(windows)]
 mod alloc_backoff;
 #[cfg(windows)]
+mod refusal_relief;
+#[cfg(windows)]
+mod upload_survive;
+#[cfg(windows)]
 mod stack_commit;
 #[cfg(windows)]
 mod buffer_ahead;
@@ -247,6 +251,8 @@ mod rt_bind;
 mod rt_diag;
 #[cfg(windows)]
 mod rt_hit_only;
+#[cfg(windows)]
+mod rt_frost;
 pub mod object;
 pub mod pipeline;
 #[cfg(windows)]
@@ -425,6 +431,16 @@ mod default_back;
 #[cfg(windows)]
 mod machine_load;
 mod stall_test;
+#[cfg(windows)]
+mod ws_trim;
+#[cfg(windows)]
+mod cache_files;
+#[cfg(windows)]
+mod driver_quiet;
+#[cfg(windows)]
+mod residency_priority;
+#[cfg(windows)]
+mod held_wake;
 
 #[cfg(windows)]
 pub fn place_process() {
@@ -450,6 +466,8 @@ pub fn off_the_frames_cores() -> usize {
 pub use defrag::log_defrag_counters;
 #[cfg(windows)]
 pub use host::on_failure;
+#[cfg(windows)]
+pub use screenshot::request_photo;
 #[cfg(windows)]
 pub use inplace::{before_virtual_free, free_hook_on, free_with_eviction, note_err87, title_memory_freeing, title_memory_section, title_memory_view};
 #[cfg(windows)]

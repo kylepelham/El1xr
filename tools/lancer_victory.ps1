@@ -246,6 +246,12 @@ if ($SkipBuild) {
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed (exit code $LASTEXITCODE)." }
 }
 
+# Every variable from here on goes into this PowerShell's own environment for victory.exe: a second run in the same
+# console would inherit them (-Dred would leave DRED on). They are put back as they were when the script ends.
+$envBefore = @{}
+Get-ChildItem Env: | ForEach-Object { $envBefore[$_.Name] = $_.Value }
+try {
+
 # No victory.toml is needed: VIctory reads the game folder from VICTORY_GAME_DIR.
 $env:VICTORY_GAME_DIR = $GameDir
 # Neptune's Discord Rich Presence stays off (our copy also needs VICTORY_DISCORD=1 to turn it on).
@@ -463,6 +469,7 @@ if (-not $NoTunedSettings) {
         VICTORY_TRAINER_VMCALL           = '1'         # modmenu r28/r29: F8 Spawn ped / Spawn vehicle run on a script thread (proven 27a/27c)
         VICTORY_HELPERS_ANY_CORE         = '1'         # submitpipe: refresh helpers on any core (ABAB flush wait -1.3/-1.8 ms, fps 17.5 -> 22.4)
         VICTORY_MEMO_TEXTURE_GEN         = '1'         # tablereuse r2: a texture let-go stales only its memo entries (ABAB -6..-23% us/bind)
+        VICTORY_PHOTO_SAVE               = '1'         # photomode #502: Photo Studio (hold A) saves to Pictures\GTA VI (pair OFF 162120066 'screenshot not taken' / ON 162120077 two 3840x2160 PNGs, no HUD)
         VICTORY_MEMO_WIDE                = '1'         # tablereuse r3: 64k-slot per-thread view memo (wraps -90%, misses -2..-5 pts)
         VICTORY_SIM_FREE_STEP            = '1'
         VICTORY_SHADER_KEY_NORMAL        = '1'
@@ -476,6 +483,18 @@ if (-not $NoTunedSettings) {
         VICTORY_SWEEP_ASYNC              = '1'
         VICTORY_MENU                     = '1'         # in-game settings menu: F9 (or View+Menu held 1 s); inert while closed
         VICTORY_MENU_PLAYER              = '1'         # F9 opens the player menu (Display/Performance/Game); the full menu is under Advanced
+        VICTORY_TRAINER_DIRECT           = '1'         # modmenu r27-r33: spawns, weapons give/equip/swap, god, wanted clear through the game's own calls (proven r32/r33 PNGs)
+        VICTORY_TRAINER_EXTRAS           = '1'         # modmenu r28: repair, never wanted, fast run, next weather rows
+        VICTORY_TRAINER_NEVER_FLAG       = '1'         # modmenu r32: never wanted holds (r33: stars stayed gone 37 s)
+        VICTORY_TRAINER_PLACE            = '1'         # modmenu r34/r35: spawned vehicles on dry land or the nearest road, wheels down
+        VICTORY_MENU_V2                  = '1'         # modux r4-r7: F8 menu v2 (categories, search, favourites, weapons with the 9-slot limit)
+        VICTORY_RT_REFLECT_BOUND         = '1'         # rtfrost: with RT on, keeps the reflection bounds (ABAB 195050759: white frost on floors gone)
+        VICTORY_PRIORITY_LIVE            = '1'         # base.env KEEP: thread priorities follow the switches while running
+        VICTORY_SHADOW_FAST              = '1'         # base.env KEEP (ABAB in STATE 2026-11-30)
+        VICTORY_KEEP_PER_LIST            = '1'         # base.env KEEP (ABAB in STATE 2026-11-30)
+        VICTORY_REAL_OCCLUSION_STRICT    = '1'         # auditfix r6: overlapping occlusion queries no longer cut short (320-394 per segment -> 0), visible objects no longer culled; fps same
+        VICTORY_REFUSAL_RELIEF           = '1'         # lowmem r26: on an out-of-memory refusal, pools free their empty blocks (no-op until memory runs out)
+        VICTORY_UPLOAD_REFUSAL_SURVIVE   = '1'         # lowmem r28: a refused upload steps down and retries within 150 ms a frame (2 s cool-down) instead of ending the run; no-op in play (ABAB 190138500)
     }
     foreach ($name in $tuned.Keys) {
         Set-Item -Path "Env:$name" -Value $tuned[$name]
@@ -712,4 +731,14 @@ try {
     $ErrorActionPreference = $prevErrorAction
     if ($guard -and -not $guard.HasExited) { Stop-Process -Id $guard.Id -ErrorAction SilentlyContinue }
 }
-exit $code
+$launcherExit = $code
+} finally {
+    Get-ChildItem Env: | Where-Object { -not $envBefore.ContainsKey($_.Name) } |
+        ForEach-Object { Remove-Item -LiteralPath "Env:$($_.Name)" -ErrorAction SilentlyContinue }
+    foreach ($name in @($envBefore.Keys)) {
+        if ([Environment]::GetEnvironmentVariable($name) -cne $envBefore[$name]) {
+            Set-Item -LiteralPath "Env:$name" -Value $envBefore[$name]
+        }
+    }
+}
+exit $launcherExit

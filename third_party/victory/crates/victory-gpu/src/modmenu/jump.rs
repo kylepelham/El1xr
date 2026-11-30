@@ -15,8 +15,8 @@
 //!   ground the probe finds from [`PROBE_Z`] down; if none within [`GROUND_TICKS`], back where
 //!   they started.
 //!
-//! Into last vehicle seats the player in the driver's seat of the title's last vehicle; if they do
-//! not end up in it, they are set down beside it.
+//! Into last vehicle seats the player in the driver's seat of the title's last vehicle (else the
+//! last one the trainer spawned); if they do not end up in it, they are set down beside it.
 //!
 //! Each start and landing is logged (`mod menu: jump ...`); [`said`] is the short line the
 //! Teleport tab shows.
@@ -142,6 +142,8 @@ pub struct Jump {
     /// The vehicle the player was asked into, and where it stood.
     seat: Option<([u64; 2], [f32; 3])>,
     pub done: bool,
+    /// The teleport native, when set for this jump alone (tests); else [`teleport::native`].
+    tp: Option<(u64, usize)>,
 }
 
 impl Jump {
@@ -156,6 +158,7 @@ impl Jump {
             set_down: None,
             seat: None,
             done: false,
+            tp: None,
         }
     }
 
@@ -173,7 +176,7 @@ impl Jump {
         if self.done {
             return;
         }
-        let Some((hash, slots)) = teleport::native() else {
+        let Some((hash, slots)) = self.tp.or_else(teleport::native) else {
             self.finish(log, "Teleport is not set up yet".into());
             return;
         };
@@ -353,11 +356,12 @@ pub fn plan(want: Want, call: &mut Native) -> Result<Jump, String> {
         }
         Want::Vehicle => {
             let ped = player(call).ok_or("No player")?;
-            let [lo, hi, ..] = call(NATIVE_LAST_VEHICLE, &[]).ok_or("No last vehicle")?;
-            if lo | hi == 0 {
-                return Err("No last vehicle".into());
-            }
-            let veh = [lo, hi];
+            let [lo, hi, ..] = call(NATIVE_LAST_VEHICLE, &[]).unwrap_or_default();
+            let veh = if lo | hi != 0 {
+                [lo, hi]
+            } else {
+                super::cheat::last_vehicle().ok_or("No last vehicle")?
+            };
             let at = coords(call, veh).ok_or("No last vehicle")?;
             call(
                 NATIVE_SEAT,
@@ -653,11 +657,10 @@ mod tests {
 
     #[test]
     fn the_marker_sets_the_player_down_on_the_ground_once_it_loads() {
-        let _lock = teleport::TEST_NATIVE.lock().unwrap_or_else(|e| e.into_inner());
-        teleport::set_native(0x77, 8);
         let mut w = world(12.0, 30);
         w.marker = Some([100.0, 200.0, 0.0]);
         let mut j = plan(Want::Waypoint, &mut |h, a| w.call(h, a)).unwrap();
+        j.tp = Some((0x77, 8));
         assert_eq!(
             j.goal,
             Goal::Ground {
@@ -677,8 +680,6 @@ mod tests {
 
     #[test]
     fn no_marker_and_no_ground_say_so_and_go_back() {
-        let _lock = teleport::TEST_NATIVE.lock().unwrap_or_else(|e| e.into_inner());
-        teleport::set_native(0x77, 8);
         let mut w = world(12.0, u32::MAX);
         assert_eq!(
             plan(Want::Waypoint, &mut |h, a| w.call(h, a)).unwrap_err(),
@@ -686,6 +687,7 @@ mod tests {
         );
         w.marker = Some([100.0, 200.0, 0.0]);
         let mut j = plan(Want::Waypoint, &mut |h, a| w.call(h, a)).unwrap();
+        j.tp = Some((0x77, 8));
         run(&mut w, &mut j, GROUND_TICKS + 5);
         assert!(j.done);
         assert_eq!(w.pos, [0.0, 0.0, 5.0], "back at the start");
@@ -694,16 +696,16 @@ mod tests {
 
     #[test]
     fn a_known_height_waits_for_the_ground_then_lands_on_it() {
-        let _lock = teleport::TEST_NATIVE.lock().unwrap_or_else(|e| e.into_inner());
-        teleport::set_native(0x77, 8);
         let mut w = world(-50.0, 10);
         let diner = places::find("diner").unwrap();
         let mut j = plan(Want::Place(diner), &mut |h, a| w.call(h, a)).unwrap();
+        j.tp = Some((0x77, 8));
         let ticks = run(&mut w, &mut j, KNOWN_TICKS + 5);
         assert!(ticks < KNOWN_TICKS, "the ground came first ({ticks})");
         assert_eq!(w.pos, diner.at.unwrap(), "the place's own height");
         let mut w = world(0.0, u32::MAX);
         let mut j = plan(Want::Place(diner), &mut |h, a| w.call(h, a)).unwrap();
+        j.tp = Some((0x77, 8));
         let ticks = run(&mut w, &mut j, KNOWN_TICKS + 5);
         assert!(ticks > KNOWN_TICKS, "waited for the ground");
         assert_eq!(w.pos, diner.at.unwrap(), "then set down anyway");
