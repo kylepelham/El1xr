@@ -157,6 +157,7 @@ pub(super) const EXPERT: &[(&str, Apply)] = &[
     ("VICTORY_FREEZE_GUARD_BUSY_S", Apply::Restart),
     ("VICTORY_FREEZE_GUARD_DIR", Apply::Restart),
     ("VICTORY_FREEZE_GUARD_RESTART_S", Apply::Restart),
+    ("VICTORY_FREEZE_GUARD_RESUME_ASK_S", Apply::Restart),
     ("VICTORY_FREEZE_GUARD_S", Apply::Restart),
     ("VICTORY_FSR_DLL", Apply::Restart),
     ("VICTORY_FSR_FG_DIR", Apply::Restart),

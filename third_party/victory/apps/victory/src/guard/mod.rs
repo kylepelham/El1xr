@@ -10,8 +10,19 @@
 //! - Kill key ([`hotkey`], `VICTORY_FREEZE_GUARD_KEY`): evidence, then the game ends at once.
 //! - Back where you were (`VICTORY_FREEZE_GUARD_RESUME=1`): once the world of a game started
 //!   again is up, a box offers to go back; yes writes [`files::RESUME_GO`] for the game.
+//!   `VICTORY_FREEZE_GUARD_RESUME_ASK_S=<s>`: with no answer, back by itself after that long.
+//!
+//! Every line it says also goes to `guard.log` in its folder.
 //!
 //! It ends when the launcher that started it does (`--launcher <pid>`).
+
+/// A line in the watcher's console and in `guard.log` in its folder (what gpud and the job agents
+/// read: the console of a minimized window is lost with it).
+macro_rules! say {
+    ($($arg:tt)*) => {
+        $crate::guard::said(&format!($($arg)*))
+    };
+}
 
 mod decide;
 mod evidence;
@@ -55,7 +66,24 @@ struct Guard {
     busy_said: f64,
     no_beat_said: bool,
     offered: u32,
-    offer: Option<Receiver<Answer>>,
+    /// The box offering the way back, and when it went up.
+    offer: Option<(Receiver<Answer>, Instant)>,
+    /// `VICTORY_FREEZE_GUARD_RESUME_ASK_S`: with no answer, back by itself after that long.
+    resume_ask_s: Option<f64>,
+}
+
+/// `guard.log`, once the folder is known.
+static LOG: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+fn said(line: &str) {
+    use std::io::Write;
+    println!("{line}");
+    if let Some(path) = LOG.get()
+        && let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path)
+    {
+        let when = evidence::folder_name("", files::unix_ms());
+        let _ = writeln!(f, "{} {line}", when.trim_start_matches('-'));
+    }
 }
 
 fn var(name: &str) -> Option<String> {
@@ -70,6 +98,7 @@ pub fn run(launcher: Option<u32>, log: Option<PathBuf>, dir: Option<PathBuf>) ->
         .or_else(fg::dir)
         .context("no folder: VICTORY_FREEZE_GUARD_DIR or LOCALAPPDATA")?;
     std::fs::create_dir_all(&dir).with_context(|| dir.display().to_string())?;
+    let _ = LOG.set(dir.join("guard.log"));
     let limits = Limits::from(
         var("VICTORY_FREEZE_GUARD_S").as_deref(),
         var("VICTORY_FREEZE_GUARD_BUSY_S").as_deref(),
@@ -82,10 +111,10 @@ pub fn run(launcher: Option<u32>, log: Option<PathBuf>, dir: Option<PathBuf>) ->
     if let Some(k) = &key {
         match hotkey::parse(k) {
             Some(chord) => match hotkey::hold(chord, key_tx) {
-                Ok(()) => println!("freeze guard: {k} ends the game at once"),
-                Err(e) => println!("freeze guard: {k} not held ({e}): another program has it?"),
+                Ok(()) => say!("freeze guard: {k} ends the game at once"),
+                Err(e) => say!("freeze guard: {k} not held ({e}): another program has it?"),
             },
-            None => println!(
+            None => say!(
                 "freeze guard: VICTORY_FREEZE_GUARD_KEY={k} is not a chord like ctrl+alt+end"
             ),
         }
@@ -104,8 +133,11 @@ pub fn run(launcher: Option<u32>, log: Option<PathBuf>, dir: Option<PathBuf>) ->
         no_beat_said: false,
         offered: 0,
         offer: None,
+        resume_ask_s: var("VICTORY_FREEZE_GUARD_RESUME_ASK_S")
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|s| *s > 0.0),
     };
-    println!(
+    say!(
         "freeze guard: watching (freeze after {} s without a frame in the world, {} s before it; busy up to {} s; {}) in {}",
         limits.freeze,
         limits.boot,
@@ -123,7 +155,7 @@ pub fn run(launcher: Option<u32>, log: Option<PathBuf>, dir: Option<PathBuf>) ->
         if let Some(l) = launcher
             && !system::alive(l)
         {
-            println!("freeze guard: the launcher ended; so does the watcher");
+            say!("freeze guard: the launcher ended; so does the watcher");
             return Ok(());
         }
         let beat = read_beat(&g.dir);
@@ -159,7 +191,7 @@ impl Guard {
             Verdict::Waiting => {}
             Verdict::NoBeat => {
                 if !std::mem::replace(&mut self.no_beat_said, true) {
-                    println!(
+                    say!(
                         "freeze guard: no heartbeat from the game in {} s (is it started, with VICTORY_FREEZE_GUARD=1?)",
                         self.limits.start
                     );
@@ -168,7 +200,7 @@ impl Guard {
             Verdict::Healthy => {
                 if let Some(e) = self.episode.take() {
                     notify::close(FROZEN_TITLE);
-                    println!(
+                    say!(
                         "freeze guard: frames again after {:.0} s; the game goes on",
                         at - e.since
                     );
@@ -177,7 +209,7 @@ impl Guard {
             Verdict::Busy { quiet } => {
                 if at - self.busy_said >= BUSY_EVERY {
                     self.busy_said = at;
-                    println!(
+                    say!(
                         "freeze guard: no frame for {quiet:.0} s but shaders or pipelines are being made (loading, first start): waiting up to {} s",
                         self.limits.busy
                     );
@@ -200,7 +232,7 @@ impl Guard {
                     "before the world's first frame"
                 }
             );
-            println!("freeze guard: FROZEN: {why}; saving the evidence...");
+            say!("freeze guard: FROZEN: {why}; saving the evidence...");
             let folder = self.evidence("freeze", &why, pid, beat);
             let after = self.restart_s.map_or_else(String::new, |s| {
                 format!("\n\nWith no answer it starts again by itself in {s:.0} s.")
@@ -210,7 +242,7 @@ impl Guard {
                  Evidence for the El1xr team:\n{folder}\n\n\
                  Yes: end it and start it again\nNo: end it\nCancel: keep waiting{after}"
             );
-            println!(
+            say!(
                 "freeze guard: asking the player (Yes: start again, No: end it, Cancel: wait)"
             );
             self.episode = Some(Episode {
@@ -240,7 +272,7 @@ impl Guard {
             (Some(Answer::Cancel), _) => {
                 self.episode = None;
                 self.snooze_until = at + 2.0 * self.limits.freeze;
-                println!(
+                say!(
                     "freeze guard: waiting on; asking again in {:.0} s if it stays frozen",
                     2.0 * self.limits.freeze
                 );
@@ -252,10 +284,10 @@ impl Guard {
     /// Ends the game; `again`: the launcher starts it again.
     fn end(&self, pid: u32, again: bool) {
         if again && let Err(e) = files::write(&self.dir, files::RELAUNCH, &format!("pid={pid}\n")) {
-            println!("freeze guard: relaunch not asked ({e})");
+            say!("freeze guard: relaunch not asked ({e})");
         }
         match system::kill(pid) {
-            Ok(()) => println!(
+            Ok(()) => say!(
                 "freeze guard: game {pid} ended{}",
                 if again {
                     "; the launcher starts it again"
@@ -263,18 +295,18 @@ impl Guard {
                     ""
                 }
             ),
-            Err(e) => println!("freeze guard: game {pid} not ended ({e})"),
+            Err(e) => say!("freeze guard: game {pid} not ended ({e})"),
         }
     }
 
     fn kill_key(&mut self, pid: u32, beat: Option<&files::Beat>) {
         if pid == 0 || !system::alive(pid) {
-            println!("freeze guard: kill key pressed; no game running");
+            say!("freeze guard: kill key pressed; no game running");
             return;
         }
-        println!("freeze guard: kill key pressed; saving the evidence, then ending game {pid}");
+        say!("freeze guard: kill key pressed; saving the evidence, then ending game {pid}");
         let folder = self.evidence("killed", "the player pressed the kill key", pid, beat);
-        println!("freeze guard: evidence in {folder}");
+        say!("freeze guard: evidence in {folder}");
         if self.episode.take().is_some() {
             notify::close(FROZEN_TITLE);
         }
@@ -296,25 +328,38 @@ impl Guard {
             system::minidump(pid, p)
         }) {
             Ok(d) => {
-                println!("freeze guard: evidence saved in {}", d.display());
+                say!("freeze guard: evidence saved in {}", d.display());
                 d.display().to_string()
             }
             Err(e) => {
-                println!("freeze guard: evidence not saved ({e})");
+                say!("freeze guard: evidence not saved ({e})");
                 format!("(not saved: {e})")
             }
         }
     }
 
     fn resume(&mut self, beat: Option<&files::Beat>) {
-        if let Some(rx) = &self.offer {
-            match rx.try_recv() {
+        if let Some((rx, since)) = &self.offer {
+            let answer = match rx.try_recv() {
+                Ok(a) => Ok(a),
+                Err(TryRecvError::Empty)
+                    if self
+                        .resume_ask_s
+                        .is_some_and(|s| since.elapsed().as_secs_f64() >= s) =>
+                {
+                    say!("freeze guard: no answer to going back; going back by itself");
+                    notify::press(RESUME_TITLE, windows_sys::Win32::UI::WindowsAndMessaging::IDYES);
+                    Ok(Answer::Yes)
+                }
+                Err(e) => Err(e),
+            };
+            match answer {
                 Ok(a) => {
                     let word = if a == Answer::Yes { "go" } else { "stay" };
                     if let Err(e) = files::write(&self.dir, files::RESUME_GO, word) {
-                        println!("freeze guard: answer not passed on ({e})");
+                        say!("freeze guard: answer not passed on ({e})");
                     }
-                    println!("freeze guard: going back: {word}");
+                    say!("freeze guard: going back: {word}");
                     self.offer = None;
                 }
                 Err(TryRecvError::Disconnected) => self.offer = None,
@@ -345,13 +390,19 @@ impl Guard {
                 format!("{x:.0}, {y:.0}, {z:.0}{time}")
             },
         );
-        println!("freeze guard: offering to go back to {place}");
-        self.offer = Some(notify::ask(
-            RESUME_TITLE,
-            &format!(
-                "The game was started again after a freeze.\n\nGo back where you were ({place})?"
+        say!("freeze guard: offering to go back to {place}");
+        let after = self.resume_ask_s.map_or_else(String::new, |s| {
+            format!("\n\nWith no answer it goes back by itself in {s:.0} s.")
+        });
+        self.offer = Some((
+            notify::ask(
+                RESUME_TITLE,
+                &format!(
+                    "The game was started again after a freeze.\n\nGo back where you were ({place})?{after}"
+                ),
+                false,
             ),
-            false,
+            Instant::now(),
         ));
     }
 }
