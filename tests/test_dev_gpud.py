@@ -1305,6 +1305,7 @@ def test_abab_flip_records_warmup_drops_and_load_per_segment():
     seg = f.start(0.0, 1)
     assert seg.side == "W" and seg.value == "0" and f.more
     f.dropped(9.0, 6.0)
+    f.load(18.0, 7.0)
     f.state = "snap"
     seg = f.start(12.0, 2)
     assert seg.side == "A" and seg.value == "0"
@@ -1313,10 +1314,13 @@ def test_abab_flip_records_warmup_drops_and_load_per_segment():
     f.load(2.5, 19.0)
     seg = f.start(24.0, 3)
     assert seg.side == "B" and seg.value == "1" and not f.more
+    f.load(19.0, 30.0)
     res = f.result()
     assert res["warmup"] and [s["side"] for s in res["segments"]] == ["W", "A", "B"]
     assert res["segments"][1]["dropped"] == 1.0, "only lines inside the measured part (not 13 s, 1 s after the change)"
-    assert res["segments"][1]["noisy"] and res["segments"][1]["others_cores"] == 2.5
+    assert res["segments"][1]["noisy"] and res["segments"][1]["others_cores"] == 2.5, "15.5 cores off the median 18"
+    assert not res["segments"][2]["noisy"], "steady build load hits both sides: judged"
+    assert any("machine loaded throughout (other programs 18.0 cores" in w for w in res["verdict"]["why"])
     assert res["verdict"]["verdict"] == "INVALID"
     assert any(r.endswith("warm-up") for r in res["table"]) and any(r.endswith("noisy") for r in res["table"])
 

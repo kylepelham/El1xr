@@ -31,6 +31,8 @@ from dataclasses import dataclass, field
 import dev_verdict
 
 NOISY_OTHERS_CORES = dev_verdict.NOISY_OTHERS_CORES
+# A segment whose other programs' CPU is this far from the request's median is left out of the verdict.
+NOISY_SWING_CORES = 4.0
 
 # 8 x 15 s (audit round 7 item 7): 4 bracketed B segments, not 2. Segments of 20-30 s had the same same-side spread
 # (15.5-17.4%), so shorter segments in larger number tighten the verdict for about the same card time.
@@ -202,7 +204,8 @@ class Flip:
                  "dark_share": s.dark_share,
                  "dropped": round(statistics.fmean(s.drops), 2) if s.drops else None,
                  "others_cores": round(max(s.loads), 2) if s.loads else None,
-                 "noisy": bool(s.loads) and max(s.loads) > NOISY_OTHERS_CORES} for s in self.segments]
+                 "noisy": False} for s in self.segments]
+        mark_noisy(segs)
         out = {**{k: self.spec[k] for k in ("name", "values", "segment_s", "drop_s")},
                "segments_asked": self.spec["segments"], "warmup": bool(self.spec.get("warmup")), "segments": segs,
                "sides": sides(segs)}
@@ -299,8 +302,8 @@ def verdict(segs: list[dict], sides_: dict) -> dict:
     """KEEP / DROP / INCONCLUSIVE / INVALID for B against A, with the paired mean and its 95% interval."""
     p = paired(segs)
     if p is None or p["n"] < 2:
-        return {"verdict": "INVALID", "why": [f"{p['n'] if p else 0} B segment(s) bracketed by A: at least 2 are "
-                                              "needed (segments not applied, unmeasured or noisy)"]}
+        return _notes({"verdict": "INVALID", "why": [f"{p['n'] if p else 0} B segment(s) bracketed by A: at least 2 are "
+                                              "needed (segments not applied, unmeasured or noisy)"]}, segs)
     v, why = dev_verdict.paired_verdict(p)
     half = T95.get(p["n"] - 1, 2.0) * p["se_pct"]
     out = {"verdict": v, "why": list(why), "n": p["n"], "mean_pct": round(p["mean_pct"], 2),
@@ -315,10 +318,30 @@ def verdict(segs: list[dict], sides_: dict) -> dict:
     if v == "KEEP" and any(s["picture"] == "dark" and s["side"] == "B" for s in segs):
         out["verdict"] = "INCONCLUSIVE"
         out["why"].append("B's PNGs are picture=dark: look at them")
+    return _notes(out, segs)
+
+
+def _notes(out: dict, segs: list[dict]) -> dict:
     noisy = sum(1 for s in segs if s.get("noisy"))
     if noisy:
-        out["why"].append(f"{noisy} segment(s) left out: other programs over {NOISY_OTHERS_CORES:g} cores")
+        out["why"].append(f"{noisy} segment(s) left out: other programs' CPU swung over {NOISY_SWING_CORES:g} cores "
+                          "from the request's median")
+    loads = [s["others_cores"] for s in segs if s.get("others_cores") is not None]
+    if loads and statistics.median(loads) > NOISY_OTHERS_CORES:
+        out["why"].append(f"machine loaded throughout (other programs {statistics.median(loads):.1f} cores median): "
+                          "judged paired, absolute fps not comparable with an idle PC")
     return out
+
+
+def mark_noisy(segs: list[dict]) -> None:
+    """A segment is noisy when other programs' CPU in it is more than NOISY_SWING_CORES off the request's median.
+    Steady load hits both sides alike and the paired test cancels it; a build starting or ending mid-request does
+    not. (Until 2026-11-30 22:50 any segment over NOISY_OTHERS_CORES was left out: with builds beside the game, 16-25
+    cores, every abab since the r5 deploy came out INVALID.)"""
+    loads = [s["others_cores"] for s in segs if s.get("others_cores") is not None]
+    mid = statistics.median(loads) if loads else 0.0
+    for s in segs:
+        s["noisy"] = s.get("others_cores") is not None and abs(s["others_cores"] - mid) > NOISY_SWING_CORES
 
 
 def table(ab: dict) -> list[str]:
