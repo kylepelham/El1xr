@@ -459,6 +459,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_TEXTURE_SAFE_SHOW", "Never shows a texture before its first upload has run (load garbage)."),
     ("VICTORY_TEXTURE_SHRINK", "On a full card new textures get their small levels: blurred, not black."),
     ("VICTORY_TEX_EARLY", "Starts texture checks as soon as they are reached, on helper threads."),
+    ("VICTORY_THROUGH_UNLOCKED", "Makes alias copy buffers outside their table's lock."),
     ("VICTORY_TILES_AHEAD", "Gives streamed textures card memory ahead, off the submitting thread."),
     ("VICTORY_TILES_BATCH_SEND", "Queues tile mapping calls onto victory-send without waiting per texture."),
     ("VICTORY_TILES_JOIN", "Joins consecutive mip regions and heap ranges in tile mapping calls."),

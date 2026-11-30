@@ -59,6 +59,7 @@ pub(crate) mod stream_ahead;
 pub(crate) mod take_by_table;
 pub(crate) mod written_shared;
 mod through_fits;
+mod through_unlocked;
 pub(crate) mod zero_skip;
 
 macro_rules! once {
@@ -338,13 +339,19 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         through
     } else {
         let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
-        let map = map.get_or_insert_with(HashMap::new);
         if through_fits::on() {
-            through_fits_or_drop(map, placed as usize, from, to);
+            through_fits_or_drop(map.get_or_insert_with(HashMap::new), placed as usize, from, to);
         }
-        match map.get(&(placed as usize)) {
+        match map.get_or_insert_with(HashMap::new).get(&(placed as usize)) {
             Some(through) => through.clone(),
             None => {
+                // `VICTORY_THROUGH_UNLOCKED=1`: the copy buffer is made with the table unlocked.
+                let held = if through_unlocked::on() {
+                    drop(map);
+                    None
+                } else {
+                    Some(map)
+                };
                 // SAFETY: live textures.
                 let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
                 // Levels times layers (a volume's slices are one part).
@@ -422,8 +429,8 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                     parts: of_written.into_iter().zip(of_read).collect(),
                     from_parts: None,
                 });
-                map.insert(placed as usize, through.clone());
-                through
+                let mut map = held.unwrap_or_else(|| THROUGH.lock().unwrap_or_else(|e| e.into_inner()));
+                through_unlocked::keep(map.get_or_insert_with(HashMap::new), placed as usize, through)
             }
         }
     };
