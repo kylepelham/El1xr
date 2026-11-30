@@ -282,6 +282,7 @@ if (-not $NoTunedSettings) {
         VICTORY_BVH_NO_HIT               = '1'         # ray tests return clean miss when BVH builder is off: fixes oily skin, lit corners, and GPU cost
         VICTORY_HDR_STANDIN              = '10'        # R16G16B16A16_FLOAT stand-in for R9G9B9E5 (matches victory-fork)
         VICTORY_WAVE_PAIRS               = '0'         # avoid 16x16 blocky tile artifacts from unsynced paired-lane LDS on Volta+
+        VICTORY_SCENE_KERNEL_WIDE        = '1'         # one-wave scene kernels wave-wide (was the code default since 05769baa; opt-in since the second audit #5)
         VICTORY_WAVE_LDS_LOOSE           = '0'         # avoid loose intra-region LDS ordering in wave64 compute shaders
         VICTORY_WINDOW_KB                = '1024'
         VICTORY_CARD_BUFFERS_MB          = '1536'
