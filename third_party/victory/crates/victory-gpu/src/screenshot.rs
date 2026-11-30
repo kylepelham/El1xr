@@ -52,11 +52,19 @@ pub(crate) struct Shot {
     buffer: ID3D12Resource,
     footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     asks: Asks,
+    /// When [`read_back`] began: the present thread's share runs to the end of [`finish`].
+    started: std::time::Instant,
 }
+
+/// The readback buffer, mapped and converted on the writer thread.
+struct Readback(ID3D12Resource);
+// SAFETY: D3D12 resources are free-threaded; the copy into it has finished when it is sent.
+unsafe impl Send for Readback {}
 
 /// Records a copy of `texture` (in the copy-source state) into a readback buffer, for what the
 /// last [`take`] found asked.
 pub(crate) fn read_back(device: &ID3D12Device, list: &ID3D12GraphicsCommandList, texture: &ID3D12Resource) -> Option<Shot> {
+    let started = std::time::Instant::now();
     let asks = TAKEN.lock().unwrap_or_else(PoisonError::into_inner).take().unwrap_or_default();
     let copied = copy_out(device, list, texture);
     if copied.is_none()
@@ -69,7 +77,7 @@ pub(crate) fn read_back(device: &ID3D12Device, list: &ID3D12GraphicsCommandList,
     {
         tracing::warn!(path = %path.display(), "photo save: not written: the presented texture could not be read back");
     }
-    copied.map(|(buffer, footprint)| Shot { buffer, footprint, asks })
+    copied.map(|(buffer, footprint)| Shot { buffer, footprint, asks, started })
 }
 
 fn copy_out(
@@ -114,39 +122,33 @@ fn copy_out(
     }
 }
 
-/// Converts the finished readback to RGB and saves it on a thread of its own (the present thread
-/// only pays for the copy out of the mapping).
+/// Hands the finished readback to a thread of its own, which maps it, converts it to RGB and
+/// saves it: the present thread pays only for the readback buffer, the copy and the wait for it
+/// (logged as `present_ms` for a title photo).
 pub(crate) fn finish(shot: Shot) {
-    let f = shot.footprint.Footprint;
-    let (w, h, pitch) = (f.Width as usize, f.Height as usize, f.RowPitch as usize);
-    let mut data = std::ptr::null_mut();
-    // SAFETY: the copy finished (`Host::execute` waits); the mapping spans the footprint's rows.
-    let rgb = unsafe {
-        if shot.buffer.Map(0, None, Some(&mut data)).is_err() {
-            return;
-        }
-        let rows = std::slice::from_raw_parts(data.cast::<u8>(), pitch * h);
-        let rgb = to_rgb(f.Format.0 as u32, w, h, pitch, rows);
-        shot.buffer.Unmap(0, None);
-        rgb
-    };
-    let Asks { f12, menu, photo } = shot.asks;
-    let Some(rgb) = rgb else {
-        tracing::warn!(format = f.Format.0, "screenshot not saved: format not handled");
-        if let Some(ask) = menu {
-            tracing::warn!(format = f.Format.0, "menu selftest: {} not written: presented format not handled", ask.name);
-        }
-        if let Some(path) = photo {
-            tracing::warn!(format = f.Format.0, path = %path.display(), "photo save: not written: presented format not handled");
-        }
-        return;
-    };
-    let stats = f12.then(crate::overlay::snapshot).flatten();
+    let Shot { buffer, footprint, asks, started } = shot;
+    let stats = asks.f12.then(crate::overlay::snapshot).flatten();
+    let buffer = Readback(buffer);
+    let present_ms = started.elapsed().as_secs_f64() * 1e3;
+    if asks.photo.is_some() {
+        tracing::info!(present_ms = format!("{present_ms:.1}"), "photo save: present thread's share (readback buffer, copy, wait)");
+    }
     let _ = std::thread::Builder::new().name("victory-screenshot".into()).spawn(move || {
+        let started = std::time::Instant::now();
+        let Some((w, h, rgb)) = convert(&buffer.0, footprint, &asks) else {
+            return;
+        };
+        let Asks { f12, menu, photo } = asks;
         let mut rgb = rgb;
         if let Some(path) = photo {
             match write_photo(&path, &encode_png(w as u32, h as u32, &rgb)) {
-                Ok(()) => tracing::info!(path = %path.display(), w, h, "photo save: console screenshot written (presented frame)"),
+                Ok(()) => tracing::info!(
+                    path = %path.display(),
+                    w,
+                    h,
+                    writer_ms = format!("{:.1}", started.elapsed().as_secs_f64() * 1e3),
+                    "photo save: console screenshot written (presented frame)"
+                ),
                 Err(e) => tracing::warn!(path = %path.display(), error = %e, "photo save: console screenshot not written"),
             }
         }
@@ -166,6 +168,34 @@ pub(crate) fn finish(shot: Shot) {
             Err(e) => tracing::warn!(error = %e, "screenshot not saved"),
         }
     });
+}
+
+/// The readback as RGB (width, height, pixels); `None`, with a warning per ask, when it cannot
+/// be mapped or its format is not handled.
+fn convert(buffer: &ID3D12Resource, footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT, asks: &Asks) -> Option<(usize, usize, Vec<u8>)> {
+    let f = footprint.Footprint;
+    let (w, h, pitch) = (f.Width as usize, f.Height as usize, f.RowPitch as usize);
+    let mut data = std::ptr::null_mut();
+    // SAFETY: the copy finished (`Host::execute` waits); the mapping spans the footprint's rows.
+    let rgb = unsafe {
+        if buffer.Map(0, None, Some(&mut data)).is_err() {
+            return None;
+        }
+        let rows = std::slice::from_raw_parts(data.cast::<u8>(), pitch * h);
+        let rgb = to_rgb(f.Format.0 as u32, w, h, pitch, rows);
+        buffer.Unmap(0, None);
+        rgb
+    };
+    if rgb.is_none() {
+        tracing::warn!(format = f.Format.0, "screenshot not saved: format not handled");
+        if let Some(ask) = &asks.menu {
+            tracing::warn!(format = f.Format.0, "menu selftest: {} not written: presented format not handled", ask.name);
+        }
+        if let Some(path) = &asks.photo {
+            tracing::warn!(format = f.Format.0, path = %path.display(), "photo save: not written: presented format not handled");
+        }
+    }
+    Some((w, h, rgb?))
 }
 
 fn write_photo(path: &std::path::Path, png: &[u8]) -> std::io::Result<()> {
@@ -366,7 +396,7 @@ mod tests {
             buffer.Unmap(0, None);
             buffer
         };
-        finish(Shot { buffer, footprint, asks });
+        finish(Shot { buffer, footprint, asks, started: std::time::Instant::now() });
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let png = loop {
             if let Ok(png) = std::fs::read(&path)
