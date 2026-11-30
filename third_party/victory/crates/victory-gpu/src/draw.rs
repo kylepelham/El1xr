@@ -3466,6 +3466,7 @@ impl State {
         times.spans = spanning.elapsed().as_micros() as u64;
         crate::heap_pass_split::line(slots.len(), all, net, threads, counts, copies, times);
         pass_tabled::line();
+        crate::heap_span_counts::line();
         if threaded {
             pass_threads::line(made_threads);
         }
