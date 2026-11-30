@@ -39,6 +39,9 @@ mod packed;
 mod refit;
 #[cfg(test)]
 mod refit_bench;
+mod pooled;
+mod safe;
+mod trace_quality;
 
 /// Whether host structures are built (`VICTORY_NATIVE_BVH=1`).
 pub fn on() -> bool {
@@ -96,6 +99,19 @@ struct Structure {
     built: bool,
     updatable: bool,
     shape: u64,
+    /// A top level's bottom levels (title addresses, once each), as read on
+    /// the CPU at its build: kept from idling out while it is traced
+    /// ([`safe`]).
+    names: Vec<u64>,
+    /// Refits in a row since its last build from scratch
+    /// (`VICTORY_NATIVE_BVH_REBUILD_REFITS`, [`trace_quality`]).
+    refits: u32,
+    /// Built or last refit preferring fast trace
+    /// (`VICTORY_NATIVE_BVH_FAST_TRACE`, [`trace_quality`]).
+    fast: bool,
+    /// Its buffer is also a copy's ([`copy`]): a build into it makes a new
+    /// one rather than change the copy (`VICTORY_NATIVE_BVH_SAFE`).
+    shared: bool,
 }
 
 /// Structures neither built nor named by a top level for this many frames
@@ -106,6 +122,9 @@ const IDLE_FRAMES: u64 = 300;
 /// bits) and mask (high 8) in the dword at 48, the bottom level's address
 /// at 56.
 const INSTANCE_SIZE: usize = 64;
+/// `D3D12_RAYTRACING_MAX_INSTANCES_PER_TOP_LEVEL_ACCELERATION_STRUCTURE`: a
+/// larger title count is refused before anything is sized by it.
+const MAX_INSTANCES: u32 = 1 << 24;
 const INSTANCE_MASK_AT: usize = 48;
 const INSTANCE_BLAS_AT: usize = 56;
 
@@ -116,6 +135,10 @@ const ALLOW_UPDATE: u32 = 1;
 struct Store {
     by_title: HashMap<u64, Structure>,
     scratch: Option<Structure>,
+    /// Buffers held past their last use and scratch arenas at rest ([`safe`]).
+    held: safe::Held<ID3D12Resource>,
+    /// On-card instance arrays at rest (`VICTORY_NATIVE_BVH_POOLED`).
+    instance_pool: safe::Held<ID3D12Resource>,
 }
 
 static STORE: Mutex<Option<Store>> = Mutex::new(None);
@@ -147,6 +170,14 @@ static GPU_INSTANCES: AtomicU64 = AtomicU64::new(0);
 static PACKED_INDICES: AtomicU64 = AtomicU64::new(0);
 static PACKED_POSITIONS: AtomicU64 = AtomicU64::new(0);
 static PACKED_REFUSED: AtomicU64 = AtomicU64::new(0);
+/// Geometries refused for indices past their vertices or misaligned
+/// addresses ([`safe`]).
+static SAFE_REFUSED: AtomicU64 = AtomicU64::new(0);
+/// Instances read on the CPU whose flag byte held more than DXR's four
+/// standard bits ([`safe::standard_flags`]).
+static SAFE_FLAGS: AtomicU64 = AtomicU64::new(0);
+/// Updates built from scratch for trace quality ([`trace_quality`]).
+static QUALITY_REBUILDS: AtomicU64 = AtomicU64::new(0);
 
 /// What a bottom level is built from: its flags and each geometry's
 /// description (addresses, counts, formats). Equal: the same structure, unless
@@ -242,10 +273,14 @@ pub fn copy(dest: u64, source: u64, mode: u32) {
     }
     let mut store = STORE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(store) = store.as_mut() else { return };
-    let Some(src) = store.by_title.get(&source) else {
+    let Some(src) = store.by_title.get_mut(&source) else {
         SKIPPED.fetch_add(1, Ordering::Relaxed);
         return;
     };
+    let safe = safe::on();
+    if safe {
+        src.shared = true;
+    }
     let alias = Structure {
         buffer: src.buffer.clone(),
         // Not counted again in the live bytes: the same buffer.
@@ -256,6 +291,10 @@ pub fn copy(dest: u64, source: u64, mode: u32) {
         built: src.built,
         updatable: src.updatable,
         shape: src.shape,
+        names: src.names.clone(),
+        refits: src.refits,
+        fast: src.fast,
+        shared: safe,
     };
     store.by_title.insert(dest, alias);
     ALIASED.fetch_add(1, Ordering::Relaxed);
@@ -358,7 +397,10 @@ pub fn build(list: *const Object, builds: &[Build]) {
         let store = store.get_or_insert_with(|| Store {
             by_title: HashMap::new(),
             scratch: None,
+            held: safe::Held::default(),
+            instance_pool: safe::Held::default(),
         });
+        let safe = safe::on();
         // Once a frame: let go of structures the title stopped using.
         let frame = crate::queue::presented();
         static SWEPT: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -368,10 +410,40 @@ pub fn build(list: *const Object, builds: &[Build]) {
                 if !keep {
                     // The list may still read it: it holds it until done.
                     host.keep(&st.buffer);
+                    if safe {
+                        store.held.bury(frame, st.buffer.clone(), st.size);
+                    }
                     sub_bytes(st.size);
                     FREED.fetch_add(1, Ordering::Relaxed);
                 }
                 keep
+            });
+            if safe {
+                store.held.sweep(frame);
+            }
+            store.instance_pool.sweep(frame);
+        }
+        if safe {
+            // This call's own arena: no other list builds into it while
+            // this one may run.
+            if let Some(old) = store.scratch.take() {
+                store.held.give_arena(frame, old.buffer, old.size);
+            }
+            store.scratch = store.held.take_arena(frame, safe::ARENA_MIN).map(|(buffer, size)| {
+                Structure {
+                    buffer,
+                    size,
+                    sig: 0,
+                    used: frame,
+                    top_built: false,
+                    built: false,
+                    updatable: false,
+                    shape: 0,
+                    names: Vec::new(),
+                    refits: 0,
+                    fast: false,
+                    shared: false,
+                }
             });
         }
         let mut batch = batch::on().then(batch::Batch::default);
@@ -381,6 +453,9 @@ pub fn build(list: *const Object, builds: &[Build]) {
         if batch.as_ref().is_some_and(batch::Batch::pending) {
             // The structures are ready before the list reads them.
             barrier_all(&l4);
+        }
+        if safe && let Some(used) = store.scratch.take() {
+            store.held.give_arena(frame, used.buffer, used.size);
         }
         state.replay(host);
     });
@@ -422,6 +497,20 @@ fn build_one(
         UPDATES_ASKED.fetch_add(1, Ordering::Relaxed);
     }
     let refit = update && refit::on() && refit_planned(store, b, source_title, shape);
+    let source_refits = store.by_title.get(&source_title).map_or(0, |s| s.refits);
+    let bottom = matches!(b, Build::Bottom { .. });
+    let fast_now = bottom && trace_quality::fast_trace();
+    let refit = refit
+        && store
+            .by_title
+            .get(&source_title)
+            .is_none_or(|s| trace_quality::refit_keeps_flags(s.fast, fast_now));
+    let refit = if refit && bottom && trace_quality::rebuild_due(source_refits, trace_quality::rebuild_after()) {
+        QUALITY_REBUILDS.fetch_add(1, Ordering::Relaxed);
+        false
+    } else {
+        refit
+    };
     // A bottom level built from the same inputs, not one that moves: kept.
     let mut sig = 0;
     if let Build::Bottom {
@@ -444,6 +533,7 @@ fn build_one(
         }
     }
     // The inputs, with host addresses.
+    let mut names = Vec::new();
     let mut geometry = Vec::new();
     let mut uploads: Vec<ID3D12Resource> = Vec::new();
     let (dest, inputs) = match b {
@@ -473,6 +563,10 @@ fn build_one(
                     SKIPPED.fetch_add(1, Ordering::Relaxed);
                     return;
                 };
+                if safe::on() && !safe::aligned_ok(ib.0, index_size(ib.1), vb.0, vb.1, tr) {
+                    SAFE_REFUSED.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
                 geometry.push(D3D12_RAYTRACING_GEOMETRY_DESC {
                     Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
                     Flags: if g.opaque {
@@ -500,7 +594,10 @@ fn build_one(
                 *dest,
                 D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
                     Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
-                    Flags: flags(*f, refit),
+                    Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(trace_quality::bottom_flags(
+                        refit::host_flags(*f, refit),
+                        fast_now,
+                    ) as i32),
                     NumDescs: geometry.len() as u32,
                     DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
                     Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
@@ -517,6 +614,11 @@ fn build_one(
             ..
         } => {
             // The instances from title memory, each bottom level replaced by ours.
+            if *count > MAX_INSTANCES {
+                // More than DXR allows: not instances.
+                REFUSED.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
             let n = *count as usize;
             let mut raw = vec![0u8; n * INSTANCE_SIZE];
             let on_card = gpu_instances::on();
@@ -524,6 +626,15 @@ fn build_one(
             if !read && !on_card {
                 SKIPPED.fetch_add(1, Ordering::Relaxed);
                 return;
+            }
+            if read && safe::on() {
+                names = raw
+                    .chunks_exact(INSTANCE_SIZE)
+                    .map(|i| u64::from_le_bytes(i[INSTANCE_BLAS_AT..].try_into().unwrap_or_default()))
+                    .filter(|&t| t != 0)
+                    .collect();
+                names.sort_unstable();
+                names.dedup();
             }
             if read {
                 // On the card's path only to keep the named bottom levels
@@ -536,6 +647,9 @@ fn build_one(
                     })
                 });
                 MISSING_BLAS.fetch_add(missing, Ordering::Relaxed);
+                if safe::on() {
+                    SAFE_FLAGS.fetch_add(safe::standard_flags(&mut raw), Ordering::Relaxed);
+                }
             }
             let size = (n * INSTANCE_SIZE).max(INSTANCE_SIZE) as u64;
             let va = if on_card {
@@ -546,8 +660,16 @@ fn build_one(
                     // SAFETY: live buffers.
                     .map(|(t, s)| (*t, unsafe { s.buffer.GetGPUVirtualAddress() }))
                     .collect();
+                if !read && safe::on() {
+                    // The card reads the instances: any bottom level kept may
+                    // be named, so none idles out while this top level is made.
+                    for st in store.by_title.values_mut().filter(|s| s.built && !s.top_built) {
+                        st.used = frame;
+                    }
+                }
+                let pool = pooled::on().then_some(&mut store.instance_pool);
                 let made = host_address(host, *instances, size)
-                    .and_then(|title_va| gpu_instances::record(device, host, title_va, *count, pairs));
+                    .and_then(|title_va| gpu_instances::record(device, host, title_va, *count, pairs, pool, frame));
                 let Some(array) = made else {
                     SKIPPED.fetch_add(1, Ordering::Relaxed);
                     return;
@@ -556,6 +678,12 @@ fn build_one(
                 // SAFETY: a live buffer.
                 let va = unsafe { array.GetGPUVirtualAddress() };
                 uploads.push(array);
+                va
+            } else if pooled::on() {
+                let Some(va) = pooled::upload(host, &raw) else {
+                    SKIPPED.fetch_add(1, Ordering::Relaxed);
+                    return;
+                };
                 va
             } else {
                 let upload = crate::host::host().and_then(|h| h.upload_buffer(size));
@@ -614,7 +742,7 @@ fn build_one(
     let fits = store
         .by_title
         .get(&dest)
-        .is_some_and(|s| s.size >= result_size);
+        .is_some_and(|s| result_fits(s.size, s.shared, result_size));
     if !fits {
         let Some(buf) = buffer(
             device,
@@ -633,10 +761,17 @@ fn build_one(
             built: false,
             updatable: false,
             shape: 0,
+            names: Vec::new(),
+            refits: 0,
+            fast: false,
+            shared: false,
         };
         if let Some(old) = store.by_title.insert(dest, fresh) {
             // The list may still read the old one: it holds it until done.
             host.keep(&old.buffer);
+            if safe::on() {
+                store.held.bury(frame, old.buffer, old.size);
+            }
             sub_bytes(old.size);
         }
     } else if let Some(st) = store.by_title.get_mut(&dest) {
@@ -656,7 +791,8 @@ fn build_one(
             barrier_all(l4);
             batch.flushed();
         }
-        scratch_want = scratch_size.max(batch::ARENA_MIN);
+        let least = if safe::on() { safe::ARENA_MIN } else { batch::ARENA_MIN };
+        scratch_want = scratch_size.max(least);
     }
     let scratch_fits = store
         .scratch
@@ -683,9 +819,16 @@ fn build_one(
             built: false,
             updatable: false,
             shape: 0,
+            names: Vec::new(),
+            refits: 0,
+            fast: false,
+            shared: false,
         };
         if let Some(old) = store.scratch.replace(fresh) {
             host.keep(&old.buffer);
+            if safe::on() {
+                store.held.give_arena(frame, old.buffer, old.size);
+            }
         }
     }
     let (Some(result), Some(scratch)) = (store.by_title.get(&dest), store.scratch.as_ref()) else {
@@ -718,9 +861,14 @@ fn build_one(
         host.keep(upload);
     }
     if let Some(st) = store.by_title.get_mut(&dest) {
+        if matches!(b, Build::Top { .. }) {
+            st.names = names;
+        }
         st.built = true;
         st.updatable = refit::host_flags(title_flags, refit) & refit::ALLOW_UPDATE != 0;
         st.shape = shape;
+        st.refits = if refit { source_refits.saturating_add(1) } else { 0 };
+        st.fast = fast_now;
     }
     match b {
         _ if refit => {
@@ -757,7 +905,7 @@ fn unpacked(
         let flip = packed::flips(g.stride);
         let ix = packed::indices(g.index_buffer, tris, g.vertex_count, flip, &mut read)?;
         let bytes: Vec<u8> = ix.iter().flat_map(|i| i.to_le_bytes()).collect();
-        let Some(va) = upload(&bytes, uploads) else {
+        let Some(va) = upload(host, &bytes, uploads) else {
             return Ok(None);
         };
         PACKED_INDICES.fetch_add(1, Ordering::Relaxed);
@@ -765,6 +913,14 @@ fn unpacked(
         (va, packed::R16_UINT)
     } else {
         let len = u64::from(g.index_count) * index_size(g.index_format);
+        if safe::on() && g.index_buffer != 0 {
+            let mut ix = vec![0u8; len as usize];
+            let size = index_size(g.index_format) as usize;
+            if !read(g.index_buffer, &mut ix) || !safe::index_range_ok(&ix, size, g.vertex_count) {
+                SAFE_REFUSED.fetch_add(1, Ordering::Relaxed);
+                return Ok(None);
+            }
+        }
         let Some(va) = host_address(host, g.index_buffer, len) else {
             return Ok(None);
         };
@@ -773,7 +929,7 @@ fn unpacked(
     let vb = if g.vertex_format == packed::QUANTIZED_POSITIONS {
         let ps = packed::positions(g.vertex_buffer, g.vertex_count, stride, &mut read)?;
         let bytes: Vec<u8> = ps.iter().flatten().flat_map(|c| c.to_le_bytes()).collect();
-        let Some(va) = upload(&bytes, uploads) else {
+        let Some(va) = upload(host, &bytes, uploads) else {
             return Ok(None);
         };
         PACKED_POSITIONS.fetch_add(1, Ordering::Relaxed);
@@ -795,8 +951,19 @@ fn unpacked(
     Ok(Some((ib, vb)))
 }
 
-/// `bytes` in a fresh upload buffer held in `uploads`: its host address.
-fn upload(bytes: &[u8], uploads: &mut Vec<ID3D12Resource>) -> Option<u64> {
+/// Whether a build of `need` bytes goes into the buffer it had (`have`
+/// bytes): not when it is too small, nor when a copy shares it (the copy
+/// keeps that one).
+fn result_fits(have: u64, shared: bool, need: u64) -> bool {
+    have >= need && !shared
+}
+
+/// `bytes` in a fresh upload buffer held in `uploads` (with
+/// `VICTORY_NATIVE_BVH_POOLED`, in the list's scratch): its host address.
+fn upload(host: &crate::host::HostList, bytes: &[u8], uploads: &mut Vec<ID3D12Resource>) -> Option<u64> {
+    if pooled::on() {
+        return pooled::upload(host, bytes);
+    }
     let (buffer, data) = crate::host::host()?.upload_buffer(bytes.len().max(4) as u64)?;
     // SAFETY: the mapped upload buffer holds at least `bytes`.
     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len()) };
@@ -880,13 +1047,26 @@ pub(crate) fn top_level(address: u64) -> Option<u64> {
         return None;
     }
     let mut store = STORE.lock().unwrap_or_else(|e| e.into_inner());
-    let st = store.as_mut()?.by_title.get_mut(&address)?;
+    let by_title = &mut store.as_mut()?.by_title;
+    let st = by_title.get_mut(&address)?;
     if !st.top_built {
         return None;
     }
-    st.used = crate::queue::presented();
+    let frame = crate::queue::presented();
+    let first_today = st.used != frame;
+    st.used = frame;
     // SAFETY: a live buffer.
-    Some(unsafe { st.buffer.GetGPUVirtualAddress() })
+    let va = unsafe { st.buffer.GetGPUVirtualAddress() };
+    if first_today && safe::on() {
+        // The bottom levels it names stay while it is traced ([`safe`]).
+        let names = st.names.clone();
+        for name in names {
+            if let Some(b) = by_title.get_mut(&name) {
+                b.used = frame;
+            }
+        }
+    }
+    Some(va)
 }
 
 /// How many top levels are kept, for `crate::rt_bind`'s summary.
@@ -937,11 +1117,11 @@ fn summary() {
         return;
     }
     *last = Some(now);
-    let kept = STORE
+    let (kept, held, pool) = STORE
         .lock()
         .ok()
-        .and_then(|s| s.as_ref().map(|s| s.by_title.len()))
-        .unwrap_or(0);
+        .and_then(|s| s.as_ref().map(|s| (s.by_title.len(), s.held.counts(), s.instance_pool.counts())))
+        .unwrap_or_default();
     tracing::info!(
         bottom = BUILT_BOTTOM.swap(0, Ordering::Relaxed),
         top = BUILT_TOP.swap(0, Ordering::Relaxed),
@@ -959,8 +1139,17 @@ fn summary() {
         packed_indices = PACKED_INDICES.swap(0, Ordering::Relaxed),
         packed_positions = PACKED_POSITIONS.swap(0, Ordering::Relaxed),
         packed_refused = PACKED_REFUSED.swap(0, Ordering::Relaxed),
+        safe_refused = SAFE_REFUSED.swap(0, Ordering::Relaxed),
+        safe_flags_cleared = SAFE_FLAGS.swap(0, Ordering::Relaxed),
+        quality_rebuilds = QUALITY_REBUILDS.swap(0, Ordering::Relaxed),
         structures_kept = kept,
         mb_live = BYTES.load(Ordering::Relaxed) >> 20,
+        held_buffers = held.0,
+        mb_held = held.1 >> 20,
+        scratch_arenas = held.2,
+        mb_scratch = held.3 >> 20,
+        pooled_arrays = pool.2,
+        mb_pooled = pool.3 >> 20,
         "native bvh: host structures built in the last 5 s"
     );
 }
@@ -1125,5 +1314,20 @@ mod tests {
         };
         assert_eq!((blas(0), mask(0)), (0xdead_0000, 0xff00_0007));
         assert_eq!((blas(1), mask(1)), (0, 0));
+    }
+
+    /// A copy shares its source's buffer: the source's next build goes into
+    /// a new one, so the copy keeps what it was made from (audit #12).
+    #[test]
+    fn a_shared_buffer_is_never_built_into_again() {
+        assert!(result_fits(1 << 20, false, 1 << 19));
+        assert!(!result_fits(1 << 20, true, 1 << 19), "a copy holds it");
+        assert!(!result_fits(1 << 18, false, 1 << 19), "too small");
+        assert!(!result_fits(0, false, 1), "an alias has no size of its own");
+    }
+
+    #[test]
+    fn the_instance_cap_is_dxr_s() {
+        assert_eq!(MAX_INSTANCES, 16_777_216);
     }
 }

@@ -36,6 +36,9 @@ pub(super) mod intersect;
 /// emitter's state.
 #[path = "glass_query.rs"]
 mod glass_query;
+pub use glass_query::ray_share;
+#[cfg(test)]
+pub(super) use glass_query::{shared_so_far, with_ray_share};
 
 /// DPP16 and DPP8 operand lowering, a child module so it shares the emitter's state.
 #[path = "dpp.rs"]
@@ -552,6 +555,8 @@ struct Lower<'a> {
     limit: limit_exits::LimitExits,
     /// Per-wave half-meet state ([`half_meet`]).
     meet: half_meet::HalfMeet,
+    /// A hit marker's kept indices part (`VICTORY_NATIVE_RAY_SHARE`, `glass_query`).
+    kept_ray: Option<(glass_query::RayKey, [V; 4])>,
     /// The paired form ([`with_paired_lanes`]): what the lowering keeps per lane for the other
     /// console lane of this thread, and whether the lane being lowered is the upper one (its
     /// console lane the host lane plus 32).
@@ -1572,6 +1577,7 @@ impl<'a> Lower<'a> {
             jump_loops: None,
             limit: limit_exits::LimitExits::default(),
             meet,
+            kept_ray: None,
             twin: paired.then(Box::default),
             upper: false,
             thread_live: None,
@@ -2454,6 +2460,7 @@ impl<'a> Lower<'a> {
             self.cur_ir = b;
             self.exchange_entry(b);
             self.meet.lds_run = None;
+            self.kept_ray = None;
             let preds: Vec<usize> = p.blocks[b]
                 .preds
                 .iter()
