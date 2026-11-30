@@ -66,7 +66,7 @@ pub(crate) enum Taken<T> {
 /// Since the last line: aside passes begun; taken ready; binds that waited (and us waited);
 /// fallbacks by cause: not asked, timed out, stale; passes skipped (ranges held by a stalled
 /// aside pass).
-static COUNTS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+static COUNTS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 const BEGUN: usize = 0;
 const READY: usize = 1;
 const WAITED: usize = 2;
@@ -76,6 +76,18 @@ const TIMED_OUT: usize = 5;
 const STALE: usize = 6;
 const SKIPPED: usize = 7;
 const STALE_HEAP: usize = 8;
+const LATE_BINDS: usize = 9;
+const LATE_SLOTS: usize = 10;
+
+/// Taken ready with `slots` title slots whose buffer view was written between the aside pass
+/// and this bind: the views the bind's copies follow are one present old for them (the next
+/// pass takes them up).
+pub(crate) fn late(slots: usize) {
+    if slots > 0 {
+        COUNTS[LATE_BINDS].fetch_add(1, Relaxed);
+        COUNTS[LATE_SLOTS].fetch_add(slots as u64, Relaxed);
+    }
+}
 
 impl<T: Send + 'static> Aside<T> {
     pub(crate) const fn new() -> Self {
@@ -180,7 +192,8 @@ pub(crate) fn line() {
     let c = COUNTS.each_ref().map(|c| c.swap(0, Relaxed));
     let text = format!(
         "heap buffers pass aside (VICTORY_HEAP_PASS_ASIDE=1, wait {} us) in 5 s: {} begun at present, {} taken ready; \
-         {} binds waited {:.1} ms in all; inline: {} none asked, {} timed out, {} for another heap, {} stale; {} passes skipped (ranges held)",
+         {} binds waited {:.1} ms in all; inline: {} none asked, {} timed out, {} for another heap, {} stale; {} passes skipped (ranges held); \
+         views written between the aside pass and the bind: {} slots in {} of the ready binds",
         WAIT_US.get(),
         c[BEGUN],
         c[READY],
@@ -191,6 +204,8 @@ pub(crate) fn line() {
         c[STALE_HEAP],
         c[STALE],
         c[SKIPPED],
+        c[LATE_SLOTS],
+        c[LATE_BINDS],
     );
     if c[TIMED_OUT] + c[SKIPPED] > 0 {
         tracing::warn!("{text}");
@@ -305,6 +320,15 @@ mod tests {
         assert_eq!(predict(a, a), a, "one heap");
         assert_eq!(predict(a, b), a, "turns: b now, a next");
         assert_eq!(predict(b, a), b);
+    }
+
+    #[test]
+    fn views_written_before_the_bind_are_counted_per_bind() {
+        let (slots, binds) = (COUNTS[LATE_SLOTS].load(Relaxed), COUNTS[LATE_BINDS].load(Relaxed));
+        late(0);
+        late(5);
+        assert_eq!(COUNTS[LATE_SLOTS].load(Relaxed) - slots, 5);
+        assert_eq!(COUNTS[LATE_BINDS].load(Relaxed) - binds, 1);
     }
 
     #[test]

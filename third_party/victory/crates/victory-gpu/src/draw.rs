@@ -1080,6 +1080,7 @@ fn heap_pass_bind(
     }
     let core = match ASIDE.take(host.id(), aside::wait_bound()) {
         Taken::Ready((core, spans)) => {
+            aside::late(host.buffer_changes_waiting());
             for (shadow, from, to) in &spans {
                 sink(shadow, *from, *to);
             }
