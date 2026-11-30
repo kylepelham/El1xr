@@ -197,6 +197,8 @@ mod screenshot;
 #[cfg(windows)]
 mod snap;
 #[cfg(windows)]
+pub mod serve;
+#[cfg(windows)]
 mod scratch_spare;
 #[cfg(windows)]
 mod indirect;
@@ -258,11 +260,14 @@ mod table_null;
 #[cfg(windows)]
 mod readable_once;
 #[cfg(windows)]
+mod reap_idle;
+#[cfg(windows)]
 mod dlss;
 #[cfg(windows)]
 pub mod framegen;
 #[cfg(windows)]
 mod dlssg;
+mod dlssg_status;
 #[cfg(windows)]
 mod streamline;
 #[cfg(windows)]
@@ -284,6 +289,7 @@ pub mod camera_mv;
 mod sampler;
 #[cfg(windows)]
 pub mod shader_cache;
+pub mod rt_budget;
 pub mod rt_cache;
 #[cfg(windows)]
 mod shader_pack;
@@ -316,6 +322,8 @@ mod memory;
 pub mod bvh_premap;
 #[cfg(windows)]
 mod bvh_declare;
+#[cfg(windows)]
+mod bvh_refresh_once;
 #[cfg(windows)]
 mod skin_fill;
 #[cfg(windows)]

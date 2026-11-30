@@ -65,8 +65,14 @@ pub(super) fn cap(named: u32, pixel: bool, narrow: bool, traces: bool, room: u32
 }
 
 impl Lower<'_> {
-    /// This program's iteration limit.
+    /// This program's iteration limit: its own when `VICTORY_SHADER_LOOP_LIMIT_OF` names one
+    /// and no limit is named for all ([`super::super::program_loop`]).
     pub(super) fn loop_cap(&self) -> u32 {
+        if super::super::loop_limit() == LOOP_LIMIT
+            && let Some(limit) = super::super::program_loop::here()
+        {
+            return limit;
+        }
         cap(
             super::super::loop_limit(),
             self.s.pixel,
