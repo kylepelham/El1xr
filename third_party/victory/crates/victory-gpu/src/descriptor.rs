@@ -1683,6 +1683,22 @@ pub(crate) fn record_at(handle: u64) -> [u32; 3] {
     unsafe { (handle as *const [u32; 3]).read_unaligned() }
 }
 
+/// What a record is (`crate::table_miss`): 0 no view of ours, 1 a table entry, 2 a constant
+/// buffer view named whole, 3 a view of placed memory named whole.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn record_kind(record: [u32; 3]) -> u8 {
+    let [tag, _, generation] = record;
+    if tag != VIEW_TAG {
+        return 0;
+    }
+    match generation >> KIND_SHIFT {
+        0 => 1,
+        CONSTANT => 2,
+        PLACED => 3,
+        _ => 0,
+    }
+}
+
 /// The view table entry a record names, if it names one (not a view named
 /// whole in its record, not a record of no view).
 #[cfg_attr(not(windows), allow(dead_code))]

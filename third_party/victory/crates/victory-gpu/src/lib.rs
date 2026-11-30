@@ -112,6 +112,9 @@ mod brlock;
 #[cfg(windows)]
 mod table_cbv_fast;
 mod table_prof;
+mod indirect_prof;
+#[cfg(windows)]
+mod table_miss;
 #[cfg(windows)]
 mod heap_mirror_why;
 #[cfg(windows)]
@@ -339,6 +342,8 @@ mod working_set_floor;
 mod shadow;
 #[cfg(windows)]
 mod copy_profile;
+#[cfg(windows)]
+mod copy_again;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod trace_va;
 #[cfg(windows)]
