@@ -204,7 +204,22 @@ if ($useDiag) {
 
 # Always ask cargo unless -SkipBuild is passed: cargo does nothing when victory.exe is current, and rebuilds it after
 # a pull that changes third_party/victory (an old victory.exe would ignore the settings the new tree reads).
-Write-Host 'El1xr by Bone/Nevaa, running on VIctory (Marvisak and contributors).'
+# The version: the VERSION file of a release package (tools/package_release.py), else git describe of this checkout.
+$versionFile = Join-Path $repo 'VERSION'
+$el1xrVersion = if (Test-Path -LiteralPath $versionFile -PathType Leaf) { (Get-Content -LiteralPath $versionFile -TotalCount 1).Trim() } else { '' }
+if (-not $el1xrVersion -and (Get-Command git -ErrorAction SilentlyContinue)) {
+    $prevErrorAction = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $el1xrVersion = (& git -C $repo describe --tags --match 'v[0-9]*' --always --dirty 2>$null | Select-Object -First 1)
+    } catch {
+        $el1xrVersion = ''
+    } finally {
+        $ErrorActionPreference = $prevErrorAction
+    }
+}
+if (-not $el1xrVersion) { $el1xrVersion = 'dev' }
+Write-Host "El1xr $el1xrVersion by Bone/Nevaa, running on VIctory (Marvisak and contributors)."
 # Windows resets the GPU after 2 s without a response (TDR); some of the title's GPU work (shader warm-up, the BVH
 # builder, long compute chains) can run longer on the first frames, which ends the run with DXGI_ERROR_DEVICE_HUNG
 # (0x887A0006). 10 s is what the maintainers run with.
