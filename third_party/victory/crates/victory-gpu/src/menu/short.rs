@@ -320,6 +320,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_SCC_SHIFT_ADD", "Fixes the carry flag of shift-and-add shader instructions."),
     ("VICTORY_SCC_SIGNED_ADD", "Sets signed overflow SCC on s_add_i32, s_sub_i32 and s_addk_i32."),
     ("VICTORY_SCOPED_FLUSH", "CPU copies into game memory flush only the host copies they overlap."),
+    ("VICTORY_SCOPED_WRITES", "A title buffer copy forgets only the textures it writes."),
     ("VICTORY_SCRATCH_AT_LANDING", "Returns a list's scratch memory when its submission finishes."),
     ("VICTORY_SCRUB_KEEP_INT", "Skips NaN scrubbing on integer bitmask and packed R9G9B9E5 image stores."),
     ("VICTORY_SELECT_ARMS", "Guarded shader code skips selects its own guard already decides."),

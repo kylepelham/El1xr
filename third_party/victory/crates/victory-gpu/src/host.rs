@@ -6692,7 +6692,7 @@ impl HostList {
                     continue;
                 }
                 Step::Texture(upload) => {
-                    if batch.texture_due(&upload.staging) {
+                    if batch.texture_due_staged(&upload.staging) {
                         if gate.pending() {
                             ask_aside::held();
                             batch.held.push(upload.staging.clone());
@@ -7009,6 +7009,8 @@ struct Batch {
     ops: CopyOps<std::sync::Arc<crate::shadow::Shadow>>,
     /// Staging buffers (by address) refreshed since the last title write.
     textures: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
+    /// (`VICTORY_SCOPED_WRITES`) Of `textures`, their title memory.
+    texture_spans: crate::bind_hash::Map<usize, (usize, usize)>,
     /// Due staging buffers deferred until the next title write or flush.
     pending_textures: Vec<std::sync::Arc<crate::texture::Staging>>,
     /// (`VICTORY_ASK_ASIDE`) Due staging buffers noted before the asking was joined.
@@ -9639,6 +9641,8 @@ mod step_reads;
 mod run_split;
 #[path = "host_scoped_flush.rs"]
 mod scoped_flush;
+#[path = "host_scoped_writes.rs"]
+mod scoped_writes;
 #[path = "host_refresh_runs.rs"]
 mod refresh_runs;
 #[path = "host_keep_ahead.rs"]

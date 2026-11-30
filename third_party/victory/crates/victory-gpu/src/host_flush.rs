@@ -520,6 +520,7 @@ pub(super) fn log(frames: f64) {
     crate::shadow::refresh_stamp::line(frames);
     crate::shadow::refresh_gaps::line(frames);
     super::scoped_flush::line(frames);
+    super::scoped_writes::line(frames);
     super::refresh_runs::line(frames);
     fanout::line(frames);
     crate::compare_apart::line(frames);
