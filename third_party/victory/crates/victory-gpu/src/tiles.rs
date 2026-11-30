@@ -843,6 +843,7 @@ impl Tiled {
         crate::host::send_thread::wait_idle();
         ahead::waited(began);
         let mut mapped = 0u32;
+        crate::submit_gap::op(crate::submit_gap::Op::Tiles);
         for (_, mut batch) in batches {
             let began = serial::call(serial::on(), || {
                 let began = std::time::Instant::now();

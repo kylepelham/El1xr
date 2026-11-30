@@ -77,6 +77,18 @@ pub(super) trait Work: Send + 'static {
     fn run(&mut self) -> Result<(), String>;
     /// After a panic in `run`: signals what it reserved if `run` did not.
     fn rescue(&mut self);
+    /// (`VICTORY_SEND_COALESCE`) Takes `next`, handed over right behind it,
+    /// into this item's run; `Err(next)` when the two cannot go together.
+    fn absorb(&mut self, next: Self) -> Result<(), Self>
+    where
+        Self: Sized,
+    {
+        Err(next)
+    }
+    /// Items `absorb` took into this one.
+    fn absorbed(&self) -> u64 {
+        0
+    }
     /// Ends the run (after the job was booked as done).
     fn failed(what: &str);
 }
@@ -212,12 +224,19 @@ impl<W: Work> Sender<W> {
         loop {
             let mut job = {
                 let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                loop {
+                let mut job = loop {
                     if let Some(job) = state.jobs.pop_front() {
                         break job;
                     }
                     state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
+                };
+                while let Some(next) = state.jobs.pop_front() {
+                    if let Err(next) = job.absorb(next) {
+                        state.jobs.push_front(next);
+                        break;
+                    }
                 }
+                job
             };
             // Out of order is counted and said, then run anyway: holding it
             // back would leave its fence value unsignalled.
@@ -233,6 +252,7 @@ impl<W: Work> Sender<W> {
                 }
             }
             let count_job = job.is_job();
+            let items = 1 + job.absorbed();
             let began = Instant::now();
             let failure = match std::panic::catch_unwind(AssertUnwindSafe(|| job.run())) {
                 Ok(Ok(())) => None,
@@ -244,10 +264,10 @@ impl<W: Work> Sender<W> {
             };
             drop(job);
             if count_job {
-                self.stats[JOBS].fetch_add(1, Ordering::Relaxed);
+                self.stats[JOBS].fetch_add(items, Ordering::Relaxed);
                 self.stats[BUSY_NS].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
-            self.state.lock().unwrap_or_else(|e| e.into_inner()).done += 1;
+            self.state.lock().unwrap_or_else(|e| e.into_inner()).done += items;
             self.idle.notify_all();
             if let Some(what) = failure {
                 self.stats[FAILED].fetch_add(1, Ordering::Relaxed);
@@ -278,6 +298,10 @@ pub(super) struct Job {
     apart: Option<ID3D12CommandList>,
     fence: u64,
     signalled: bool,
+    /// (`VICTORY_SEND_COALESCE`) Jobs taken along: their lists, sent in the
+    /// same call behind this job's, and their fence values, signalled after
+    /// this job's in order.
+    more: Vec<(Vec<Option<ID3D12CommandList>>, u64)>,
 }
 
 /// A job's steps in order: `record` (the card's lists), then `send` (lists,
@@ -316,9 +340,14 @@ impl Work for Job {
             || {
                 // SAFETY: closed lists (the card's recorded just now); the fence is ours.
                 let sent = unsafe {
-                    host.queue.ExecuteCommandLists(&self.lists);
+                    if self.more.is_empty() {
+                        crate::submit_gap::execute(&host.queue, &self.lists);
+                    } else {
+                        let all = crate::send_coalesce::lists(&self.lists, &self.more);
+                        crate::submit_gap::execute(&host.queue, &all);
+                    }
                     crate::compare_apart::send(&host.queue, &self.apart);
-                    host.queue.Signal(&host.fence, fence)
+                    crate::send_coalesce::signal(&host.queue, &host.fence, fence, &self.more)
                 };
                 signalled.set(true);
                 host.card_sent();
@@ -336,9 +365,31 @@ impl Work for Job {
 
     fn rescue(&mut self) {
         if !self.signalled {
-            // SAFETY: our queue and fence; the value was reserved for this job.
-            let _ = unsafe { self.host.queue.Signal(&self.host.fence, self.fence) };
+            // SAFETY: our queue and fence; the values were reserved for these jobs.
+            let _ = unsafe { crate::send_coalesce::signal(&self.host.queue, &self.host.fence, self.fence, &self.more) };
         }
+    }
+
+    fn absorb(&mut self, next: Self) -> Result<(), Self> {
+        let last = self.more.last().map_or(self.fence, |m| m.1);
+        let lists = self.lists.len() + self.more.iter().map(|m| m.0.len()).sum::<usize>();
+        let alone = |j: &Job| j.card.is_none() && j.apart.is_none() && j.more.is_empty();
+        if !crate::send_coalesce::may(self.more.len(), lists + next.lists.len())
+            || !alone(&next)
+            || self.card.is_some()
+            || self.apart.is_some()
+            || next.fence <= last
+            || !std::ptr::eq(self.host, next.host)
+        {
+            return Err(next);
+        }
+        crate::send_coalesce::taken();
+        self.more.push((next.lists, next.fence));
+        Ok(())
+    }
+
+    fn absorbed(&self) -> u64 {
+        self.more.len() as u64
     }
 
     fn failed(what: &str) {
@@ -351,13 +402,16 @@ impl Work for Job {
 enum SendItem {
     Submit(Job),
     Tiles(Vec<crate::tiles::batch_send::Op>),
+    /// (`VICTORY_PRELUDE_SEND=1`) A prelude to record, handed over ahead of
+    /// the submission whose lists include it.
+    Prelude(super::prelude_send::Record),
 }
 
 impl Work for SendItem {
     fn fence(&self) -> Option<u64> {
         match self {
             SendItem::Submit(job) => job.fence(),
-            SendItem::Tiles(_) => None,
+            SendItem::Tiles(_) | SendItem::Prelude(_) => None,
         }
     }
 
@@ -372,12 +426,27 @@ impl Work for SendItem {
                 crate::tiles::batch_send::run_batch(ops);
                 Ok(())
             }
+            SendItem::Prelude(record) => record.run(),
         }
     }
 
     fn rescue(&mut self) {
         if let SendItem::Submit(job) = self {
             job.rescue();
+        }
+    }
+
+    fn absorb(&mut self, next: Self) -> Result<(), Self> {
+        match (self, next) {
+            (SendItem::Submit(job), SendItem::Submit(next)) => job.absorb(next).map_err(SendItem::Submit),
+            (_, next) => Err(next),
+        }
+    }
+
+    fn absorbed(&self) -> u64 {
+        match self {
+            SendItem::Submit(job) => job.absorbed(),
+            SendItem::Tiles(_) | SendItem::Prelude(_) => 0,
         }
     }
 
@@ -429,6 +498,17 @@ impl Sender<SendItem> {
 
 static SEND: Sender<SendItem> = Sender::new("victory-send");
 
+/// (`VICTORY_PRELUDE_SEND=1`) Hands `record` to the thread, which records it
+/// before anything handed over after it; recorded here if the thread could
+/// not be made. `Err` with the run's failure when that recording failed.
+pub(super) fn record_prelude(record: super::prelude_send::Record) -> Result<(), String> {
+    super::prelude_send::handed(record.list());
+    match SEND.hand_over(SendItem::Prelude(record)) {
+        Ok(()) => Ok(()),
+        Err(mut item) => item.run(),
+    }
+}
+
 /// With the switch, for the host every run has: `note` (what is noted as
 /// submitted at `fence`), then `lists` and `apart` handed to the thread,
 /// which sends them and signals `fence`; true. False with nothing done
@@ -455,6 +535,7 @@ pub(super) fn send_ahead(
         apart: apart.take(),
         fence,
         signalled: false,
+        more: Vec::new(),
     };
     let carded = job.card.is_some();
     match SEND.hand_over(SendItem::Submit(job)) {
@@ -520,6 +601,7 @@ pub(super) fn line(frames: f64) {
         return;
     }
     let frames = frames.max(1.0);
+    crate::send_coalesce::line(frames);
     tracing::info!(
         "submissions sent by a thread of their own per frame (VICTORY_SEND_THREAD=1): {:.1} jobs, {:.2} ms in the sends on it, \
          {:.2} ms waited for it in {:.1} waits before other work went to the queue, {} out of order, {} failed",

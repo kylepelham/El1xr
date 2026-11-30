@@ -28,6 +28,8 @@ def _dossier_de_test(variable, prefixe):
 # Tests déterministes : El1xr gère seul le runtime GDK, même si Gaming Services est
 # installé. Les tests de délégation lancent un sous-processus avec la valeur "1".
 os.environ.setdefault("ANYXBOXX_SYSTEM_RUNTIME", "0")
+# The live gpud (if one runs on this PC) owns the card: tests that take the gpu lock must not be refused by it.
+os.environ["ANYXBOXX_GPUD_CHECK"] = "0"
 # Un test qui passe par dev.py run_bench ne tue jamais les builds de la machine pour faire de la place
 # en mémoire engagée (dev_throttle.make_room) : il n'en demande aucune.
 os.environ["ANYXBOXX_GAME_COMMIT_GB"] = "0"

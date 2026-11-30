@@ -264,7 +264,43 @@ fn without_the_proxy_everything_is_a_no_op() {
     before_present();
     after_present();
     assert!(SESSION.lock().unwrap().is_none());
-    assert_eq!(frames_to_generate().clamp(1, 3), frames_to_generate());
+    assert_eq!(frames_to_generate().clamp(1, MAX_GENERATED), frames_to_generate());
+}
+
+#[test]
+fn the_multiplier_names_generated_frames() {
+    assert_eq!(mult_bits(Some("2")), 1);
+    assert_eq!(mult_bits(Some(" 6 ")), 5);
+    assert_eq!(mult_bits(Some("4")), 3);
+    assert_eq!(mult_bits(Some("auto")), MULT_AUTO);
+    assert_eq!(mult_bits(Some("7")), u64::from(frames_to_generate()));
+    assert_eq!(mult_bits(Some("1")), u64::from(frames_to_generate()));
+    assert_eq!(mult_bits(None), u64::from(frames_to_generate()));
+    assert_eq!(mult_bits(Some("")), u64::from(frames_to_generate()));
+}
+
+#[test]
+fn the_multiplier_never_goes_above_the_device() {
+    let on = sl::DLSSG_MODE_ON;
+    // RTX 40: 2x only, whatever is asked.
+    assert_eq!(pick_frames(Some(5), 1, false), (on, 1));
+    assert_eq!(pick_frames(None, 1, false), (on, 1));
+    // RTX 50: up to 6x.
+    assert_eq!(pick_frames(Some(5), 5, false), (on, 5));
+    assert_eq!(pick_frames(Some(2), 5, false), (on, 2));
+    assert_eq!(pick_frames(Some(9), 7, false), (on, MAX_GENERATED));
+    // Not read yet: 2x until the device says more.
+    assert_eq!(pick_frames(Some(3), 0, false), (on, 1));
+    // Auto: Dynamic MFG where the device has it, else its most.
+    assert_eq!(pick_frames(None, 5, true), (sl::DLSSG_MODE_DYNAMIC, 5));
+    assert_eq!(pick_frames(None, 3, false), (on, 3));
+    assert_eq!(mult_name(on, 3), "4x");
+    assert_eq!(mult_name(sl::DLSSG_MODE_DYNAMIC, 5), "dynamic");
+}
+
+#[test]
+fn the_multiplier_is_live() {
+    victory_core::settings::check_live("VICTORY_FRAME_GEN_MULT", "6", asked_frames, Some(frames_to_generate()), Some(5));
 }
 
 /// The microbenchmark (not the game; take the `gpu` lock): Streamline from

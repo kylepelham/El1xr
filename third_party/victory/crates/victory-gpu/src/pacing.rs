@@ -308,6 +308,7 @@ fn present_paced(swap_chain: &IDXGISwapChain3, ready: Instant, ticket: Option<u6
     if dlssg {
         crate::dlssg::before_present();
     }
+    crate::submit_gap::op(crate::submit_gap::Op::Present);
     // SAFETY: our swap chain; its buffer was written and moved to the present state.
     let _ = unsafe { swap_chain.Present(sync, flags) };
     if dlssg {
