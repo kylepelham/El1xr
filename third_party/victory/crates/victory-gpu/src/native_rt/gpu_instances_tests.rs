@@ -52,7 +52,7 @@ fn on_warp(instances: &[[u8; 64]], pairs: Vec<(u64, u64)>) -> Option<Vec<u8>> {
             return None;
         };
         let mut device: Option<ID3D12Device> = None;
-        if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() {
+        if crate::no_card::D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() {
             eprintln!("no WARP device: skipped");
             return None;
         }
