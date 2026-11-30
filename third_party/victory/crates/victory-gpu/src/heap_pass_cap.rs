@@ -139,7 +139,8 @@ pub(crate) fn cut<C>(
     due: Vec<u32>,
     left_to_draws: impl Fn(u32) -> bool,
 ) -> Vec<u32> {
-    let cap = cap();
+    // `VICTORY_HEAP_PASS_CAP_US`: the time budget bounds every slot (`heap_pass_time`).
+    let (cap, index_all_now) = crate::heap_pass_time::limits(cap(), index_all(), crate::heap_pass_time::budget());
     if cap == 0 && picked.carry.is_empty() {
         return due;
     }
@@ -175,7 +176,7 @@ pub(crate) fn cut<C>(
     let cap = cap as usize;
     // Taken: `index[..take_index]` and `tabled[..take_tabled]`; the rest is left.
     let (take_index, take_tabled) = if index.len() > cap {
-        (if index_all() { index.len() } else { cap }, 0)
+        (if index_all_now { index.len() } else { cap }, 0)
     } else {
         (index.len(), (cap - index.len()).min(tabled.len()))
     };
@@ -254,7 +255,8 @@ fn cut_sorted(
     due: Vec<u32>,
     left_to_draws: impl Fn(u32) -> bool,
 ) -> Vec<u32> {
-    let cap = cap();
+    // `VICTORY_HEAP_PASS_CAP_US`: the time budget bounds every slot (`heap_pass_time`).
+    let (cap, index_all_now) = crate::heap_pass_time::limits(cap(), index_all(), crate::heap_pass_time::budget());
     if cap == 0 && carry_in.is_empty() {
         return due;
     }
@@ -277,7 +279,7 @@ fn cut_sorted(
     // What waits longest is taken first (then by slot), so no slot is left for good.
     let by_age = |v: &mut Vec<(u32, u64)>| v.sort_unstable_by_key(|&(s, at)| (at, s));
     if taken.len() > cap {
-        if !index_all() {
+        if !index_all_now {
             by_age(&mut taken);
             index_left = taken.split_off(cap);
         }
@@ -685,5 +687,33 @@ mod tests {
         TEST_CAP.set(None);
         TEST_INDEX.set(None);
         TEST_ORDERED.set(None);
+    }
+
+    /// (`VICTORY_HEAP_PASS_CAP_US`) With a time budget, a pass takes at most that many slots,
+    /// index-picked ones too, oldest first; every slot due is taken within a few passes.
+    #[test]
+    fn the_time_budget_caps_index_slots_too_and_every_slot_is_taken() {
+        for ordered in [false, true] {
+            TEST_CAP.set(Some(2048));
+            TEST_INDEX.set(Some(true));
+            TEST_ORDERED.set(Some(ordered));
+            // 2,500 us at 10 us a slot: 250, under the floor of 256.
+            crate::heap_pass_time::with_test_us(Some(2500), 10_000, || {
+                let mut p: Picked<u32> = Picked::new(false);
+                let mut taken = std::collections::BTreeSet::new();
+                let first = cut(&mut p, (0..1000).collect(), |s| s % 2 == 0);
+                assert_eq!(first.len(), 256, "ordered: {ordered}");
+                assert!(first.iter().any(|s| s % 2 == 1), "index-picked slots are cut too");
+                taken.extend(first);
+                for _ in 0..4 {
+                    taken.extend(cut(&mut p, Vec::new(), |s| s % 2 == 0));
+                }
+                assert_eq!(taken.len(), 1000, "ordered: {ordered}");
+                assert!(p.carry.is_empty());
+            });
+            TEST_CAP.set(None);
+            TEST_INDEX.set(None);
+            TEST_ORDERED.set(None);
+        }
     }
 }

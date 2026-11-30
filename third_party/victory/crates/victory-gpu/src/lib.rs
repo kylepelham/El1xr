@@ -292,6 +292,8 @@ mod heap_pass;
 mod heap_pass_split;
 /// (heappass, #481; mandy `d367675c`) `VICTORY_HEAP_SPAN_COUNTS`: heap buffer spans worked out again less often.
 mod heap_span_counts;
+/// (heappass, #481) `VICTORY_HEAP_PASS_CAP_US`: the heap-buffers pass capped by time.
+mod heap_pass_time;
 pub mod query;
 pub mod queue;
 /// (mandy 6e80eb8648) `VICTORY_ALIAS_LATER=1`: page-mapping copies mapped behind the title's call.
