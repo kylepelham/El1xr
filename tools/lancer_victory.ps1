@@ -482,6 +482,50 @@ if (-not $NoTunedSettings) {
         Set-Item -Path "Env:$name" -Value $tuned[$name]
     }
 }
+# (lowmem #463) Low-memory profile: on a PC with under 48 GB of RAM or a commit limit (RAM + page file) under 96 GB,
+# the pools and caches that hold the PC's commit are kept small, so the run does not end when commit runs out (Joe's
+# 31 GB PC: 32 GB private, commit spent 2-3 min in). VICTORY_LOW_MEMORY = '1' forces it on, '0' off; unset: detected.
+# Before the settings file and -Override, so both still win over each of its values.
+$lowMemoryRamMb = 0
+$lowMemoryCommitMb = 0
+if ($env:VICTORY_LOW_MEMORY -ne '0' -and $env:VICTORY_LOW_MEMORY -ne '1') {
+    $os = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue
+    if ($os) {
+        $lowMemoryRamMb = [math]::Floor($os.TotalVisibleMemorySize / 1024)
+        $lowMemoryCommitMb = [math]::Floor($os.TotalVirtualMemorySize / 1024)
+    }
+    if ($env:EL1XR_TEST_RAM_MB) { $lowMemoryRamMb = [int64]$env:EL1XR_TEST_RAM_MB }
+    if ($env:EL1XR_TEST_COMMIT_MB) { $lowMemoryCommitMb = [int64]$env:EL1XR_TEST_COMMIT_MB }
+}
+$lowMemoryWhy = if ($env:VICTORY_LOW_MEMORY -eq '1') {
+    'forced on (VICTORY_LOW_MEMORY=1)'
+} elseif ($env:VICTORY_LOW_MEMORY -eq '0') {
+    ''
+} elseif ($lowMemoryRamMb -gt 0 -and $lowMemoryRamMb -lt 49152) {
+    "RAM $lowMemoryRamMb MB is under 48 GB (commit limit $lowMemoryCommitMb MB)"
+} elseif ($lowMemoryCommitMb -gt 0 -and $lowMemoryCommitMb -lt 98304) {
+    "commit limit $lowMemoryCommitMb MB (RAM + page file) is under 96 GB (RAM $lowMemoryRamMb MB)"
+} else {
+    ''
+}
+if ($lowMemoryWhy) {
+    $lowMemory = [ordered]@{
+        VICTORY_LIBRARY_CAP_MB        = '512'       # pipeline library file and its save buffer stay small (Joe: 698 MB)
+        VICTORY_POOL_SLACK_MB         = '65536'     # every pool keeps 1 empty 64 MB block instead of 4-16, trimmed every 5 s
+        VICTORY_STAGING_HOLD_MS       = '2000'      # kept staging buffers go after 2 s out of use (never a null slot)
+        VICTORY_IDLE_EVICT_S          = '5'         # host textures idle 5 s go (Joe: filled idle but held 2.5 GB); made again on a read
+        VICTORY_IDLE_EVICT_MB         = '0'         # ... always, not only under 6 GB free commit
+        VICTORY_TEXTURE_STAGE_MB      = '192'       # texture staging pool (as -Quality)
+        VICTORY_LIST_POOL_MB          = '256'       # list scratch pool (as -Quality)
+        VICTORY_CARD_WINDOW_UPLOAD_MB = '256'       # window upload slabs kept (512 by default)
+        VICTORY_REFUSAL_RELIEF        = '1'         # pools give empty blocks back on a refusal
+    }
+    foreach ($name in $lowMemory.Keys) {
+        Set-Item -Path "Env:$name" -Value $lowMemory[$name]
+    }
+    $env:VICTORY_LOW_MEMORY_PROFILE = $lowMemoryWhy
+    Write-Host "Low-memory profile on: $lowMemoryWhy. VICTORY_LOW_MEMORY=0 turns it off."
+}
 if ($Quality) {
     # Picture first: windows and buffers are read fresh each frame instead of kept as card copies (0 = no windows),
     # with more VRAM headroom for the textures. About half the frame rate of the default set.

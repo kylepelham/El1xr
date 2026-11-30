@@ -323,6 +323,13 @@ pub(crate) fn log_beside() {
 /// Logs one line, called every five seconds from the host's frame stats.
 pub(crate) fn log() {
     sampler();
+    // (lowmem #463) The launcher's low-memory profile, once: on and why.
+    static PROFILE: std::sync::Once = std::sync::Once::new();
+    PROFILE.call_once(|| {
+        if let Some(why) = victory_core::settings::get("VICTORY_LOW_MEMORY_PROFILE").filter(|w| !w.is_empty()) {
+            tracing::info!("low-memory profile on: {why} (pool slack, idle evict, staging hold, library cap; VICTORY_LOW_MEMORY=0 turns it off)");
+        }
+    });
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;

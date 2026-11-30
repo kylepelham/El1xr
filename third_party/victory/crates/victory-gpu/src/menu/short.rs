@@ -217,6 +217,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_LOOP_CAP_WATCH", "Logs which translated programs stop loops at the iteration limit."),
     ("VICTORY_LOOP_KEEP", "Loops cut at the iteration limit keep their result, not discarding."),
     ("VICTORY_LOOP_ROOM", "Iteration limit of translated pixel, vertex and mesh loops."),
+    ("VICTORY_LOW_MEMORY_PROFILE", "Why the launcher's low-memory profile is on (set by the launcher)."),
     ("VICTORY_MACHINE_LOAD", "Logs CPU load, ours and other programs', and the CPU clock every 5 s."),
     ("VICTORY_MAP_THREADS_ALL", "Runs the remaining memory mapping calls on the mapping threads too."),
     ("VICTORY_MASK_ELSEWHERE", "Computes lane masks read as numbers from their operands, not refusing."),
