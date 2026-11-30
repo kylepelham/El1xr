@@ -32,6 +32,30 @@ fn slots_follow_the_runs() {
     assert_eq!(s.begin(0x9_0000), None, "no slot left");
 }
 
+/// (auditfix #506) A list that goes gives a clean slot back; a later list at the same
+/// address starts clean instead of inheriting a lost slot; a used or lost slot stays out.
+#[test]
+fn a_gone_list_gives_its_clean_slot_back() {
+    let mut s = card_budget::Slots::default();
+    assert_eq!(s.begin(0x100), Some(0));
+    assert_eq!(s.begin(0x200), Some(1));
+    assert_eq!(s.begin(0x200), None, "0x200 lost");
+    assert_eq!(s.end(0x100), Some(0));
+    s.forget(0x100);
+    s.forget(0x200);
+    assert_eq!(s.begin(0x200), Some(0), "same address, fresh: the clean slot 0, not the lost one");
+    assert_eq!(s.begin(0x300), Some(2), "slot 1 was lost: kept out");
+    for i in 3..card_budget::SLOTS {
+        assert_eq!(s.begin(0x1000 + u64::from(i)), Some(i));
+    }
+    assert_eq!(s.begin(0x9_0000), None);
+    s.forget(0x1004);
+    assert_eq!(s.begin(0x9_0000), None, "a used slot stays out");
+    assert_eq!(s.end(0x1003), Some(3));
+    s.forget(0x1003);
+    assert_eq!(s.begin(0x9_0000), Some(3), "a slot given back past the last");
+}
+
 /// Draws and mesh records whose words the clamp charges and notes.
 fn records(ptr: *mut u8, n: usize) -> Vec<(u32, u32)> {
     let mut kinds = Vec::with_capacity(n);
