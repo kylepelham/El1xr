@@ -600,3 +600,61 @@ fn memo_keep_costs() {
     drop(title_buf);
     crate::resource::test_release_texture(image);
 }
+
+/// (tablereuse, `VICTORY_VIEW_CACHE_FAST`) A global view cache hit on one texture every thread
+/// reads (each thread its own key, so the shard locks are the threads' own), locked against the
+/// thread's host copy cache. Run alone:
+/// `cargo test -p victory-gpu --release --lib view_cache_fast_costs -- --ignored --nocapture`.
+#[test]
+#[ignore = "timing; run alone"]
+fn view_cache_fast_costs() {
+    let Some(cache) = super::cache() else {
+        return;
+    };
+    let Some(h) = crate::host::host() else {
+        return;
+    };
+    let image = crate::resource::test_lazy_texture();
+    let view = View::Shader(image as usize, None);
+    // Records new to a thread's memo, per frame (VIEW_MISS_DIAG, train, dock).
+    const PER_FRAME: f64 = 20_000.0;
+    for fast in [false, true] {
+        let name = if fast {
+            "view cache hit, shared texture, VIEW_CACHE_FAST"
+        } else {
+            "view cache hit, shared texture (locked, as before)"
+        };
+        line(name, PER_FRAME, |threads| {
+            run(
+                threads,
+                20_000,
+                |t| {
+                    super::super::view_cache_fast::force_for_test(Some(fast));
+                    crate::resource::host_side_fast::forget();
+                    // SAFETY: a heap the card does not see; one slot written per op.
+                    let heap: ID3D12DescriptorHeap = unsafe {
+                        h.device
+                            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                                NumDescriptors: 1,
+                                ..Default::default()
+                            })
+                            .unwrap()
+                    };
+                    // SAFETY: as above.
+                    let to = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+                    let key = [super::super::super::VIEW_TAG, 0x7f_9000 + t as u32, 21];
+                    (heap, to, key)
+                },
+                |(_, to, key), _| {
+                    std::hint::black_box(cache.copy_texture_memo(&view, *key, *to));
+                },
+                |_| {
+                    super::super::view_cache_fast::force_for_test(None);
+                    crate::resource::host_side_fast::forget();
+                },
+            )
+        });
+    }
+    crate::resource::test_release_texture(image);
+}
