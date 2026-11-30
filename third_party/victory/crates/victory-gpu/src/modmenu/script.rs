@@ -76,6 +76,10 @@ pub enum Action {
     /// `call=<hash>:<args>` and `dump` ([`super::rawcall`], with its switch on).
     Call(String),
     Dump,
+    /// `models`: the model table's keys sorted into vehicles and peds ([`super::rawcall`]).
+    Models,
+    /// `types`: the built-in Task type table ([`super::rawcall`]).
+    Types,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -265,6 +269,8 @@ fn action(name: &str, value: Option<&str>) -> Result<Action, String> {
             Action::Call(v.to_string())
         }
         "dump" => none(Action::Dump)?,
+        "models" => none(Action::Models)?,
+        "types" => none(Action::Types)?,
         "state" => none(Action::State)?,
         "exit" | "quit" => none(Action::Exit)?,
         _ => return Err(format!("{name}: no such action")),
@@ -336,6 +342,8 @@ pub fn rows(action: &Action) -> Result<Vec<(&'static str, String)>, String> {
         Action::Ped(false) => vec![("MOD_PED_SPAWN", "spawn".into())],
         Action::Call(v) => vec![("MOD_RAW_CALL", v.clone())],
         Action::Dump => vec![("MOD_RAW_CALL", "dump".into())],
+        Action::Models => vec![("MOD_RAW_CALL", "models".into())],
+        Action::Types => vec![("MOD_RAW_CALL", "types".into())],
         Action::Invincible(b) => vec![("MOD_GOD_MODE", onoff(*b))],
         Action::Wanted(n) => vec![("MOD_WANTED_LEVEL", n.to_string())],
         Action::HealthFull => vec![("MOD_HEALTH_REFILL", "refill".into())],
@@ -1143,7 +1151,7 @@ fn check(action: &Action, call: &mut Native, world: &mut dyn World) -> Result<St
                 .ok_or("no player position")?;
             Ok(format!("pos={}", xyz(at)))
         }
-        Action::Call(_) | Action::Dump => match super::rawcall::take_line() {
+        Action::Call(_) | Action::Dump | Action::Models | Action::Types => match super::rawcall::take_line() {
             Some(l) if l.contains("no call") || l.contains("no value") => Err(l),
             Some(l) => Ok(l),
             None if !super::rawcall::allowed() => Err(format!("runs only with {}=1", super::rawcall::VAR)),

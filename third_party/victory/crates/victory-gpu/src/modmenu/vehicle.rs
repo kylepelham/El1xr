@@ -406,7 +406,9 @@ pub fn refresh_real(read: impl FnOnce() -> Result<(Vec<u32>, usize, String), Str
 
 /// Reads `len` bytes of this process at `at` when they are committed and readable.
 pub fn live_read(at: usize, len: usize) -> Option<Vec<u8>> {
-    if at == 0 || !super::weather::readable(at, len) {
+    // A pointer field read as data can be anything (0xffff_ffff_ffff_ffff ended part 26b); only
+    // user-space ranges that do not wrap are asked about.
+    if at == 0 || at.checked_add(len).is_none_or(|e| e > 0x7fff_ffff_ffff) || !super::weather::readable(at, len) {
         return None;
     }
     let mut v = vec![0u8; len];
@@ -1121,6 +1123,13 @@ pub fn spawn_tick(call: &mut Native) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_reads_refuse_kernel_and_wrapping_ranges() {
+        assert_eq!(live_read(usize::MAX, 8), None);
+        assert_eq!(live_read(0xffff_8000_0000_0000, 8), None);
+        assert_eq!(live_read(0, 8), None);
+    }
 
     #[test]
     fn a_row_of_spawns_steps_sideways() {

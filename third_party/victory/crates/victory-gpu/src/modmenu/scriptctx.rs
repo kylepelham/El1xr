@@ -33,6 +33,14 @@ pub const KILLED: u8 = 7;
 /// with the default are lent.
 pub const VT_MAY_ACT: usize = 0x58;
 pub const ALWAYS: usize = 0x4870;
+/// The async natives (the creates that return a Task) call the context's vtable `+0x20` for the
+/// running program (`+0x4bec3c2`; it faulted reading 0x20 from our vtable-less context, part
+/// 26a). The lent context gets a vtable whose every slot is the title's own `mov rax, [rcx+0x38];
+/// ret` ([`GETTER`]), and its +0x38 a zeroed program: an empty type table, used only for
+/// non-negative type handles. A negative (built-in) type handle never reads it.
+pub const GETTER: usize = 0xc3f00;
+pub const CTX_SLOTS: usize = 0x40;
+pub const PROGRAM_SLOTS: usize = 0x60;
 pub const MAX_THREADS: usize = 1 << 16;
 
 fn le(read: Read, at: usize, n: usize) -> Option<u64> {
@@ -138,7 +146,12 @@ pub unsafe fn with<R>(base: usize, f: impl FnOnce() -> R) -> Result<R, String> {
     if !LENT.swap(true, std::sync::atomic::Ordering::Relaxed) {
         tracing::info!("mod menu: script context: lending script thread {id} ({thread:#x})");
     }
-    let ctx: [usize; 4] = [0, thread, 0, 0];
+    let program = [0usize; PROGRAM_SLOTS];
+    let vtable = [base + GETTER; 32];
+    let mut ctx = [0usize; CTX_SLOTS];
+    ctx[0] = vtable.as_ptr() as usize;
+    ctx[1] = thread;
+    ctx[7] = program.as_ptr() as usize;
     // SAFETY: as above; `ctx` outlives the call and the pointer is put back before it returns.
     unsafe { at.write(ctx.as_ptr() as usize) };
     let r = f();

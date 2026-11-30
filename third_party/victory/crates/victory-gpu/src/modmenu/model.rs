@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use super::queue::{Call, Outcome, Queue, Script};
-use super::{clock, finder, ped, pedspawn, rawcall, spot, stats, teleport, vehicle, weather};
+use super::{clock, finder, names, ped, pedspawn, rawcall, spot, stats, teleport, vehicle, weather};
 use crate::menu::model::{Applied, Apply, Info, Kind, MenuModel, SetError};
 
 /// What an option does.
@@ -638,12 +638,12 @@ pub const OPTIONS: &[Opt] = &[
             "MOD_VEHICLE_MODEL",
             "Player",
             "Vehicle model (unverified)",
-            "Picks the model Spawn vehicle spawns from the title's own vehicle registry (left and right step through it); named when the hash is a known name, else shown as its hash.",
+            "Picks a vehicle model by name from the 327 this build has (left and right step through them, sorted by name).",
             Kind::Choice(vehicle::PICK_CHOICES),
         ),
         effect: Effect::Own {
-            get: vehicle::pick_get,
-            set: vehicle::pick_set,
+            get: names::vehicle_get,
+            set: names::vehicle_set,
         },
         verified: false,
     },
@@ -708,12 +708,12 @@ pub const OPTIONS: &[Opt] = &[
             "MOD_PED_MODEL",
             "Player",
             "Ped model (unverified)",
-            "Picks the model Spawn ped spawns from the title's model registry (left and right step through it), shown as its hash.",
+            "Picks a ped model by name from the 800 named ones this build has (left and right step through them).",
             Kind::Choice(pedspawn::PICK_CHOICES),
         ),
         effect: Effect::Own {
-            get: pedspawn::pick_get,
-            set: pedspawn::pick_set,
+            get: names::ped_get,
+            set: names::ped_set,
         },
         verified: false,
     },
@@ -1197,6 +1197,10 @@ fn rawcall_set(v: &str) {
     }
     if v.trim() == "dump" {
         rawcall::queue_dump();
+    } else if v.trim() == "models" {
+        rawcall::queue_models();
+    } else if v.trim() == "types" {
+        rawcall::queue_types();
     } else if let Ok(spec) = rawcall::parse(v) {
         rawcall::queue(spec);
     }
