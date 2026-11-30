@@ -1257,18 +1257,22 @@ def _ask_session(args: argparse.Namespace) -> dict | None:
     if not (args.build or args.save or args.restart or args.until or args.seconds or times or args.pair
             or getattr(args, "clean_exit", False)):
         return None
+    profile = getattr(args, "profile", None) or "release"
+    if profile != "release" and not (args.build and args.build != "train"):
+        raise dev_gpud.GpudError(f"--profile {profile}: only with --build WORKTREE (train runs gpud's own profile)")
     if args.build and args.build != "train":
         build = dev_gpud.build_dir(args.build)
         head = subprocess.run(["git", "-C", str(build), "log", "-1", "--format=%ct"], capture_output=True,
                               text=True).stdout.strip()
-        why = dev_gpud.stale_build(build, float(head) if head.isdigit() else 0.0)
+        why = dev_gpud.stale_build(build, float(head) if head.isdigit() else 0.0, profile)
         if why:
             raise dev_gpud.GpudError(f"--build {args.build}: {why}")
     return {"build": args.build or "train", "save": args.save or dev_serve.SERVE_SAVE,
             "restart": parse_overrides(args.restart), "until": args.until or "",
             "seconds": max(float(args.seconds or 0), dev_session.least_seconds(times)), **(
                 {"snaps_at": times} if times else {}), **({"at_boot": True} if getattr(args, "at_boot", False) else {}),
-            **({"clean_exit": True} if getattr(args, "clean_exit", False) else {})}
+            **({"clean_exit": True} if getattr(args, "clean_exit", False) else {}),
+            **({"profile": profile} if profile != "release" else {})}
 
 
 def _pair_answer(pair_id: str) -> int:
@@ -2570,6 +2574,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_ask.add_argument("--grep", metavar="REGEX", help="Return the game-log lines matching it while the request ran.")
     p_ask.add_argument("--build", metavar="train|WORKTREE",
                        help="Session request: launch this build (train, or a worktree path, built first).")
+    p_ask.add_argument("--profile", choices=dev_warm.RELEASE_PROFILES,
+                       help="With --build WORKTREE: launch its target/<profile>/victory.exe (release-dev: "
+                            "`dev.py build --profile release-dev`, a one-line change rebuilt in seconds).")
     p_ask.add_argument("--save", help="Session request: launch on this save (AnyXboxX-coord/saves/<name>).")
     p_ask.add_argument("--restart", action="append", default=[], metavar="K=V",
                        help="Session request: a restart-only or shader-key switch for its launch.")

@@ -125,6 +125,30 @@ def test_session_requests_group_by_build_save_and_restart_set(tmp_path):
     assert [r["id"] for _, r, _ in dev_gpud.bad_requests(root, train)] == [bad["id"]]
 
 
+def test_a_release_dev_request_launches_its_own_exe_in_its_own_group(tmp_path):
+    root = tmp_path / "serve"
+    dev_serve.dirs(root)
+    train = worktree(tmp_path / "train")
+    job = worktree(tmp_path / "job")
+    dev_exe = job / "third_party" / "victory" / "target" / "release-dev" / "victory.exe"
+    dev_exe.parent.mkdir(parents=True)
+    dev_exe.write_bytes(b"dev" + NAMES)
+    s = lambda **x: {"build": str(job), "save": "house_spawn", "restart": {}, "until": "", "seconds": 0.0, **x}  # noqa
+    rel = submit(root, session=s())
+    dev = submit(root, session=s(profile="release-dev"))
+    k_rel, k_dev = dev_gpud.group_key(rel, train), dev_gpud.group_key(dev, train)
+    assert k_rel != k_dev, "release and release-dev never share a launch"
+    assert dev_gpud.key_build(k_rel[0]) == (Path(k_rel[0]), "release")
+    assert dev_gpud.key_build(k_dev[0]) == (Path(k_rel[0]), "release-dev")
+    bins = dev_gpud.Bins(tmp_path / "bin", train)
+    snap = bins.for_build(*dev_gpud.key_build(k_dev[0]))
+    assert snap.name.startswith("job-release-dev-")
+    assert (snap / "target" / "release" / "victory.exe").read_bytes() == b"dev" + NAMES, "run where release's exe is"
+    assert bins.for_build(*dev_gpud.key_build(k_rel[0])) != snap
+    assert dev_gpud.stale_build(job, 0.0, "release-dev") is None
+    assert "--profile release-dev" in dev_gpud.stale_build(job, time.time() + 60, "release-dev")
+
+
 def test_a_snapshot_copies_exe_pdb_and_launcher_once_per_build_and_prunes_old_ones(tmp_path):
     train = worktree(tmp_path / "train")
     bins = dev_gpud.Bins(tmp_path / "bin", train)

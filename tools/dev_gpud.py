@@ -177,6 +177,14 @@ def build_dir(build: str | None, train: Path = DEFAULT_TRAIN) -> Path:
     return p.resolve()
 
 
+def key_build(build: str) -> tuple[Path, str]:
+    """(worktree, cargo profile) of a group key's build: `group_key` writes `<worktree>|<profile>` for a session
+    request that asked for another profile's exe (`ask --build WT --profile release-dev`), the bare worktree for
+    release."""
+    path, _, profile = build.partition("|")
+    return Path(path), profile or "release"
+
+
 def stale_build(build: Path, head_time: float, profile: str = "release") -> str | None:
     """Why a worktree's victory.exe cannot stand for its branch (gpud snapshots the exe as it is and builds
     nothing): missing, or older than the branch's last commit (`head_time`, seconds). None when it can.
@@ -184,11 +192,16 @@ def stale_build(build: Path, head_time: float, profile: str = "release") -> str 
     requests; it logged no `frame pacing:` line, so gpud never saw the world and served nothing."""
     exe = exe_of(build, profile)
     if not exe.is_file():
-        return f"{exe} does not exist: run `python tools/dev.py build` in {build} first"
+        return f"{exe} does not exist: run `python tools/dev.py build{_profile_arg(profile)}` in {build} first"
     if exe.stat().st_mtime < head_time:
-        return (f"{exe} is older than {build}'s last commit: run `python tools/dev.py build` there first "
+        return (f"{exe} is older than {build}'s last commit: run `python tools/dev.py build{_profile_arg(profile)}` "
+                "there first "
                 "(gpud launches the exe as it is)")
     return None
+
+
+def _profile_arg(profile: str) -> str:
+    return "" if profile == "release" else f" --profile {profile}"
 
 
 def tree_of(req: dict, train: Path = DEFAULT_TRAIN) -> tuple[Path, bool]:
@@ -210,6 +223,8 @@ def group_key(req: dict, train: Path = DEFAULT_TRAIN) -> tuple | None:
     if not s:
         return None
     build = str(build_dir(s.get("build"), train)).lower().replace("\\", "/")
+    if (s.get("profile") or "release") != "release":
+        build += "|" + s["profile"]
     key = (build, s.get("save") or dev_serve.SERVE_SAVE, tuple(sorted((s.get("restart") or {}).items())))
     p = req.get("pair")
     return key + (f"pair {p['id']} {p['launch']}",) if p else key
@@ -523,13 +538,14 @@ def label_of(build: Path, train: Path = DEFAULT_TRAIN) -> str:
     return "train" if str(build).lower().replace("\\", "/") == str(train).lower().replace("\\", "/") else build.name
 
 
-def snapshot(build: Path, bin_root: Path, label: str, profile: str = "release") -> Path:
+def snapshot(build: Path, bin_root: Path, label: str, profile: str = "release", source: str | None = None) -> Path:
     """`bin_root/<label>-<hash>/`: the build's victory.exe (+ pdb) under target/<profile>/ and its launcher under
-    tools/, copied once (a `ready` file marks a whole copy). Run it with CARGO_TARGET_DIR=<snapshot>/target."""
-    exe = exe_of(build, profile)
+    tools/, copied once (a `ready` file marks a whole copy). Run it with CARGO_TARGET_DIR=<snapshot>/target.
+    `source`: take the exe from target/<source>/ instead (a session request's `--profile`)."""
+    exe = exe_of(build, source or profile)
     if not exe.is_file():
         raise GpudError(f"{exe} does not exist: build {build} first")
-    dest = bin_root / f"{label}-{signature(build, profile)}"
+    dest = bin_root / f"{label}-{signature(build, source or profile)}"
     if (dest / "ready").is_file():
         return dest
     tmp = dest.with_name(dest.name + ".tmp")
@@ -568,9 +584,14 @@ class Bins:
     profile: str = "release"
     current_train: Path | None = None
 
-    def for_build(self, build: Path) -> Path:
+    def for_build(self, build: Path, profile: str | None = None) -> Path:
         """The snapshot to launch `build` from; for train, a newer stable build replaces the one in use (callers
-        ask only at a session boundary). Train's exe being linked at the daemon's start: its newest snapshot."""
+        ask only at a session boundary). Train's exe being linked at the daemon's start: its newest snapshot.
+        `profile`: the cargo profile whose exe a session request asked for; its snapshot holds that exe where the
+        daemon's own profile's would be, so the launch runs it unchanged."""
+        if profile not in (None, self.profile):
+            label = f"{label_of(build, self.train)}-{profile}"
+            return snapshot(build, self.root, label, self.profile, source=profile)
         if label_of(build, self.train) != "train":
             return snapshot(build, self.root, label_of(build, self.train), self.profile)
         if self.current_train is None:
@@ -1419,7 +1440,7 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
             key = base_key(train, args.save)
         write_status(root, "switching", {**base_facts, "launch": launches, "session": {"kind": kind}})
         try:
-            bin_dir = bins.for_build(Path(key[0]))
+            bin_dir = bins.for_build(*key_build(key[0]))
             # Each build adds a snapshot (exe + pdb): keep the newest KEEP_BINS at every boundary, not only at exit.
             prune(bins.root, {bin_dir} | ({bins.current_train} if bins.current_train else set()))
             base_env = read_base_env(root / "base.env")
@@ -1598,7 +1619,7 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
             server.idle_label = base_idle
         run = argparse.Namespace(**vars(args))
         run.save, run.seconds, run.monitor = key[1], int(cap), Monitor(server, group)
-        run.launcher = Path(key[0]) / "tools" / "lancer_victory.ps1"
+        run.launcher = key_build(key[0])[0] / "tools" / "lancer_victory.ps1"
         run.snap_every, run.diag, run.build, run.fast_boot, run.longrun = (
             dev_serve.SNAP_EVERY_NEVER, False, False, True, False)
         out(f"DEV gpud: launch {launches}: {kind} session, {bin_dir.name}, save {key[1]}, "
