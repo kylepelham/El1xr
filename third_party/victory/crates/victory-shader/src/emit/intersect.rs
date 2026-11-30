@@ -762,7 +762,13 @@ impl<'a> Lower<'a> {
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         // The triangle's byte of the dword at byte 60: which of its
         // vertices barycentric I and J weigh.
-        let id = self.bvh_node_words(at, None, 60, 1)[0];
+        // `VICTORY_BVH_WIDE`: the node's 64 bytes in four loads, the
+        // vertices picked from them ([`wide`]).
+        let node = (wide::wide() > 0).then(|| self.bvh_wide_node(at));
+        let id = match &node {
+            Some(words) => words[15],
+            None => self.bvh_node_words(at, None, 60, 1)[0],
+        };
         let (k2, k3, k12, k15) = (k(self, 2), k(self, 3), k(self, 12), k(self, 15));
         let shift = self.s.m.bin(c, Bin::Shl, kind, k3);
         let id = self.s.m.bin(c, Bin::LShr, id, shift);
@@ -788,8 +794,13 @@ impl<'a> Lower<'a> {
             let nibble = self.s.m.bin(c, Bin::Shl, n, k2);
             let vertex = self.s.m.bin(c, Bin::LShr, map, nibble);
             let vertex = self.s.m.bin(c, Bin::And, vertex, k15);
-            let byte = self.s.m.bin(c, Bin::Mul, vertex, k12);
-            let words = self.bvh_node_words(at, Some(byte), 0, 3);
+            let words = match &node {
+                Some(words) => self.bvh_wide_vertex(words, vertex),
+                None => {
+                    let byte = self.s.m.bin(c, Bin::Mul, vertex, k12);
+                    self.bvh_node_words(at, Some(byte), 0, 3)
+                }
+            };
             // Relative to the ray's origin.
             let r: Vec<V> = (0..3)
                 .map(|a| {

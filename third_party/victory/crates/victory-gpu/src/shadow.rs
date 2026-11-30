@@ -33,6 +33,7 @@ mod builder_windows;
 pub(crate) mod stream_copy;
 /// (cpuhot, #469) `VICTORY_LAND_RUNS=1`: the copy-back opens title memory once per run of pieces.
 pub(crate) mod land_runs;
+pub(crate) mod window_census;
 mod placement;
 #[path = "shadow_pending.rs"]
 mod pending;
@@ -8686,6 +8687,9 @@ fn loose_copy(start: u64, len: u64, ask: Option<u64>) -> Option<Arc<Shadow>> {
         TRANSIENT[0].fetch_add(1, Ordering::Relaxed);
     }
     let shadow = Arc::new(shadow);
+    if shadow.card.is_some() {
+        window_census::made(&shadow, WINDOW_CARD_BYTES.load(Ordering::Relaxed) > window_card_base());
+    }
     if let Some(card) = &shadow.card {
         let weak = Arc::downgrade(&shadow);
         let _ = card.me.set(weak.clone());
