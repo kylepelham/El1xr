@@ -64,10 +64,10 @@ On these machines the crash seen so far is Windows running out of commit (RAM pl
 2. **Restart Windows after a crash** (Start, Power, Restart, not a shutdown). A crashed `victory.exe` can stay behind holding its memory, and the driver may need a restart after a lost device. If the game still will not start, end any leftover `victory.exe` in Task Manager, Details.
 3. **Close other programs** before you play: browsers, launchers and overlays take from the same commit.
 
-When memory does run out, the launcher turns on `VICTORY_REFUSAL_RELIEF`, which does nothing until Windows refuses memory.
+Two switches help when memory does run out. The launcher turns both on; they do nothing until Windows refuses memory.
 
 - `VICTORY_REFUSAL_RELIEF`: on the first refusal, the memory pools give back their empty blocks at once, and for 10 seconds keep no spare blocks.
-- `VICTORY_UPLOAD_REFUSAL_SURVIVE`: a refused upload is cut into smaller pieces and retried instead of ending the run. It is off for now (a burst of refusals could stall the game for seconds); it comes back on once its retries share a time budget.
+- `VICTORY_UPLOAD_REFUSAL_SURVIVE`: a refused upload is cut into smaller pieces and retried instead of ending the run, within 150 ms a frame across all threads; after one give-up it waits no more for 2 seconds. On by default.
 
 Crashes after loading a save from the pause menu are being worked on. Until they are fixed, quit and restart the game instead of loading a save from the pause menu.
 

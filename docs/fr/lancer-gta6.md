@@ -64,10 +64,10 @@ Sur ces machines, le plantage vu jusqu'ici vient de Windows à court de mémoire
 2. **Redémarrez Windows après un plantage** (Démarrer, Marche/Arrêt, Redémarrer, pas Arrêter). Un `victory.exe` planté peut rester en mémoire en gardant ce qu'il a pris, et le pilote peut avoir besoin d'un redémarrage après un périphérique perdu. Si le jeu ne démarre toujours pas, terminez tout `victory.exe` restant dans le Gestionnaire des tâches, onglet Détails.
 3. **Fermez les autres programmes** avant de jouer : navigateurs, lanceurs et overlays puisent dans la même mémoire engagée.
 
-Quand la mémoire vient à manquer, le lanceur allume `VICTORY_REFUSAL_RELIEF`, qui ne fait rien tant que Windows ne refuse pas de mémoire.
+Deux réglages aident quand la mémoire vient à manquer. Le lanceur allume les deux ; ils ne font rien tant que Windows ne refuse pas de mémoire.
 
 - `VICTORY_REFUSAL_RELIEF` : au premier refus, les réserves de mémoire rendent aussitôt leurs blocs vides, et pendant 10 secondes ne gardent aucun bloc d'avance.
-- `VICTORY_UPLOAD_REFUSAL_SURVIVE` : un envoi refusé est découpé en morceaux plus petits et retenté au lieu de mettre fin à la partie. Il est éteint pour l'instant (une rafale de refus pouvait bloquer le jeu plusieurs secondes) ; il reviendra quand ses nouvelles tentatives partageront un budget de temps.
+- `VICTORY_UPLOAD_REFUSAL_SURVIVE` : un envoi refusé est découpé en morceaux plus petits et retenté au lieu de mettre fin à la partie, dans 150 ms par image pour tous les threads ; après un abandon, il n'attend plus pendant 2 secondes. Allumé par défaut.
 
 Les plantages après le chargement d'une sauvegarde depuis le menu pause sont en cours de correction. D'ici là, quittez et relancez le jeu plutôt que de charger une sauvegarde depuis le menu pause.
 

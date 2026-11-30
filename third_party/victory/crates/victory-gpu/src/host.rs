@@ -4153,12 +4153,13 @@ impl Host {
                     .shared_buffer(size)
                     .map(|(buffer, data)| (buffer, data as usize, size));
                 if work.fetched.is_none() && crate::upload_survive::on() {
-                    work.fetched = crate::upload_survive::fetch_buffer("a fetch", total as u64, |n| self.shared_buffer(n))
+                    work.fetched = crate::upload_survive::fetch_buffer("a fetch", total as u64, 0, |n| self.shared_buffer(n))
                         .map(|((buffer, data), n)| (buffer, data as usize, n));
                 }
             }
             let Some((fetched, data, _)) = &work.fetched else {
-                // (lowmem #463, `VICTORY_UPLOAD_REFUSAL_SURVIVE`) None after relief and a wait.
+                // (lowmem #463, `VICTORY_UPLOAD_REFUSAL_SURVIVE`) None after relief and one try
+                // (no wait under the submission lock).
                 if crate::upload_survive::on() {
                     crate::upload_survive::fetch_skipped(total as u64);
                     return;
