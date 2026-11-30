@@ -329,6 +329,14 @@ fn show_generated_sets_only_its_flag() {
 }
 
 #[test]
+fn a_long_gap_resets_only_past_its_limit() {
+    assert!(!gap_too_long(500.0, 0), "off");
+    assert!(!gap_too_long(90.0, 100));
+    assert!(gap_too_long(120.0, 100));
+    victory_core::settings::check_live("VICTORY_FG_GAP_RESET_MS", "100", gap_reset_ms, 0, 100);
+}
+
+#[test]
 fn deform_reset_is_live() {
     victory_core::settings::check_live("VICTORY_FG_DEFORM_RESET", "8", deform_reset_frames, 0, 8);
 }

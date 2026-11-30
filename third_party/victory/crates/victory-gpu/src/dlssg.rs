@@ -116,6 +116,12 @@ struct Session {
     blur_resets: u64,
     /// Presents reset after a vehicle deformation (`VICTORY_FG_DEFORM_RESET`).
     deform_resets: u64,
+    /// When the last real frame reached `before_present`, and the presents
+    /// reset because the gap since it was too long (`VICTORY_FG_GAP_RESET_MS`).
+    last_real: Option<Instant>,
+    gap_resets: u64,
+    /// Real frames over Streamline's 100 ms pacing limit this window.
+    long_gaps: u64,
     reset_next: bool,
     last: Option<Upscaled>,
     /// An upscale tagged this frame's depth and motion.
@@ -267,6 +273,29 @@ fn show_generated_flags(flags: u32, on: bool) -> u32 {
     } else {
         flags & !sl::DLSSG_FLAG_SHOW_ONLY_INTERPOLATED
     }
+}
+
+/// `VICTORY_FG_GAP_RESET_MS=<ms>` (live, 0 off by default): DLSS-G's
+/// history reset on a real frame that came more than `ms` after the one
+/// before (a hitch: a crash's physics and deformation, streaming). DLSS-G
+/// otherwise warps across the whole gap, so anything that moved far in it
+/// (a car after a crash) is drawn half-way: a second outline. Streamline
+/// itself stops pacing past 100 ms ("Frame rate over 100.00ms, reseting
+/// frame timer"), 2,208 times in the friend's 25 min at 9-22 real fps.
+fn gap_reset_ms() -> u64 {
+    static N: victory_core::settings::Live = victory_core::settings::Live::new("VICTORY_FG_GAP_RESET_MS", |v| {
+        v.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0).min(10_000)
+    });
+    N.get()
+}
+
+/// The real-frame gap past which Streamline stops pacing ("Frame rate over
+/// 100.00ms, reseting frame timer").
+const STREAMLINE_TIMER_RESET_MS: u64 = 100;
+
+/// Whether a real frame `gap_ms` after the one before resets (`limit_ms` 0: never).
+fn gap_too_long(gap_ms: f64, limit_ms: u64) -> bool {
+    limit_ms > 0 && gap_ms > limit_ms as f64
 }
 
 /// Whether the title's window has the keyboard focus (DLSS-G generates only then).
@@ -586,6 +615,9 @@ fn start_after_init(
             hwnd: hwnd.0 as isize,
             blur_resets: 0,
             deform_resets: 0,
+            last_real: None,
+            gap_resets: 0,
+            long_gaps: 0,
             reset_next: true,
             last: None,
             upscaled_now: false,
@@ -908,6 +940,8 @@ fn before_present_with(latest: Option<std::sync::Arc<FrameCamera>>) {
     };
     let (cam, held) = s.cameras.pick(latest, hold);
     s.held_cameras += u64::from(held);
+    let gap_ms = s.last_real.replace(Instant::now()).map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+    s.long_gaps += u64::from(gap_too_long(gap_ms, STREAMLINE_TIMER_RESET_MS));
     let cam = cam.as_deref();
     let (frame, token) = (s.frame, s.token);
     let up = frame_upscale(s.upscaled_now, s.camera_render, s.last.as_ref(), cam);
@@ -987,6 +1021,10 @@ fn before_present_with(latest: Option<std::sync::Arc<FrameCamera>>) {
         if deform_recent(DEFORM_FRAME.load(Ordering::Relaxed), now, deform_reset_frames()) {
             c.reset = sl::TRUE;
             s.deform_resets += 1;
+        }
+        if gap_too_long(gap_ms, gap_reset_ms()) {
+            c.reset = sl::TRUE;
+            s.gap_resets += 1;
         }
         let (mv, jit) = signs();
         c.mvec_scale = c.mvec_scale.map(|v| v * mv);
@@ -1128,6 +1166,8 @@ pub(crate) fn after_present() {
                 blur_resets = s.blur_resets,
                 deform_frames = DEFORM_COUNT.swap(0, Ordering::Relaxed),
                 deform_resets = s.deform_resets,
+                gap_resets = s.gap_resets,
+                long_gaps = s.long_gaps,
                 aside = crate::dlssg_aside::on(),
                 aside_calls,
                 aside_skipped,
@@ -1136,6 +1176,8 @@ pub(crate) fn after_present() {
             );
             s.blur_resets = 0;
             s.deform_resets = 0;
+            s.gap_resets = 0;
+            s.long_gaps = 0;
             (s.real, s.generating, s.since) = (0, 0, Instant::now());
             (s.upscale_tags, s.camera_tags) = (0, 0);
             (s.held_tags, s.held_cameras) = (0, 0);
