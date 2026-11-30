@@ -22,6 +22,12 @@ from test_dev_serve import Game, pace, png, saved  # noqa: E402
 from test_dev_train import load_dev  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def no_commit_floor(monkeypatch):
+    """The commit-free watchdog reads this PC's real commit: off unless a test turns it on."""
+    monkeypatch.setenv("ANYXBOXX_COMMIT_FLOOR_GB", "0")
+
+
 # The setting names the tests' live requests use, as a real exe holds its settings table's names.
 NAMES = b"VICTORY_AVICTORY_BVICTORY_CVICTORY_KEEP"
 
@@ -164,6 +170,7 @@ def test_recover_answers_requests_left_in_hand(tmp_path):
 def server(tmp_path, root):
     s = dev_serve.Server(root, float("inf"), tmp_path / "snaps", {"log": "x"}, out=lambda line: None)
     s.ready = True
+    s.early_s = 0.0
     return s
 
 
@@ -185,6 +192,40 @@ def test_the_base_session_serves_live_requests_and_gives_way_to_a_session_reques
     assert s.ended["why"] == "a session request is next"
     assert game.answer() and game.seen[-1] == ["exit"]
     assert (root / "queue" / f"{sess['id']}.json").exists() and dev_gpud.next_group(root, train)
+
+
+def test_a_bumped_session_request_is_not_starved_by_live_requests_behind_it(tmp_path):
+    root = tmp_path / "serve"
+    s = server(tmp_path, root)
+    game = Game(root)
+    s.pick = lambda paths: dev_gpud.pick_live(root, paths)
+    s.should_end = lambda el: "a session request is next" if dev_gpud.session_first(root) else None
+    first = submit(root, sets={"VICTORY_A": "1"}, priority="fps")
+    s.feed(window(), 30.0)
+    assert s.job.req["id"] == first["id"]
+    sess = submit(root, session={"build": "train", "save": "house_spawn", "restart": {"VICTORY_R": "1"}, "until": "",
+                                 "seconds": 0.0})
+    later = submit(root, sets={"VICTORY_B": "1"}, priority="fps")
+    assert dev_gpud.bump(root, sess["id"])
+    s.feed(game.answer(), 31.0)
+    s.feed("", 32.0)
+    assert s.ended["why"] == "a session request is next", "the live request behind it must not be taken first"
+    assert (root / "queue" / f"{later['id']}.json").exists()
+
+
+def test_a_bumped_session_request_beats_the_live_wait_rule(tmp_path):
+    root = tmp_path / "serve"
+    train = worktree(tmp_path / "train")
+    live = submit(root, sets={"VICTORY_A": "1"})
+    sess = submit(root, session={"build": "train", "save": "house_spawn", "restart": {"VICTORY_R": "1"}, "until": "",
+                                 "seconds": 0.0})
+    ledger = dev_gpud.Ledger()
+    late = time.time() + dev_gpud.LIVE_MAX_WAIT_S + 1
+    assert dev_gpud.choose(root, train, ledger, now=late) is None, "unbumped: the live request that waited goes first"
+    assert dev_gpud.bump(root, sess["id"])
+    assert dev_gpud.choose(root, train, ledger, now=late) == dev_gpud.group_key(sess, train)
+    assert dev_gpud.pick_live(root, dev_serve.queued(root)) == []
+    assert (root / "queue" / f"{live['id']}.json").exists()
 
 
 def test_a_group_session_defers_its_answers_until_the_launch_ends(tmp_path):
@@ -571,6 +612,7 @@ def daemon(tmp_path, monkeypatch, script, dev_out=None):
     """dev.main(["gpud"]) with run_bench played by `script(n, mon, game) -> stats` for launch n (1-based); `dev_out`
     (a list) gets the dev module."""
     import contextlib
+    monkeypatch.setattr(dev_serve, "EARLY_S", 0.0)
     dev = load_dev()
     if dev_out is not None:
         dev_out.append(dev)
@@ -731,6 +773,23 @@ def test_session_requests_streaming_in_do_not_starve_a_live_one(tmp_path, monkey
     assert [x["restart"] for x in launches] == [None, "1", "2", "3", None, "4"], "3 groups in a row, then the base"
     live = result(root, reqs["live"]["id"])
     assert live["ok"] and live["log"].endswith("gpud_5.log")
+
+
+def test_a_base_session_chosen_for_an_overdue_live_request_serves_it_before_yielding(tmp_path):
+    # 2026-11-30 17:18: an fps session request first in order and a visual live request overdue: `choose` picked the
+    # base session, whose end check saw the session request first and quit before taking anything, launch after launch.
+    root = tmp_path / "serve"
+    train = worktree(tmp_path / "train")
+    dev_serve.dirs(root)
+    ledger = dev_gpud.Ledger()
+    now = 10_000.0
+    submit_at(root, now - 100, session=SESSION, priority="fps")
+    live = submit_at(root, now - dev_gpud.LIVE_MAX_WAIT_S - 60, sets={"VICTORY_A": "1"}, priority="visual")
+    assert dev_gpud.session_first(root)
+    assert dev_gpud.choose(root, train, ledger, now) is None, "the overdue live request gets the base launch"
+    assert not dev_gpud.base_yields(root, train, ledger, now), "and the base session does not end before serving it"
+    (root / "queue" / f"{live['id']}.json").unlink()
+    assert dev_gpud.base_yields(root, train, ledger, now), "once it is served, the session request is next"
 
 
 def test_worst_case_and_fit():
@@ -983,15 +1042,25 @@ def test_status_stays_fresh_while_a_launch_makes_room_and_boots(tmp_path):
     s, _ = serve_server(tmp_path)
     mon = dev_gpud.Monitor(s, None)
     status = tmp_path / "serve" / "status.json"
+    s.clock = lambda: time.monotonic_ns()  # `updated` moves on every write
+
+    def until(pred, what):
+        """Waits (up to 30 s, the gate runs pytest beside builds) for `pred(status)`; no fixed sleeps."""
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            st = dev_serve.read_json(status)
+            if st is not None and pred(st):
+                return st
+            time.sleep(0.005)
+        raise AssertionError(what)
+
     with dev_gpud.heartbeat(mon, every_s=0.01):
-        time.sleep(0.1)
-        first = json.loads(status.read_text())
-        time.sleep(0.05)
-        assert json.loads(status.read_text())["updated"] > first["updated"], "rewritten while nothing is fed"
-        assert first["state"] == "starting"
+        first = until(lambda st: st["state"] == "starting", "the heartbeat writes 'starting'")
+        until(lambda st: st["updated"] > first["updated"], "rewritten while nothing is fed")
         mon.feed("mapped at 0x0\n", 1.0)
-        time.sleep(0.05)
-        assert json.loads(status.read_text())["state"] == "boot", "the server's own status from the first text"
+        until(lambda st: st["state"] == "boot", "the server's own status from the first text")
+        boot = until(lambda st: True, "")
+    assert dev_serve.read_json(status)["state"] == "boot" and boot["state"] == "boot", "no 'starting' after it"
 
 
 def test_gpud_taking_the_card_back_lets_handed_over_tests_finish_and_stops_only_hangers(tmp_path, monkeypatch):
@@ -1373,3 +1442,361 @@ def test_gpud_status_carries_the_throughput_lines_and_write_status_notes_its_sta
     assert json.loads((root / "status.json").read_text())["state_since"] == pytest.approx(hist[0]["t1"], abs=0.1)
     text = "\n".join(dev_gpud.status_lines(root, worktree(tmp_path / "train")))
     assert "throughput (last" in text and "waste: refused 0" in text and "queued per job: none" in text
+
+
+def test_a_session_under_the_commit_floor_is_ended_and_its_request_failed_by_name(tmp_path, monkeypatch):
+    from test_dev_serve import server as serve_server
+    monkeypatch.setenv("ANYXBOXX_COMMIT_FLOOR_GB", "2.5")
+    s, printed = serve_server(tmp_path)
+    root = tmp_path / "serve"
+    free = [8.0]
+    mon = dev_gpud.Monitor(s, None, commit_free=lambda: free[0])
+    req = submit_at(root, time.time(), sets={"VICTORY_A": "1"}, measure=60, settle="none")
+    assert mon.feed(window(), 30.0) is None and s.job is not None
+    free[0] = 1.5
+    assert mon.feed("", 31.0) is None, "a dip starts the clock"
+    free[0] = 9.0
+    assert mon.feed("", 35.0) is None and mon.low_since is None, "it came back: the clock resets"
+    free[0] = 1.5
+    for t in (36.0, 40.0, 45.0):
+        assert mon.feed("", t) is None
+    assert mon.feed("", 46.0) == "until"
+    assert "under the 2.5 GB floor for 10 s" in s.ended["why"]
+    r = result(root, req["id"])
+    assert not r["ok"] and "the session was ended: free commit 1.5 GB" in r["error"]
+    monkeypatch.setenv("ANYXBOXX_COMMIT_FLOOR_GB", "0")
+    s2, _ = serve_server(tmp_path / "off")
+    mon2 = dev_gpud.Monitor(s2, None, commit_free=lambda: 0.1)
+    assert all(mon2.feed("", t) is None for t in (30.0, 60.0, 90.0)), "0 turns the watchdog off"
+
+
+def test_every_gpud_launch_holds_never_wanted_before_its_first_request(tmp_path, monkeypatch, capsys):
+    from test_dev_hold import DONE_ON
+    root = tmp_path / "serve"
+    dev_serve.dirs(root)
+    (root / "base.env").write_text("VICTORY_TRAINER_DIRECT=1\n", encoding="utf-8")
+    seen = {}
+
+    def script(n, mon, game):
+        if n == 1:
+            seen["req"] = submit_at(root, time.time(), script="teleport=-2755.4,-2914.8,12.3", settle="none")
+            mon.feed(window(), 30.0)
+            game.answer()
+            seen["held"] = mon.server.job is None
+            mon.feed(DONE_ON, 31.0)
+            seen["taken"] = mon.server.job is not None
+            seen["sent"] = game.seen[0]
+            mon.feed(game.answer(), 32.0)
+        (root / "stop").write_text("stop")
+        mon.feed("", 40.0)
+        return {"boot_s": 28.0}
+
+    rc, root, launches = daemon(tmp_path, monkeypatch, script)
+    assert rc == 0, capsys.readouterr().out
+    assert seen["held"] and seen["taken"] and seen["sent"] == ["script direct=never:on"]
+
+
+PAD_START = "2026-11-30T15:29:13Z  INFO victory_hle::modules::gameinput::pad_script: pad script: VICTORY_PAD_SCRIPT holds pad inputs (diag) spans=12\n"
+
+
+def test_a_session_request_served_early_gets_the_whole_launchs_grep_and_scheduled_snaps(tmp_path, monkeypatch, capsys):
+    """photomode, 2026-11-30: served at 51 s, its pad presses and photo saves at 60-134 s were only in the launch log
+    and no PNG showed them. Now its --grep runs over the whole launch log (session_grep) and --snaps-at PNGs are taken
+    on the pad clock between requests, keeping the launch up until the last."""
+    sess = {**SESSION, "seconds": 75.0, "snaps_at": [62.0, 70.0]}
+    reqs, seen = {}, {}
+
+    def script(n, mon, game):
+        root = mon.server.root
+        if n == 1:
+            reqs["a"] = submit_at(root, time.time(), session=sess, grep="photo save|pad script: down", settle="none")
+            serve_some(mon, game, n=1)
+            return {"boot_s": 28.0}
+        if n == 2:
+            group = mon.group
+            assert group.seconds == 75.0 and group.schedule.todo == [62.0, 70.0]
+            Path(mon.server.facts["log"]).write_text(
+                "photo save before the world\n" + window() + 'pad script: down input="MENU" at_s=60.0\n'
+                "photo save path=Captures/a.png at_s=80.0\n", encoding="utf-8")
+            mon.feed(PAD_START, 10.0)
+            mon.feed(window(), 30.0)
+            t = 30.0
+            while not (root / "results" / reqs["a"]["id"] / "partial.json").exists():
+                t += 1
+                mon.feed(game.answer(), t)
+            reqs["c"] = submit_at(root, time.time(), session=sess, settle="none", measure=10.0)
+            mon.feed("", 65.0)
+            assert mon.server.job.req["id"] == reqs["c"]["id"]
+            mon.feed(game.answer(), 66.0)
+            mon.feed(window(), 72.0)
+            assert group.schedule.asked is None, "never inside a request"
+            mon.feed(game.answer() + window(), 77.0)
+            assert mon.server.job is None and group.schedule.asked == (62.0, 77.0)
+            mon.feed("", 78.0)
+            assert mon.server.pick([]) == [], "no request is taken while the scheduled snap is out"
+            assert mon.ended is None, "seconds reached, a scheduled snap still to come: the launch stays up"
+            assert game.answer() and game.seen[-1] == ["snap"]
+            mon.feed(saved(png(tmp_path / "snaps" / "s1.png")), 79.0)
+            mon.feed("", 80.0)
+            assert group.schedule.asked == (70.0, 80.0)
+            game.answer()
+            mon.feed(saved(png(tmp_path / "snaps" / "s2.png")), 81.0)
+            seen["before"] = mon.ended
+            mon.feed("", 82.0)
+            assert mon.ended and mon.ended["why"] == "group served"
+            return {"boot_s": 28.0}
+        (root / "stop").write_text("stop")
+        serve_some(mon, game, n=1)
+        return {"boot_s": 28.0}
+
+    rc, root, launches = daemon(tmp_path, monkeypatch, script)
+    assert rc == 0, capsys.readouterr().out
+    assert seen["before"] is None
+    a = result(root, reqs["a"]["id"])
+    assert a["ok"] and a["grep"]["lines"] == 0, "its own window saw none of it"
+    sg = a["session_grep"]
+    assert sg["lines"] == 2 and sg["from"] == "world" and "at_s=80.0" in sg["first"][1]
+    assert "before the world" not in Path(sg["file"]).read_text()
+    snaps = a["session_snaps"]
+    assert [(s["at_s"], s["took_at_s"]) for s in snaps] == [(62.0, 67.0), (70.0, 70.0)]
+    assert all(Path(s["path"]).is_file() and Path(s["path"]).parent.name == reqs["a"]["id"] for s in snaps)
+    assert Path(snaps[0]["path"]).name == "session-62s.png"
+    c = result(root, reqs["c"]["id"])
+    assert "session_grep" not in c and len(c["session_snaps"]) == 2
+
+
+def test_snaps_at_is_checked_and_raises_the_session_length(tmp_path):
+    import dev_session
+    dev = load_dev()
+    assert dev_session.parse_times("70, 62,62") == [62.0, 70.0]
+    for bad in ("6x", "-1", ",".join(["1"] * 1) + "," + ",".join(str(i) for i in range(2, 70))):
+        with pytest.raises(ValueError):
+            dev_session.parse_times(bad)
+    args = types.SimpleNamespace(build=None, save=None, restart=[], until=None, seconds=0.0, snaps_at="62,76")
+    sess = dev._ask_session(args)
+    assert sess["snaps_at"] == [62.0, 76.0] and sess["seconds"] == 81.0 and sess["build"] == "train"
+    args.seconds = 150.0
+    assert dev._ask_session(args)["seconds"] == 150.0
+    args.snaps_at = None
+    assert "snaps_at" not in dev._ask_session(args)
+    with pytest.raises(dev_serve.AskError):
+        dev_serve.make_request("j", None, {}, 0.0, False, 0.0, 600.0,
+                               session={**SESSION, "seconds": 60.0, "snaps_at": [62.0]})
+    with pytest.raises(dev_serve.AskError):
+        dev_serve.make_request("j", None, {}, 0.0, False, 0.0, 600.0,
+                               session={**SESSION, "seconds": 90.0, "snaps_at": [-1.0]})
+
+
+def test_session_grep_reads_the_log_once_from_world_up(tmp_path):
+    import dev_session
+    log = tmp_path / "gpud_1.log"
+    log.write_text("\x1b[32mphoto\x1b[0m save early\n" + window() + "\x1b[32mphoto\x1b[0m save late\nx\n",
+                   encoding="utf-8")
+    got = dev_session.session_grep(log, {"a": "photo save", "b": "", "c": "nothing"}, tmp_path / "results")
+    assert set(got) == {"a", "c"}
+    assert got["a"]["lines"] == 1 and got["a"]["first"] == ["photo save late"]
+    assert got["c"]["lines"] == 0 and (tmp_path / "results" / "c" / "session_grep.txt").read_text() == ""
+    assert dev_session.session_grep(tmp_path / "gone.log", {"a": "x"}, tmp_path)["a"]["error"].startswith("log not")
+
+
+# Launch fixed costs: the free-roam check, the boot's streaming, the hold's state ---------------------------------------
+
+
+def test_free_roam_is_checked_two_seconds_after_the_world_and_a_measure_then_waits_for_streaming(tmp_path):
+    root = tmp_path / "serve"
+    s = server(tmp_path, root)
+    s.ready, s.early_s = False, dev_serve.EARLY_S
+    game = Game(root)
+    assert (dev_serve.READY_S, dev_serve.READY_RETRY_S, dev_serve.EARLY_S) == (2.0, 3.0, 20.0)
+    r = submit(root, sets={"VICTORY_A": "1"}, measure=5)
+    assert r["settle"] == "none"
+    s.feed(window(), 30.0)
+    s.feed("", 32.0)
+    game.answer()
+    s.feed(saved(png(tmp_path / "snaps" / "ready.png")), 33.0)
+    assert s.ready and s.job is not None, "taken 3 s after the world, not 11"
+    s.feed(game.answer(), 34.0)
+    s.feed("", 35.0)
+    assert s.job.phase == "settle" and s.job.result["settle"] == "streaming"
+    assert "after the world came up" in s.job.result["settle_why"]
+    for t, mbs in ((39.0, 90.0), (44.0, 10.0), (49.0, 9.0)):
+        s.feed(DS.format(mbs=mbs), t)
+    assert s.job.phase == "measure"
+    s.feed(pace(), 55.0)
+    s.feed(pace(), 60.0)
+    assert result(root, r["id"])["settled"]
+    game.answer()
+    late = submit(root, sets={"VICTORY_A": "1"}, measure=5)
+    s.feed(window(), 70.0)
+    s.feed(game.answer(), 71.0)
+    s.feed("", 72.0)
+    assert s.job.req["id"] == late["id"] and s.job.phase == "measure", "40 s after the world: no settle"
+    assert dev_serve.measures({"abab": {"name": "X"}}) and not dev_serve.measures({"snap": True})
+
+
+class _Hold:
+    def __init__(self):
+        self.go = False
+
+    def ready(self, req, elapsed, send):
+        return self.go
+
+    def line(self, line):
+        pass
+
+    def facts(self):
+        return {}
+
+
+def test_a_hold_that_settles_is_one_state_not_a_flicker_with_idle(tmp_path):
+    root = tmp_path / "serve"
+    now = [1000.0]
+    s = dev_serve.Server(root, float("inf"), tmp_path / "snaps", {"log": "x", "launch": 1}, out=lambda line: None,
+                         clock=lambda: now[0])
+    s.ready, s.early_s, s.hold = True, 0.0, _Hold()
+    submit(root, sets={"VICTORY_A": "1"}, snap=False)
+    s.feed(window(), 30.0)
+    for i in range(10):
+        now[0] += 0.5
+        s.feed("", 31.0 + i / 2)
+    assert json.loads((root / "status.json").read_text())["state"] == "holding never wanted"
+    s.hold.go = True
+    now[0] += 0.5
+    s.feed("", 40.0)
+    states = [json.loads(x)["state"] for x in (root / "history.jsonl").read_text().splitlines()
+              if json.loads(x)["kind"] == "state"]
+    assert states == ["boot", "holding never wanted"], states
+
+
+# Folding Live restart switches into per-request sets (tools/dev_fold.py) ----------------------------------------------
+
+
+KINDS = {"VICTORY_B": "Live", "VICTORY_C": "Live", "VICTORY_R": "Restart", "VICTORY_S": "Retranslate"}
+
+
+def _sreq(restart, measure_s=5.0, **session):
+    return {"id": "x", "set": {"VICTORY_A": "1"}, "measure_s": measure_s,
+            "session": {"build": "train", "save": "house_spawn", "restart": restart, "until": "", "seconds": 0.0,
+                        **session}}
+
+
+def test_fold_moves_live_restart_switches_to_sets_only_for_requests_with_numbers_of_their_own():
+    import dev_fold
+    both = dev_fold.fold(_sreq({"VICTORY_B": "1", "VICTORY_R": "1"}), KINDS)
+    assert both["set"] == {"VICTORY_B": "1", "VICTORY_A": "1"} and both["folded"] == {"VICTORY_B": "1"}
+    assert both["session"]["restart"] == {"VICTORY_R": "1"}
+    live = dev_fold.fold(_sreq({"VICTORY_B": "0", "VICTORY_C": "2"}), KINDS)
+    assert "session" not in live and live["folded_session"]["restart"] == {}, "nothing at boot: a live request"
+    other_save = dev_fold.fold(_sreq({"VICTORY_B": "0"}, save="default_checkpoint"), KINDS)
+    assert other_save["session"]["restart"] == {} and other_save["session"]["save"] == "default_checkpoint"
+    own_build = dev_fold.fold(_sreq({"VICTORY_B": "0"}, build="mine"), KINDS, train=False)
+    assert own_build["session"]["build"] == "mine", "its own build still needs its own launch"
+    for req, why in ((_sreq({"VICTORY_R": "1", "VICTORY_S": "1"}), None),
+                     (_sreq({"VICTORY_B": "1"}, measure_s=0), "numbers of its own"),
+                     (_sreq({"VICTORY_B": "1"}, seconds=90.0), "timeline"),
+                     (_sreq({"VICTORY_B": "1"}, until="steady+20"), "timeline"),
+                     (_sreq({"VICTORY_B": "1"}, snaps_at=[60.0]), "timeline"),
+                     (_sreq({"VICTORY_B": "1"}, at_boot=True), "at boot")):
+        assert dev_fold.fold(req, KINDS) is None, req
+        assert why is None or why in dev_fold.why_not(req)
+    abab = _sreq({"VICTORY_B": "1"}, measure_s=0)
+    abab["abab"] = {"name": "VICTORY_C"}
+    assert dev_fold.fold(abab, KINDS)["folded"] == {"VICTORY_B": "1"}
+    back = dev_fold.unfold(live)
+    assert back["session"]["restart"] == {"VICTORY_B": "0", "VICTORY_C": "2"} and back["session"]["at_boot"]
+    assert back["set"] == {"VICTORY_A": "1"} and "folded" not in back and dev_fold.fold(back, KINDS) is None
+    assert dev_fold.refused_not_live({"refused": ["VICTORY_B: VICTORY_B is Restart, not Live"]}, live)
+    assert not dev_fold.refused_not_live({"refused": ["VICTORY_A: VICTORY_A is Restart, not Live"]}, live)
+
+
+def test_fold_kinds_are_read_again_when_the_settings_table_changes(tmp_path):
+    import dev_fold
+    import dev_warm
+    reads = []
+    kinds = dev_fold.Kinds(read=lambda tree: reads.append(tree) or {"VICTORY_B": "Live"})
+    table = tmp_path / dev_warm.SETTINGS_TABLE
+    table.parent.mkdir(parents=True)
+    table.write_text("a")
+    assert kinds(tmp_path) == {"VICTORY_B": "Live"} and kinds(tmp_path) == {"VICTORY_B": "Live"}
+    assert len(reads) == 1
+    os.utime(table, (1, 1))
+    kinds(tmp_path)
+    assert len(reads) == 2
+
+
+def _table(train: Path) -> None:
+    import dev_warm
+    table = train / dev_warm.SETTINGS_TABLE
+    table.parent.mkdir(parents=True, exist_ok=True)
+    table.write_text("".join(f'    Info {{ name: "{k}", group: "G", apply: Apply::{v}, expert: false }},\n'
+                             for k, v in KINDS.items()))
+
+
+def test_gpud_serves_session_arms_of_a_live_switch_in_the_base_session_and_keeps_restart_ones_at_boot(
+        tmp_path, monkeypatch, capsys):
+    reqs, seen = {}, []
+
+    def script(n, mon, game):
+        root = mon.server.root
+        if n == 1:
+            _table(tmp_path / "train")
+            for name, v in (("off", "0"), ("on", "1")):
+                reqs[name] = submit_at(root, time.time(), settle="none", measure=2,
+                                       session={**SESSION, "restart": {"VICTORY_B": v}})
+            reqs["boot"] = submit_at(root, time.time(), settle="none", measure=2, session=SESSION)
+            t = 30.0
+            mon.feed(window(), t)
+            for _ in range(12):
+                t += 1
+                mon.feed(game.answer(), t)
+                if mon.ended:
+                    break
+            seen.extend(game.seen)
+            return {"boot_s": 20.0}
+        if n == 2:
+            serve_some(mon, game, n=4)
+            return {"boot_s": 20.0}
+        (root / "stop").write_text("stop")
+        serve_some(mon, game, n=1)
+        return {"boot_s": 20.0}
+
+    rc, root, launches = daemon(tmp_path, monkeypatch, script)
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert [x["restart"] for x in launches][:2] == [None, "1"], "both arms in the base launch, R at boot after"
+    off, on, boot = (result(root, reqs[k]["id"]) for k in ("off", "on", "boot"))
+    assert off["ok"] and on["ok"] and off["folded"] == {"VICTORY_B": "0"} and on["folded"] == {"VICTORY_B": "1"}
+    assert "session" not in off and off["log"].endswith("gpud_1.log") and on["log"].endswith("gpud_1.log")
+    assert boot["ok"] and boot["log"].endswith("gpud_2.log") and "folded" not in boot
+    assert any("set VICTORY_B=0" in x for x in seen) and any("set VICTORY_B=1" in x for x in seen)
+    assert "VICTORY_B Live, set per request; served in the base session" in out
+
+
+def test_a_folded_switch_the_game_refuses_goes_back_at_boot(tmp_path, monkeypatch, capsys):
+    reqs = {}
+
+    def script(n, mon, game):
+        root = mon.server.root
+        if n == 1:
+            _table(tmp_path / "train")
+            reqs["a"] = submit_at(root, time.time(), settle="none", measure=2,
+                                  session={**SESSION, "restart": {"VICTORY_B": "1"}})
+            game.refuse, game.why = ("set VICTORY_B=1",), "VICTORY_B is Restart, not Live"
+            serve_some(mon, game, n=4)
+            return {"boot_s": 20.0}
+        if n == 2:
+            q = json.loads((root / "queue" / f"{reqs['a']['id']}.json").read_text())
+            assert q["session"]["restart"] == {"VICTORY_B": "1"} and q["session"]["at_boot"]
+            serve_some(mon, game, n=8)
+            return {"boot_s": 20.0}
+        (root / "stop").write_text("stop")
+        serve_some(mon, game, n=1)
+        return {"boot_s": 20.0}
+
+    rc, root, launches = daemon(tmp_path, monkeypatch, script)
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert "refused VICTORY_B live; queued again at boot" in out
+    r = result(root, reqs["a"]["id"])
+    assert r["ok"], r
+    assert r["log"].endswith("gpud_2.log") and r["session"]["restart"] == {"VICTORY_B": "1"}
