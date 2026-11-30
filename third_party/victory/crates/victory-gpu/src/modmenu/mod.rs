@@ -60,6 +60,7 @@ pub mod spot;
 pub mod stats;
 pub mod teleport;
 pub mod vehicle;
+pub mod vmcall;
 pub mod weather;
 
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering::Relaxed};

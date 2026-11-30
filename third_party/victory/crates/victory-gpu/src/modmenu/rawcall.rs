@@ -39,6 +39,9 @@ pub enum Arg {
 pub struct Spec {
     pub hash: u64,
     pub lend: bool,
+    /// `%`: `hash` is a function offset in the game's script module `native`, run through the
+    /// title's script call ([`super::vmcall`], `VICTORY_TRAINER_VMCALL=1`).
+    pub script: bool,
     pub args: Vec<Arg>,
 }
 
@@ -46,6 +49,10 @@ pub fn parse(v: &str) -> Result<Spec, String> {
     let (h, a) = v.split_once(':').unwrap_or((v, ""));
     let h = h.trim();
     let (lend, h) = match h.strip_prefix('!') {
+        Some(h) => (true, h),
+        None => (false, h),
+    };
+    let (script, h) = match h.strip_prefix('%') {
         Some(h) => (true, h),
         None => (false, h),
     };
@@ -64,14 +71,14 @@ pub fn parse(v: &str) -> Result<Spec, String> {
             _ if t.starts_with("pedkey") && t[6..].parse::<usize>().is_ok() => {
                 Arg::PedKey(t[6..].parse().expect("checked"))
             }
-            _ if t.ends_with('f') && !t.starts_with("0x") => Arg::Float(
+            _ if t.starts_with("0x") || t.starts_with("0X") => {
+                Arg::Int(u64::from_str_radix(&t[2..], 16).map_err(|_| format!("{t}: not hex"))?)
+            }
+            _ if t.ends_with('f') => Arg::Float(
                 t[..t.len() - 1]
                     .parse()
                     .map_err(|_| format!("{t}: not a float"))?,
             ),
-            _ if t.starts_with("0x") => {
-                Arg::Int(u64::from_str_radix(&t[2..], 16).map_err(|_| format!("{t}: not hex"))?)
-            }
             _ => Arg::Int(
                 t.parse::<i64>()
                     .map(|n| n as u64)
@@ -79,7 +86,12 @@ pub fn parse(v: &str) -> Result<Spec, String> {
             ),
         });
     }
-    Ok(Spec { hash, lend, args })
+    Ok(Spec {
+        hash,
+        lend,
+        script,
+        args,
+    })
 }
 
 static WANT: Mutex<Option<Spec>> = Mutex::new(None);
@@ -418,6 +430,17 @@ pub fn tick(call: &mut Native) {
         tracing::info!("mod menu: {line}");
         *lock(&LINE) = Some(line);
     }
+    if let Some(base) = super::image_base() {
+        // SAFETY: the game-thread hook, on the mapped title image.
+        let (line, made) = unsafe { super::vmcall::tick(base) };
+        if let Some(e) = made {
+            *lock(&LAST) = e;
+        }
+        if let Some(line) = line {
+            let at = made.and_then(|e| coords(call, e));
+            tracing::info!("mod menu: {line}{}", at.map_or_else(String::new, |p| format!(", entity at {}", show(p))));
+        }
+    }
     let Some(spec) = lock(&WANT).take() else {
         return;
     };
@@ -430,6 +453,14 @@ pub fn tick(call: &mut Native) {
             "call {:#018x}: an argument has no value now (no player?)",
             spec.hash
         ),
+        Some(args) if spec.script => match super::image_base() {
+            Some(base) if super::vmcall::enabled() && spec.hash <= u64::from(u32::MAX) => {
+                // SAFETY: the game-thread hook, on the mapped title image.
+                let l = unsafe { super::vmcall::spawn(base, spec.hash as u32, &args) };
+                format!("{l}; args {args:x?} at {}", ahead.map_or_else(|| "?".into(), show))
+            }
+            _ => format!("vm call {:#x}: off (needs {}=1)", spec.hash, super::vmcall::VAR),
+        },
         Some(args) => {
             if spec.lend {
                 LENDING.store(spec.hash, Relaxed);
@@ -556,7 +587,14 @@ mod tests {
         assert_eq!(a[3], u64::from(1.5f32.to_bits()));
         assert_eq!(a[4], u64::MAX);
         assert_eq!(parse("1:0xc703db5f").unwrap().args, vec![Arg::Int(0xc703_db5f)]);
+        assert_eq!(
+            parse("1:0xd058819f,0XFF,0xf,2f").unwrap().args,
+            vec![Arg::Int(0xd058_819f), Arg::Int(0xff), Arg::Int(0xf), Arg::Float(2.0)]
+        );
         assert_eq!(parse("1:veh3,pedkey0").unwrap().args, vec![Arg::Veh(3), Arg::PedKey(0)]);
+        let s = parse("%18247:0x6b13b6b43f959856,ahead,0f").unwrap();
+        assert!(s.script && !s.lend);
+        assert_eq!(s.hash, 0x1_8247);
         assert!(parse("zz:1").is_err());
         assert!(parse("12:what").is_err());
     }
