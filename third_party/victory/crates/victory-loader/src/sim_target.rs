@@ -69,8 +69,19 @@ pub fn parse(spec: &str) -> Option<Option<u32>> {
     }
 }
 
+/// (physdetach r7) `VICTORY_SIM_TELL_TARGET=1` (Live, off without it): the
+/// scripts and +0x234490 are told the target rate itself, not at most 59.
+/// The title has a 60 frames a second path of its own there (0.5 of the
+/// per-frame count from 60, 0.7 at 40), right when the frames really come
+/// at the target; under it (a 60 target at a real 20) the count per second
+/// halves, which is why 59 is told without the switch.
+static TELL_TARGET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// What the scripts are told at `rate`.
 pub fn told(rate: u32) -> u32 {
+    if TELL_TARGET.load(std::sync::atomic::Ordering::Relaxed) {
+        return rate;
+    }
     rate.min(MOST_TOLD)
 }
 
@@ -280,6 +291,25 @@ pub unsafe fn arm(base: usize, size: usize) {
         set(&v);
     }
     victory_core::settings::on_change("VICTORY_SIM_TARGET_FPS", set);
+    TELL_TARGET.store(tell_target_on(), Ordering::Relaxed);
+    victory_core::settings::on_change("VICTORY_SIM_TELL_TARGET", tell_changed);
+}
+
+#[cfg(windows)]
+fn tell_target_on() -> bool {
+    victory_core::settings::get("VICTORY_SIM_TELL_TARGET").is_some_and(|v| v.trim() == "1")
+}
+
+/// `VICTORY_SIM_TELL_TARGET` changed: the scripts' rate written again for
+/// the target now (only while one is asked; the title's own code tells its
+/// 30 itself).
+#[cfg(windows)]
+fn tell_changed(v: &str) {
+    TELL_TARGET.store(v.trim() == "1", Ordering::Relaxed);
+    let target = victory_core::settings::get(SETTING).unwrap_or_default();
+    if !target.trim().is_empty() {
+        set(&target);
+    }
 }
 
 #[cfg(test)]
