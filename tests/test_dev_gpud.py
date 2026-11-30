@@ -1700,13 +1700,16 @@ def test_fold_moves_live_restart_switches_to_sets_only_for_requests_with_numbers
     own_build = dev_fold.fold(_sreq({"VICTORY_B": "0"}, build="mine"), KINDS, train=False)
     assert own_build["session"]["build"] == "mine", "its own build still needs its own launch"
     for req, why in ((_sreq({"VICTORY_R": "1", "VICTORY_S": "1"}), None),
-                     (_sreq({"VICTORY_B": "1"}, measure_s=0), "numbers of its own"),
+                     (_sreq({"VICTORY_B": "1"}, measure_s=0), "numbers or PNG of its own"),
                      (_sreq({"VICTORY_B": "1"}, seconds=90.0), "timeline"),
                      (_sreq({"VICTORY_B": "1"}, until="steady+20"), "timeline"),
                      (_sreq({"VICTORY_B": "1"}, snaps_at=[60.0]), "timeline"),
                      (_sreq({"VICTORY_B": "1"}, at_boot=True), "at boot")):
         assert dev_fold.fold(req, KINDS) is None, req
         assert why is None or why in dev_fold.why_not(req)
+    snap = {**_sreq({"VICTORY_B": "1"}, measure_s=0), "snap": True}
+    assert dev_fold.fold(snap, KINDS)["folded"] == {"VICTORY_B": "1"}, "judged by its own PNG"
+    assert dev_fold.fold({**snap, "grep": "x"}, KINDS) is None, "--grep: judged by the launch's log"
     abab = _sreq({"VICTORY_B": "1"}, measure_s=0)
     abab["abab"] = {"name": "VICTORY_C"}
     assert dev_fold.fold(abab, KINDS)["folded"] == {"VICTORY_B": "1"}
