@@ -40,6 +40,7 @@ mod maker;
 mod pool_classes;
 mod pool_trim;
 mod shared_split;
+mod resident_async;
 pub(crate) use shared_split::as_window as shared_as_window;
 mod reuse;
 pub(crate) use pool_trim::{Frag, Trimmed};
@@ -1286,6 +1287,10 @@ fn texture_block(device: &ID3D12Device) -> Option<ID3D12Heap> {
 /// card has it mapped ([`mapped`]).
 fn made_resident(device: &ID3D12Device, heap: &ID3D12Heap) -> windows::core::Result<()> {
     let pageable: ID3D12Pageable = heap.cast()?;
+    if resident_async::on() {
+        resident_async::make(device, &pageable)?;
+        return mapped(device);
+    }
     // SAFETY: a live heap of the device's.
     crate::tiles::serial::call(crate::tiles::serial::on(), || unsafe { device.MakeResident(&[Some(pageable)]) })?;
     mapped(device)
