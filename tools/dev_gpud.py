@@ -814,8 +814,10 @@ class Group:
         request whose --seconds, --snaps-at or --until the launch did not reach fails (a stop cut it: modux,
         2026-11-30, answered ok after its 240 s session was cut at 38 s)."""
         log = Path(session["log"]) if session.get("log") else None
+        # A folded request's switches were set only in its own window: a whole-launch grep would mix the arms.
         greps = dev_session.session_grep(log, {
-            rid: w["req"].get("grep") for rid, w in self.waiting.items()}, self.root / "results") if log else {}
+            rid: w["req"].get("grep") for rid, w in self.waiting.items() if not w["req"].get("folded")},
+            self.root / "results") if log else {}
         timed = dev_session.saved_snaps(log) if log and any(
             dev_session.timed_every(w["req"]) for w in self.waiting.values()) else []
         for rid, w in self.waiting.items():
