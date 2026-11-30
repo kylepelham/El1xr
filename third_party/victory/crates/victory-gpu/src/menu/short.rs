@@ -219,6 +219,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_LIBRARY_CAP_MB", "Keeps the pipeline library file to this many MB; past it the next start begins anew."),
     ("VICTORY_LIBRARY_SAVE_BATCH", "Batches full pipeline library disk writes to 64 pipelines or 10 min."),
     ("VICTORY_LIMIT_EXITS", "Plain-jump compute loops test their limit at their exits."),
+    ("VICTORY_LIVE_CONSOLE", "dev.py live reads memory, natives, counters and switches of the running game."),
     ("VICTORY_LIVE_RESOLUTION", "Resolution, upscaler and quality change in game, without a restart."),
     ("VICTORY_LOG", "Log filter, such as info or debug."),
     ("VICTORY_LOOKUP_SPAN", "Finds big parent buffers past 64 buffers placed inside them."),

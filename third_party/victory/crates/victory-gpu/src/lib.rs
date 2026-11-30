@@ -400,6 +400,8 @@ mod hot_shaders;
 #[cfg(windows)]
 mod hot_code;
 #[cfg(windows)]
+mod live_console;
+#[cfg(windows)]
 mod windowup;
 #[cfg(windows)]
 mod tiles;
