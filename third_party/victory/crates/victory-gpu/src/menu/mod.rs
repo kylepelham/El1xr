@@ -27,6 +27,9 @@ pub mod selftest;
 pub mod short;
 pub mod state;
 pub mod trainer_quick;
+pub mod v2;
+pub mod v2_data;
+pub mod v2_drive;
 
 #[cfg(windows)]
 mod compact_draw;
@@ -308,8 +311,16 @@ impl Driver {
         changed && self.menu.open
     }
 
+    /// Follows `VICTORY_MENU_V2` on the trainer; whether an open menu changed.
+    fn sync_v2(&mut self) -> bool {
+        let on = self.model.quick() && v2::enabled();
+        let changed = on != self.menu.v2.is_some();
+        self.menu.set_v2(on);
+        changed && self.menu.open
+    }
+
     fn sync_filter(&mut self) -> bool {
-        let player = self.sync_player() | self.sync_plain();
+        let player = self.sync_player() | self.sync_plain() | self.sync_v2();
         let on = self.model.supports_filter() && filter_enabled();
         let changed = self.menu.filter_on != on;
         self.menu.filter_on = on;
@@ -364,7 +375,8 @@ impl Driver {
     /// and wheel movement. Returns whether the menu's picture changed.
     pub fn tick(&mut self, now: u64, keys: &[Key], pad: u32, wheel: i32) -> bool {
         let mut changed = self.sync_filter();
-        for action in self.inputs.update_with(now, keys, pad, self.menu.filter_on) {
+        let typing_keys = self.menu.filter_on || self.menu.v2_view();
+        for action in self.inputs.update_with(now, keys, pad, typing_keys) {
             changed |= self.act(action);
         }
         changed |= self.sync_filter();

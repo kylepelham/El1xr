@@ -274,6 +274,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_MENU_FILTER", "Adds search, Changed only filter, and Reset actions to the F9 menu."),
     ("VICTORY_MENU_PLAYER", "F9 opens a short player menu; everything else moves behind Advanced."),
     ("VICTORY_MENU_RENDER_INFO", "Resolution and upscaler rows show the render size; Reset goes native."),
+    ("VICTORY_MENU_V2", "F8 trainer as categories with submenus, search and favourites."),
     ("VICTORY_MERGE_SUBMISSIONS", "Sends consecutive game submissions as one host submission."),
     ("VICTORY_MESH_ALLOC_COUNTS", "Emits dynamic setMeshOutputCounts from GS_ALLOC_REQ instead of max."),
     ("VICTORY_MESH_DISPATCH_ONE", "Indirect mesh records of x alone run as (x, 1, 1), not as nothing."),

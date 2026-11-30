@@ -12,10 +12,10 @@ use super::state::{Action, Menu, Tab};
 pub const TITLES: [&str; 5] = ["Player", "World", "Teleport", "Vehicles", "Advanced"];
 /// [`Tab::Trainer`]'s index of the Advanced entry.
 pub const ADVANCED: u8 = 4;
-const PLAYER: u8 = 0;
-const WORLD: u8 = 1;
-const TELEPORT: u8 = 2;
-const VEHICLES: u8 = 3;
+pub(super) const PLAYER: u8 = 0;
+pub(super) const WORLD: u8 = 1;
+pub(super) const TELEPORT: u8 = 2;
+pub(super) const VEHICLES: u8 = 3;
 
 /// What a row does.
 #[derive(Clone, Copy)]
@@ -849,7 +849,7 @@ pub fn lines(model: &dyn MenuModel, tab: Tab) -> Vec<Line> {
 }
 
 /// Does `e` once in direction `dir` (Enter is right; a toggle flips); the toast to show.
-fn run(model: &mut dyn MenuModel, e: &Entry, dir: i32, enter: bool) -> Option<String> {
+pub(super) fn run(model: &mut dyn MenuModel, e: &Entry, dir: i32, enter: bool) -> Option<String> {
     if !set_up(model, e) {
         return None;
     }
