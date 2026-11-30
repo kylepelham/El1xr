@@ -812,3 +812,41 @@ fn a_wide_memo_keeps_more_records_than_the_narrow_ring_once() {
     drop(memo);
     crate::resource::test_release_texture(texture);
 }
+
+/// (`VICTORY_VIEW_CACHE_FAST`) A global view cache hit through the thread's host copy cache
+/// writes the same descriptor as the locked path, and a host copy let go in between is never
+/// shown: the next resolve shows (and keeps) the new copy.
+#[test]
+fn a_fast_cache_hit_never_shows_a_copy_let_go() {
+    retried(a_fast_cache_hit_never_shows_a_copy_let_go_once);
+}
+
+fn a_fast_cache_hit_never_shows_a_copy_let_go_once() {
+    let _guard = EPOCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (Some(cache), Some((_dst_heap, dst_base, step))) = (view_cache::cache(), cpu_heap(4)) else {
+        return;
+    };
+    let texture = crate::resource::test_lazy_texture();
+    let view = View::Shader(texture as usize, None);
+    let key = [super::super::VIEW_TAG, 0x7f_0101, 21];
+    let at = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
+        ptr: dst_base + i as usize * step,
+    };
+    for fast in [false, true] {
+        super::super::view_cache_fast::force_for_test(Some(fast));
+        crate::resource::host_side_fast::forget();
+        let (first, _) = cache.copy_texture_memo(&view, key, at(0)).unwrap();
+        let (again, _) = cache.copy_texture_memo(&view, key, at(1)).unwrap();
+        assert_eq!(first.as_raw(), again.as_raw(), "fast={fast}");
+        assert_eq!(slot_bytes(dst_base, step, 1), made_bytes(&view), "fast={fast}: a hit writes what make writes");
+        crate::resource::test_let_go_host_copy(texture);
+        let now = crate::resource::host_resource(texture).unwrap();
+        assert_ne!(now.as_raw(), first.as_raw());
+        let (after, _) = cache.copy_texture_memo(&view, key, at(2)).unwrap();
+        assert_eq!(after.as_raw(), now.as_raw(), "fast={fast}: the new copy, never the one let go");
+        assert_eq!(slot_bytes(dst_base, step, 2), made_bytes(&view), "fast={fast}");
+    }
+    super::super::view_cache_fast::force_for_test(None);
+    crate::resource::host_side_fast::forget();
+    crate::resource::test_release_texture(texture);
+}

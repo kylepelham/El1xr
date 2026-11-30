@@ -671,7 +671,9 @@ impl ViewMemo {
             }
         };
         let dst = self.slot(local_slot);
+        let began = super::miss_diag::start();
         let filled = fill_slot(kind, view, words, dst, use_cache_tex, use_cache_buf);
+        super::miss_diag::timed(began);
         let Some((kept, memoizable)) = filled else {
             return false;
         };
