@@ -270,6 +270,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_PRELUDE_SEND", "Records list preludes on the send thread while the next submission is prepared."),
     ("VICTORY_PREPARE_FENCED", "Frees staging buffers only after earlier submissions have finished."),
     ("VICTORY_PREPARE_PRUNE_SAFE", "Keeps uploaded textures bound and frees prepared ones later."),
+    ("VICTORY_PRESENTS_AHEAD", "How many title presents may wait for the send."),
     ("VICTORY_PRESENT_BESIDE", "Presents on a thread of their own so the next frame prepares meanwhile."),
     ("VICTORY_PRESENT_OWN_FRAME", "A present waits for its own frame's work to finish first."),
     ("VICTORY_PROBE_MISS_SKY", "Scales missed screen-probe sky weight; 0 keeps world irradiance probes."),
