@@ -415,6 +415,22 @@ static STATS: Mutex<Stats> = Mutex::new(Stats {
     swaps: 0,
 });
 
+/// The current generation's figures (`crate::console`).
+pub(crate) fn stats_line() -> String {
+    let s = STATS.lock().unwrap_or_else(|e| e.into_inner());
+    format!(
+        "hot shaders: generation={} queued={} same_code={} made={} refused={} swapped={} ms={} translator={}",
+        s.generation,
+        s.queued,
+        s.outcomes[0],
+        s.outcomes[1],
+        s.outcomes[2],
+        s.swaps,
+        s.ms,
+        crate::hot_code::current_id().as_deref().unwrap_or("built-in")
+    )
+}
+
 /// A draw got a made variant in place of what it had.
 fn swapped(generation: u64) {
     let mut stats = STATS.lock().unwrap_or_else(|e| e.into_inner());

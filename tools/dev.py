@@ -25,6 +25,7 @@ from typing import Iterator, NamedTuple
 
 import dev_abab
 import dev_autovis
+import dev_console
 import dev_driver
 import dev_early
 import dev_gate
@@ -2166,6 +2167,18 @@ def train_quick(plan: dev_train.Plan, done: dict[int, dict[str, object]], train_
     return 0 if record["ok"] else 1
 
 
+def cmd_live_console(args: argparse.Namespace) -> int:
+    """`live "<cmd>"`: one line of the game's live console (hotswap #457, `tools/dev_console.py`)."""
+    try:
+        ok, lines = dev_console.ask(SERVE_DIR, args.cmd, args.write, args.timeout)
+    except (ValueError, OSError) as exc:
+        ok, lines = False, [str(exc)]
+    for line in lines:
+        print(line)
+    print(_dev_line("live", ok, {}))
+    return 0 if ok else 1
+
+
 def cmd_look(args: argparse.Namespace) -> int:
     """`look PLAN ARM`: one screen of an arm against the baseline (numbers, greps, visual sheets, verdict)."""
     try:
@@ -2712,6 +2725,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_train.add_argument("--game-dir", help="Game folder containing game_scarlett_master.exe.")
     p_train.set_defaults(func=cmd_train)
+
+    p_live = sub.add_parser(
+        "live",
+        help="One live console line to the running game (VICTORY_LIVE_CONSOLE=1): get, switches, peek, natives, counters.",
+    )
+    p_live.add_argument("cmd", help='The line, e.g. "peek image+0x1000 64", "natives 4f2", "counters".')
+    p_live.add_argument("--write", action="store_true", help="A line that changes the game (set, call); refused in a measure.")
+    p_live.add_argument("--timeout", type=float, default=dev_console.WAIT_S, help="Seconds to wait for the answer.")
+    p_live.set_defaults(func=cmd_live_console)
 
     p_look = sub.add_parser("look", help="One screen of a train arm against the baseline: numbers, greps, visual, verdict.")
     p_look.add_argument("plan", help="Plan file (.toml or .json).")

@@ -278,6 +278,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_LIBRARY_SAVE_BATCH", "Batches full pipeline library disk writes to 64 pipelines or 10 min."),
     ("VICTORY_LIMIT_EXITS", "Plain-jump compute loops test their limit at their exits."),
     ("VICTORY_LIST_VIEWS_KEEP_REF", "List-made views take no extra reference when the slot holds it."),
+    ("VICTORY_LIVE_CONSOLE", "dev.py live reads memory, natives, counters and switches of the running game."),
     ("VICTORY_LIVE_RESOLUTION", "Resolution, upscaler and quality change in game, without a restart."),
     ("VICTORY_LOAD_RUSH", "Loading screen runs unlimited until the first skin bake."),
     ("VICTORY_LOG", "Log filter, such as info or debug."),

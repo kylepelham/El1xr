@@ -262,6 +262,24 @@ pub fn native_entry(hash: u64) -> Option<usize> {
     }
 }
 
+/// (hotswap) The natives whose hash, in hex, starts with `prefix`: `(hash, address, may be
+/// called)`, at most `most` (`crate::console`).
+pub fn natives_like(prefix: &str, most: usize) -> Result<Vec<(u64, usize, bool)>, String> {
+    let prefix = prefix.trim_start_matches("0x").to_ascii_lowercase();
+    match TABLE.get() {
+        None => Err("the native table is not scanned yet".into()),
+        Some(Err(e)) => Err(format!("no native table: {e}")),
+        Some(Ok(t)) => Ok(t
+            .scan
+            .natives
+            .iter()
+            .filter(|n| format!("{:016x}", n.hash).starts_with(&prefix))
+            .take(most)
+            .map(|n| (n.hash, t.base + n.rva as usize, may_call(n.hash)))
+            .collect()),
+    }
+}
+
 /// The table's state for the menu.
 pub fn status() -> String {
     match TABLE.get() {

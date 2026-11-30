@@ -14,6 +14,8 @@
 //!   needs `VICTORY_SNAP_EVERY_S`).
 //! - `mark <text>`: only the log line, for `dev.py` to cut a measured window at.
 //! - `exit`: the title ends cleanly, as a trainer script's `exit` step does.
+//! - `console <line>`: one line of the live console ([`crate::live_console`], `dev.py live`),
+//!   answered in the `.out` (its lines after `ok (`).
 //!
 //! With `VICTORY_SERVE_STOP_ON_REFUSAL=1` (Live, read at each failed line) the first line that fails
 //! ends the request: every later line, its `script` too, is not run and is answered
@@ -46,6 +48,7 @@ enum Command {
     Snap,
     Mark(String),
     Exit,
+    Console(String),
 }
 
 fn command(line: &str) -> Result<Command, String> {
@@ -64,7 +67,8 @@ fn command(line: &str) -> Result<Command, String> {
         "snap" if rest.is_empty() => Ok(Command::Snap),
         "mark" => Ok(Command::Mark(rest.to_string())),
         "exit" if rest.is_empty() => Ok(Command::Exit),
-        _ => Err(format!("{line:?} is not set, script, snap, mark or exit")),
+        "console" if !rest.is_empty() => Ok(Command::Console(rest.to_string())),
+        _ => Err(format!("{line:?} is not set, script, snap, mark, exit or console")),
     }
 }
 
@@ -80,7 +84,11 @@ fn run_one(c: &Command) -> Result<String, String> {
             crate::modmenu::script::push(text).map(|n| format!("{n} steps queued"))
         }
         Command::Snap => crate::snap::request().map(|()| "at the next present".into()),
-        Command::Mark(_) => Ok(String::new()),
+        Command::Mark(text) => {
+            crate::live_console::mark(text);
+            Ok(String::new())
+        }
+        Command::Console(line) => crate::live_console::run(line),
         Command::Exit => {
             crate::modmenu::script::request_exit();
             Ok("ending the title".into())
@@ -211,6 +219,8 @@ mod tests {
         assert_eq!(command("snap"), Ok(Command::Snap));
         assert_eq!(command("exit"), Ok(Command::Exit));
         assert_eq!(command("mark begin 3"), Ok(Command::Mark("begin 3".into())));
+        assert_eq!(command("console peek image 16"), Ok(Command::Console("peek image 16".into())));
+        assert!(command("console").is_err());
         assert_eq!(
             command("script teleport=1,2,3@2;state@5"),
             Ok(Command::Script("teleport=1,2,3@2;state@5".into()))
