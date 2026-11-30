@@ -39,6 +39,7 @@
 
 pub mod candidates;
 pub mod census;
+pub mod cheat;
 pub mod clock;
 pub mod finder;
 pub mod found;
@@ -318,6 +319,7 @@ pub fn game_tick() {
     vehicle::spawn_tick(&mut native);
     pedspawn::tick(&mut native);
     spawn::tick(&mut native);
+    cheat::tick();
     if rawcall::allowed() {
         rawcall::tick(&mut native);
     }

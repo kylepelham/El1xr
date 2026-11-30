@@ -432,8 +432,8 @@ pub const OPTIONS: &[Opt] = &[
             Kind::Choice(REFILL),
         ),
         effect: Effect::Own {
-            get: stats::refill_get,
-            set: stats::refill_set,
+            get: spawn::heal_get,
+            set: spawn::heal_set,
         },
         verified: false,
     },
@@ -446,8 +446,8 @@ pub const OPTIONS: &[Opt] = &[
             Kind::Choice(ON_OFF),
         ),
         effect: Effect::Own {
-            get: stats::god_get,
-            set: stats::god_set,
+            get: spawn::god_get,
+            set: spawn::god_set,
         },
         verified: false,
     },
@@ -545,7 +545,7 @@ pub const OPTIONS: &[Opt] = &[
         ),
         effect: Effect::Own {
             get: ped::last_get,
-            set: ped::seat_set,
+            set: spawn::seat_set,
         },
         verified: false,
     },
@@ -588,8 +588,8 @@ pub const OPTIONS: &[Opt] = &[
             Kind::Choice(stats::WANTED_LEVELS),
         ),
         effect: Effect::Own {
-            get: stats::wanted_level_get,
-            set: stats::wanted_level_set,
+            get: spawn::wanted_get,
+            set: spawn::wanted_set,
         },
         verified: false,
     },
@@ -659,7 +659,7 @@ pub const OPTIONS: &[Opt] = &[
         ),
         effect: Effect::Own {
             get: vehicle::name_get,
-            set: vehicle::name_set,
+            set: spawn::vehicle_name_set,
         },
         verified: false,
     },

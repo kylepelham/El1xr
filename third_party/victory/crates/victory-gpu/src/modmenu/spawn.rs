@@ -17,7 +17,7 @@ use std::sync::Mutex;
 use super::names::{self, Named};
 use super::teleport::{Native, coords, pack, player, show};
 use super::vmcall::{self, Job};
-use super::{ped, pedspawn, vehicle};
+use super::{cheat, ped, pedspawn, vehicle};
 
 pub const GIVE_COLLECTION: u64 = 0x338d_a2fb_7665_fb50;
 pub const COLLECTION_TYPE: u64 = 0x0665_32dd;
@@ -55,7 +55,74 @@ fn picked(list: &'static [Named], pick: &names::Pick) -> Option<&'static Named> 
     pick.picked(list).map(|(_, e)| e)
 }
 
+/// The Vehicle name row (`vehicle=` in the script): picks the named list's entry too.
+pub fn vehicle_name_set(v: &str) {
+    names::vehicle_set(v);
+    vehicle::name_set(v);
+}
+
+/// The Get in vehicle row.
+pub fn seat_set(v: &str) {
+    if cheat::enabled() {
+        return cheat::seat();
+    }
+    ped::seat_set(v);
+}
+
+pub fn god_set(v: &str) {
+    if !cheat::enabled() {
+        return super::stats::god_set(v);
+    }
+    match v.trim() {
+        "on" | "1" | "true" => cheat::god(true),
+        "off" | "0" | "false" => cheat::god(false),
+        _ => {}
+    }
+}
+
+pub fn god_get() -> String {
+    direct_note().unwrap_or_else(super::stats::god_get)
+}
+
+pub fn wanted_set(v: &str) {
+    if !cheat::enabled() {
+        return super::stats::wanted_level_set(v);
+    }
+    if let Ok(n) = v.trim().parse::<u64>() {
+        cheat::wanted(n);
+    }
+}
+
+pub fn wanted_get() -> String {
+    direct_note().unwrap_or_else(super::stats::wanted_level_get)
+}
+
+pub fn heal_set(v: &str) {
+    if !cheat::enabled() {
+        return super::stats::refill_set(v);
+    }
+    cheat::heal();
+}
+
+pub fn heal_get() -> String {
+    direct_note().unwrap_or_else(super::stats::refill_get)
+}
+
+fn direct_note() -> Option<String> {
+    cheat::enabled().then(cheat::note).filter(|n| !n.is_empty())
+}
+
 pub fn vehicle_set(v: &str) {
+    if cheat::enabled() {
+        *lock(&LAST) = match picked(names::vehicles(), &names::VEHICLE) {
+            Some(e) => {
+                cheat::spawn_vehicle(e.key, &e.label, false);
+                format!("Spawning {}", e.label)
+            }
+            None => "Pick a model in Vehicle model first".into(),
+        };
+        return;
+    }
     if !on() {
         return vehicle::spawn_set(v);
     }
@@ -69,6 +136,9 @@ pub fn vehicle_set(v: &str) {
 }
 
 pub fn vehicle_get() -> String {
+    if let Some(n) = direct_note() {
+        return n;
+    }
     if !on() {
         return vehicle::spawn_get();
     }
@@ -121,6 +191,9 @@ pub fn collection(v: &str) -> Option<u32> {
 }
 
 pub fn weapon_set(v: &str) {
+    if cheat::enabled() {
+        return cheat::give(v);
+    }
     if !on() {
         return ped::weapon_set(v);
     }
@@ -142,6 +215,10 @@ fn names_list() -> String {
 }
 
 pub fn weapon_get() -> String {
+    if cheat::enabled() {
+        return direct_note()
+            .unwrap_or_else(|| "pistol, smg, shotgun, carbine, rpg, all or 0x hash".into());
+    }
     if !on() {
         return ped::weapon_get();
     }

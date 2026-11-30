@@ -421,7 +421,7 @@ unsafe extern "C" {
 ///
 /// # Safety
 /// `f` is a function of the mapped title taking these arguments, on a title thread.
-unsafe fn call(f: usize, args: &[u64]) -> Result<u64, String> {
+pub(super) unsafe fn call(f: usize, args: &[u64]) -> Result<u64, String> {
     let mut p = Packet {
         f,
         a: [0; 6],
