@@ -161,6 +161,9 @@ fn sampler() {
     ONCE.call_once(|| {
         let _ = std::thread::Builder::new().name("resident-line".into()).spawn(|| loop {
             std::thread::sleep(std::time::Duration::from_secs(30));
+            if walk_skipped() {
+                continue;
+            }
             let started = std::time::Instant::now();
             let mb = |v: u64| v >> 20;
             let total = |r: &[(usize, usize)]| r.iter().map(|r| r.1 as u64).sum::<u64>();
@@ -255,6 +258,22 @@ fn sampler() {
             crate::commit_rest::log(&regions, c.PagefileUsage as u64, by_kind[3].0);
         });
     });
+}
+
+/// `VICTORY_RESIDENT_LINE_SKIP=1` (live): the 30 s sampler leaves out its walk of the whole address
+/// space (`VirtualQuery` over every region, then `K32QueryWorkingSetEx` over up to 2M pages), and
+/// with it the `resident line` and `commit rest` lines. The walk took 0.7-1.55 s a run in our
+/// captures; others measured it holding the address-space lock against `VirtualProtect` and
+/// write-watch resets the title's threads wait on: 222-272 ms p99 frame spikes every 5 s
+/// (trustno1 #2783, VIctory-MA `6d2e7f98`). The 5 s `ram line` stays.
+fn walk_skipped() -> bool {
+    static SKIP: victory_core::settings::Live = victory_core::settings::Live::new("VICTORY_RESIDENT_LINE_SKIP", |v| u64::from(v.is_some_and(|v| v.trim() == "1")));
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let skip = SKIP.get_bool();
+    if skip && !SAID.swap(true, Relaxed) {
+        tracing::info!("resident line: the 30 s walk of the address space is left out (VICTORY_RESIDENT_LINE_SKIP=1)");
+    }
+    skip
 }
 
 /// Logs one line, called every five seconds from the host's frame stats.
@@ -422,4 +441,12 @@ fn upload_line() -> String {
         TRANSIENT[1].load(Relaxed),
         TRANSIENT[2].load(Relaxed),
     )
+}
+
+#[cfg(test)]
+mod skip_tests {
+    #[test]
+    fn the_skip_switch_is_live() {
+        victory_core::settings::check_live("VICTORY_RESIDENT_LINE_SKIP", "1", super::walk_skipped, false, true);
+    }
 }

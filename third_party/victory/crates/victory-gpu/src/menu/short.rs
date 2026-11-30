@@ -320,6 +320,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_REMAP_LOCK_RUNS", "Takes the remap lock per run of pages, not for a whole title call."),
     ("VICTORY_REMAP_TELL_JOINED", "Tells the GPU side once per run of remapped views, not per view."),
     ("VICTORY_RESET_ASIDE", "Resets finished lists on a separate thread, not the submitting one."),
+    ("VICTORY_RESIDENT_LINE_SKIP", "Skips the 30 s address-space walk behind the resident line (periodic hitches)."),
     ("VICTORY_RESULT_RING", "Returns card compare result space as soon as it is read."),
     ("VICTORY_ROOT_VIEW_MEMO", "Reuses a root view a list already bound and refreshed."),
     ("VICTORY_RT_BUDGET_GUARD", "Turns Ray tracing off at start on a card without the video memory for it."),
