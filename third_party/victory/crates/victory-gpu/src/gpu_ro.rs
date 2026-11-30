@@ -247,6 +247,12 @@ fn allocation_end(_: usize) -> usize {
     usize::MAX
 }
 
+/// (cpuhot) [`defer`] would pass a range to `defer_gpu_write` whole (the switch off, or
+/// nothing read-only known).
+pub(crate) fn passes_through() -> bool {
+    mode() == Mode::Off || !ANY.load(Ordering::Relaxed)
+}
+
 /// Shaders of `list` may write `[address, address + len)` of `shadow`: declared for the
 /// copy-back, less the GPU read-only parts with the switch on.
 #[cfg(windows)]

@@ -542,7 +542,7 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 #[path = "view_cache_tests.rs"]
-pub(super) mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 #[path = "view_cache_bench.rs"]

@@ -5123,6 +5123,14 @@ pub(crate) fn buffer_copy(view: &View) -> Option<BufferCopy> {
 /// [`buffer_copy`], and whether the copy is one of the view's own bytes
 /// (`own_bytes`, looked up by `crate::shadow::exact`).
 pub(crate) fn buffer_copy_own(view: &View) -> Option<(BufferCopy, bool)> {
+    buffer_copy_whole(view).map(|(copy, own, _)| (copy, own))
+}
+
+/// [`buffer_copy_own`], and the copy of the view's whole buffer looked up on
+/// the way (marked used by that look-up; `crate::buffer_view_memo`).
+pub(crate) fn buffer_copy_whole(
+    view: &View,
+) -> Option<(BufferCopy, bool, Option<std::sync::Arc<crate::shadow::Shadow>>)> {
     let (address, len) = buffer_range(view)?;
     if len == 0 {
         return None;
@@ -5147,14 +5155,15 @@ pub(crate) fn buffer_copy_own(view: &View) -> Option<(BufferCopy, bool)> {
             )
             && let Some(own) = crate::shadow::exact(start, bytes)
         {
-            return Some(((own, start, bytes), true));
+            return Some(((own, start, bytes), true, Some(whole)));
         }
         // (The console is lax: a view may begin past its buffer's end.)
         if view_extent() && address >= base && address - base < width.max(1) {
-            return Some(((whole, address, len), false));
+            return Some(((whole.clone(), address, len), false, Some(whole)));
         }
+        return crate::shadow::find(address, len).map(|shadow| ((shadow, address, len), false, Some(whole)));
     }
-    crate::shadow::find(address, len).map(|shadow| ((shadow, address, len), false))
+    crate::shadow::find(address, len).map(|shadow| ((shadow, address, len), false, None))
 }
 
 /// [`buffer_range`] of an unordered access view of memory at `base`.

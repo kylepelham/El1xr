@@ -521,6 +521,11 @@ mod lock_waits;
 mod local_counts;
 /// (cpuhot, #469) Why tables made afresh were not remembered ready; root UAV and SLOT_STRIDES binds.
 mod table_unready;
+/// (cpuhot, #469) `VICTORY_TABLE_NAMED_READY=1`: tables ready for the slots their shaders name.
+mod table_named;
+/// (cpuhot, #469) `VICTORY_BUFFER_VIEW_MEMO=1`: table buffer views found again without their look-up.
+#[cfg(windows)]
+mod buffer_view_memo;
 /// (cpuhot, #469) `VICTORY_PLACED_SHARDS=1`: placed textures found again under shared locks (mandy `3472e6e6`).
 #[cfg(windows)]
 mod placed_shards;

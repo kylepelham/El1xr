@@ -4536,6 +4536,14 @@ pub(crate) fn any_small_written() -> bool {
     SMALL_WRITTEN_LIVE.load(Ordering::Relaxed) != 0
 }
 
+/// (cpuhot) The write a list is to copy back for [`Shadow::gpu_writes`]: a range as it is, or
+/// one whose read-only parts `crate::gpu_ro` leaves out (its own `defer`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum GpuWrite {
+    Range(usize, usize),
+    ReadOnlyParts(u64, u64),
+}
+
 impl Drop for Shadow {
     fn drop(&mut self) {
         #[cfg(test)]
@@ -5391,6 +5399,40 @@ impl Shadow {
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        let (san, gpu) = self.gpu_writes_plan(list, address, len);
+        if let Some((from, to)) = san {
+            list.with_san(|s| s.wrote(from, to));
+        }
+        match gpu {
+            Some(GpuWrite::Range(at, n)) => list.defer_gpu_write(self, at, n),
+            Some(GpuWrite::ReadOnlyParts(at, n)) => crate::gpu_ro::defer(list, self, at, n),
+            None => {}
+        }
+    }
+
+    /// (cpuhot; CPU audit round 6 #12, `VICTORY_ROOT_UAV_ONE_LOCK=1`) [`Shadow::refresh`] then
+    /// [`Shadow::gpu_writes`] of the same range, with one taking of the list's lock.
+    pub(crate) fn refresh_and_gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        let refresh_len = len.min(self.start + self.len - address);
+        #[cfg(feature = "diagnostics")]
+        crate::trace_va::event("refresh asked", address, refresh_len, list as *const HostList as u64);
+        let (san, gpu) = self.gpu_writes_plan(list, address, len);
+        let (direct, through_ro) = match gpu {
+            Some(GpuWrite::Range(at, n)) => (Some((at, n)), None),
+            Some(GpuWrite::ReadOnlyParts(at, n)) => (None, Some((at, n))),
+            None => (None, None),
+        };
+        list.defer_refresh_and_writes(self, (address as usize, refresh_len as usize), san, direct);
+        // (`crate::gpu_ro` splitting the range: its own lock trips, after the rest as before.)
+        if let Some((at, n)) = through_ro {
+            crate::gpu_ro::defer(list, self, at, n);
+        }
+    }
+
+    /// What [`Shadow::gpu_writes`] notes in the list: the sanitizer's written range, and the
+    /// range to copy back (`defer_gpu_write`).
+    #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
+    fn gpu_writes_plan(&self, list: &HostList, address: u64, len: u64) -> (Option<(usize, usize)>, Option<GpuWrite>) {
         if !self.shaders_wrote.load(Ordering::Relaxed)
             && !self.shaders_wrote.swap(true, Ordering::Relaxed)
             && self.place.is_none()
@@ -5401,10 +5443,10 @@ impl Shadow {
         }
         // (Neptune) Every declaration, before the cases below that return: the sanitizer must see
         // them all (`VICTORY_CLAMP_AFTER_WRITER`).
-        if crate::indirect::after_writer() || crate::indirect::raw_barrier() {
+        let san = (crate::indirect::after_writer() || crate::indirect::raw_barrier()).then(|| {
             let end = address.saturating_add(len.min(self.left(address)));
-            list.with_san(|s| s.wrote(address as usize, end as usize));
-        }
+            (address as usize, end as usize)
+        });
         // In place the shaders write title memory itself: no snapshot, no
         // compare, nothing to copy back, and no wait on its account.
         // shortcut: another host copy of the same bytes (a title buffer
@@ -5414,14 +5456,19 @@ impl Shadow {
             // (`crate::port_order::account_on`) In place: in the flights' account all the same.
             if self.place.is_some() && crate::port_order::account_on() {
                 crate::port_order::accounted();
-                list.defer_gpu_write(self, address as usize, len.min(self.left(address)) as usize);
+                return (san, Some(GpuWrite::Range(address as usize, len.min(self.left(address)) as usize)));
             }
-            return;
+            return (san, None);
         }
         let len = len.min(self.left(address));
         #[cfg(feature = "diagnostics")]
         crate::trace_va::event("gpu writes asked", address, len, list as *const HostList as u64);
-        crate::gpu_ro::defer(list, self, address, len);
+        // (`crate::gpu_ro`) Read-only parts of the range are left out: through `gpu_ro::defer`
+        // unless it passes the range through whole.
+        if !crate::gpu_ro::passes_through() {
+            return (san, Some(GpuWrite::ReadOnlyParts(address, len)));
+        }
+        (san, Some(GpuWrite::Range(address as usize, len as usize)))
     }
 
     /// At submission, after the range's refresh: a submitted list's shaders
