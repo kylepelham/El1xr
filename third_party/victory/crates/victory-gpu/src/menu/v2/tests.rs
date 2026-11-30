@@ -85,10 +85,7 @@ fn vehicles_search_spawns_and_marks_favourites() {
         rows[..4],
         ["Search", "Favourites", "Recently spawned", "Spawn options"]
     );
-    assert!(
-        rows.contains(&"All vehicles".to_string()),
-        "no classes yet: one list"
-    );
+    assert!(rows.contains(&"All vehicles".to_string()), "no classes yet: one list");
     go(&mut menu, &mut m, &[Action::Activate]);
     assert!(menu.v2_typing());
     for c in "airtug".chars() {
@@ -155,38 +152,71 @@ fn slash_opens_the_search_from_anywhere() {
     assert_eq!(menu.crumb().as_deref(), Some("Vehicles / Search"));
 }
 
+const WEAPONS: &str = "a2719263 a00fc1e4 0 WEAPON_UNARMED
+b5c5d8f1 a00fc1e4 0 WEAPON_HORSE
+11111111 18d5fa97 0 WEAPON_PISTOL_MILITARY
+362c337e 18d5fa97 1 WEAPONSPEC_PISTOL_MILITARY_DEFAULT
+22222222 18d5fa97 0 WEAPONSPEC_PISTOL_MILITARY_BURST
+77cb0c4d 39d5c192 0 WEAPON_AUTORIFLE_ASSAULT
+6b992eee d49321d4 1 WEAPONSPEC_MELEE_KNIFE_DEFAULT
+";
+
+const CLASSES: &str = "c5dfeb180225a12a 7 tempesta
+17e47fd641c94862 6 sultan
+090032e09079f6fe 28 bison1800
+";
+
+fn with_cache(f: impl FnOnce()) {
+    data::TEST_CACHE.with(|c| *c.borrow_mut() = (CLASSES.into(), WEAPONS.into()));
+    f();
+    data::TEST_CACHE.with(|c| *c.borrow_mut() = (String::new(), String::new()));
+}
+
 #[test]
-fn weapons_list_by_group_and_say_why_they_cannot_give() {
-    let mut menu = open();
-    let mut m = Fake::new(true);
-    go(
-        &mut menu,
-        &mut m,
-        &[Action::Down, Action::Down, Action::Activate],
-    );
-    let rows = labels(&menu, &m);
-    assert_eq!(rows[0], "Carrying");
-    assert_ne!(menu.selected, 0, "the cursor skips the readout");
-    assert!(
-        rows.contains(&"Pistols".to_string()) && rows.contains(&"Rifles".to_string()),
-        "{rows:?}"
-    );
-    assert!(!rows.iter().any(|r| r.contains("all")), "no give all");
-    let pistols = rows.iter().position(|r| r == "Pistols").unwrap();
-    menu.selected = pistols;
-    go(&mut menu, &mut m, &[Action::Activate, Action::Activate]);
-    assert_eq!(
-        menu.status.as_deref(),
-        Some("Giving weapons is not available yet"),
-        "never silent"
-    );
-    m.values.insert("MOD_DIRECT_GIVE", "give".into());
-    go(&mut menu, &mut m, &[Action::Activate]);
-    assert_eq!(menu.status.as_deref(), Some("Giving the Pistol"));
-    assert!(m.sets.ends_with(&[
-        ("MOD_DIRECT_WEAPON".into(), "pistol".into()),
-        ("MOD_DIRECT_GIVE".into(), "give".into())
-    ]));
+fn weapons_list_by_group_and_say_give_does_not_work_yet() {
+    with_cache(|| {
+        let mut menu = open();
+        let mut m = Fake::new(true);
+        go(&mut menu, &mut m, &[Action::Down, Action::Down, Action::Activate]);
+        let lines = menu.compact_lines(&m);
+        let rows: Vec<&str> = lines.iter().map(|l| l.label.as_str()).collect();
+        assert_eq!(rows, ["Carrying", "Pistols", "Rifles", "Melee"], "animals and bare hands out");
+        assert_eq!(lines[0].value, "2 weapons");
+        go(&mut menu, &mut m, &[Action::Activate]);
+        assert_eq!(menu.crumb().as_deref(), Some("Weapons / Carrying"));
+        let carried = labels(&menu, &m);
+        assert_eq!(carried, ["Military pistol", "Knife", "Read again"]);
+        go(&mut menu, &mut m, &[Action::Close, Action::Down, Action::Activate]);
+        let lines = menu.compact_lines(&m);
+        let pistols: Vec<(&str, &str)> = lines.iter().map(|l| (l.label.as_str(), l.value.as_str())).collect();
+        assert_eq!(
+            pistols,
+            [("Military pistol", "Carrying"), ("Military pistol (burst)", "Not working yet")],
+            "a spec stands for its type"
+        );
+        go(&mut menu, &mut m, &[Action::Down, Action::Activate]);
+        assert_eq!(
+            menu.status.as_deref(),
+            Some("Giving weapons does not work in this game build yet"),
+            "never silent"
+        );
+    });
+}
+
+#[test]
+fn vehicles_list_classes_most_played_first() {
+    with_cache(|| {
+        let mut menu = open();
+        let mut m = Fake::new(true);
+        go(&mut menu, &mut m, &[Action::Down, Action::Activate]);
+        let rows = labels(&menu, &m);
+        assert_eq!(rows[..4], ["Search", "Favourites", "Recently spawned", "Spawn options"]);
+        assert_eq!(rows[4..7], ["Super", "Sports", "Bravado Bison 1800"], "{rows:?}");
+        menu.selected = 4;
+        go(&mut menu, &mut m, &[Action::Activate]);
+        assert_eq!(menu.crumb().as_deref(), Some("Vehicles / Super"));
+        assert_eq!(labels(&menu, &m)[0], "Pegassi Tempesta");
+    });
 }
 
 #[test]

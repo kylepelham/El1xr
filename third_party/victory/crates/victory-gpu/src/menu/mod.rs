@@ -28,6 +28,7 @@ pub mod short;
 pub mod state;
 pub mod trainer_quick;
 pub mod v2;
+pub mod v2_catalog;
 pub mod v2_data;
 pub mod v2_drive;
 
