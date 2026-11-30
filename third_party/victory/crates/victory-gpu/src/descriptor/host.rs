@@ -33,6 +33,8 @@ pub(crate) mod mirror_known;
 pub(crate) mod pass_tabled;
 /// (heappass, #481) `VICTORY_HEAP_PASS_THREADS`: the heap-buffers pass's views made on threads.
 pub(crate) mod pass_threads;
+/// (heappass, #481) `VICTORY_HEAP_SYNC_LEFT_MEMO`: ranges found all left not asked again in a frame.
+pub(crate) mod left_memo;
 /// (feedcard, #88) `VICTORY_HEAP_SLOT_SAME`: heap-buffers pass slots found as they were.
 pub(crate) mod slot_same;
 #[cfg(test)]
@@ -3575,7 +3577,7 @@ impl HostHeap {
         out: &mut Vec<u32>,
         retry_at: Option<&mut u64>,
     ) {
-        self.not_left_to_draws_in(slots, out, crate::frame::current(), retry_at);
+        left_memo::not_left(self, slots, out, crate::frame::current(), retry_at);
     }
 
     /// [`HostHeap::not_left_to_draws`] in frame `frame`.

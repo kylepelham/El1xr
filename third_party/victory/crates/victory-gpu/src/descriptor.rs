@@ -295,6 +295,7 @@ pub(crate) fn sync_heaps() {
                 looked += slots.end - slots.start;
                 let mut retry_at = u64::MAX;
                 host.not_left_to_draws(slots, &mut asked, retries.is_some().then_some(&mut retry_at));
+                host::left_memo::line();
                 if let Some(retries) = &mut retries {
                     retries.after_read(page, retry_at);
                 }
