@@ -148,14 +148,105 @@ pub const UNARMED: u32 = 0x5595_784f;
 /// carried weapon shares the new one's group).
 static GIVEN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
-/// The weapon a swap drops: a carried one of the new weapon's group (`same`), else the newest
-/// carried one given here; never the new weapon itself or unarmed.
-pub fn pick_victim(carried: &[u32], same: &[u32], given: &[u32], new: u32) -> Option<u32> {
-    let ok = |h: &u32| *h != new && *h != UNARMED && carried.contains(h);
-    same.iter()
-        .find(|h| ok(h))
-        .or_else(|| given.iter().rev().find(|h| ok(h)))
-        .copied()
+/// The carry class of a weapon group: the game keeps a few of each (measured: two sidearms;
+/// r32/r33/smoke refused a third pistol or a micro SMG with two pistols carried).
+pub fn class(group: u32) -> &'static str {
+    match group {
+        0x18d5_fa97 | 0xbe5b_8969 | 0xc6e9_a5c5 => "sidearm",
+        0x39d5_c192 | 0x3343_1399 | 0xb7bb_d827 | 0x451b_04bc | 0xa27a_4f9f | 0x9928_27f7 => {
+            "long gun"
+        }
+        0xd493_21d4 => "melee",
+        0x5c4c_5883 => "thrown",
+        _ => "other",
+    }
+}
+
+/// The weapon a swap drops for `new` (group `g`): a carried one of the same group, else of the
+/// same carry class; the newest given here first, else the last carried. Never `new`, Unarmed or
+/// a tool (class "other").
+pub fn pick_victim(carried: &[(u32, u32)], g: u32, given: &[u32], new: u32) -> Option<u32> {
+    let ok = |&&(h, cg): &&(u32, u32)| h != new && h != UNARMED && class(cg) != "other";
+    let pick = |want: &dyn Fn(u32) -> bool| {
+        let c: Vec<u32> = carried
+            .iter()
+            .filter(ok)
+            .filter(|(_, cg)| want(*cg))
+            .map(|(h, _)| *h)
+            .collect();
+        given
+            .iter()
+            .rev()
+            .find(|h| c.contains(h))
+            .or(c.last())
+            .copied()
+    };
+    pick(&|cg| cg == g).or_else(|| pick(&|cg| class(cg) == class(g)))
+}
+
+/// Per carry class, how many weapons were carried when the game refused one more (the limit as
+/// measured this session).
+static LIMITS: Mutex<Vec<(&'static str, usize)>> = Mutex::new(Vec::new());
+
+/// Each carry class with the weapons carried in it now and its measured limit, if one was hit.
+pub fn class_counts(items: &[Item]) -> Vec<(&'static str, usize, Option<usize>)> {
+    let limits = lock(&LIMITS).clone();
+    ["sidearm", "long gun", "melee", "thrown"]
+        .into_iter()
+        .map(|c| {
+            let n = items
+                .iter()
+                .filter(|i| i.carried && class(i.group) == c)
+                .count();
+            (c, n, limits.iter().find(|l| l.0 == c).map(|l| l.1))
+        })
+        .collect()
+}
+
+fn note_limit(c: &'static str, n: usize) {
+    let mut l = lock(&LIMITS);
+    l.retain(|x| x.0 != c);
+    l.push((c, n));
+}
+
+pub const REMOVE_BY_GUID: u64 = 0x6e7e_eb7a_ae3c_48ea;
+pub const REMOVE_REASON: &str = "REMOVE_REASON_DEFAULT";
+
+/// Takes inventory item `item` away from the player with the game's remove-by-GUID: the item's
+/// 16-byte key as scripts pass it (one u32 a cell), else as the game keeps it. What it did.
+fn remove(
+    native: &mut Native,
+    p: [u64; 2],
+    item: usize,
+    inv: usize,
+    victim: u32,
+) -> (bool, String) {
+    let Some(k) = live_read(item + ITEM_KEY, 16) else {
+        return (false, "no key".into());
+    };
+    let w = |i: usize| {
+        u64::from(u32::from_le_bytes(
+            k[i * 4..i * 4 + 4].try_into().unwrap_or_default(),
+        ))
+    };
+    let cells = [w(0), w(1), w(2), w(3)];
+    let reason = u64::from(joaat(REMOVE_REASON));
+    let gone = || walk(inv).is_some_and(|h| !h.contains_key(&victim));
+    let a = native(REMOVE_BY_GUID, &[p[0], p[1], cells.as_ptr() as u64, reason]);
+    if gone() {
+        return (true, format!("removed by key cells ({a:x?})"));
+    }
+    let b = native(
+        REMOVE_BY_GUID,
+        &[p[0], p[1], (item + ITEM_KEY) as u64, reason],
+    );
+    if gone() {
+        return (true, format!("removed by key ({b:x?})"));
+    }
+    (
+        false,
+        format!("remove by key cells {a:x?}, by key {b:x?}: still carried"),
+    )
 }
 
 /// A weapons step longer than this is logged (it holds the title thread).
@@ -170,6 +261,8 @@ pub struct Item {
     pub hash: u32,
     pub label: String,
     pub carried: bool,
+    /// GET_WEAPONTYPE_GROUP of the item (0 until read).
+    pub group: u32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -375,6 +468,7 @@ fn registry(base: usize) -> Vec<Item> {
             hash,
             label: label.unwrap_or_else(|| format!("WEAPON {hash:08X}")),
             carried: false,
+            group: 0,
         });
     }
     out
@@ -581,6 +675,10 @@ unsafe fn step(
     if items.is_empty() && job != Job::List {
         *items = registry(base);
     }
+    for i in items.iter_mut().filter(|i| i.group == 0) {
+        i.group = native(super::survey::GET_WEAPONTYPE_GROUP, &[u64::from(i.hash)])
+            .map_or(u32::MAX, |r| r[0] as u32);
+    }
     let held = walk(inv);
     // Without a walk, carried marks would cost a game call per weapon item: left as they were.
     if let Some(h) = &held {
@@ -628,9 +726,10 @@ unsafe fn step(
             Some((
                 true,
                 format!(
-                    "inventory: {} carried {c:?}; in hand {}",
+                    "inventory: {} carried {c:?}; in hand {}; by class {:?}",
                     c.len(),
-                    hand.map_or("?".into(), |h| name(items, h))
+                    hand.map_or("?".into(), |h| name(items, h)),
+                    class_counts(items)
                 ),
             ))
         }
@@ -680,28 +779,66 @@ unsafe fn step(
                     ),
                 ));
             }
-            let mut group = |h: u32| {
-                native(super::survey::GET_WEAPONTYPE_GROUP, &[u64::from(h)])
-                    .map_or(0, |r| r[0] as u32)
-            };
-            let carried_hashes: Vec<u32> = carried.iter().map(|i| i.hash).collect();
-            let g = group(hash);
-            let same: Vec<u32> = carried_hashes
+            let group_of = |h: u32| items.iter().find(|i| i.hash == h).map_or(0, |i| i.group);
+            let g = group_of(hash);
+            let cls = class(g);
+            let carried_g: Vec<(u32, u32)> = carried.iter().map(|i| (i.hash, i.group)).collect();
+            let in_class = carried_g
                 .iter()
-                .copied()
-                .filter(|&h| h != hash && h != UNARMED && g != 0 && group(h) == g)
-                .collect();
+                .filter(|(h, cg)| *h != hash && class(*cg) == cls)
+                .count();
+            if cls != "other" {
+                note_limit(cls, in_class);
+            }
+            let refused = format!(
+                "give {}: {why}; carried {} ({in_class} {cls})",
+                name(items, hash),
+                carried.len()
+            );
+            if !replace {
+                return Some((false, format!("{refused}{allowed}")));
+            }
             let given = lock(&GIVEN).clone();
-            let Some(victim) = pick_victim(&carried_hashes, &same, &given, hash) else {
+            let Some(victim) = pick_victim(&carried_g, g, &given, hash) else {
                 return Some((
                     false,
-                    format!(
-                        "swap {}: {why}, and no carried weapon of its group or given here to drop",
-                        name(items, hash)
-                    ),
+                    format!("swap: {refused}, and no carried {cls} to replace{allowed}"),
                 ));
             };
             let item = unsafe { find_item(base, inv, held.as_ref(), victim) };
+            let Some(p) = player(native) else {
+                return Some((false, "swap: no player reference".into()));
+            };
+            let (gone, how) = if item == 0 {
+                (false, "not found".into())
+            } else {
+                remove(native, p, item, inv, victim)
+            };
+            if gone {
+                let again = unsafe { add(base, inv, hash) };
+                let ok = matches!(again, Ok(t) if t != 0);
+                if ok {
+                    lock(&GIVEN).push(hash);
+                    if equip {
+                        next.push((
+                            Job::Equip {
+                                hash,
+                                until: Instant::now() + EQUIP_TRIES,
+                            },
+                            false,
+                        ));
+                    }
+                }
+                return Some((
+                    ok,
+                    format!(
+                        "swap {}: replaced {} ({how}); transaction {again:x?}{allowed}",
+                        name(items, hash),
+                        name(items, victim)
+                    ),
+                ));
+            }
+            // The remove did not take: draw the victim and drop it, then give.
             let r = unsafe { draw(base, id, item) };
             next.push((
                 Job::Drop {
@@ -714,7 +851,7 @@ unsafe fn step(
             Some((
                 true,
                 format!(
-                    "swap {}: {why}; drawing {} to drop it ({r:?}){allowed}",
+                    "swap {}: {why}; remove of {} failed ({how}); drawing it to drop it ({r:?}){allowed}",
                     name(items, hash),
                     name(items, victim)
                 ),
@@ -849,16 +986,19 @@ mod tests {
                 hash: 1,
                 label: "Military Pistol".into(),
                 carried: true,
+                group: 0,
             },
             Item {
                 hash: 2,
                 label: "Service Pistol".into(),
                 carried: false,
+                group: 0,
             },
             Item {
                 hash: 3,
                 label: "Pump Shotgun".into(),
                 carried: false,
+                group: 0,
             },
         ]
     }
@@ -879,6 +1019,7 @@ mod tests {
             hash: joaat("WEAPONSPEC_SMG_MICRO_DEFAULT"),
             label: "Micro SMG".into(),
             carried: false,
+            group: 0,
         }];
         assert_eq!(
             resolve(&spec, "WEAPON_SMG_MICRO", false),
@@ -893,12 +1034,26 @@ mod tests {
     }
 
     #[test]
-    fn a_swap_drops_a_weapon_of_the_same_group_else_the_newest_given_never_unarmed() {
-        let carried = [UNARMED, 10, 11, 12];
-        assert_eq!(pick_victim(&carried, &[11], &[12], 20), Some(11));
-        assert_eq!(pick_victim(&carried, &[], &[11, 12], 20), Some(12));
-        assert_eq!(pick_victim(&carried, &[UNARMED], &[13], 20), None);
-        assert_eq!(pick_victim(&carried, &[], &[20], 20), None);
+    fn a_swap_replaces_a_weapon_of_the_same_group_else_class_never_unarmed_or_a_tool() {
+        const PISTOL: u32 = 0x18d5_fa97;
+        const SMG: u32 = 0xc6e9_a5c5;
+        const RIFLE: u32 = 0x39d5_c192;
+        let carried = [
+            (UNARMED, 0xa00f_c1e4),
+            (10, PISTOL),
+            (11, PISTOL),
+            (12, RIFLE),
+            (13, 0x1234),
+        ];
+        // A third pistol: a pistol goes, the newest given first.
+        assert_eq!(pick_victim(&carried, PISTOL, &[11], 20), Some(11));
+        assert_eq!(pick_victim(&carried, PISTOL, &[], 20), Some(11));
+        // A micro SMG with two pistols: a sidearm goes.
+        assert_eq!(pick_victim(&carried, SMG, &[10], 20), Some(10));
+        // A tool's class is never replaced, nor Unarmed.
+        assert_eq!(pick_victim(&carried, 0x1234, &[13], 20), None);
+        assert_eq!(class(PISTOL), class(SMG));
+        assert_ne!(class(PISTOL), class(RIFLE));
     }
 
     #[test]
