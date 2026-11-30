@@ -5169,6 +5169,11 @@ impl Shadow {
         self.window
     }
 
+    /// Whether shaders read the copy in the card's memory (a card side or a GPU upload heap).
+    pub(crate) fn on_card(&self) -> bool {
+        self.card.is_some() || self.rebar
+    }
+
     /// Whether a list's shaders were ever said to write the copy.
     pub(crate) fn shaders_wrote(&self) -> bool {
         self.shaders_wrote.load(Ordering::Relaxed)
