@@ -49,6 +49,12 @@ fn store(s: &mut Shader, block: usize, at: u32, v: V, float: bool) {
 /// One thread traces (-0.5, 0, -1) along +z and stores status, t, the five
 /// indices and both barycentrics in `u1`.
 fn tracer() -> Vec<u8> {
+    tracer_with(None, false)
+}
+
+/// [`tracer`], its origin's x replaced by `x` when given, the ray through
+/// [`Shader::guarded_ray`] when `guard`.
+fn tracer_with(x: Option<f32>, guard: bool) -> Vec<u8> {
     let mut s = Shader::new(false);
     s.threads = Some([1, 1, 1]);
     let b = s.entry;
@@ -63,17 +69,14 @@ fn tracer() -> Vec<u8> {
     let minus_one = f(&mut s, -1.0);
     let flags = s.m.i32(0);
     let mask = s.m.i32(0xff);
-    s.trace_ray_inline(
-        b,
-        rq,
-        SLOT_TLAS_NEAR,
-        flags,
-        mask,
-        [half, zero, minus_one],
-        zero,
-        [zero, zero, one],
-        far,
-    );
+    let ox = x.map_or(half, |x| f(&mut s, x));
+    let ray = (mask, [ox, zero, minus_one], zero, [zero, zero, one], far);
+    let (mask, origin, tmin, dir, tmax) = if guard {
+        s.guarded_ray(b, ray.0, ray.1, ray.2, ray.3, ray.4)
+    } else {
+        ray
+    };
+    s.trace_ray_inline(b, rq, SLOT_TLAS_NEAR, flags, mask, origin, tmin, dir, tmax);
     let (lp, done) = (s.m.new_block(), s.m.new_block());
     s.m.terminate(b, Term::Br(lp));
     let more = s.ray_query_proceed(lp, rq);
@@ -478,4 +481,32 @@ fn committed_hit_indices_on_warp() {
     assert_eq!(back.t, 1.0);
     // Material index: contribution + geometry, as the title's v24.
     assert_eq!(w[6] + w[4], 6);
+}
+
+/// `VICTORY_NATIVE_RAY_GUARD`: through the guard a plain ray still commits
+/// the same hit, and a ray with a NaN or an infinite origin misses.
+#[test]
+fn guarded_rays_hit_as_before_and_undefined_ones_miss_on_warp() {
+    let Ok(mut v) =
+        super::validator::Validator::load(super::validator::Validator::default_path().as_deref())
+    else {
+        return;
+    };
+    let mut plain = tracer_with(None, true);
+    let mut nan = tracer_with(Some(f32::NAN), true);
+    let mut inf = tracer_with(Some(f32::INFINITY), true);
+    for dxil in [&mut plain, &mut nan, &mut inf] {
+        v.validate(dxil).unwrap();
+    }
+    let Some(gpu) = warp() else {
+        eprintln!("WARP has no ray tracing tier 1.1: skipped");
+        return;
+    };
+    let w = trace_known_scene(&gpu, &plain);
+    assert_eq!(w[0], 1, "committed a triangle");
+    assert_eq!(&w[2..7], &[2, 0x12_3456, 1, 1, 5]);
+    for dxil in [&nan, &inf] {
+        let w = trace_known_scene(&gpu, dxil);
+        assert_eq!(w[0], 0, "nothing committed");
+    }
 }
