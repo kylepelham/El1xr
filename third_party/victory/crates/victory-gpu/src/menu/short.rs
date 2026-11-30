@@ -382,6 +382,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_VOLUMETRICS_WIDE", "Water volumetrics run wave-wide on 32-lane cards (1 untiled, 2 all 3)."),
     ("VICTORY_WAIT_SPIN", "How long a thread spins for helpers before sleeping, in microseconds."),
     ("VICTORY_WATCHDOG_S", "Seconds without a frame before the title ends the run (its own: 30)."),
+    ("VICTORY_WATER_KEEP_INF", "Water volumetrics keep infinities through the NaN scrub."),
     ("VICTORY_WATER_LIGHT", "Draws the water's tiled lights; off removes dark blocks on open water."),
     ("VICTORY_WATER_TILE_SLOTS", "Fixes dark blocks on water around boats and piers."),
     ("VICTORY_WATER_VBUFFER_MISS", "Runs water reflection VBuffer trace as clean miss to fix dock water blotches."),
