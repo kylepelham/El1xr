@@ -59,6 +59,7 @@ pub(crate) mod buffer_ranges;
 pub(crate) mod copied_shadow;
 pub(crate) mod view_cache;
 pub(crate) mod view_cache_fast;
+pub(crate) mod null_copy;
 /// (watchcut, #448) `VICTORY_HEAP_SYNC_4K=1` tests: the prints' compare.
 #[cfg(test)]
 pub(crate) mod sync_4k_prints;
@@ -6606,6 +6607,14 @@ fn null_uav_desc(dimension: Option<u32>) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
 /// A buffer view that reads zeros (raw, as translated shaders mostly read
 /// buffers).
 fn null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    if null_copy::copied(at, null_copy::Shape::Buffer) {
+        return;
+    }
+    made_null_buffer_view(at);
+}
+
+/// [`null_buffer_view`] made by the device.
+fn made_null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
     let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT_R32_TYPELESS,
@@ -6633,6 +6642,14 @@ fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     if !TEXTURES.contains(&words[1]) {
         return null_view(at);
     }
+    if null_copy::copied(at, null_copy::Shape::Dimension(words[1])) {
+        return;
+    }
+    made_null_like(words, at);
+}
+
+/// [`null_like`] made by the device (`words[1]` a texture dimension).
+fn made_null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
     // One mip, one slice or cube, plane 0: fields a null view still checks.
     let mut w = [0u32; 10];
@@ -6658,6 +6675,14 @@ fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 /// view; null buffer views there did not stop the world's low-address
 /// page faults (2026-11-24, run w10), so they are not the cause.
 fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    if null_copy::copied(at, null_copy::Shape::Plain) {
+        return;
+    }
+    made_null_view(at);
+}
+
+/// [`null_view`] made by the device.
+fn made_null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
     let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT_R8G8B8A8_UNORM,

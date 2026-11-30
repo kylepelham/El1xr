@@ -1063,6 +1063,7 @@ pub(crate) fn bind_split_line(frames: f64) {
     crate::table_prof::line(frames);
     crate::table_miss::line(frames);
     crate::indirect_prof::line(frames);
+    crate::descriptor::host::null_copy::line(frames);
     crate::root_memo::stats::line(frames);
     crate::descriptor::host::mirror_known::line(frames);
     if !bind_split() {
