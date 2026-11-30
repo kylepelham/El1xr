@@ -118,6 +118,8 @@ class Segment:
     k: int = 0
     drops: list[float] = field(default_factory=list)
     loads: list[float] = field(default_factory=list)
+    # The value the game's own mark line says this segment ran (`serve: request N mark request ID segment S X=V ok`).
+    applied: str | None = None
 
     @property
     def side(self) -> str:
@@ -140,10 +142,21 @@ class Flip:
     def more(self) -> bool:
         return len(self.segments) < self.spec["segments"] + bool(self.spec.get("warmup"))
 
+    def next_value(self) -> str:
+        """The value the next segment runs: the warm-up runs A, then A, B, A, B... (the Server sends this one; until
+        2026-11-30 22:45 it sent by raw position, so with a warm-up every judged segment ran the other value)."""
+        i = len(self.segments)
+        return value_of(self.spec, max(i - 1 if self.spec.get("warmup") else i, 0))
+
+    def marked(self, segment: int, value: str) -> None:
+        """The game's mark line for segment number `segment` (1-based): the value it ran."""
+        if 1 <= segment <= len(self.segments):
+            self.segments[segment - 1].applied = value
+
     def start(self, elapsed: float, seq: int) -> Segment:
         i = len(self.segments)
         k = i - 1 if self.spec.get("warmup") else i
-        seg = Segment(i, value_of(self.spec, max(k, 0)), elapsed, seq, self.spec["drop_s"],
+        seg = Segment(i, self.next_value(), elapsed, seq, self.spec["drop_s"],
                       elapsed + self.spec["segment_s"], k=k)
         self.segments.append(seg)
         self.state = "run"
@@ -176,8 +189,15 @@ class Flip:
         seg.grep += 1
         return f"[segment {seg.index + 1} {seg.side} {self.spec['name']}={seg.value}] "
 
+    def _side(self, s: Segment) -> str:
+        """A or B by the value the game's mark line says ran (by position until it is seen); W for the warm-up."""
+        if s.k < 0 or s.applied is None or s.applied not in self.spec["values"]:
+            return s.side
+        return SIDES[self.spec["values"].index(s.applied)]
+
     def result(self) -> dict:
-        segs = [{"segment": s.index + 1, "side": s.side, "value": s.value, "at_s": round(s.began, 1),
+        segs = [{"segment": s.index + 1, "side": self._side(s), "value": s.applied if s.applied is not None else s.value,
+                 "applied": s.applied, "at_s": round(s.began, 1),
                  "measure": s.measure, "grep": s.grep, "snaps": s.snaps, "picture": s.picture,
                  "dark_share": s.dark_share,
                  "dropped": round(statistics.fmean(s.drops), 2) if s.drops else None,
@@ -187,6 +207,13 @@ class Flip:
                "segments_asked": self.spec["segments"], "warmup": bool(self.spec.get("warmup")), "segments": segs,
                "sides": sides(segs)}
         out["verdict"] = verdict(segs, out["sides"])
+        unmarked = [s.index + 1 for s in self.segments if s.applied is None]
+        off = [s.index + 1 for s in self.segments if s.applied is not None and s.applied != s.value]
+        if off:
+            out["verdict"]["why"].append(f"segments {off} ran another value than their place says: labelled by the "
+                                         "game's mark lines")
+        if unmarked:
+            out["verdict"]["why"].append(f"segments {unmarked}: no mark line seen, labelled by place")
         out["table"] = table(out)
         return out
 
