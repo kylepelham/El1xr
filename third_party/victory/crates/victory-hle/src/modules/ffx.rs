@@ -587,6 +587,8 @@ extern "system" fn create(context: *mut *mut c_void, desc: *mut Header, alloc: *
     };
     // SAFETY: the title's description chain.
     if let Some((w, h)) = unsafe { upscale_create_size(desc) } {
+        #[cfg(windows)]
+        victory_gpu::upscale::context_made();
         let refused = code != 0;
         CONTEXT.store(u64::from(w) | u64::from(h) << 32 | if refused { REFUSED } else { 0 }, Ordering::Relaxed);
         if refused {
