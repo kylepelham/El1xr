@@ -467,6 +467,8 @@ mod machine_load;
 mod stall_test;
 #[cfg(windows)]
 mod ws_trim;
+#[cfg(windows)]
+mod cache_files;
 
 #[cfg(windows)]
 pub fn place_process() {

@@ -260,6 +260,7 @@ pub(crate) fn log(card: [u64; 4], private: u64, peak_private: u64) {
     {
         let m = memory_status();
         crate::ws_trim::look(m.ullAvailPhys, m.ullTotalPhys);
+        crate::cache_files::look();
     }
     if let Some(line) = crate::tiles::shrink::summary() {
         tracing::info!("{line}");

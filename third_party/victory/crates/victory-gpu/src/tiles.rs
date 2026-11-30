@@ -62,6 +62,7 @@ pub(crate) mod batch_send;
 mod bench;
 pub(crate) mod join;
 pub(crate) mod serial;
+pub(crate) mod reuse_full;
 pub(crate) mod shrink;
 
 /// The card's tile: 64 KiB.
@@ -186,6 +187,10 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
         return out;
     }
     drop(pool);
+    // (`VICTORY_TILES_REUSE_FULL`) Existing holes only: no new heap.
+    if !reuse_full::may_grow() {
+        return None;
+    }
     let made = make_heap(device)?;
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(index) = pool.iter().position(|h| h.as_ref().is_some_and(|h| h.free_tiles() >= count)) {
@@ -434,7 +439,18 @@ impl Tiled {
         } else {
             card
         };
-        let changed = self.give_locked(&mut given, queue, device, texture, named, grant);
+        let mut changed = self.give_locked(&mut given, queue, device, texture, named, grant);
+        // (lowmem #463, `VICTORY_TILES_REUSE_FULL`) Without room the rest of the held levels
+        // (under the shrink cap if one is on) from existing holes only.
+        if !room && reuse_full::on() {
+            let rest = shrink::allowed(&self.standard, held, cap) & self.without_locked(&given, held);
+            if rest != 0 {
+                changed |= reuse_full::existing_only(|| {
+                    self.give_locked(&mut given, queue, device, texture, named, rest)
+                });
+                reuse_full::mapped(rest & !self.without_locked(&given, rest));
+            }
+        }
         let missing = self.without_locked(&given, named) != 0;
         (changed, missing)
     }
@@ -682,6 +698,7 @@ impl Tiled {
         if self.packed > 0 && !given.packed && (first_packed..self.levels).any(now) {
             wanted.push((first_packed, self.packed, None));
         }
+        reuse_full::order(&mut wanted);
         struct HeapBatch {
             heap: ID3D12Heap,
             index: usize,

@@ -2004,6 +2004,8 @@ pub(crate) mod host;
 pub(crate) mod fit_user_data;
 pub(crate) mod native_retry;
 #[cfg(windows)]
+mod oom_retry;
+#[cfg(windows)]
 pub(crate) mod pieces;
 mod early;
 #[cfg(windows)]
