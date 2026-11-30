@@ -1049,6 +1049,9 @@ impl Drop for BindLap {
             BIND_NS[part].fetch_add(ns, Ordering::Relaxed);
             if part == 0 {
                 BIND_NS[4].fetch_add(1, Ordering::Relaxed);
+                if crate::indirect_prof::on() {
+                    crate::indirect_prof::bound(ns);
+                }
             }
             crate::hitch_bind::lap(part, ns);
         }
@@ -1059,6 +1062,7 @@ impl Drop for BindLap {
 pub(crate) fn bind_split_line(frames: f64) {
     crate::table_prof::line(frames);
     crate::table_miss::line(frames);
+    crate::indirect_prof::line(frames);
     crate::root_memo::stats::line(frames);
     crate::descriptor::host::mirror_known::line(frames);
     if !bind_split() {

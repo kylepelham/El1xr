@@ -71,6 +71,38 @@ pub(crate) fn on() -> bool {
 /// Slots in each recording thread's private CPU-only descriptor heap.
 const SLOTS: u32 = 8192;
 
+/// (tablereuse, #434) Slots used with `VICTORY_MEMO_WIDE=1`; the heap always has this many.
+const SLOTS_WIDE: u32 = 65536;
+
+static WIDE: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_MEMO_WIDE");
+
+/// (tablereuse, #434) `VICTORY_MEMO_WIDE=1` (Live, off by default): a recording thread's memo
+/// holds [`SLOTS_WIDE`] views (2 MB of descriptors the shaders do not see), not [`SLOTS`].
+/// When its ring is full the memo forgets every entry at once; with 8-16 recording threads
+/// each seeing several thousand records a frame, 8,192 filled in a few frames, and every record
+/// after a wrap was "new to the thread" and resolved again through the global view cache.
+pub(crate) fn wide_on() -> bool {
+    WIDE.get_bool()
+}
+
+/// Slots this thread's memo may use now.
+fn slots() -> u32 {
+    #[cfg(test)]
+    if let Some(wide) = WIDE_FORCED.get() {
+        return if wide { SLOTS_WIDE } else { SLOTS };
+    }
+    if wide_on() { SLOTS_WIDE } else { SLOTS }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// `VICTORY_MEMO_WIDE` as this test thread sets it.
+    static WIDE_FORCED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Times a thread's memo was full and forgot every entry.
+static WRAPS: AtomicU64 = AtomicU64::new(0);
+
 /// Maximum distinct contiguous `(dst, src)` runs held inline in [`CopyBatch`]
 /// before flushing to D3D12.
 const BATCH_CAP: usize = 32;
@@ -412,7 +444,7 @@ impl ViewMemo {
                 .device
                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                    NumDescriptors: SLOTS,
+                    NumDescriptors: SLOTS_WIDE,
                     ..Default::default()
                 })
                 .ok()?;
@@ -437,7 +469,7 @@ impl ViewMemo {
 
     #[inline]
     pub(super) fn slot(&self, i: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
-        debug_assert!(i < SLOTS);
+        debug_assert!(i < SLOTS_WIDE);
         D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: self.start + i as usize * self.step,
         }
@@ -627,12 +659,13 @@ impl ViewMemo {
         let local_slot = match old {
             Some(ref e) => e.slot,
             None => {
-                if self.next >= SLOTS {
+                if self.next >= slots() {
                     if !batch.is_empty() {
                         flush(batch, self.start, self.step);
                     }
                     self.entries.clear();
                     self.next = 0;
+                    WRAPS.fetch_add(1, Relaxed);
                 }
                 self.next
             }
@@ -799,6 +832,7 @@ impl HostHeap {
 pub(crate) fn line(frames: f64) {
     let c = COUNTS.each_ref().map(|a| a.swap(0, Relaxed));
     let k = KEPT.each_ref().map(|a| a.swap(0, Relaxed));
+    let wraps = WRAPS.swap(0, Relaxed);
     let now = [Kind::Texture.epoch(), Kind::Buffer.epoch()];
     let bumps = [0, 1].map(|i| now[i].saturating_sub(EPOCHS_SEEN[i].swap(now[i], Relaxed)));
     let let_goes = crate::resource::view_gen::let_goes();
@@ -829,7 +863,8 @@ pub(crate) fn line(frames: f64) {
     };
     tracing::info!(
         "table view memo per frame (VICTORY_TABLE_VIEW_MEMO={}): {:.0} hits, {:.0} misses ({:.0} stale), \
-         {:.0} copy calls for {:.0} slots ({:.1} slots/call)",
+         {:.0} copy calls for {:.0} slots ({:.1} slots/call); {:.2} full memos forgot every entry \
+         (VICTORY_MEMO_WIDE={}: {} slots a thread)",
         u8::from(on()),
         c[0] as f64 / frames,
         c[1] as f64 / frames,
@@ -837,6 +872,9 @@ pub(crate) fn line(frames: f64) {
         c[3] as f64 / frames,
         c[4] as f64 / frames,
         avg,
+        wraps as f64 / frames,
+        u8::from(wide_on()),
+        slots(),
     );
 }
 
