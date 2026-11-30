@@ -394,6 +394,7 @@ pub(super) const EXPERT: &[(&str, Apply)] = &[
     ("VICTORY_SNAP_DIR", Apply::Restart),
     ("VICTORY_SNAP_FULL", Apply::Restart),
     ("VICTORY_SOFT_VIEWS_PROBE", Apply::Restart),
+    ("VICTORY_SPLIT_CCD", Apply::Live),
     ("VICTORY_SPLIT_WAITS", Apply::Restart),
     ("VICTORY_SRGB_CAST", Apply::Restart),
     ("VICTORY_STACKS", Apply::Restart),

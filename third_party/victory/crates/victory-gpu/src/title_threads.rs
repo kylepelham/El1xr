@@ -90,6 +90,7 @@ pub(crate) fn own_active() -> bool {
 /// At every submission (cheap: two live loads): applies a changed `VICTORY_OWN_CPUS` or
 /// `VICTORY_TITLE_BOOST`.
 pub(crate) fn settle() {
+    crate::split_ccd::settle();
     let own = OWN.get();
     if APPLIED_OWN.load(Relaxed) != own {
         APPLIED_OWN.store(own, Relaxed);

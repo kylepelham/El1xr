@@ -394,6 +394,8 @@ mod texture;
 pub mod titlemem;
 #[cfg(windows)]
 mod ccd_place;
+/// (cpuhot, #469) `VICTORY_SPLIT_CCD`: the process's threads placed on the two CCDs by name.
+mod split_ccd;
 #[cfg(windows)]
 pub mod topology;
 #[cfg(windows)]
