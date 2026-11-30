@@ -41,6 +41,10 @@ SEGMENT_S = 15.0
 # A pacing window covers the 5 s before its line: one logged this long after a change holds only frames after it.
 DROP_S = 5.0
 MIN_SEGMENT_S = DROP_S + 5.0
+# (pacing #427) A window holding a frame this long is counted even when its line comes after its segment's end or in
+# the next segment's dropped seconds: a stalled present logs its window that much late (hitchfree's 5.8 s frame was
+# left out of its table). It goes to the segment it began in.
+LONG_FRAME_MS = 1000.0
 MAX_SEGMENTS = 16
 SIDES = "AB"
 # B dropping more draws than this (per frame, and 10% over A) cannot be a KEEP.
@@ -122,6 +126,7 @@ class Segment:
     loads: list[float] = field(default_factory=list)
     # The value the game's own mark line says this segment ran (`serve: request N mark request ID segment S X=V ok`).
     applied: str | None = None
+    late: int = 0
 
     @property
     def side(self) -> str:
@@ -168,10 +173,22 @@ class Flip:
         seg = self.current
         return seg if self.state == "run" and seg.began + seg.drop_s <= elapsed <= seg.ends else None
 
-    def window(self, w: tuple, elapsed: float) -> None:
+    def window(self, w: tuple, elapsed: float) -> Segment | None:
+        """Counts a pacing window (`dev_serve.PACING_FULL_RE`'s groups: frames, secs, ..., max ms at 6) logged at
+        `elapsed`. Returns the segment it went to late (LONG_FRAME_MS), whose measure is then out of date."""
         seg = self._measuring(elapsed)
         if seg is not None:
             seg.windows.append(w)
+            return None
+        if w[6] < LONG_FRAME_MS:
+            return None
+        start = elapsed - w[1]
+        for s in reversed(self.segments):
+            if s.began <= start < s.ends:
+                s.windows.append(w)
+                s.late += 1
+                return s
+        return None
 
     def dropped(self, per_frame: float, elapsed: float) -> None:
         """A host stats line's draws dropped without a host pipeline (per frame) for the measured segment."""
@@ -201,7 +218,7 @@ class Flip:
         segs = [{"segment": s.index + 1, "side": self._side(s), "value": s.applied if s.applied is not None else s.value,
                  "applied": s.applied, "at_s": round(s.began, 1),
                  "measure": s.measure, "grep": s.grep, "snaps": s.snaps, "picture": s.picture,
-                 "dark_share": s.dark_share,
+                 "dark_share": s.dark_share, "late_windows": s.late,
                  "dropped": round(statistics.fmean(s.drops), 2) if s.drops else None,
                  "others_cores": round(max(s.loads), 2) if s.loads else None,
                  "noisy": False} for s in self.segments]
