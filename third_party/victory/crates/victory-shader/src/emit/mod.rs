@@ -190,6 +190,7 @@ pub use rect::rect_list_gs;
 pub use glass_splice::{GLASS_TRACE, Marker, native_glass};
 pub use shadow_splice::native_shadow;
 pub use ray_query::ray_guard;
+pub use lower::ray_share;
 pub use vbuffer_near::{native_vbuffer_near, native_vbuffer_near_level};
 pub use walk_splice::{native_shadow_auto, native_vbuffer, shadow_auto_binding};
 pub use shadow_patch::{ShadowBinding, shadow_binding};
