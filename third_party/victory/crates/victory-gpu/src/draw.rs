@@ -203,6 +203,41 @@ static TEXTURE_CATCHUP: victory_core::settings::Live =
     victory_core::settings::Live::new("VICTORY_TEXTURE_CATCHUP", |v| u64::from(v.is_none_or(|v| v != "0")));
 
 /// Live: each pass takes the budgets as they are when it begins.
+/// The frame whose early texture pass ran (`early_textures_plain`).
+static EARLY_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// `early_textures_plain` returns whatever `early_pass_config` holds: a
+/// compute draw always does, and a draw that is not a bake once the
+/// frame's early pass ran (`bake` needs `p.is_bake`).
+fn early_done_before_config(compute: bool, is_bake: bool, early_frame: u64, frame: u64) -> bool {
+    compute || (!is_bake && early_frame == frame)
+}
+
+#[cfg(test)]
+mod early_done_tests {
+    /// Whether `early_textures_plain` returned before its pass, as it
+    /// reads after `early_pass_config` (compute, nothing to do, or the frame's
+    /// pass ran and this is no bake draw with time left).
+    fn returned(compute: bool, is_bake: bool, bake_ms: u64, early_ms: u64, drain: bool, left: u64, done: bool) -> bool {
+        let bake = bake_ms > 0 && is_bake;
+        compute || (early_ms == 0 && bake_ms == 0 && !drain) || (done && !(bake && left > 0))
+    }
+
+    #[test]
+    fn returning_before_the_config_returns_only_where_it_returned_after() {
+        for bits in 0..1u32 << 7 {
+            let b = |i: u32| bits >> i & 1 == 1;
+            let (compute, is_bake, drain, done) = (b(0), b(1), b(2), b(3));
+            let (bake_ms, early_ms, left) = (u64::from(b(4)) * 250, u64::from(b(5)) * 40, u64::from(b(6)) * 9);
+            let frame = 7;
+            let early_frame = if done { frame } else { 6 };
+            if super::early_done_before_config(compute, is_bake, early_frame, frame) {
+                assert!(returned(compute, is_bake, bake_ms, early_ms, drain, left, done), "{bits:07b}");
+            }
+        }
+    }
+}
+
 fn early_pass_config() -> EarlyPassConfig {
     use victory_core::settings::live_var;
     static CFG: victory_core::settings::Derived<EarlyPassConfig> = victory_core::settings::Derived::new(|| {
@@ -446,6 +481,24 @@ pub(crate) static CLAMPS: [AtomicU64; 3] =
 /// (Neptune) Since they were last taken: tables made afresh that a draw found ready, found
 /// made but made ready again, and made (and the slots made for them).
 pub(crate) static TABLES: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+
+thread_local! {
+    /// (cpuhot) This thread's adds to [`TABLES`] and [`BIND_NS`], summed
+    /// here first (`local_counts`; audit round 5 #8, #9).
+    static TABLES_HERE: crate::local_counts::Local<9> = const { crate::local_counts::Local::new(&TABLES) };
+    static BIND_NS_HERE: crate::local_counts::Local<5> = const { crate::local_counts::Local::new(&BIND_NS) };
+}
+
+/// Adds `n` to [`TABLES`]`[i]` (through this thread's sums).
+fn count_table(i: usize, n: u64) {
+    TABLES_HERE.with(|t| t.add(i, n));
+}
+
+/// A list closes on this thread: its bind counts go to the shared ones.
+pub(crate) fn flush_bind_counts() {
+    TABLES_HERE.with(|t| t.flush());
+    BIND_NS_HERE.with(|t| t.flush());
+}
 
 /// (Neptune) Whether a list's tables made afresh are told apart by their contents alone
 /// (`VICTORY_TABLES_BY_CONTENT=0`: by their address too, as before).
@@ -1051,9 +1104,13 @@ impl Drop for BindLap {
     fn drop(&mut self) {
         if let Some((part, began)) = self.0 {
             let ns = began.elapsed().as_nanos() as u64;
-            BIND_NS[part].fetch_add(ns, Ordering::Relaxed);
+            BIND_NS_HERE.with(|b| {
+                b.add(part, ns);
+                if part == 0 {
+                    b.add(4, 1);
+                }
+            });
             if part == 0 {
-                BIND_NS[4].fetch_add(1, Ordering::Relaxed);
                 if crate::indirect_prof::on() {
                     crate::indirect_prof::bound(ns);
                 }
@@ -3478,6 +3535,12 @@ impl State {
 
     fn early_textures_plain(&mut self, list: &HostList, p: &HostPipeline, compute: bool) {
         let _hitch = crate::hitch::span(crate::hitch::Phase::EarlyTextures);
+        // (cpuhot; speed audit round 5 #7) A compute draw, or a plain draw once
+        // the frame's early pass ran, returns below whatever the config says:
+        // return before `early_pass_config` (a `Derived`, one shared lock).
+        if early_done_before_config(compute, p.is_bake, EARLY_FRAME.load(Ordering::Relaxed), crate::frame::current()) {
+            return;
+        }
         let cfg = early_pass_config();
         let heap_passes = HEAP_BUFFER_PASSES_TOTAL.load(Ordering::Relaxed);
         let bake_ms = cfg.bake_ms.unwrap_or_else(|| {
@@ -3502,7 +3565,6 @@ impl State {
         }
         let bake = bake_ms > 0 && p.is_bake;
         static BAKE_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
-        static EARLY_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
         // The milliseconds this frame's bake draws have taken so far: a
         // frame has several, and together they get `bake_ms`.
         static BAKED_MS: AtomicU64 = AtomicU64::new(0);
@@ -5382,7 +5444,7 @@ impl State {
                 if tables_by_content() && self.seen_tables.insert(here) {
                     // Another table's host slots; this one's own title slots are noted as
                     // its making would have noted them.
-                    TABLES[4].fetch_add(1, Ordering::Relaxed);
+                    count_table(4, 1);
                     if let Some(title) = heap.index(table).filter(|first| first + n <= host.count())
                     {
                         for k in 0..n {
@@ -5421,7 +5483,7 @@ impl State {
                             && *changes == list_changes
                             && (tested == 0 || !ready_textures.contains(&tested)) =>
                     {
-                        TABLES[0].fetch_add(1, Ordering::Relaxed);
+                        count_table(0, 1);
                         crate::table_prof::done(crate::table_prof::P::Ready, prof);
                         made.push((slot, first * 32));
                         continue;
@@ -5431,8 +5493,8 @@ impl State {
                     Some((_, changes, _)) if *changes != list_changes => 7,
                     Some(_) => 8,
                 };
-                TABLES[1].fetch_add(1, Ordering::Relaxed);
-                TABLES[miss_stat].fetch_add(1, Ordering::Relaxed);
+                count_table(1, 1);
+                count_table(miss_stat, 1);
                 // Whether the table is one to remember: views that are only read, of
                 // textures without another texture's memory behind them.
                 let mut plain = true;
@@ -5533,8 +5595,8 @@ impl State {
             let mut scratch_epoch = None;
             let prof = crate::table_prof::now();
             self.seen_tables.insert(here);
-            TABLES[2].fetch_add(1, Ordering::Relaxed);
-            TABLES[3].fetch_add(u64::from(n), Ordering::Relaxed);
+            count_table(2, 1);
+            count_table(3, u64::from(n));
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             let title_first = heap.index(table).filter(|first| first + n <= host.count());

@@ -5365,6 +5365,7 @@ impl HostList {
     }
 
     pub(crate) fn close(&self) {
+        crate::draw::flush_bind_counts();
         self.left_open.store(crate::fresh_open::NO, Ordering::Release);
         crate::gpucost::at(&self.list, crate::gpucost::LIST_END);
         self.twins_to_depth();
