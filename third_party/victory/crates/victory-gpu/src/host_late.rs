@@ -727,6 +727,7 @@ pub(crate) fn relay_hand_back_for_test(
 /// For the frame-rate line, with [`late`]: what the line of flights did
 /// per frame since the last one.
 pub(super) fn late_line(frames: f64) {
+    crate::cores::helpers_tick();
     crate::watch::port_guard_line(frames);
     crate::heap_rounds::line(frames);
     crate::round_share::line(frames);

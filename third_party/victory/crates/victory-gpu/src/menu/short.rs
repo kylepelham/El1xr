@@ -190,6 +190,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_HEAP_VIEW_ADDRESS", "Shaders that read a heap view's address as numbers get it from the host."),
     ("VICTORY_HEAP_WARM", "Prepares view heap buffers on the loading screen for a faster first frame."),
     ("VICTORY_HELD_SKIP_WALK", "Held texture slots skip the walk of their memory."),
+    ("VICTORY_HELPERS_ANY_CORE", "Lets the refresh helper threads run on any core, not only the cache die."),
     ("VICTORY_HELPER_PRIORITY", "Priority of the helper threads a frame waits on, from -2 to 2."),
     ("VICTORY_HITCH_BIND", "Ends each hitch line with that frame's binding split and new pipelines."),
     ("VICTORY_HITCH_REMAP", "Ends each hitch line with that frame's memory remap call split."),
