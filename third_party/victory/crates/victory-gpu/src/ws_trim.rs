@@ -10,6 +10,11 @@
 //! the line, the rests, the thread; there a 40.0 GB working set went to 2.3 GB, 13.1 GB of it
 //! the display driver's mapped shader cache, no frame over 62 ms after).
 //! Line: `working set trim:`.
+//!
+//! Not while the display driver makes pipelines (Neo 18231b9b/c14deeac, `driver_quiet`): a trim
+//! waits until no host pipeline was made or loaded for `VICTORY_WS_TRIM_QUIET_S` seconds (Live,
+//! 10 by default as there; 0: no wait, as before) and none waits to be made. Neo's trims in the
+//! first 90 s stood the game still about 101 s in 3 runs of 35.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
@@ -22,6 +27,17 @@ static ON: Live = Live::flag("VICTORY_WS_TRIM");
 static MB: Live = Live::new("VICTORY_WS_TRIM_MB", |v| {
     v.and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0)
 });
+
+static QUIET_S: Live = Live::new("VICTORY_WS_TRIM_QUIET_S", |v| {
+    v.and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(10).min(3600)
+});
+/// Trims held back while the driver was making pipelines.
+static HELD: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the driver has been left alone long enough: `quiet` ms against `wait_s`.
+fn quiet_enough(quiet: u64, wait_s: u64) -> bool {
+    quiet >= wait_s * 1000
+}
 
 static BUSY: AtomicBool = AtomicBool::new(false);
 /// When the last trim ended (ms; 0: none yet), and what it gave back, bytes.
@@ -66,8 +82,22 @@ fn working_set() -> u64 {
 }
 
 /// Asked with the PC's free and whole memory (the commit line, every 5 s).
-pub(crate) fn look(free: u64, total: u64) {
-    if !ON.get_bool() || !due(free, total, crate::host::now_ms().max(1)) || BUSY.swap(true, Relaxed)
+pub(crate) fn look(free: u64, total: u64, quiet: u64) {
+    if !ON.get_bool() || !due(free, total, crate::host::now_ms().max(1)) {
+        return;
+    }
+    if !quiet_enough(quiet, QUIET_S.get()) {
+        let n = HELD.fetch_add(1, Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::info!(
+                held = n,
+                quiet_ms = quiet,
+                "working set trim held back: the display driver is making pipelines (VICTORY_WS_TRIM_QUIET_S)"
+            );
+        }
+        return;
+    }
+    if BUSY.swap(true, Relaxed)
     {
         return;
     }
@@ -111,6 +141,15 @@ mod tests {
         assert_eq!(line(64 * GIB, 12_000), 12_000 * MIB);
         assert_eq!(rest(100 * MIB), 120_000);
         assert_eq!(rest(GIB), 30_000);
+    }
+
+    #[test]
+    fn no_trim_until_the_driver_is_left_alone() {
+        assert!(!quiet_enough(0, 10));
+        assert!(!quiet_enough(9_999, 10));
+        assert!(quiet_enough(10_000, 10));
+        assert!(quiet_enough(0, 0), "0: no wait");
+        victory_core::settings::check_live("VICTORY_WS_TRIM_QUIET_S", "0", || QUIET_S.get(), 10, 0);
     }
 
     #[test]
