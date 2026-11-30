@@ -38,6 +38,7 @@
 //! to `%LOCALAPPDATA%\victory\spots.txt`; the script's `spot=` goes back to one.
 
 pub mod candidates;
+pub mod campin;
 pub mod census;
 pub mod clock;
 pub mod finder;
@@ -258,7 +259,7 @@ pub fn game_tick() {
         // SAFETY: a handler the scan found in the mapped image, on the title's thread; the
         // options, scripts and finders pass each native the slots its shape takes.
         let run = || unsafe { natives::invoke(table.base + rva as usize, args) };
-        let r = if pins::lends(hash) || rawcall::lends(hash) {
+        let r = if pins::lends(hash) || rawcall::lends(hash) || campin::lends(hash) {
             // SAFETY: the game-thread hook runs on a title thread.
             match unsafe { scriptctx::with(table.base, run) } {
                 Ok(r) => r,
@@ -295,6 +296,7 @@ pub fn game_tick() {
     }
     pedspawn::tick_read(TICKS.load(Relaxed), table.base);
     script::tick(&mut native);
+    campin::tick(&mut native);
     spot::tick(&mut native);
     pc_context::tick(&mut native);
     ped::tick(&mut native);

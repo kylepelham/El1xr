@@ -69,6 +69,9 @@ struct Fake {
     /// Finder stages that run but find nothing.
     nothing: Vec<usize>,
     spot: Option<Result<String, String>>,
+    /// `cam=` steps handed to the pin, and the pin's answer.
+    cams: Vec<super::super::campin::Step>,
+    cam_line: Option<Result<String, String>>,
 }
 
 impl Fake {
@@ -89,6 +92,8 @@ impl Fake {
             spawn_line: None,
             nothing: Vec::new(),
             spot: None,
+            cams: Vec::new(),
+            cam_line: None,
         }
     }
 
@@ -203,6 +208,16 @@ impl World for Fake {
     }
     fn spot_written(&mut self) -> Option<Result<String, String>> {
         self.spot.take()
+    }
+    fn cam(&mut self, step: &super::super::campin::Step) {
+        self.cams.push(step.clone());
+        self.cam_line = match step {
+            super::super::campin::Step::Off => None,
+            _ => Some(Ok("pinned at cam=1".into())),
+        };
+    }
+    fn cam_line(&mut self) -> Option<Result<String, String>> {
+        self.cam_line.take()
     }
 }
 
@@ -822,4 +837,25 @@ fn appended_steps_run_after_the_rest_with_times_from_when_they_came() {
     }
     assert_eq!(log.iter().filter(|l| l.starts_with("trainer script: where ok")).count(), 2, "{log:?}");
     assert!(runner.exit && runner.done());
+}
+
+#[test]
+fn cam_steps_go_to_the_pin_and_read_its_line_back() {
+    use super::super::campin::{Pose, Step};
+    let mut fake = Fake::new([true; 9]);
+    let (log, sets) = run("cam=1,2,3,-10,0,90,40@0;cam=here@1;cam=off@2", &mut fake, 60);
+    assert!(sets.is_empty(), "the pin sets no trainer row: {sets:?}");
+    assert_eq!(
+        fake.cams,
+        [
+            Step::Pin(Pose { pos: [1.0, 2.0, 3.0], rot: [-10.0, 0.0, 90.0], fov: 40.0 }),
+            Step::Here,
+            Step::Off
+        ]
+    );
+    let ok = |s: &str| log.iter().any(|l| l.starts_with(s) && l.contains(" ok "));
+    assert!(ok("trainer script: cam=1,2,3,-10,0,90,40 ok"), "{log:?}");
+    assert!(ok("trainer script: cam=here ok"), "{log:?}");
+    assert!(ok("trainer script: cam=off ok"), "{log:?}");
+    assert!(parse("cam=1,2,3").is_err());
 }

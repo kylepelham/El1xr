@@ -67,6 +67,8 @@ pub enum Action {
     HealthFull,
     Heading(f32),
     Camera(String),
+    /// `cam=x,y,z,pitch,roll,yaw[,fov]`, `cam=off`, `cam=here` ([`super::campin`]).
+    Cam(super::campin::Step),
     /// Save this spot.
     SpotSave,
     Where,
@@ -252,6 +254,7 @@ fn action(name: &str, value: Option<&str>) -> Result<Action, String> {
             Action::Heading(v.parse().map_err(|_| format!("{v}: want degrees"))?)
         }
         "camera" => Action::Camera(need()?.to_string()),
+        "cam" => Action::Cam(super::campin::parse_step(need()?)?),
         "spot" => match value {
             None => Action::SpotSave,
             Some(_) => {
@@ -352,6 +355,7 @@ pub fn rows(action: &Action) -> Result<Vec<(&'static str, String)>, String> {
         Action::Weapon(w) => vec![("MOD_WEAPON_GIVE", w.clone())],
         Action::Heading(h) => vec![("MOD_HEADING", h.to_string())],
         Action::Camera(_) => return Err(NO_CAMERA.into()),
+        Action::Cam(_) => Vec::new(),
         Action::SpotSave => vec![("MOD_SPOT_SAVE", "save".into())],
     })
 }
@@ -391,6 +395,7 @@ fn settle(action: &Action) -> u32 {
         Action::Teleport { .. } => 10,
         Action::Invincible(_) => 15,
         Action::SpotSave => spot::WAIT_TICKS + 5,
+        Action::Cam(_) => super::campin::VERIFY_TICKS + 6,
         _ => 5,
     }
 }
@@ -422,6 +427,12 @@ pub trait World {
     fn in_vehicle(&self, call: &mut Native) -> Option<(String, [f32; 3])>;
     /// The line the last Save this spot wrote, or why it did not (taken).
     fn spot_written(&mut self) -> Option<Result<String, String>> {
+        None
+    }
+    /// Hands a `cam=` step to the camera pin.
+    fn cam(&mut self, _step: &super::campin::Step) {}
+    /// The camera pin's last line (taken).
+    fn cam_line(&mut self) -> Option<Result<String, String>> {
         None
     }
 }
@@ -467,6 +478,12 @@ impl World for Live {
     }
     fn spot_written(&mut self) -> Option<Result<String, String>> {
         spot::take_written()
+    }
+    fn cam(&mut self, step: &super::campin::Step) {
+        super::campin::request(step);
+    }
+    fn cam_line(&mut self) -> Option<Result<String, String>> {
+        super::campin::take_line()
     }
     fn save_finds(&mut self) -> String {
         let line = found::format();
@@ -837,6 +854,9 @@ impl Runner {
                 if matches!(step.action, Action::Vehicle(_)) {
                     world.spawn_line();
                 }
+                if let Action::Cam(c) = &step.action {
+                    world.cam(c);
+                }
                 self.job = Some(Job {
                     step: self.next,
                     settle: settle(&step.action),
@@ -1170,6 +1190,11 @@ fn check(action: &Action, call: &mut Native, world: &mut dyn World) -> Result<St
             Some(Ok(line)) => Ok(line),
             Some(Err(e)) => Err(e),
             None => Err("no spot written in time".into()),
+        },
+        Action::Cam(step) => match (world.cam_line(), step) {
+            (Some(r), _) => r,
+            (None, super::campin::Step::Off) => Ok("nothing was pinned".into()),
+            (None, _) => Err("no camera line in time".into()),
         },
         Action::State | Action::Exit | Action::Placeholder(_) | Action::Camera(_) => {
             Err("nothing to check".into())
