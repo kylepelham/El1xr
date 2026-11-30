@@ -30,14 +30,24 @@ pub(crate) fn noted() {
     NOTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Binds of a table noted ready in the same list, its count standing, whose note did not
+/// cover the slots their shader reads, since the last line.
+static UNCOVERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn uncovered() {
+    UNCOVERED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub(crate) fn line(frames: f64) {
     let n = NOTED.swap(0, std::sync::atomic::Ordering::Relaxed);
+    let u = UNCOVERED.swap(0, std::sync::atomic::Ordering::Relaxed);
     if frames <= 0.0 || !on() {
         return;
     }
     tracing::info!(
-        "tables made ready for the slots their shader names per frame (VICTORY_TABLE_NAMED_READY=1): {:.0}",
-        n as f64 / frames
+        "tables made ready for the slots their shader names per frame (VICTORY_TABLE_NAMED_READY=1): {:.0}; made again as their note did not cover the shader's slots: {:.0}",
+        n as f64 / frames,
+        u as f64 / frames
     );
 }
 
