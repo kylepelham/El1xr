@@ -13,7 +13,7 @@ fn warp() -> Option<ID3D12Device> {
     let adapter = crate::host::warp_adapter().ok()?;
     let mut device: Option<ID3D12Device> = None;
     // SAFETY: plain device creation.
-    unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).ok()? };
+    unsafe { crate::no_card::D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).ok()? };
     device
 }
 

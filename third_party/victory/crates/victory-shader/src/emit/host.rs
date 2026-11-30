@@ -13,6 +13,10 @@ use super::HostShader;
 use super::container::SigElement;
 use crate::dxbc::{Container, FourCC};
 
+/// Why [`Host::new`] gives no hardware device while gpud holds the card
+/// (`ANYXBOXX_TEST_NO_CARD=1`); the tests that need one skip.
+pub const NO_CARD: &str = "the card is held by gpud (ANYXBOXX_TEST_NO_CARD=1); hardware tests run in train's gate";
+
 pub struct Host {
     pub device: ID3D12Device,
     /// The direct queue every test draw and dispatch runs on: making one
@@ -70,6 +74,10 @@ impl Host {
     /// The default adapter, or WARP with `warp` (or `VICTORY_WARP=1`).
     pub fn new(warp: bool) -> Result<Self, String> {
         let warp = warp || std::env::var("VICTORY_WARP").is_ok_and(|v| v == "1");
+        // `dev.py gate` while gpud runs the game: no hardware device.
+        if !warp && std::env::var_os("ANYXBOXX_TEST_NO_CARD").is_some_and(|v| v == "1") {
+            return Err(NO_CARD.into());
+        }
         // SAFETY: plain D3D12/DXGI calls with valid out pointers.
         unsafe {
             // `VICTORY_D3D12_DEBUG`: the debug layer, whose messages a
