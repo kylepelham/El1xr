@@ -425,6 +425,8 @@ mod cache_files;
 mod driver_quiet;
 #[cfg(windows)]
 mod residency_priority;
+#[cfg(windows)]
+mod held_wake;
 
 #[cfg(windows)]
 pub fn place_process() {

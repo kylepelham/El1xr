@@ -175,6 +175,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_HEAP_UAV_BUFFERS", "With HEAP_BUFFER_ADDRESS=1, writes table buffer UAVs by title address."),
     ("VICTORY_HEAP_VIEW_ADDRESS", "Shaders that read a heap view's address as numbers get it from the host."),
     ("VICTORY_HEAP_WARM", "Prepares view heap buffers on the loading screen for a faster first frame."),
+    ("VICTORY_HELD_WAKE", "On a full card, held texture slots wake in batches below the line, not every pass."),
     ("VICTORY_HELPERS_ANY_CORE", "Lets the refresh helper threads run on any core, not only the cache die."),
     ("VICTORY_HELPER_PRIORITY", "Priority of the helper threads a frame waits on, from -2 to 2."),
     ("VICTORY_HITCH_BIND", "Ends each hitch line with that frame's binding split and new pipelines."),
