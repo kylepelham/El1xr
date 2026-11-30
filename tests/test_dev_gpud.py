@@ -15,7 +15,9 @@ TOOLS = Path(__file__).resolve().parents[1] / "tools"
 if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 
+import dev_abab  # noqa: E402
 import dev_gpud  # noqa: E402
+import dev_pair  # noqa: E402
 import dev_serve  # noqa: E402
 from test_dev_early import window  # noqa: E402
 from test_dev_serve import Game, pace, png, saved  # noqa: E402
@@ -1153,7 +1155,7 @@ DS = "2026-11-29T13:00:00Z  INFO victory_hle::modules::dstorage: dstorage: last 
 def test_abab_specs_live_switches_only_and_its_worst_case():
     import dev_abab
     spec = dev_abab.parse_spec("VICTORY_A=0,1")
-    assert spec == {"name": "VICTORY_A", "values": ["0", "1"], "segments": 4, "segment_s": 20.0, "drop_s": 5.0}
+    assert spec == {"name": "VICTORY_A", "values": ["0", "1"], "segments": 8, "segment_s": 15.0, "drop_s": 5.0}
     assert dev_abab.parse_spec("VICTORY_PIN=1,2,3|4,5,6", 6, 30)["values"] == ["1,2,3", "4,5,6"]
     assert dev_abab.parse_spec("VICTORY_A=,1")["values"] == ["", "1"], "an empty A is the launch's own value"
     for text, seg, seg_s, why in (("VICTORY_A=1", 4, 20, "two different"), ("VICTORY_A=1,1", 4, 20, "two different"),
@@ -1172,8 +1174,8 @@ def test_abab_specs_live_switches_only_and_its_worst_case():
         dev_abab.check_live("VICTORY_S", [kinds])
     req = {"measure_s": 0, "settle": "none", "snap": True, "abab": spec}
     assert dev_gpud.worst_s(req) == (dev_serve.SEND_WAIT_S + 10 + dev_serve.SNAP_WAIT_S
-                                     + 4 * (20 + dev_serve.SNAP_WAIT_S))
-    assert dev_gpud.estimate_s(req) > 4 * 20
+                                     + 9 * (20 + dev_serve.SNAP_WAIT_S)), "8 segments and a warm-up"
+    assert dev_gpud.estimate_s(req) > 8 * 15
     with pytest.raises(dev_serve.AskError, match="leave out --measure"):
         dev_serve.make_request("j", None, {}, 0, True, 20, 600, abab=spec)
     with pytest.raises(dev_serve.AskError, match="--set, --unset or --restart"):
@@ -1223,8 +1225,9 @@ def test_an_abab_request_settles_once_then_flips_the_switch_each_segment(tmp_pat
     assert [(x["side"], x["value"], x["measure"]["windows"], x["grep"]) for x in ab["segments"]] == [
         ("A", "0", 2, 1), ("B", "1", 2, 1), ("A", "0", 2, 1), ("B", "1", 2, 1)], "the drop leaves out the 99 fps window"
     assert ab["sides"]["A"]["fps"] == 30.0 and ab["sides"]["B"]["fps"] == 40.0
-    assert ab["sides"]["B-A"] == {"fps": 10.0, "p50_ms": 0.0, "p99_ms": 10.0, "over100": 2, "grep": 0,
-                                  "fps_within_spread": False}
+    assert ab["sides"]["B-A"] == {"fps": 10.0, "fps_pct": 33.3, "p50_ms": 0.0, "p99_ms": 10.0, "over100": 2,
+                                  "over100_per_min": 6.0, "grep": 0, "fps_within_spread": False}
+    assert ab["verdict"]["verdict"] == "KEEP" and ab["verdict"]["n"] == 2 and not ab["warmup"]
     assert len(res["snaps"]) == 4 and all(Path(p).is_file() for p in res["snaps"])
     assert Path(res["snaps"][1]).name.startswith("seg2B-") and res["picture"] == "clear"
     table = (root / "results" / r["id"] / "abab.txt").read_text()
@@ -1232,7 +1235,77 @@ def test_an_abab_request_settles_once_then_flips_the_switch_each_segment(tmp_pat
     grep = (root / "results" / r["id"] / "grep.txt").read_text().splitlines()
     assert grep[0].startswith("[segment 1 A VICTORY_A=0] ") and grep[1].startswith("[segment 2 B VICTORY_A=1] ")
     line = dev_serve.result_fields(res)
-    assert "abab=VICTORY_A segments=4 A_fps=30.0 B_fps=40.0 dfps=+10.0 dp99=+10.0" in line
+    assert "abab=VICTORY_A segments=4 verdict=KEEP paired=+28.8%[+28.8,+28.8] A_fps=30.0 B_fps=40.0 dfps=+10.0" in line
+    assert "verdict: KEEP paired +28.8%" in table
+
+
+def _seg(side, fps, dropped=None, noisy=False, picture="clear", secs=10.0):
+    return {"side": side, "value": "0" if side != "B" else "1", "measure": {"windows": 2, "secs": secs, "fps": fps,
+            "p50_ms": 30.0, "p99_ms": 50.0, "p99_med_ms": 40.0, "max_ms": 60.0, "over100": 0},
+            "dropped": dropped, "noisy": noisy, "picture": picture, "grep": 0}
+
+
+def test_abab_verdict_is_the_paired_test_with_a_95_interval():
+    segs = [_seg(s, f) for s, f in zip("ABABABAB", (30, 33, 30.5, 33.2, 29.8, 32.6, 30.1, 33.4))]
+    v = dev_abab.verdict(segs, dev_abab.sides(segs))
+    assert v["verdict"] == "KEEP" and v["n"] == 4 and 8 < v["mean_pct"] < 11
+    lo, hi = v["ci95_pct"]
+    assert 0 < lo < v["mean_pct"] < hi, "the interval holds the mean and clears zero"
+    # A 1% change in 8 segments is not a KEEP: under the 5.5% live floor.
+    small = [_seg(s, f) for s, f in zip("ABABABAB", (30, 30.3, 30.1, 30.4, 29.9, 30.2, 30, 30.3))]
+    assert dev_abab.verdict(small, dev_abab.sides(small))["verdict"] == "INCONCLUSIVE"
+    slower = [_seg(s, f) for s, f in zip("ABABABAB", (33, 30, 33.5, 30.2, 32.8, 29.9, 33.1, 30))]
+    assert dev_abab.verdict(slower, dev_abab.sides(slower))["verdict"] == "DROP"
+    # Wide same-side spread: the mean clears the floor but not twice its standard error.
+    wild = [_seg(s, f) for s, f in zip("ABABABAB", (30, 40, 30, 28, 30, 39, 30, 29))]
+    assert dev_abab.verdict(wild, dev_abab.sides(wild))["verdict"] == "INCONCLUSIVE"
+
+
+def test_abab_verdict_invalid_without_two_brackets_and_noisy_segments_left_out():
+    unmeasured = [_seg("A", 30), {**_seg("B", 0), "measure": {"windows": 0}}, _seg("A", 30), _seg("B", 36)]
+    v = dev_abab.verdict(unmeasured, dev_abab.sides(unmeasured))
+    assert v["verdict"] == "INVALID" and "1 B segment" in v["why"][0]
+    segs = [_seg(s, f, noisy=(i == 3)) for i, (s, f) in enumerate(zip("ABABAB", (30, 33, 30, 20, 30, 33)))]
+    v = dev_abab.verdict(segs, dev_abab.sides(segs))
+    assert v["n"] == 2 and v["mean_pct"] > 9, "the noisy B (20 fps) is not judged"
+    assert any("1 segment(s) left out" in w for w in v["why"])
+    # The warm-up is neither side nor bracket.
+    warm = [_seg("W", 10)] + [_seg(s, f) for s, f in zip("ABAB", (30, 33, 30, 33))]
+    assert dev_abab.sides(warm)["A"]["segments"] == 2 and dev_abab.paired(warm)["n"] == 2
+
+
+def test_abab_keep_refused_when_b_drops_more_draws_or_looks_dark():
+    segs = [_seg(s, f, dropped=(0.0 if s == "A" else 12.0)) for s, f in zip("ABABABAB", (30, 33) * 4)]
+    sides = dev_abab.sides(segs)
+    assert sides["B-A"]["dropped"] == 12.0
+    v = dev_abab.verdict(segs, sides)
+    assert v["verdict"] == "INCONCLUSIVE" and "drops more draws" in v["why"][-1]
+    same = [_seg(s, f, dropped=0.2) for s, f in zip("ABABABAB", (30, 33) * 4)]
+    assert dev_abab.verdict(same, dev_abab.sides(same))["verdict"] == "KEEP"
+    dark = [_seg(s, f, picture=("dark" if s == "B" else "clear")) for s, f in zip("ABABABAB", (30, 33) * 4)]
+    assert dev_abab.verdict(dark, dev_abab.sides(dark))["verdict"] == "INCONCLUSIVE"
+
+
+def test_abab_flip_records_warmup_drops_and_load_per_segment():
+    spec = {**dev_abab.parse_spec("VICTORY_A=0,1", 2, 10), "warmup": True}
+    f = dev_abab.Flip(spec)
+    seg = f.start(0.0, 1)
+    assert seg.side == "W" and seg.value == "0" and f.more
+    f.dropped(9.0, 6.0)
+    f.state = "snap"
+    seg = f.start(12.0, 2)
+    assert seg.side == "A" and seg.value == "0"
+    f.dropped(0.0, 13.0)
+    f.dropped(1.0, 18.0)
+    f.load(2.5, 19.0)
+    seg = f.start(24.0, 3)
+    assert seg.side == "B" and seg.value == "1" and not f.more
+    res = f.result()
+    assert res["warmup"] and [s["side"] for s in res["segments"]] == ["W", "A", "B"]
+    assert res["segments"][1]["dropped"] == 1.0, "only lines inside the measured part (not 13 s, 1 s after the change)"
+    assert res["segments"][1]["noisy"] and res["segments"][1]["others_cores"] == 2.5
+    assert res["verdict"]["verdict"] == "INVALID"
+    assert any(r.endswith("warm-up") for r in res["table"]) and any(r.endswith("noisy") for r in res["table"])
 
 
 def test_an_abab_change_the_game_refuses_fails_the_request_with_the_segments_so_far(tmp_path):
@@ -1264,7 +1337,7 @@ def test_ask_abab_queues_one_request_and_refuses_restart_switches_and_old_server
     assert dev.main(["ask", "--abab", "VICTORY_A=0,1", "--teleport=1,2,3", "--segment-s", "15", "--submit"]) == 0
     rid = capsys.readouterr().out.strip().splitlines()[-1]
     q = json.loads((tmp_path / "serve" / "queue" / f"{rid}.json").read_text())
-    assert q["abab"] == {"name": "VICTORY_A", "values": ["0", "1"], "segments": 4, "segment_s": 15.0, "drop_s": 5.0}
+    assert q["abab"] == {"name": "VICTORY_A", "values": ["0", "1"], "segments": 8, "segment_s": 15.0, "drop_s": 5.0}
     assert q["set"] == {"VICTORY_A": "0"} and q["snap"] and q["settle"] == "streaming"
     for argv, why in ((["--abab", "VICTORY_R=0,1"], "Apply::Restart"),
                       (["--abab", "VICTORY_S=0,1"], "shader/pipeline"),
@@ -2126,3 +2199,106 @@ def test_gpud_measure_max_s_caps_a_long_measure_and_says_so(tmp_path):
     for t in range(86, 110, 5):
         s.feed(pace(), float(t))
     assert "measure_capped" not in result(root, short["id"])
+
+
+def test_a_new_gpud_starts_beside_a_stopped_or_exited_one_and_waits_for_a_stopping_one(tmp_path):
+    root = tmp_path / "serve"
+    root.mkdir()
+
+    def status(state, pid=4242):
+        (root / "status.json").write_text(json.dumps({"pid": pid, "state": state, "updated": time.time()}))
+
+    status("stopped")
+    assert dev_gpud.start_blocker(root, running=lambda pid: True) is None, "status says stopped"
+    status("serving")
+    assert dev_gpud.start_blocker(root, running=lambda pid: False) is None, "its pid has exited"
+    assert dev_gpud.start_blocker(root, running=lambda pid: True)["pid"] == 4242, "a live gpud blocks"
+    (root / "stop").write_text("")
+    t = [0.0]
+    alive = {"n": 3}
+
+    def running(pid):
+        alive["n"] -= 1
+        return alive["n"] > 0
+
+    said = []
+    assert dev_gpud.start_blocker(root, said.append, clock=lambda: t[0],
+                                  sleep=lambda s: t.__setitem__(0, t[0] + s), running=running) is None
+    assert t[0] == 2.0 and "waiting up to 60 s" in said[0], "a stopping gpud is waited for"
+    assert dev_gpud.start_blocker(root, said.append, wait_s=5, clock=lambda: t[0],
+                                  sleep=lambda s: t.__setitem__(0, t[0] + s), running=lambda pid: True)["pid"] == 4242
+    assert not dev_gpud.pid_running(2 ** 30) and dev_gpud.pid_running(os.getpid())
+
+
+# `ask --pair` (tools/dev_pair.py) ------------------------------------------------------------------------------------
+
+
+def test_a_pair_is_a_warm_up_and_abba_launches_that_never_share_a_launch(tmp_path):
+    root = tmp_path / "serve"
+    train = worktree(tmp_path / "train")
+    spec = dev_pair.parse_spec("VICTORY_S=0,1", 4)
+    assert dev_pair.order(4) == ["W", "A", "B", "B", "A"] and dev_pair.order(2) == ["W", "A", "B"]
+    for text, n, why in (("VICTORY_S=0,1", 3, "even"), ("VICTORY_S=0,1", 10, "even"), ("VICTORY_S=1", 4, "two")):
+        with pytest.raises(dev_pair.PairError, match=why):
+            dev_pair.parse_spec(text, n)
+    sess = {"build": "train", "save": "house_spawn", "restart": {"VICTORY_R": "1"}, "until": "", "seconds": 0.0}
+    base = dev_serve.make_request("j", "teleport=1,2,3", {}, 0.0, True, 30.0, 600.0, now=5000.0, session=sess)
+    with pytest.raises(dev_pair.PairError, match="--measure"):
+        dev_pair.requests({**base, "measure_s": 0}, spec)
+    reqs = dev_pair.requests(base, spec)
+    assert [(r["pair"]["arm"], r["session"]["restart"]["VICTORY_S"]) for r in reqs] == [
+        ("W", "1"), ("A", "0"), ("B", "1"), ("B", "1"), ("A", "0")]
+    assert all(r["session"]["restart"]["VICTORY_R"] == "1" for r in reqs) and reqs[2]["id"] == base["id"] + "-p2"
+    for r in reqs:
+        dev_serve.queue_request(root, r)
+    plain = submit(root, session={**sess, "restart": {"VICTORY_R": "1", "VICTORY_S": "0"}}, measure=5)
+    keys = [dev_gpud.group_key(r, train) for r in reqs]
+    assert len(set(keys)) == 5 and dev_gpud.group_key(plain, train) not in keys
+    assert dev_gpud.pick_group(root, keys[1], train) == [root / "queue" / f"{reqs[1]['id']}.json"], \
+        "the A launch takes neither the other A launch nor a plain request of the same value"
+    assert dev_gpud.hold_of(root, [reqs[1]], time.time(), 600.0) is None, "a pair launch is never held for joiners"
+    assert [r["id"] for _, r in dev_gpud.load_queue(root) if r.get("pair")] == [r["id"] for r in reqs], "in order"
+    assert "j already has 2 queued" in dev_serve.queue_full(root, "j"), "the pair counts once, the plain one once"
+
+
+def _answer(fps, age=600.0):
+    return {"ok": True, "measure": {"windows": 6, "fps": fps}, "launch_age_s": age}
+
+
+def test_a_pair_is_judged_b_against_the_a_launches_around_it(tmp_path):
+    manifest = {"id": "p", "name": "VICTORY_S", "values": ["0", "1"],
+                "launches": [{"id": f"r{i}", "arm": a} for i, a in enumerate(dev_pair.order(4))]}
+    results = {"r0": _answer(20.0), "r1": _answer(30.0), "r2": _answer(33.0), "r3": _answer(33.6), "r4": _answer(30.4)}
+    j = dev_pair.judge(manifest, results)
+    v = j["verdict"]
+    assert v["verdict"] == "KEEP" and v["n"] == 2 and 9 < v["mean_pct"] < 11 and not j["pending"]
+    assert v["ci95_pct"][0] < v["mean_pct"] < v["ci95_pct"][1]
+    assert "verdict: KEEP" in dev_pair.lines(j)[-1] and "launch_age_s=600.0" in dev_pair.lines(j)[1]
+    pending = dev_pair.judge(manifest, {**results, "r3": None})
+    assert pending["verdict"]["verdict"] == "INVALID" and pending["pending"] == ["r3"]
+    failed = dev_pair.judge(manifest, {**results, "r2": {"ok": False}})
+    assert failed["verdict"]["verdict"] == "INVALID", "one B launch left: not judged"
+
+
+def test_ask_pair_queues_the_launches_and_pair_result_judges_them(tmp_path, monkeypatch, capsys):
+    dev = load_dev()
+    root = tmp_path / "serve"
+    monkeypatch.setattr(dev, "SERVE_DIR", root)
+    assert dev.main(["ask", "--pair", "VICTORY_S=0,1", "--measure", "30", "--teleport=1,2,3", "--submit"]) == 0
+    pid = capsys.readouterr().out.strip().splitlines()[-1]
+    queued = sorted(p.stem for p in (root / "queue").glob("*.json"))
+    assert queued == sorted([pid] + [f"{pid}-p{i}" for i in range(1, 5)])
+    manifest = dev_pair.read_manifest(root, pid)
+    assert [x["arm"] for x in manifest["launches"]] == ["W", "A", "B", "B", "A"]
+    assert dev.main(["ask", "--pair-result", pid]) == 2
+    assert "PENDING" in capsys.readouterr().out
+    for x, fps in zip(manifest["launches"], (20.0, 30.0, 33.0, 33.6, 30.4)):
+        dev_serve.write_result(root, {"id": x["id"], **_answer(fps)})
+    assert dev.main(["ask", "--pair-result", pid]) == 0
+    out = capsys.readouterr().out
+    assert f"DEV ask PASS pair={pid} VICTORY_S verdict=KEEP paired=+" in out
+    assert dev.main(["ask", "--pair", "VICTORY_S=0,1", "--submit"]) == 1
+    assert "--measure" in capsys.readouterr().out
+    monkeypatch.setattr(dev.dev_serve, "server_alive", lambda root: {"pid": 7, "daemon": "gpud", "features": ["abab"]})
+    assert dev.main(["ask", "--pair", "VICTORY_S=0,1", "--measure", "30", "--submit", "--save", "x"]) == 1
+    assert "predates --pair" in capsys.readouterr().out

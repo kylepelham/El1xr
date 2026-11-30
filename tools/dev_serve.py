@@ -64,6 +64,7 @@ from pathlib import Path
 import dev_abab
 import dev_early
 import dev_until
+import dev_window
 
 try:
     import numpy as np
@@ -139,7 +140,7 @@ DARK_SHARE = 0.3
 # reference: a switch that blacks out the world shows against it even under a dim sky).
 DARK_JUMP = 0.2
 # What this server's request protocol does beyond the first one; `ask` checks it before it queues such a request.
-FEATURES = ("abab",)
+FEATURES = ("abab", "pair")
 
 HISTORY = "history.jsonl"
 HISTORY_MAX_BYTES = 4 << 20
@@ -150,6 +151,8 @@ PACING_FULL_RE = re.compile(
     r"frame pacing: (\d+) frames in ([0-9.]+) s \(([0-9.]+) fps\), frame time p50 ([0-9.]+) ms "
     r"p95 ([0-9.]+) ms p99 ([0-9.]+) ms max ([0-9.]+) ms.*?, (\d+) over 100 ms, .*?; ([0-9.]+) draws/frame"
 )
+# The host's stats line (about once a second): draws dropped without a host pipeline, per frame.
+DROPPED_RE = re.compile(r"draws/frame, dropped ([0-9.]+) without a host pipeline")
 OUT_RE = re.compile(r"serve: request (\S+) (.*) (ok|failed)(?: \((.*)\))?$")
 # A line the game did not run: an earlier one failed and VICTORY_SERVE_STOP_ON_REFUSAL=1 ended the request there.
 SKIPPED_RE = re.compile(r"serve: request (\S+) (.*) skipped \((.*)\)$")
@@ -532,6 +535,7 @@ def measure(windows: list[tuple]) -> dict:
         "fps": round(frames / secs, 1) if secs else 0.0,
         "p50_ms": round(statistics.median(w[3] for w in windows), 1),
         "p99_ms": round(max(w[5] for w in windows), 1),
+        "p99_med_ms": round(statistics.median(w[5] for w in windows), 1),
         "max_ms": round(max(w[6] for w in windows), 1),
         "over100": sum(int(w[7]) for w in windows),
         "draws": round(statistics.median(w[8] for w in windows)),
@@ -847,6 +851,12 @@ class Server:
                 job.flip.window(tuple(float(x) for x in w.groups()), elapsed)
             if m and job.flip.state == "snap":
                 job.flip.current.snaps.append(m.group(1).strip())
+            d = DROPPED_RE.search(line)
+            if d:
+                job.flip.dropped(float(d.group(1)), elapsed)
+            load = dev_window.LOAD_RE.search(line)
+            if load:
+                job.flip.load(float(load.group(1)), elapsed)
 
     def _ready_step(self, elapsed: float) -> None:
         """Free roam yet? A snap every READY_RETRY_S from world + ready_s until one is clear."""
@@ -900,6 +910,9 @@ class Server:
                 req.get("queued_at", self.clock())), 1)}
             if req.get("folded"):
                 self.job.result["folded"] = req["folded"]
+            if self.world_at is not None:
+                # How long the game had been in its world when this request began (audit round 7: not recorded).
+                self.job.result["launch_age_s"] = round(elapsed - self.world_at, 1)
             asked = float(req.get("measure_s") or 0)
             if self.measure_max_s > 0 and asked > self.measure_max_s:
                 # gpud --measure-max-s: 53 ABABs of 2026-11-30 had the same same-side spread with 20 s segments as
@@ -1077,7 +1090,8 @@ class Server:
 
     def _settled(self, job: Job, elapsed: float) -> None:
         if job.req.get("abab"):
-            job.flip = dev_abab.Flip(job.req["abab"])
+            # Served without a settle, the first segment runs slow (audit round 7: -12%): a warm-up first.
+            job.flip = dev_abab.Flip({**job.req["abab"], "warmup": job.result.get("settle") == "none"})
             self._abab_segment(job, elapsed)
         else:
             self._snap_or_measure(job, elapsed)
