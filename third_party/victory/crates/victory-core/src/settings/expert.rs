@@ -431,6 +431,7 @@ pub(super) const EXPERT: &[(&str, Apply)] = &[
     ("VICTORY_TABLE_CBV_APART_KEEP", Apply::Live),
     ("VICTORY_TABLE_CBV_SKIP", Apply::Live),
     ("VICTORY_TABLE_DEFER", Apply::Restart),
+    ("VICTORY_TABLE_NAMED_READY", Apply::Live),
     ("VICTORY_TEST_D3D12_DEBUG", Apply::Restart),
     ("VICTORY_TEST_SPLIT_RAW_WIDE", Apply::Restart),
     ("VICTORY_TEST_TITLES", Apply::Restart),

@@ -701,6 +701,9 @@ pub(crate) struct State {
     /// changes stands: the host list, that count, and the textures the table shows.
     /// A draw that only tests its depth target and reads it too is not among them.
     ready_tables: crate::bind_hash::Map<(u64, u32, u64), (usize, u64, Vec<usize>)>,
+    /// (cpuhot, `VICTORY_TABLE_NAMED_READY=1`) Of `ready_tables`, those made ready for some
+    /// of their slots only: those slots (`table_named`). None: all of them.
+    ready_named: crate::bind_hash::Map<(u64, u32, u64), crate::table_named::Mask>,
     /// (Neptune) The tables (address, slot count, contents) this list has seen, with tables
     /// told apart by their contents alone (`tables_by_content`): one at a new address whose
     /// contents another had takes that one's host slots, and only its own title slots'
@@ -868,6 +871,7 @@ impl State {
         crate::readable_once::forget();
         crate::resource::host_side_fast::forget();
         self.ready_tables.clear();
+        self.ready_named.clear();
         self.seen_tables.clear();
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
@@ -1164,6 +1168,7 @@ pub(crate) fn bind_split_line(frames: f64) {
     crate::root_memo::stats::line(frames);
     crate::descriptor::host::mirror_known::line(frames);
     crate::table_unready::line(frames);
+    crate::table_named::line(frames);
     crate::buffer_view_memo::line(frames);
     if !bind_split() {
         return;
@@ -1515,6 +1520,7 @@ impl State {
             fresh_tables,
             recording,
             ready_tables,
+            ready_named,
             seen_tables,
             dynamic,
             root_srv_slots,
@@ -1598,6 +1604,7 @@ impl State {
         if ready_tables.capacity() > 4096 {
             ready_tables.shrink_to(1024);
         }
+        ready_named.clear();
         seen_tables.clear();
         if seen_tables.capacity() > 4096 {
             seen_tables.shrink_to(1024);
@@ -5533,12 +5540,26 @@ impl State {
                 let list_changes = list.changes.load(Ordering::Relaxed);
                 // Why not: no note of it, another host list, the list's count moved, or
                 // the draw's tested depth target among its textures.
+                // (`VICTORY_TABLE_NAMED_READY`) Ready for every slot this shader reads.
+                let named = crate::table_named::on();
+                let named_slots = || {
+                    group
+                        .entries
+                        .iter()
+                        .filter(|u| u.kind != ResourceType::Cbv)
+                        .map(|u| u.table_offset_dwords as u32 / 8)
+                        .chain(selected.iter().map(|&k| k as u32))
+                };
+                let covered = |key: &(u64, u32, u64)| {
+                    !named || self.ready_named.get(key).is_none_or(|m| crate::table_named::covers(m, named_slots()))
+                };
                 let miss_stat = match self.ready_tables.get(&key) {
                     Some((at, changes, ready_textures))
                         if ready_tables_on()
                             && *at == here
                             && *changes == list_changes
-                            && (tested == 0 || !ready_textures.contains(&tested)) =>
+                            && (tested == 0 || !ready_textures.contains(&tested))
+                            && covered(&key) =>
                     {
                         count_table(0, 1);
                         crate::table_prof::done(crate::table_prof::P::Ready, prof);
@@ -5620,6 +5641,12 @@ impl State {
                 views.clear();
                 if plain && (tested == 0 || !textures.contains(&tested)) {
                     let changes = list.changes.load(Ordering::Relaxed);
+                    if named {
+                        // The slots made ready now; with the ones noted before while the
+                        // list and its count stand.
+                        let same = self.ready_tables.get(&key).is_some_and(|&(a, c, _)| a == here && c == changes);
+                        crate::table_named::again(self.ready_named.entry(key).or_default(), same, named_slots());
+                    }
                     match self.ready_tables.entry(key) {
                         std::collections::hash_map::Entry::Occupied(mut e) => {
                             let (at, c, stored) = e.get_mut();
@@ -5639,6 +5666,7 @@ impl State {
                     }
                 } else {
                     self.ready_tables.remove(&key);
+                    self.ready_named.remove(&key);
                     crate::table_unready::left(why.unwrap_or(crate::table_unready::Why::Tested));
                 }
                 crate::table_prof::done(crate::table_prof::P::Again, prof);
@@ -5678,6 +5706,10 @@ impl State {
             let mut null_run_len = 0u32;
             let _keep_scope = crate::descriptor::host::keep_per_list::Scope::new(list);
             let mut plain = ready_tables_on() && !group.has_uav;
+            // (`VICTORY_TABLE_NAMED_READY`) The slots made ready, when some are not.
+            let named = crate::table_named::on();
+            let mut named_mask: Option<crate::table_named::Mask> = None;
+            let mut made_ready = crate::table_named::Mask::new();
             let mut why = if !ready_tables_on() {
                 Some(crate::table_unready::Why::Off)
             } else {
@@ -5913,6 +5945,9 @@ impl State {
                                 }
                             }
                             crate::table_defer::serving(title_first.map(|t| t + k));
+                            if named {
+                                crate::table_named::set(&mut made_ready, k);
+                            }
                             let checked = crate::table_prof::now();
                             readable_with(list, kind, &view, known);
                             crate::table_prof::part(crate::table_prof::P::Readable, checked);
@@ -5920,8 +5955,17 @@ impl State {
                         } else {
                             // Another shader sharing this table may read this slot, so do not
                             // mark the table ready for all future shaders without readable().
-                            plain = false;
-                            why = crate::table_unready::first(why, crate::table_unready::Why::Unnamed);
+                            if named {
+                                named_mask.get_or_insert_with(Vec::new);
+                                // A slot the shader picks that holds no view: nothing to make
+                                // ready (the same contents hold none for the next bind).
+                                if selected.binary_search(&k).is_ok() {
+                                    crate::table_named::set(&mut made_ready, k);
+                                }
+                            } else {
+                                plain = false;
+                                why = crate::table_unready::first(why, crate::table_unready::Why::Unnamed);
+                            }
                         }
                         // The title's slot is a table's: out of the queue
                         // of textures picked by index if the draw read it
@@ -5991,12 +6035,20 @@ impl State {
                     };
                     self.ready_tables
                         .insert(key, (here, list.changes.load(Ordering::Relaxed), stored));
+                    if named_mask.is_some() {
+                        crate::table_named::noted();
+                        self.ready_named.insert(key, std::mem::take(&mut made_ready));
+                    } else {
+                        self.ready_named.remove(&key);
+                    }
                 } else {
                     self.ready_tables.remove(&key);
+                    self.ready_named.remove(&key);
                     crate::table_unready::left(crate::table_unready::Why::Tested);
                 }
             } else {
                 self.ready_tables.remove(&key);
+                self.ready_named.remove(&key);
                 crate::table_unready::left(why.unwrap_or(crate::table_unready::Why::Off));
             }
             crate::table_prof::done(crate::table_prof::P::Made, prof);
