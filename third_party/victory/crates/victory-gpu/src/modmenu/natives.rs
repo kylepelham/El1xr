@@ -166,7 +166,8 @@ pub fn scan(image: &[u8]) -> Result<Scan, ScanError> {
         {
             let cmp = i + off;
             i = cmp + 1;
-            let Some(tail) = text.get(cmp + 4..cmp + 14) else {
+            // Six starts, the longest a 6-byte `0f 88 rel32`: 11 bytes.
+            let Some(tail) = text.get(cmp + 4..cmp + 15) else {
                 break;
             };
             let mut target = None;
