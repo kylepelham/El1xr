@@ -2544,9 +2544,41 @@ def test_the_six_hour_status_splits_the_wall_and_counts_served_per_hour(tmp_path
     assert w["settle"] == 60 + 2 * h, "settling and the never wanted hold"
     assert s["per_h"] == [4, 0, 0, 0, 0, 1] and s["served"] == 5 and s["game_s"] == 180
     lines = dev_gpudstat.six_hour_lines(root, status, now=now)
-    assert lines[0].startswith("last 6 h wall min (of 360.0): serving 178.0 boot 1.0 settle 121.0 exit 0.5 idle 9.7 "
-                               "held 0.3 ram_refused 49.5")
-    assert lines[1] == "last 6 h served per hour, oldest first: 4 0 0 0 0 1 (5 served, 3.0 min inside requests)"
+    assert lines[0] == ("last 6 h wall min (of 360.0): serving 178.0 timeline 0.0 boot 1.0 settle 121.0 exit 0.5 "
+                        "idle 9.7 held 0.3 ram_refused 49.5 card_tests 0.0 down 0.0 other 0.0")
+    assert lines[1] == "last 6 h idle split min: unlabelled 9.7"
+    assert lines[2] == "last 6 h served per hour, oldest first: 4 0 0 0 0 1 (5 served, 3.0 min inside requests)"
+
+
+def test_idle_is_split_by_its_cause_and_gaps_count_as_down(tmp_path):
+    import dev_gpudstat
+    now = 50000.0
+    ev = [{"kind": "state", "state": s, "t0": now - t0, "t1": now - t1, "launch": 1} for s, t0, t1 in (
+        ("idle: queue empty", 3600, 3000), ("idle: timeline", 3000, 2400), ("idle: held group", 2400, 2340),
+        ("idle: deferred (build lacks their settings)", 2340, 2280), ("serving", 2280, 1200), ("idle", 600, 0))]
+    s = dev_gpudstat.six_hours(ev, {}, now, window_s=3600.0)
+    w = s["wall"]
+    assert w["idle"] == 1260 and w["timeline"] == 600 and w["held"] == 60 and w["down"] == 600, "1200-600 s: no state"
+    assert s["idle"] == {"queue empty": 600, "deferred (build lacks their settings)": 60, "unlabelled": 600}
+    assert dev_gpudstat.summarize(ev, {}, now)["wall"]["idle"] == 1920, "the 1 h view still counts every idle"
+    root = tmp_path / "serve"
+    train = worktree(tmp_path / "train")
+    facts = {}
+    assert dev_gpud.base_idle_cause(root, train, 0.0, facts) == "idle: queue empty"
+    r = submit(root, sets={"VICTORY_A": "1"})
+    p = root / "queue" / f"{r['id']}.json"
+    p.write_text(json.dumps({**json.loads(p.read_text()), "deferred": {"why": "x"}}))
+    assert dev_gpud.base_idle_cause(root, train, 0.0, facts) == "idle: deferred (build lacks their settings)"
+    assert dev_gpud.base_idle_cause(root, train, 0.0, {"tests_waiting": [1]}) == "idle: card tests waiting"
+    group = dev_gpud.Group(root, ("b", "s", ()), seconds=100.0)
+    assert dev_gpud.group_idle_cause(root, group, 50.0) == "idle: timeline"
+    assert dev_gpud.group_idle_cause(root, group, 120.0) == "idle: group done"
+    from test_dev_serve import server as serve_server
+    sv, _ = serve_server(tmp_path / "sv")
+    sv.idle_label = lambda el: "idle: queue empty"
+    sv.world_at = 1.0
+    sv.feed("", 40.0)
+    assert json.loads((tmp_path / "sv" / "serve" / "status.json").read_text())["state"] == "idle: queue empty"
 
 
 def test_grep_requests_differing_in_a_live_switch_share_one_launch_each_with_its_own_value(tmp_path, monkeypatch,
