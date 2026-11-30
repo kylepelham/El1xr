@@ -724,6 +724,82 @@ fn a_node_test_that_answers_no_hit_reads_nothing() {
     }
 }
 
+/// `VICTORY_SHADOW_RAYS_BLOCKED=1` in a shadow ray program, with every ray a miss: a box
+/// enters the stand-in triangle, a triangle is hit just short of the ray's end, other kinds are
+/// missed, nothing is read; on the card as on WARP.
+#[test]
+fn a_shadow_program_node_test_answers_as_occluding_geometry_on_the_card() {
+    use super::shadow_blocked::{OCCLUDER, OCCLUDER_AT, TEST_ACTIVE};
+    let built = |wide| {
+        super::lower::intersect::TEST_NO_HIT.set(true);
+        TEST_ACTIVE.set(true);
+        let built = build(wide, Descriptor::Table);
+        TEST_ACTIVE.set(false);
+        super::lower::intersect::TEST_NO_HIT.set(false);
+        built.expect("lowers as occluding geometry")
+    };
+    let want = |case: &Case| -> [u32; 4] {
+        let Some((_, kind, ray)) = case else {
+            return BEFORE;
+        };
+        match kind & 7 {
+            4 | 5 => [OCCLUDER, bvh::NONE, bvh::NONE, bvh::NONE],
+            0..=3 => {
+                let t = ray.extent * OCCLUDER_AT;
+                let t = if t < 1e38 { t } else { 1e38 };
+                [t, 1.0, 0.25, 0.25].map(f32::to_bits)
+            }
+            _ => bvh::MISS.map(f32::to_bits),
+        }
+    };
+    let (scene, batches) = scene();
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for wide in [true, false] {
+        let (shader, _) = built(wide);
+        assert!(!shader.root_srvs.contains(&super::SLOT_MEMORY));
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let Ok(host) = Host::new(warp) else {
+                eprintln!("no SM 6.6 {label} device; skipped");
+                continue;
+            };
+            let (root, pso) = host
+                .compute_pipeline(&shader)
+                .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
+            for batch in batches.iter().take(2) {
+                let data = buffer(&scene, batch, u64::from(NODES));
+                let out = host
+                    .dispatch(
+                        &root,
+                        &pso,
+                        &Dispatch {
+                            roots: vec![(0, Root::Constants(vec![0; 5]))],
+                            views: &[
+                                View::Buffer {
+                                    data: &data,
+                                    stride: Stride::Raw,
+                                },
+                                View::RawUav(4 * THREADS),
+                            ],
+                            samplers: &[],
+                            groups: [1, 1, 1],
+                        },
+                    )
+                    .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+                for t in 0..THREADS as usize {
+                    let case = batch.get(t).cloned().flatten();
+                    assert_eq!(
+                        &out[0][4 * t..4 * t + 4],
+                        want(&case),
+                        "{label}, wide {wide}, thread {t}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// `VICTORY_RT_HIT_ONLY`: a program the caller misses (`with_rays_missed`)
 /// answers no hit as with `VICTORY_BVH_NO_HIT`; the others walk.
 #[test]

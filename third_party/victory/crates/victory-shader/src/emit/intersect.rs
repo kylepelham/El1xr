@@ -269,11 +269,38 @@ impl<'a> Lower<'a> {
             // No structures: a box enters no child, anything else is
             // missed ([`no_hit`]). Nothing is read, and nothing asked of
             // the directory of title memory.
-            let _ = &ray;
             let (k4, k6) = (self.s.m.i32(4), self.s.m.i32(6));
             let pair = self.s.m.bin(c, Bin::And, pointer, k6);
             let is_box = self.s.m.cmp(c, pred::EQ, pair, k4);
             let none = self.s.m.i32(bvh::NONE);
+            if no_hit() && super::super::shadow_blocked::active() {
+                // `VICTORY_SHADOW_RAYS_BLOCKED=1`: a shadow ray program's rays are occluded, as
+                // the title's own structures would have them in shade. A box enters one child,
+                // a triangle that every triangle test hits just short of the ray's end;
+                // instances and procedural nodes are missed. Nothing is read.
+                use super::super::shadow_blocked::{OCCLUDER, OCCLUDER_AT};
+                let k7 = self.s.m.i32(7);
+                let kind = self.s.m.bin(c, Bin::And, pointer, k7);
+                let is_triangle = self.s.m.cmp(c, pred::IULT, kind, k4);
+                let at = self.s.m.f32(OCCLUDER_AT.to_bits());
+                let t = self.s.m.bin(c, Bin::Mul, ray.extent, at);
+                let far = self.s.m.f32(1e38f32.to_bits());
+                let near = self.s.m.cmp(c, pred::OLT, t, far);
+                let t = self.s.m.select(c, near, t, far);
+                let t = self.as_int(t);
+                let hit = [1.0f32, 0.25, 0.25].map(|f| self.s.m.i32(f.to_bits()));
+                let child = self.s.m.i32(OCCLUDER);
+                let boxes = [child, none, none, none];
+                let triangle = [t, hit[0], hit[1], hit[2]];
+                for k in 0..4 {
+                    let miss = self.s.m.i32(bvh::MISS[k].to_bits());
+                    let leaf = self.s.m.select(c, is_triangle, triangle[k], miss);
+                    let r = self.s.m.select(c, is_box, boxes[k], leaf);
+                    self.write(inst, Reg::V(dst + k as u8), r, guard);
+                }
+                return Ok(());
+            }
+            let _ = &ray;
             for (k, miss) in bvh::MISS.into_iter().enumerate() {
                 let miss = self.s.m.i32(miss.to_bits());
                 let r = self.s.m.select(c, is_box, none, miss);
