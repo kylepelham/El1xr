@@ -361,7 +361,7 @@ fn streamline_probe() {
     // SAFETY: plain D3D12/DXGI object creation and Streamline calls with live objects.
     unsafe {
         let mut device: Option<ID3D12Device> = None;
-        D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).unwrap();
+        crate::no_card::D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).unwrap();
         let device = device.unwrap();
         let queue: ID3D12CommandQueue = device
             .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
