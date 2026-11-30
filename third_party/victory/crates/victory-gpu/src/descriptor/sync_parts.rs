@@ -31,6 +31,22 @@ pub(super) fn since(part: usize, began: std::time::Instant) {
     PARTS[part].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
 }
 
+/// Per way a take was answered (`watch::take_path`: none, journal, published, guards,
+/// kernel): takes and nanoseconds; and bytes of heap taken.
+static PATHS: [[AtomicU64; 2]; 5] = [const { [const { AtomicU64::new(0) }; 2] }; 5];
+static TAKEN_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// A take of `bytes` of heap that began at `began`, answered the way the last `watch::writes`
+/// on this thread was.
+pub(super) fn took(began: std::time::Instant, bytes: usize) {
+    let path = crate::watch::take_path::take() as usize;
+    if let Some([n, ns]) = PATHS.get(path) {
+        n.fetch_add(1, Relaxed);
+        ns.fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+    }
+    TAKEN_BYTES.fetch_add(bytes as u64, Relaxed);
+}
+
 pub(super) fn pass() {
     PARTS[PASSES].fetch_add(1, Relaxed);
 }
@@ -42,6 +58,23 @@ pub(super) fn line(frames: f64) {
         return;
     }
     let ms = |i: usize| p[i] / 1e6;
+    let paths = PATHS.each_ref().map(|[n, ns]| (n.swap(0, Relaxed) as f64 / frames, ns.swap(0, Relaxed) as f64 / frames / 1e6));
+    let taken = TAKEN_BYTES.swap(0, Relaxed) as f64 / frames;
+    tracing::info!(
+        "heap-sync takes per frame by way answered: {:.1} MB of heap taken; kernel {:.1} takes {:.2} ms, guards {:.1} takes \
+         {:.2} ms, guards' published blocks {:.1} takes {:.2} ms, journal (asked ahead) {:.1} takes {:.2} ms, none {:.1} takes {:.2} ms",
+        taken / 1e6,
+        paths[4].0,
+        paths[4].1,
+        paths[3].0,
+        paths[3].1,
+        paths[2].0,
+        paths[2].1,
+        paths[1].0,
+        paths[1].1,
+        paths[0].0,
+        paths[0].1
+    );
     tracing::info!(
         "heap-sync pass parts per frame (VICTORY_HEAP_SYNC_4K={}): {:.1} passes; heap lock {:.2} ms, cap watch and \
          buffer refresh {:.2} ms, taking changed pages {:.2} ms, cap notes and buffer refresh {:.2} ms, \

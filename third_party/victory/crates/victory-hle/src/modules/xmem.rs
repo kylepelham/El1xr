@@ -182,6 +182,13 @@ pub extern "system" fn XMemVirtualAlloc(
     // without the 64 KiB page bits: not `placeholder` above, though the host
     // makes a placeholder of it all the same.)
     if !at.is_null() && constrained && kind & MEM_COMMIT == 0 && flags & ADDRESS_32BIT != 0 {
+        tracing::info!(
+            at = format_args!("{at:p}"),
+            mib = size >> 20,
+            kind = format_args!("{kind:#x}"),
+            flags = format_args!("{flags:#x}"),
+            "32-bit graphics reservation"
+        );
         LOW_RESERVATIONS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
