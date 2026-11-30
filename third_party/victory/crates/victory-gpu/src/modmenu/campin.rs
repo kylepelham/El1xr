@@ -388,7 +388,7 @@ pub fn take_line() -> Option<Result<String, String>> {
 
 /// The game-thread step. Nothing runs until the switch or a `cam=` step asks.
 pub fn tick(call: &mut Native) {
-    let raw = victory_core::settings::get(SWITCH).unwrap_or_default();
+    let raw = victory_core::settings::live_var("VICTORY_TRAINER_CAM_PIN").unwrap_or_default();
     let mut g = lock(&LIVE);
     if g.is_none() && raw.trim().is_empty() {
         return;
