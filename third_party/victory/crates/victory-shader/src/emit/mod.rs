@@ -214,6 +214,7 @@ pub use lower::mask_elsewhere::on as mask_elsewhere;
 pub use lower::halves::{HalfViewsOff, half_views_off};
 pub use lower::f16_round::on as f16_round_mode;
 pub use lower::fma16::on as f16_fma_once;
+pub use lower::interp16::on as interp_f16_opsel;
 pub use bitcode::opt::arms::on as select_arms;
 pub use div_zero::on as div_inf_zero;
 pub use denorm::mode as fp32_denorm;
@@ -2912,6 +2913,43 @@ mod barycentric_tests {
         ];
         let shader = pixel_of(&words, PERSP_CENTER, true, Vec::new(), Vec::new()).unwrap();
         validate(&shader);
+    }
+
+    /// `VICTORY_INTERP_F16_OPSEL=1`: `v_interp_p2_f16` with op_sel[3] (the high half), omod or
+    /// clamp translates differently from the low-half write it was, and validates; with none of
+    /// them, and with the switch off, the translation is the same as before.
+    #[test]
+    fn interp_f16_opsel_omod_and_clamp_change_the_translation() {
+        let [e0, e1] = exp_mrt0(4);
+        let program = |w0: u32, w1: u32| {
+            [
+                0xD742_0002,
+                0x0002_0000, // v_interp_p1ll_f16 v2, v0, attr0.x
+                w0,
+                w1, // v_interp_p2_f16 v3, v1, attr0.x, v2 (modifiers in w0/w1)
+                0x7E08_1703, // v_cvt_f32_f16 v4, v3
+                e0,
+                e1,
+                0xBF81_0000,
+            ]
+        };
+        let translate = |on: bool, w0: u32, w1: u32| {
+            super::lower::interp16::FORCED.set(Some(on));
+            let shader = pixel_of(&program(w0, w1), PERSP_CENTER, true, Vec::new(), Vec::new());
+            super::lower::interp16::FORCED.set(None);
+            let shader = shader.unwrap();
+            validate(&shader);
+            shader.dxil
+        };
+        let (w0, w1) = (0xD75A_0003, 0x040A_0200);
+        assert_eq!(translate(false, w0, w1), translate(true, w0, w1), "no modifier: as before");
+        let high = w0 | 1 << 14; // op_sel[3]
+        assert_eq!(translate(false, high, w1), translate(false, w0, w1), "off: op_sel ignored");
+        assert_ne!(translate(true, high, w1), translate(false, high, w1), "op_sel[3]: the high half");
+        let clamp = w0 | 1 << 15;
+        assert_ne!(translate(true, clamp, w1), translate(false, clamp, w1), "clamp");
+        let omod = w1 | 1 << 27; // omod 1: times 2
+        assert_ne!(translate(true, w0, omod), translate(false, w0, omod), "omod");
     }
 
     /// A level-of-detail query of a 2D array texture: the layer is no coordinate of the
