@@ -174,6 +174,7 @@ pub(crate) fn log(frames: f64) {
     crate::descriptor::host::queue_inbox::log(frames);
     crate::shadow::stream_copy::log(frames);
     crate::shadow::land_runs::log(frames);
+    crate::wc_floor::log(frames);
     crate::split_ccd::log();
     crate::host::batch_keep::log(frames);
     let [batches, textures, sum_us, wall_us] =
