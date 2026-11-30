@@ -681,25 +681,28 @@ fn translate(
     let stores = programs.is_empty() || programs.iter().any(stores);
     let memory_stores = programs.is_empty() || programs.iter().any(memory_stores);
     let raw_memory = programs.is_empty() || programs.iter().any(raw_memory);
-    let used = programs
-        .into_iter()
-        .find(|p| {
-            matches!(
-                p.stage,
-                HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs
-            )
-        })
-        .map(|p| p.used)
-        .unwrap_or_default();
+    let program = programs.into_iter().find(|p| {
+        matches!(
+            p.stage,
+            HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs
+        )
+    });
+    // (`VICTORY_TABLE_CBV_APART=1`) The translator reads no table's constant buffer apart in a
+    // spilled program.
+    let spilled = program.as_ref().is_some_and(victory_shader::spill::is_spilled);
+    let used = program.map(|p| p.used).unwrap_or_default();
     let by_address = crate::draw::table_plan::cbvs_by_address(&host.user_data);
-    let tables = crate::draw::TablePlan::new(
+    let apart = crate::draw::table_plan::cbvs_apart(&used, &host.root_indexed_views, &host.user_data, spilled);
+    let mut tables = crate::draw::TablePlan::new_with(
         &used,
         &host.root_indexed_views,
         &host.half_views,
         &by_address,
         &host.table_address_srvs,
         &host.table_address_places,
+        &apart,
     );
+    tables.cbvs = crate::draw::table_plan::cbvs_read_apart(&host.user_data);
     Ok(Translated {
         host,
         used,
@@ -1997,6 +2000,8 @@ static FUNCTIONS: Table<24> = {
 
 #[cfg(windows)]
 pub(crate) mod host;
+/// (cpuhot, #469) `VICTORY_TABLE_CBV_APART=1`: user data as root constant buffers when a root signature would not fit.
+pub(crate) mod fit_user_data;
 pub(crate) mod native_retry;
 #[cfg(windows)]
 pub(crate) mod pieces;

@@ -426,6 +426,7 @@ pub(super) const EXPERT: &[(&str, Apply)] = &[
     ("VICTORY_TABLED_REREAD", Apply::Live),
     ("VICTORY_TABLED_TEXTURES", Apply::Restart),
     ("VICTORY_TABLES_BY_CONTENT", Apply::Restart),
+    ("VICTORY_TABLE_CBV_APART", Apply::Retranslate),
     ("VICTORY_TABLE_DEFER", Apply::Restart),
     ("VICTORY_TEST_D3D12_DEBUG", Apply::Restart),
     ("VICTORY_TEST_HW", Apply::Restart),
