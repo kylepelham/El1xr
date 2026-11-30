@@ -63,6 +63,47 @@ impl State {
         ))
     }
 
+    /// Every table SRV and UAV the bound pipeline's pixel or compute stage reads or writes, as the
+    /// title's records show them: `t267:f10 2560x1440 m=0x..` (register, title format, size,
+    /// title address), `t267:-` for a record that is no view.
+    fn mirror_watch_views(&self, compute: bool) -> String {
+        use crate::descriptor::View;
+        use crate::resource::find_facts::{object_brief, words_brief};
+        use victory_shader::{ResourceType, RootType};
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            return String::new();
+        };
+        let roots = self.roots_ref(compute);
+        let mut out = Vec::new();
+        for stage in p.stages.iter().filter(|s| compute || s.shader.stage != "vertex") {
+            for u in stage.translated().used.iter().filter(|u| {
+                matches!(u.kind, ResourceType::Srv | ResourceType::Uav) && u.root == RootType::Table
+            }) {
+                let Some(&Root::Table(table)) = roots.get(usize::from(u.slot)) else {
+                    continue;
+                };
+                let kind = if u.kind == ResourceType::Uav { 'u' } else { 't' };
+                let handle = table + u64::from(u.table_offset_dwords) * 4;
+                let seen = match crate::descriptor::view(handle) {
+                    Some(View::Shader(r, _) | View::Unordered(r, _, _)) => object_brief(r as This)
+                        .map_or_else(
+                            || format!("r={r:#x}"),
+                            |(m, w, h, f, _)| format!("f{f} {w}x{h} m={m:#x}"),
+                        ),
+                    Some(View::Placed(_, res, view)) => {
+                        let (w, h, f, _) = words_brief(&res);
+                        let m = u64::from(view[10]) | u64::from(view[11]) << 32;
+                        format!("f{f} {w}x{h} m={m:#x} placed")
+                    }
+                    Some(_) => "other".to_owned(),
+                    None => "-".to_owned(),
+                };
+                out.push(format!("{kind}{}:{seen}", u.lower_bound));
+            }
+        }
+        out.join(",")
+    }
+
     /// (`VICTORY_MIRROR_FIX`) Whether the bound pipeline is a mirror pass whose descriptor
     /// tables are made afresh for each draw from the title's records.
     pub(super) fn mirror_fix_fresh(&self) -> bool {
@@ -78,10 +119,15 @@ impl State {
         };
         let why = crate::drop_why::why_now();
         crate::mirror_watch::note(crate::frame::current(), kind, ran, why, || {
-            if compute {
+            let bound = if compute {
                 Some(how.to_owned())
             } else {
                 self.mirror_watch_bound(how)
+            };
+            if crate::mirror_watch::views_logged(kind) {
+                bound.map(|b| format!("{b} views=[{}]", self.mirror_watch_views(compute)))
+            } else {
+                bound
             }
         });
     }

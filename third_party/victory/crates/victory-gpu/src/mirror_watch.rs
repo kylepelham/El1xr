@@ -46,6 +46,12 @@ pub(crate) fn fresh_tables(kind: &str) -> bool {
     matches!(kind, "reproject" | "resolve")
 }
 
+/// The passes whose frame-line entry names every table view they read or write (the passes
+/// between the mirror G-buffer and the picture; the mirrored scene's draws read materials).
+pub(crate) fn views_logged(kind: &str) -> bool {
+    matches!(kind, "reproject" | "resolve" | "taa" | "volumetric" | "other")
+}
+
 /// Frame lines of a run at most.
 pub(crate) const MOST_LINES: u32 = 3000;
 /// Bindings besides the first a frame line names per pass.
@@ -253,6 +259,7 @@ mod tests {
         assert_eq!(pick([None, None]), None);
         assert!(fresh_tables("reproject") && fresh_tables("resolve"));
         assert!(!fresh_tables("reflect") && !fresh_tables("mark") && !fresh_tables("other"));
+        assert!(views_logged("reproject") && views_logged("taa") && !views_logged("reflect"));
     }
 
     #[test]
