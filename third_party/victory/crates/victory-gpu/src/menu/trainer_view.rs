@@ -240,6 +240,36 @@ pub const COPY: &[(&str, &str, &str)] = &[
         "Whether teleport is set up. Find teleport on Set up does it.",
     ),
     (
+        "MOD_TP_JUMP",
+        "Last jump",
+        "What the last map marker, place, spot or vehicle jump did.",
+    ),
+    (
+        "MOD_TP_WAYPOINT",
+        "To map marker",
+        "Takes you to the marker you set on the map, on the ground.",
+    ),
+    (
+        "MOD_TP_PLACE",
+        "Place",
+        "The place Go to place takes you to.",
+    ),
+    (
+        "MOD_TP_PLACE_GO",
+        "Go to place",
+        "Takes you to the place picked above.",
+    ),
+    (
+        "MOD_TP_VEHICLE",
+        "Into last vehicle",
+        "Puts you in the last vehicle you used, or beside it.",
+    ),
+    (
+        "MOD_TP_MARKER",
+        "Set map marker",
+        "Puts the map marker at the x,y,z written here.",
+    ),
+    (
         "MOD_TP_TO",
         "Teleport to",
         "Moves the player to the x,y,z written here.",
@@ -272,17 +302,17 @@ pub const COPY: &[(&str, &str, &str)] = &[
     (
         "MOD_TP_SAVE_1",
         "Save spot 1",
-        "Remembers where you stand as spot 1 until the game closes.",
+        "Remembers where you stand as spot 1.",
     ),
     (
         "MOD_TP_SAVE_2",
         "Save spot 2",
-        "Remembers where you stand as spot 2 until the game closes.",
+        "Remembers where you stand as spot 2.",
     ),
     (
         "MOD_TP_SAVE_3",
         "Save spot 3",
-        "Remembers where you stand as spot 3 until the game closes.",
+        "Remembers where you stand as spot 3.",
     ),
     (
         "MOD_TP_GOTO_1",
