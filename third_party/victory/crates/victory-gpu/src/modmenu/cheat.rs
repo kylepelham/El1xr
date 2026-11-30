@@ -494,8 +494,14 @@ pub fn extra(v: &str) {
     }
     lock(&STATE).result = None;
     let raw = v.trim();
-    if raw.len() > 6 && raw[..6].eq_ignore_ascii_case("equip ") {
+    if raw
+        .get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case("equip "))
+    {
         super::survey::word(&format!("equip {}", &raw[6..]));
+        return;
+    }
+    if super::actions::word(&t, raw) {
         return;
     }
     match t.as_str() {
@@ -513,6 +519,12 @@ pub fn extra(v: &str) {
 pub const EXTRAS: &[&str] = &[
     "survey weapons",
     "survey vehicles",
+    "inventory",
+    "drop",
+    "engine on",
+    "engine off",
+    "replace spawn on",
+    "replace spawn off",
     "armour",
     "invisible on",
     "invisible off",
@@ -968,7 +980,10 @@ pub fn tick() {
                 since,
             } if since.elapsed() >= LOAD_TIME => {
                 let at = (base + LAST_SPAWNED) as *mut u32;
-                at.write(at.read() | NO_HANDLE);
+                // Kept, the last handle makes the cheat spawn remove that vehicle first.
+                if !super::actions::replace_spawn() {
+                    at.write(at.read() | NO_HANDLE);
+                }
                 let r = call(base + SPAWN_VEHICLE, &[key]);
                 log.push(format!(
                     "vehicle {label} ({key:#018x}): spawn {:?}",

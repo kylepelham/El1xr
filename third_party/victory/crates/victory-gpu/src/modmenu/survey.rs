@@ -238,7 +238,7 @@ fn cache(file: &str, text: &str) -> String {
     )
 }
 
-fn in_hand(call: &mut Native, p: [u64; 2]) -> Option<u32> {
+pub fn in_hand(call: &mut Native, p: [u64; 2]) -> Option<u32> {
     let mut out = [0u32; 4];
     call(
         GET_CURRENT_PED_WEAPON,
@@ -248,7 +248,21 @@ fn in_hand(call: &mut Native, p: [u64; 2]) -> Option<u32> {
     Some(unsafe { std::ptr::read_volatile(out.as_ptr()) })
 }
 
-fn hash_of(v: &str) -> u32 {
+/// A weapon by name, `0xhash`, or `?PART`: the first surveyed weapon not carried whose name
+/// holds PART (any case), else the first that does.
+pub fn resolve(list: &[Weapon], v: &str) -> u32 {
+    if let Some(part) = v.strip_prefix('?') {
+        let part = part.to_ascii_uppercase();
+        let hit = |w: &&Weapon| w.name.to_ascii_uppercase().contains(&part);
+        if let Some(w) = list
+            .iter()
+            .filter(hit)
+            .find(|w| !w.carried)
+            .or_else(|| list.iter().find(hit))
+        {
+            return w.hash;
+        }
+    }
     v.strip_prefix("0x")
         .and_then(|h| u32::from_str_radix(h, 16).ok())
         .unwrap_or_else(|| joaat(v))
@@ -392,7 +406,19 @@ pub fn tick(call: &mut Native) {
             }
         }
         Job::Equip(n) => {
-            let h = hash_of(&n);
+            // `?PART`: the first surveyed weapon matching PART that the player carries now.
+            let carried_now = n.strip_prefix('?').and_then(|part| {
+                let part = part.to_ascii_uppercase();
+                s.weapons
+                    .iter()
+                    .filter(|w| w.name.to_ascii_uppercase().contains(&part))
+                    .find(|w| {
+                        call(HAS_PED_GOT_WEAPON, &[p[0], p[1], u64::from(w.hash), 0, 0])
+                            .is_some_and(|r| r[0] & 0xff != 0)
+                    })
+                    .map(|w| w.hash)
+            });
+            let h = carried_now.unwrap_or_else(|| resolve(&s.weapons, &n));
             let valid = call(IS_WEAPON_VALID, &[u64::from(h)]).is_some_and(|r| r[0] & 0xff != 0);
             let had = call(HAS_PED_GOT_WEAPON, &[p[0], p[1], u64::from(h), 0, 0])
                 .is_some_and(|r| r[0] & 0xff != 0);
@@ -459,8 +485,25 @@ mod tests {
     fn words_start_jobs_and_others_are_left_alone() {
         assert!(!word("repair"));
         assert!(!word("fast run on"));
-        assert_eq!(hash_of("0x12345678"), 0x1234_5678);
-        assert_eq!(hash_of("weapon_unarmed"), joaat("WEAPON_UNARMED"));
+        assert_eq!(resolve(&[], "0x12345678"), 0x1234_5678);
+        let list = [
+            Weapon {
+                hash: 1,
+                name: "WEAPON_PISTOL_A".into(),
+                group: 0,
+                carried: true,
+            },
+            Weapon {
+                hash: 2,
+                name: "WEAPON_PISTOL_B".into(),
+                group: 0,
+                carried: false,
+            },
+        ];
+        assert_eq!(resolve(&list, "?pistol"), 2);
+        assert_eq!(resolve(&list, "?pistol_a"), 1);
+        assert_eq!(resolve(&list, "?nothing"), joaat("?nothing"));
+        assert_eq!(resolve(&[], "weapon_unarmed"), joaat("WEAPON_UNARMED"));
         assert_eq!(class_name(7), "Super");
         assert_eq!(class_name(40), "Class 40");
     }
