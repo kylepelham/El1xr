@@ -187,6 +187,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_HITCH_REMAP", "Ends each hitch line with that frame's memory remap call split."),
     ("VICTORY_HOLD_DARK_FRAME", "A frame drawn black under subtitles shows the last good frame once."),
     ("VICTORY_HOST_ALONE", "Host steps that need no texture check stop waiting for pending ones."),
+    ("VICTORY_HOST_READ_COUNT", "Logs how much heap-picked shader data sits in PC memory, not on the card."),
     ("VICTORY_HOST_SIDE_FAST", "Texture reads come from a per-thread cache, not the texture's lock."),
     ("VICTORY_HUD_LAYOUT_4K", "Below 4K output, the HUD, menus and maps are scaled down to fit, as at 4K."),
     ("VICTORY_IDLE_EVICT_MB", "Idle texture eviction acts only under this much free commit, in MB."),

@@ -3315,9 +3315,13 @@ impl State {
             let whole = whole.get_or_insert_with(Default::default);
             // Per host copy, the span its picked views cover (visited in place,
             // without allocating a Vec or cloning Arc<Shadow> per copy).
+            let count_reads = crate::host_reads::on();
             ranges.for_each_span(|shadow, from, to| {
                 copies += 1;
                 bytes += to - from;
+                if count_reads {
+                    crate::host_reads::note(shadow.window(), shadow.on_card(), to - from);
+                }
                 if shadow.unwatched() {
                     // By the copy's number: a copy made where one let go was
                     // (`shadow::let_go_idle`) has never been refreshed.
@@ -3333,6 +3337,9 @@ impl State {
             });
         }
         drop(kept);
+        if crate::host_reads::on() {
+            crate::host_reads::pass_done();
+        }
         times.spans = spanning.elapsed().as_micros() as u64;
         crate::heap_pass_split::line(slots.len(), all, net, threads, counts, copies, times);
         let textures_began = std::time::Instant::now();

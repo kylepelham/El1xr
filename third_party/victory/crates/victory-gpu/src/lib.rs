@@ -40,6 +40,7 @@ mod vram_cap;
 mod wait_mask;
 #[cfg(windows)]
 mod heap_pass_cap;
+mod host_reads;
 #[cfg(windows)]
 mod targets_settle;
 #[cfg(windows)]
