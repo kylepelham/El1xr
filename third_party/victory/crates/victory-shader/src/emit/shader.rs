@@ -359,6 +359,25 @@ thread_local! {
     pub(crate) static CONSTANTS_RAW_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone: [`constants_wide`].
+    pub(crate) static CONSTANTS_WIDE_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_CONST_WIDE_LOADS=1` (off by default): with [`constants_raw`], a scalar load of
+/// several dwords from a constant buffer read as raw bytes is one raw load of up to four
+/// dwords per four, not one load per dword (Gather_Classified_11 had 613 one-dword loads,
+/// each with its own bounds check on the host). Same dwords; part of the translation.
+pub fn constants_wide() -> bool {
+    #[cfg(test)]
+    if let Some(on) = CONSTANTS_WIDE_HERE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_CONST_WIDE_LOADS").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// Renderer port 5 (`VICTORY_PORT_CBV=1`; off by default): constant buffers are read as raw
 /// bytes, a table's directly through its descriptor slot, a root one as a root SRV,
 /// so the host can give the card the title's bytes where they are (16-byte aligned, which a

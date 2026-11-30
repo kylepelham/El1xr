@@ -295,13 +295,18 @@ impl<'a> Lower<'a> {
     }
 
     /// `count` dwords from raw buffer `h` starting at byte address `addr`.
+    /// `VICTORY_CONST_WIDE_LOADS=1` ([`super::super::shader::constants_wide`]): up to four
+    /// dwords per load, one bounds-checked load where there were four.
     pub(super) fn raw_dwords(&mut self, h: V, addr: V, count: u32) -> Vec<V> {
         let c = self.cur;
+        let width = if super::super::shader::constants_wide() { 4 } else { 1 };
         let mut out = Vec::with_capacity(count as usize);
-        for k in 0..count {
+        let mut k = 0;
+        while k < count {
+            let n = width.min(count - k);
             let off = self.s.m.i32(4 * k);
             let a = self.s.m.bin(c, Bin::Add, addr, off);
-            let mask = self.s.m.i8(1);
+            let mask = self.s.m.i8((1u8 << n) - 1);
             let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
             let r = self.s.op(
                 c,
@@ -311,9 +316,12 @@ impl<'a> Lower<'a> {
                 139,
                 &[h, a, u, mask, al],
             );
-            let x = self.s.m.extract(c, r, 0);
-            let x = self.as_int(x);
-            out.push(x);
+            for j in 0..n {
+                let x = self.s.m.extract(c, r, j);
+                let x = self.as_int(x);
+                out.push(x);
+            }
+            k += n;
         }
         out
     }
@@ -362,6 +370,24 @@ impl<'a> Lower<'a> {
     }
 }
 
+/// `VICTORY_LEGACY_MUL_MIN=1` (off by default): [`Lower::legacy_mul`] tests both factors for
+/// zero with one `min(|a|, |b|) < 2^-126` instead of two exponent masks and an or. Same
+/// results (NaN, infinity, subnormal and signed zero cases included); part of the translation.
+pub(super) fn legacy_mul_min() -> bool {
+    #[cfg(test)]
+    if let Some(on) = LEGACY_MUL_MIN_HERE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_LEGACY_MUL_MIN").is_ok_and(|v| v.trim() == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone: [`legacy_mul_min`].
+    pub(crate) static LEGACY_MUL_MIN_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 impl<'a> Lower<'a> {
     /// `0 × anything = 0`, as in D3D9. As on RDNA2, a denormal operand counts
     /// as zero, so the test is on the exponent bits rather than a float
@@ -376,6 +402,17 @@ impl<'a> Lower<'a> {
         let m = self.s.m.bin(c, Bin::Mul, a, b);
         if a == b {
             return m;
+        }
+        if legacy_mul_min() {
+            // min(|a|, |b|) below the smallest normal: a factor is zero or subnormal. D3D's
+            // min gives the other operand for one NaN, so NaN times 0 still tests zero; two
+            // NaNs compare unordered and keep the product.
+            let (fa, fb) = (self.unary(6, a), self.unary(6, b));
+            let least = self.binary(36, fa, fb);
+            let normal = self.s.m.f32(0x0080_0000);
+            let z = self.s.m.cmp(c, pred::OLT, least, normal);
+            let zero = self.s.m.f32(0);
+            return self.s.m.select(c, z, zero, m);
         }
         let exp = self.s.m.i32(0x7F80_0000);
         let izero = self.s.m.i32(0);
