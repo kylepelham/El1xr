@@ -86,6 +86,7 @@
 mod bitcode;
 mod container;
 mod denorm;
+mod key_normal;
 pub mod glass_record;
 pub(crate) mod glass_splice;
 pub(crate) mod shadow_splice;
@@ -340,14 +341,11 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.extend_from_slice(env!("VICTORY_SHADER_SOURCE_HASH").as_bytes());
     out.push(u8::from(cfg!(feature = "diagnostics")));
     out.push(u8::from(cfg!(debug_assertions)));
-    for name in env!("VICTORY_SHADER_SWITCHES").split(',').filter(|n| !n.is_empty()) {
-        out.extend_from_slice(name.as_bytes());
-        out.push(b'=');
-        if let Some(value) = std::env::var_os(name).filter(|v| !zero_is_unset(name, v)) {
-            out.extend_from_slice(value.as_encoded_bytes());
-        }
-        out.push(0);
-    }
+    key_normal::switches(
+        &mut out,
+        |name| std::env::var_os(name).filter(|v| !zero_is_unset(name, v)),
+        key_normal::on(),
+    );
     out.extend_from_slice(&lower::host_max_wave().to_le_bytes());
     out.extend_from_slice(&shader::view_heap_limit().to_le_bytes());
     // (heapcap) only when set: translations made without it keep their key
