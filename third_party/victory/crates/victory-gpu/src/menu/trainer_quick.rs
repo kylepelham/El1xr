@@ -199,6 +199,33 @@ fn no_direct(model: &dyn MenuModel) -> bool {
     !ready(model, "MOD_DIRECT_GOD")
 }
 
+/// The picked loadout by word, as the row shows it.
+fn weapon_value(model: &dyn MenuModel) -> String {
+    let w = model.get("MOD_DIRECT_WEAPON").unwrap_or_default();
+    let mut c = w.chars();
+    c.next().map_or(w.clone(), |f| f.to_uppercase().chain(c).collect())
+}
+
+/// The next loadout word, no wrap.
+fn weapon_next(model: &dyn MenuModel, dir: i32) -> Option<(String, String)> {
+    let all: Vec<&str> = crate::modmenu::direct::weapon_words().collect();
+    let now = model.get("MOD_DIRECT_WEAPON").unwrap_or_default();
+    let at = all.iter().position(|w| *w == now).unwrap_or(0) as i32;
+    let next = all.get(usize::try_from(at + dir).ok()?)?;
+    Some((next.to_string(), format!("Weapon: {next}")))
+}
+
+/// The picked ped, `Default` before one is picked (Spawn ped's default model).
+fn ped_value(model: &dyn MenuModel) -> String {
+    let raw = model.get("MOD_PED_MODEL").unwrap_or_default();
+    let plain = super::trainer_view::plain_value("MOD_PED_MODEL", &raw);
+    if plain.contains("press to pick") || plain.contains("Reading") {
+        "Default".into()
+    } else {
+        plain
+    }
+}
+
 fn direct_wanted(model: &dyn MenuModel) -> String {
     int_of(model, "MOD_DIRECT_WANTED").unwrap_or(0).clamp(0, 5).to_string()
 }
@@ -328,6 +355,58 @@ pub const ENTRIES: &[Entry] = &[
         )
     },
     Entry {
+        help: Some("Left and right pick the weapon; Give weapon below gives it."),
+        ..entry(
+            PLAYER,
+            "Weapon",
+            weapon_value,
+            Do::Step {
+                set: "MOD_DIRECT_WEAPON",
+                next: weapon_next,
+            },
+            &["MOD_DIRECT_WEAPON"],
+        )
+    },
+    entry(
+        PLAYER,
+        "Give weapon",
+        weapon_value,
+        Do::Press {
+            set: "MOD_DIRECT_GIVE",
+            value: "give",
+            toast: "Weapon given",
+        },
+        &["MOD_DIRECT_GIVE"],
+    ),
+    entry(
+        PLAYER,
+        "Refill ammo",
+        none,
+        Do::Press {
+            set: "MOD_DIRECT_AMMO",
+            value: "refill",
+            toast: "Ammo refilled",
+        },
+        &["MOD_DIRECT_AMMO"],
+    ),
+    Entry {
+        help: Some("Your weapons never run out or reload while this is on."),
+        ..entry(
+            PLAYER,
+            "Infinite ammo",
+            |m| on_off(m, "MOD_DIRECT_INFINITE"),
+            Do::Toggle("MOD_DIRECT_INFINITE"),
+            &["MOD_DIRECT_INFINITE"],
+        )
+    },
+    entry(
+        PLAYER,
+        "Fast run",
+        |m| on_off(m, "MOD_DIRECT_FAST"),
+        Do::Toggle("MOD_DIRECT_FAST"),
+        &["MOD_DIRECT_FAST"],
+    ),
+    Entry {
         help: Some("Keeps you from being hurt."),
         when: Some(no_direct),
         ..entry(
@@ -403,6 +482,7 @@ pub const ENTRIES: &[Entry] = &[
     },
     Entry {
         setup: Some("Needs Find weapon (Advanced)"),
+        when: Some(no_direct),
         ..entry(
             PLAYER,
             "Give all weapons",
@@ -445,6 +525,30 @@ pub const ENTRIES: &[Entry] = &[
         },
         &["MOD_WEATHER"],
     ),
+    entry(
+        WORLD,
+        "Next weather",
+        none,
+        Do::Press {
+            set: "MOD_DIRECT_WEATHER",
+            value: "next",
+            toast: "Weather changing",
+        },
+        &["MOD_DIRECT_WEATHER"],
+    ),
+    Entry {
+        help: Some("Left and right pick who Spawn ped puts next to you."),
+        ..entry(
+            WORLD,
+            "Ped",
+            ped_value,
+            Do::Step {
+                set: "MOD_PED_MODEL",
+                next: vehicle_next,
+            },
+            &["MOD_PED_SPAWN"],
+        )
+    },
     Entry {
         help: Some("Puts a person a few metres from you."),
         setup: Some("Needs Find ped (Advanced)"),
@@ -460,8 +564,6 @@ pub const ENTRIES: &[Entry] = &[
             &["MOD_PED_SPAWN"],
         )
     },
-    entry(TELEPORT, "Position", position_value, Do::Show, &[]),
-    entry(TELEPORT, "Last jump", last_jump, Do::Show, &["MOD_TP_JUMP"]),
     Entry {
         help: Some("Set a marker on the map first; you land on the ground there."),
         ..entry(
@@ -596,6 +698,8 @@ pub const ENTRIES: &[Entry] = &[
         },
         &["MOD_VEHICLE_SPAWN"],
     ),
+    entry(TELEPORT, "Position", position_value, Do::Show, &[]),
+    entry(TELEPORT, "Last jump", last_jump, Do::Show, &["MOD_TP_JUMP"]),
     Entry {
         help: Some("Puts the vehicle a few metres in front of you."),
         setup: Some("Needs Find vehicle (Advanced)"),
@@ -624,6 +728,20 @@ pub const ENTRIES: &[Entry] = &[
                 toast: "In the vehicle",
             },
             &["MOD_VEHICLE_SPAWN", "@seat"],
+        )
+    },
+    Entry {
+        help: Some("Fixes the vehicle you are in, else the last one spawned."),
+        ..entry(
+            VEHICLES,
+            "Repair vehicle",
+            none,
+            Do::Press {
+                set: "MOD_DIRECT_REPAIR",
+                value: "repair",
+                toast: "Vehicle repaired",
+            },
+            &["MOD_DIRECT_REPAIR"],
         )
     },
     Entry {
@@ -1000,7 +1118,7 @@ pub(crate) mod tests {
                 let tp: Vec<&str> = rows(&m, TELEPORT).iter().map(|e| e.label).collect();
                 assert_eq!(
                     tp,
-                    ["Position", "Save spot 1", "Save spot 2", "Save spot 3"]
+                    ["Save spot 1", "Save spot 2", "Save spot 3", "Position"]
                 );
             }
         }
@@ -1025,15 +1143,21 @@ pub(crate) mod tests {
             .map(|l| (l.label, l.value))
             .collect();
         assert_eq!(
-            tp[..6],
+            tp[..4],
             [
-                ("Position".into(), "-2350.7, -5527.5, 7.0".into()),
-                ("Last jump".into(), "At Diner".into()),
                 ("To map marker".into(), String::new()),
                 ("Place".into(), "House".into()),
                 ("Go to place".into(), "House".into()),
                 ("Into last vehicle".into(), String::new()),
             ]
+        );
+        assert_eq!(
+            tp[tp.len() - 2..],
+            [
+                ("Position".into(), "-2350.7, -5527.5, 7.0".into()),
+                ("Last jump".into(), "At Diner".into()),
+            ],
+            "the readouts last"
         );
         for e in rows(&m, TELEPORT) {
             let l = line(&m, e);
@@ -1067,6 +1191,11 @@ pub(crate) mod tests {
             ("MOD_DIRECT_HEAL", "refill"),
             ("MOD_DIRECT_WANTED", "0"),
             ("MOD_DIRECT_NEVER", "off"),
+            ("MOD_DIRECT_WEAPON", "pistol"),
+            ("MOD_DIRECT_GIVE", "give"),
+            ("MOD_DIRECT_AMMO", "refill"),
+            ("MOD_DIRECT_INFINITE", "off"),
+            ("MOD_DIRECT_FAST", "not found: VICTORY_TRAINER_EXTRAS is off"),
         ] {
             m.values.insert(k, v.to_string());
         }
@@ -1074,7 +1203,19 @@ pub(crate) mod tests {
             .into_iter()
             .map(|l| l.label)
             .collect();
-        for l in ["God mode", "Refill health", "Wanted level", "Clear wanted level", "Never wanted"] {
+        assert!(!labels.contains(&"Fast run".to_string()), "extras off: hidden");
+        assert!(!labels.contains(&"Give all weapons".to_string()), "the finder row hides");
+        for l in [
+            "God mode",
+            "Refill health",
+            "Wanted level",
+            "Clear wanted level",
+            "Never wanted",
+            "Weapon",
+            "Give weapon",
+            "Refill ammo",
+            "Infinite ammo",
+        ] {
             assert_eq!(labels.iter().filter(|x| *x == l).count(), 1, "{l} once in {labels:?}");
         }
         let god = rows(&m, PLAYER).into_iter().find(|e| e.label == "God mode").unwrap();
@@ -1084,6 +1225,14 @@ pub(crate) mod tests {
         let wanted = rows(&m, PLAYER).into_iter().find(|e| e.label == "Wanted level").unwrap();
         assert_eq!(run(&mut m, wanted, 1, false).as_deref(), Some("Wanted level 1"));
         assert_eq!(m.sets.last().unwrap(), &("MOD_DIRECT_WANTED".into(), "1".into()));
+        let weapon = rows(&m, PLAYER).into_iter().find(|e| e.label == "Weapon").unwrap();
+        assert_eq!(line(&m, weapon).value, "Pistol");
+        assert_eq!(run(&mut m, weapon, 1, false).as_deref(), Some("Weapon: revolver"));
+        assert_eq!(m.sets.last().unwrap(), &("MOD_DIRECT_WEAPON".into(), "revolver".into()));
+        assert_eq!(run(&mut m, weapon, -1, false), None, "no wrap before the first");
+        let give = rows(&m, PLAYER).into_iter().find(|e| e.label == "Give weapon").unwrap();
+        assert_eq!(run(&mut m, give, 1, true).as_deref(), Some("Weapon given"));
+        assert_eq!(m.sets.last().unwrap(), &("MOD_DIRECT_GIVE".into(), "give".into()));
         m.values.insert("MOD_DIRECT_GOD", "not found: VICTORY_TRAINER_DIRECT is off".into());
         let god = rows(&m, PLAYER).into_iter().find(|e| e.label == "God mode").unwrap();
         assert_eq!(god.needs, ["MOD_HEALTH_REFILL"], "the finder row is back");
@@ -1175,7 +1324,7 @@ pub(crate) mod tests {
             labels(&m).contains(&"Go to spot 1".to_string())
                 && !labels(&m).contains(&"Go to spot 2".to_string())
         );
-        assert_eq!(menu.selected, 1, "Position is not selectable");
+        assert_eq!(menu.selected, 0, "the actions come first; Position is last");
         act(&mut menu, &mut m, Action::Down);
         act(&mut menu, &mut m, Action::Activate);
         assert_eq!(menu.status.as_deref(), Some("Spot 2 saved"));

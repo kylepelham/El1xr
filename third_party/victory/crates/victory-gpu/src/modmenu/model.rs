@@ -482,6 +482,104 @@ pub const OPTIONS: &[Opt] = &[
     },
     Opt {
         info: info(
+            "MOD_DIRECT_WEAPON",
+            "Player",
+            "Weapon, direct (unverified)",
+            "The weapon Give weapon gives: a mission loadout by word, or all.",
+            Kind::Text,
+        ),
+        effect: Effect::Own {
+            get: direct::weapon_get,
+            set: direct::weapon_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_DIRECT_GIVE",
+            "Player",
+            "Give weapon, direct (unverified)",
+            "Gives the weapon picked in Weapon, with ammo (no Find step).",
+            Kind::Choice(&["give"]),
+        ),
+        effect: Effect::Own {
+            get: direct::give_get,
+            set: direct::give_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_DIRECT_AMMO",
+            "Player",
+            "Refill ammo, direct (unverified)",
+            "Fills the ammo of the weapon in hand.",
+            Kind::Choice(&["refill"]),
+        ),
+        effect: Effect::Own {
+            get: direct::ammo_get,
+            set: direct::ammo_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_DIRECT_INFINITE",
+            "Player",
+            "Infinite ammo, direct (unverified)",
+            "Every weapon keeps its ammo and needs no reload while on.",
+            Kind::Choice(&["on", "off"]),
+        ),
+        effect: Effect::Own {
+            get: direct::infinite_get,
+            set: direct::infinite_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_DIRECT_FAST",
+            "Player",
+            "Fast run, direct (unverified)",
+            "The player runs faster while on (needs VICTORY_TRAINER_EXTRAS).",
+            Kind::Choice(&["on", "off"]),
+        ),
+        effect: Effect::Own {
+            get: direct::fast_get,
+            set: direct::fast_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_DIRECT_REPAIR",
+            "Player",
+            "Repair vehicle, direct (unverified)",
+            "Fixes the vehicle in use, else the last spawned (needs VICTORY_TRAINER_EXTRAS).",
+            Kind::Choice(&["repair"]),
+        ),
+        effect: Effect::Own {
+            get: direct::repair_get,
+            set: direct::repair_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_DIRECT_WEATHER",
+            "World",
+            "Next weather, direct (unverified)",
+            "The game's own next-weather cheat (needs VICTORY_TRAINER_EXTRAS).",
+            Kind::Choice(&["next"]),
+        ),
+        effect: Effect::Own {
+            get: direct::weather_get,
+            set: direct::weather_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
             "MOD_HEALTH_REFILL",
             "Player",
             "Refill health (unverified)",
@@ -1603,7 +1701,7 @@ mod tests {
             "no ped, no read"
         );
         assert!(
-            working_status().starts_with("7 of 62 confirmed"),
+            working_status().starts_with("7 of 69 confirmed"),
             "{}",
             working_status()
         );
