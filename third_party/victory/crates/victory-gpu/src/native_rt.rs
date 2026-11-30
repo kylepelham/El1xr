@@ -1031,11 +1031,11 @@ fn summary() {
         return;
     }
     *last = Some(now);
-    let kept = STORE
+    let (kept, held) = STORE
         .lock()
         .ok()
-        .and_then(|s| s.as_ref().map(|s| s.by_title.len()))
-        .unwrap_or(0);
+        .and_then(|s| s.as_ref().map(|s| (s.by_title.len(), s.held.counts())))
+        .unwrap_or_default();
     tracing::info!(
         bottom = BUILT_BOTTOM.swap(0, Ordering::Relaxed),
         top = BUILT_TOP.swap(0, Ordering::Relaxed),
@@ -1057,6 +1057,10 @@ fn summary() {
         safe_flags_cleared = SAFE_FLAGS.swap(0, Ordering::Relaxed),
         structures_kept = kept,
         mb_live = BYTES.load(Ordering::Relaxed) >> 20,
+        held_buffers = held.0,
+        mb_held = held.1 >> 20,
+        scratch_arenas = held.2,
+        mb_scratch = held.3 >> 20,
         "native bvh: host structures built in the last 5 s"
     );
 }
