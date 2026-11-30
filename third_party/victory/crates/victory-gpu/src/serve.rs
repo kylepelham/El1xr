@@ -13,6 +13,10 @@
 //! - `snap`: one picture at the next present, into the timed snaps' folder ([`crate::snap::request`];
 //!   needs `VICTORY_SNAP_EVERY_S`).
 //! - `mark <text>`: only the log line, for `dev.py` to cut a measured window at.
+//! - `pad <script>`: (gpudflip #503, `VICTORY_SERVE_PAD=1`, live; refused while off) the pad script
+//!   (`VICTORY_PAD_SCRIPT` syntax) starts again now with these spans, their times counted from
+//!   when the input thread takes it in ([`take_pad`]); an empty script stops it. Lets `dev.py`
+//!   run requests with pad timelines one after another in one launch.
 //! - `exit`: the title ends cleanly, as a trainer script's `exit` step does.
 //!
 //! Each command is logged as `serve: request <id> <command> ok|failed (<why>)`, then
@@ -32,7 +36,24 @@ enum Command {
     Script(String),
     Snap,
     Mark(String),
+    Pad(String),
     Exit,
+}
+
+/// A `pad` command's script waiting for the input thread (victory-hle `pad_script`).
+static PAD: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// The script of the last `pad` command not taken yet, if any.
+pub fn take_pad() -> Option<String> {
+    PAD.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+}
+
+fn pad_on() -> bool {
+    static ON: victory_core::settings::Live =
+        victory_core::settings::Live::flag("VICTORY_SERVE_PAD");
+    ON.get_bool()
 }
 
 fn command(line: &str) -> Result<Command, String> {
@@ -50,8 +71,11 @@ fn command(line: &str) -> Result<Command, String> {
         }
         "snap" if rest.is_empty() => Ok(Command::Snap),
         "mark" => Ok(Command::Mark(rest.to_string())),
+        "pad" => Ok(Command::Pad(rest.to_string())),
         "exit" if rest.is_empty() => Ok(Command::Exit),
-        _ => Err(format!("{line:?} is not set, script, snap, mark or exit")),
+        _ => Err(format!(
+            "{line:?} is not set, script, snap, mark, pad or exit"
+        )),
     }
 }
 
@@ -68,6 +92,14 @@ fn run_one(c: &Command) -> Result<String, String> {
         }
         Command::Snap => crate::snap::request().map(|()| "at the next present".into()),
         Command::Mark(_) => Ok(String::new()),
+        Command::Pad(text) => {
+            if !pad_on() {
+                return Err("VICTORY_SERVE_PAD is off".into());
+            }
+            *PAD.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(text.clone());
+            Ok("pad script starts again at the next input poll".into())
+        }
         Command::Exit => {
             crate::modmenu::script::request_exit();
             Ok("ending the title".into())
@@ -182,6 +214,17 @@ mod tests {
     fn commands_parse_and_wrong_ones_are_refused() {
         assert_eq!(command("snap"), Ok(Command::Snap));
         assert_eq!(command("exit"), Ok(Command::Exit));
+        assert_eq!(
+            command("pad A@1+2;LY=-1@0+1"),
+            Ok(Command::Pad("A@1+2;LY=-1@0+1".into()))
+        );
+        assert_eq!(command("pad"), Ok(Command::Pad(String::new())));
+        assert_eq!(
+            run_one(&Command::Pad("A@1+2".into())),
+            Err("VICTORY_SERVE_PAD is off".into()),
+            "off by default: nothing reaches the input thread"
+        );
+        assert_eq!(take_pad(), None);
         assert_eq!(command("mark begin 3"), Ok(Command::Mark("begin 3".into())));
         assert_eq!(
             command("script teleport=1,2,3@2;state@5"),

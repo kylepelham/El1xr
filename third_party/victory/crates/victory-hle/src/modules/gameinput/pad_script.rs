@@ -148,14 +148,44 @@ static SPANS: LazyLock<Vec<Span>> = LazyLock::new(|| {
     spans
 });
 
+/// A script from a serve `pad` command (victory-gpu `serve`, `VICTORY_SERVE_PAD=1`): its spans
+/// and the `run` it started at; it replaces `VICTORY_PAD_SCRIPT`'s from then on.
+static RESTARTED: Mutex<Option<(Vec<Span>, Duration)>> = Mutex::new(None);
+static LAST: Mutex<u64> = Mutex::new(0);
+
+/// Takes a serve `pad` command's script, if one came: it runs from `run` on.
+fn restart(run: Duration) {
+    let Some(text) = victory_gpu::serve::take_pad() else {
+        return;
+    };
+    let spans = parse(&text);
+    tracing::info!(
+        spans = spans.len(),
+        at_s = run.as_secs_f64(),
+        "pad script: started again (serve pad)"
+    );
+    *RESTARTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((spans, run));
+    *LAST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = 0;
+}
+
 /// The script's inputs on `pad` at `run` (nothing without the switch), with
 /// a line when a span starts or ends.
 pub(super) fn apply(run: Duration, pad: &mut PadState) {
-    let spans = &*SPANS;
+    restart(run);
+    let restarted = RESTARTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (spans, run) = match &*restarted {
+        Some((spans, origin)) => (spans.as_slice(), run.saturating_sub(*origin)),
+        None => (SPANS.as_slice(), run),
+    };
     if spans.is_empty() {
         return;
     }
-    static LAST: Mutex<u64> = Mutex::new(0);
     let now = running(spans, run);
     let mut last = LAST
         .lock()
@@ -246,5 +276,23 @@ mod tests {
     fn no_script_is_no_spans() {
         assert!(parse("").is_empty());
         assert_eq!(running(&[], s(1.0)), 0);
+    }
+
+    #[test]
+    fn a_restarted_script_counts_its_times_from_when_it_was_taken() {
+        *RESTARTED.lock().unwrap() = Some((parse("A@1+2"), s(100.0)));
+        let at = |secs| {
+            let mut pad = PadState::default();
+            apply(s(secs), &mut pad);
+            pad
+        };
+        assert_eq!(at(100.5), PadState::default());
+        assert_ne!(
+            at(101.5),
+            PadState::default(),
+            "A is down 1 s after the restart"
+        );
+        assert_eq!(at(103.5), PadState::default());
+        *RESTARTED.lock().unwrap() = None;
     }
 }
