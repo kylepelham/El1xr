@@ -2965,6 +2965,9 @@ struct Deferred {
     cbv_snapshots: crate::bind_hash::Map<(u64, u32), u64>,
     /// Pre-aggregated refresh spans per shadow (`ask_once`, `stale_under_flights`).
     refresh_spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    /// (`VICTORY_GATHER_AT_CLOSE`) The asking's ranges of the run this list opens, gathered at
+    /// the title's submit (empty on the run's other lists).
+    gathered: Option<Vec<(usize, usize)>>,
     refresh_map: crate::bind_hash::Map<usize, usize>,
     /// Exact `(shadow, address, len)` refreshes for ReBAR windows only.
     rebar_refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
@@ -4446,6 +4449,7 @@ impl Host {
     /// the merge writes the copies' CPU side, which a flight still on the
     /// card may be writing too.
     fn settle(&self, submitted: &mut u64, why: usize) {
+        crate::staged_prep::settled();
         if !late() {
             return;
         }
@@ -4771,7 +4775,7 @@ impl Host {
         } else if crate::watch::once() {
             let t_ask = std::time::Instant::now();
             let ranges = ask::ranges(runs);
-            crate::watch::ask_once(&ranges);
+            crate::staged_prep::ask(&ranges);
             PREP_PARTS[2].fetch_add(t_ask.elapsed().as_micros() as u64, Ordering::Relaxed);
             // Behind flights: the title wrote memory that a flight's shaders
             // may write too, and this submission refreshes it. The flights
@@ -4787,7 +4791,7 @@ impl Host {
                     settled += settling.elapsed();
                     heap_rounds.wrote();
                     let t_ask2 = std::time::Instant::now();
-                    crate::watch::ask_once(&ranges);
+                    crate::staged_prep::ask_again(&ranges);
                     PREP_PARTS[2].fetch_add(t_ask2.elapsed().as_micros() as u64, Ordering::Relaxed);
                 }
             }
@@ -9666,7 +9670,7 @@ mod prelude_send;
 #[path = "host_run_wait.rs"]
 mod run_wait;
 #[path = "host_ask.rs"]
-mod ask;
+pub(crate) mod ask;
 /// (critpath #88) `VICTORY_ASK_ASIDE=1`: the submission's asking beside the walk of its lists.
 #[path = "host_ask_aside.rs"]
 mod ask_aside;

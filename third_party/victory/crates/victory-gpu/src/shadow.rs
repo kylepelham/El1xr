@@ -3313,6 +3313,8 @@ fn wide(jobs: Vec<Job>) {
     });
     #[cfg(test)]
     let scope = lazy::lazy_test_scope_now();
+    // (`VICTORY_STAGED_PREP`) The kept threads work for the submission the caller works for.
+    let submission = crate::watch::per_submit::on().then(crate::watch::per_submit::current);
     let queued = jobs.len();
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
@@ -3322,6 +3324,7 @@ fn wide(jobs: Vec<Job>) {
                 {
                     #[cfg(test)]
                     let _scope = lazy::LazyTestScope::enter(scope);
+                    let _entered = submission.map(crate::watch::per_submit::enter);
                     let _guard = WideGuard::enter();
                     job();
                 }
@@ -3395,6 +3398,7 @@ pub(crate) fn wide_chunks<F: Fn(usize, usize) + Send + Sync + 'static>(
             }) as Job
         })
         .collect();
+    let _offered = crate::wide_help::offer(&next, total, chunk, work.clone() as Arc<dyn Fn(usize, usize) + Send + Sync>);
     wide(jobs);
 }
 
@@ -6738,6 +6742,11 @@ impl Shadow {
                         crate::watch::nothing_new(from, to, self.start as usize / PAGE, &copied.at)
                     }
                 };
+                // (`VICTORY_REFRESH_SKIP`) Asked earlier in this submission, nothing written since.
+                let clean = clean
+                    || (!skip
+                        && clean_lockfree::on()
+                        && crate::refresh_skip::skip(from, to, self.start as usize / PAGE, self.copied.atomic_at()));
                 if clean {
                     crate::refresh_prof::add(crate::refresh_prof::P::CleanCalls, 1);
                     crate::refresh_prof::finish(crate::refresh_prof::P::CleanUs, asking);
@@ -6761,6 +6770,7 @@ impl Shadow {
             crate::refresh_prof::finish(crate::refresh_prof::P::AskUs, asking);
             if let Some((now, written)) = answer {
                 self.watched.store(1, Ordering::Relaxed);
+                crate::refresh_skip::asked(from, to);
                 let stale = crate::refresh_prof::start();
                 // With `VICTORY_DIRTY_4K`: the 4 KiB pages the kernel found, read before the copy's lock.
                 // Counted only when the table is read (not with `VICTORY_SUBPAGES_SKIP` acting).

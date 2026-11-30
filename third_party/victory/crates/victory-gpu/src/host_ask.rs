@@ -59,6 +59,7 @@ fn runs_of(items: &mut Vec<(usize, usize, usize)>, gap: usize) -> (Vec<(usize, u
 
 /// With the refresh runs' line.
 pub(super) fn runs_line(frames: f64) {
+    at_close_line(frames);
     use std::sync::atomic::Ordering::Relaxed;
     let [n, bytes, hull] = [0, 1, 2].map(|i| ASKED[i].swap(0, Relaxed) as f64 / frames);
     if RUNS.get_bool() {
@@ -66,6 +67,82 @@ pub(super) fn runs_line(frames: f64) {
             "asking runs per frame (VICTORY_ASK_RUNS=1): {n:.0} runs over {:.1} MB asked, where the spans would have been {:.1} MB",
             bytes / 1e6,
             hull / 1e6
+        );
+    }
+}
+
+/// (submitpipe, #480) `VICTORY_GATHER_AT_CLOSE=1` (Live, off by default): the ranges a
+/// submission's one write-watch asking takes ([`ranges`]) are gathered when the title submits
+/// its lists (on the title's thread, [`gather_at_close`]), not when the submitting thread
+/// prepares them (1.3-1.5 ms a frame there at the dock). Each run of lists keeps its ranges on
+/// its first list. A submission made of several runs (`VICTORY_MERGE_SUBMISSIONS`) asks the
+/// runs' ranges one after the other. Overlapping ranges of one copy from two runs are asked once
+/// by the kernel either way, since the asking joins them. A run missing its ranges (the
+/// switch flipped between the two) has the whole submission gathered as before. The asking is
+/// never what makes a refresh correct: a range outside it asks the kernel itself.
+static AT_CLOSE: Live = Live::flag("VICTORY_GATHER_AT_CLOSE");
+
+/// Runs gathered at the title's submit and at preparing, since the last line.
+static AT_CLOSE_COUNTS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// The spans of `lists` per watched copy, from the lowest to the highest (as [`ranges`] does).
+fn spans_of(lists: &[&HostList]) -> Vec<(usize, usize)> {
+    merged_hashed(|visit| {
+        for list in lists {
+            for (shadow, from, to) in &list.deferred().refresh_spans {
+                if !shadow.unwatched() {
+                    visit(std::sync::Arc::as_ptr(shadow) as usize, *from, *to);
+                }
+            }
+        }
+    })
+}
+
+/// The asking's ranges for `lists`, per watched copy (for `crate::staged_prep`).
+pub(crate) fn spans_for(lists: &[&HostList]) -> Vec<(usize, usize)> {
+    spans_of(lists)
+}
+
+/// At the title's submit: gathers the run's ranges onto its first list.
+pub(crate) fn gather_at_close(lists: &[&HostList]) {
+    let Some((first, rest)) = lists.split_first() else {
+        return;
+    };
+    if !AT_CLOSE.get_bool() || !step_index() || runs_gap().is_some() {
+        return;
+    }
+    let t = std::time::Instant::now();
+    let out = spans_of(lists);
+    first.deferred().gathered = Some(out);
+    for list in rest {
+        list.deferred().gathered = Some(Vec::new());
+    }
+    use std::sync::atomic::Ordering::Relaxed;
+    AT_CLOSE_COUNTS[0].fetch_add(1, Relaxed);
+    AT_CLOSE_COUNTS[2].fetch_add(t.elapsed().as_micros() as u64, Relaxed);
+}
+
+/// At preparing: the ranges gathered at the title's submit, if every list has its part.
+fn gathered(runs: &[&HostList]) -> Option<Vec<(usize, usize)>> {
+    if !AT_CLOSE.get_bool() || runs_gap().is_some() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for list in runs {
+        out.extend_from_slice(list.deferred().gathered.as_deref()?);
+    }
+    AT_CLOSE_COUNTS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Some(out)
+}
+
+/// With the asking runs' line.
+fn at_close_line(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let [runs, used, us] = [0, 1, 2].map(|i| AT_CLOSE_COUNTS[i].swap(0, Relaxed) as f64 / frames);
+    if AT_CLOSE.get_bool() {
+        tracing::info!(
+            "gather at close per frame (VICTORY_GATHER_AT_CLOSE=1): {runs:.1} runs gathered at the title's submit in {:.2} ms, {used:.1} submissions asked from them",
+            us / 1000.0
         );
     }
 }
@@ -82,6 +159,13 @@ pub(super) fn ranges(runs: &[&HostList]) -> Vec<(usize, usize)> {
     use crate::watch::ask_split::{self as split, add, add_us};
     crate::watch::look_skip::submission(runs.iter().map(|&list| std::ptr::from_ref(list) as usize));
     let started = std::time::Instant::now();
+    crate::refresh_skip::next_submission();
+    if let Some(out) = gathered(runs) {
+        add(split::SUBMISSIONS, 1);
+        add(split::RANGES, out.len() as u64);
+        add_us(split::GATHER_US, started);
+        return out;
+    }
     if let Some(gap) = runs_gap() {
         let mut items: Vec<(usize, usize, usize)> = Vec::new();
         for list in runs {
@@ -312,6 +396,49 @@ mod tests {
             let (out, _) = runs_of(&mut items.clone(), gap);
             for &(_, a, b) in &items {
                 assert!(out.iter().any(|r| r.0 <= a && b <= r.1), "({a}, {b}) inside a run");
+            }
+        }
+    }
+
+    /// (`VICTORY_GATHER_AT_CLOSE`) The runs' ranges, gathered run by run and asked one after the
+    /// other, cover every byte the whole submission's ranges cover, and nothing outside them.
+    #[test]
+    fn ranges_gathered_per_run_cover_what_the_submission_would_ask() {
+        let mut seed = 0x0480_c105_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as usize
+        };
+        for _ in 0..300 {
+            let items: Vec<(usize, usize, usize)> = (0..next() % 40)
+                .map(|_| {
+                    let a = next() % 4000;
+                    (next() % 4, a, a + 1 + next() % 300)
+                })
+                .collect();
+            let whole = merged_hashed(feed(&items));
+            let mut cut = vec![0, items.len()];
+            for _ in 0..next() % 4 {
+                cut.push(next() % (items.len() + 1));
+            }
+            cut.sort_unstable();
+            let mut runs: Vec<(usize, usize)> = Vec::new();
+            for w in cut.windows(2) {
+                runs.extend(merged_hashed(feed(&items[w[0]..w[1]])));
+            }
+            let covered = |set: &[(usize, usize)], b: usize| set.iter().any(|&(x, y)| x <= b && b < y);
+            for &(a, b) in &whole {
+                for byte in a..b {
+                    let asked_by_a_list = items.iter().any(|&(_, x, y)| x <= byte && byte < y);
+                    if asked_by_a_list {
+                        assert!(covered(&runs, byte), "byte {byte} a list refreshes is asked");
+                    }
+                }
+            }
+            for &(a, b) in &runs {
+                assert!(whole.iter().any(|&(x, y)| x <= a && b <= y), "({a}, {b}) inside the submission's own");
             }
         }
     }
