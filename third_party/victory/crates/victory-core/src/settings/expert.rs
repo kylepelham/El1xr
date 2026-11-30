@@ -223,6 +223,7 @@ pub(super) const EXPERT: &[(&str, Apply)] = &[
     ("VICTORY_HOST_MAX_WAVE", Apply::Restart),
     ("VICTORY_HOST_WAVE", Apply::Retranslate),
     ("VICTORY_HOT_SKIP", Apply::Live),
+    ("VICTORY_HOT_THREADS", Apply::Live),
     ("VICTORY_INDIRECT_FIT", Apply::Restart),
     ("VICTORY_INDIRECT_PREPARE_LOG", Apply::Restart),
     ("VICTORY_INDIRECT_REST", Apply::Live),

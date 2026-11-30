@@ -3,7 +3,8 @@
 //! copy (never unloaded) and translates the next variant of each pipeline through it. The C ABI
 //! is `victory_shader::emit::hot_abi`'s; these are its exports, nothing else.
 //!
-//! Build: `cargo build --release -p victory-shader-hot` (target/release/victory_shader_hot.dll).
+//! Build: `cargo build --profile hot-dll -p victory-shader-hot` (target/hot-dll/, about 5 s after
+//! a translator edit), or `--release` for optimised translation (30-40 s).
 
 use victory_shader::emit::hot_abi::{self, Out};
 

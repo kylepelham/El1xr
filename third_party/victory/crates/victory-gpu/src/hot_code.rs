@@ -1,6 +1,6 @@
 //! (hotswap #457) `VICTORY_HOT_CODE=1` (read at start, off by default): the shader translator
 //! loaded anew while the title runs. `VICTORY_HOT_CODE_DLL` (Live) names a translator DLL built
-//! apart (`cargo build --release -p victory-shader-hot`, `target/release/victory_shader_hot.dll`);
+//! apart (`cargo build --profile hot-dll -p victory-shader-hot`, `target/hot-dll/victory_shader_hot.dll`);
 //! empty or `0`: the translator built into the executable.
 //!
 //! Set, the DLL is copied aside (`hot_loaded/` beside it, so the next build can overwrite it),
