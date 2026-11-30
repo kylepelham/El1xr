@@ -935,6 +935,70 @@ def wait_for_game_room(
     return waited
 
 
+# (gpud) While a launch is refused for want of free RAM and requests wait, gpud keeps `gpud_wants_ram` fresh in the
+# locks dir; new builds, tests and gates wait for it to go (coordinator 2026-11-30 22:00: 9 of 22 launches refused in
+# an hour while builds took the RAM; the game must win it). Even with `builds_free`. A marker older than
+# WANT_RAM_FRESH_S is a gpud that died; a writer waits at most WANT_RAM_MAX_S (RAM held by something else).
+WANT_RAM = "gpud_wants_ram"
+WANT_RAM_FRESH_S = 30.0
+WANT_RAM_MAX_S = 900.0
+WANT_RAM_POLL_S = 2.0
+
+
+def want_ram(locks_dir: Path, need_gb: float, free_gb: float | None, queued: int) -> None:
+    """gpud: its launch waits for `need_gb` of free RAM with `queued` requests waiting."""
+    locks_dir.mkdir(parents=True, exist_ok=True)
+    tmp = locks_dir / f"{WANT_RAM}.{os.getpid()}.tmp"
+    tmp.write_text(json.dumps({"pid": os.getpid(), "need_gb": need_gb, "free_gb": free_gb, "queued": queued,
+                               "at": time.time()}), encoding="utf-8")
+    os.replace(tmp, locks_dir / WANT_RAM)
+
+
+def clear_want_ram(locks_dir: Path) -> None:
+    (locks_dir / WANT_RAM).unlink(missing_ok=True)
+
+
+def gpud_wants_ram(locks_dir: Path, now: float | None = None) -> dict | None:
+    """gpud's fresh `want_ram` marker, or None."""
+    path = locks_dir / WANT_RAM
+    try:
+        age = (time.time() if now is None else now) - path.stat().st_mtime
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if age <= WANT_RAM_FRESH_S else None
+
+
+def wait_for_gpud_ram(locks_dir: Path, name: str, out: Callable[[str], None] = print,
+                      sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic,
+                      max_s: float | None = None, wants=None) -> float:
+    """A new build, test or gate: waits while gpud waits for free RAM to launch (`want_ram`), at most `max_s`.
+    Returns the seconds waited."""
+    max_s = WANT_RAM_MAX_S if max_s is None else max_s
+    wants = wants or (lambda: gpud_wants_ram(locks_dir))
+    t0 = clock()
+    said = None
+    while True:
+        w = wants()
+        if w is None:
+            break
+        now = clock()
+        if now - t0 >= max_s:
+            out(f"DEV {name}: going on: gpud has waited for free RAM over {max_s:.0f} s (not builds holding it)")
+            return now - t0
+        if said is None or now - said >= 60:
+            free = w.get("free_gb")
+            out(f"DEV {name}: waiting: gpud's launch needs {w.get('need_gb')} GB of free RAM "
+                f"({'?' if free is None else f'{free:.1f}'} GB free, {w.get('queued')} request(s) queued); the game "
+                "goes first")
+            said = now
+        sleep(WANT_RAM_POLL_S)
+    waited = clock() - t0
+    if said is not None:
+        out(f"DEV {name}: going on after waiting {waited:.0f}s for gpud's launch")
+    return waited
+
+
 CARD_TESTS_DIR = "card_tests"
 # (gpud) A test run waiting for the gpu lock leaves `card_waiting/<pid>`: gpud, which holds the lock for its whole
 # life, ends its game at the next session boundary and lets the tests run (`card_waiting`).

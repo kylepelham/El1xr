@@ -74,6 +74,7 @@ import dev_gpudstat
 import dev_hold
 import dev_serve
 import dev_session
+import dev_throttle
 import dev_until
 
 PRIORITIES = ("fps", "visual", "diag")
@@ -100,8 +101,10 @@ STOP_GRACE_S = 300.0
 BASE_CRASHES_MAX = 3
 EXIT_MARGIN_S = 60.0
 EMPTY_MAX = 2
-# A launch refused for want of free RAM (dev.RoomRefused) is tried again after this long.
-RAM_RETRY_S = 30.0
+# A launch refused for want of free RAM (dev.RoomRefused) is tried again the moment free RAM is back over the launch
+# floor (polled every RAM_POLL_S; it was a fixed 30 s wait), or after RAM_RETRY_S to pick again.
+RAM_RETRY_S = 300.0
+RAM_POLL_S = 2.0
 # status.json is rewritten this often while a launch makes room and boots (`heartbeat`); well under ALIVE_S.
 HEARTBEAT_S = 5.0
 # A session whose machine stays under this much free commit for COMMIT_FLOOR_S is ended before Windows runs out
@@ -1051,6 +1054,27 @@ def base_yields(root: Path, train: Path, ledger: Ledger, now: float | None = Non
 
 # The daemon ------------------------------------------------------------------------------------------------------------
 
+def wait_for_ram(root: Path, locks_dir: Path, facts: dict, phys=None, need=None, sleep=time.sleep,
+                 clock=time.monotonic, max_s: float | None = None) -> float:
+    """After a launch refused for free RAM: polls every RAM_POLL_S until free RAM is over the launch floor, a stop,
+    or RAM_RETRY_S; meanwhile the `want_ram` marker stays fresh, so new builds, tests and gates wait (it goes stale
+    WANT_RAM_FRESH_S after the launch, covering its boot). The seconds waited."""
+    phys = phys or dev_throttle.phys_free_gb
+    need = need or dev_throttle.game_phys_gb
+    max_s = RAM_RETRY_S if max_s is None else max_s
+    t0 = clock()
+    said = -1e9
+    while True:
+        free, floor = phys(), need()
+        if free is None or floor <= 0 or free >= floor or (root / "stop").exists() or clock() - t0 >= max_s:
+            return clock() - t0
+        dev_throttle.want_ram(locks_dir, floor, free, len(load_queue(root)))
+        if clock() - said >= HEARTBEAT_S:
+            said = clock()
+            write_status(root, "waiting for free RAM", {**facts, "free_gb": round(free, 1), "need_gb": floor})
+        sleep(RAM_POLL_S)
+
+
 # How long a new gpud waits for one asked to stop (the `stop` file) to go before refusing to start.
 START_WAIT_S = 60.0
 
@@ -1477,11 +1501,12 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
                 os.environ["CARGO_TARGET_DIR"] = old_target
         if short_of_ram is not None:
             # Not a crash: nothing started. No crash or empty-launch count; the same pick is tried again.
-            out(f"DEV gpud: launch {launches} not started ({short_of_ram}); trying again in {RAM_RETRY_S:.0f} s")
-            for _ in range(int(RAM_RETRY_S / HEARTBEAT_S)):
-                write_status(root, "waiting for free RAM", {**base_facts, "launch": launches, "why": short_of_ram})
-                time.sleep(HEARTBEAT_S)
+            out(f"DEV gpud: launch {launches} not started ({short_of_ram}); trying again once RAM is free "
+                f"(new builds, tests and gates wait meanwhile)")
+            waited = wait_for_ram(root, dev.LOCKS_DIR, {**base_facts, "launch": launches, "why": short_of_ram})
+            out(f"DEV gpud: free RAM after {waited:.0f} s; launching")
             continue
+        dev_throttle.clear_want_ram(dev.LOCKS_DIR)
         reset = before is not None and after is not None and after > before
         fatal = (server.ended or {}).get("how") == "fatal"
         kind_end, why = classify_end(reset, server.fatal if fatal else None, stats.get("died_why"))

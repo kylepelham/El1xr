@@ -276,13 +276,19 @@ def wait_for_game_room(name: str) -> float:
 
 @contextlib.contextmanager
 def _slot_with_room(name: str) -> Iterator[None]:
-    """One build slot, taken only while no game run is short of commit or RAM (rechecked once it is held:
-    a writer queued for a slot may get it while a game run starts)."""
+    """One build slot, taken only while no game run is short of commit or RAM and gpud is not waiting for free RAM
+    to launch (even with `builds_free`: the game wins RAM); rechecked once it is held: a writer queued for a slot may
+    get it while a game run starts."""
     tag = f"{JOB or 'main'}:{name}"
+    out = lambda line: print(line, flush=True)  # noqa: E731
+    began = time.monotonic()
     while True:
         wait_for_game_room(name)
+        left = max(0.0, dev_throttle.WANT_RAM_MAX_S - (time.monotonic() - began))
+        dev_throttle.wait_for_gpud_ram(LOCKS_DIR, name, out=out, max_s=left)
         with dev_throttle.build_slot(LOCKS_DIR, tag):
-            if builds_free() or dev_throttle.room_short(LOCKS_DIR / GPU_LOCK.name) is None:
+            room = builds_free() or dev_throttle.room_short(LOCKS_DIR / GPU_LOCK.name) is None
+            if room and (left <= 0 or dev_throttle.gpud_wants_ram(LOCKS_DIR) is None):
                 yield
                 return
         time.sleep(dev_throttle.COMMIT_POLL_S)
@@ -1366,7 +1372,8 @@ def cmd_ask(args: argparse.Namespace) -> int:
         if args.abab:
             abab = dev_abab.parse_spec(args.abab, args.segments, args.segment_s)
             dev_abab.check_live(abab["name"], [dev_warm.apply_kinds(REPO_ROOT), dev_warm.apply_kinds(Path(args.train))])
-        req = dev_serve.make_request(JOB or "main", script, sets, args.steady, snap, args.measure, args.timeout,
+        req = dev_serve.make_request(JOB or "main", script, sets, args.steady, snap,
+                                     0.0 if args.no_measure else args.measure, args.timeout,
                                      settle=args.settle, priority=args.priority, unset=args.unset, snaps=args.snaps,
                                      grep=args.grep, session=_ask_session(args), abab=abab)
     except (ValueError, OSError) as exc:
@@ -2522,7 +2529,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_ask.add_argument("--snap", action="store_true", help="One PNG once steady (the default; --no-snap for none).")
     p_ask.add_argument("--no-snap", action="store_true", help="No PNG: every request answers with one as proof unless this is given.")
-    p_ask.add_argument("--measure", type=float, default=0.0, metavar="S", help="Measure S s of pacing windows.")
+    p_ask.add_argument("--measure", type=float, default=0.0, metavar="S",
+                       help="Measure S s of pacing windows (none unless given: a visual or diag question needs none).")
+    p_ask.add_argument("--no-measure", action="store_true",
+                       help="No measure phase, even with --measure (for wrappers that add one; SPEED.md 4).")
     p_ask.add_argument("--timeout", type=float, default=900.0, help="Give up after this long (queue wait included).")
     p_ask.add_argument("--submit", action="store_true", help="Queue it and print its id at once (no waiting).")
     p_ask.add_argument("--wait", metavar="ID", help="Wait for a submitted request's answer (--timeout).")
