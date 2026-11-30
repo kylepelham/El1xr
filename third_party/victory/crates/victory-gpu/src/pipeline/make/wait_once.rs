@@ -94,27 +94,45 @@ mod tests {
         victory_core::settings::check_live("VICTORY_PIPELINE_WAIT_ONCE", "1", on, false, true);
     }
 
-    /// The first wait takes the budget; the next frames do not wait; off, every frame waits.
+    /// A wait that ends without the pipeline marks it; later waits are skipped while the switch
+    /// is on, in the world, and the pipeline is not made; never for scene inputs.
     #[test]
     fn a_pipeline_is_waited_for_once() {
-        TEST_BUDGET.set(Some(Duration::from_millis(60)));
-        for (on, second_waits) in [(true, false), (false, true)] {
-            TEST_ON.set(Some((on, true)));
-            let p = Pending::new(Vec::new(), None);
-            let at = Instant::now();
-            wait(&p, u64::MAX - 701);
-            assert!(at.elapsed() >= Duration::from_millis(50), "the first wait takes its budget");
-            let at = Instant::now();
-            wait(&p, u64::MAX - 702);
-            assert_eq!(at.elapsed() >= Duration::from_millis(50), second_waits, "on={on}");
-        }
-        TEST_ON.set(Some((true, false)));
+        TEST_ON.set(Some((true, true)));
         let p = Pending::new(Vec::new(), None);
-        wait(&p, u64::MAX - 703);
-        let at = Instant::now();
-        wait(&p, u64::MAX - 704);
-        assert!(at.elapsed() >= Duration::from_millis(50), "before the world: every frame waits");
+        assert!(!skip(&p), "not waited for yet");
+        after(&p);
+        assert!(skip(&p), "waited for once: skipped");
+        TEST_ON.set(Some((false, true)));
+        assert!(!skip(&p), "off: waited for again");
+        TEST_ON.set(Some((true, false)));
+        assert!(!skip(&p), "before the world: waited for again");
+        TEST_ON.set(Some((true, true)));
+        let _ = p.made.set(None);
+        assert!(!skip(&p), "made: nothing to skip");
+        let mut scene = Pending::new(Vec::new(), None);
+        scene.scene_input = true;
+        after(&scene);
+        assert!(!skip(&scene), "a scene input keeps its waits");
+        TEST_ON.set(Some((true, false)));
+        let q = Pending::new(Vec::new(), None);
+        after(&q);
+        TEST_ON.set(Some((true, true)));
+        assert!(!skip(&q), "a wait before the world does not mark");
         TEST_ON.set(None);
+    }
+
+    /// The real wait: skipped once marked (no time taken).
+    #[test]
+    fn a_marked_pipeline_is_not_waited_for() {
+        TEST_ON.set(Some((true, true)));
+        TEST_BUDGET.set(Some(Duration::from_secs(5)));
+        let p = Pending::new(Vec::new(), None);
+        after(&p);
+        let at = Instant::now();
+        wait(&p, u64::MAX - 711);
+        assert!(at.elapsed() < Duration::from_millis(100));
         TEST_BUDGET.set(None);
+        TEST_ON.set(None);
     }
 }
