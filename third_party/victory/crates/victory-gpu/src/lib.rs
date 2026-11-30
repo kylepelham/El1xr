@@ -269,6 +269,9 @@ mod upscale_bias;
 /// (upscale60) `VICTORY_DLSS_EARLY=1`: NGX started on its own thread, not at the first upscale.
 #[cfg(windows)]
 mod dlss_early;
+/// (upscale60) `VICTORY_DLSS_SAFE_RELEASE=1`: replaced DLSS features retired, a refused one stretches its key only.
+#[cfg(windows)]
+mod dlss_release;
 #[cfg(windows)]
 mod table_defer;
 #[cfg(windows)]

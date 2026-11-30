@@ -349,8 +349,9 @@ pub(crate) fn record(
     }
     let p = dlss.params;
     if dlss.feature.as_ref().is_none_or(|f| f.key != key) {
+        let safe = crate::dlss_release::on();
         if let Some(old) = dlss.feature.take() {
-            if live {
+            if crate::dlss_release::old(live, safe) == crate::dlss_release::Old::Retire {
                 // A live change: lists in flight may still evaluate it.
                 dlss.retired.retire(old.handle as usize);
             } else {
@@ -381,7 +382,7 @@ pub(crate) fn record(
                 ?key,
                 "DLSS: no feature for these sizes; the upscale stays a stretch"
             );
-            if live {
+            if crate::dlss_release::refused(live, safe) == crate::dlss_release::Refused::StretchKey {
                 dlss.failed = Some(key);
             } else {
                 *guard = Some(None);
