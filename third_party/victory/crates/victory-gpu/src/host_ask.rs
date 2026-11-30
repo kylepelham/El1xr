@@ -98,6 +98,11 @@ fn spans_of(lists: &[&HostList]) -> Vec<(usize, usize)> {
     })
 }
 
+/// The asking's ranges for `lists`, per watched copy (for `crate::staged_prep`).
+pub(crate) fn spans_for(lists: &[&HostList]) -> Vec<(usize, usize)> {
+    spans_of(lists)
+}
+
 /// At the title's submit: gathers the run's ranges onto its first list.
 pub(crate) fn gather_at_close(lists: &[&HostList]) {
     let Some((first, rest)) = lists.split_first() else {

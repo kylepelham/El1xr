@@ -349,6 +349,8 @@ mod send_own_copied;
 mod wide_help;
 #[cfg(windows)]
 mod refresh_skip;
+#[cfg(windows)]
+mod staged_prep;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod trace_va;
 #[cfg(windows)]

@@ -187,6 +187,7 @@ fn thread() -> Option<&'static Mutex<std::sync::mpsc::Sender<(Job, Arc<Done>)>>>
 /// the us waited after it. A panic in `work` goes on here.
 fn overlap<G>(work: Job, beside: impl FnOnce(), waiting: impl FnOnce() -> G) -> (u64, u64) {
     let done = Arc::new(Done::default());
+    let work = crate::staged_prep::carry(work);
     let sent = match thread() {
         Some(tx) => match tx
             .lock()
@@ -206,6 +207,10 @@ fn overlap<G>(work: Job, beside: impl FnOnce(), waiting: impl FnOnce() -> G) -> 
     beside();
     let beside_us = at.elapsed().as_micros() as u64;
     let at = Instant::now();
+    // (`VICTORY_STAGED_PREP`) The next submission's asking while the refreshes run.
+    if done.result.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+        crate::staged_prep::ahead();
+    }
     let result = {
         let _guard = waiting();
         let mut result = done.result.lock().unwrap_or_else(|e| e.into_inner());
@@ -241,6 +246,7 @@ fn overlap<G>(work: Job, beside: impl FnOnce(), waiting: impl FnOnce() -> G) -> 
 pub(super) fn line(frames: f64) {
     let s: Vec<u64> = STATS.iter().map(|a| a.swap(0, Ordering::Relaxed)).collect();
     crate::wide_help::line(frames);
+    crate::staged_prep::line(frames);
     if !BESIDE.get_bool() {
         return;
     }

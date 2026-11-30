@@ -41,6 +41,24 @@ struct Queue {
 }
 const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
 
+/// (`VICTORY_STAGED_PREP`) The asking's ranges of the next submission the queue being run holds
+/// (looked at under the line's lock; nothing is taken or moved). `None`: none is queued.
+#[cfg(windows)]
+pub(crate) fn next_run_spans() -> Option<Vec<(usize, usize)>> {
+    let q = RUNNING.load(Ordering::Acquire);
+    if q == 0 {
+        return None;
+    }
+    // SAFETY: the queue being run (`RUNNING`), as `release_held` uses it.
+    let held = lock(unsafe { &(*(q as *const Queue)).held });
+    let (lists, order) = held.iter().find_map(|h| match h {
+        Held::Run(lists, order) => Some((lists, order)),
+        _ => None,
+    })?;
+    let hosts: Vec<&crate::host::HostList> = order.iter().map(|&i| lists[i].host()).collect();
+    Some(crate::host::ask::spans_for(&hosts))
+}
+
 /// (`VICTORY_GATHER_AT_CLOSE`) The run's write-watch asking ranges, gathered now.
 #[cfg(windows)]
 fn gather_at_close(taken: &[crate::list::Detached]) {

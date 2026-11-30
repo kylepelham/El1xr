@@ -330,6 +330,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_SPARSE_ZERO_SAFE", "Writes zeros for unmapped pages only where memory is committed."),
     ("VICTORY_SPLIT_AHEAD", "Clamps split indirect dispatches in the list prelude, not in place."),
     ("VICTORY_SPLIT_RAW", "Runs split indirect dispatches in one piece from the game's record."),
+    ("VICTORY_STAGED_PREP", "Asks the next submission's write watch while this one waits for refreshes."),
     ("VICTORY_STAGING_BLOCKS", "Takes staging buffers from shared upload blocks instead of making each."),
     ("VICTORY_STAGING_FLIGHT_WAIT", "Detiles into a spare staging buffer while a copy may still read it."),
     ("VICTORY_STAGING_HOLD_MS", "How long an unused staging buffer is kept when memory is low, in ms."),

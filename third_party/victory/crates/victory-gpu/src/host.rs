@@ -4435,6 +4435,7 @@ impl Host {
     /// the merge writes the copies' CPU side, which a flight still on the
     /// card may be writing too.
     fn settle(&self, submitted: &mut u64, why: usize) {
+        crate::staged_prep::settled();
         if !late() {
             return;
         }
@@ -4752,7 +4753,7 @@ impl Host {
         } else if crate::watch::once() {
             let t_ask = std::time::Instant::now();
             let ranges = ask::ranges(runs);
-            crate::watch::ask_once(&ranges);
+            crate::staged_prep::ask(&ranges);
             PREP_PARTS[2].fetch_add(t_ask.elapsed().as_micros() as u64, Ordering::Relaxed);
             // Behind flights: the title wrote memory that a flight's shaders
             // may write too, and this submission refreshes it. The flights
@@ -4768,7 +4769,7 @@ impl Host {
                     settled += settling.elapsed();
                     heap_rounds.wrote();
                     let t_ask2 = std::time::Instant::now();
-                    crate::watch::ask_once(&ranges);
+                    crate::staged_prep::ask_again(&ranges);
                     PREP_PARTS[2].fetch_add(t_ask2.elapsed().as_micros() as u64, Ordering::Relaxed);
                 }
             }
