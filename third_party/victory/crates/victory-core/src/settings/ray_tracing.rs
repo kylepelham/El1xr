@@ -99,13 +99,16 @@ pub const ON: &[(&str, &str)] = &[
 /// reflections (`VICTORY_NATIVE_GLASS`) and shadows (`VICTORY_NATIVE_SHADOW`),
 /// and letting the reflection trace/resolve run without the console builder
 /// (`VICTORY_RT_TRACE`, `VICTORY_RT_RESOLVE`). Non-spliced traces still miss
-/// cleanly under `VICTORY_BVH_NO_HIT=1`.
+/// cleanly under `VICTORY_BVH_NO_HIT=1`. `VICTORY_NATIVE_BVH_SAFE` (rtport
+/// #476): the mirror's scratch and let-go structures are never reused while
+/// a list may still read them (#396 r4 lost the card 3 s into native).
 pub const NATIVE: &[(&str, &str)] = &[
     ("VICTORY_BVH_HOOK", "1"),
     ("VICTORY_NATIVE_BVH", "1"),
     ("VICTORY_NATIVE_BVH_BATCH", "1"),
     ("VICTORY_NATIVE_BVH_GPU_INSTANCES", "1"),
     ("VICTORY_NATIVE_BVH_REFIT", "1"),
+    ("VICTORY_NATIVE_BVH_SAFE", "1"),
     ("VICTORY_NATIVE_GLASS", "1"),
     ("VICTORY_NATIVE_RT_BIND", "1"),
     ("VICTORY_NATIVE_SHADOW", "1"),
@@ -262,7 +265,7 @@ mod tests {
         );
         let text = line_with_native(Some("native"), true, &added).unwrap();
         assert!(
-            text.starts_with("settings: ray tracing native: added 8 ("),
+            text.starts_with("settings: ray tracing native: added 9 ("),
             "{text}"
         );
         assert!(
