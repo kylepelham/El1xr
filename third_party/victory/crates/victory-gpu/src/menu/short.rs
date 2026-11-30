@@ -254,6 +254,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_PIPELINE_PIECES", "Builds graphics pipelines the game assembles from separate pieces."),
     ("VICTORY_PIPELINE_PIECES_DIAG", "Logs calls that build pipelines from pieces, without building them."),
     ("VICTORY_PIPELINE_SIBLINGS", "Makes other variants of compute programs a run used ahead, at load."),
+    ("VICTORY_PIPELINE_WAIT_ONCE", "A slow pipeline is waited for once per run, not every frame."),
     ("VICTORY_PIXEL_WATCH", "Logs 1x1 texel changes at a screen pixel across all targets and passes."),
     ("VICTORY_PIXEL_WATCH_BUDGET", "CHANGE lines the pixel watch may log per second (default 400)."),
     ("VICTORY_PIXEL_WATCH_FRAMES", "Frame or second window limiting when the pixel watch samples."),
