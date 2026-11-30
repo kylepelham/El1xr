@@ -66,6 +66,25 @@ fn target_format(e: &SigElement) -> DXGI_FORMAT {
     }
 }
 
+/// A readback mapping that gave no pointer (a device lost under memory
+/// pressure beside a game) is an error, never a read through null.
+#[cfg(test)]
+fn mapped(p: *mut std::ffi::c_void) -> Result<(), String> {
+    if p.is_null() {
+        Err("Map gave no pointer (device lost or out of memory)".into())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_mapping_without_a_pointer_is_an_error() {
+    assert!(mapped(std::ptr::null_mut()).unwrap_err().contains("no pointer"));
+    let mut word = 0u32;
+    assert!(mapped((&raw mut word).cast()).is_ok());
+}
+
 fn err(e: windows::core::Error) -> String {
     e.message().to_string()
 }
@@ -748,6 +767,7 @@ impl<'a> RootUav<'a> {
         unsafe {
             let mut p = std::ptr::null_mut();
             self.readback.Map(0, None, Some(&mut p)).map_err(err)?;
+            mapped(p)?;
             let n = back.len();
             back.copy_from_slice(std::slice::from_raw_parts(p.cast::<u32>(), n));
             self.readback.Unmap(0, None);
@@ -1091,6 +1111,7 @@ impl Host {
             }
             let mut p = std::ptr::null_mut();
             readback.Map(0, None, Some(&mut p)).map_err(err)?;
+            mapped(p)?;
             let mut out = Vec::with_capacity((w * h) as usize);
             for y in 0..h as usize {
                 let row = std::slice::from_raw_parts(
@@ -1761,10 +1782,15 @@ impl Host {
                 }
                 std::thread::yield_now();
             }
+            // A removed device completes every fence (u64::MAX): read nothing back from it.
+            if let Err(e) = dev.GetDeviceRemovedReason() {
+                return Err(format!("device removed: {}", err(e)));
+            }
             let mut out = Vec::new();
             for (_, size, n, rb) in &uavs {
                 let mut p = std::ptr::null_mut();
                 rb.Map(0, None, Some(&mut p)).map_err(err)?;
+                mapped(p)?;
                 let words = match size {
                     Some((w, h)) => {
                         let words = *n as usize;
