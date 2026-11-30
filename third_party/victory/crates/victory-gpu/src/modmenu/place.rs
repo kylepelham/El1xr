@@ -93,6 +93,11 @@ pub fn spot(
     if let Some(s) = land_spot(p, fwd, &STEPS, |x, y| dry(call, x, y, p[2] + PROBE_UP)) {
         return Some((s, heading, "land beside the player"));
     }
+    road(call, p, heading)
+}
+
+/// The nearest road node with dry ground, within [`ROAD_MAX`], and the road's heading there.
+pub fn road(call: &mut Call, p: [f32; 3], heading: f32) -> Option<([f32; 3], f32, &'static str)> {
     let mut node = [0f32; 4];
     let mut h = [0f32; 4];
     let [a, b] = pack(p);
@@ -126,6 +131,34 @@ pub fn spot(
         if nh.is_finite() { nh } else { heading },
         "the nearest road",
     ))
+}
+
+/// Moves the player to the nearest road (trainer word `road`): a known road spot for spawn tests
+/// and the menu's "Teleport to nearest road".
+pub fn to_road(call: &mut Call, player: [u64; 2]) -> (bool, String) {
+    let Some(p) = call(GET_ENTITY_COORDS, &[player[0], player[1], 0]).map(unpack) else {
+        return (false, "road: no player position".into());
+    };
+    let Some((s, h, _)) = road(call, p, 0.0) else {
+        return (
+            false,
+            format!("road: no dry road node within {ROAD_MAX} m of {}", show(p)),
+        );
+    };
+    let [a, b] = pack([s[0], s[1], s[2] + 1.0]);
+    let r = call(
+        SET_ENTITY_COORDS,
+        &[player[0], player[1], a, b, 0, 0, 0, 0, 0],
+    );
+    let _ = call(SET_ENTITY_HEADING, &[player[0], player[1], f(h)]);
+    (
+        r.is_some(),
+        format!(
+            "road: player moved from {} to {} heading {h:.0}",
+            show(p),
+            show(s)
+        ),
+    )
 }
 
 /// Moves `vehicle` to dry land near `player` and wakes it; the line for the log.

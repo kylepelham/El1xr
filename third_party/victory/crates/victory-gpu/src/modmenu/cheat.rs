@@ -546,6 +546,7 @@ pub const EXTRAS: &[&str] = &[
     "infinite ammo on",
     "infinite ammo off",
     "engine on",
+    "road",
     "engine off",
     "replace spawn on",
     "replace spawn off",
