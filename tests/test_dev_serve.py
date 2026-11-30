@@ -407,6 +407,27 @@ def test_streaming_settles_once_reads_fall_off_for_two_windows():
     assert st.done_at == 30.0, "a burst back over half the peak starts the count again"
 
 
+def test_streaming_that_holds_level_after_its_peak_settles_without_the_whole_wait():
+    # 2026-11-30 heappass 192209: 143 MB/s, then 72-104 for good; it waited the whole SETTLE_WAIT_S (45 s).
+    st = dev_serve.Streaming(0.0)
+    for t, mbs in ((5, 143.0), (10, 105.0), (15, 57.0), (20, 104.0), (25, 75.0)):
+        st.line(DS.format(mbs=mbs), float(t))
+    assert st.done_at is None, "104 then 75: still falling"
+    st.line(DS.format(mbs=74.0), 30.0)
+    assert st.done_at == 30.0 and st.how == "flat"
+    st = dev_serve.Streaming(0.0)
+    for t, mbs in ((5, 40.0), (10, 30.0), (15, 30.0)):
+        st.line(DS.format(mbs=mbs), float(t))
+    assert st.done_at is None, "level, but not before STREAM_FLAT_FROM_S"
+    st = dev_serve.Streaming(0.0)
+    for t, mbs in ((5, 500.0), (25, 400.0), (30, 400.0), (35, 390.0)):
+        st.line(DS.format(mbs=mbs), float(t))
+    assert st.done_at is None, "a heavy level (a drive) is not settled"
+    st = dev_serve.Streaming(0.0)
+    for t, mbs in ((5, 90.0), (10, 30.0), (15, 20.0)):
+        st.line(DS.format(mbs=mbs), float(t))
+    assert st.done_at == 15.0 and st.how == "quiet"
+
 def test_a_teleport_settles_on_streaming_and_a_measure_only_request_does_not_wait(tmp_path):
     s, _ = server(tmp_path)
     root = tmp_path / "serve"
@@ -787,3 +808,53 @@ def test_a_request_stopped_at_its_refusal_is_answered_refused_and_only_its_appli
     assert r["skipped"] == ["set VICTORY_C=1", "script teleport=1,2,3"]
     undo = [p.read_text(encoding="utf-8").split() for p in inbox.glob("*.req")]
     assert undo == [["set", "VICTORY_A="]], "B was refused and C skipped: neither changed"
+
+
+def test_a_teleport_put_back_during_its_settle_is_sent_again_at_once(tmp_path):
+    # 2026-11-30: 13 put-back teleports were found only after a whole settle (13-15 s) and settled again.
+    s, printed = server(tmp_path)
+    s.place_check = True
+    root = tmp_path / "serve"
+    game = Game(root)
+    req = ask(root, script="teleport=-2381.6,-5517.2,2.4", snap=True)
+    s.feed(window(), 30.0)
+    s.feed(game.answer(), 31.0)
+    s.feed(TP_OK, 32.0)
+    assert s.job.phase == "settle"
+    game.answer()
+    assert game.seen[-1] == ["script where"], "the position is read during the settle"
+    s.feed(DOCK, 33.0)
+    s.feed(DS.format(mbs=90.0), 35.0)
+    game.answer()
+    assert game.seen[-1] == ["script where"] and s.job.phase == "settle", "every WHERE_POLL_S"
+    s.feed(HOUSE, 36.0)
+    assert s.job.phase == "trainer"
+    game.answer()
+    assert game.seen[-1] == ["script teleport=-2381.6,-5517.2,2.4"]
+    assert any("teleport undone" in p and "during the settle" in p for p in printed), printed
+    s.feed(TP_OK, 37.0)
+    assert s.job.phase == "settle" and s.job.where is None, "the put-back position is not read again"
+    s.feed(DS.format(mbs=90.0), 42.0)
+    s.feed(DS.format(mbs=10.0), 47.0)
+    s.feed(DS.format(mbs=9.0), 52.0)
+    assert s.job.phase == "place"
+    game.answer()
+    s.feed(DOCK, 53.0)
+    game.answer()
+    s.feed(saved(png(tmp_path / "snaps" / "snap-1.png")), 54.0)
+    r = json.loads((root / "results" / f"{req['id']}.json").read_text())
+    assert r["ok"] and len(r["teleport_undone"]) == 1 and r["teleport_undone"][0]["when"] == "during the settle"
+    assert r["phases_s"]["settle"] == 19.0, "4 s of the first settle, not a whole one, plus the second"
+
+
+def test_an_old_launch_reads_the_position_only_after_the_settle(tmp_path):
+    s, _ = server(tmp_path)
+    s.place_check = True
+    root = tmp_path / "serve"
+    game = Game(root)
+    ask(root, script="teleport=-2381.6,-5517.2,2.4", snap=True)
+    s.feed(window(), 30.0)
+    s.feed(game.answer(), 31.0 + dev_serve.WHERE_POLL_UNTIL_S)
+    s.feed(TP_OK, 32.0 + dev_serve.WHERE_POLL_UNTIL_S)
+    game.answer()
+    assert s.job.phase == "settle" and game.seen[-1] != ["script where"]
