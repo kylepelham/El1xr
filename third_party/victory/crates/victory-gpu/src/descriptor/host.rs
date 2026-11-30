@@ -37,6 +37,8 @@ mod slot_steps_bench;
 pub(crate) mod live_watch;
 pub(crate) mod due_index;
 pub(crate) mod queue_marks;
+/// (cpuhot, #469) `VICTORY_QUEUE_INBOX=1`: the queue's writes left in an inbox while its lock is held.
+pub(crate) mod queue_inbox;
 mod recheck_tail;
 pub(crate) mod remade_safe;
 pub(crate) mod safe_show;
@@ -278,7 +280,7 @@ pub(crate) struct HostHeap {
     /// are due: such a texture is uploaded when a draw reads it through a
     /// table; one a shader picks by a computed index is brought up to date
     /// from here ([`HostHeap::texture_slots_due`]).
-    textures: Mutex<TextureQueue>,
+    textures: queue_inbox::QueueLock,
     /// What `textures`' slots hold, read without its lock
     /// ([`queue_marks::QueueMarks`]).
     marks: std::sync::Arc<queue_marks::QueueMarks>,
@@ -312,7 +314,7 @@ pub(crate) struct HostHeap {
     /// the set's lock for nothing. A bit that is not set says the slot is
     /// not in the set (the slot may be in it with the bit set, which only
     /// costs the lock); dynamic slots and sampler heaps have none.
-    slot_flags: Vec<std::sync::atomic::AtomicU8>,
+    slot_flags: std::sync::Arc<[std::sync::atomic::AtomicU8]>,
     /// The title memory each placed texture view of this heap describes,
     /// by slot and by address ([`Spans`]): which slots a newer view of
     /// other memory there makes stale, and which to look at again when the
@@ -2091,6 +2093,9 @@ impl HostHeap {
                 Some((buffer, gpu, data as usize))
             })
             .flatten();
+        let slot_flags: std::sync::Arc<[std::sync::atomic::AtomicU8]> = (0..if sampler { 0 } else { count })
+            .map(|_| std::sync::atomic::AtomicU8::new(0))
+            .collect();
         let marks = std::sync::Arc::new(queue_marks::QueueMarks::new(if sampler {
             0
         } else {
@@ -2123,7 +2128,7 @@ impl HostHeap {
             ranges: (!sampler).then(buffer_ranges::make).flatten(),
             buffers: Mutex::default(),
             changed: Mutex::default(),
-            textures: Mutex::new(TextureQueue::with_marks(marks.clone())),
+            textures: queue_inbox::QueueLock::new(TextureQueue::with_marks(marks.clone()), slot_flags.clone()),
             marks,
             due_hints: [const { std::sync::atomic::AtomicUsize::new(0) }; 3],
             tabled: (0..if sampler { 0 } else { count })
@@ -2135,9 +2140,7 @@ impl HostHeap {
             table_any: (0..if sampler || !super::tabled_all::on() { 0 } else { count })
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
                 .collect(),
-            slot_flags: (0..if sampler { 0 } else { count })
-                .map(|_| std::sync::atomic::AtomicU8::new(0))
-                .collect(),
+            slot_flags,
             placed: {
                 let spans = std::sync::Arc::<Mutex<Spans>>::default();
                 if !sampler {
@@ -3641,12 +3644,19 @@ impl HostHeap {
     fn slot_may(&self, index: u32, bit: u8) -> bool {
         self.slot_flags
             .get(index as usize)
-            .is_none_or(|f| f.load(std::sync::atomic::Ordering::Relaxed) & bit != 0)
+            .is_none_or(|f| {
+                // (`VICTORY_QUEUE_INBOX`) A write waiting in the inbox: may be queued.
+                let pending = if bit == SLOT_IN_TEXTURES { queue_inbox::PENDING_MASK } else { 0 };
+                f.load(std::sync::atomic::Ordering::Relaxed) & (bit | pending) != 0
+            })
     }
 
     /// Whether the queue's slots hold title slot `index`, by its marks
     /// ([`queue_marks::QueueMarks`]), without its lock; `None`: ask the queue.
     fn queued(&self, index: u32) -> Option<bool> {
+        if queue_inbox::pending(&self.slot_flags, index) {
+            return None;
+        }
         self.marks.get(index).map(|write| write != 0)
     }
 
@@ -3696,22 +3706,20 @@ impl HostHeap {
             queue_marks::not_taken(queue_marks::WRITE);
             return;
         }
-        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-        if keeps {
+        // The slot's flag goes with the note, under the queue's lock: out of
+        // the queue, nothing to take out here until it is written again
+        // ([`HostHeap::note_buffer_into`]).
+        self.textures.send(if keeps {
             let due = if lately && !seen {
                 TABLED_WRITES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 frame + TABLED_GRACE
             } else {
                 0
             };
-            textures.written(index, frame, due, seen);
-            self.note_slot(index, SLOT_IN_TEXTURES, true);
+            queue_inbox::Note::Written(index, frame, due, seen)
         } else {
-            textures.remove(index);
-            // Out of the queue: nothing to take out here until it is
-            // written again ([`HostHeap::note_buffer_into`]).
-            self.note_slot(index, SLOT_IN_TEXTURES, false);
-        }
+            queue_inbox::Note::Remove(index)
+        });
     }
 
     /// The title slots that hold buffer views.

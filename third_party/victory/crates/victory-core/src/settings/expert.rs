@@ -324,6 +324,7 @@ pub(super) const EXPERT: &[(&str, Apply)] = &[
     ("VICTORY_PSO_CANON", Apply::Restart),
     ("VICTORY_PSO_DUPES", Apply::Restart),
     ("VICTORY_QUEUE_HOST_TEXTURES", Apply::Live),
+    ("VICTORY_QUEUE_INBOX", Apply::Live),
     ("VICTORY_QUEUE_MARKS", Apply::Live),
     ("VICTORY_QUEUE_WAIT", Apply::Restart),
     ("VICTORY_QUIET_BACK_TOGETHER", Apply::Restart),
