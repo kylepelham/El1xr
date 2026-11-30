@@ -396,6 +396,13 @@ fn done(s: &mut State, ok: bool, line: &str) {
     });
 }
 
+/// Whether the last request has its outcome and nothing else is asked or under way (a vehicle
+/// made and seated: the trainer script's vehicle step may end its wait).
+pub fn settled() -> bool {
+    let s = lock(&STATE);
+    s.result.is_some() && s.wants.is_empty() && matches!(s.phase, Phase::Idle)
+}
+
 /// The outcome of the last request since it was made, once (the trainer script's check).
 pub fn take_result() -> Option<Result<String, String>> {
     lock(&STATE).result.take()
