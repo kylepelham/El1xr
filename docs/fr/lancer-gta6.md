@@ -85,7 +85,7 @@ Sans manette, le clavier en fait office tant que la fenêtre du jeu a le focus :
 
 Maintenez chaque touche un instant : le jeu lit les commandes 30 fois par seconde, un appui très bref peut être manqué.
 
-Le mode photo (menu pause, Photo Studio) ne sait pas encore enregistrer les photos : le jeu indique que la photo n'a pas été prise. Utilisez F12 à la place.
+Le mode photo fonctionne : dans le menu pause, choisissez Photo Studio, cadrez, puis maintenez A. La photo est enregistrée en PNG dans `Images\GTA VI`, à la résolution de sortie du jeu et sans les menus (`VICTORY_PHOTO_SAVE`, activé par le lanceur).
 
 ## Les réglages qui comptent
 
