@@ -269,6 +269,7 @@ mod dlss;
 pub mod framegen;
 #[cfg(windows)]
 mod dlssg;
+mod dlssg_status;
 #[cfg(windows)]
 mod streamline;
 #[cfg(windows)]
@@ -411,6 +412,7 @@ mod wc_skip;
 mod default_back;
 #[cfg(windows)]
 mod machine_load;
+mod stall_test;
 
 #[cfg(windows)]
 pub fn place_process() {

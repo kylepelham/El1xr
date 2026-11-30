@@ -301,6 +301,12 @@ def measure(windows: list[tuple]) -> dict:
     }
 
 
+def trainer_wait_s(script: str) -> float:
+    """How long a script's steps may take to be reported: TRAINER_WAIT_S past its last timed step (`@N`), so a long
+    drive (a step every 30 s for 15 min) is not cut at 120 s while its steps still land on time."""
+    return TRAINER_WAIT_S + max((s.world_s or 0.0 for s in dev_until.trainer_steps(script)), default=0.0)
+
+
 @dataclass
 class Trainer:
     """A pushed script's steps reported in order (`trainer script: <step> ok|failed`, `trainer state:`,
@@ -309,10 +315,11 @@ class Trainer:
     steps: list[str]
     lines: list[str] = field(default_factory=list)
     failed: list[str] = field(default_factory=list)
+    wait_s: float = TRAINER_WAIT_S
 
     @classmethod
     def of(cls, script: str) -> Trainer:
-        return cls([s.text for s in dev_until.trainer_steps(script)])
+        return cls([s.text for s in dev_until.trainer_steps(script)], wait_s=trainer_wait_s(script))
 
     def line(self, line: str) -> None:
         if not self.steps:
@@ -629,8 +636,8 @@ class Server:
                 elif mode == "streaming":
                     job.streaming = Streaming(elapsed)
                 self._next(job, "settle", elapsed)
-            elif took() > TRAINER_WAIT_S:
-                self._finish(f"trainer steps not reported after {TRAINER_WAIT_S:.0f} s: {job.trainer.steps}")
+            elif took() > job.trainer.wait_s:
+                self._finish(f"trainer steps not reported after {job.trainer.wait_s:.0f} s: {job.trainer.steps}")
                 return
         if job.phase == "settle":
             done = (job.steady is None and job.streaming is None
