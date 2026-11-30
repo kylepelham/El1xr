@@ -8323,7 +8323,7 @@ mod tests {
 #[cfg(test)]
 mod mapping_tests {
     use super::{
-        SHARDS, shards, title_memory_reading, title_memory_reading_now, title_memory_reading_range,
+        SHARDS, shards, shards_of, title_memory_reading, title_memory_reading_now, title_memory_reading_range,
         title_memory_remapping, title_memory_remapping_range,
     };
     use std::sync::atomic::{AtomicBool, Ordering};
