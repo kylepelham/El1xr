@@ -86,6 +86,8 @@ struct Ctx {
     shown: bool,
     /// `VICTORY_MENU_SELFTEST`.
     selftest: Option<Selftest>,
+    /// `VICTORY_MENU_V2_DRIVE` (the trainer window only).
+    drive: Option<super::v2_drive::Drive>,
 }
 
 thread_local! {
@@ -136,6 +138,19 @@ fn poll_filter_shortcuts(keys: &mut Vec<Key>) {
     }
     if !ctrl && down(b'R' as i32) {
         keys.push(if shift { Key::ResetAll } else { Key::ResetRow });
+    }
+}
+
+/// The menu v2's own keys: Backspace goes back, F marks a favourite, / searches.
+fn poll_v2_keys(keys: &mut Vec<Key>) {
+    if down(VK_BACK) {
+        keys.push(Key::Backspace);
+    }
+    if !down(VK_CONTROL) && down(b'F' as i32) {
+        keys.push(Key::ResetRow);
+    }
+    if down(VK_OEM_2) {
+        keys.push(Key::Search);
     }
 }
 
@@ -203,12 +218,15 @@ impl Ctx {
                 keys.push(Key::Hotkey);
             }
             if self.driver.menu.open || self.driver.blocked() {
-                if self.driver.menu.filter_on && self.driver.menu.search_active {
+                if (self.driver.menu.filter_on && self.driver.menu.search_active) || self.driver.menu.v2_typing() {
                     poll_search_keys(&mut keys);
                 } else {
                     keys.extend(KEYS.iter().filter(|(vk, _)| down(*vk)).map(|&(_, k)| k));
                     if self.driver.menu.filter_on {
                         poll_filter_shortcuts(&mut keys);
+                    }
+                    if self.driver.menu.v2_view() {
+                        poll_v2_keys(&mut keys);
                     }
                 }
             }
@@ -231,6 +249,17 @@ impl Ctx {
             }
             if let Some(name) = crate::menu_shot::lapsed(SHOT_WAIT) {
                 tracing::warn!("menu selftest: {name} skipped: no frame went through the read-back present in {} s", SHOT_WAIT.as_secs());
+            }
+        }
+        if let Some(drive) = self.drive.as_mut() {
+            let t = drive.tick(now);
+            keys.extend(t.keys);
+            for out in t.out {
+                match out {
+                    Out::Log(line) => tracing::info!("{line}"),
+                    Out::Warn(line) => tracing::warn!("{line}"),
+                    Out::Grab(name) => self.shoot(name),
+                }
             }
         }
         let mut pad = PAD_DOWN.load(Relaxed) | self.spec.pressed.swap(0, Relaxed) | test_pad;
@@ -489,6 +518,14 @@ fn run(game: HWND, spec: &'static Spec) {
             .filter(|_| spec.selftest)
             .and_then(|v| super::selftest::parse(&v))
             .map(Selftest::new);
+        let drive = std::env::var(super::v2_drive::VAR)
+            .ok()
+            .filter(|_| !spec.selftest)
+            .and_then(|v| super::v2_drive::parse(&v))
+            .map(super::v2_drive::Drive::new);
+        if drive.is_some() {
+            tracing::info!("menu v2 drive: planned");
+        }
         if let Some(test) = &selftest {
             let plan = test.plan();
             let at: Vec<f64> = plan.at_ms.iter().map(|&ms| ms as f64 / 1000.0).collect();
@@ -508,6 +545,7 @@ fn run(game: HWND, spec: &'static Spec) {
                 dirty: true,
                 shown: false,
                 selftest,
+                drive,
             })
         });
         let start = Instant::now();

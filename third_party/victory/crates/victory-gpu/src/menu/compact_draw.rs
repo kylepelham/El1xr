@@ -66,6 +66,17 @@ impl Painter {
         if let Some(&(_, first)) = l.tabs.first() {
             rule(&mut bm, l, l.list.x, first.bottom(), l.list.w, RULE);
         }
+        // The menu v2 has no tabs: where it is, in their place.
+        if let Some(crumb) = menu.crumb() {
+            let r = Rect {
+                x: l.list.x,
+                y: l.header.bottom() + px(4.0),
+                w: l.list.w,
+                h: px(size::TABS_H),
+            };
+            t.mid(&mut bm, C_TAB, &crumb, l.list.x + px(size::INSET), r, LABEL);
+            rule(&mut bm, l, l.list.x, r.bottom(), l.list.w, RULE);
+        }
         let lines = menu.compact_lines(model);
         for &(i, r) in &l.rows {
             let Some(line) = lines.get(i) else { continue };

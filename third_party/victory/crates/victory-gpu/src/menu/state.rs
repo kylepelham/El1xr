@@ -167,6 +167,8 @@ pub struct Menu {
     /// The trainer's player view (`MenuModel::quick`): its tabs until its Advanced entry opens
     /// the full trainer (`advanced`), where Esc comes back.
     pub quick: bool,
+    /// The trainer's menu v2 (`VICTORY_MENU_V2`), while it is on: its pages and cursors.
+    pub v2: Option<Box<super::v2::Nav>>,
 }
 
 /// The footer's hints: the menu's own hotkey and chord, for the device last used.
@@ -269,6 +271,7 @@ impl Default for Menu {
             advanced: false,
             plain: false,
             quick: false,
+            v2: None,
         }
     }
 }
@@ -287,6 +290,9 @@ impl Menu {
     }
 
     pub fn tabs(&self, model: &dyn MenuModel) -> Vec<Tab> {
+        if self.v2_view() {
+            return Vec::new();
+        }
         if self.player_view() {
             return super::player::tabs();
         }
@@ -306,8 +312,36 @@ impl Menu {
         self.player_view() || self.quick_view()
     }
 
+    /// Whether the trainer's menu v2 shows (not the full trainer behind its Settings entry).
+    pub fn v2_view(&self) -> bool {
+        self.quick_view() && self.v2.is_some()
+    }
+
+    /// Where the menu v2 is (`Vehicles / Sports`), while it shows.
+    pub fn crumb(&self) -> Option<String> {
+        self.v2.as_ref().filter(|_| self.v2_view()).map(|n| n.crumb())
+    }
+
+    /// Whether typed keys go into the menu v2's search.
+    pub fn v2_typing(&self) -> bool {
+        self.v2.as_ref().is_some_and(|n| self.v2_view() && n.typing())
+    }
+
+    /// Turns the menu v2 on or off (its place is kept while it stays on).
+    pub fn set_v2(&mut self, on: bool) {
+        if on == self.v2.is_some() {
+            return;
+        }
+        self.v2 = on.then(Box::default);
+        self.selected = 0;
+        self.scroll = 0;
+    }
+
     /// The compact view's lines on its current tab.
     pub fn compact_lines(&self, model: &dyn MenuModel) -> Vec<super::compact::Line> {
+        if let Some(nav) = self.v2.as_ref().filter(|_| self.v2_view()) {
+            return nav.lines(model);
+        }
         match self.tab {
             Tab::Player(t) if self.player_view() => super::player::lines(model, t, super::display::primary_display_size()),
             t if self.quick_view() => super::trainer_quick::lines(model, t),
@@ -317,6 +351,9 @@ impl Menu {
 
     /// The compact view's help line for the selected row.
     pub fn compact_help(&self, model: &dyn MenuModel) -> Option<String> {
+        if let Some(nav) = self.v2.as_ref().filter(|_| self.v2_view()) {
+            return nav.help(model, self.selected);
+        }
         if self.quick_view() {
             return super::trainer_quick::help(model, self).map(str::to_string);
         }
@@ -458,6 +495,11 @@ impl Menu {
                     }
                     return true;
                 }
+                if self.quick && self.v2.is_some() {
+                    // The menu v2 opens where it was left.
+                    self.advanced = false;
+                    return true;
+                }
                 if self.quick {
                     // The trainer opens where it was left, its player view first.
                     self.advanced = false;
@@ -483,6 +525,12 @@ impl Menu {
         }
         if self.player_view() {
             return self.player_act(model, action);
+        }
+        if self.v2_view() {
+            let mut nav = self.v2.take().unwrap_or_default();
+            let changed = nav.act(self, model, action);
+            self.v2 = Some(nav);
+            return changed;
         }
         if self.quick_view() {
             return super::trainer_quick::act(self, model, action);
@@ -522,6 +570,9 @@ impl Menu {
                     self.tab = Tab::Trainer(super::trainer_quick::ADVANCED);
                     self.selected = 0;
                     self.scroll = 0;
+                    if self.v2.is_some() {
+                        self.selected = self.compact_lines(model).len().saturating_sub(1);
+                    }
                 } else {
                     self.open = false;
                 }
