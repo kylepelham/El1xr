@@ -257,6 +257,13 @@ pub(crate) fn log(card: [u64; 4], private: u64, peak_private: u64) {
     crate::heap_trim::tick();
     crate::resalloc::tick();
     crate::texpool::shared_split_tick();
+    {
+        let m = memory_status();
+        crate::ws_trim::look(m.ullAvailPhys, m.ullTotalPhys);
+    }
+    if let Some(line) = crate::tiles::shrink::summary() {
+        tracing::info!("{line}");
+    }
     let mb = |v: u64| v >> 20;
     let (charged, limit, peak) = system_commit();
     let m = memory_status();

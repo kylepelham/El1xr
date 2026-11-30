@@ -456,6 +456,8 @@ mod default_back;
 #[cfg(windows)]
 mod machine_load;
 mod stall_test;
+#[cfg(windows)]
+mod ws_trim;
 
 #[cfg(windows)]
 pub fn place_process() {

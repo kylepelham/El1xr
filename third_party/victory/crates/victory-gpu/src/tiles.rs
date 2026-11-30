@@ -62,6 +62,7 @@ pub(crate) mod batch_send;
 mod bench;
 pub(crate) mod join;
 pub(crate) mod serial;
+pub(crate) mod shrink;
 
 /// The card's tile: 64 KiB.
 const TILE: u64 = 64 << 10;
@@ -423,7 +424,17 @@ impl Tiled {
         let named = held | card;
         // The levels the card itself writes are few and are not kept
         // waiting: a write of the card's into no memory is lost.
-        let changed = self.give_locked(&mut given, queue, device, texture, named, if room { named } else { card });
+        // (lowmem #463, `VICTORY_TEXTURE_SHRINK`) Near the line the large levels get none, and at
+        // it the small ones still do (they got none: black).
+        let cap = shrink::cap();
+        let grant = if room {
+            card | shrink::allowed(&self.standard, named, cap)
+        } else if cap != 0 && shrink::under_hard() {
+            card | shrink::allowed(&self.standard, named, cap)
+        } else {
+            card
+        };
+        let changed = self.give_locked(&mut given, queue, device, texture, named, grant);
         let missing = self.without_locked(&given, named) != 0;
         (changed, missing)
     }
@@ -551,7 +562,7 @@ impl Tiled {
             ahead::no_room();
             return 0;
         }
-        let held = held & self.every_level();
+        let held = shrink::allowed(&self.standard, held & self.every_level(), shrink::cap());
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
         let mapped = ahead::on_ahead(|| self.map_locked(&mut given, queue, device, texture, held));
         given.fresh |= mapped;
