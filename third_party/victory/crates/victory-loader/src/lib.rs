@@ -26,13 +26,19 @@ mod alloc_fail;
 #[cfg(windows)]
 mod console_insn;
 mod crash;
+pub mod frame_counts;
 pub mod frame_rate;
 pub mod hud_layout;
 pub mod live_render;
 pub mod no_watchdog;
+pub mod watchdog_s;
 pub mod prepare;
 pub mod resolution;
 pub mod resolve;
+pub mod sim_free;
+pub mod sim_step;
+pub mod sim_target;
+pub mod sim_watch;
 pub mod target_pool;
 pub mod title_heap;
 #[cfg(windows)]

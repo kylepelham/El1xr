@@ -6851,6 +6851,7 @@ impl Shadow {
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
+        crate::copy_again::note(self.id, from, to);
         // (Neptune) A transient window has no CPU side: the whole pages go into a chunk of
         // pooled upload memory, to be sent as they are (no byte compare, no snapshot).
         if self.transient() {
@@ -8361,7 +8362,7 @@ fn loose_copy(start: u64, len: u64, ask: Option<u64>) -> Option<Arc<Shadow>> {
         };
         (on_card, std::ptr::null_mut(), Some(card))
     } else {
-        let (buffer, data) = host()?.shared_buffer(len)?;
+        let (buffer, data) = crate::texpool::shared_as_window(|| host()?.shared_buffer(len))?;
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
         // With room for windows on the card (`window_card_most`): shaders get a
         // buffer there, and the one just made is the CPU's side.
@@ -8517,7 +8518,7 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
             spare
         }
         None => {
-            let made = host()?.shared_buffer(width)?;
+            let made = crate::texpool::shared_as_window(|| host()?.shared_buffer(width))?;
             EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
             made
         }
