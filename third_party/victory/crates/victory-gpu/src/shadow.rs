@@ -3393,6 +3393,7 @@ pub(crate) fn wide_chunks<F: Fn(usize, usize) + Send + Sync + 'static>(
             }) as Job
         })
         .collect();
+    let _offered = crate::wide_help::offer(&next, total, chunk, work.clone() as Arc<dyn Fn(usize, usize) + Send + Sync>);
     wide(jobs);
 }
 

@@ -345,6 +345,8 @@ mod copy_again;
 mod card_compare_top;
 #[cfg(windows)]
 mod send_own_copied;
+#[cfg(windows)]
+mod wide_help;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod trace_va;
 #[cfg(windows)]

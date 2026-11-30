@@ -134,6 +134,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_FLICKER_CATCH_REGION", "Also catches a small screen region going dark for one frame."),
     ("VICTORY_FLUSH_BESIDE", "Runs end-of-submission refreshes while preludes are recorded."),
     ("VICTORY_FLUSH_FILLS_BESIDE", "Runs upload fills beside wide-flush refreshes after preludes finish."),
+    ("VICTORY_FLUSH_HELP", "The submitting thread helps with the refreshes it waits for."),
     ("VICTORY_FLUSH_ONE_PASS", "Runs a wide flush in one pass on helper threads, without barriers."),
     ("VICTORY_FLUSH_PASS_MERGE", "Runs a long refresh in the same flush pass as its copy's other steps."),
     ("VICTORY_FLUSH_PASS_ORDER", "Flush passes hand out their longest tasks first."),
