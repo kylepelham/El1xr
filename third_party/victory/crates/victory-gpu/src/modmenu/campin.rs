@@ -25,6 +25,9 @@ pub const CREATE_CAMERA_WITH_PARAMS: u64 = 0xd81d_29f4_6746_6460;
 pub const DESTROY_CAM: u64 = 0x2802_aeba_b198_1f49;
 pub const DOES_CAM_EXIST: u64 = 0x89b0_28fb_eac5_2ba8;
 pub const SET_CAM_ACTIVE: u64 = 0x9ec7_ff37_78d6_a435;
+pub const SET_CAM_COORD: u64 = 0x611b_6219_0611_82be;
+pub const SET_CAM_ROT: u64 = 0xf528_78e6_9c20_597e;
+pub const SET_CAM_FOV: u64 = 0x7726_2bd6_d899_91a6;
 pub const IS_CAM_RENDERING: u64 = 0x3ac9_2c60_bbea_0759;
 pub const RENDER_SCRIPT_CAMS: u64 = 0x1b6b_d1b0_ccd7_ee98;
 pub const GET_FINAL_RENDERED_CAM_COORD: u64 = 0x13d4_be90_acad_1fda;
@@ -35,12 +38,15 @@ pub const GET_GAMEPLAY_CAM_ROT: u64 = 0xa7d6_a859_fdad_2d4a;
 pub const GET_GAMEPLAY_CAM_FOV: u64 = 0x3113_91af_0956_91a5;
 
 /// The natives that run with a lent script thread.
-const LENT: [u64; 5] = [
+const LENT: [u64; 8] = [
     CREATE_CAMERA_WITH_PARAMS,
     DESTROY_CAM,
     DOES_CAM_EXIST,
     SET_CAM_ACTIVE,
     RENDER_SCRIPT_CAMS,
+    SET_CAM_COORD,
+    SET_CAM_ROT,
+    SET_CAM_FOV,
 ];
 
 /// Camera types tried in order (joaat of the metadata name; the native reads a 32-bit hash).
@@ -169,6 +175,9 @@ pub fn here(call: &mut Native) -> Result<String, String> {
     ))
 }
 
+/// Finds the title's camera types ([`super::camtypes::scan`]).
+pub type Scan<'a> = dyn FnMut() -> Result<Vec<super::camtypes::Kind>, String> + 'a;
+
 /// The held camera.
 #[derive(Debug, Default)]
 pub struct Pin {
@@ -180,6 +189,12 @@ pub struct Pin {
     check: u32,
     /// Whether the last check found the camera rendering (logged on a change only).
     rendering: bool,
+    /// Type hashes found in the registry (with their class), once the named ones failed.
+    found: Option<Vec<(u32, u32)>>,
+    /// Types that made no camera, or one that did not show the pose.
+    bad: Vec<u32>,
+    /// The type that pinned last (tried first next time).
+    good: Option<u32>,
     /// The last pin's or release's line, for the script's check (taken).
     pub line: Option<Result<String, String>>,
 }
@@ -188,9 +203,22 @@ fn cell(handle: i64) -> u64 {
     handle as u64
 }
 
+fn type_name(ty: u32) -> String {
+    TYPES
+        .iter()
+        .find(|t| t.0 == ty)
+        .map_or_else(|| format!("type {ty:08x}"), |t| format!("{} {ty:08x}", t.1))
+}
+
 impl Pin {
     /// One game tick: makes the screen's camera `want` (or the game's own with `None`).
-    pub fn tick(&mut self, want: Option<Pose>, call: &mut Native, log: &mut dyn FnMut(String)) {
+    pub fn tick(
+        &mut self,
+        want: Option<Pose>,
+        call: &mut Native,
+        scan: &mut Scan,
+        log: &mut dyn FnMut(String),
+    ) {
         if let Some((p, n)) = &mut self.failed {
             if want != Some(*p) {
                 self.failed = None;
@@ -199,6 +227,7 @@ impl Pin {
                 return;
             } else {
                 self.failed = None;
+                self.bad.clear();
             }
         }
         match (want, self.held) {
@@ -217,7 +246,7 @@ impl Pin {
                     self.release(cam, call);
                     self.held = None;
                 }
-                match self.create(p, call) {
+                match self.create(p, call, scan, log) {
                     Ok((cam, ty)) => {
                         self.held = Some((p, cam, ty));
                         self.verify = Some(VERIFY_TICKS);
@@ -249,14 +278,15 @@ impl Pin {
         let Some((p, cam, ty)) = self.held else {
             return;
         };
-        let name = TYPES.iter().find(|t| t.0 == ty).map_or("?", |t| t.1);
+        let name = type_name(ty);
         let (l, ok) = match on_screen(call) {
             Ok(s) => {
                 let (m, d) = (dist(s.pos, p.pos), deg(s.rot, p.rot));
                 let ok = m <= NEAR_M && d <= NEAR_DEG;
                 (
                     format!(
-                        "pinned at cam={} (camera {cam} {name}; on screen cam={}: {m:.3} m, {d:.2} deg off)",
+                        "{} at cam={} (camera {cam} {name}; on screen cam={}: {m:.3} m, {d:.2} deg off)",
+                        if ok { "pinned" } else { "not shown" },
                         p.text(),
                         s.text()
                     ),
@@ -264,12 +294,23 @@ impl Pin {
                 )
             }
             Err(e) => (
-                format!("pinned at cam={} (camera {cam} {name}; {e})", p.text()),
+                format!("not shown at cam={} (camera {cam} {name}; {e})", p.text()),
                 false,
             ),
         };
         log(format!("trainer cam: {l}"));
-        self.line = Some(if ok { Ok(l) } else { Err(l) });
+        if ok {
+            self.good = Some(ty);
+            self.line = Some(Ok(l));
+        } else {
+            // The next tick tries the next type.
+            self.release(cam, call);
+            self.held = None;
+            self.bad.push(ty);
+            if self.good == Some(ty) {
+                self.good = None;
+            }
+        }
     }
 
     fn hold(&mut self, cam: i64, call: &mut Native, log: &mut dyn FnMut(String)) {
@@ -304,35 +345,51 @@ impl Pin {
         }
     }
 
-    fn create(&mut self, p: Pose, call: &mut Native) -> Result<(i64, u32), String> {
-        let [a, b] = pack(p.pos);
-        let [c, d] = pack(p.rot);
-        let mut tried = Vec::new();
-        for (ty, name) in TYPES {
-            let args = [
-                u64::from(ty),
-                a,
-                b,
-                c,
-                d,
-                u64::from(p.fov.to_bits()),
-                1,
-                ROT_ORDER,
-            ];
-            let r = call(CREATE_CAMERA_WITH_PARAMS, &args)
-                .ok_or("CREATE_CAMERA_WITH_PARAMS not called (no script thread to lend, faulted or not in this build)")?;
-            let cam = i64::from(r[0] as u32 as i32);
-            let exists =
-                cam >= 0 && call(DOES_CAM_EXIST, &[cell(cam)]).is_some_and(|r| r[0] & 1 == 1);
-            if !exists {
-                tried.push(format!("{name} gave {cam}"));
+    /// The types to try, in order, without the ones that failed this pose.
+    fn candidates(&self) -> Vec<u32> {
+        let mut v: Vec<u32> = self.good.into_iter().collect();
+        v.extend(TYPES.iter().map(|t| t.0));
+        v.extend(self.found.iter().flatten().map(|t| t.0));
+        let mut seen = Vec::new();
+        v.retain(|t| !self.bad.contains(t) && !seen.contains(t) && {
+            seen.push(*t);
+            true
+        });
+        v
+    }
+
+    fn create(
+        &mut self,
+        p: Pose,
+        call: &mut Native,
+        scan: &mut Scan,
+        log: &mut dyn FnMut(String),
+    ) -> Result<(i64, u32), String> {
+        loop {
+            if let Some(ty) = self.candidates().first().copied() {
+                match make(ty, p, call) {
+                    Ok(cam) => return Ok((cam, ty)),
+                    Err(e) => {
+                        log(format!("trainer cam: {} made no camera ({e})", type_name(ty)));
+                        self.bad.push(ty);
+                    }
+                }
                 continue;
             }
-            call(SET_CAM_ACTIVE, &[cell(cam), 1]).ok_or("SET_CAM_ACTIVE not called")?;
-            call(RENDER_SCRIPT_CAMS, &[1, 0, 0, 1, 0, 0]).ok_or("RENDER_SCRIPT_CAMS not called")?;
-            return Ok((cam, ty));
+            if self.found.is_some() {
+                return Err(format!("no type made a camera showing it ({} tried)", self.bad.len()));
+            }
+            match scan() {
+                Ok(kinds) => {
+                    log(format!("trainer cam: scan {}", super::camtypes::summary(&kinds)));
+                    self.found = Some(super::camtypes::order(&kinds));
+                }
+                Err(e) => {
+                    log(format!("trainer cam: scan found no camera types ({e})"));
+                    self.found = Some(Vec::new());
+                }
+            }
         }
-        Err(format!("no camera made: {}", tried.join(", ")))
     }
 
     fn release(&self, cam: i64, call: &mut Native) {
@@ -340,6 +397,26 @@ impl Pin {
         call(SET_CAM_ACTIVE, &[cell(cam), 0]);
         call(DESTROY_CAM, &[cell(cam), 0]);
     }
+}
+
+/// Makes a camera of type `ty` at `p`, active and rendering. The pose is given at creation and
+/// again through SET_CAM_COORD/ROT/FOV, for types that take it only one way.
+fn make(ty: u32, p: Pose, call: &mut Native) -> Result<i64, String> {
+    let [a, b] = pack(p.pos);
+    let [c, d] = pack(p.rot);
+    let fov = u64::from(p.fov.to_bits());
+    let args = [u64::from(ty), a, b, c, d, fov, 1, ROT_ORDER];
+    let r = call(CREATE_CAMERA_WITH_PARAMS, &args).ok_or("not called: no script thread to lend, or faulted")?;
+    let cam = i64::from(r[0] as u32 as i32);
+    if cam < 0 || !call(DOES_CAM_EXIST, &[cell(cam)]).is_some_and(|r| r[0] & 1 == 1) {
+        return Err(format!("gave {cam}"));
+    }
+    call(SET_CAM_COORD, &[cell(cam), a, b, 0]);
+    call(SET_CAM_ROT, &[cell(cam), c, d, ROT_ORDER, 0]);
+    call(SET_CAM_FOV, &[cell(cam), fov]);
+    call(SET_CAM_ACTIVE, &[cell(cam), 1]).ok_or("SET_CAM_ACTIVE not called")?;
+    call(RENDER_SCRIPT_CAMS, &[1, 0, 0, 1, 0, 0]).ok_or("RENDER_SCRIPT_CAMS not called")?;
+    Ok(cam)
 }
 
 /// The camera native in progress that runs with a lent script thread (0: none).
@@ -429,8 +506,11 @@ pub fn tick(call: &mut Native) {
         live.pin.line = Some(l);
     }
     let want = live.switch.1.or(live.script);
-    live.pin
-        .tick(want, &mut lent, &mut |l| tracing::info!("{l}"));
+    let mut scan = || {
+        let base = super::image_base().ok_or("image base not known")?;
+        super::camtypes::scan(&super::vehicle::live_read, base)
+    };
+    live.pin.tick(want, &mut lent, &mut scan, &mut |l| tracing::info!("{l}"));
 }
 
 #[cfg(test)]
@@ -445,6 +525,10 @@ mod tests {
         rendering: bool,
         calls: Vec<u64>,
         bad_types: Vec<u32>,
+        /// Types whose cameras exist but never reach the screen.
+        blind_types: Vec<u32>,
+        /// What the registry scan gives (none: it fails).
+        kinds: Option<Vec<super::super::camtypes::Kind>>,
     }
 
     impl Fake {
@@ -503,7 +587,8 @@ mod tests {
         }
 
         fn shown(&self) -> Pose {
-            match self.cams.iter().find(|c| c.3).filter(|_| self.rendering) {
+            let blind = |c: &&(i32, u32, Pose, bool)| self.blind_types.contains(&c.1);
+            match self.cams.iter().find(|c| c.3 && !blind(c)).filter(|_| self.rendering) {
                 Some(c) => c.2,
                 None => GAME,
             }
@@ -518,8 +603,10 @@ mod tests {
 
     fn run(pin: &mut Pin, f: &mut Fake, want: Option<Pose>, ticks: u32) -> Vec<String> {
         let mut lines = Vec::new();
+        let kinds = f.kinds.clone();
         for _ in 0..ticks {
-            pin.tick(want, &mut |h, a| f.call(h, a), &mut |l| lines.push(l));
+            let mut scan = || kinds.clone().ok_or_else(|| "nothing readable".to_string());
+            pin.tick(want, &mut |h, a| f.call(h, a), &mut scan, &mut |l| lines.push(l));
         }
         lines
     }
@@ -580,7 +667,8 @@ mod tests {
         };
         let mut pin = Pin::default();
         let lines = run(&mut pin, &mut f, Some(want), VERIFY_TICKS + 2);
-        assert!(lines[0].contains(TYPES[1].1), "{lines:?}");
+        assert!(lines[0].starts_with("trainer cam: DEFAULT_SCRIPTED_CAMERA 019286a9 made no camera (gave -1)"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("trainer cam: pinned") && l.contains(TYPES[1].1)), "{lines:?}");
         assert_eq!(f.shown(), want);
     }
 
@@ -593,13 +681,33 @@ mod tests {
         };
         let mut pin = Pin::default();
         let lines = run(&mut pin, &mut f, Some(want), 100);
-        assert_eq!(lines.len(), 1, "{lines:?}");
-        assert!(
-            lines[0].starts_with("trainer cam: not pinned"),
-            "{}",
-            lines[0]
-        );
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert_eq!(lines[2], "trainer cam: scan found no camera types (nothing readable)");
+        assert!(lines[3].starts_with("trainer cam: not pinned"), "{}", lines[3]);
         assert_eq!(f.shown(), GAME);
+    }
+
+    #[test]
+    fn when_the_named_types_fail_the_registry_types_are_tried_until_one_shows_the_pose() {
+        use super::super::camtypes::{CAMERA_CLASS, Kind};
+        let want = Pose::parse("7,8,9,-20,0,45,55").unwrap();
+        let mut f = Fake {
+            bad_types: TYPES.iter().map(|t| t.0).collect(),
+            blind_types: vec![0x5c41_0001],
+            kinds: Some(vec![
+                Kind { class: 0x5c41, parent: CAMERA_CLASS, names: vec![0x5c41_0001, 0x5c41_0002] },
+                Kind { class: 0xf1f1, parent: 0x5c41, names: vec![0xf1f1_0001] },
+                Kind { class: 0x0b1d, parent: 0xb1d0, names: vec![0x0b1d_0001] },
+            ]),
+            ..Fake::default()
+        };
+        let mut pin = Pin::default();
+        let lines = run(&mut pin, &mut f, Some(want), 3 * VERIFY_TICKS);
+        assert!(lines[2].starts_with("trainer cam: scan 4 camera types in 3 classes"), "{lines:?}");
+        assert!(lines[3].starts_with("trainer cam: not shown at") && lines[3].contains("type 5c410001"), "{lines:?}");
+        assert!(lines[4].starts_with("trainer cam: pinned at") && lines[4].contains("type 0b1d0001"), "{lines:?}");
+        assert_eq!(lines.len(), 5, "{lines:?}");
+        assert_eq!(f.shown(), want);
     }
 
     #[test]

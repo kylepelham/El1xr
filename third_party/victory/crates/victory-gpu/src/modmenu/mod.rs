@@ -39,6 +39,7 @@
 
 pub mod candidates;
 pub mod campin;
+pub mod camtypes;
 pub mod census;
 pub mod clock;
 pub mod finder;
