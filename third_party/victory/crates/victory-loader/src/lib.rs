@@ -34,6 +34,7 @@ pub mod watchdog_s;
 pub mod prepare;
 pub mod resolution;
 pub mod resolve;
+pub mod sim_step;
 pub mod target_pool;
 pub mod title_heap;
 #[cfg(windows)]

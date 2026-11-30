@@ -207,6 +207,10 @@ pub fn run(
         let live_res = unsafe {
             victory_loader::live_render::arm(image.base(), size, take && upscale_mode.is_some())
         };
+        // VICTORY_SIM_MAX_STEP_MS (Live; the title's 1/15 s without it): the
+        // longest step its game timers take per frame.
+        // SAFETY: as above; the image stays mapped for the run.
+        unsafe { victory_loader::sim_step::arm(image.base(), size) };
         // The settings that can then change live (the in-game menu's).
         crate::live_hooks::register(take && upscale_mode.is_some(), live_res);
         // VICTORY_UPSCALE_LIVE_TEST (off without it): live upscale changes on a timer.
