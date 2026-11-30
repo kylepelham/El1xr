@@ -39,6 +39,7 @@ mod packed;
 mod refit;
 #[cfg(test)]
 mod refit_bench;
+mod pooled;
 mod safe;
 mod trace_quality;
 
@@ -105,6 +106,9 @@ struct Structure {
     /// Refits in a row since its last build from scratch
     /// (`VICTORY_NATIVE_BVH_REBUILD_REFITS`, [`trace_quality`]).
     refits: u32,
+    /// Its buffer is also a copy's ([`copy`]): a build into it makes a new
+    /// one rather than change the copy (`VICTORY_NATIVE_BVH_SAFE`).
+    shared: bool,
 }
 
 /// Structures neither built nor named by a top level for this many frames
@@ -115,6 +119,9 @@ const IDLE_FRAMES: u64 = 300;
 /// bits) and mask (high 8) in the dword at 48, the bottom level's address
 /// at 56.
 const INSTANCE_SIZE: usize = 64;
+/// `D3D12_RAYTRACING_MAX_INSTANCES_PER_TOP_LEVEL_ACCELERATION_STRUCTURE`: a
+/// larger title count is refused before anything is sized by it.
+const MAX_INSTANCES: u32 = 1 << 24;
 const INSTANCE_MASK_AT: usize = 48;
 const INSTANCE_BLAS_AT: usize = 56;
 
@@ -127,6 +134,8 @@ struct Store {
     scratch: Option<Structure>,
     /// Buffers held past their last use and scratch arenas at rest ([`safe`]).
     held: safe::Held<ID3D12Resource>,
+    /// On-card instance arrays at rest (`VICTORY_NATIVE_BVH_POOLED`).
+    instance_pool: safe::Held<ID3D12Resource>,
 }
 
 static STORE: Mutex<Option<Store>> = Mutex::new(None);
@@ -261,10 +270,14 @@ pub fn copy(dest: u64, source: u64, mode: u32) {
     }
     let mut store = STORE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(store) = store.as_mut() else { return };
-    let Some(src) = store.by_title.get(&source) else {
+    let Some(src) = store.by_title.get_mut(&source) else {
         SKIPPED.fetch_add(1, Ordering::Relaxed);
         return;
     };
+    let safe = safe::on();
+    if safe {
+        src.shared = true;
+    }
     let alias = Structure {
         buffer: src.buffer.clone(),
         // Not counted again in the live bytes: the same buffer.
@@ -277,6 +290,7 @@ pub fn copy(dest: u64, source: u64, mode: u32) {
         shape: src.shape,
         names: src.names.clone(),
         refits: src.refits,
+        shared: safe,
     };
     store.by_title.insert(dest, alias);
     ALIASED.fetch_add(1, Ordering::Relaxed);
@@ -380,6 +394,7 @@ pub fn build(list: *const Object, builds: &[Build]) {
             by_title: HashMap::new(),
             scratch: None,
             held: safe::Held::default(),
+            instance_pool: safe::Held::default(),
         });
         let safe = safe::on();
         // Once a frame: let go of structures the title stopped using.
@@ -402,6 +417,7 @@ pub fn build(list: *const Object, builds: &[Build]) {
             if safe {
                 store.held.sweep(frame);
             }
+            store.instance_pool.sweep(frame);
         }
         if safe {
             // This call's own arena: no other list builds into it while
@@ -420,7 +436,8 @@ pub fn build(list: *const Object, builds: &[Build]) {
                     updatable: false,
                     shape: 0,
                     names: Vec::new(),
-            refits: 0,
+                    refits: 0,
+                    shared: false,
                 }
             });
         }
@@ -586,6 +603,11 @@ fn build_one(
             ..
         } => {
             // The instances from title memory, each bottom level replaced by ours.
+            if *count > MAX_INSTANCES {
+                // More than DXR allows: not instances.
+                REFUSED.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
             let n = *count as usize;
             let mut raw = vec![0u8; n * INSTANCE_SIZE];
             let on_card = gpu_instances::on();
@@ -627,8 +649,16 @@ fn build_one(
                     // SAFETY: live buffers.
                     .map(|(t, s)| (*t, unsafe { s.buffer.GetGPUVirtualAddress() }))
                     .collect();
+                if !read && safe::on() {
+                    // The card reads the instances: any bottom level kept may
+                    // be named, so none idles out while this top level is made.
+                    for st in store.by_title.values_mut().filter(|s| s.built && !s.top_built) {
+                        st.used = frame;
+                    }
+                }
+                let pool = pooled::on().then_some(&mut store.instance_pool);
                 let made = host_address(host, *instances, size)
-                    .and_then(|title_va| gpu_instances::record(device, host, title_va, *count, pairs));
+                    .and_then(|title_va| gpu_instances::record(device, host, title_va, *count, pairs, pool, frame));
                 let Some(array) = made else {
                     SKIPPED.fetch_add(1, Ordering::Relaxed);
                     return;
@@ -637,6 +667,12 @@ fn build_one(
                 // SAFETY: a live buffer.
                 let va = unsafe { array.GetGPUVirtualAddress() };
                 uploads.push(array);
+                va
+            } else if pooled::on() {
+                let Some(va) = pooled::upload(host, &raw) else {
+                    SKIPPED.fetch_add(1, Ordering::Relaxed);
+                    return;
+                };
                 va
             } else {
                 let upload = crate::host::host().and_then(|h| h.upload_buffer(size));
@@ -695,7 +731,7 @@ fn build_one(
     let fits = store
         .by_title
         .get(&dest)
-        .is_some_and(|s| s.size >= result_size);
+        .is_some_and(|s| result_fits(s.size, s.shared, result_size));
     if !fits {
         let Some(buf) = buffer(
             device,
@@ -716,6 +752,7 @@ fn build_one(
             shape: 0,
             names: Vec::new(),
             refits: 0,
+            shared: false,
         };
         if let Some(old) = store.by_title.insert(dest, fresh) {
             // The list may still read the old one: it holds it until done.
@@ -772,6 +809,7 @@ fn build_one(
             shape: 0,
             names: Vec::new(),
             refits: 0,
+            shared: false,
         };
         if let Some(old) = store.scratch.replace(fresh) {
             host.keep(&old.buffer);
@@ -853,7 +891,7 @@ fn unpacked(
         let flip = packed::flips(g.stride);
         let ix = packed::indices(g.index_buffer, tris, g.vertex_count, flip, &mut read)?;
         let bytes: Vec<u8> = ix.iter().flat_map(|i| i.to_le_bytes()).collect();
-        let Some(va) = upload(&bytes, uploads) else {
+        let Some(va) = upload(host, &bytes, uploads) else {
             return Ok(None);
         };
         PACKED_INDICES.fetch_add(1, Ordering::Relaxed);
@@ -877,7 +915,7 @@ fn unpacked(
     let vb = if g.vertex_format == packed::QUANTIZED_POSITIONS {
         let ps = packed::positions(g.vertex_buffer, g.vertex_count, stride, &mut read)?;
         let bytes: Vec<u8> = ps.iter().flatten().flat_map(|c| c.to_le_bytes()).collect();
-        let Some(va) = upload(&bytes, uploads) else {
+        let Some(va) = upload(host, &bytes, uploads) else {
             return Ok(None);
         };
         PACKED_POSITIONS.fetch_add(1, Ordering::Relaxed);
@@ -899,8 +937,19 @@ fn unpacked(
     Ok(Some((ib, vb)))
 }
 
-/// `bytes` in a fresh upload buffer held in `uploads`: its host address.
-fn upload(bytes: &[u8], uploads: &mut Vec<ID3D12Resource>) -> Option<u64> {
+/// Whether a build of `need` bytes goes into the buffer it had (`have`
+/// bytes): not when it is too small, nor when a copy shares it (the copy
+/// keeps that one).
+fn result_fits(have: u64, shared: bool, need: u64) -> bool {
+    have >= need && !shared
+}
+
+/// `bytes` in a fresh upload buffer held in `uploads` (with
+/// `VICTORY_NATIVE_BVH_POOLED`, in the list's scratch): its host address.
+fn upload(host: &crate::host::HostList, bytes: &[u8], uploads: &mut Vec<ID3D12Resource>) -> Option<u64> {
+    if pooled::on() {
+        return pooled::upload(host, bytes);
+    }
     let (buffer, data) = crate::host::host()?.upload_buffer(bytes.len().max(4) as u64)?;
     // SAFETY: the mapped upload buffer holds at least `bytes`.
     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len()) };
@@ -1054,10 +1103,10 @@ fn summary() {
         return;
     }
     *last = Some(now);
-    let (kept, held) = STORE
+    let (kept, held, pool) = STORE
         .lock()
         .ok()
-        .and_then(|s| s.as_ref().map(|s| (s.by_title.len(), s.held.counts())))
+        .and_then(|s| s.as_ref().map(|s| (s.by_title.len(), s.held.counts(), s.instance_pool.counts())))
         .unwrap_or_default();
     tracing::info!(
         bottom = BUILT_BOTTOM.swap(0, Ordering::Relaxed),
@@ -1085,6 +1134,8 @@ fn summary() {
         mb_held = held.1 >> 20,
         scratch_arenas = held.2,
         mb_scratch = held.3 >> 20,
+        pooled_arrays = pool.2,
+        mb_pooled = pool.3 >> 20,
         "native bvh: host structures built in the last 5 s"
     );
 }
@@ -1249,5 +1300,20 @@ mod tests {
         };
         assert_eq!((blas(0), mask(0)), (0xdead_0000, 0xff00_0007));
         assert_eq!((blas(1), mask(1)), (0, 0));
+    }
+
+    /// A copy shares its source's buffer: the source's next build goes into
+    /// a new one, so the copy keeps what it was made from (audit #12).
+    #[test]
+    fn a_shared_buffer_is_never_built_into_again() {
+        assert!(result_fits(1 << 20, false, 1 << 19));
+        assert!(!result_fits(1 << 20, true, 1 << 19), "a copy holds it");
+        assert!(!result_fits(1 << 18, false, 1 << 19), "too small");
+        assert!(!result_fits(0, false, 1), "an alias has no size of its own");
+    }
+
+    #[test]
+    fn the_instance_cap_is_dxr_s() {
+        assert_eq!(MAX_INSTANCES, 16_777_216);
     }
 }

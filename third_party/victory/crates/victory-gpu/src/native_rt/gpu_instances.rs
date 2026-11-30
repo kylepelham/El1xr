@@ -192,15 +192,38 @@ pub(super) fn record(
     title_va: u64,
     count: u32,
     pairs: Vec<(u64, u64)>,
+    pool: Option<&mut super::safe::Held<ID3D12Resource>>,
+    frame: u64,
 ) -> Option<ID3D12Resource> {
     let kit = kit(device)?;
     let kit = kit.lock().unwrap_or_else(|e| e.into_inner());
     let (bytes, entries) = table(pairs);
-    let (upload, data) = crate::host::host()?.upload_buffer(bytes.len() as u64)?;
-    // SAFETY: the mapped upload buffer holds at least `bytes`.
-    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len()) };
+    let table_va = if pool.is_some() {
+        super::pooled::upload(host, &bytes)?
+    } else {
+        let (upload, data) = crate::host::host()?.upload_buffer(bytes.len() as u64)?;
+        // SAFETY: the mapped upload buffer holds at least `bytes`.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len()) };
+        host.keep(&upload);
+        // SAFETY: a live buffer.
+        unsafe { upload.GetGPUVirtualAddress() }
+    };
     let size = u64::from(count.max(1)) * 64;
-    let out = super::buffer(device, size, D3D12_RESOURCE_STATE_COMMON)?;
+    // With a pool (`VICTORY_NATIVE_BVH_POOLED`): a buffer at rest long enough
+    // (its last list done, so back in `COMMON`), given back after this list.
+    let out = match pool {
+        Some(pool) => {
+            let out = match pool.take_arena(frame, size) {
+                Some((buffer, _)) => buffer,
+                None => super::buffer(device, size, D3D12_RESOURCE_STATE_COMMON)?,
+            };
+            // SAFETY: a live buffer.
+            let have = unsafe { out.GetDesc().Width };
+            pool.give_arena(frame, out.clone(), have);
+            out
+        }
+        None => super::buffer(device, size, D3D12_RESOURCE_STATE_COMMON)?,
+    };
     // SAFETY: an open list; live buffers of the sizes given; the title's
     // writes to its instances (its compute passes) are done first.
     unsafe {
@@ -209,7 +232,7 @@ pub(super) fn record(
             &host.list,
             &kit,
             title_va,
-            upload.GetGPUVirtualAddress(),
+            table_va,
             entries,
             out.GetGPUVirtualAddress(),
             count,
@@ -221,7 +244,6 @@ pub(super) fn record(
             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
         )]);
     }
-    host.keep(&upload);
     host.keep(&out);
     Some(out)
 }
