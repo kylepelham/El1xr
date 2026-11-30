@@ -44,11 +44,8 @@ pub(crate) fn line(frames: f64) {
     quiet::line(frames);
     super::look_skip::line(frames);
     gap_cost::line(frames);
-<<<<<<< HEAD
     super::refused_keep::line(frames);
-=======
     repeat::line();
->>>>>>> 1710fb4e
     super::per_submit::line(frames);
     if stats() && frames > 0.0 {
         let _journal = JOURNAL.read().unwrap_or_else(|e| e.into_inner());
