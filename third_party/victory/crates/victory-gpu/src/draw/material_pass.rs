@@ -21,7 +21,8 @@ impl State {
             Some(slots) => {
                 add(C::Slots, slots.len() as u64);
                 // `VICTORY_CHAR_KEEP_STRICT=1`: these slots show no other texture.
-                if crate::char_keep::on() {
+                // (`VICTORY_FULL_CARD_CHAR=1`: made past the room line.)
+                if crate::char_keep::on() || crate::full_card_char::on() {
                     crate::char_keep::note(&slots);
                 }
                 if crate::material_demand::on() {

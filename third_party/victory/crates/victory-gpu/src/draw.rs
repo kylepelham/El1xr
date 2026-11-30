@@ -3394,13 +3394,15 @@ impl State {
             }
         }
         // `VICTORY_MATERIAL_TEXTURE_DEMAND=1`: a character draw's textures go first next pass.
-        if !compute && (crate::material_demand::on() || crate::char_keep::on()) {
+        if !compute
+            && (crate::material_demand::on() || crate::char_keep::on() || crate::full_card_char::on())
+        {
             self.material_textures(p);
         }
         // `VICTORY_CHAR_KEEP_STRICT=1`: a bake draw's input slots are a character's too.
         if p.is_bake
             && !compute
-            && crate::char_keep::on()
+            && (crate::char_keep::on() || crate::full_card_char::on())
             && let Some(slots) = self.bake_input_slots(p)
         {
             crate::char_keep::note(&slots);
@@ -4073,7 +4075,9 @@ impl State {
                 // ready (its host copy made while the card had room).
                 let prepared = is_ready;
                 // (`VICTORY_BAKE_ROOM=1`: a bake draw's own input is made all the same.)
-                let bake_room = crate::bake_fresh::room_lets(i < pinned);
+                // (`VICTORY_FULL_CARD_CHAR=1`: so is a slot a character draw read lately.)
+                let bake_room = crate::bake_fresh::room_lets(i < pinned)
+                    || crate::full_card_char::lets(index, frame);
                 if held_and_nothing_goes_up(room, made, reupload, prepared, bake_room) {
                     if skip_walk {
                         HEAP_TEXTURES_HELD_SKIP.fetch_add(1, Ordering::Relaxed);
