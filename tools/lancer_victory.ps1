@@ -453,6 +453,11 @@ if (-not $NoTunedSettings) {
         VICTORY_HELPERS_ANY_CORE         = '1'         # submitpipe: refresh helpers on any core (ABAB flush wait -1.3/-1.8 ms, fps 17.5 -> 22.4)
         VICTORY_MEMO_TEXTURE_GEN         = '1'         # tablereuse r2: a texture let-go stales only its memo entries (ABAB -6..-23% us/bind)
         VICTORY_MEMO_WIDE                = '1'         # tablereuse r3: 64k-slot per-thread view memo (wraps -90%, misses -2..-5 pts)
+        VICTORY_SIM_FREE_STEP            = '1'
+        VICTORY_SHADER_KEY_NORMAL        = '1'
+        VICTORY_PIPELINE_COMPILE_NO_WAIT = '1'
+        VICTORY_PIPELINE_COMPILE_NO_WAIT_BACKLOG = '200'
+        VICTORY_VIEW_CACHE_FAST          = '1'
         VICTORY_MENU                     = '1'         # in-game settings menu: F9 (or View+Menu held 1 s); inert while closed
         VICTORY_MENU_PLAYER              = '1'         # F9 opens the player menu (Display/Performance/Game); the full menu is under Advanced
     }
