@@ -11,11 +11,7 @@ use std::time::{Duration, Instant};
 
 use super::queue::{Call, Outcome, Queue, Script};
 use super::{
-<<<<<<< HEAD
-    clock, finder, jump, names, ped, pedspawn, rawcall, spot, stats, teleport, vehicle, weather,
-=======
-    clock, finder, names, ped, pedspawn, rawcall, spawn, spot, stats, teleport, vehicle, weather,
->>>>>>> exp/modmenu
+    clock, finder, jump, names, ped, pedspawn, rawcall, spawn, spot, stats, teleport, vehicle, weather,
 };
 use crate::menu::model::{Applied, Apply, Info, Kind, MenuModel, SetError};
 
