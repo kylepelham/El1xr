@@ -148,6 +148,8 @@ pub mod validator;
 #[cfg(all(test, windows))]
 mod quad_lod_tests;
 #[cfg(all(test, windows))]
+mod quad_perm_tests;
+#[cfg(all(test, windows))]
 mod shaderfix_tests;
 #[cfg(all(test, windows))]
 mod valu_tests;

@@ -286,6 +286,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_PROBE_TRACE", "Runs the screen probes' ray traces as clean misses, not stale records."),
     ("VICTORY_QUAD_GUARD", "Guard divergent pixel quad reads against inactive-lane garbage/specks."),
     ("VICTORY_QUAD_HELPERS", "Pixel quad reads include helper lanes, fixing lines along edges."),
+    ("VICTORY_QUAD_PERM_FAST", "Constant-pattern quad reads read only the lanes they name."),
     ("VICTORY_RAMLINE_BESIDE", "Memory lines and heap trim off the present (present spikes)."),
     ("VICTORY_RAW_CHECK", "Skips indirect draws whose records exceed the limits."),
     ("VICTORY_RAW_INDIRECT_BARRIER", "Flushes compute-written indirect arguments before raw draws."),
