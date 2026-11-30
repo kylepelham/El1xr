@@ -308,6 +308,8 @@ pub(super) const EXPERT: &[(&str, Apply)] = &[
     ("VICTORY_PATCH_CLZERO", Apply::Restart),
     ("VICTORY_PATCH_WAITS", Apply::Restart),
     ("VICTORY_PC_DXC", Apply::Retranslate),
+    ("VICTORY_PC_HIDE_BOUND", Apply::Live),
+    ("VICTORY_PC_MENU_GUARD", Apply::Live),
     ("VICTORY_PC_SCRIPT", Apply::Live),
     ("VICTORY_PC_TRACE", Apply::Live),
     ("VICTORY_PHOTO_SAVE", Apply::Live),

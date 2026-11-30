@@ -414,6 +414,11 @@ impl Config {
         }
     }
 
+    /// Whether any binding, in either context, uses `vk`.
+    pub fn uses(&self, vk: u8) -> bool {
+        self.binds.iter().any(|b| b.vk == vk)
+    }
+
     fn bound(&self, context: Context, vk: u8) -> impl Iterator<Item = &Bind> {
         self.binds.iter().filter(move |b| {
             b.vk == vk
@@ -628,6 +633,32 @@ impl Look {
     }
 }
 
+/// `VICTORY_PC_MENU_GUARD=1`: the keys and mouse buttons an open menu (F9, the F8 trainer and its
+/// v2) used stay away from the game. While a menu has the input nothing is held; a key still held
+/// when it lets go (the Enter or Esc that closed it, an arrow, a click) is left out until it is
+/// released, so it does not land in the game as a fresh press.
+#[derive(Clone, Debug, Default)]
+pub struct MenuGuard {
+    was_blocked: bool,
+    swallowed: Vec<u8>,
+}
+
+impl MenuGuard {
+    /// Leaves out of `held` what the menu took; returns the keys left out this poll.
+    pub fn filter(&mut self, blocked: bool, held: &mut Vec<u8>) -> Vec<u8> {
+        if blocked {
+            self.was_blocked = true;
+            return std::mem::take(held);
+        }
+        if std::mem::take(&mut self.was_blocked) {
+            self.swallowed = held.clone();
+        }
+        self.swallowed.retain(|k| held.contains(k));
+        held.retain(|k| !self.swallowed.contains(k));
+        self.swallowed.clone()
+    }
+}
+
 /// Scripted mouse counts per second turned into whole counts per poll, the remainder carried.
 #[derive(Clone, Debug, Default)]
 pub struct MouseCarry {
@@ -751,6 +782,37 @@ mod tests {
         let old = "# El1xr PC controls (VICTORY_PC_CONTROLS=1). Lines: x\nall Esc = MENU\nset deg_per_count = 0.08\n";
         assert!(outdated(old));
         assert!(!outdated("foot G = A\n"), "a file of the player's own");
+    }
+
+    #[test]
+    fn keys_the_menu_took_reach_the_game_only_after_release() {
+        let mut g = MenuGuard::default();
+        let mut held = held(&["W"]);
+        assert_eq!(g.filter(false, &mut held), Vec::<u8>::new());
+        assert_eq!(held, [b'W']);
+        // The menu opens: nothing reaches the game.
+        let mut held = vec![0x0D, b'W'];
+        g.filter(true, &mut held);
+        assert!(held.is_empty());
+        // It closes with Enter still down and W held: both wait for their release.
+        let mut held = vec![0x0D, b'W'];
+        assert_eq!(g.filter(false, &mut held), [0x0D, b'W']);
+        assert!(held.is_empty());
+        let mut held = vec![b'W'];
+        g.filter(false, &mut held);
+        assert!(held.is_empty(), "W still held since the menu");
+        let mut held = vec![];
+        g.filter(false, &mut held);
+        let mut held = vec![b'W', 0x0D];
+        assert_eq!(g.filter(false, &mut held), Vec::<u8>::new());
+        assert_eq!(held, [b'W', 0x0D], "pressed again after release");
+    }
+
+    #[test]
+    fn uses_covers_both_contexts() {
+        let c = Config::default();
+        assert!(c.uses(b'W') && c.uses(0x20) && c.uses(VK_LMB) && c.uses(b'H'));
+        assert!(!c.uses(b'Z') && !c.uses(0x70));
     }
 
     #[test]
