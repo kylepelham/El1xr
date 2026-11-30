@@ -32,6 +32,12 @@ def no_commit_floor(monkeypatch):
 NAMES = b"VICTORY_AVICTORY_BVICTORY_CVICTORY_KEEP"
 
 
+@pytest.fixture(autouse=True)
+def _no_group_hold(monkeypatch):
+    """Group launches at once unless a test holds them (`GROUP_HOLD_S`)."""
+    monkeypatch.setattr(dev_gpud, "GROUP_HOLD_S", 0.0)
+
+
 def worktree(path: Path, exe: bytes = b"exe1", launcher: bytes = b"ps1", age_s: float = 3600) -> Path:
     exe_path = dev_gpud.exe_of(path)
     exe_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1800,3 +1806,99 @@ def test_a_folded_switch_the_game_refuses_goes_back_at_boot(tmp_path, monkeypatc
     r = result(root, reqs["a"]["id"])
     assert r["ok"], r
     assert r["log"].endswith("gpud_2.log") and r["session"]["restart"] == {"VICTORY_B": "1"}
+
+
+# Group hold: batching on a timeout ---------------------------------------------------------------------------------
+
+
+def _session_req(root, job, at, restart=None, **kw):
+    return submit_at(root, at, job=job, settle="none", measure=2,
+                     session={**SESSION, "restart": restart or {"VICTORY_R": "1"}}, **kw)
+
+
+def test_a_group_waits_for_three_requests_or_its_timeout_while_live_requests_are_served(tmp_path, monkeypatch):
+    monkeypatch.setattr(dev_gpud, "GROUP_HOLD_S", 600.0)
+    root = tmp_path / "serve"
+    train = worktree(tmp_path / "train")
+    ledger = dev_gpud.Ledger()
+    t0 = 100000.0
+    a = _session_req(root, "ja", t0)
+    live = submit_at(root, t0 + 1, job="jl", sets={"VICTORY_A": "1"}, measure=2)
+    key = dev_gpud.group_key(a, train)
+    held = dev_gpud.held_groups(root, train, t0 + 60)
+    assert held[key] == {"requests": 1, "jobs": ["ja"], "oldest_s": 60, "left_s": 540}
+    assert dev_gpud.choose(root, train, ledger, now=t0 + 60) is None, "the base session serves the live one meanwhile"
+    assert not dev_gpud.base_yields(root, train, ledger, now=t0 + 60)
+    assert [r["id"] for _, r in dev_gpud.serving(root, train, t0 + 60)] == [live["id"]]
+    _session_req(root, "jb", t0 + 120)
+    assert dev_gpud.choose(root, train, ledger, now=t0 + 130) is None, "two of two jobs with room: still held"
+    _session_req(root, "jc", t0 + 140)
+    assert dev_gpud.choose(root, train, ledger, now=t0 + 150) == key, "three: it launches"
+    assert dev_gpud.held_groups(root, train, t0 + 150) == {}
+    assert dev_gpud.choose(root, train, ledger, now=t0 + 150, hold_s=0) == key
+
+
+def test_a_held_group_launches_after_its_timeout_when_its_jobs_are_full_or_bumped(tmp_path, monkeypatch):
+    monkeypatch.setattr(dev_gpud, "GROUP_HOLD_S", 600.0)
+    root = tmp_path / "serve"
+    train = worktree(tmp_path / "train")
+    ledger = dev_gpud.Ledger()
+    t0 = time.time()
+    a = _session_req(root, "ja", t0)
+    key = dev_gpud.group_key(a, train)
+    assert dev_gpud.choose(root, train, ledger, now=t0 + 599) is None
+    assert dev_gpud.choose(root, train, ledger, now=t0 + 600) == key, "the oldest waited GROUP_HOLD_S"
+    other = _session_req(root, "jb", t0 + 1, restart={"VICTORY_R": "2"})
+    okey = dev_gpud.group_key(other, train)
+    assert okey in dev_gpud.held_groups(root, train, t0 + 10)
+    _session_req(root, "jb", t0 + 2, restart={"VICTORY_R": "2"})
+    assert okey not in dev_gpud.held_groups(root, train, t0 + 10), "jb has 2 queued: it can add no more"
+    third = _session_req(root, "jc", t0 + 3, restart={"VICTORY_R": "3"})
+    tkey = dev_gpud.group_key(third, train)
+    assert tkey in dev_gpud.held_groups(root, train, t0 + 10)
+    assert dev_gpud.bump(root, third["id"])
+    assert tkey not in dev_gpud.held_groups(root, train, t0 + 10), "a bumped request skips the hold"
+    assert dev_gpud.choose(root, train, ledger, now=t0 + 10) == tkey
+
+
+def test_gpud_status_names_a_held_group(tmp_path, monkeypatch):
+    monkeypatch.setattr(dev_gpud, "GROUP_HOLD_S", 600.0)
+    root = tmp_path / "serve"
+    train = worktree(tmp_path / "train")
+    _session_req(root, "ja", time.time() - 30)
+    text = "\n".join(dev_gpud.status_lines(root, train))
+    assert "held group" in text and "1 request(s) of ja" in text and "launches by 3 requests or in 5" in text
+
+
+def test_gpud_holds_a_lone_group_request_in_the_base_session_and_launches_it_when_a_third_arrives(
+        tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(dev_gpud, "GROUP_HOLD_S", 600.0)
+    reqs = []
+
+    def script(n, mon, game):
+        root = mon.server.root
+        if n == 1:
+            reqs.append(_session_req(root, "ja", time.time()))
+            reqs.append(submit_at(root, time.time(), job="jl", sets={"VICTORY_A": "1"}, measure=2))
+            serve_some(mon, game, n=6)
+            assert not mon.ended, "a held group does not end the base session"
+            reqs.append(_session_req(root, "jb", time.time()))
+            reqs.append(_session_req(root, "jc", time.time()))
+            serve_some(mon, game, t=40.0, n=4)
+            return {"boot_s": 20.0}
+        if n == 2:
+            serve_some(mon, game, n=40)
+            return {"boot_s": 20.0}
+        (root / "stop").write_text("stop")
+        serve_some(mon, game, n=1)
+        return {"boot_s": 20.0}
+
+    rc, root, launches = daemon(tmp_path, monkeypatch, script)
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert [x["restart"] for x in launches][:2] == [None, "1"]
+    live = result(root, reqs[1]["id"])
+    assert live["ok"] and live["log"].endswith("gpud_1.log"), "served while the group was held"
+    for r in (reqs[0], reqs[2], reqs[3]):
+        res = result(root, r["id"])
+        assert res["ok"] and res["log"].endswith("gpud_2.log"), "all three in one launch"

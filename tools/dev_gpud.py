@@ -86,6 +86,12 @@ LIVE_EST_S = 8.0
 SETTLE_EST_S = 20.0
 LIVE_MAX_WAIT_S = 600.0
 MAX_GROUPS_IN_ROW = 3
+# Batching on a timeout (Kyle, 2026-11-30 18:10): a group launch (~45-50 s of boot, settle and exit) waits until its
+# group holds GROUP_MIN requests, or every job in it is at its queue cap (it can add no more), or its oldest has waited
+# GROUP_HOLD_S; a bumped request skips the wait. Live requests and ready groups are served meanwhile.
+# `gpud --group-hold-s 0` turns it off.
+GROUP_MIN = 3
+GROUP_HOLD_S = 600.0
 BASE_CRASHES_MAX = 3
 EXIT_MARGIN_S = 60.0
 EMPTY_MAX = 2
@@ -246,6 +252,54 @@ def next_group(root: Path, train: Path = DEFAULT_TRAIN) -> tuple | None:
             except GpudError:
                 continue
     return None
+
+
+def hold_of(root: Path, reqs: list[dict], now: float, hold_s: float) -> dict | None:
+    """Why a group of queued session requests `reqs` waits for more before its launch (`GROUP_MIN`), or None when it
+    may launch now: a bumped request, GROUP_MIN requests, every job in it at its queue cap, or its oldest has waited
+    `hold_s`."""
+    if hold_s <= 0 or any(r.get("bumped") for r in reqs) or len(reqs) >= GROUP_MIN:
+        return None
+    oldest = max(now - float(r.get("queued_at", now)) for r in reqs)
+    if oldest >= hold_s:
+        return None
+    jobs = sorted({str(r.get("job") or "?") for r in reqs})
+    if all(dev_serve.queue_full(root, j) for j in jobs):
+        return None
+    return {"requests": len(reqs), "jobs": jobs, "oldest_s": round(oldest), "left_s": round(hold_s - oldest)}
+
+
+def held_groups(root: Path, train: Path = DEFAULT_TRAIN, now: float | None = None,
+                hold_s: float | None = None) -> dict[tuple, dict]:
+    """The session groups held back (`hold_of`), by group key."""
+    now = time.time() if now is None else now
+    hold_s = GROUP_HOLD_S if hold_s is None else hold_s
+    groups: dict[tuple, list[dict]] = {}
+    for _, r in load_queue(root):
+        if not is_session(r):
+            continue
+        try:
+            groups.setdefault(group_key(r, train), []).append(r)
+        except GpudError:
+            continue
+    return {k: h for k, reqs in groups.items() if (h := hold_of(root, reqs, now, hold_s)) is not None}
+
+
+def serving(root: Path, train: Path = DEFAULT_TRAIN, now: float | None = None,
+            hold_s: float | None = None) -> list[tuple[Path, dict]]:
+    """The queue in serving order without the requests of held groups (`held_groups`)."""
+    held = held_groups(root, train, now, hold_s)
+    if not held:
+        return load_queue(root)
+    out = []
+    for p, r in load_queue(root):
+        try:
+            if is_session(r) and group_key(r, train) in held:
+                continue
+        except GpudError:
+            pass
+        out.append((p, r))
+    return out
 
 
 def session_first(root: Path) -> bool:
@@ -534,6 +588,10 @@ def status_lines(root: Path, train: Path = DEFAULT_TRAIN, last: int = 5) -> list
     lines.append(f"queue: {len(q)}")
     for e in q:
         lines.append(f"  {e['id']} {e['kind']} {e['priority']} waited {e['waited_s']}s eta ~{e['eta_s']}s")
+    for k, h in held_groups(root, train).items():
+        lines.append(f"  held group {Path(k[0]).name} {k[1]} restart={dict(k[2])}: {h['requests']} request(s) of "
+                     f"{', '.join(h['jobs'])}, oldest waited {h['oldest_s']}s, launches by {GROUP_MIN} requests or "
+                     f"in {h['left_s']}s")
     held = deferred(root)
     if held:
         lines.append(f"deferred (waiting for a train build that knows their settings): {len(held)}")
@@ -850,27 +908,38 @@ def oldest_live_wait(root: Path, now: float | None = None) -> float | None:
     return max(waits) if waits else None
 
 
-def choose(root: Path, train: Path, ledger: Ledger, now: float | None = None) -> tuple | None:
+def choose(root: Path, train: Path, ledger: Ledger, now: float | None = None,
+           hold_s: float | None = None) -> tuple | None:
     """The next launch at a session boundary: a group key, or None for the base session. Serving order decides,
-    except that a waiting live request is never left longer than LIVE_MAX_WAIT_S or MAX_GROUPS_IN_ROW group
-    launches."""
-    group = next_group(root, train)
+    held groups (`held_groups`) left out, except that a waiting live request is never left longer than
+    LIVE_MAX_WAIT_S or MAX_GROUPS_IN_ROW group launches."""
+    q = serving(root, train, now, hold_s)
+    group = None
+    for _, r in q:
+        if is_session(r):
+            try:
+                group = group_key(r, train)
+                break
+            except GpudError:
+                continue
     if group is None:
         return None
-    if bumped_session_first(load_queue(root)):
+    if bumped_session_first(q):
         return group
     wait = oldest_live_wait(root, now)
-    if wait is not None and (not session_first(root) or wait >= LIVE_MAX_WAIT_S
+    if wait is not None and (not is_session(q[0][1]) or wait >= LIVE_MAX_WAIT_S
                              or ledger.groups_in_row >= MAX_GROUPS_IN_ROW):
         return None
     return group
 
 
-def base_yields(root: Path, train: Path, ledger: Ledger, now: float | None = None) -> bool:
+def base_yields(root: Path, train: Path, ledger: Ledger, now: float | None = None,
+                hold_s: float | None = None) -> bool:
     """Whether the base session ends for a session request: as `choose` would decide now. A base session started
     for a live request that waited too long serves the overdue live requests first (2026-11-30 17:18: it ended
     at once, was chosen again, and booted 10+ times without serving anything)."""
-    return session_first(root) and choose(root, train, ledger, now) is not None
+    q = serving(root, train, now, hold_s)
+    return bool(q) and is_session(q[0][1]) and choose(root, train, ledger, now, hold_s) is not None
 
 
 # The daemon ------------------------------------------------------------------------------------------------------------
@@ -1063,7 +1132,7 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
                 out(f"DEV gpud: deferred request {rid} queued again: {nxt[1]} knows its settings")
             for rid in failed:
                 out(f"DEV gpud: deferred request {rid} failed: no train build knew its settings in time")
-        key = choose(root, train, ledger)
+        key = choose(root, train, ledger, hold_s=args.group_hold_s)
         kind = "group" if key is not None else "base"
         if key is None:
             key = base_key(train, args.save)
@@ -1136,7 +1205,7 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
             if (root / "stop").exists():
                 return "stop requested"
             fold_now()
-            if base_yields(root, train, ledger):
+            if base_yields(root, train, ledger, hold_s=args.group_hold_s):
                 return "a session request is next"
             if tests_turn(elapsed):
                 return f"card tests waiting (pids {facts['tests_waiting']})"
