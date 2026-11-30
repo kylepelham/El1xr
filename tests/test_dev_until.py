@@ -11,9 +11,11 @@ TOOLS = Path(__file__).resolve().parents[1] / "tools"
 if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 
+import dev_early  # noqa: E402
+import dev_train  # noqa: E402
 import dev_until  # noqa: E402
 from test_dev_early import PACING, boot, window  # noqa: E402
-from test_dev_train import load_dev, no_game  # noqa: E402
+from test_dev_train import load_dev, no_game, plan_file  # noqa: E402
 
 LINE = "2026-11-29T13:47:{s:02d}.000000Z  INFO victory_gpu::modmenu::script: {text}\n"
 SCRIPT = "time=13:00@3;teleport=-2350.7,-5527.5,7.0@5;state@10;where@every=5;teleport=-2381.6,-5517.2,2.4@45"
@@ -123,10 +125,12 @@ def run_cmd(dev, tmp_path, monkeypatch, argv, log_text):
         log_path.write_text(log_text, encoding="utf-8")
         if "--tag" in argv:
             (log_path.parent / f"cap_{argv[argv.index('--tag') + 1]}" / "frame-1.png").write_bytes(b"x")
+        exits = "exit ok" in log_text
         if monitor is not None:
             monitor.feed(log_text, 30.0)
-            monitor.feed("", 200.0)
-        return dev.RunEnd(True, 0, 30.0)
+            if not exits:
+                monitor.feed("", 200.0)
+        return dev.RunEnd(not exits, 0, 31.0 if exits else 30.0)
 
     monkeypatch.setattr(dev, "DEV_DIR", tmp_path / "dev")
     no_game(dev, monkeypatch)
@@ -181,3 +185,112 @@ def test_bench_until_steady_and_bad_specs(tmp_path, monkeypatch, capsys):
     dev = load_dev()
     rc, _ = run_cmd(dev, tmp_path / "d", monkeypatch, ["capture", "--tag", "x", "--until", "boot"], log)
     assert rc == 1
+
+
+TRAIN_PLAN = """
+seconds = 300
+until = "steady+30"
+
+[sets.on]
+VICTORY_FOO = 1
+
+[sets.off]
+VICTORY_FOO = 0
+until = "world+20"
+
+[sets.long]
+VICTORY_FOO = 2
+until = ""
+
+[live.ab]
+a = "off"
+b = "on"
+segment_s = 20
+segments = 2
+start_s = 40
+"""
+
+
+def test_a_plan_until_is_per_set_overridable_and_checked():
+    plan = dev_train.parse_plan("p", {"until": "steady+30", "sets": {"on": {"VICTORY_FOO": 1},
+                                                                       "off": {"VICTORY_FOO": 0, "until": "world+20"},
+                                                                       "long": {"VICTORY_FOO": 2, "until": ""}}})
+    assert plan.sets["off"] == {"VICTORY_FOO": "0"}
+    assert dev_train.step_until(plan, "on") == "steady+30"
+    assert dev_train.step_until(plan, "off") == "world+20"
+    assert dev_train.step_until(plan, "long") == ""
+    assert dev_train.step_until(plan, "on", "trainer+5") == "trainer+5"
+    assert dev_train.step_until(plan, "on", "") == ""
+    with pytest.raises(dev_train.PlanError, match="sets.off.until"):
+        dev_train.parse_plan("p", {"order": ["off"], "sets": {"off": {"VICTORY_FOO": 0, "until": "settled+5"}}})
+    assert dev_train.parse_plan("p", {"order": ["on"], "sets": {"on": {"VICTORY_FOO": 1}}}).until == ""
+
+
+def test_either_ends_on_whichever_comes_first_and_keeps_its_summary():
+    m = dev_until.Either(dev_early.Monitor(early=True, min_s=500), until("steady+10"))
+    assert m.feed(boot() + window(), 30.0) is None and m.ended is None
+    assert m.feed(window(), 40.0) == "until"
+    assert m.ended["how"] == "until" and m.summary().startswith("until stop at 40s")
+    m = dev_until.Either(dev_early.Monitor(early=False), until("world+600"))
+    m.feed(window(), 20.0)
+    m.feed("2026-11-29T13:00:00Z ERROR victory_gpu::host: device removed: hung (0x887A0006)\n", 30.0)
+    assert m.feed("", 41.0) == "fatal" and m.ended["how"] == "fatal"
+
+
+def test_train_arms_end_on_the_plan_until_and_the_cli_overrides_it(tmp_path, monkeypatch, capsys):
+    dev = load_dev()
+    monkeypatch.setattr(dev, "DEV_DIR", tmp_path / "dev")
+    seen = []
+    log = "mapped at 0x0\n" + boot() + "".join(window() for _ in range(8))
+
+    def fake_bench(args, overrides, log_path, snap_dir, what):
+        m = args.monitor
+        seen.append(m)
+        log_path.write_text(log, encoding="utf-8")
+        for i, chunk in enumerate(["mapped at 0x0\n" + boot()] + [window()] * 8):
+            if m.feed(chunk, 25.0 + 5 * i):
+                break
+        s = dev.parse_victory_log(log)
+        s.update(world_samples=10, fps=30.0)
+        return s, 0, 0, 0
+
+    monkeypatch.setattr(dev, "run_bench", fake_bench)
+    monkeypatch.setattr(dev.dev_warm, "apply_kinds", lambda root: {"VICTORY_FOO": "Live"})
+    no_game(dev, monkeypatch)
+    plan = plan_file(tmp_path, TRAIN_PLAN)
+    assert dev.main(["train", "--plan", str(plan), "--run", "on"]) == 0
+    out = capsys.readouterr().out
+    assert isinstance(seen[-1], dev_until.Either) and " ended=until:55.0s " in out
+    assert "dev.py train: until stop at 55s" in (tmp_path / "dev" / "train_batch7" / "01_on.log").read_text(encoding="utf-8")
+    assert dev.main(["train", "--plan", str(plan), "--run", "off"]) == 0
+    assert " ended=until:45.0s " in capsys.readouterr().out
+    assert dev.main(["train", "--plan", str(plan), "--run", "long"]) == 0
+    assert isinstance(seen[-1], dev_early.Monitor)
+    assert dev.main(["train", "--plan", str(plan), "--run", "ab"]) == 0
+    assert isinstance(seen[-1], dev_early.Monitor), "a live arm never ends on until"
+    assert dev.main(["train", "--plan", str(plan), "--run", "long", "--until", "world+5"]) == 0
+    assert isinstance(seen[-1], dev_until.Either) and " ended=until:30.0s " in capsys.readouterr().out
+
+
+def test_an_exit_step_is_a_trainer_step_and_a_planned_end_not_a_death(tmp_path):
+    m = until("trainer+30", "teleport=1,2,3@5;exit@20")
+    m.feed(window(), 20.0)
+    m.feed(trainer("trainer script: teleport=1,2,3 ok at_s=5.0 (landed)"), 26.0)
+    assert m.feed(trainer("trainer script: exit ok at_s=20.0 (ending the title)"), 40.0) is None
+    assert m.trainer_at == 40.0 and m.exit_at == 40.0
+    assert dev_until.ended_field(m) == " ended=exit:40s"
+    dev = load_dev()
+    text = trainer("trainer script: exit ok at_s=20.0 (ending the title)") + "trainer script exit: suspending the title\n"
+    assert dev.game_death(dev.RunEnd(False, 0, 41.0), text) is None
+    assert dev.game_death(dev.RunEnd(False, 0, 41.0), "no exit step\n") == (41.0, "exit_0")
+    dying = text + "2026-11-29T13:00:00Z ERROR victory_gpu::host: host GPU failure: device removed (0x887A0006)\n"
+    assert dev.game_death(dev.RunEnd(False, 1, 41.0), dying) is not None, "a death after exit still counts"
+
+
+def test_capture_whose_script_exits_passes_and_says_so(tmp_path, monkeypatch, capsys):
+    log = "mapped at 0x0\n" + boot() + window() + trainer("trainer script: exit ok at_s=1.0 (ending the title)")
+    dev = load_dev()
+    rc, _ = run_cmd(dev, tmp_path, monkeypatch, ["capture", "--tag", "e", "--trainer", "exit@1", "--until", "trainer+60"], log)
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert "DEV capture PASS" in out and " ended=exit" in out
