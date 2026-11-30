@@ -95,7 +95,7 @@ impl State {
         if !self.bind(list, p, true) {
             return;
         }
-        self.refl_note_tables(p, layer.program());
+        self.refl_note_tables(p, &format!("{} after pre-pass {:?}", layer.program(), self.ray_pre_pass));
         if !reflect_fallback::wanted(layer) {
             return;
         }

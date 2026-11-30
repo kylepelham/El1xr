@@ -1,4 +1,4 @@
-//! (El1xr #425) `VICTORY_REFLECT_FALLBACK` (off by default, read at start): glass and water lit
+//! (El1xr #425) `VICTORY_REFLECT_FALLBACK` (off by default, live): glass and water lit
 //! by the title's own reflection probes instead of the traces' nothing.
 //!
 //! The title traces reflections in layers, each with an image of the reflected light (`u31`)
@@ -126,19 +126,35 @@ fn parse(set: &str) -> Set {
     }
 }
 
-fn set() -> Set {
-    static SET: OnceLock<Set> = OnceLock::new();
-    *SET.get_or_init(|| {
-        let set = parse(&std::env::var("VICTORY_REFLECT_FALLBACK").unwrap_or_default());
-        if set.log {
-            tracing::info!(
-                alpha = set.alpha,
-                water = set.water,
-                "reflections of glass and water from the title's probes (VICTORY_REFLECT_FALLBACK): traced texels of these layers made fallback texels before the title's fallback program"
-            );
+impl Set {
+    fn bits(self) -> u64 {
+        u64::from(self.log) | u64::from(self.alpha) << 1 | u64::from(self.water) << 2
+    }
+
+    fn from_bits(bits: u64) -> Set {
+        Set {
+            log: bits & 1 != 0,
+            alpha: bits & 2 != 0,
+            water: bits & 4 != 0,
         }
-        set
-    })
+    }
+}
+
+/// The switch, live.
+static SET: victory_core::settings::Live =
+    victory_core::settings::Live::new("VICTORY_REFLECT_FALLBACK", |v| parse(v.unwrap_or_default()).bits());
+
+fn set() -> Set {
+    let set = Set::from_bits(SET.get());
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if set.log && SAID.swap(set.bits(), Relaxed) != set.bits() {
+        tracing::info!(
+            alpha = set.alpha,
+            water = set.water,
+            "reflections of glass and water from the title's probes (VICTORY_REFLECT_FALLBACK): traced texels of these layers made fallback texels before the title's fallback program"
+        );
+    }
+    set
 }
 
 /// Whether anything here runs (the lines at least).
