@@ -270,6 +270,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_MESH_DISPATCH_ONE", "Indirect mesh records of x alone run as (x, 1, 1), not as nothing."),
     ("VICTORY_MESH_LAUNCH", "Launches single indirect mesh records through an amplification shader."),
     ("VICTORY_MESH_LINK", "Mesh programs over 32 KiB of outputs keep only what the pixel reads."),
+    ("VICTORY_MIP_COPY_STATE", "Copies between mips of one texture read the source in the right state."),
     ("VICTORY_MIRROR_KNOWN", "A texture slot already showing its view skips the second view lookup."),
     ("VICTORY_MOD_MENU_PLAYER", "The F8 trainer in large plain text, with its finders under Set up."),
     ("VICTORY_NAN_SCRUB_BITS", "NaN scrub tested on the bits; nan keeps infinities (shadow mask edges)."),

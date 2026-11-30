@@ -1301,6 +1301,8 @@ extern "system" fn copy_texture_region(
         let mut from = src;
         // Both sides are the same subresource of one host texture (set below).
         let mut same = false;
+        // (`VICTORY_MIP_COPY_STATE`) Two subresources of one host texture: the source's.
+        let mut between_mips = None;
         let _upload; // keeps the source alive while this call records it
         #[cfg(feature = "diagnostics")]
         let mut read = None;
@@ -1335,6 +1337,16 @@ extern "system" fn copy_texture_region(
                 && src.kind != FOOTPRINT
                 && dst.kind != FOOTPRINT
                 && src.footprint.offset as u32 == dst.footprint.offset as u32;
+            if crate::mip_copy::on()
+                && crate::mip_copy::between(
+                    texture.as_raw() == to.as_raw() && src.kind != FOOTPRINT && dst.kind != FOOTPRINT,
+                    src.footprint.offset as u32,
+                    dst.footprint.offset as u32,
+                    crate::resource::host_copy(dst.resource).map_or(0, |c| c.legal(COPY_DEST)),
+                )
+            {
+                between_mips = Some(src.footprint.offset as u32);
+            }
             list.twin_use(src.resource, false, false);
             if crate::texture::title_written(texture) {
                 crate::texture::upload(list, src.resource, texture);
@@ -1438,7 +1450,7 @@ extern "system" fn copy_texture_region(
             assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
         // SAFETY: an open list; both locations in the host's layout, naming
         // live resources; the box is the title's (same layout).
-        unsafe {
+        let copy = || unsafe {
             list.list.CopyTextureRegion(
                 (&raw const to_location).cast(),
                 x,
@@ -1448,6 +1460,11 @@ extern "system" fn copy_texture_region(
                 host_box,
             )
         };
+        match between_mips {
+            // SAFETY: an open list; `to` is live and in COPY_DEST as a whole (just above).
+            Some(sub) => unsafe { crate::mip_copy::around(&list.list, to, sub, copy) },
+            None => copy(),
+        }
         if crate::copykeep::on() && dst.kind != FOOTPRINT && crate::texture::title_written(to) {
             crate::copykeep::copied(list, dst.resource, to, Some(dst.footprint.offset as u32));
         }
