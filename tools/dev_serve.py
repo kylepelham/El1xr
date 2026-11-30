@@ -982,7 +982,7 @@ def snap_count(req: dict) -> int:
 def note_adapting(job: Job, elapsed: float) -> None:
     """Records how long after the trainer steps the first snap was asked for, and notes a snap of a teleport
     taken before the exposure can have adapted (ADAPT_S)."""
-    if job.steps_at is None or not teleports(job.req.get("script")):
+    if job.steps_at is None or job.same_spot or not teleports(job.req.get("script")):
         return
     age = elapsed - job.steps_at
     job.result["snap_after_steps_s"] = round(age, 1)
