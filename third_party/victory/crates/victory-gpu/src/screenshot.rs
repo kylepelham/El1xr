@@ -313,4 +313,72 @@ mod tests {
         assert_eq!(to_rgb(10, 1, 1, 8, &px).unwrap(), [255, 255, 0]);
         assert!(to_rgb(2, 1, 1, 16, &[0; 16]).is_none());
     }
+
+    /// (photomode #502) A title's console screenshot: asked with [`request_photo`], taken at the
+    /// next present, and written from the readback as a PNG at the asked path, its folder made.
+    /// The presented texture's copy into the buffer is the card's; here the buffer is filled by
+    /// hand.
+    #[test]
+    fn a_console_screenshot_lands_as_a_png_at_the_asked_path() {
+        let Some(host) = crate::host::host() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("GTA VI").join("2026-11-30_16-00-00.png");
+        request_photo(path.clone());
+        assert!(take(), "the ask is seen at the present");
+        let asks = TAKEN.lock().unwrap().take().unwrap();
+        assert_eq!(asks.photo.as_deref(), Some(path.as_path()));
+        assert!(!take(), "one ask, one picture");
+        const PITCH: u32 = 256;
+        let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: 0,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(87),
+                Width: 3,
+                Height: 2,
+                Depth: 1,
+                RowPitch: PITCH,
+            },
+        };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: u64::from(PITCH) * 2,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: a readback buffer of the device, filled through its mapping.
+        let buffer = unsafe {
+            host.device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut buffer)
+                .unwrap();
+            let buffer = buffer.unwrap();
+            let mut data = std::ptr::null_mut();
+            buffer.Map(0, None, Some(&mut data)).unwrap();
+            let rows = std::slice::from_raw_parts_mut(data.cast::<u8>(), PITCH as usize * 2);
+            for (i, px) in rows.chunks_exact_mut(4).enumerate() {
+                px.copy_from_slice(&[i as u8, (2 * i) as u8, (3 * i) as u8, 255]);
+            }
+            buffer.Unmap(0, None);
+            buffer
+        };
+        finish(Shot { buffer, footprint, asks });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let png = loop {
+            if let Ok(png) = std::fs::read(&path)
+                && png.ends_with(b"IEND\xae\x42\x60\x82")
+            {
+                break png;
+            }
+            assert!(std::time::Instant::now() < deadline, "no picture at {}", path.display());
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        // B8G8R8A8 rows of pitch 256: pixel x of row y is texel y * 64 + x, written as RGB.
+        let rgb: Vec<u8> = [0u32, 1, 2, 64, 65, 66].iter().flat_map(|&i| [(3 * i) as u8, (2 * i) as u8, i as u8]).collect();
+        assert_eq!(png, encode_png(3, 2, &rgb));
+    }
 }
