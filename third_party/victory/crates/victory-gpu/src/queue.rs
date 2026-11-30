@@ -141,7 +141,11 @@ fn present_later() -> bool {
     let Some(job) = lock(&LATER.0).job.take() else {
         return false;
     };
-    job();
+    // (auditfix #506) A present that panics still frees the title's next one: `pending`
+    // left true would block every later present for good.
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
+        tracing::warn!("a present kept for later panicked on the lines' thread");
+    }
     crate::present_own::TURNS.ran();
     // What the title gave its queues meanwhile, into their lines (no queue is freed
     // between taking it and putting it there: [`forget`]).
@@ -1822,6 +1826,22 @@ mod tests {
             assert_eq!(read(fence), 7);
             assert!(lock(&queue(q).held).is_empty());
         }
+    }
+
+    /// (auditfix #506) A present kept for later that panics still clears `pending` and wakes
+    /// the title's presents waiting on it.
+    #[cfg(windows)]
+    #[test]
+    fn a_panicking_later_present_frees_the_next() {
+        let _one = crate::alias_later::tests::ONE.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut later = lock(&LATER.0);
+            later.pending = true;
+            later.job = Some(Box::new(|| panic!("a present that fails")));
+        }
+        let ran = std::thread::spawn(present_later).join();
+        assert_eq!(ran.ok(), Some(true), "the panic left the lines' thread");
+        assert!(!lock(&LATER.0).pending);
     }
 
     /// (auditfix #506) A queue's last release waits for the lines' runner at work, and
