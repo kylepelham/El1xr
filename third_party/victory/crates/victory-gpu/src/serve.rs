@@ -308,7 +308,7 @@ mod tests {
                 &mut |c| {
                     ran.push(format!("{c:?}"));
                     match c {
-                        Command::Set(v) if v.starts_with("VICTORY_PRELUDE") => {
+                        Command::Set(v) if v.contains("PRELUDE_AHEAD") => {
                             Err("restart only".into())
                         }
                         _ => Ok(String::new()),
