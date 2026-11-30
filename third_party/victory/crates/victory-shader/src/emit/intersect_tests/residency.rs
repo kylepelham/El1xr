@@ -12,7 +12,7 @@ const PAGE: u64 = 1 << 16;
 const BASE: u64 = (9 << 32) - PAGE;
 
 #[test]
-fn box_children_require_the_pages_containing_their_pointer_and_bounds() {
+pub(super) fn box_children_require_the_pages_containing_their_pointer_and_bounds() {
     let _one = crate::emit::valu_tests::ONE_AT_A_TIME
         .lock()
         .unwrap_or_else(|e| e.into_inner());
