@@ -107,7 +107,7 @@ pub(crate) fn finish(shot: Shot) {
         if shot.buffer.Map(0, None, Some(&mut data)).is_err() {
             return;
         }
-        let rows = std::slice::from_raw_parts(data.cast::<u8>(), pitch * h);
+        let rows = std::slice::from_raw_parts(data.cast::<u8>(), readback_len(&shot.buffer, pitch, h));
         let rgb = to_rgb(f.Format.0 as u32, w, h, pitch, rows);
         shot.buffer.Unmap(0, None);
         rgb
@@ -166,6 +166,19 @@ fn save(png: &[u8]) -> std::io::Result<std::path::PathBuf> {
 
 /// 8-bit RGB rows of a readback in DXGI format `format`; `None` for a format not handled.
 /// Float formats are clamped to 0..1 (no tone mapping).
+/// (El1xr #425, audit r3 #16) The bytes of a readback of `h` rows `pitch` apart that lie in
+/// `buffer`: its last row ends at its pixels (`GetCopyableFootprints`' total), so `pitch * h`
+/// ran past the buffer when a row is not a multiple of 256 bytes. [`to_rgb`] reads only the
+/// pixels of each row, so the picture is the same.
+pub(crate) fn readback_len(buffer: &ID3D12Resource, pitch: usize, h: usize) -> usize {
+    // SAFETY: a live resource.
+    rows_len(pitch, h, unsafe { buffer.GetDesc() }.Width)
+}
+
+fn rows_len(pitch: usize, h: usize, buffer_width: u64) -> usize {
+    (pitch * h).min(usize::try_from(buffer_width).unwrap_or(usize::MAX))
+}
+
 pub(crate) fn to_rgb(format: u32, w: usize, h: usize, pitch: usize, rows: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(w * h * 3);
     let half = |b: &[u8]| {
@@ -249,6 +262,19 @@ pub(crate) fn encode_png(w: u32, h: u32, rgb: &[u8]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    /// A 100-pixel RGBA8 readback of 2 rows: pitch 512, buffer 912 bytes (512 + 400). The
+    /// slice stops at the buffer and the picture is the one read from the longer slice.
+    #[test]
+    fn readback_slice_stays_in_its_buffer() {
+        let (w, h, pitch) = (100, 2, 512);
+        assert_eq!(super::rows_len(pitch, h, 912), 912);
+        assert_eq!(super::rows_len(pitch, h, 4096), 1024);
+        let long: Vec<u8> = (0..pitch * h).map(|i| i as u8).collect();
+        let exact = super::to_rgb(28, w, h, pitch, &long[..912]).unwrap();
+        assert_eq!(exact.len(), w * h * 3);
+        assert_eq!(Some(exact), super::to_rgb(28, w, h, pitch, &long));
+    }
+
     use super::*;
 
     #[test]

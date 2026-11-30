@@ -11,6 +11,8 @@ use std::sync::{Mutex, OnceLock};
 
 #[cfg(windows)]
 use windows::Win32::Graphics::Direct3D12::*;
+#[cfg(windows)]
+use windows::core::Interface;
 
 /// Whether real host occlusion queries are enabled
 /// (`VICTORY_REAL_OCCLUSION_QUERIES=1`; off by default).
@@ -157,6 +159,7 @@ pub(crate) fn begin(
     };
     if let Some((old_heap, old_idx)) = prev {
         UNCLOSED_AUTO.fetch_add(1, Relaxed);
+        crate::query_guard::cut(old_heap.0.as_raw() as usize, old_idx);
         // SAFETY: open direct list and live query heap.
         unsafe {
             list.list
@@ -168,6 +171,7 @@ pub(crate) fn begin(
         list.list
             .BeginQuery(&host_heap, D3D12_QUERY_TYPE_OCCLUSION, index)
     };
+    crate::query_guard::begun(host_heap.as_raw() as usize, index);
     BEGUN.fetch_add(1, Relaxed);
 }
 
@@ -225,6 +229,7 @@ pub(crate) fn before_close(list: &crate::host::HostList) {
         .remove(&key);
     if let Some((old_heap, old_idx)) = leftover {
         UNCLOSED_AUTO.fetch_add(1, Relaxed);
+        crate::query_guard::cut(old_heap.0.as_raw() as usize, old_idx);
         // SAFETY: still-open list closing now.
         unsafe {
             list.list
@@ -273,6 +278,7 @@ pub(crate) fn resolve(
         RESOLVED_IN_SHADOW.fetch_add(1, Relaxed);
     }
     RESOLVED_CALLS.fetch_add(1, Relaxed);
+    let cut = crate::query_guard::take_cut(host_heap.as_raw() as usize, first, count);
     let dst_addr = dst as usize;
     let holder = Mutex::new(Some(SendBuf(rb, cap)));
     list.defer_after(move || {
@@ -302,7 +308,10 @@ pub(crate) fn resolve(
                         }
                     }
                 }
-                std::ptr::copy_nonoverlapping(ptr.cast::<u8>(), dst_addr as *mut u8, bytes);
+                // (`crate::query_guard`) What the title culls on.
+                let mut counts = src.to_vec();
+                crate::query_guard::apply(&mut counts, &cut);
+                std::ptr::copy_nonoverlapping(counts.as_ptr().cast::<u8>(), dst_addr as *mut u8, bytes);
                 let empty = D3D12_RANGE { Begin: 0, End: 0 };
                 buf.Unmap(0, Some(&empty));
                 RESOLVED_QUERIES.fetch_add(u64::from(count), Relaxed);
@@ -330,7 +339,7 @@ pub(crate) fn log() {
         0.0
     };
     tracing::info!(
-        "real occlusion queries (VICTORY_REAL_OCCLUSION_QUERIES=1): heaps={} begun={} ended={} unclosed={} unmatched={} resolves={} queries={} occluded={} ({pct_occluded:.1}%) visible={} max_samples={} in_shadow={} pool(hits={} misses={})",
+        "real occlusion queries (VICTORY_REAL_OCCLUSION_QUERIES=1): heaps={} begun={} ended={} unclosed={} unmatched={} resolves={} queries={} occluded={} ({pct_occluded:.1}%) visible={} max_samples={} in_shadow={} pool(hits={} misses={}); {}",
         HEAPS_CREATED.load(Relaxed),
         BEGUN.load(Relaxed),
         ENDED.load(Relaxed),
@@ -344,6 +353,7 @@ pub(crate) fn log() {
         RESOLVED_IN_SHADOW.load(Relaxed),
         POOL_HITS.load(Relaxed),
         POOL_MISSES.load(Relaxed),
+        crate::query_guard::line(),
     );
 }
 
@@ -366,7 +376,7 @@ mod tests {
             let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
             let warp: windows::Win32::Graphics::Dxgi::IDXGIAdapter1 = factory.EnumWarpAdapter().ok()?;
             let mut dev: Option<ID3D12Device> = None;
-            D3D12CreateDevice(&warp, D3D_FEATURE_LEVEL_12_0, &mut dev).ok()?;
+            crate::no_card::D3D12CreateDevice(&warp, D3D_FEATURE_LEVEL_12_0, &mut dev).ok()?;
             dev
         }
     }

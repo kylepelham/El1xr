@@ -86,6 +86,7 @@
 mod bitcode;
 mod container;
 mod denorm;
+mod key_normal;
 pub mod glass_record;
 pub(crate) mod glass_splice;
 pub(crate) mod shadow_splice;
@@ -138,6 +139,7 @@ mod sampler;
 mod shader;
 mod shadow_raster;
 mod store_hold;
+mod keep_inf;
 mod sync_full;
 mod threading;
 mod tree_cull;
@@ -328,14 +330,7 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.extend_from_slice(env!("VICTORY_SHADER_SOURCE_HASH").as_bytes());
     out.push(u8::from(cfg!(feature = "diagnostics")));
     out.push(u8::from(cfg!(debug_assertions)));
-    for name in env!("VICTORY_SHADER_SWITCHES").split(',').filter(|n| !n.is_empty()) {
-        out.extend_from_slice(name.as_bytes());
-        out.push(b'=');
-        if let Some(value) = std::env::var_os(name) {
-            out.extend_from_slice(value.as_encoded_bytes());
-        }
-        out.push(0);
-    }
+    key_normal::switches(&mut out, |name| std::env::var_os(name), key_normal::on());
     out.extend_from_slice(&lower::host_max_wave().to_le_bytes());
     out.extend_from_slice(&shader::view_heap_limit().to_le_bytes());
     // (heapcap) only when set: translations made without it keep their key
@@ -475,12 +470,12 @@ pub struct UserData {
 /// the sake of 9 that did not translate.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     store_hold::with_container(container, || {
-        match translate_retried(container) {
+        keep_inf::with_container(container, || match translate_retried(container) {
             Err(ShaderError::Unsupported { what, .. }) if what == lower::CONSTANT_MASK => {
                 structure::without_live_quads(|| translate_retried(container))
             }
             other => other,
-        }
+        })
     })
 }
 

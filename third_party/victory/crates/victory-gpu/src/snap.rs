@@ -101,6 +101,20 @@ pub(crate) fn seconds() -> Option<f64> {
     lock(&STATE).start.map(|start| start.elapsed().as_secs_f64())
 }
 
+/// (serve) A snap at the next present, whenever the next timed one is due; an error with
+/// `VICTORY_SNAP_EVERY_S` unset or no readback buffer.
+pub(crate) fn request() -> Result<(), String> {
+    if config().is_none() {
+        return Err("snaps are off (VICTORY_SNAP_EVERY_S unset)".into());
+    }
+    let mut s = lock(&STATE);
+    if s.off {
+        return Err("snaps are off (no readback buffer)".into());
+    }
+    s.due = Some(Instant::now());
+    Ok(())
+}
+
 /// A snap is being written (its submission awaited, its PNG encoded): for the flicker catcher.
 #[cfg_attr(test, allow(dead_code))]
 pub(crate) fn writing() -> bool {
@@ -293,7 +307,10 @@ fn write(pending: &Pending, folder: &Path, full: bool) {
         if pending.buffer.0.Map(0, None, Some(&mut data)).is_err() || data.is_null() {
             return;
         }
-        let rows = std::slice::from_raw_parts(data.cast::<u8>(), pitch * h);
+        let rows = std::slice::from_raw_parts(
+            data.cast::<u8>(),
+            crate::screenshot::readback_len(&pending.buffer.0, pitch, h),
+        );
         let rgb = crate::screenshot::to_rgb(f.Format.0 as u32, w, h, pitch, rows);
         pending.buffer.0.Unmap(0, None);
         rgb

@@ -294,6 +294,15 @@ impl<'a> Lower<'a> {
         self.s.m.select(c, bad, zero, f)
     }
 
+    /// `f` or 0 where it is NaN; an infinity kept (`VICTORY_WATER_KEEP_INF`,
+    /// [`super::keep_inf`]).
+    pub(super) fn scrub_nan_only(&mut self, f: V) -> V {
+        let c = self.cur;
+        let bad = self.s.m.cmp(c, pred::UNO, f, f);
+        let zero = self.s.m.f32(0);
+        self.s.m.select(c, bad, zero, f)
+    }
+
     /// `count` dwords from raw buffer `h` starting at byte address `addr`.
     pub(super) fn raw_dwords(&mut self, h: V, addr: V, count: u32) -> Vec<V> {
         let c = self.cur;

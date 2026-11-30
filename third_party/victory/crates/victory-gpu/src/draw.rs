@@ -1047,6 +1047,9 @@ impl Drop for BindLap {
             BIND_NS[part].fetch_add(ns, Ordering::Relaxed);
             if part == 0 {
                 BIND_NS[4].fetch_add(1, Ordering::Relaxed);
+                if crate::indirect_prof::on() {
+                    crate::indirect_prof::bound(ns);
+                }
             }
             crate::hitch_bind::lap(part, ns);
         }
@@ -1056,6 +1059,9 @@ impl Drop for BindLap {
 /// With the frame line: [`BIND_NS`] per frame over `frames`, taken.
 pub(crate) fn bind_split_line(frames: f64) {
     crate::table_prof::line(frames);
+    crate::table_miss::line(frames);
+    crate::indirect_prof::line(frames);
+    crate::descriptor::host::null_copy::line(frames);
     crate::root_memo::stats::line(frames);
     crate::descriptor::host::mirror_known::line(frames);
     if !bind_split() {
@@ -1172,6 +1178,42 @@ fn full_card_pass() -> bool {
 fn reupload_when_full() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_REUPLOAD_WHEN_FULL").is_none_or(|v| v != "0"))
+}
+
+/// Slots held for lack of card room whose `mapped_bytes` `VirtualQuery` walk
+/// was skipped (`VICTORY_HELD_SKIP_WALK=1`, port of `trustno1-coder` PR #1877).
+#[allow(dead_code)]
+pub(crate) static HEAP_TEXTURES_HELD_SKIP: AtomicU64 = AtomicU64::new(0);
+
+/// `VICTORY_HELD_SKIP_WALK=1`: check card room / held state before walking
+/// `mapped_bytes` (`VirtualQuery`) for placed texture slots (default off).
+fn held_skip_walk() -> bool {
+    static SET: victory_core::settings::Live =
+        victory_core::settings::Live::flag("VICTORY_HELD_SKIP_WALK");
+    SET.get_bool()
+}
+
+/// True when the card has no room for new textures and nothing about this slot
+/// lets it go up anyway (`!room`, not an existing texture with reupload-when-full,
+/// not already prepared, and not allowed by bake room).
+#[inline]
+/// (lowmem #463, `VICTORY_FILL_FREE_PIECES`) Whether a texture the full card holds back is a
+/// placed one that fits in a free piece of the texture blocks (`crate::texpool::fill_free_fits`).
+fn fills_a_free_piece(view: &Option<View>) -> bool {
+    crate::texpool::fill_free_on()
+        && matches!(view, Some(View::Placed(false, resource, desc))
+            if crate::resource::placed_bytes_from(resource, crate::resource::first_mip(desc))
+                .is_some_and(crate::texpool::fill_free_fits))
+}
+
+const fn held_and_nothing_goes_up(
+    room: bool,
+    made: bool,
+    reupload: bool,
+    prepared: bool,
+    bake_room: bool,
+) -> bool {
+    !room && !(reupload && made) && !prepared && !bake_room
 }
 /// Times a placed texture's slot was passed over because its memory is not
 /// mapped.
@@ -2438,7 +2480,10 @@ impl State {
                 once!("a draw whose descriptor table found no free slots is dropped");
                 return prepare_failed!(self, DynamicDescriptorTable);
             }
-            if stage.shader.ambient.is_some() || stage.shader.hdr.is_some() {
+            if stage.shader.ambient.is_some()
+                || stage.shader.hdr.is_some()
+                || (compute && crate::reflect_fallback::layer_of(&stage.shader).is_some())
+            {
                 self.ambient_tables.clear();
                 self.ambient_tables.extend(made.iter().copied());
             }
@@ -3022,9 +3067,14 @@ impl State {
         // of one frame is seen a frame late.
         static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
         let frame = crate::frame::current();
-        if FRAME.swap(frame, Ordering::Relaxed) == frame {
+        // (`VICTORY_HEAP_PASS_UNSENT`) Again while this frame's pass list is unsent.
+        let list_at = std::ptr::from_ref(list) as usize;
+        let ran_this_frame = FRAME.swap(frame, Ordering::Relaxed) == frame;
+        let again = crate::heap_order::reads(list_at, frame, ran_this_frame);
+        if ran_this_frame && !again {
             return Some(gpu);
         }
+        crate::heap_order::ran(list_at, frame);
         let started = std::time::Instant::now();
         // `VICTORY_HEAP_SLOT_SAME`: the copy tables as this pass begins, before any lookup of it.
         let same_mode = crate::descriptor::host::slot_same::mode();
@@ -3093,6 +3143,8 @@ impl State {
             crate::descriptor::record_entry,
             dirty_slots.as_deref(),
         );
+        // `VICTORY_HEAP_PASS_CAP`: at most N due slots this pass, the rest the next.
+        let slots = crate::heap_pass_cap::cut(ranges, slots, |i| host.left_to_draws_now(i));
         // Whether the device was there before the pass: a view that removes
         // it is named below.
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -3673,8 +3725,8 @@ impl State {
         let mut refused = 0;
         // Room again: the slots held back while the card was full are due
         // now (`full_card_pass`).
-        if room {
-            host.texture_slots_room(frame);
+        if room && crate::held_wake::may_wake() {
+            crate::held_wake::woke(host.texture_slots_room(frame));
         }
         // Slots whose texture's memory the runtime mapped, unmapped or
         // wrote since the last pass are due again.
@@ -3684,7 +3736,7 @@ impl State {
         host.texture_views_remade();
         // And with room, the textures whose upload left a held level
         // without the card's memory are uploaded again.
-        if room {
+        if room && crate::tiles::shrink::grown() {
             host.texture_slots_waiting(frame);
         }
         host.texture_sweep(heap, frame);
@@ -3954,52 +4006,66 @@ impl State {
             // page alone, one whose first page is the one missing counted
             // as not there.)
             let mut partly = None;
-            if let Some(View::Placed(false, resource, desc)) =
-                heap.handle(index).and_then(crate::descriptor::view)
-            {
-                let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-                // Of the mips the view shows: what lies behind them is
-                // another texture's.
-                let len = crate::resource::placed_bytes_from(
-                    &resource,
-                    crate::resource::first_mip(&desc),
-                )
-                .unwrap_or(1);
-                let mapped = crate::texture::mapped_bytes(address as *const u8, len as usize);
-                if mapped == 0 {
-                    HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
-                    // Streamed out: what the slot showed is let go. (`VICTORY_BAKE_KEEP_GONE=1`:
-                    // not a bake draw's own input, which would read the null view.)
-                    // (`VICTORY_AWAY_GRACE`: its own view's slot keeps its last upload a while.)
-                    if !crate::bake_publish::keeps_gone(i < pinned)
-                        && !host.texture_slot_keeps_away(index, heap.handle(index), frame)
-                    {
-                        host.texture_slot_gone(index);
-                    }
-                    host.texture_slot_later(index, write, frame, most);
-                    continue;
-                }
-                if mapped < len {
-                    if mapped <= host.texture_slot_mapped(index) {
-                        HEAP_TEXTURES_PARTLY[0].fetch_add(1, Ordering::Relaxed);
+            let seen_handle = heap.handle(index);
+            let seen_view = seen_handle.and_then(crate::descriptor::view);
+            let skip_walk = held_skip_walk();
+            let check_placed_mapped = |seen: &Option<View>, partly: &mut Option<u64>| -> bool {
+                if let Some(View::Placed(false, resource, desc)) = seen {
+                    let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                    // Of the mips the view shows: what lies behind them is
+                    // another texture's.
+                    let len = crate::resource::placed_bytes_from(
+                        resource,
+                        crate::resource::first_mip(desc),
+                    )
+                    .unwrap_or(1);
+                    let mapped = crate::texture::mapped_bytes(address as *const u8, len as usize);
+                    if mapped == 0 {
+                        HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
+                        // Streamed out: what the slot showed is let go. (`VICTORY_BAKE_KEEP_GONE=1`:
+                        // not a bake draw's own input, which would read the null view.)
+                        // (`VICTORY_AWAY_GRACE`: its own view's slot keeps its last upload a while.)
+                        if !crate::bake_publish::keeps_gone(i < pinned)
+                            && !host.texture_slot_keeps_away(index, seen_handle, frame)
+                        {
+                            host.texture_slot_gone(index);
+                        }
                         host.texture_slot_later(index, write, frame, most);
-                        continue;
+                        return true;
                     }
-                    if !crate::texture::committed(address as *const u8, 1) {
-                        HEAP_TEXTURES_PARTLY[2].fetch_add(1, Ordering::Relaxed);
+                    if mapped < len {
+                        if mapped <= host.texture_slot_mapped(index) {
+                            HEAP_TEXTURES_PARTLY[0].fetch_add(1, Ordering::Relaxed);
+                            host.texture_slot_later(index, write, frame, most);
+                            return true;
+                        }
+                        if !crate::texture::committed(address as *const u8, 1) {
+                            HEAP_TEXTURES_PARTLY[2].fetch_add(1, Ordering::Relaxed);
+                        }
+                        *partly = Some(mapped);
                     }
-                    partly = Some(mapped);
                 }
+                false
+            };
+            if !skip_walk && check_placed_mapped(&seen_view, &mut partly) {
+                continue;
             }
             // A texture object the host renders to or writes holds the
             // host's own contents: nothing to bring up to date, and this
             // pass is no use of it (its host copy is made when something
             // uses it, and its slots then: `descriptor::make_waiting`).
-            if let Some(View::Shader(object, _)) =
-                heap.handle(index).and_then(crate::descriptor::view)
-                && crate::resource::buffer_bytes(object as This).is_none()
-                && !crate::resource::title_fills(object as This)
+            if let Some(View::Shader(object, _)) = &seen_view
+                && crate::resource::buffer_bytes(*object as This).is_none()
+                && !crate::resource::title_fills(*object as This)
             {
+                // (`VICTORY_PICKED_OWN_SHOW`) Made from its copy, the copy made if small.
+                if crate::pick_own::on()
+                    && let Some(handle) = heap.handle(index)
+                    && !host.texture_slot_made_from(index, handle)
+                    && crate::pick_own::copy_for(*object as This, room)
+                {
+                    let _ = host.mirror(index, handle, true);
+                }
                 host.texture_slot_done(index, write, None);
                 continue;
             }
@@ -4016,16 +4082,30 @@ impl State {
             // had its colour only in the launches that entered the world
             // under the line. `VICTORY_REUPLOAD_WHEN_FULL=0`: refused, as
             // before.
+            // (`VICTORY_FILL_FREE_PIECES`) Held while this slot's texture is made only in a
+            // free piece of the texture blocks: it is that, or not made and held back.
+            let mut gap: Option<crate::texpool::FillFree> = None;
             if !room {
-                let has_its_texture = reupload_when_full()
-                    && heap
-                        .handle(index)
+                let reupload = reupload_when_full();
+                let made = reupload
+                    && seen_handle
                         .is_some_and(|handle| host.texture_slot_made_from(index, handle));
+                let has_its_texture = reupload
+                    && (made || crate::descriptor::host::safe_show::copy_there(seen_handle));
                 // (Neptune) Nor a slot whose texture a prepare thread made
                 // ready (its host copy made while the card had room).
                 let prepared = is_ready;
                 // (`VICTORY_BAKE_ROOM=1`: a bake draw's own input is made all the same.)
-                if !has_its_texture && !prepared && !crate::bake_fresh::room_lets(i < pinned) {
+                let bake_room = crate::bake_fresh::room_lets(i < pinned);
+                let held = held_and_nothing_goes_up(room, made, reupload, prepared, bake_room);
+                if held && fills_a_free_piece(&seen_view) {
+                    gap = Some(crate::texpool::FillFree::new());
+                }
+                // (`VICTORY_TEXTURE_SHRINK=1`: made anyway, with card memory for its small levels.)
+                if held && gap.is_none() && !crate::tiles::shrink::lets_new() {
+                    if skip_walk {
+                        HEAP_TEXTURES_HELD_SKIP.fetch_add(1, Ordering::Relaxed);
+                    }
                     refused += 1;
                     if full_card_pass() {
                         // Held back for the frames of about four seconds
@@ -4050,6 +4130,9 @@ impl State {
                         );
                     }
                 }
+            }
+            if skip_walk && check_placed_mapped(&seen_view, &mut partly) {
+                continue;
             }
             // (Neptune) With prepare threads: a texture whose host copy or
             // staging buffer would be made here is handed to them instead,
@@ -4156,6 +4239,17 @@ impl State {
                 }
             }
             laps.lap(Laps::STAGE);
+            if let Some(gap) = gap.take() {
+                let made = crate::resource::host_copy_made(resource);
+                gap.outcome(made);
+                if !made {
+                    refused += 1;
+                    if full_card_pass() {
+                        host.texture_slot_held(index, write, frame + most);
+                    }
+                    continue;
+                }
+            }
             // A texture view the host refuses removes the device: name it.
             static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !GONE.load(Ordering::Relaxed)
@@ -4475,6 +4569,8 @@ impl State {
         if self.zero_out(list, p) {
             return;
         }
+        // (`VICTORY_REFLECT_FALLBACK`) Glass and water from the title's probes.
+        self.refl_fallback(list, p);
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             crate::drop_why::count_of("dispatch", self.pipeline);
@@ -5261,6 +5357,10 @@ impl State {
             };
             let cbv_epoch = *cbv_epoch.get_or_insert_with(|| list.cbv_epoch());
             let here = (table, n, key.2);
+            let miss_seen = crate::table_miss::on().then(|| {
+                // SAFETY: `[table, table + n * 32)` lies inside `heap` (checked above).
+                unsafe { crate::table_miss::look(key, std::ptr::from_ref(list) as usize, table, n) }
+            });
             if let Some(&(first, epoch)) = self.fresh_tables.get(&key)
                 && epoch.is_none_or(|e| e == cbv_epoch)
             {
@@ -5404,6 +5504,10 @@ impl State {
                 crate::table_prof::done(crate::table_prof::P::Again, prof);
                 made.push((slot, first * 32));
                 continue;
+            }
+            if let Some(seen) = &miss_seen {
+                // SAFETY: as for `look`.
+                unsafe { crate::table_miss::made(seen, self.fresh_tables.contains_key(&key), table, n) };
             }
             let Some(first) = self.alloc_dynamic(std::ptr::from_ref(heap) as usize, host, n)
             else {
@@ -6054,7 +6158,7 @@ impl State {
             && let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
             && let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && match role {
-                crate::ambient::Role::Miss => crate::ambient::specular().is_some() || crate::ambient_sky::sky_bound().is_some(),
+                crate::ambient::Role::Miss => crate::ambient::specular().is_some() || crate::ambient_sky::any_bound(),
                 crate::ambient::Role::Alpha => crate::ambient::alpha() > 0.0,
                 role => role.holds_image() && crate::ambient_reflect::follows(None, count.is_some()),
             }
@@ -6228,6 +6332,9 @@ impl State {
         if kind == DISPATCH && self.zero_out(list, p) {
             crate::flicker_catch::path(self.pipeline, crate::flicker_catch::Path::Zeroed);
             return true;
+        }
+        if kind == DISPATCH {
+            self.refl_fallback(list, p);
         }
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some((args, max)) = crate::shadow::find_any(arguments, len)
@@ -6891,6 +6998,7 @@ mod light_views;
 mod miss_views;
 
 mod reflect_views;
+mod refl_fallback;
 
 mod bake_pass;
 mod bake_check;
@@ -7662,6 +7770,25 @@ mod loading_drain_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn held_skip_walk_holds_only_when_no_room_and_nothing_goes_up() {
+        for made in [false, true] {
+            for reupload in [false, true] {
+                for prepared in [false, true] {
+                    for bake in [false, true] {
+                        assert!(!held_and_nothing_goes_up(true, made, reupload, prepared, bake));
+                    }
+                }
+            }
+        }
+        assert!(held_and_nothing_goes_up(false, false, false, false, false));
+        assert!(held_and_nothing_goes_up(false, true, false, false, false));
+        assert!(held_and_nothing_goes_up(false, false, true, false, false));
+        assert!(!held_and_nothing_goes_up(false, true, true, false, false));
+        assert!(!held_and_nothing_goes_up(false, false, false, true, false));
+        assert!(!held_and_nothing_goes_up(false, false, false, false, true));
+    }
 
     #[test]
     fn fixed_function_state_comparators_are_bit_exact() {

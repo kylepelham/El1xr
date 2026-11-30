@@ -103,6 +103,12 @@ impl Shader {
         crate::camera_diag::program_name(&self.container, &self.hash)
     }
 
+    /// Whether its container holds `name` (an entry point's name; `crate::reflect_fallback`).
+    #[cfg(windows)]
+    pub(crate) fn holds_name(&self, name: &[u8]) -> bool {
+        self.container.windows(name.len()).any(|w| w == name)
+    }
+
     /// Whether it is a skin lighting pixel stage (`crate::skin_fill`).
     #[cfg(windows)]
     pub(crate) fn skin(&self) -> bool {
@@ -496,6 +502,10 @@ impl Shader {
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
+        // (`VICTORY_PIPELINE_COMPILE_NO_WAIT`) A translation afresh is a compile.
+        #[cfg(windows)]
+        let _translating: Option<make::Translating> =
+            self.translated.get().is_none().then(|| make::translating(self as *const Self as usize)).flatten();
         let done = self.translated
             .get_or_init(|| {
                 let _hitch = crate::hitch::span(crate::hitch::Phase::ShaderTranslate);
@@ -1453,6 +1463,13 @@ pub(crate) fn presented(frame: u64) {
     make::presented(frame);
 }
 
+/// Host pipelines created or loaded from the library since the start (`driver_quiet`).
+#[cfg(windows)]
+pub(crate) fn made_so_far() -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    library::MADE.load(Relaxed) + library::LOADED.load(Relaxed)
+}
+
 /// Host pipelines queued and not made yet.
 #[cfg(windows)]
 pub(crate) fn making() -> u64 {
@@ -1920,6 +1937,8 @@ static FUNCTIONS: Table<24> = {
 pub(crate) mod host;
 pub(crate) mod native_retry;
 #[cfg(windows)]
+mod oom_retry;
+#[cfg(windows)]
 pub(crate) mod pieces;
 mod early;
 #[cfg(windows)]
@@ -1927,9 +1946,17 @@ mod library;
 #[cfg(windows)]
 mod library_beside;
 #[cfg(windows)]
+mod library_cap;
+#[cfg(windows)]
 pub(crate) mod samplers;
 #[cfg(windows)]
 mod make;
+/// The shader this thread asks for is translated afresh: a compile for
+/// the pipelines that wait for it (`make::translation_fresh`).
+#[cfg(windows)]
+pub(crate) fn translation_fresh() {
+    make::translation_fresh();
+}
 #[cfg(windows)]
 mod eager;
 #[cfg(windows)]

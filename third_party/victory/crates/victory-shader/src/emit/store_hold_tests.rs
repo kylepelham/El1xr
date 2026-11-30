@@ -227,3 +227,15 @@ fn integer_bits_skip_the_nan_scrub_only_with_the_switch() {
     };
     assert_eq!(run(true, mixed()).dxil, run(false, mixed()).dxil, "a mixed pick kept no scrub");
 }
+
+/// (`VICTORY_WATER_KEEP_INF`) A listed program's image store is scrubbed of NaN only: another
+/// program than the scrub's (which also zeroes infinities), valid, and the same each time.
+#[test]
+fn a_water_program_keeps_infinities_through_the_scrub() {
+    let off = lowered(None);
+    let keep = crate::emit::keep_inf::with_here_for_test(|| lowered(None));
+    assert_ne!(off.dxil, keep.dxil, "keeping infinities changed nothing");
+    assert_eq!(crate::emit::keep_inf::with_here_for_test(|| lowered(None)).dxil, keep.dxil);
+    assert!(!crate::emit::keep_inf::here(), "restored");
+    validate(&keep);
+}

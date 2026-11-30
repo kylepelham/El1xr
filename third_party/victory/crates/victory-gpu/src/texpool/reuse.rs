@@ -143,9 +143,12 @@ impl Zeroer {
             }
             self.list.Close()?;
             self.queue.ExecuteCommandLists(&[Some(self.list.cast()?)]);
-            self.queue.Signal(&self.fence, self.sent + 1)?;
+            // (El1xr #425, audit r3) The list was sent: its value is counted even when the
+            // signal fails (device lost), so the allocator is never reset under it.
+            let signalled = self.queue.Signal(&self.fence, self.sent + 1);
+            self.sent += 1;
+            signalled?;
         }
-        self.sent += 1;
         Ok(self.sent)
     }
 }
@@ -363,7 +366,7 @@ mod tests {
                 return;
             };
             let mut device: Option<ID3D12Device> = None;
-            if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() {
+            if crate::no_card::D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() {
                 eprintln!("no WARP device: skipped");
                 return;
             }
@@ -506,7 +509,7 @@ mod tests {
                 return;
             };
             let mut device: Option<ID3D12Device> = None;
-            if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() {
+            if crate::no_card::D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() {
                 eprintln!("no WARP device: skipped");
                 return;
             }
@@ -600,7 +603,7 @@ mod tests {
                 return;
             };
             let mut device: Option<ID3D12Device> = None;
-            if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() {
+            if crate::no_card::D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() {
                 eprintln!("no WARP device: skipped");
                 return;
             }
