@@ -183,3 +183,75 @@ def test_dev_gate_and_test_pass_the_card_guard_and_the_gpu_lock_clears_tests(tmp
     monkeypatch.setattr(dev.dev_throttle, "clear_card_tests", lambda d, tag, out=None: cleared.append((d, tag)))
     with dev.acquire_gpu_lock("bench:x", timeout_s=1.0):
         assert cleared == [(tmp_path, "bench:x")]
+
+
+def test_while_a_game_run_holds_the_card_a_gate_does_not_wait_and_its_tests_skip_the_card(tmp_path, monkeypatch, capsys):
+    dev = load_dev()
+    monkeypatch.setattr(dev, "LOCKS_DIR", tmp_path)
+    monkeypatch.setattr(dev, "ensure_coord_dirs", lambda: None)
+    monkeypatch.setattr(dev.dev_throttle, "disk_free_gb", lambda _path: 500.0)
+    monkeypatch.setattr(dev.dev_throttle, "below_normal_priority", lambda: None)
+    monkeypatch.setattr(dev.dev_throttle, "resume_stale_builds", lambda *_a, **_k: None)
+    monkeypatch.setattr(dev, "DEV_DIR", tmp_path)
+    monkeypatch.delenv(dev.NO_CARD_ENV, raising=False)
+    held = [True]
+    monkeypatch.setattr(dev.dev_throttle, "held_by_other", lambda _p: held[0])
+    monkeypatch.setattr(dev.dev_throttle, "card_tests",
+                        lambda *a, **k: (_ for _ in ()).throw(AssertionError("waited for the card")))
+    seen = []
+
+    def fake_gate(*args, **kwargs):
+        with args[7]() as waited:
+            seen.append((waited, os.environ.get(dev.NO_CARD_ENV)))
+        args[8].update(slot_wait_s=5, build_s=60, room_wait_s=0, card_wait_s=0, tests_s=90, total_s=155)
+        return True, dev.dev_gate.Build(True, 0.0, []), {"wall_s": "155"}
+
+    monkeypatch.setattr(dev.dev_gate, "gate", fake_gate)
+    args = type("A", (), {"runs": 1, "crate": None, "card": False})()
+    assert dev.cmd_gate(args) == 0
+    assert seen == [(0.0, "1")] and dev.NO_CARD_ENV not in os.environ, "set for the tests only"
+    out = capsys.readouterr().out
+    assert "hardware card tests skip" in out
+    assert "DEV gate timing: slot_wait_s=5 build_s=60 room_wait_s=0 card_wait_s=0 tests_s=90 total_s=155 card=skipped" in out
+    assert "card=skipped" in out.splitlines()[-1] and "WARN" not in out
+
+    # `--card` (train's gate) and a free card: the old guard, hardware tests.
+    waited_for = []
+    monkeypatch.setattr(dev.dev_throttle, "card_tests", lambda *a, **k: contextlib.nullcontext(waited_for.append(1)))
+    args.card = True
+    assert dev.cmd_gate(args) == 0
+    held[0] = False
+    args.card = False
+    assert dev.cmd_gate(args) == 0
+    assert waited_for == [1, 1] and seen[1:] == [(None, None), (None, None)]
+
+
+def test_a_slow_gate_names_the_part_that_took_its_time():
+    import dev_gate
+
+    lines = dev_gate.timing_lines({"slot_wait_s": 30, "build_s": 2900, "card_wait_s": 0, "tests_s": 80,
+                                   "total_s": 3010}, "hardware")
+    assert lines[0].startswith("DEV gate timing: slot_wait_s=30 build_s=2900")
+    assert lines[1] == ("DEV gate WARN: 50 min, over 10; most of it (48 min) the build (a cold or stale target, "
+                        "or a loaded machine)")
+    assert len(dev_gate.timing_lines({"total_s": 599}, "skipped")) == 1
+
+
+def test_the_gate_times_each_part(tmp_path, monkeypatch):
+    import dev_gate
+
+    @contextlib.contextmanager
+    def guard():
+        yield 12.0
+
+    def fake_run_all(steps):
+        for s in steps:
+            s.ok = True
+        return steps
+
+    monkeypatch.setattr(dev_gate, "build", lambda _m, _c: dev_gate.Build(True, 7.0, [("victory_formats", "f.exe")]))
+    monkeypatch.setattr(dev_gate, "run_all", fake_run_all)
+    times = {}
+    dev_gate.gate(tmp_path, tmp_path, tmp_path, tmp_path / "gate.log", None, card_guard=guard, times=times)
+    assert times["build_s"] == 7.0 and times["card_wait_s"] == 12.0
+    assert set(times) == {"slot_wait_s", "build_s", "room_wait_s", "card_wait_s", "tests_s", "total_s"}

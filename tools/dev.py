@@ -225,6 +225,38 @@ def card_tests(name: str):
     )
 
 
+NO_CARD_ENV = "ANYXBOXX_TEST_NO_CARD"
+
+
+@contextlib.contextmanager
+def no_card(name: str) -> Iterator[float]:
+    """Test runs that leave the card alone: with NO_CARD_ENV=1 victory-gpu and victory-shader refuse every hardware
+    D3D12 device (`no_card.rs`, `Host::new`), so the tests that need one skip and WARP ones run. Yields 0 s waited."""
+    print(f"DEV {name}: the card is held by a game run (gpud): hardware card tests skip ({NO_CARD_ENV}=1) and run in "
+          "train's gate; `--card` waits for the card instead", flush=True)
+    old = os.environ.get(NO_CARD_ENV)
+    os.environ[NO_CARD_ENV] = "1"
+    try:
+        yield 0.0
+    finally:
+        if old is None:
+            os.environ.pop(NO_CARD_ENV, None)
+        else:
+            os.environ[NO_CARD_ENV] = old
+
+
+def gate_card_guard(name: str, wait: bool, used: list[str]):
+    """A gate's card guard: while a game run holds the gpu lock, tests skip the card (`no_card`) unless `wait`; else
+    `card_tests`. `used` gets "skipped" or "hardware"."""
+    def guard():
+        if not wait and dev_throttle.held_by_other(LOCKS_DIR / GPU_LOCK.name):
+            used.append("skipped")
+            return no_card(name)
+        used.append("hardware")
+        return card_tests(name)()
+    return guard
+
+
 def wait_for_game_room(name: str) -> float:
     """Builds, tests and gates wait while a game run holds the gpu lock and commit is short."""
     if builds_free():
@@ -823,11 +855,17 @@ def cmd_gate(args: argparse.Namespace) -> int:
     fields: dict[str, str] = {}
     ok = True
     for _ in range(runs):
+        times: dict[str, float] = {}
+        card: list[str] = []
         ok, build, fields = dev_gate.gate(
             VICTORY_DIR, REPO_ROOT, COORD_DIR, DEV_DIR / "gate.log", None, build_slot("gate"),
             lambda: wait_for_game_room("gate"),
-            card_tests("gate"),
+            gate_card_guard("gate", getattr(args, "card", False), card), times,
         )
+        for line in dev_gate.timing_lines(times, card[-1] if card else "none"):
+            print(line, flush=True)
+        if card and card[-1] == "skipped":
+            fields["card"] = "skipped"
         ok = ok and not build.warnings
         walls.append(fields["wall_s"])
         if not ok:
@@ -2300,6 +2338,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_gate = sub.add_parser("gate", help="Merge gate: `test` over the whole workspace, failing on any warning.")
     p_gate.add_argument("--runs", type=int, default=1, help="Run it this many times in a row (default: 1).")
+    p_gate.add_argument("--card", action="store_true",
+                        help="Wait for the gpu lock and run the hardware card tests (train's gate); by default, while "
+                             "a game run holds the card, they skip and the gate does not wait.")
     p_gate.set_defaults(func=cmd_gate)
 
     p_policy = sub.add_parser("policy", help="Run cargo xtask policy.")
