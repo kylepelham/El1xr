@@ -196,7 +196,7 @@ pub fn position_row(dxil: &[u8]) -> Option<u32> {
 }
 pub use rect::rect_list_gs;
 pub use glass_splice::{GLASS_TRACE, Marker, native_glass};
-pub use shadow_splice::native_shadow;
+pub use shadow_splice::{native_first_hit, native_shadow};
 pub use ray_query::ray_guard;
 pub use lower::ray_share;
 pub use vbuffer_near::{native_vbuffer_near, native_vbuffer_near_level};

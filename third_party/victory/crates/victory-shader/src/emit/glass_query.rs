@@ -118,7 +118,8 @@ impl<'a> Lower<'a> {
         let gate = self.begin_guarded(guard);
         let c = self.cur;
         let rq = self.s.ray_query(c, CULL_NON_OPAQUE);
-        let flags = self.s.m.i32(0);
+        // `RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH` for a splice that reads only hit or miss.
+        let flags = self.s.m.i32(if marker.any { 0x4 } else { 0 });
         let (mask, origin, tmin, direction, extent) = if super::super::ray_query::ray_guard() {
             self.s.guarded_ray(c, mask, origin, tmin, direction, extent)
         } else {
@@ -143,7 +144,7 @@ impl<'a> Lower<'a> {
                 this.s.m.select(c, hit, v, none)
             })
         };
-        let keep = share && !marker.indices;
+        let keep = share && !marker.indices && !marker.any;
         let kept_words = keep.then(|| indices(self));
         let words: [V; 4] = if marker.indices {
             indices(self)

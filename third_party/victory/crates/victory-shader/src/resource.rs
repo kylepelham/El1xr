@@ -299,7 +299,7 @@ pub fn track(
                     };
                     match (word(1), word(3)) {
                         _ if let Some(m) = crate::emit::glass_splice::marker(rsrc) => {
-                            let m = crate::emit::glass_splice::Marker { front: cache.slc, ..m };
+                            let m = crate::emit::glass_splice::Marker { front: cache.slc, any: cache.glc, ..m };
                             out.bvh.push((site, BvhNodes::Native(m)));
                         }
                         (Some(Term::Const(word1)), Some(Term::Const(word3)))

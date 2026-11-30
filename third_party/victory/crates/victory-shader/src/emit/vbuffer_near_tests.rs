@@ -1,5 +1,5 @@
 use super::super::glass_patch::TTMP0;
-use super::super::shadow_patch::{MARKER_FRONT, arm};
+use super::super::shadow_patch::{MARKER_ANY, MARKER_FRONT, arm, first_hit_only};
 use super::*;
 
 #[test]
@@ -59,4 +59,36 @@ fn the_merge_mask_is_saved_after_the_miss_path() {
     let save = w.iter().position(|&x| x == s_mov(3, EXEC_LO)).expect("s_mov_b32 s3, exec_lo");
     let miss = w.iter().position(|&x| x == 0x8765_4321).expect("the miss path");
     assert!(miss < save);
+}
+
+/// `VICTORY_NATIVE_FIRST_HIT`: only a walk whose results read nothing of the closest hit gets
+/// the first-hit bit on its hit marker; the rows' walks all read the distance and keep the
+/// closest hit.
+#[test]
+fn only_walks_that_read_hit_or_miss_take_the_first_hit() {
+    let only_hit = [Out::Hit(40, 0x81), Out::Always(41, 0x80), Out::Saved(3)];
+    assert!(first_hit_only(&only_hit));
+    assert!(!first_hit_only(&[Out::Hit(40, 0x81), Out::HitT(9)]));
+    assert!(!first_hit_only(&[Out::Index(40, 0)]));
+    for r in ROWS {
+        for w in r.walks {
+            assert!(!first_hit_only(w.outs), "{:#x}", r.code);
+        }
+    }
+    let code = vec![0u8; PRIMARY.bytes];
+    let walk = Walk { outs: &only_hit, ..PRIMARY.walks[0] };
+    let markers = |on: bool| {
+        let mut w = Vec::new();
+        super::super::shadow_splice::with_first_hit(on, || arm(&mut w, &walk, 80, 0, &code, 0));
+        (0..w.len()).filter(|&k| w[k] & 0xfdff_dfff == 0xf19c_9f07).map(|k| w[k]).collect::<Vec<u32>>()
+    };
+    let on = markers(true);
+    assert_eq!(on.len(), 1, "no indices marker");
+    assert_ne!(on[0] & MARKER_ANY, 0);
+    assert_eq!(markers(false)[0] & MARKER_ANY, 0, "switch off");
+    let reads_t = [Out::Hit(40, 0x81), Out::HitT(9)];
+    let walk = Walk { outs: &reads_t, ..walk };
+    let mut w = Vec::new();
+    super::super::shadow_splice::with_first_hit(true, || arm(&mut w, &walk, 80, 0, &code, 0));
+    assert!(w.iter().all(|&x| x & 0xfdff_dfff != 0xf19c_9f07 || x & MARKER_ANY == 0));
 }
