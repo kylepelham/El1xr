@@ -306,26 +306,39 @@ fn present_paced(swap_chain: &IDXGISwapChain3, ready: Instant, ticket: Option<u6
         DXGI_PRESENT(0)
     };
     let held = Instant::now();
+    use crate::present_probe::{Part, part};
+    part(Part::Hold, (held - began).as_micros() as u64);
     // The present goes to the host queue behind the frame's lists (`VICTORY_SEND_THREAD`).
     match ticket {
         Some(ticket) => crate::host::send_thread::wait_ticket(ticket),
         None => crate::host::send_thread::wait_idle(),
     }
+    let waited = Instant::now();
+    part(Part::SendWait, (waited - held).as_micros() as u64);
     let dlssg = crate::dlssg::active();
     if dlssg {
         crate::dlssg::before_present();
     }
     let sent = Instant::now();
+    part(Part::DlssgBefore, (sent - waited).as_micros() as u64);
+    let probed = crate::present_probe::on().then(|| crate::present_probe::around::before(swap_chain, sync));
     // SAFETY: our swap chain; its buffer was written and moved to the present state.
-    let _ = unsafe { swap_chain.Present(sync, flags) };
+    let hr = unsafe { swap_chain.Present(sync, flags) };
     let shown = Instant::now();
+    part(Part::Present, (shown - sent).as_micros() as u64);
+    if let Some(c) = probed {
+        let slow = crate::present_probe::slow_so_far();
+        crate::present_probe::chain(crate::present_probe::around::after(swap_chain, c, hr, slow));
+    }
     crate::pace_waits::presented(
         (held - began).as_micros() as u64,
         (sent - held).as_micros() as u64,
         (shown - sent).as_micros() as u64,
     );
     if dlssg {
+        let reflex = Instant::now();
         crate::dlssg::after_present();
+        part(Part::DlssgAfter, reflex.elapsed().as_micros() as u64);
     }
     if on_grid {
         crate::present_pace::returned();
@@ -373,6 +386,7 @@ fn present_paced(swap_chain: &IDXGISwapChain3, ready: Instant, ticket: Option<u6
     crate::present_beside::line(frames);
     crate::present_pace::line();
     crate::pace_waits::line(frames, elapsed.as_secs_f64());
+    crate::present_probe::line();
     (w.held_us, w.held) = (0, 0);
     (w.since, w.drawn) = (Instant::now(), drawn);
     w.intervals.clear();

@@ -321,6 +321,7 @@ pub(super) const EXPERT: &[(&str, Apply)] = &[
     ("VICTORY_PREPARE_FLUSH", Apply::Restart),
     ("VICTORY_PREPARE_STACK_COMMIT", Apply::Restart),
     ("VICTORY_PRESENT_AUDIT", Apply::Live),
+    ("VICTORY_PRESENT_PROBE", Apply::Live),
     ("VICTORY_PROBE_SECS", Apply::Restart),
     ("VICTORY_PSO_CANON", Apply::Restart),
     ("VICTORY_PSO_DUPES", Apply::Restart),
