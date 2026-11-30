@@ -414,6 +414,8 @@ mod loop_cap;
 mod watch;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod wc_skip;
+/// (cpuhot, #469) `VICTORY_SKIP_WC_FLOOR=<bytes>`: the write-combined copy-back floor, live.
+mod wc_floor;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod default_back;
 #[cfg(windows)]

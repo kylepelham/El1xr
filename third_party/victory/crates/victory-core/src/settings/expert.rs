@@ -389,6 +389,7 @@ pub(super) const EXPERT: &[(&str, Apply)] = &[
     ("VICTORY_SKIN_LAYERS", Apply::Restart),
     ("VICTORY_SKIP_RT_SKIN", Apply::Restart),
     ("VICTORY_SKIP_RT_VBUFFER", Apply::Restart),
+    ("VICTORY_SKIP_WC_FLOOR", Apply::Live),
     ("VICTORY_SKIP_WC_KEEP", Apply::Restart),
     ("VICTORY_SLOT_EVICT", Apply::Restart),
     ("VICTORY_SLOT_EVICT_MB", Apply::Restart),
