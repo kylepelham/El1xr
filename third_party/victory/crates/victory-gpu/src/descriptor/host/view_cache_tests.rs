@@ -115,6 +115,7 @@ fn only_texture_views_with_a_host_copy_are_kept() {
 #[test]
 fn a_full_shard_gives_the_oldest_slot_to_the_next_record() {
     let mut shard = Shard::default();
+    force_wide_for_test(Some(false));
     let key = |i: u32| [1, i, 0];
     let entry = |slot| Entry {
         slot,
@@ -139,6 +140,7 @@ fn a_full_shard_gives_the_oldest_slot_to_the_next_record() {
     assert_eq!(shard.take(key(PER_SHARD)), 0);
     assert!(!shard.entries.contains_key(&key(0)));
     assert!(shard.entries.contains_key(&key(1)));
+    force_wide_for_test(None);
 }
 
 /// Title memory registered as a title buffer, as a buffer object's creation
@@ -264,4 +266,47 @@ fn only_buffer_shader_views_are_kept_as_buffers() {
 fn the_buffer_switch_is_live_and_off_by_default() {
     assert_eq!(BUFFERS.name(), "VICTORY_TABLE_VIEW_CACHE_BUFFERS");
     assert!(!buffers_on() || std::env::var_os("VICTORY_TABLE_VIEW_CACHE_BUFFERS").is_some());
+}
+
+/// (`VICTORY_VIEW_CACHE_WIDE`) The wide ring keeps [`PER_SHARD_WIDE`] records before it gives a
+/// slot again; narrowed live, it starts again at slot 0 and the entries past the narrow ring stay
+/// where they are, never sharing a slot with another record.
+#[test]
+fn a_wide_shard_keeps_more_records_and_narrows_live() {
+    let mut shard = Shard::default();
+    let key = |i: u32| [1, i, 0];
+    let entry = |slot| Entry {
+        slot,
+        shows: Shows {
+            title: 1,
+            copy: std::ptr::null(),
+            first: None,
+            prefilled: 0,
+            copies: [0; 2],
+        },
+        _copy: Weak::new(),
+    };
+    force_wide_for_test(Some(true));
+    for i in 0..PER_SHARD + 10 {
+        let slot = shard.take(key(i));
+        assert_eq!(slot, i, "wide: no slot given again yet");
+        shard.entries.insert(key(i), entry(slot));
+    }
+    assert!(shard.entries.contains_key(&key(0)));
+    force_wide_for_test(Some(false));
+    let slot = shard.take(key(1_000_000));
+    assert_eq!(slot, 0, "narrowed: back to slot 0");
+    shard.entries.insert(key(1_000_000), entry(slot));
+    assert!(!shard.entries.contains_key(&key(0)), "slot 0's record is forgotten");
+    assert_eq!(shard.entries[&key(PER_SHARD + 5)].slot, PER_SHARD + 5, "past the narrow ring: kept");
+    let mut slots: Vec<u32> = shard.entries.values().map(|e| e.slot).collect();
+    slots.sort_unstable();
+    slots.dedup();
+    assert_eq!(slots.len(), shard.entries.len(), "no two records share a slot");
+    force_wide_for_test(None);
+}
+
+#[test]
+fn the_wide_switch_is_live_and_off_by_default() {
+    victory_core::settings::check_live("VICTORY_VIEW_CACHE_WIDE", "1", wide_on, false, true);
 }
