@@ -1461,6 +1461,13 @@ pub(crate) fn presented(frame: u64) {
     make::presented(frame);
 }
 
+/// Host pipelines created or loaded from the library since the start (`driver_quiet`).
+#[cfg(windows)]
+pub(crate) fn made_so_far() -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    library::MADE.load(Relaxed) + library::LOADED.load(Relaxed)
+}
+
 /// Host pipelines queued and not made yet.
 #[cfg(windows)]
 pub(crate) fn making() -> u64 {
@@ -1929,6 +1936,8 @@ pub(crate) mod host;
 /// (cpuhot, #469) `VICTORY_TABLE_CBV_APART=1`: user data as root constant buffers when a root signature would not fit.
 pub(crate) mod fit_user_data;
 pub(crate) mod native_retry;
+#[cfg(windows)]
+mod oom_retry;
 #[cfg(windows)]
 pub(crate) mod pieces;
 mod early;

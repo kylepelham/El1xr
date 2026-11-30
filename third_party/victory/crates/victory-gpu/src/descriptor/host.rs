@@ -1648,12 +1648,28 @@ impl TextureQueue {
 
     /// The card has room again at `frame`: the slots held back for lack of
     /// it are due now, as if they had never been held. Returns how many.
+    #[cfg(test)]
     fn room(&mut self, frame: u64) -> usize {
+        self.room_most(frame, usize::MAX)
+    }
+
+    /// [`Self::room`] for at most `most` held slots (the lowest first); the rest stay held
+    /// (`VICTORY_HELD_WAKE`, `held_wake`).
+    fn room_most(&mut self, frame: u64, most: usize) -> usize {
         if self.held.is_empty() {
             return 0;
         }
-        let held = std::mem::take(&mut self.held);
-        self.marks.set_held(false);
+        let held = if most >= self.held.len() {
+            std::mem::take(&mut self.held)
+        } else {
+            let mut some = std::collections::BTreeMap::new();
+            while some.len() < most {
+                let Some((index, write)) = self.held.pop_first() else { break };
+                some.insert(index, write);
+            }
+            some
+        };
+        self.marks.set_held(!self.held.is_empty());
         let mut back = 0;
         if let Some(b) = &mut self.due_buckets {
             for (index, write) in held {
@@ -2740,10 +2756,11 @@ impl HostHeap {
         if due_index::on() && !self.marks.has_held() {
             return 0;
         }
+        let most = crate::held_wake::most();
         self.textures
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .room(frame)
+            .room_most(frame, most)
     }
 
     /// Bytes of title slot `index`'s memory that were mapped when it was
