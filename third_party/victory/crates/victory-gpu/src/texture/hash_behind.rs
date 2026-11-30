@@ -234,6 +234,29 @@ fn work(pool: &'static Pool) {
     }
 }
 
+/// (hitchfree, audit round 3 #21) `VICTORY_HASH_BEHIND_CATCH=1`, Live, off unless set: a look
+/// that panics no longer ends its thread for good (with all of them gone, every later look waits
+/// in the queue) and leaves its texture `Pending`, a look under way that never lands, so the
+/// texture's turns are skipped for the rest of the run. The panic is caught, `failed` runs (the
+/// texture's next check reads it whole) and the thread takes the next look.
+static CATCH: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_HASH_BEHIND_CATCH");
+
+/// Looks that panicked since the start (with [`CATCH`]).
+pub(super) static PANICKED: AtomicU64 = AtomicU64::new(0);
+
+/// Runs `look`; with [`CATCH`], a panic in it runs `failed` instead of ending the thread.
+pub(super) fn guarded(look: impl FnOnce(), failed: impl FnOnce()) {
+    if !CATCH.get_bool() {
+        return look();
+    }
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(look)).is_err() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::warn!("a texture look behind panicked: its texture is read whole at its next check (VICTORY_HASH_BEHIND_CATCH)"));
+        PANICKED.fetch_add(1, Relaxed);
+        failed();
+    }
+}
+
 /// Runs `job` on a look thread.
 pub(super) fn queue(job: impl FnOnce() + Send + 'static) {
     let pool = pool();
