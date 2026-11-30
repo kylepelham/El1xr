@@ -323,6 +323,26 @@ class UnsafeRequest(AskError):
     pass
 
 
+# Kyle (2026-11-30): the queue never holds more than about an hour of gpud. A job waits for an answer before it
+# asks again; the coordinator's own requests are not counted against it.
+QUEUE_PER_JOB = 2
+QUEUE_TOTAL = 24
+QUEUE_FREE_JOBS = ("coord",)
+
+
+def queue_full(root: Path, job: str) -> str | None:
+    """Why `job` may not queue another request now, or None when it may."""
+    if job in QUEUE_FREE_JOBS:
+        return None
+    paths = queued(root)
+    mine = sum(1 for p in paths if p.stem.split("-", 1)[-1] in (job, *(f"{job}-{n}" for n in range(2, 10))))
+    if mine >= QUEUE_PER_JOB:
+        return f"{job} already has {mine} queued (at most {QUEUE_PER_JOB}): collect a result first"
+    if len(paths) >= QUEUE_TOTAL:
+        return f"the queue holds {len(paths)} requests (at most {QUEUE_TOTAL}, about an hour of gpud): try later"
+    return None
+
+
 def queue_request(root: Path, req: dict) -> Path:
     bad = unsafe_values(req)
     if bad:

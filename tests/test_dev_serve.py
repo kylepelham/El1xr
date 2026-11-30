@@ -514,3 +514,16 @@ def test_send_drops_a_line_with_a_control_character(tmp_path):
     seen = Game(tmp_path / "serve")
     seen.answer()
     assert seen.seen == [["mark request x begin"]] and "not sent" in printed[-1]
+
+
+def test_queue_full_caps_per_job_and_total(tmp_path, monkeypatch):
+    root = tmp_path / "serve"
+    (root / "queue").mkdir(parents=True)
+    for rid in ("20261130T100000000-cpuhot", "20261130T100000001-cpuhot-2"):
+        (root / "queue" / f"{rid}.json").write_text("{}")
+    assert "cpuhot already has 2 queued" in dev_serve.queue_full(root, "cpuhot")
+    assert dev_serve.queue_full(root, "lowmem") is None
+    monkeypatch.setattr(dev_serve, "QUEUE_TOTAL", 3)
+    (root / "queue" / "20261130T100000002-heapcap.json").write_text("{}")
+    assert "the queue holds 3 requests" in dev_serve.queue_full(root, "lowmem")
+    assert dev_serve.queue_full(root, "coord") is None
