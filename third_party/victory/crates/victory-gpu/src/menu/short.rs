@@ -157,6 +157,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_HEAP_BUFFER_ADDRESS", "Heap-picked buffers and table constants are read by title address."),
     ("VICTORY_HEAP_CAP", "Title views past the card's 1M heap: null (1-2), packed (3-5)."),
     ("VICTORY_HEAP_KEEP_BATCH", "Heap pass applies its slot keeps after the view makes, maps kept warm."),
+    ("VICTORY_HEAP_MIRROR_WHY", "Why tables are made afresh, not read from the host heap mirror."),
     ("VICTORY_HEAP_NET_IN_PLACE", "Updates the heap pass's safety-net look in place, not from empty."),
     ("VICTORY_HEAP_NET_SPREAD", "Spreads the heap pass's every-256-frames look over many frames."),
     ("VICTORY_HEAP_PASS_SPLIT", "Looks at the heap-buffers pass's slots on helper threads."),
