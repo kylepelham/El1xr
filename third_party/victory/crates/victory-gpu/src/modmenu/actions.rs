@@ -59,6 +59,7 @@ enum Job {
     AmmoMax,
     Engine(bool),
     Road,
+    Flip,
 }
 
 static JOB: Mutex<Option<Job>> = Mutex::new(None);
@@ -113,6 +114,7 @@ pub fn word(t: &str, raw: &str) -> bool {
         "ammo max" | "max ammo" => Job::AmmoMax,
         "engine on" => Job::Engine(true),
         "road" | "nearest road" => Job::Road,
+        "flip" | "flip vehicle" => Job::Flip,
         "engine off" => Job::Engine(false),
         "replace spawn on" | "replace spawn off" => {
             let on = t.ends_with("on");
@@ -302,6 +304,10 @@ pub fn tick(call: &mut Native) {
             )
         }
         Job::Road => super::place::to_road(call, p),
+        Job::Flip => match cheat::last_vehicle() {
+            Some(v) => super::place::flip(call, v),
+            None => (false, "flip: no vehicle spawned here yet".into()),
+        },
         Job::Engine(on) => match cheat::last_vehicle() {
             Some(v) => {
                 let r = call(ENGINE_ON, &[v[0], v[1], u64::from(on), 1, 0]);
