@@ -40,6 +40,8 @@ mod maker;
 mod pool_classes;
 mod pool_trim;
 mod shared_split;
+mod fill_free;
+pub(crate) use fill_free::{Guard as FillFree, fits as fill_free_fits, on as fill_free_on, only as fill_free_only};
 mod resident_async;
 pub(crate) use shared_split::as_window as shared_as_window;
 mod reuse;
@@ -874,7 +876,7 @@ fn take_from<B: Clone + 'static>(
         let mut p = lock(pool);
         time(which, T_WAIT_US, us(waited));
         if let Some(taken) = p.cut(len, align, at, ripe, &mut freed) {
-            let ahead = p.wants_ahead(ripe) && !p.making && !p.held_back(at);
+            let ahead = p.wants_ahead(ripe) && !p.making && !p.held_back(at) && !fill_free::only();
             let aside = p.aside;
             // With a thread of its own the pool's blocks ahead are its (it sets `making`).
             p.making |= ahead && aside.is_none();
@@ -1430,7 +1432,10 @@ pub(crate) unsafe fn texture(
         return None;
     }
     // `VICTORY_TEXTURE_BLOCK_THREAD=1`: blocks made and let go on a thread of their own.
-    let taken = if maker::on() {
+    // (`VICTORY_FILL_FREE_PIECES`) Free pieces only: no block made here or by the block thread.
+    let taken = if fill_free::only() {
+        take_from(&TEXTURES, Which::Texture, info.SizeInBytes, info.Alignment.max(1), Ripe::now(), || None)
+    } else if maker::on() {
         maker::take(info.SizeInBytes, info.Alignment.max(1), Ripe::now())
     } else {
         take_from(
@@ -1479,13 +1484,15 @@ pub(crate) unsafe fn texture(
 fn log_stats(placed: u64) {
     let s = STATS.each_ref().map(|s| s.load(Ordering::Relaxed));
     tracing::info!(
-        "texture heaps: {placed} textures placed, {:.1} us each, {} texture blocks made, {} alive, {} MB free in them, {} cut from unripe blocks, {} not placed; staging: {} pieces, {} blocks made, {} alive",
+        "texture heaps: {placed} textures placed, {:.1} us each, {} texture blocks made, {} alive, {} MB free in them, {} cut from unripe blocks, {} not placed, made in free pieces on a full card {} ({} found none); staging: {} pieces, {} blocks made, {} alive",
         s[1] as f64 / placed.max(1) as f64,
         s[2],
         TEXTURE_BLOCKS.load(Ordering::Relaxed),
         free_texture_bytes() >> 20,
         s[3],
         s[6],
+        fill_free::MADE[0].load(Ordering::Relaxed),
+        fill_free::MADE[1].load(Ordering::Relaxed),
         s[4],
         s[5],
         STAGING_BLOCKS.load(Ordering::Relaxed),

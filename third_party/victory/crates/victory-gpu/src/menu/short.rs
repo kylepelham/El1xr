@@ -128,6 +128,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_FENCE_TIMELINE", "Logs where each stretch of card idle time comes from."),
     ("VICTORY_FETCH_CHECK", "Relay fetches are hashed and fetched again if torn (black skin)."),
     ("VICTORY_FG_REFLEX_PACE", "Paces DLSS Frame Generation cap through Reflex frame_limit_us."),
+    ("VICTORY_FILL_FREE_PIECES", "On a full card, waiting textures are made in free pieces of existing blocks."),
     ("VICTORY_FILTER_3D", "Shader-side trilinear 3D LUT filtering to stop colour banding."),
     ("VICTORY_FIXED_TRIPS", "Loops with a count fixed in code run to their end, not a stage cap."),
     ("VICTORY_FIXED_TRIPS_CHAIN", "Unrolled constant-count loops (EnvBRDF LUT bakes) run past the stage cap."),
