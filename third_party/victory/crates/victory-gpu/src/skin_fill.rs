@@ -41,6 +41,10 @@ pub(crate) const LAYERS: (u8, u32) = (1, 80);
 /// The programs whose pixel stages are skin's lighting.
 const SKIN_PROGRAM: &[u8] = b"MATERIAL_SHEEN_ANISOTROPY_SSS";
 
+/// The programs whose pixel stages light a material (`TL_PS_*PBR_MATERIAL_*`, the studio
+/// shot's): `VICTORY_SHEEN_FILL` looks at those that read skin's atlas too.
+const MATERIAL_PROGRAM: &[u8] = b"PBR_MATERIAL_";
+
 /// Live: looked at by every draw's preparation (one cached load when off).
 pub(crate) static ON: victory_core::settings::Live =
     victory_core::settings::Live::new("VICTORY_SKIN_FILL", |v| u64::from(v == Some("1")));
@@ -69,7 +73,24 @@ pub(crate) fn bound() -> f32 {
 
 /// Whether skin draws are looked at: a fill or a bound is asked for.
 pub(crate) fn wanted() -> bool {
-    on() || bound() > 0.0
+    on() || bound() > 0.0 || materials()
+}
+
+/// `VICTORY_SHEEN_FILL=1` (#466, purple pulsing glow on curtains and other fabrics): the
+/// atlas is filled (or bounded, with `VICTORY_SKIN_BOUND`) before the first draw of a frame
+/// of any material lighting program that reads it, not only skin's. Fabric (sheen)
+/// materials read what the blind probe passes left there as skin does.
+static MATERIALS: victory_core::settings::Live =
+    victory_core::settings::Live::new("VICTORY_SHEEN_FILL", |v| u64::from(v == Some("1")));
+
+pub(crate) fn materials() -> bool {
+    MATERIALS.get_bool() && !crate::ambient::probe_diffuse_live()
+}
+
+/// Whether the atlas is set to the light (not bounded): `VICTORY_SKIN_FILL`, or
+/// `VICTORY_SHEEN_FILL` without a bound.
+pub(crate) fn fills() -> bool {
+    on() || (materials() && bound() == 0.0)
 }
 
 /// What the layers take: `Some(first_only)`, or `None` (left as they are).
@@ -88,6 +109,12 @@ pub(crate) fn layers() -> Option<bool> {
 }
 
 /// Whether a container is a skin lighting program (by its name).
+pub(crate) fn material_program(container: &[u8]) -> bool {
+    container
+        .windows(MATERIAL_PROGRAM.len())
+        .any(|w| w == MATERIAL_PROGRAM)
+}
+
 pub(crate) fn skin_program(container: &[u8]) -> bool {
     container
         .windows(SKIN_PROGRAM.len())
@@ -530,6 +557,24 @@ mod tests {
         ));
         assert!(!skin_program(b"..PS_Character_SKIN_3c5d8c00.."));
         assert!(!skin_program(b""));
+    }
+
+    #[test]
+    fn material_programs_by_name() {
+        assert!(material_program(b"..TL_PS_PBR_MATERIAL_SHEEN_ANISOTROPY_WETNESS_eeda3dd7.."));
+        assert!(material_program(b"..TL_PS_NoDir_PBR_MATERIAL_SHEEN_IRIDESCENCE_42ad1e50.."));
+        assert!(material_program(b"..TL_PS_PBR_MATERIAL_TRANSLUCENCY_UNDERWATER_d91a9f83.."));
+        assert!(material_program(b"..TL_PS_PBR_MATERIAL_SHEEN_ANISOTROPY_SSS_42ad1e50.."));
+        assert!(!material_program(b"..PS_Character_SKIN_3c5d8c00.."));
+        assert!(!material_program(b"..CS_ScreenProbes_Inject.."));
+        assert!(!material_program(b""));
+    }
+
+    #[test]
+    fn sheen_fill_is_off_unless_set() {
+        if std::env::var_os("VICTORY_SHEEN_FILL").is_none() {
+            assert!(!materials());
+        }
     }
 
     #[test]
