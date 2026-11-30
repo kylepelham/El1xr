@@ -143,6 +143,23 @@ pub const GROUPS: usize = 0x68;
 pub const GROUP: usize = 400;
 pub const ITEM_DEF: usize = 0x38;
 
+pub const UNARMED: u32 = 0x5595_784f;
+/// What this trainer gave this session, oldest first (a swap drops the newest of these when no
+/// carried weapon shares the new one's group).
+static GIVEN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// The weapon a swap drops: a carried one of the new weapon's group (`same`), else the newest
+/// carried one given here; never the new weapon itself or unarmed.
+pub fn pick_victim(carried: &[u32], same: &[u32], given: &[u32], new: u32) -> Option<u32> {
+    let ok = |h: &u32| *h != new && *h != UNARMED && carried.contains(h);
+    same.iter()
+        .find(|h| ok(h))
+        .or_else(|| given.iter().rev().find(|h| ok(h)))
+        .copied()
+}
+
+/// A weapons step longer than this is logged (it holds the title thread).
+pub const SLOW: Duration = Duration::from_millis(20);
 pub const EQUIP_TRIES: Duration = Duration::from_secs(4);
 pub const DROP_WAIT: Duration = Duration::from_millis(1500);
 pub const DROP_WEAPON: u64 = 0x1afd_2c98_310b_39a2;
@@ -384,40 +401,54 @@ unsafe fn text(base: usize, label: u32) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
-/// The inventory item of weapon `hash`, or 0: the item groups, else the game's find.
+/// The most item groups walked (r32: walking every group once per weapon item froze the game).
+pub const MAX_GROUPS: u64 = 512;
+
+/// The inventory's items by weapon hash, from one walk of its item groups (`None`: no groups to
+/// walk, ask the game per weapon instead).
+fn walk(inv: usize) -> Option<std::collections::HashMap<u32, usize>> {
+    let read: Read = &live_read;
+    let c = le(read, inv - INVENTORY_QUERY + INV_CONTAINER, 8)
+        .map(|c| c as usize)
+        .filter(|&c| plausible(c))?;
+    let n = le(read, c + GROUP_COUNT, 4).filter(|n| (1..=MAX_GROUPS).contains(n))? as usize;
+    let groups = le(read, c + GROUPS, 8)
+        .map(|g| g as usize)
+        .filter(|&g| plausible(g))?;
+    let all = read(groups, n * GROUP)?;
+    let mut out = std::collections::HashMap::new();
+    for g in all.chunks_exact(GROUP) {
+        for j in 0..16 {
+            if g[j] >= 0x80 {
+                continue;
+            }
+            let o = 16 + j * 24 + 16;
+            let item = u64::from_le_bytes(g[o..o + 8].try_into().unwrap_or_default()) as usize;
+            if plausible(item)
+                && let Some(def) = le(read, item + ITEM_DEF, 8)
+                    .map(|d| d as usize)
+                    .filter(|&d| plausible(d))
+                && let Some(h) = le(read, def + REC_HASH, 4)
+            {
+                out.insert(h as u32, item);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// The inventory item of weapon `hash`, or 0: from `held` (one walk), else the game's find.
 ///
 /// # Safety
 /// The checked image, on the title thread; `inv` a live inventory query block.
-unsafe fn find_item(base: usize, inv: usize, hash: u32) -> usize {
-    let read: Read = &live_read;
-    if let Some(c) = le(read, inv - INVENTORY_QUERY + INV_CONTAINER, 8)
-        .map(|c| c as usize)
-        .filter(|&c| plausible(c))
-        && let (Some(n), Some(groups)) = (le(read, c + GROUP_COUNT, 4), le(read, c + GROUPS, 8))
-        && (1..=4096).contains(&n)
-        && plausible(groups as usize)
-    {
-        for gi in 0..n as usize {
-            let Some(g) = read(groups as usize + gi * GROUP, GROUP) else {
-                continue;
-            };
-            for j in 0..16 {
-                if g[j] >= 0x80 {
-                    continue;
-                }
-                let o = 16 + j * 24 + 16;
-                let item = u64::from_le_bytes(g[o..o + 8].try_into().unwrap_or_default()) as usize;
-                if plausible(item)
-                    && let Some(def) = le(read, item + ITEM_DEF, 8)
-                        .map(|d| d as usize)
-                        .filter(|&d| plausible(d))
-                    && le(read, def + REC_HASH, 4) == Some(u64::from(hash))
-                {
-                    return item;
-                }
-            }
-        }
-        return 0;
+unsafe fn find_item(
+    base: usize,
+    inv: usize,
+    held: Option<&std::collections::HashMap<u32, usize>>,
+    hash: u32,
+) -> usize {
+    if let Some(h) = held {
+        return h.get(&hash).copied().unwrap_or(0);
     }
     let (mut slot, mut mode) = (-1i32, -1i32);
     // SAFETY: the caller's contract; the outputs are ours.
@@ -550,15 +581,21 @@ unsafe fn step(
     if items.is_empty() && job != Job::List {
         *items = registry(base);
     }
-    for i in items.iter_mut() {
-        i.carried = unsafe { find_item(base, inv, i.hash) } != 0;
+    let held = walk(inv);
+    // Without a walk, carried marks would cost a game call per weapon item: left as they were.
+    if let Some(h) = &held {
+        for i in items.iter_mut() {
+            i.carried = h.contains_key(&i.hash);
+        }
     }
     let carried: Vec<&Item> = items.iter().filter(|i| i.carried).collect();
     match job {
         Job::List => {
             *items = registry(base);
-            for i in items.iter_mut() {
-                i.carried = unsafe { find_item(base, inv, i.hash) } != 0;
+            if let Some(h) = &held {
+                for i in items.iter_mut() {
+                    i.carried = h.contains_key(&i.hash);
+                }
             }
             let text: String = items
                 .iter()
@@ -603,71 +640,88 @@ unsafe fn step(
             replace,
         } => {
             let allowed = unsafe { allow(base, ped, id) };
-            let can = unsafe { can_take(base, inv, hash) };
-            match can {
-                Err(e) => Some((false, format!("give {}: {e}{allowed}", name(items, hash)))),
-                Ok(false) if replace => {
-                    // Full (or refused here): equip a carried weapon, then drop it.
-                    let Some(victim) = carried.iter().map(|i| i.hash).find(|&h| h != hash) else {
+            let why = match unsafe { can_take(base, inv, hash) } {
+                Err(e) => {
+                    return Some((false, format!("give {}: {e}{allowed}", name(items, hash))));
+                }
+                Ok(false) => "the inventory cannot take it (full, or refused here)".to_string(),
+                Ok(true) => match unsafe { add(base, inv, hash) } {
+                    Ok(t) if t != 0 => {
+                        lock(&GIVEN).push(hash);
+                        if equip {
+                            next.push((
+                                Job::Equip {
+                                    hash,
+                                    until: Instant::now() + EQUIP_TRIES,
+                                },
+                                false,
+                            ));
+                        }
                         return Some((
-                            false,
+                            true,
                             format!(
-                                "swap {}: the inventory cannot take it and nothing is carried to drop",
-                                name(items, hash)
+                                "give {}: transaction {t:#x}{}{allowed}",
+                                name(items, hash),
+                                if equip { ", equip queued" } else { "" }
                             ),
                         ));
-                    };
-                    let item = unsafe { find_item(base, inv, victim) };
-                    let r = unsafe { draw(base, id, item) };
-                    next.push((
-                        Job::Drop {
-                            victim,
-                            hash,
-                            at: Instant::now() + DROP_WAIT,
-                        },
-                        false,
-                    ));
-                    Some((
-                        true,
-                        format!(
-                            "swap {}: inventory full, drawing {} to drop it ({r:?}){allowed}",
-                            name(items, hash),
-                            name(items, victim)
-                        ),
-                    ))
-                }
-                Ok(false) => Some((
+                    }
+                    // r32: the 9th weapon (Wortham W-10) passed the check and the add made nothing.
+                    r => format!("the add made no transaction ({r:x?})"),
+                },
+            };
+            if !replace {
+                return Some((
                     false,
                     format!(
-                        "give {}: the inventory cannot take it (full, or refused here; carried {}){allowed}",
+                        "give {}: {why}; carried {}{allowed}",
                         name(items, hash),
                         carried.len()
                     ),
-                )),
-                Ok(true) => {
-                    let txn = unsafe { add(base, inv, hash) };
-                    if equip && matches!(txn, Ok(t) if t != 0) {
-                        next.push((
-                            Job::Equip {
-                                hash,
-                                until: Instant::now() + EQUIP_TRIES,
-                            },
-                            false,
-                        ));
-                    }
-                    Some((
-                        matches!(txn, Ok(t) if t != 0),
-                        format!(
-                            "give {}: transaction {txn:x?}{}{allowed}",
-                            name(items, hash),
-                            if equip { ", equip queued" } else { "" }
-                        ),
-                    ))
-                }
+                ));
             }
+            let mut group = |h: u32| {
+                native(super::survey::GET_WEAPONTYPE_GROUP, &[u64::from(h)])
+                    .map_or(0, |r| r[0] as u32)
+            };
+            let carried_hashes: Vec<u32> = carried.iter().map(|i| i.hash).collect();
+            let g = group(hash);
+            let same: Vec<u32> = carried_hashes
+                .iter()
+                .copied()
+                .filter(|&h| h != hash && h != UNARMED && g != 0 && group(h) == g)
+                .collect();
+            let given = lock(&GIVEN).clone();
+            let Some(victim) = pick_victim(&carried_hashes, &same, &given, hash) else {
+                return Some((
+                    false,
+                    format!(
+                        "swap {}: {why}, and no carried weapon of its group or given here to drop",
+                        name(items, hash)
+                    ),
+                ));
+            };
+            let item = unsafe { find_item(base, inv, held.as_ref(), victim) };
+            let r = unsafe { draw(base, id, item) };
+            next.push((
+                Job::Drop {
+                    victim,
+                    hash,
+                    at: Instant::now() + DROP_WAIT,
+                },
+                false,
+            ));
+            Some((
+                true,
+                format!(
+                    "swap {}: {why}; drawing {} to drop it ({r:?}){allowed}",
+                    name(items, hash),
+                    name(items, victim)
+                ),
+            ))
         }
         Job::Equip { hash, until } => {
-            let item = unsafe { find_item(base, inv, hash) };
+            let item = unsafe { find_item(base, inv, held.as_ref(), hash) };
             if item == 0 {
                 if Instant::now() < until {
                     next.push((Job::Equip { hash, until }, true));
@@ -758,9 +812,17 @@ pub fn tick(native: &mut Native) {
     let mut lines = Vec::new();
     for (job, quiet) in jobs {
         let mut led = Vec::new();
+        let t = Instant::now();
+        let what = format!("{job:?}");
         // SAFETY: the checked image, on the title thread that reads input.
         if let Some(l) = unsafe { step(base, job, &mut items, native, &mut led) } {
             lines.push((l, quiet));
+        }
+        if t.elapsed() > SLOW {
+            tracing::warn!(
+                "mod menu: weapons step {what} took {} ms",
+                t.elapsed().as_millis()
+            );
         }
         // A job waiting for its time stays as quiet as it was; what it leads to is quiet.
         next.extend(led.into_iter().map(|(j, again)| (j, quiet || !again)));
@@ -828,6 +890,15 @@ mod tests {
         );
         assert_eq!(other_family("WEAPONSPEC_SMG_MICRO_SHORT"), None);
         assert_eq!(resolve(&i, "0xzz", false), None);
+    }
+
+    #[test]
+    fn a_swap_drops_a_weapon_of_the_same_group_else_the_newest_given_never_unarmed() {
+        let carried = [UNARMED, 10, 11, 12];
+        assert_eq!(pick_victim(&carried, &[11], &[12], 20), Some(11));
+        assert_eq!(pick_victim(&carried, &[], &[11, 12], 20), Some(12));
+        assert_eq!(pick_victim(&carried, &[UNARMED], &[13], 20), None);
+        assert_eq!(pick_victim(&carried, &[], &[20], 20), None);
     }
 
     #[test]
