@@ -140,6 +140,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_FLUSH_PASS_MERGE", "Runs a long refresh in the same flush pass as its copy's other steps."),
     ("VICTORY_FLUSH_PASS_ORDER", "Flush passes hand out their longest tasks first."),
     ("VICTORY_FLUSH_SMALL_ALONE", "Runs small flush passes on the submitting thread, not helper threads."),
+    ("VICTORY_FORMAT_191_RGBA8", "Console format 191 textures get a 4-byte host format, as sized."),
     ("VICTORY_FORMAT_CAST", "Texture views in another format of the family keep it (normal maps)."),
     ("VICTORY_FP32_DENORM", "Sets 32-bit denormals to flush, as the console does, or to keep."),
     ("VICTORY_FRESH_OPEN", "Leaves new host lists open for the game's next reset."),
