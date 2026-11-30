@@ -23,7 +23,7 @@ The launch goes through [VIctory](https://github.com/Marvisak/VIctory) (Marvisak
    .\tools\lancer_victory.ps1 -GameDir <game folder> -Precompile -Warm
    ```
 
-5. After that, start it with `.\tools\lancer_victory.ps1 -GameDir <game folder>`. In the game, F9 opens the settings menu, F8 opens the trainer (teleport, time, weather, vehicles; run its Set up tab once first) and F12 saves a screenshot.
+5. After that, start it with `.\tools\lancer_victory.ps1 -GameDir <game folder>`. In the game, F9 opens the settings menu, F8 opens the trainer (teleport, time, weather, vehicles; run its Set up tab once first) and F12 saves a screenshot. The game's own Photo Studio (pause menu, Photo Studio, hold A) saves its photo to Pictures\GTA VI as a PNG (`VICTORY_PHOTO_SAVE`, on in the launcher).
 
 The game folder is your own copy of the Xbox Series 1.0.2.1 build (the folder that holds `game_scarlett_master.exe`); it is not provided and must stay outside the repository. Every setting the launcher turns on has been measured on one machine, an RTX 5090 with a Ryzen 9 9950X3D; other GPUs have not been measured with the current build. The rest of this page is the project's history and reference.
 
