@@ -292,6 +292,7 @@ pub(crate) fn sync_heaps() {
         sync_parts::since(sync_parts::TAKE, taking);
         let noting = std::time::Instant::now();
         host::heap_cap::note_writes(&ranges, start, step, host.count(), heap.desc.count);
+        crate::heap_mirror::note_writes(&ranges, heap, host);
         host::buffer_ranges::note_writes(host, &ranges, start, step, heap.desc.count);
         host::buffer_ranges::refresh(start, step, host, heap.desc.count);
         sync_parts::since(sync_parts::NOTES, noting);

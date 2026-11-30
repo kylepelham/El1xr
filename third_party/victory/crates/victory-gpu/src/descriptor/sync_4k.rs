@@ -268,6 +268,7 @@ pub(super) fn heap(
         }
     }
     super::host::heap_cap::note_writes(&cover, start, step, host.count(), heap.desc.count);
+    crate::heap_mirror::note_writes(&cover, heap, host);
     super::host::buffer_ranges::note_writes(host, &cover, start, step, heap.desc.count);
     super::host::buffer_ranges::refresh(start, step, host, heap.desc.count);
     sync_parts::since(sync_parts::NOTES, noting);
