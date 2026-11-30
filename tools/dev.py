@@ -2520,6 +2520,8 @@ def build_parser() -> argparse.ArgumentParser:
                              "or its oldest has waited this long (0: launch at once).")
     p_gpud.add_argument("--no-fold", action="store_true",
                         help="Launch every session request's restart set as asked (no Live switch set per request).")
+    p_gpud.add_argument("--measure-max-s", type=float, default=0.0,
+                        help="Measure a request at most this long (0: as asked); its answer says measure_capped.")
     p_gpud.add_argument("--no-same-spot", action="store_true",
                         help="Teleport and settle every request, even one placing the player where the last left them.")
     add_bench_args(p_gpud)

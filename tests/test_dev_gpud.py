@@ -36,6 +36,7 @@ NAMES = b"VICTORY_AVICTORY_BVICTORY_CVICTORY_KEEP"
 def _no_group_hold(monkeypatch):
     """Group launches at once unless a test holds them (`GROUP_HOLD_S`)."""
     monkeypatch.setattr(dev_gpud, "GROUP_HOLD_S", 0.0)
+    monkeypatch.setattr(dev_gpud, "AGE_S", float("inf"))  # test requests are queued at t=1000: not aged unless a test says
 
 
 def worktree(path: Path, exe: bytes = b"exe1", launcher: bytes = b"ps1", age_s: float = 3600) -> Path:
@@ -694,7 +695,7 @@ def test_a_crash_in_a_group_fails_that_group_once_retries_the_rest_once_and_gpud
     assert result(root, reqs["live"]["id"])["ok"]
     a, b, c, d = (result(root, reqs[k]["id"]) for k in "abcd")
     assert "unhandled_exception_0xc0000005" in b["error"] and "group with" not in b["error"]
-    assert not a["ok"] and f"game died in group with {reqs['b']['id']}" in a["error"]
+    assert a["ok"] and any(f"with {reqs['b']['id']} in hand" in n for n in a["notes"]), "served whole: it stands"
     assert not c["ok"] and "unhandled_exception" in c["error"]
     assert not d["ok"] and "crashed in two launches" in d["error"], "not launched a third time"
     st = json.loads((root / "status.json").read_text())
@@ -1700,13 +1701,16 @@ def test_fold_moves_live_restart_switches_to_sets_only_for_requests_with_numbers
     own_build = dev_fold.fold(_sreq({"VICTORY_B": "0"}, build="mine"), KINDS, train=False)
     assert own_build["session"]["build"] == "mine", "its own build still needs its own launch"
     for req, why in ((_sreq({"VICTORY_R": "1", "VICTORY_S": "1"}), None),
-                     (_sreq({"VICTORY_B": "1"}, measure_s=0), "numbers of its own"),
+                     (_sreq({"VICTORY_B": "1"}, measure_s=0), "numbers or PNG of its own"),
                      (_sreq({"VICTORY_B": "1"}, seconds=90.0), "timeline"),
                      (_sreq({"VICTORY_B": "1"}, until="steady+20"), "timeline"),
                      (_sreq({"VICTORY_B": "1"}, snaps_at=[60.0]), "timeline"),
                      (_sreq({"VICTORY_B": "1"}, at_boot=True), "at boot")):
         assert dev_fold.fold(req, KINDS) is None, req
         assert why is None or why in dev_fold.why_not(req)
+    snap = {**_sreq({"VICTORY_B": "1"}, measure_s=0), "snap": True}
+    assert dev_fold.fold(snap, KINDS)["folded"] == {"VICTORY_B": "1"}, "judged by its own PNG"
+    assert dev_fold.fold({**snap, "grep": "x"}, KINDS) is None, "--grep: judged by the launch's log"
     abab = _sreq({"VICTORY_B": "1"}, measure_s=0)
     abab["abab"] = {"name": "VICTORY_C"}
     assert dev_fold.fold(abab, KINDS)["folded"] == {"VICTORY_B": "1"}
@@ -1847,6 +1851,7 @@ def test_a_held_group_launches_after_its_timeout_when_its_jobs_are_full_or_bumpe
     ledger = dev_gpud.Ledger()
     t0 = time.time()
     a = _session_req(root, "ja", t0)
+    submit_at(root, t0 + 5, job="jl", sets={"VICTORY_A": "1"}, measure=2)  # other work: the hold applies
     key = dev_gpud.group_key(a, train)
     assert dev_gpud.choose(root, train, ledger, now=t0 + 599) is None
     assert dev_gpud.choose(root, train, ledger, now=t0 + 600) == key, "the oldest waited GROUP_HOLD_S"
@@ -1868,11 +1873,12 @@ def test_gpud_status_names_a_held_group(tmp_path, monkeypatch):
     root = tmp_path / "serve"
     train = worktree(tmp_path / "train")
     _session_req(root, "ja", time.time() - 30)
+    submit_at(root, time.time(), job="jl", sets={"VICTORY_A": "1"}, measure=2)
     text = "\n".join(dev_gpud.status_lines(root, train))
     assert "held group" in text and "1 request(s) of ja" in text and "launches by 3 requests or in 5" in text
 
 
-def test_gpud_holds_a_lone_group_request_in_the_base_session_and_launches_it_when_a_third_arrives(
+def test_gpud_holds_a_lone_group_request_while_live_work_is_served_then_launches_it_rather_than_idle(
         tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(dev_gpud, "GROUP_HOLD_S", 600.0)
     reqs = []
@@ -1882,11 +1888,8 @@ def test_gpud_holds_a_lone_group_request_in_the_base_session_and_launches_it_whe
         if n == 1:
             reqs.append(_session_req(root, "ja", time.time()))
             reqs.append(submit_at(root, time.time(), job="jl", sets={"VICTORY_A": "1"}, measure=2))
-            serve_some(mon, game, n=6)
-            assert not mon.ended, "a held group does not end the base session"
-            reqs.append(_session_req(root, "jb", time.time()))
-            reqs.append(_session_req(root, "jc", time.time()))
-            serve_some(mon, game, t=40.0, n=4)
+            serve_some(mon, game, n=12)
+            assert mon.ended and mon.ended["why"] == "a session request is next", "no live work left: not idle"
             return {"boot_s": 20.0}
         if n == 2:
             serve_some(mon, game, n=40)
@@ -1899,11 +1902,9 @@ def test_gpud_holds_a_lone_group_request_in_the_base_session_and_launches_it_whe
     out = capsys.readouterr().out
     assert rc == 0, out
     assert [x["restart"] for x in launches][:2] == [None, "1"]
-    live = result(root, reqs[1]["id"])
+    live, lone = result(root, reqs[1]["id"]), result(root, reqs[0]["id"])
     assert live["ok"] and live["log"].endswith("gpud_1.log"), "served while the group was held"
-    for r in (reqs[0], reqs[2], reqs[3]):
-        res = result(root, r["id"])
-        assert res["ok"] and res["log"].endswith("gpud_2.log"), "all three in one launch"
+    assert lone["ok"] and lone["log"].endswith("gpud_2.log"), "then the held group, well before its 10 min"
 
 
 # A launch that removed the device: its requests are parked, never launched again -------------------------------------
@@ -2045,3 +2046,83 @@ def test_a_dark_snap_is_noted_in_the_result(tmp_path):
     res = result(root, r["id"])
     assert res["picture"] == "dark" and res["dark_share"] == 1.0
     assert any("picture=dark" in n for n in res["notes"])
+
+
+# Aging: nothing waits much past an hour ------------------------------------------------------------------------
+
+
+def test_an_aged_request_goes_ahead_of_newer_fps_requests_and_skips_the_hold(tmp_path, monkeypatch):
+    monkeypatch.setattr(dev_gpud, "AGE_S", 2400.0)
+    monkeypatch.setattr(dev_gpud, "GROUP_HOLD_S", 600.0)
+    root = tmp_path / "serve"
+    train = worktree(tmp_path / "train")
+    ledger = dev_gpud.Ledger()
+    t0 = 200000.0
+    old = _session_req(root, "glassfix", t0, priority="diag")
+    for i in range(3):
+        submit_at(root, t0 + 600 + i, job=f"j{i}", sets={"VICTORY_A": "1"}, measure=2, priority="fps")
+    key = dev_gpud.group_key(old, train)
+    assert dev_gpud.choose(root, train, ledger, now=t0 + 700) is None, "fps live requests first while young"
+    assert key in dev_gpud.held_groups(root, train, t0 + 500)
+    at = t0 + dev_gpud.AGE_S
+    assert dev_gpud.load_queue(root, at)[0][1]["id"] == old["id"], "aged: first in serving order"
+    assert dev_gpud.held_groups(root, train, at) == {}
+    assert dev_gpud.choose(root, train, ledger, now=at) == key, "it beats the live rules, as a bump does"
+    assert dev_gpud.base_yields(root, train, ledger, now=at)
+    live = _queue_live_only(tmp_path / "live")
+    assert [r["id"] for _, r in dev_gpud.load_queue(live, 300000.0)][0].endswith("old"), "aged live first too"
+
+
+def _queue_live_only(root):
+    dev_serve.dirs(root)
+    for i, (at, prio) in enumerate(((300000.0 - 2500, "diag"), (300000.0 - 10, "fps"))):
+        req = dev_serve.make_request("old" if i == 0 else "new", None, {"VICTORY_A": "1"}, 0.0, False, 2.0, 600.0,
+                                     now=at, priority=prio)
+        dev_serve.queue_request(root, req)
+    return root
+
+
+def test_gpud_status_shows_the_oldest_wait(tmp_path):
+    root = tmp_path / "serve"
+    train = worktree(tmp_path / "train")
+    submit_at(root, time.time() - 1500, sets={"VICTORY_A": "1"}, measure=2)
+    text = "\n".join(dev_gpud.status_lines(root, train))
+    assert "queue: 1, oldest waited 25 min (aged past" in text
+
+
+def test_recover_keeps_the_answer_of_a_group_request_already_served(tmp_path):
+    root = tmp_path / "serve"
+    dev_serve.dirs(root)
+    served, hand = submit(root, measure=5), submit(root, measure=5)
+    for r in (served, hand):
+        os.replace(root / "queue" / f"{r['id']}.json", root / "queue" / f"{r['id']}.taken")
+    (root / "results" / served["id"]).mkdir()
+    (root / "results" / served["id"] / "partial.json").write_text(json.dumps(
+        {"id": served["id"], "ok": True, "error": None, "measure": {"fps": 31}}), encoding="utf-8")
+    assert sorted(dev_gpud.recover(root)) == sorted([served["id"], hand["id"]])
+    s = json.loads((root / "results" / f"{served['id']}.json").read_text())
+    assert s["ok"] and s["measure"]["fps"] == 31 and "no launch numbers" in s["notes"][-1]
+    h = json.loads((root / "results" / f"{hand['id']}.json").read_text())
+    assert not h["ok"] and "gpud stopped while serving it" in h["error"]
+
+
+def test_gpud_measure_max_s_caps_a_long_measure_and_says_so(tmp_path):
+    root = tmp_path / "serve"
+    s = server(tmp_path, root)
+    s.measure_max_s = 30.0
+    game = Game(root)
+    r = submit(root, sets={"VICTORY_A": "1"}, measure=90)
+    s.feed(window(), 30.0)
+    s.feed(game.answer(), 31.0)
+    for t in range(36, 70, 5):
+        s.feed(pace(), float(t))
+    res = result(root, r["id"])
+    assert res["ok"] and res["measure_capped"] == {"asked_s": 90.0, "measured_s": 30.0}
+    assert res["phases_s"]["measure"] <= 35
+    short = submit(root, sets={"VICTORY_A": "1"}, measure=20)
+    game.answer()
+    s.feed(window(), 80.0)
+    s.feed(game.answer(), 81.0)
+    for t in range(86, 110, 5):
+        s.feed(pace(), float(t))
+    assert "measure_capped" not in result(root, short["id"])

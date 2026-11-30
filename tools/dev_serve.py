@@ -716,6 +716,7 @@ class Server:
         # The never wanted hold (`dev_hold.Hold`, gpud sets it): changed only between requests.
         self.hold = None
         self.holding = False
+        self.measure_max_s = 0.0
         self.early_s = EARLY_S
         # Where the last request left the player (`placement` of its script) while nothing since moved them; a
         # request placing them there again skips its script and settle when `same_spot` (gpud --no-same-spot).
@@ -899,6 +900,12 @@ class Server:
                 req.get("queued_at", self.clock())), 1)}
             if req.get("folded"):
                 self.job.result["folded"] = req["folded"]
+            asked = float(req.get("measure_s") or 0)
+            if self.measure_max_s > 0 and asked > self.measure_max_s:
+                # gpud --measure-max-s: 53 ABABs of 2026-11-30 had the same same-side spread with 20 s segments as
+                # with 30 s (15.5% and 17.4%); a longer single window adds card time, not a better verdict.
+                req["measure_s"] = self.measure_max_s
+                self.job.result["measure_capped"] = {"asked_s": asked, "measured_s": self.measure_max_s}
             self.out(f"DEV serve: request {req['id']} taken ({len(queued(self.root))} more queued)")
             bad = unsafe_values(req)
             if bad:

@@ -7,7 +7,7 @@ moves X from the launch's restart set to the request's `set` (the serve loop set
 puts it back after), so both arms go to one launch, or to the running base session.
 
 A request is folded only when it brings numbers of its own (`measure_s` or `abab`: the launch-wide session numbers
-would mix both arms) and has no launch timeline (`until`, `seconds`, `snaps_at`); never with `session.at_boot`
+would mix both arms) or is judged by its own PNG (snaps, no --grep) and has no launch timeline (`until`, `seconds`, `snaps_at`); never with `session.at_boot`
 (`ask --at-boot`) or gpud `--no-fold`. Kinds come from the request build's settings table (`dev_warm.apply_kinds`);
 a build without one folds nothing. A folded switch the game refuses as not Live is put back at boot (`unfold`).
 The request keeps `folded` ({name: value}), and its answer carries it.
@@ -53,8 +53,10 @@ def why_not(req: dict) -> str | None:
         return "asked at boot"
     if s.get("until") or float(s.get("seconds") or 0) > 0 or s.get("snaps_at"):
         return "a launch timeline (until, seconds or snaps-at)"
-    if not dev_serve.measures(req):
-        return "no numbers of its own (it is judged by the launch's)"
+    if not dev_serve.measures(req) and not (dev_serve.snap_count(req) and not req.get("grep")):
+        # A snap-only request is judged by its PNG, which a Live switch set per request draws the same; one with
+        # --grep or nothing of its own is judged by the whole launch's log and numbers.
+        return "no numbers or PNG of its own (it is judged by the launch's)"
     if req.get("folded") is not None:
         return "folded already"
     return None

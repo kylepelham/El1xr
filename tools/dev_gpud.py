@@ -85,6 +85,9 @@ BOOT_EST_S = 45.0
 LIVE_EST_S = 8.0
 SETTLE_EST_S = 20.0
 LIVE_MAX_WAIT_S = 600.0
+# Aging: a request queued this long goes ahead of every priority and skips the group hold (`urgent`), so with an
+# hour of queue (24 at most, `ask`) nothing waits much past an hour.
+AGE_S = 2400.0
 MAX_GROUPS_IN_ROW = 3
 # Batching on a timeout (Kyle, 2026-11-30 18:10): a group launch (~45-50 s of boot, settle and exit) waits until its
 # group holds GROUP_MIN requests, or every job in it is at its queue cap (it can add no more), or its oldest has waited
@@ -201,20 +204,28 @@ def base_key(train: Path = DEFAULT_TRAIN, save: str = dev_serve.SERVE_SAVE) -> t
     return (str(train.resolve() if train.exists() else train).lower().replace("\\", "/"), save, ())
 
 
-def rank(req: dict) -> tuple:
-    """Bumped first, then fps, visual, diag; FIFO within."""
-    level = BUMPED if req.get("bumped") else RANK.get(req.get("priority") or "visual", RANK["visual"])
+def urgent(req: dict, now: float | None = None) -> bool:
+    """Bumped by the coordinator, or aged: queued AGE_S or longer (19:45: requests waited 4 h while later fps ones
+    went first). Either goes ahead of every priority and skips the group hold."""
+    now = time.time() if now is None else now
+    return bool(req.get("bumped")) or now - float(req.get("queued_at", now)) >= AGE_S
+
+
+def rank(req: dict, now: float | None = None) -> tuple:
+    """Bumped or aged (`urgent`) first, then fps, visual, diag; FIFO within."""
+    level = BUMPED if urgent(req, now) else RANK.get(req.get("priority") or "visual", RANK["visual"])
     return (level, float(req.get("queued_at", 0)), str(req.get("id", "")))
 
 
-def load_queue(root: Path) -> list[tuple[Path, dict]]:
+def load_queue(root: Path, now: float | None = None) -> list[tuple[Path, dict]]:
     """The queued (not taken) requests, in serving order; deferred ones (`deferred`) are left out."""
+    now = time.time() if now is None else now
     out = []
     for path in dev_serve.queued(root):
         req = dev_serve.read_json(path)
         if req is not None and not req.get("deferred"):
             out.append((path, req))
-    return sorted(out, key=lambda pr: rank(pr[1]))
+    return sorted(out, key=lambda pr: rank(pr[1], now))
 
 
 def pick_live(root: Path, paths: list[Path]) -> list[Path]:
@@ -226,9 +237,9 @@ def pick_live(root: Path, paths: list[Path]) -> list[Path]:
     return [p for p, r in q if not is_session(r) and p in paths]
 
 
-def bumped_session_first(q: list[tuple[Path, dict]]) -> bool:
-    """The coordinator bumped a session request to the front: it beats the live fairness rules (`choose`)."""
-    return bool(q) and is_session(q[0][1]) and bool(q[0][1].get("bumped"))
+def bumped_session_first(q: list[tuple[Path, dict]], now: float | None = None) -> bool:
+    """A bumped or aged (`urgent`) session request is first: it beats the live fairness rules (`choose`)."""
+    return bool(q) and is_session(q[0][1]) and urgent(q[0][1], now)
 
 
 def pick_group(root: Path, key: tuple, train: Path = DEFAULT_TRAIN) -> list[Path]:
@@ -258,7 +269,7 @@ def hold_of(root: Path, reqs: list[dict], now: float, hold_s: float) -> dict | N
     """Why a group of queued session requests `reqs` waits for more before its launch (`GROUP_MIN`), or None when it
     may launch now: a bumped request, GROUP_MIN requests, every job in it at its queue cap, or its oldest has waited
     `hold_s`."""
-    if hold_s <= 0 or any(r.get("bumped") for r in reqs) or len(reqs) >= GROUP_MIN:
+    if hold_s <= 0 or any(urgent(r, now) for r in reqs) or len(reqs) >= GROUP_MIN:
         return None
     oldest = max(now - float(r.get("queued_at", now)) for r in reqs)
     if oldest >= hold_s:
@@ -275,14 +286,27 @@ def held_groups(root: Path, train: Path = DEFAULT_TRAIN, now: float | None = Non
     now = time.time() if now is None else now
     hold_s = GROUP_HOLD_S if hold_s is None else hold_s
     groups: dict[tuple, list[dict]] = {}
-    for _, r in load_queue(root):
+    q = load_queue(root, now)
+    for _, r in q:
         if not is_session(r):
             continue
         try:
             groups.setdefault(group_key(r, train), []).append(r)
         except GpudError:
             continue
-    return {k: h for k, reqs in groups.items() if (h := hold_of(root, reqs, now, hold_s)) is not None}
+    held = {k: h for k, reqs in groups.items() if (h := hold_of(root, reqs, now, hold_s)) is not None}
+    if held and all(is_session(r) and _key_or_none(r, train) in held for _, r in q):
+        # Nothing else to serve: holding would leave the card idle (3.6 of 60 min, 20:00-21:00), so the first group
+        # in serving order goes now.
+        held.pop(_key_or_none(q[0][1], train), None)
+    return held
+
+
+def _key_or_none(req: dict, train: Path) -> tuple | None:
+    try:
+        return group_key(req, train)
+    except GpudError:
+        return None
 
 
 def serving(root: Path, train: Path = DEFAULT_TRAIN, now: float | None = None,
@@ -290,9 +314,9 @@ def serving(root: Path, train: Path = DEFAULT_TRAIN, now: float | None = None,
     """The queue in serving order without the requests of held groups (`held_groups`)."""
     held = held_groups(root, train, now, hold_s)
     if not held:
-        return load_queue(root)
+        return load_queue(root, now)
     out = []
-    for p, r in load_queue(root):
+    for p, r in load_queue(root, now):
         try:
             if is_session(r) and group_key(r, train) in held:
                 continue
@@ -624,7 +648,8 @@ def status_lines(root: Path, train: Path = DEFAULT_TRAIN, last: int = 5) -> list
     if sess.get("key"):
         cur = tuple(sess["key"][:2]) + (tuple(tuple(x) for x in sess["key"][2]),)
     q = etas(root, cur, train)
-    lines.append(f"queue: {len(q)}")
+    oldest = max((e["waited_s"] for e in q), default=0)
+    lines.append(f"queue: {len(q)}, oldest waited {oldest / 60:.0f} min (aged past {AGE_S / 60:.0f} min: served first)")
     for e in q:
         lines.append(f"  {e['id']} {e['kind']} {e['priority']} waited {e['waited_s']}s eta ~{e['eta_s']}s")
     for k, h in held_groups(root, train).items():
@@ -671,13 +696,20 @@ def bump(root: Path, rid: str, priority: str | None = None) -> bool:
 
 
 def recover(root: Path) -> list[str]:
-    """Answers the requests a stopped daemon left in hand (`queue/*.taken`) as failed, keeping any live part
-    (`results/<id>/partial.json`); their ids."""
+    """Answers the requests a stopped daemon left in hand (`queue/*.taken`); their ids. One a group launch had
+    already served (its whole live answer in `results/<id>/partial.json`, waiting for the launch's numbers) keeps
+    that answer, ok or not, with a note (19:51: glassfix served ok, then marked failed when gpud stopped mid-group);
+    only the one actually in hand is failed, keeping any live part."""
     out = []
     for taken in sorted((root / "queue").glob("*.taken")):
         req = dev_serve.read_json(taken) or {"id": taken.stem}
         partial = dev_serve.read_json(root / "results" / req["id"] / "partial.json") or {}
-        if not (root / "results" / f"{req['id']}.json").exists():
+        if (root / "results" / f"{req['id']}.json").exists():
+            pass
+        elif "ok" in partial:
+            notes = [*partial.get("notes", []), "gpud stopped before its launch ended: no launch numbers (session)"]
+            dev_serve.write_result(root, {**partial, "notes": notes})
+        else:
             fail_request(root, req, "gpud stopped while serving it (resubmit it)", {"partial": partial} if partial else None)
         taken.unlink(missing_ok=True)
         out.append(req["id"])
@@ -761,12 +793,14 @@ class Group:
                 r["session_grep"] = greps[rid]
             if dev_session.times_of(w["req"]):
                 r["session_snaps"] = self.schedule.answer(w["req"], self.root / "results" / rid)
-            if error:
-                mine = error if culprit in (None, rid) else (
-                    f"game died in group with {culprit} ({error}); this request was served before it: resubmit")
-                if culprit is None:
-                    mine = f"game died in this group's launch ({error}); resubmit"
-                r.update(ok=False, error=f"{r.get('error') or ''}{'; ' if r.get('error') else ''}{mine}")
+            if error and culprit == rid:
+                r.update(ok=False, error=f"{r.get('error') or ''}{'; ' if r.get('error') else ''}{error}")
+            elif error:
+                # Served whole before the game died: its own answer stands (19:51); the launch's numbers may not.
+                r.setdefault("notes", []).append(
+                    f"the game died later in this launch ({error}"
+                    + (f", with {culprit} in hand" if culprit else "") + "): the session numbers cover a launch "
+                    "that did not end normally")
             dev_serve.write_result(self.root, r)
             (self.root / "queue" / f"{rid}.taken").unlink(missing_ok=True)
         ids = list(self.waiting)
@@ -963,7 +997,7 @@ def choose(root: Path, train: Path, ledger: Ledger, now: float | None = None,
                 continue
     if group is None:
         return None
-    if bumped_session_first(q):
+    if bumped_session_first(q, now):
         return group
     wait = oldest_live_wait(root, now)
     if wait is not None and (not is_session(q[0][1]) or wait >= LIVE_MAX_WAIT_S
@@ -1224,6 +1258,7 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
                  "base_env": base_env}
         server = dev_serve.Server(root, float("inf"), snap_dir, facts, out=out, ready_s=args.ready_s)
         server.same_spot = not args.no_same_spot
+        server.measure_max_s = float(getattr(args, "measure_max_s", 0) or 0)
         server.hold = never_wanted_hold(overrides, out)
         if server.hold is None:
             facts["never_wanted_off"] = "VICTORY_TRAINER_DIRECT is not 1 in this launch (base.env)"
