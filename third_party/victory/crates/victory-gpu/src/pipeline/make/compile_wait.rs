@@ -128,11 +128,38 @@ pub(super) fn grace_for(p: &Pending) -> Option<Grace> {
         return None;
     }
     let grace = grace()?;
-    if !in_world() {
+    if !in_world() || over_backlog(super::waiting()) {
         return None;
     }
     let compile = if p.screen || p.computes() { grace } else { Duration::ZERO };
     Some(Grace { compile, queued: grace })
+}
+
+/// `VICTORY_PIPELINE_COMPILE_NO_WAIT_BACKLOG=<n>` (live, 0 off): with more than `n` pipelines
+/// waiting to be made, waits are as without the switch. A cold cache at a teleport into a new
+/// area queues about 1,100 pipelines: dropped draws then left the prison's walls and the
+/// player's clothes out for over 25 s (`20261129T234143216-hitchfree`, 1,155 -> 240 waiting
+/// in 53 s), where waiting stalled 12 s a frame but drained 1,112 -> 631 in one.
+fn backlog() -> u64 {
+    #[cfg(test)]
+    if let Some(n) = TEST_BACKLOG.get() {
+        return n;
+    }
+    static N: victory_core::settings::Live =
+        victory_core::settings::Live::new("VICTORY_PIPELINE_COMPILE_NO_WAIT_BACKLOG", |v| {
+            v.and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+        });
+    N.get()
+}
+
+fn over_backlog(waiting: u64) -> bool {
+    let n = backlog();
+    n > 0 && waiting > n
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_BACKLOG: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
 thread_local! {
@@ -573,6 +600,17 @@ mod tests {
         assert!(waited >= ms(25) && waited < Duration::from_secs(1), "the gameplay budget ({waited:?})");
         TEST_ON.set(None);
         TEST_BUDGET.set(None);
+    }
+
+    #[test]
+    fn over_the_backlog_waits_are_as_before() {
+        TEST_BACKLOG.set(Some(200));
+        assert!(over_backlog(201));
+        assert!(!over_backlog(200));
+        TEST_BACKLOG.set(Some(0));
+        assert!(!over_backlog(5000), "0: off");
+        TEST_BACKLOG.set(None);
+        victory_core::settings::check_live("VICTORY_PIPELINE_COMPILE_NO_WAIT_BACKLOG", "200", backlog, 0, 200);
     }
 
     /// Outside a build, `compile_begins` touches nothing.
