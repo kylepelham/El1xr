@@ -5614,6 +5614,10 @@ impl State {
                     None => 5,
                     Some((at, _, _)) if *at != here => 6,
                     Some((_, changes, _)) if *changes != list_changes => 7,
+                    Some(_) if !covered(&key) => {
+                        crate::table_named::uncovered();
+                        8
+                    }
                     Some(_) => 8,
                 };
                 count_table(1, 1);
