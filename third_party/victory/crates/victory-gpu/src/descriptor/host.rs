@@ -29,6 +29,8 @@ mod list_views;
 mod next_start_fix;
 mod null_neutral;
 pub(crate) mod mirror_known;
+/// (heappass, #481) `VICTORY_HEAP_PASS_THREADS`: the heap-buffers pass's views made on threads.
+pub(crate) mod pass_threads;
 /// (feedcard, #88) `VICTORY_HEAP_SLOT_SAME`: heap-buffers pass slots found as they were.
 pub(crate) mod slot_same;
 #[cfg(test)]
