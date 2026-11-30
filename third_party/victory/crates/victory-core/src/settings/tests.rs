@@ -807,6 +807,8 @@ fn a_hot_switch_follows_a_change_only_with_the_master_switch() {
     assert!(check_live("VICTORY_JOINED_APART", "1", || ON.get_bool(), false, true));
     hot::force(None);
     set("VICTORY_OVERLAY", "").unwrap();
+}
+
 /// (auditfix #506) A reader that parsed before a live change and stores after the new value
 /// was kept does not pin the old value as current.
 #[test]
