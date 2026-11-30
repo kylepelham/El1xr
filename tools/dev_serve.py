@@ -807,7 +807,9 @@ class Server:
             self.exiting_at = elapsed
             self.ended = {"how": "until", "why": f"idle {self.idle_s:.0f} s", "at_s": round(elapsed, 1)}
         # One state while the never wanted hold settles (it flipped with idle every poll: 2 history lines a second).
-        self.status("holding never wanted" if self.holding else "idle")
+        # gpud names why it idles (`idle_label(elapsed)`: "idle: <cause>"), for the 6 h idle split.
+        label = getattr(self, "idle_label", None)
+        self.status("holding never wanted" if self.holding else (label(elapsed) if label else "idle"))
         return None
 
     def _line(self, line: str, elapsed: float) -> None:

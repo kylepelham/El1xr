@@ -1096,6 +1096,35 @@ def base_yields(root: Path, train: Path, ledger: Ledger, now: float | None = Non
 
 # The daemon ------------------------------------------------------------------------------------------------------------
 
+# How often an idle base session looks again at why it idles (it reads the queue).
+IDLE_LOOK_S = 5.0
+
+
+def base_idle_cause(root: Path, train: Path, hold_s: float | None, facts: dict) -> str:
+    """Why the base session has nothing to serve now, as its status state."""
+    q = load_queue(root)
+    if facts.get("tests_waiting"):
+        return "idle: card tests waiting"
+    if facts.get("train_pending"):
+        return "idle: train build waiting to swap"
+    if not q:
+        # load_queue leaves deferred requests out: they wait for a build that knows their settings.
+        return "idle: deferred (build lacks their settings)" if deferred(root) else "idle: queue empty"
+    if held_groups(root, train, hold_s=hold_s):
+        return "idle: held group"
+    return "idle: nothing servable"
+
+
+def group_idle_cause(root: Path, group: Group, elapsed: float) -> str:
+    """Why a group launch idles: its served requests' script still runs (timeline), a stop, or it is ending."""
+    if (root / "stop").exists():
+        return "idle: stop wait"
+    if group.owed(elapsed) or group.schedule.pending or elapsed < group.seconds or (
+            group.until is not None and group.until.ended is None):
+        return "idle: timeline"
+    return "idle: group done"
+
+
 def wait_for_ram(root: Path, locks_dir: Path, facts: dict, phys=None, need=None, sleep=time.sleep,
                  clock=time.monotonic, max_s: float | None = None) -> float:
     """After a launch refused for free RAM: polls every RAM_POLL_S until free RAM is over the launch floor, a stop,
@@ -1456,13 +1485,14 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
                 return f"train build {facts['train_pending']} waiting, idle {idle:.0f} s"
             if elapsed >= args.recycle_s:
                 return f"recycled after {args.recycle_s:.0f} s"
-            if elapsed - checked.get("held", -1e9) >= dev_gpudstat.HELD_SAMPLE_S:
-                # Idle with only held groups queued: the 6 h status counts it as `held`, not idle.
-                checked["held"] = elapsed
-                if held_groups(root, train, hold_s=args.group_hold_s):
-                    dev_serve._history(root, {"kind": "held", "t": round(time.time(), 1),
-                                              "s": dev_gpudstat.HELD_SAMPLE_S})
             return None
+
+        def base_idle(elapsed: float, server=server, facts=facts) -> str:
+            """Why the base session idles (its `idle: <cause>` state), looked at again every IDLE_LOOK_S."""
+            if elapsed - checked.get("idle_at", -1e9) >= IDLE_LOOK_S:
+                checked["idle_at"] = elapsed
+                checked["idle"] = base_idle_cause(root, train, args.group_hold_s, facts)
+            return checked["idle"]
 
         if group is not None:
             cap = group_cap(group.seconds, [dev_serve.read_json(p) or {} for p in pick_group(root, key, train)],
@@ -1499,6 +1529,7 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
             server.defer = group.defer
             server.requeue = unfold
             server.should_end = group_end
+            server.idle_label = lambda el, group=group: group_idle_cause(root, group, el)
         else:
             cap = args.recycle_s + 300
 
@@ -1535,6 +1566,7 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
             server.pick = pick_base
             server.requeue = requeue
             server.should_end = base_end
+            server.idle_label = base_idle
         run = argparse.Namespace(**vars(args))
         run.save, run.seconds, run.monitor = key[1], int(cap), Monitor(server, group)
         run.launcher = Path(key[0]) / "tools" / "lancer_victory.ps1"
