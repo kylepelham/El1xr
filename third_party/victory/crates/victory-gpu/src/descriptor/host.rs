@@ -388,8 +388,8 @@ static VIEWS_REMADE: [std::sync::atomic::AtomicU64; 3] =
 /// #1219, whose author lost the device with slots rewritten under lists
 /// already sent.
 fn views_remade_quiet() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_VIEWS_REMADE_QUIET").is_some_and(|v| v == "1"))
+    static ON: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_VIEWS_REMADE_QUIET");
+    ON.get_bool()
 }
 
 /// Whether a title slot shows a texture that is new to it only once the
@@ -6391,8 +6391,9 @@ pub(crate) static KEPT_OTHER_VIEWS: std::sync::atomic::AtomicU64 =
 /// (Neptune) Whether a slot written with a view of another texture keeps showing the one it
 /// showed until the new one is made (`VICTORY_KEEP_OTHER_VIEWS=0`: null at once, as before).
 fn keep_other_views() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_KEEP_OTHER_VIEWS").is_none_or(|v| v != "0"))
+    static ON: victory_core::settings::Live =
+        victory_core::settings::Live::new("VICTORY_KEEP_OTHER_VIEWS", |v| u64::from(v != Some("0")));
+    ON.get_bool()
 }
 
 /// (Neptune) Whether the view is a shader's view of a texture: one the title placed in

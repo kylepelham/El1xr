@@ -60,6 +60,8 @@ enum Job {
     Engine(bool),
     Road,
     Flip,
+    /// Health to 0: a test of what survives the player's death (a swap in flight).
+    Kill,
 }
 
 static JOB: Mutex<Option<Job>> = Mutex::new(None);
@@ -97,6 +99,8 @@ pub fn give_args(ped: [u64; 2], item: u32, count: u32) -> Vec<u64> {
     ]
 }
 
+pub const SET_ENTITY_HEALTH: u64 = 0x7420_54ea_53d8_9812;
+
 /// Words from [`cheat::extra`]; whether `t` was one. `raw` keeps the name's case for `give`.
 pub fn word(t: &str, raw: &str) -> bool {
     let job = match t {
@@ -115,6 +119,7 @@ pub fn word(t: &str, raw: &str) -> bool {
         "engine on" => Job::Engine(true),
         "road" | "nearest road" => Job::Road,
         "flip" | "flip vehicle" => Job::Flip,
+        "kill" | "kill player" => Job::Kill,
         "engine off" => Job::Engine(false),
         "replace spawn on" | "replace spawn off" => {
             let on = t.ends_with("on");
@@ -280,6 +285,16 @@ pub fn tick(call: &mut Native) {
                 format!(
                     "drop {hand:x?}: {}",
                     if r.is_some() { "ran" } else { "not called" }
+                ),
+            )
+        }
+        Job::Kill => {
+            let r = call(SET_ENTITY_HEALTH, &[p[0], p[1], 0, 0, 0, 0, 0]);
+            (
+                r.is_some(),
+                format!(
+                    "kill: health 0 {}",
+                    if r.is_some() { "set" } else { "not called" }
                 ),
             )
         }

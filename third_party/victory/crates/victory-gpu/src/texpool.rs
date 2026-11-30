@@ -124,13 +124,9 @@ fn wait_resident() -> bool {
 /// (`VICTORY_RIPE_BLOCKS`, 12; 0: none, a new block is cut at once). Never
 /// more than are kept ([`SPARES`]).
 fn ahead() -> usize {
-    static AHEAD: OnceLock<usize> = OnceLock::new();
-    *AHEAD.get_or_init(|| {
-        std::env::var("VICTORY_RIPE_BLOCKS")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(12)
-    })
+    static AHEAD: victory_core::settings::Live =
+        victory_core::settings::Live::new("VICTORY_RIPE_BLOCKS", |v| v.and_then(|v| v.trim().parse().ok()).unwrap_or(12));
+    AHEAD.get() as usize
 }
 
 /// Submissions begun and finished, and how many blocks to make ahead.

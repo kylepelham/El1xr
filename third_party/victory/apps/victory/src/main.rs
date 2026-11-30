@@ -88,10 +88,17 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
+/// (El1xr) The release's version: `EL1XR_VERSION` at build time (the release workflow sets
+/// it from the tag), else `dev`.
+const EL1XR_VERSION: &str = match option_env!("EL1XR_VERSION") {
+    Some(v) => v,
+    None => "dev",
+};
+
 #[derive(Parser)]
 #[command(
     name = "victory",
-    version,
+    version = EL1XR_VERSION,
     about = "Run an Xbox Series title natively on Windows"
 )]
 struct Cli {
@@ -254,6 +261,7 @@ fn main() -> Result<()> {
         discord::start();
     }
     victory_core::logging::init("info");
+    tracing::info!("El1xr {EL1XR_VERSION}");
     for line in settings.lines().into_iter().chain(render_plan.lines()) {
         tracing::info!("{line}");
     }
