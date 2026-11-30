@@ -520,7 +520,7 @@ def worst_s(req: dict) -> float:
     """The longest a request can take once taken: each phase's own timeout (dev_serve.Server) plus its measure."""
     t = dev_serve.SEND_WAIT_S + float(req.get("measure_s") or 0) + 10.0
     if req.get("script"):
-        t += dev_serve.TRAINER_WAIT_S
+        t += dev_serve.trainer_wait_s(req["script"])
     if (req.get("settle") or "none") != "none" or float(req.get("steady_s") or 0) > 0:
         t += dev_serve.SETTLE_WAIT_S
     return t + dev_serve.SNAP_WAIT_S * dev_serve.snap_count(req)
@@ -644,11 +644,19 @@ TESTS_CHECK_S = 10.0
 TESTS_MIN_UP_S = 120.0
 TESTS_QUIET_S = 6.0
 TESTS_MAX_S = 1800.0
+# Card tests get the card at most once in this many seconds while requests are queued (each hand-over ends a launch
+# and costs a boot): the gates that wait meanwhile run together at the next hand-over. With nothing queued, at once.
+YIELD_GAP_S = 600.0
+_last_yield: list[float | None] = [None]
 
 
 def tests_waiting(dev) -> list[int]:
     import dev_throttle
-    return dev_throttle.card_waiting(dev.LOCKS_DIR)
+    waiting = dev_throttle.card_waiting(dev.LOCKS_DIR)
+    last = _last_yield[0]
+    if waiting and last is not None and time.monotonic() - last < YIELD_GAP_S and dev_serve.queued(dev.SERVE_DIR):
+        return []
+    return waiting
 
 
 def _let_tests_run(dev, root: Path, base_facts: dict, launches: int, out) -> None:
@@ -668,9 +676,11 @@ def _let_tests_run(dev, root: Path, base_facts: dict, launches: int, out) -> Non
             quiet_since = clock()
         elif clock() - quiet_since >= TESTS_QUIET_S:
             out(f"DEV gpud: card tests done after {clock() - began:.0f} s; taking the card back")
+            _last_yield[0] = clock()
             return
         sleep(2.0)
     out(f"DEV gpud: card tests still running after {TESTS_MAX_S:.0f} s; taking the card back")
+    _last_yield[0] = clock()
 
 
 def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_facts, stopped, ledger=None):
