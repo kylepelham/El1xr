@@ -96,8 +96,13 @@ EXIT_WAIT_S = 30.0
 SNAP_EVERY_NEVER = 86400
 BASE_SCRIPT = "where@1"
 SERVE_SAVE = "house_spawn"
-READY_S = 10.0
-READY_RETRY_S = 10.0
+# The free-roam check's first snap this long after the world is up, then every READY_RETRY_S until clear (was 10 s
+# and 10 s: every launch spent ~11 s "settling" even when the world was steady at once).
+READY_S = 2.0
+READY_RETRY_S = 3.0
+# A measuring request taken this soon after the world came up, with no settle of its own, waits for streaming to go
+# quiet first (the 10 s ready wait used to cover the boot's own streaming).
+EARLY_S = 20.0
 READY_WAIT_S = 300.0
 BAR_SHARE = 0.04
 BAR_BLACK = 8
@@ -589,6 +594,8 @@ class Server:
         self.requeue = None
         # The never wanted hold (`dev_hold.Hold`, gpud sets it): changed only between requests.
         self.hold = None
+        self.holding = False
+        self.early_s = EARLY_S
         # Where the last request left the player (`placement` of its script) while nothing since moved them; a
         # request placing them there again skips its script and settle when `same_spot` (gpud --no-same-spot).
         self.spot: str | None = None
@@ -650,6 +657,7 @@ class Server:
                 self.status("settling")
                 return None
         if self.job is None:
+            self.holding = False
             self._take(elapsed)
         if self.job is not None:
             self._step(elapsed)
@@ -670,7 +678,8 @@ class Server:
             self._send(["exit"])
             self.exiting_at = elapsed
             self.ended = {"how": "until", "why": f"idle {self.idle_s:.0f} s", "at_s": round(elapsed, 1)}
-        self.status("idle")
+        # One state while the never wanted hold settles (it flipped with idle every poll: 2 history lines a second).
+        self.status("holding never wanted" if self.holding else "idle")
         return None
 
     def _line(self, line: str, elapsed: float) -> None:
@@ -746,7 +755,7 @@ class Server:
                 if peek is None:
                     continue
                 if not self.hold.ready(peek, elapsed, self._send):
-                    self.status("holding never wanted")
+                    self.holding = True
                     return
                 self.facts.update(self.hold.facts())
             taken = path.with_suffix(".taken")
@@ -762,6 +771,8 @@ class Server:
             self.job = Job(req, self.seq, elapsed, phase_at=elapsed)
             self.job.result = {"id": req["id"], "job": req.get("job"), "waited_s": round(self.clock() - float(
                 req.get("queued_at", self.clock())), 1)}
+            if req.get("folded"):
+                self.job.result["folded"] = req["folded"]
             self.out(f"DEV serve: request {req['id']} taken ({len(queued(self.root))} more queued)")
             bad = unsafe_values(req)
             if bad:
@@ -839,6 +850,9 @@ class Server:
                 mode = req.get("settle") or ("steady" if float(req.get("steady_s", 0)) > 0 else "none")
                 if job.same_spot:
                     mode = "same_spot"
+                elif mode == "none" and measures(req) and elapsed - (self.world_at or elapsed) < self.early_s:
+                    mode = "streaming"
+                    job.result["settle_why"] = f"taken {elapsed - self.world_at:.0f} s after the world came up"
                 job.result["settle"] = mode
                 if mode == "steady":
                     job.steady = dev_until.Until([dev_until.Cond("steady", float(req["steady_s"]))])
@@ -1046,6 +1060,11 @@ class Server:
         if self.job is not None:
             self._finish(why)
         self.status("ended")
+
+
+def measures(req: dict) -> bool:
+    """Whether a request takes numbers of its own (a measured window or --abab segments)."""
+    return float(req.get("measure_s") or 0) > 0 or bool(req.get("abab"))
 
 
 def snap_count(req: dict) -> int:
