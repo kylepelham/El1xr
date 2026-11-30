@@ -3102,6 +3102,8 @@ impl State {
             crate::descriptor::record_entry,
             dirty_slots.as_deref(),
         );
+        // `VICTORY_HEAP_PASS_CAP`: at most N due slots this pass, the rest the next.
+        let slots = crate::heap_pass_cap::cut(ranges, slots, |i| host.left_to_draws_now(i));
         // Whether the device was there before the pass: a view that removes
         // it is named below.
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

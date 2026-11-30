@@ -38,6 +38,8 @@ mod idle_rings;
 mod vram_cap;
 mod wait_mask;
 #[cfg(windows)]
+mod heap_pass_cap;
+#[cfg(windows)]
 mod targets_settle;
 #[cfg(windows)]
 mod heap_trim;
