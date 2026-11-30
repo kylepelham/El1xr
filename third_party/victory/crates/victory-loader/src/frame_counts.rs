@@ -12,7 +12,8 @@
 //! each guards is not known (no symbols); the count is all that changes,
 //! `round(count * rate / 30)`. A one-byte immediate (sign-extended) holds at
 //! most 127: a site whose scaled count does not fit keeps the title's and
-//! is said so. Shorter timeouts (3 to 11 frames) and the "every N frames"
+//! is said so. The 90-frame count (+0x31b2497, one byte) goes through code
+//! in padding instead (`frame_count_cave`). Shorter timeouts (3 to 11 frames) and the "every N frames"
 //! schedulers are left alone: they work per frame.
 
 #[cfg(windows)]
@@ -27,8 +28,8 @@ pub struct Count {
     pub title: u32,
 }
 
-/// The seven counts.
-pub const COUNTS: [Count; 7] = [
+/// The six counts in place (the 90-frame one is `frame_count_cave`'s).
+pub const COUNTS: [Count; 6] = [
     // cmp eax, 0x1f5 ; jae
     Count {
         at: 0x25e1970,
@@ -42,13 +43,6 @@ pub const COUNTS: [Count; 7] = [
         before: &[0x81, 0xf9],
         wide: true,
         title: 300,
-    },
-    // cmp eax, 0x5a ; jb
-    Count {
-        at: 0x31b2497,
-        before: &[0x83, 0xf8],
-        wide: false,
-        title: 90,
     },
     // cmp edx, 0x3b
     Count {
@@ -191,19 +185,25 @@ pub fn refresh() {
     };
     // SAFETY: `arm` stored the title's mapped image.
     let done = unsafe { write(base, size, &COUNTS, rate) };
-    if done
-        .iter()
-        .any(|d| matches!(d, Done::Differs | Done::Failed(_)))
+    // SAFETY: as above.
+    let cave = unsafe { crate::frame_count_cave::write(base, size, rate) };
+    let cave_bad = matches!(cave, crate::frame_count_cave::Done::Differs | crate::frame_count_cave::Done::Failed(_));
+    if cave_bad
+        || done
+            .iter()
+            .any(|d| matches!(d, Done::Differs | Done::Failed(_)))
     {
         tracing::warn!(
             rate,
             ?done,
+            ?cave,
             "sim frame counts: not every count changed (VICTORY_SIM_FRAME_COUNTS)"
         );
     } else {
         tracing::info!(
             rate,
             ?done,
+            ?cave,
             "sim frame counts: the title's frame-counted timeouts for this rate (VICTORY_SIM_FRAME_COUNTS)"
         );
     }

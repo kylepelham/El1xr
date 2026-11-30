@@ -224,6 +224,9 @@ pub fn run(
         // VICTORY_SIM_FREE_STEP=1 (Live): the game timers step the real frame time (floor 1/3000 s).
         // SAFETY: as above.
         unsafe { victory_loader::sim_free::arm(image.base(), size) };
+        // VICTORY_SIM_APPROACH_STEP=1 (Live): fixed 1/30-a-frame approaches step by the game step.
+        // SAFETY: as above.
+        unsafe { victory_loader::sim_approach::arm(image.base(), size) };
         // The settings that can then change live (the in-game menu's).
         crate::live_hooks::register(take && upscale_mode.is_some(), live_res);
         // VICTORY_UPSCALE_LIVE_TEST (off without it): live upscale changes on a timer.
