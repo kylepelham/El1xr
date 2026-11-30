@@ -30,6 +30,7 @@ pub(super) const EXPERT: &[(&str, Apply)] = &[
     ("VICTORY_AUTO_A_UNTIL_WORLD", Apply::Restart),
     ("VICTORY_AWAY_GRACE", Apply::Live),
     ("VICTORY_BARRIER_TEST", Apply::Restart),
+    ("VICTORY_BATCH_KEEP", Apply::Live),
     ("VICTORY_BCPACK_CASES", Apply::Restart),
     ("VICTORY_BCPACK_TABLES", Apply::Restart),
     ("VICTORY_BIND_CACHE", Apply::Restart),

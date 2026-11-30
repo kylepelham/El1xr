@@ -3602,6 +3602,9 @@ fn step_index() -> bool {
 
 #[path = "host_late.rs"]
 mod late;
+/// (cpuhot, #469) `VICTORY_BATCH_KEEP=1`: the submission's batch kept between submissions.
+#[path = "host_batch_keep.rs"]
+pub(crate) mod batch_keep;
 #[cfg(test)]
 use late::Landings;
 pub(crate) use late::{
@@ -4711,7 +4714,7 @@ impl Host {
         let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len() + 2);
         // Where each run's lists start in `lists`.
         let mut firsts = Vec::with_capacity(runs.len());
-        let mut batch = Batch::default();
+        let mut batch = batch_keep::take();
         // The time a settle of flights takes inside this preparing: the
         // wait for the card and the copy-back have their own places on the
         // frame line (run 92 showed them twice, "preparing" 250 ms for 135).
@@ -4883,6 +4886,7 @@ impl Host {
             finalize_preludes(&mut pending_preludes);
             PREP_PARTS[5].fetch_add(t_pre.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
+        batch_keep::give_back(batch);
         // The snapshots of the ranges shaders may write, if they were left
         // for now (`crate::shadow::wide_back`): the refreshes are done, the
         // lists have not gone to the card.
