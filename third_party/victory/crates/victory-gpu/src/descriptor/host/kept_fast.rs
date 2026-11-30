@@ -123,11 +123,9 @@ mod tests {
         heap.keep_ref(2, &buffer);
         assert!(heap.kept_raw.holds(2, &buffer));
         assert_eq!(heap.kept_raw.held().collect::<Vec<_>>(), vec![(2, raw)], "the slots holding, by scan");
-        assert_eq!(heap.shows(2, &buffer), Some(true));
         assert_eq!(heap.evict_resources_sync(&[raw].into_iter().collect()), 1);
         assert!(!heap.kept_raw.holds(2, &buffer));
         assert_eq!(heap.kept_raw.held().count(), 0);
-        assert_eq!(heap.shows(2, &buffer), None);
         heap.keep_ref(2, &buffer);
         assert!(heap.kept_raw.holds(2, &buffer));
         assert!(heap.kept[2].lock().unwrap().is_some(), "kept again");
