@@ -715,15 +715,17 @@ unsafe fn run_with(read: Read, base: usize, thread: usize, p: &mut Pending) -> S
                 },
                 *holder
             ));
-            *lock(&WATCHED) = Some(Watch {
-                task,
-                holder,
-                since: Instant::now(),
-                last: None,
-                release: false,
-            });
-            if !pinned {
-                lock(&WATCHED).as_mut().expect("just set").holder[0] = 0;
+            // An unpinned task is only weakly held and freed on a later tick: never read again.
+            if pinned {
+                *lock(&WATCHED) = Some(Watch {
+                    task,
+                    holder,
+                    since: Instant::now(),
+                    last: None,
+                    release: false,
+                });
+            } else {
+                say(format!("vm task {task:#x} not pinned: not watched"));
             }
             Step::Done
         }

@@ -491,6 +491,8 @@ fn settle(action: &Action) -> u32 {
         Action::Cam(_) => super::campin::VERIFY_TICKS + 6,
         Action::Jump(_) => super::jump::SCRIPT_TICKS,
         Action::Direct(..) => 10,
+        // A survey asks [`super::survey::PER_TICK`] names a tick: about 15 ticks for the lists.
+        Action::Extra(v) if v.trim().starts_with("survey") => 60,
         _ => 5,
     }
 }

@@ -492,6 +492,12 @@ pub fn extra(v: &str) {
     if !extras_enabled() {
         return fail(&format!("{t}: needs {EXTRAS_VAR}=1 and {VAR}=1"));
     }
+    lock(&STATE).result = None;
+    let raw = v.trim();
+    if raw.len() > 6 && raw[..6].eq_ignore_ascii_case("equip ") {
+        super::survey::word(&format!("equip {}", &raw[6..]));
+        return;
+    }
     match t.as_str() {
         "repair" | "fix" | "fix vehicle" => repair(),
         "never wanted on" | "never wanted" => never_wanted(true),
@@ -499,11 +505,17 @@ pub fn extra(v: &str) {
         "fast run on" | "fast run" => fast_run(true),
         "fast run off" => fast_run(false),
         "next weather" | "weather" => next_weather(),
+        w if super::survey::word(w) => {}
         _ => fail(&format!("{t}: want {}", EXTRAS.join(", "))),
     }
 }
 
 pub const EXTRAS: &[&str] = &[
+    "survey weapons",
+    "survey vehicles",
+    "armour",
+    "invisible on",
+    "invisible off",
     "repair",
     "never wanted on",
     "never wanted off",
@@ -513,6 +525,13 @@ pub const EXTRAS: &[&str] = &[
 ];
 
 /// Ends a request at once with `line` (the rows say it, the script's check fails).
+/// Ends the current request with `line` (from [`super::survey`]).
+pub fn report(ok: bool, line: &str) {
+    let mut s = lock(&STATE);
+    s.note = line.to_string();
+    done(&mut s, ok, line);
+}
+
 pub fn fail(line: &str) {
     let mut s = lock(&STATE);
     s.note = line.to_string();
