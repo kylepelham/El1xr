@@ -450,6 +450,7 @@ if (-not $NoTunedSettings) {
         VICTORY_SIM_MAX_STEP_MS          = '100'       # physdetach r3: frames under 15 fps keep game speed (ABAB 0.92/0.89 -> 0.97/0.98)
         VICTORY_TRAINER_TELEPORT         = '1'         # modux r1: F8 Teleport tab works without Find (map marker, places, saved spots kept across launches)
         VICTORY_TRAINER_VMCALL           = '1'         # modmenu r28/r29: F8 Spawn ped / Spawn vehicle run on a script thread (proven 27a/27c)
+        VICTORY_HELPERS_ANY_CORE         = '1'         # submitpipe: refresh helpers on any core (ABAB flush wait -1.3/-1.8 ms, fps 17.5 -> 22.4)
         VICTORY_MENU                     = '1'         # in-game settings menu: F9 (or View+Menu held 1 s); inert while closed
         VICTORY_MENU_PLAYER              = '1'         # F9 opens the player menu (Display/Performance/Game); the full menu is under Advanced
     }
