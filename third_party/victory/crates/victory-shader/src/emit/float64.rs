@@ -10,7 +10,9 @@
 //! dwords apart itself, rounding as IEEE does with float denormals kept, so a conversion alone
 //! asks no double support of the host.
 
-use super::{Attr, Bin, Cast, Fields, Inst, Lower, MaskData, Operand, Reg, V, Value, Why, flags, need, pred};
+use super::{
+    Attr, Bin, Cast, Fields, Inst, Lower, MaskData, Operand, Reg, V, Value, Why, flags, hi_v, need, pred,
+};
 use crate::gfx10::NULL;
 
 impl Lower<'_> {
@@ -163,7 +165,7 @@ impl Lower<'_> {
             Ok((lo, hi))
         };
         let (lo, mut hi) = match op {
-            Operand::Vector { reg, .. } => pair(self, Reg::V(reg), Reg::V(reg + 1))?,
+            Operand::Vector { reg, .. } => pair(self, Reg::V(reg), hi_v(reg)?)?,
             Operand::Scalar { code, .. } if code != NULL => {
                 pair(self, Reg::S(code), Reg::S(code + 1))?
             }
@@ -314,7 +316,7 @@ impl Lower<'_> {
         };
         let (lo, hi) = self.split_double(d);
         self.write(inst, Reg::V(reg), lo, guard);
-        self.write(inst, Reg::V(reg + 1), hi, guard);
+        self.write(inst, hi_v(reg)?, hi, guard);
         Ok(())
     }
 }

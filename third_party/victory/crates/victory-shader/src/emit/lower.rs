@@ -196,6 +196,12 @@ pub(super) mod loop_watch;
 
 type Why = &'static str;
 
+/// (#506) The second register of a 64-bit pair at `v<reg>`: past v255 the translation is
+/// refused (it wrapped to v0 in release builds).
+fn hi_v(reg: u8) -> Result<Reg, Why> {
+    reg.checked_add(1).map(Reg::V).ok_or("a 64-bit register pair past v255")
+}
+
 /// How an interpolation evaluates an input channel.
 #[derive(Debug, Clone, Copy)]
 enum Eval {
@@ -8882,6 +8888,14 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
         Barycentric::LinearSample => 7,
         Barycentric::PerspectivePullModel => return None,
     })
+}
+
+#[cfg(test)]
+#[test]
+fn a_pair_past_v255_is_refused() {
+    assert!(matches!(hi_v(4), Ok(Reg::V(5))));
+    assert_eq!(hi_v(254).ok().map(|r| matches!(r, Reg::V(255))), Some(true));
+    assert_eq!(hi_v(255).err(), Some("a 64-bit register pair past v255"));
 }
 
 #[cfg(test)]

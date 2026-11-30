@@ -2,7 +2,7 @@
 
 use super::{
     Attr, Bin, Cast, Fields, Inst, Lower, Operand, Reg, ResourceType, Source, V, Val, Why, flags,
-    nan_scrub, packed_resinfo, pred, resinfo_sizes, scrub_keep_int,
+    hi_v, nan_scrub, packed_resinfo, pred, resinfo_sizes, scrub_keep_int,
 };
 
 #[cfg(test)]
@@ -259,7 +259,7 @@ impl Lower<'_> {
                 if wide {
                     let (lo, hi) = self.split64(old);
                     self.write(inst, Reg::V(reg), lo, None);
-                    self.write(inst, Reg::V(reg + 1), hi, None);
+                    self.write(inst, hi_v(reg)?, hi, None);
                 } else {
                     self.write(inst, Reg::V(reg), old, None);
                 }
