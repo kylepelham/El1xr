@@ -1,16 +1,20 @@
-//! (El1xr) The Player tab's rows over [`super::cheat`] (`VICTORY_TRAINER_DIRECT=1`): God mode,
-//! Refill health, Wanted level and Never wanted, ready at start with no Find step. Each row keeps
-//! what it last set, so its value shows that and not the last note of another row.
+//! (El1xr) The F8 player view's rows over [`super::cheat`] (`VICTORY_TRAINER_DIRECT=1`), ready
+//! at start with no Find step. Each row keeps what it last set, so its value shows that and not
+//! the last note of another row.
 //!
 //! - God mode: SET_ENTITY_INVINCIBLE on the player;
 //! - Refill health: the title's heal cheat;
-//! - Wanted level n: the most wanted the police may reach and the level, both n;
-//! - Never wanted: on holds the most wanted at 0 (and clears the level); off puts it back at
-//!   [`MAX_WANTED`].
+//! - Wanted level n (0 clears it);
+//! - Never wanted: [`cheat::never_wanted`] (the level held at 0 while on);
+//! - Weapon / Give weapon: the mission loadouts by word ([`cheat::LOADOUTS`], or `all`);
+//! - Refill ammo, Infinite ammo.
 //!
-//! While the switch is off, or before the image check, a row says why and the player view hides
+//! With `VICTORY_TRAINER_EXTRAS=1` too (Live): Fast run, Repair vehicle, Next weather.
+//!
+//! While a switch is off, or before the image check, a row says why and the player view hides
 //! it; on another build it says "not in this build".
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
 
 use super::cheat;
@@ -21,10 +25,20 @@ pub const MAX_WANTED: u8 = 5;
 static GOD: AtomicBool = AtomicBool::new(false);
 static NEVER: AtomicBool = AtomicBool::new(false);
 static WANTED: AtomicU8 = AtomicU8::new(0);
+static INFINITE: AtomicBool = AtomicBool::new(false);
+static FAST: AtomicBool = AtomicBool::new(false);
+static WEAPON: Mutex<&str> = Mutex::new("pistol");
 
 /// Why the rows cannot run, or `None` when they can.
 pub fn why_not() -> Option<String> {
     why_not_of(cheat::enabled(), cheat::ready())
+}
+
+/// Why the extras rows cannot run.
+pub fn why_not_extras() -> Option<String> {
+    why_not().or_else(|| {
+        (!cheat::extras_enabled()).then(|| format!("not found: {} is off", cheat::EXTRAS_VAR))
+    })
 }
 
 fn why_not_of(enabled: bool, ready: Option<bool>) -> Option<String> {
@@ -71,13 +85,16 @@ pub fn wanted_get() -> String {
     why_not().unwrap_or_else(|| WANTED.load(Relaxed).to_string())
 }
 
+/// A level over 0 lifts Never wanted first, so the level holds.
 pub fn wanted_set(v: &str) {
     let Ok(n) = v.trim().parse::<u8>() else {
         return;
     };
     let n = n.min(MAX_WANTED);
     WANTED.store(n, Relaxed);
-    NEVER.store(n == 0 && NEVER.load(Relaxed), Relaxed);
+    if n > 0 && NEVER.swap(false, Relaxed) {
+        cheat::never_wanted(false);
+    }
     cheat::wanted(u64::from(n));
 }
 
@@ -92,10 +109,86 @@ pub fn never_set(v: &str) {
     NEVER.store(on, Relaxed);
     if on {
         WANTED.store(0, Relaxed);
-        cheat::wanted(0);
-    } else {
-        cheat::max_wanted(u64::from(MAX_WANTED));
     }
+    cheat::never_wanted(on);
+}
+
+/// The loadout words the Weapon row steps through, `all` last.
+pub fn weapon_words() -> impl Iterator<Item = &'static str> {
+    cheat::LOADOUTS
+        .iter()
+        .map(|&(w, _)| w)
+        .chain(std::iter::once("all"))
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn weapon_get() -> String {
+    why_not().unwrap_or_else(|| lock(&WEAPON).to_string())
+}
+
+pub fn weapon_set(v: &str) {
+    let v = v.trim().to_ascii_lowercase();
+    if let Some(w) = weapon_words().find(|w| *w == v) {
+        *lock(&WEAPON) = w;
+    }
+}
+
+pub fn give_get() -> String {
+    why_not().unwrap_or_else(|| "give".into())
+}
+
+pub fn give_set(_: &str) {
+    let w = *lock(&WEAPON);
+    cheat::give(w);
+}
+
+pub fn ammo_get() -> String {
+    why_not().unwrap_or_else(|| "refill".into())
+}
+
+pub fn ammo_set(_: &str) {
+    cheat::refill_ammo();
+}
+
+pub fn infinite_get() -> String {
+    why_not().unwrap_or_else(|| on_off(INFINITE.load(Relaxed)))
+}
+
+pub fn infinite_set(v: &str) {
+    if let Some(on) = flag(v) {
+        INFINITE.store(on, Relaxed);
+        cheat::infinite_ammo(on);
+    }
+}
+
+pub fn fast_get() -> String {
+    why_not_extras().unwrap_or_else(|| on_off(FAST.load(Relaxed)))
+}
+
+pub fn fast_set(v: &str) {
+    if let Some(on) = flag(v) {
+        FAST.store(on, Relaxed);
+        cheat::fast_run(on);
+    }
+}
+
+pub fn repair_get() -> String {
+    why_not_extras().unwrap_or_else(|| "repair".into())
+}
+
+pub fn repair_set(_: &str) {
+    cheat::repair();
+}
+
+pub fn weather_get() -> String {
+    why_not_extras().unwrap_or_else(|| "next".into())
+}
+
+pub fn weather_set(_: &str) {
+    cheat::next_weather();
 }
 
 #[cfg(test)]
@@ -123,7 +216,7 @@ mod tests {
     }
 
     #[test]
-    fn wanted_and_never_wanted_keep_what_they_set() {
+    fn rows_keep_what_they_set() {
         wanted_set("9");
         assert_eq!(WANTED.load(Relaxed), MAX_WANTED, "capped");
         never_set("on");
@@ -139,5 +232,17 @@ mod tests {
         assert!(GOD.load(Relaxed));
         god_set("off");
         assert!(!GOD.load(Relaxed));
+        weapon_set("Carbine");
+        assert_eq!(*lock(&WEAPON), "carbine");
+        weapon_set("bazooka");
+        assert_eq!(*lock(&WEAPON), "carbine", "unknown words are ignored");
+    }
+
+    #[test]
+    fn the_weapon_list_is_the_loadouts_then_all() {
+        let w: Vec<_> = weapon_words().collect();
+        assert_eq!(w.first(), Some(&"pistol"));
+        assert_eq!(w.last(), Some(&"all"));
+        assert_eq!(w.len(), cheat::LOADOUTS.len() + 1);
     }
 }

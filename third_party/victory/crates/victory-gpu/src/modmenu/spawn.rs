@@ -107,8 +107,23 @@ fn picked(list: &'static [Named], pick: &names::Pick) -> Option<&'static Named> 
 
 /// The Vehicle name row (`vehicle=` in the script): picks the named list's entry too.
 pub fn vehicle_name_set(v: &str) {
+    note_name(v);
     names::vehicle_set(v);
     vehicle::name_set(v);
+}
+
+/// A vehicle name the last Vehicle name set did not know: Spawn vehicle refuses until the next
+/// known name (it would spawn the previous pick otherwise).
+static NAME_MISS: Mutex<Option<String>> = Mutex::new(None);
+
+fn note_name(v: &str) {
+    let t = v.trim();
+    let known = matches!(t, "prev" | "next") || names::find(names::vehicles(), t).is_some();
+    *lock(&NAME_MISS) = (!known).then(|| t.to_string());
+}
+
+fn name_miss() -> Option<String> {
+    lock(&NAME_MISS).clone()
 }
 
 /// The Get in vehicle row.
@@ -163,6 +178,15 @@ fn direct_note() -> Option<String> {
 }
 
 pub fn vehicle_set(v: &str) {
+    if let Some(n) = name_miss().filter(|_| cheat::enabled() || on()) {
+        let l = format!("no vehicle named {n} in this build (see the Vehicle model list)");
+        *lock(&LAST) = l.clone();
+        *lock(&RESULT) = Some(Err(l.clone()));
+        if cheat::enabled() {
+            cheat::fail(&l);
+        }
+        return;
+    }
     if cheat::enabled() {
         *lock(&LAST) = match picked(names::vehicles(), &names::VEHICLE) {
             Some(e) => {
@@ -176,6 +200,7 @@ pub fn vehicle_set(v: &str) {
     if !on() {
         return vehicle::spawn_set(v);
     }
+    *lock(&RESULT) = None;
     *lock(&LAST) = match picked(names::vehicles(), &names::VEHICLE) {
         Some(e) => {
             *lock(&WANT) = Some(Want::Vehicle(e.key));
@@ -432,6 +457,23 @@ mod tests {
             None,
             "a roof above"
         );
+    }
+
+    #[test]
+    fn an_unknown_vehicle_name_is_remembered_and_a_known_one_clears_it() {
+        note_name("sultanx");
+        assert_eq!(name_miss().as_deref(), Some("sultanx"));
+        note_name("sultan");
+        assert_eq!(name_miss(), None);
+        note_name("next");
+        assert_eq!(name_miss(), None);
+    }
+
+    #[test]
+    fn extras_refuse_at_once_without_their_switches() {
+        cheat::extra("repair");
+        let r = cheat::take_result().expect("an answer at once");
+        assert!(r.unwrap_err().contains("VICTORY_TRAINER_EXTRAS"));
     }
 
     #[test]
