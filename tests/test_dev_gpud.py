@@ -773,6 +773,23 @@ def test_session_requests_streaming_in_do_not_starve_a_live_one(tmp_path, monkey
     assert live["ok"] and live["log"].endswith("gpud_5.log")
 
 
+def test_a_base_session_chosen_for_an_overdue_live_request_serves_it_before_yielding(tmp_path):
+    # 2026-11-30 17:18: an fps session request first in order and a visual live request overdue: `choose` picked the
+    # base session, whose end check saw the session request first and quit before taking anything, launch after launch.
+    root = tmp_path / "serve"
+    train = worktree(tmp_path / "train")
+    dev_serve.dirs(root)
+    ledger = dev_gpud.Ledger()
+    now = 10_000.0
+    submit_at(root, now - 100, session=SESSION, priority="fps")
+    live = submit_at(root, now - dev_gpud.LIVE_MAX_WAIT_S - 60, sets={"VICTORY_A": "1"}, priority="visual")
+    assert dev_gpud.session_first(root)
+    assert dev_gpud.choose(root, train, ledger, now) is None, "the overdue live request gets the base launch"
+    assert not dev_gpud.base_yields(root, train, ledger, now), "and the base session does not end before serving it"
+    (root / "queue" / f"{live['id']}.json").unlink()
+    assert dev_gpud.base_yields(root, train, ledger, now), "once it is served, the session request is next"
+
+
 def test_worst_case_and_fit():
     live = {"measure_s": 20, "settle": "none", "snap": True}
     assert dev_gpud.worst_s(live) == dev_serve.SEND_WAIT_S + 20 + 10 + dev_serve.SNAP_WAIT_S

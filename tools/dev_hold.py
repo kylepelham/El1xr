@@ -29,6 +29,12 @@ RESEND_S = 5.0
 HOPELESS = ("not in this build", " is off", "no such action", "want god:on|off")
 
 
+def _step_re(step: str) -> re.Pattern:
+    """The step's answer as the trainer logs it (`trainer script: <step>`) or as the serve channel does
+    (`serve: request N script <step> failed (...)`)."""
+    return re.compile(r"script:? " + re.escape(step))
+
+
 def own_wanted(req: dict) -> bool:
     """Whether a request's script sets the wanted level (or never wanted) itself."""
     return bool(OWN_WANTED_RE.search(req.get("script") or ""))
@@ -56,8 +62,8 @@ class Hold:
             self.last = line[m.start():][:200]
             if ok:
                 self.state = on
-        elif self.want is not None and ("trainer script: " + (ON if self.want else OFF)) in line and " failed" in line:
-            self.last = line[line.find("trainer script: "):][:200]
+        elif self.want is not None and " failed" in line and (m := _step_re(ON if self.want else OFF).search(line)):
+            self.last = line[m.start():][:200]
             if self.off is None and any(h in line for h in HOPELESS):
                 self.off = f"never wanted cannot be set in this launch ({self.last}): given up"
                 self.out(f"DEV serve: {self.off}")
