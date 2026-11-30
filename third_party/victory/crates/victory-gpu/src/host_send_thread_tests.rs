@@ -240,7 +240,7 @@ fn a_job_signals_its_fence_from_the_thread_on_a_card() {
     // SAFETY: the card runs what follows only once the gate opens.
     unsafe { host.queue.Wait(&gate, 1).unwrap() };
     let fence = 1u64 << 41;
-    let job = Job { host, card: None, lists: vec![list.list.cast().ok()], apart: None, fence, signalled: false, timeline: None };
+    let job = Job { host, card: None, lists: vec![list.list.cast().ok()], apart: None, fence, signalled: false, timeline: None, more: Vec::new() };
     assert!(s.hand_over(job).is_ok());
     s.wait_idle();
     // SAFETY: plain queries and our gate.
@@ -353,7 +353,7 @@ fn a_card_list_recorded_on_the_thread_writes_the_same_bytes() {
         }
         assert_eq!(card.is_some(), on_thread);
         let fence = (1u64 << 42) + k as u64;
-        let job = Job { host, card, lists: vec![prelude.1.cast().ok()], apart: None, fence, signalled: false, timeline: None };
+        let job = Job { host, card, lists: vec![prelude.1.cast().ok()], apart: None, fence, signalled: false, timeline: None, more: Vec::new() };
         assert!(s.hand_over(job).is_ok());
         s.wait_idle();
         host.wait_fence(fence);
@@ -495,4 +495,38 @@ fn a_ticket_waits_for_the_jobs_before_it_and_not_after() {
     let at = |what: &str| seen.iter().position(|s| s == what).unwrap();
     assert!(at("present") > at("signal 1"), "{seen:?}");
     assert!(at("present") < at("signal 4"), "the Present waited for the next frame's jobs: {seen:?}");
+}
+
+/// (`VICTORY_SEND_COALESCE`) On a card (WARP): jobs handed over behind one
+/// go in its call and every fence value is signalled; off, none is taken.
+#[test]
+fn jobs_taken_along_signal_every_value_on_a_card() {
+    use windows::core::Interface;
+    let Some(host) = Host::new_warp() else { return };
+    let host: &'static Host = Box::leak(Box::new(host));
+    let job = |fence: u64| {
+        let list = host.new_list().ok()?;
+        list.close();
+        Some(Job { host, card: None, lists: vec![list.list.cast().ok()], apart: None, fence, signalled: false, more: Vec::new() })
+    };
+    let base = 1u64 << 42;
+    let (Some(mut a), Some(b), Some(c), Some(d)) = (job(base), job(base + 1), job(base + 2), job(base + 1)) else {
+        return;
+    };
+    if std::env::var_os("VICTORY_SEND_COALESCE").is_none() {
+        let b = a.absorb(b).err().expect("off: nothing taken along");
+        victory_core::settings::set("VICTORY_SEND_COALESCE", "1").unwrap();
+        assert!(a.absorb(b).is_ok());
+    } else {
+        assert!(a.absorb(b).is_ok());
+    }
+    assert!(a.absorb(c).is_ok());
+    assert!(a.absorb(d).is_err(), "a value not above the last is not taken");
+    victory_core::settings::set("VICTORY_SEND_COALESCE", "").unwrap();
+    assert_eq!(a.absorbed(), 2);
+    a.run().unwrap();
+    host.wait_fence(base + 2);
+    // SAFETY: a plain query.
+    assert!(unsafe { host.fence.GetCompletedValue() } >= base + 2);
+    crate::test_d3d12_debug::assert_clean_queue(host.messages.as_ref(), "host_send_thread::coalesce");
 }
