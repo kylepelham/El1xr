@@ -193,6 +193,40 @@ def test_the_base_session_serves_live_requests_and_gives_way_to_a_session_reques
     assert (root / "queue" / f"{sess['id']}.json").exists() and dev_gpud.next_group(root, train)
 
 
+def test_a_bumped_session_request_is_not_starved_by_live_requests_behind_it(tmp_path):
+    root = tmp_path / "serve"
+    s = server(tmp_path, root)
+    game = Game(root)
+    s.pick = lambda paths: dev_gpud.pick_live(root, paths)
+    s.should_end = lambda el: "a session request is next" if dev_gpud.session_first(root) else None
+    first = submit(root, sets={"VICTORY_A": "1"}, priority="fps")
+    s.feed(window(), 30.0)
+    assert s.job.req["id"] == first["id"]
+    sess = submit(root, session={"build": "train", "save": "house_spawn", "restart": {"VICTORY_R": "1"}, "until": "",
+                                 "seconds": 0.0})
+    later = submit(root, sets={"VICTORY_B": "1"}, priority="fps")
+    assert dev_gpud.bump(root, sess["id"])
+    s.feed(game.answer(), 31.0)
+    s.feed("", 32.0)
+    assert s.ended["why"] == "a session request is next", "the live request behind it must not be taken first"
+    assert (root / "queue" / f"{later['id']}.json").exists()
+
+
+def test_a_bumped_session_request_beats_the_live_wait_rule(tmp_path):
+    root = tmp_path / "serve"
+    train = worktree(tmp_path / "train")
+    live = submit(root, sets={"VICTORY_A": "1"})
+    sess = submit(root, session={"build": "train", "save": "house_spawn", "restart": {"VICTORY_R": "1"}, "until": "",
+                                 "seconds": 0.0})
+    ledger = dev_gpud.Ledger()
+    late = time.time() + dev_gpud.LIVE_MAX_WAIT_S + 1
+    assert dev_gpud.choose(root, train, ledger, now=late) is None, "unbumped: the live request that waited goes first"
+    assert dev_gpud.bump(root, sess["id"])
+    assert dev_gpud.choose(root, train, ledger, now=late) == dev_gpud.group_key(sess, train)
+    assert dev_gpud.pick_live(root, dev_serve.queued(root)) == []
+    assert (root / "queue" / f"{live['id']}.json").exists()
+
+
 def test_a_group_session_defers_its_answers_until_the_launch_ends(tmp_path):
     root = tmp_path / "serve"
     train = worktree(tmp_path / "train")
