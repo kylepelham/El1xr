@@ -184,6 +184,8 @@ pub trait Vm {
     fn start(&mut self, calls: Vec<(u64, Vec<u64>)>) -> Result<bool, String>;
     /// The queued calls' results, once they ran.
     fn done(&mut self) -> Option<Vec<Result<[u64; 4], String>>>;
+    /// Whether the queued calls may still run.
+    fn busy(&self) -> bool;
 }
 
 pub const FIRST: u64 = super::vmcall::FIRST;
@@ -228,6 +230,9 @@ impl Vm for Hook {
     }
     fn done(&mut self) -> Option<Vec<Result<[u64; 4], String>>> {
         super::vmcall::take_batch()
+    }
+    fn busy(&self) -> bool {
+        super::vmcall::pending()
     }
 }
 
@@ -360,15 +365,17 @@ impl Pin {
         };
         let Some(res) = vm.done() else {
             *waited += 1;
-            if *waited > VM_WAIT_TICKS {
+            let name = if what.is_some() { "create" } else { "release" };
+            if *waited == VM_WAIT_TICKS && vm.busy() {
+                // Still queued: it runs after a script with a handler returns; a dropped job
+                // could otherwise run later and leave a camera nothing holds.
+                log(format!("trainer cam: the {name} still waits for a script with a handler"));
+            } else if *waited > VM_WAIT_TICKS && !vm.busy() {
                 let what = *what;
                 self.flight = None;
-                log(format!(
-                    "trainer cam: no script call ran the {} in {VM_WAIT_TICKS} ticks",
-                    if what.is_some() { "create" } else { "release" }
-                ));
-                if let Some((_, ty)) = what {
-                    self.bad.push(ty);
+                log(format!("trainer cam: the {name} was dropped (no script with a handler ran it)"));
+                if let Some((p, _)) = what {
+                    self.failed = Some((p, RETRY_TICKS));
                 }
             }
             return false;
@@ -926,6 +933,9 @@ mod tests {
             }
             Some(out)
         }
+        fn busy(&self) -> bool {
+            self.queued.is_some()
+        }
     }
 
     #[test]
@@ -960,6 +970,31 @@ mod tests {
         assert_eq!(vm.f.shown(), GAME);
         assert!(vm.f.cams.is_empty(), "destroyed on the script thread");
         assert_eq!(vm.batches, 3, "create -1, create, release");
+    }
+
+    #[test]
+    fn a_create_that_waits_for_a_script_is_not_counted_as_failed_and_a_dropped_one_is_tried_again() {
+        let want = Pose::parse("3,4,5,-8,0,30,48").unwrap();
+        let mut f = Fake::default();
+        let mut pin = Pin::default();
+        let mut lines = Vec::new();
+        let mut vm = FakeVm { f: &mut f, queued: None, batches: 0 };
+        let mut no_scan = || Err::<Vec<super::super::camtypes::Kind>, String>("unused".into());
+        let mut idle = |_: u64, _: &[u64]| -> Option<[u64; 4]> { None };
+        pin.tick(Some(want), &mut idle, Some(&mut vm), &mut no_scan, &mut |l| lines.push(l));
+        // No script with a handler returns for a long time.
+        vm.queued.as_mut().unwrap().1 = u32::MAX;
+        for _ in 0..VM_WAIT_TICKS + 5 {
+            pin.tick(Some(want), &mut idle, Some(&mut vm), &mut no_scan, &mut |l| lines.push(l));
+        }
+        assert_eq!(lines, ["trainer cam: the create still waits for a script with a handler"]);
+        assert!(pin.bad.is_empty());
+        vm.queued = None;
+        for _ in 0..3 {
+            pin.tick(Some(want), &mut idle, Some(&mut vm), &mut no_scan, &mut |l| lines.push(l));
+        }
+        assert_eq!(lines[1], "trainer cam: the create was dropped (no script with a handler ran it)");
+        assert!(pin.bad.is_empty() && pin.failed.is_some() && vm.queued.is_none());
     }
 
     #[test]

@@ -218,6 +218,17 @@ pub fn may_own(read: Read, base: usize, thread: usize) -> bool {
             .is_some_and(|f| f as usize == base + ALWAYS)
 }
 
+/// Whether `thread`'s instance may own what a create native makes: [`may_own`], and it has a
+/// script handler (`+0x378`, what `+0xa54d90` returns). The camera create calls the handler's
+/// vtable without a null check: on a script without one it faults at `+0xd3b915` holding the
+/// camera pool's lock, and the title dies on another thread about 30 s later (gpud 27, 28, 30).
+pub fn may_create(read: Read, base: usize, thread: usize) -> bool {
+    may_own(read, base, thread)
+        && le(read, thread + THREAD_OWNER, 8)
+            .and_then(|i| le(read, i as usize + scriptctx::THREAD_HANDLER, 8))
+            .is_some_and(|h| h != 0)
+}
+
 /// The trampoline (the moved prologue, then a jump back) and the hook, as placed at `at`.
 pub fn thunks(at: usize, target: usize, after: usize) -> Option<(Vec<u8>, usize)> {
     let mut t = SCRIPT_CALL_HEAD[..MOVED].to_vec();
@@ -338,6 +349,11 @@ pub enum Job {
 pub const FIRST: u64 = 0x7e57_f125_7000_0001;
 
 static BATCH: Mutex<Option<Vec<Result<[u64; 4], String>>>> = Mutex::new(None);
+
+/// Whether a job is queued and not yet run or dropped.
+pub fn pending() -> bool {
+    PENDING.try_lock().map_or(true, |p| p.is_some())
+}
 
 /// The last [`Job::Batch`]'s results, once.
 pub fn take_batch() -> Option<Vec<Result<[u64; 4], String>>> {
@@ -526,7 +542,15 @@ enum Step {
 /// # Safety
 /// On a title thread, after `thread`'s outermost script call returned.
 unsafe fn run(base: usize, thread: usize, p: &mut Pending) -> Step {
-    let read: Read = &live_read;
+    // SAFETY: the caller's contract.
+    unsafe { run_with(&live_read, base, thread, p) }
+}
+
+/// [`run`] with the title's memory read through `read`.
+///
+/// # Safety
+/// As [`run`].
+unsafe fn run_with(read: Read, base: usize, thread: usize, p: &mut Pending) -> Step {
     match &p.job {
         Job::Native { hash, entry, args } => {
             // SAFETY: the caller's contract; the entry is a handler the scan found.
@@ -554,6 +578,9 @@ unsafe fn run(base: usize, thread: usize, p: &mut Pending) -> Step {
             Step::Done
         }
         Job::Batch(calls) => {
+            if !may_create(read, base, thread) {
+                return Step::Wait;
+            }
             let mut out = Vec::new();
             let mut first = None;
             for (hash, entry, args) in calls {
@@ -883,6 +910,40 @@ mod tests {
         put(&mut m, inst + INST_STATE, 2, 1);
         put(&mut m, vt + VT_MAY_ACT, 0x1234, 8);
         assert!(!may_own(&mem(&m), base, thread), "its own check");
+    }
+
+    #[test]
+    fn only_a_script_with_a_handler_may_create() {
+        let mut m = HashMap::new();
+        let (base, thread, inst, vt) = (0x1_0000_0000, 0x50_000, 0x40_000, 0x60_000);
+        put(&mut m, thread + THREAD_OWNER, inst as u64, 8);
+        put(&mut m, inst, vt as u64, 8);
+        put(&mut m, inst + INST_STATE, 2, 1);
+        put(&mut m, vt + VT_MAY_ACT, (base + ALWAYS) as u64, 8);
+        put(&mut m, inst + scriptctx::THREAD_HANDLER, 0, 8);
+        assert!(may_own(&mem(&m), base, thread));
+        assert!(!may_create(&mem(&m), base, thread), "no handler: the create would fault");
+        put(&mut m, inst + scriptctx::THREAD_HANDLER, 0x7000_0000, 8);
+        assert!(may_create(&mem(&m), base, thread));
+        put(&mut m, inst + INST_STATE, u64::from(KILLED), 1);
+        assert!(!may_create(&mem(&m), base, thread), "killed");
+    }
+
+    #[test]
+    fn a_batch_waits_for_a_script_with_a_handler_and_calls_nothing_before() {
+        let mut m = HashMap::new();
+        let (base, thread, inst, vt) = (0x1_0000_0000, 0x50_000, 0x40_000, 0x60_000);
+        put(&mut m, thread + THREAD_OWNER, inst as u64, 8);
+        put(&mut m, inst, vt as u64, 8);
+        put(&mut m, inst + INST_STATE, 2, 1);
+        put(&mut m, vt + VT_MAY_ACT, (base + ALWAYS) as u64, 8);
+        put(&mut m, inst + scriptctx::THREAD_HANDLER, 0, 8);
+        // An entry that would fault if called: the batch must not reach it.
+        let mut p = Pending { job: Job::Batch(vec![(0x1234, 1, vec![])]), tries: 0, skips: 0 };
+        // SAFETY: the job is refused before any call or thread block read.
+        let step = unsafe { run_with(&mem(&m), base, thread, &mut p) };
+        assert!(matches!(step, Step::Wait));
+        assert_eq!(take_batch(), None);
     }
 
     #[test]
