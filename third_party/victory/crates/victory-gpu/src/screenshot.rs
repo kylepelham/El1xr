@@ -4,6 +4,9 @@
 //! The overlay is a window of its own, so the worker draws the same panel ([`crate::overlay::render`])
 //! onto the picture, from the stats current at capture time.
 //! (El1xr) A `VICTORY_MENU_SELFTEST` picture ([`crate::menu_shot`]) rides the same readback.
+//! (El1xr, photomode #502) So does a title's console screenshot ([`request_photo`], asked by the
+//! HLE's `XAppCaptureTakeScreenshot` with `VICTORY_PHOTO_SAVE=1`): the presented frame, without
+//! the overlay panel, written as a PNG to the path the HLE chose.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -11,6 +14,8 @@ use std::sync::{Mutex, PoisonError};
 use windows::Win32::Graphics::Direct3D12::*;
 
 static WANTED: AtomicBool = AtomicBool::new(false);
+/// Where the next present's frame goes for a title screenshot ([`request_photo`]).
+static PHOTO: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
 /// What the last [`take`] found asked, for the [`read_back`] that follows it.
 static TAKEN: Mutex<Option<Asks>> = Mutex::new(None);
 
@@ -18,19 +23,27 @@ static TAKEN: Mutex<Option<Asks>> = Mutex::new(None);
 struct Asks {
     f12: bool,
     menu: Option<crate::menu_shot::Ask>,
+    photo: Option<std::path::PathBuf>,
 }
 
 pub(crate) fn request() {
     WANTED.store(true, Ordering::Relaxed);
 }
 
+/// Saves the next presented frame as a PNG at `path` (its folder made if missing), for a title's
+/// console screenshot. A second ask before that present replaces the first.
+pub fn request_photo(path: std::path::PathBuf) {
+    *PHOTO.lock().unwrap_or_else(PoisonError::into_inner) = Some(path);
+}
+
 /// Whether a screenshot (F12 or a menu selftest picture) was asked for (and clears the ask).
 pub(crate) fn take() -> bool {
     let f12 = WANTED.swap(false, Ordering::Relaxed);
     let menu = crate::menu_shot::take();
-    let asked = f12 || menu.is_some();
+    let photo = PHOTO.lock().unwrap_or_else(PoisonError::into_inner).take();
+    let asked = f12 || menu.is_some() || photo.is_some();
     if asked {
-        *TAKEN.lock().unwrap_or_else(PoisonError::into_inner) = Some(Asks { f12, menu });
+        *TAKEN.lock().unwrap_or_else(PoisonError::into_inner) = Some(Asks { f12, menu, photo });
     }
     asked
 }
@@ -50,6 +63,11 @@ pub(crate) fn read_back(device: &ID3D12Device, list: &ID3D12GraphicsCommandList,
         && let Some(ask) = &asks.menu
     {
         tracing::warn!("menu selftest: {} not written: the presented texture could not be read back", ask.name);
+    }
+    if copied.is_none()
+        && let Some(path) = &asks.photo
+    {
+        tracing::warn!(path = %path.display(), "photo save: not written: the presented texture could not be read back");
     }
     copied.map(|(buffer, footprint)| Shot { buffer, footprint, asks })
 }
@@ -112,17 +130,26 @@ pub(crate) fn finish(shot: Shot) {
         shot.buffer.Unmap(0, None);
         rgb
     };
-    let Asks { f12, menu } = shot.asks;
+    let Asks { f12, menu, photo } = shot.asks;
     let Some(rgb) = rgb else {
         tracing::warn!(format = f.Format.0, "screenshot not saved: format not handled");
         if let Some(ask) = menu {
             tracing::warn!(format = f.Format.0, "menu selftest: {} not written: presented format not handled", ask.name);
+        }
+        if let Some(path) = photo {
+            tracing::warn!(format = f.Format.0, path = %path.display(), "photo save: not written: presented format not handled");
         }
         return;
     };
     let stats = f12.then(crate::overlay::snapshot).flatten();
     let _ = std::thread::Builder::new().name("victory-screenshot".into()).spawn(move || {
         let mut rgb = rgb;
+        if let Some(path) = photo {
+            match write_photo(&path, &encode_png(w as u32, h as u32, &rgb)) {
+                Ok(()) => tracing::info!(path = %path.display(), w, h, "photo save: console screenshot written (presented frame)"),
+                Err(e) => tracing::warn!(path = %path.display(), error = %e, "photo save: console screenshot not written"),
+            }
+        }
         if let Some(ask) = menu {
             crate::menu_shot::write(ask, w, h, if f12 { rgb.clone() } else { std::mem::take(&mut rgb) });
         }
@@ -139,6 +166,13 @@ pub(crate) fn finish(shot: Shot) {
             Err(e) => tracing::warn!(error = %e, "screenshot not saved"),
         }
     });
+}
+
+fn write_photo(path: &std::path::Path, png: &[u8]) -> std::io::Result<()> {
+    if let Some(folder) = path.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    std::fs::write(path, png)
 }
 
 fn save(png: &[u8]) -> std::io::Result<std::path::PathBuf> {
