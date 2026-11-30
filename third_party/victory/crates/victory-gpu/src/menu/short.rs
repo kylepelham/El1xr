@@ -5,6 +5,7 @@
 pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_ACTIVATE_RAYS", "Runs the screen probes' ray picking even when every ray is a miss."),
     ("VICTORY_ADDR_TWO_TERMS", "Lowers shader addresses with two computed terms instead of refusing."),
+    ("VICTORY_AHEAD_BATCH", "Indirect records clamped ahead go in one dispatch per run."),
     ("VICTORY_ALIAS_CAST", "Lighting textures read in another format share one texture: no alias copy."),
     ("VICTORY_ALIAS_DIRECT", "Copies between aliased texture formats directly, not through a buffer."),
     ("VICTORY_ALIAS_PINS", "Keeps alias copy sources alive, fixing random or specked surfaces."),

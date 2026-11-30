@@ -171,6 +171,8 @@ void main(uint3 id : SV_DispatchThreadID) {
 struct Clamp {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
+    /// Its source reads runs clamped ahead ([`ahead_batch`]).
+    runs: bool,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -199,10 +201,21 @@ fn make(taking: rest::Rest) -> windows::core::Result<Clamp> {
 }
 
 fn make_for(device: &ID3D12Device, taking: rest::Rest) -> windows::core::Result<Clamp> {
-    let source = budget::clamp_source(SOURCE, budget::log2());
+    make_for_runs(device, taking, ahead_batch::on())
+}
+
+/// [`make_for`] with a source that reads runs clamped ahead when `runs`.
+fn make_for_runs(
+    device: &ID3D12Device,
+    taking: rest::Rest,
+    runs: bool,
+) -> windows::core::Result<Clamp> {
+    let source = ahead_batch::clamp_source(SOURCE, runs);
+    let source = budget::clamp_source(&source, budget::log2());
     let source = wide::clamp_source(&source, wide::on());
     let source = mesh_one::clamp_source(&source, mesh_one::on());
-    make_from(device, &rest::clamp_source(&source, taking), s!("clamp"))
+    let clamp = make_from(device, &rest::clamp_source(&source, taking), s!("clamp"))?;
+    Ok(Clamp { runs, ..clamp })
 }
 
 fn make_from(
@@ -255,7 +268,7 @@ fn make_from(
             },
             ..Default::default()
         })?;
-        Ok(Clamp { root, pso })
+        Ok(Clamp { root, pso, runs: false })
     }
 }
 
@@ -689,6 +702,8 @@ pub(crate) mod wide;
 
 pub(crate) mod mesh_one;
 
+mod ahead_batch;
+
 /// (El1xr) `VICTORY_SPLIT_RAW=1` (off by default): a dispatch that would be split into parts
 /// ([`bound_split`]) runs in one piece from the title's own record, as the other indirect
 /// records do with `VICTORY_INDIRECT_RAW=2`: no pass of ours and no waits for every earlier
@@ -983,6 +998,14 @@ fn record_ahead_with(
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
         l.SetComputeRootUnorderedAccessView(4, budget);
+        if c.runs {
+            record_runs(l, chunks, jobs);
+            l.ResourceBarrier(&second);
+            for chunk in &mut chunks[..used] {
+                chunk.1 = true;
+            }
+            return;
+        }
         for (index, (src, offset, kind, stride)) in jobs.iter().enumerate() {
             let Some((buffer, _)) = chunks.get(index / AHEAD_SLOTS as usize) else {
                 break;
@@ -1015,6 +1038,60 @@ fn record_ahead_with(
     }
     for chunk in &mut chunks[..used] {
         chunk.1 = true;
+    }
+}
+
+/// (`VICTORY_AHEAD_BATCH`) [`record_ahead_with`]'s dispatches, one per run of `jobs`
+/// ([`ahead_batch::runs`]); a record alone as before.
+///
+/// # Safety
+/// As [`record_ahead_with`]'s, with the clamp, its root signature and the budget set.
+unsafe fn record_runs(l: &ID3D12GraphicsCommandList, chunks: &[(ID3D12Resource, bool)], jobs: &[Ahead]) {
+    use windows::core::Interface;
+    let plan: Vec<ahead_batch::Job> = jobs
+        .iter()
+        .map(|(src, offset, kind, stride)| {
+            // SAFETY: a live buffer.
+            let base = unsafe { src.GetGPUVirtualAddress() };
+            let fits = base.is_multiple_of(4)
+                && offset.checked_add(u64::from(*stride)).is_some_and(|end| end <= u64::from(u32::MAX));
+            ahead_batch::Job {
+                src: src.as_raw() as usize,
+                offset: fits.then_some(*offset as u32),
+                kind: *kind,
+                stride: *stride,
+            }
+        })
+        .collect();
+    for run in ahead_batch::runs(&plan, AHEAD_SLOTS as usize) {
+        let Some((buffer, _)) = chunks.get(run.first / AHEAD_SLOTS as usize) else {
+            break;
+        };
+        let (src, offset, kind, stride) = &jobs[run.first];
+        let at = run.first as u64 % AHEAD_SLOTS * AHEAD_SLOT;
+        // SAFETY: live buffers.
+        let (src_base, dst_gpu) = unsafe { (src.GetGPUVirtualAddress(), buffer.GetGPUVirtualAddress() + at) };
+        if !src_base.is_multiple_of(4) {
+            continue;
+        }
+        let (src_gpu, args_offset) = match plan[run.first].offset {
+            Some(o) => (src_base, o),
+            None => (src_base.wrapping_add(*offset), 0),
+        };
+        let how = if *kind == 2 { IN_PARTS } else { 0 };
+        let constants = if run.len == 1 {
+            [*kind, *stride, 1u32, args_offset, how, 0]
+        } else {
+            [*kind, *stride, run.len as u32, args_offset, how | ahead_batch::RUN, run.step]
+        };
+        // SAFETY: as the caller says.
+        unsafe {
+            l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+            l.SetComputeRootShaderResourceView(1, src_gpu);
+            l.SetComputeRootShaderResourceView(2, src_gpu);
+            l.SetComputeRootUnorderedAccessView(3, dst_gpu);
+            l.Dispatch((run.len as u32).div_ceil(64), 1, 1);
+        }
     }
 }
 
@@ -1104,6 +1181,9 @@ void main() {
 
     #[path = "../mesh_one_tests.rs"]
     mod mesh_one_tests;
+
+    #[path = "../ahead_batch_tests.rs"]
+    mod ahead_batch_tests;
 
     #[path = "../card_budget_tests.rs"]
     mod card_budget_tests;
@@ -1342,7 +1422,7 @@ void main() {
                 },
                 ..Default::default()
             })?;
-            Ok(Clamp { root, pso })
+            Ok(Clamp { root, pso, runs: false })
         }
     }
 
