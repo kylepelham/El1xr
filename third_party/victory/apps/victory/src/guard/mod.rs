@@ -66,6 +66,8 @@ struct Guard {
     busy_said: f64,
     no_beat_said: bool,
     offered: u32,
+    /// The game this watcher ended last (ignored while it goes).
+    ended: u32,
     /// The box offering the way back, and when it went up.
     offer: Option<(Receiver<Answer>, Instant)>,
     /// `VICTORY_FREEZE_GUARD_RESUME_ASK_S`: with no answer, back by itself after that long.
@@ -132,6 +134,7 @@ pub fn run(launcher: Option<u32>, log: Option<PathBuf>, dir: Option<PathBuf>) ->
         busy_said: f64::NEG_INFINITY,
         no_beat_said: false,
         offered: 0,
+        ended: 0,
         offer: None,
         resume_ask_s: var("VICTORY_FREEZE_GUARD_RESUME_ASK_S")
             .and_then(|v| v.parse::<f64>().ok())
@@ -181,7 +184,9 @@ impl Guard {
     fn watch(&mut self, at: f64, beat: Option<&files::Beat>) {
         let verdict = self.tracker.look(at, beat, &self.limits);
         let pid = self.tracker.pid();
-        if pid != 0 && !system::alive(pid) {
+        // A game ended here takes a moment to go (gpud 20261130T182908193: a second freeze was
+        // called on it and its end refused, access denied).
+        if pid != 0 && (pid == self.ended || !system::alive(pid)) {
             if self.episode.take().is_some() {
                 notify::close(FROZEN_TITLE);
             }
@@ -281,7 +286,8 @@ impl Guard {
     }
 
     /// Ends the game; `again`: the launcher starts it again.
-    fn end(&self, pid: u32, again: bool) {
+    fn end(&mut self, pid: u32, again: bool) {
+        self.ended = pid;
         if again && let Err(e) = files::write(&self.dir, files::RELAUNCH, &format!("pid={pid}\n")) {
             say!("freeze guard: relaunch not asked ({e})");
         }
@@ -299,7 +305,7 @@ impl Guard {
     }
 
     fn kill_key(&mut self, pid: u32, beat: Option<&files::Beat>) {
-        if pid == 0 || !system::alive(pid) {
+        if pid == 0 || pid == self.ended || !system::alive(pid) {
             say!("freeze guard: kill key pressed; no game running");
             return;
         }
