@@ -14,7 +14,7 @@
 //!   in a row is built from its inputs again in place of the next refit
 //!   (0: never).
 
-use std::sync::OnceLock;
+use victory_core::settings::Live;
 
 /// `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE`.
 const PREFER_FAST_TRACE: u32 = 0x4;
@@ -23,21 +23,28 @@ const PREFER_FAST_BUILD: u32 = 0x8;
 
 /// Whether bottom levels are built to trace fast
 /// (`VICTORY_NATIVE_BVH_FAST_TRACE=1`).
+/// Live: a structure built with the other choice is built again, not refit
+/// ([`refit_keeps_flags`]).
 pub fn fast_trace() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_NATIVE_BVH_FAST_TRACE").is_some_and(|v| v == "1"))
+    static ON: Live = Live::flag("VICTORY_NATIVE_BVH_FAST_TRACE");
+    ON.get_bool()
 }
 
 /// Refits in a row after which a bottom level is built again
 /// (`VICTORY_NATIVE_BVH_REBUILD_REFITS`, 0: never).
+/// Live.
 pub fn rebuild_after() -> u32 {
-    static N: OnceLock<u32> = OnceLock::new();
-    *N.get_or_init(|| {
-        std::env::var("VICTORY_NATIVE_BVH_REBUILD_REFITS")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(0)
-    })
+    static N: Live = Live::new("VICTORY_NATIVE_BVH_REBUILD_REFITS", |v| {
+        v.and_then(|v| v.trim().parse::<u32>().ok()).map_or(0, u64::from)
+    });
+    N.get() as u32
+}
+
+/// Whether a refit may use `now` (the fast-trace choice) on a source built
+/// with `built`: DXR wants a refit's flags to be its source's, so a source
+/// built with the other choice is built again instead.
+pub(super) fn refit_keeps_flags(built: bool, now: bool) -> bool {
+    built == now
 }
 
 /// A bottom level's host flags `host` with fast trace preferred over fast
@@ -78,6 +85,21 @@ mod tests {
         assert_eq!(bottom_flags(0x2b, true), 0x27);
         assert_eq!(bottom_flags(0x1, true), 0x1, "no preference given");
         assert_eq!(bottom_flags(0x4, true), 0x4);
+    }
+
+    #[test]
+    fn a_change_of_choice_rebuilds_rather_than_refits() {
+        assert!(refit_keeps_flags(true, true));
+        assert!(refit_keeps_flags(false, false));
+        assert!(!refit_keeps_flags(false, true));
+        assert!(!refit_keeps_flags(true, false));
+    }
+
+    #[test]
+    fn the_switches_are_live() {
+        victory_core::settings::check_live("VICTORY_NATIVE_BVH_FAST_TRACE", "1", fast_trace, false, true);
+        victory_core::settings::check_live("VICTORY_NATIVE_BVH_REBUILD_REFITS", "64", rebuild_after, 0, 64);
+        victory_core::settings::check_live("VICTORY_NATIVE_BVH_POOLED", "1", super::super::pooled::on, false, true);
     }
 
     #[test]

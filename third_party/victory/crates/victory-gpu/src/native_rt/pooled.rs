@@ -18,12 +18,11 @@
 //!   before they are written again (a buffer decays to `COMMON` when its
 //!   list is done, as a fresh one starts).
 
-use std::sync::OnceLock;
-
 /// Whether the mirror's per-build memory is pooled (`VICTORY_NATIVE_BVH_POOLED=1`).
+/// Live: each build call reads it.
 pub fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_NATIVE_BVH_POOLED").is_some_and(|v| v == "1"))
+    static ON: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_NATIVE_BVH_POOLED");
+    ON.get_bool()
 }
 
 /// `bytes` in the list's scratch memory: its host GPU address.

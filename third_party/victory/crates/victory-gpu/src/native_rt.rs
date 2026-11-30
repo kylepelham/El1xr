@@ -106,6 +106,9 @@ struct Structure {
     /// Refits in a row since its last build from scratch
     /// (`VICTORY_NATIVE_BVH_REBUILD_REFITS`, [`trace_quality`]).
     refits: u32,
+    /// Built or last refit preferring fast trace
+    /// (`VICTORY_NATIVE_BVH_FAST_TRACE`, [`trace_quality`]).
+    fast: bool,
     /// Its buffer is also a copy's ([`copy`]): a build into it makes a new
     /// one rather than change the copy (`VICTORY_NATIVE_BVH_SAFE`).
     shared: bool,
@@ -290,6 +293,7 @@ pub fn copy(dest: u64, source: u64, mode: u32) {
         shape: src.shape,
         names: src.names.clone(),
         refits: src.refits,
+        fast: src.fast,
         shared: safe,
     };
     store.by_title.insert(dest, alias);
@@ -437,6 +441,7 @@ pub fn build(list: *const Object, builds: &[Build]) {
                     shape: 0,
                     names: Vec::new(),
                     refits: 0,
+                    fast: false,
                     shared: false,
                 }
             });
@@ -494,6 +499,12 @@ fn build_one(
     let refit = update && refit::on() && refit_planned(store, b, source_title, shape);
     let source_refits = store.by_title.get(&source_title).map_or(0, |s| s.refits);
     let bottom = matches!(b, Build::Bottom { .. });
+    let fast_now = bottom && trace_quality::fast_trace();
+    let refit = refit
+        && store
+            .by_title
+            .get(&source_title)
+            .is_none_or(|s| trace_quality::refit_keeps_flags(s.fast, fast_now));
     let refit = if refit && bottom && trace_quality::rebuild_due(source_refits, trace_quality::rebuild_after()) {
         QUALITY_REBUILDS.fetch_add(1, Ordering::Relaxed);
         false
@@ -585,7 +596,7 @@ fn build_one(
                     Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
                     Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(trace_quality::bottom_flags(
                         refit::host_flags(*f, refit),
-                        trace_quality::fast_trace(),
+                        fast_now,
                     ) as i32),
                     NumDescs: geometry.len() as u32,
                     DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
@@ -752,6 +763,7 @@ fn build_one(
             shape: 0,
             names: Vec::new(),
             refits: 0,
+            fast: false,
             shared: false,
         };
         if let Some(old) = store.by_title.insert(dest, fresh) {
@@ -809,6 +821,7 @@ fn build_one(
             shape: 0,
             names: Vec::new(),
             refits: 0,
+            fast: false,
             shared: false,
         };
         if let Some(old) = store.scratch.replace(fresh) {
@@ -855,6 +868,7 @@ fn build_one(
         st.updatable = refit::host_flags(title_flags, refit) & refit::ALLOW_UPDATE != 0;
         st.shape = shape;
         st.refits = if refit { source_refits.saturating_add(1) } else { 0 };
+        st.fast = fast_now;
     }
     match b {
         _ if refit => {
