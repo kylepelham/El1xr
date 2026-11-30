@@ -34,6 +34,8 @@ pub mod live_render;
 pub mod no_watchdog;
 pub mod watchdog_s;
 pub mod prepare;
+#[cfg(windows)]
+pub mod quickresume_probe;
 pub mod resolution;
 pub mod resolve;
 pub mod sim_free;
