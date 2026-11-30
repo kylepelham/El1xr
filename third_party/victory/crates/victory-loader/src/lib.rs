@@ -35,6 +35,8 @@ pub mod no_watchdog;
 pub mod watchdog_s;
 pub mod prepare;
 #[cfg(windows)]
+pub mod quickresume_hold;
+#[cfg(windows)]
 pub mod quickresume_probe;
 pub mod resolution;
 pub mod resolve;

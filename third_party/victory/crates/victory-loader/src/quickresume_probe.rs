@@ -162,9 +162,9 @@ struct BasicInfo {
 
 /// `GetThreadContext` wants a 16-byte aligned context.
 #[repr(C, align(16))]
-struct Aligned(CONTEXT);
+pub(crate) struct Aligned(pub(crate) CONTEXT);
 
-fn thread_ids() -> Vec<u32> {
+pub(crate) fn thread_ids() -> Vec<u32> {
     // SAFETY: plain queries and a snapshot of this process's threads.
     let (me, process, snapshot) = unsafe {
         (
@@ -194,7 +194,7 @@ fn thread_ids() -> Vec<u32> {
     ids
 }
 
-fn open(id: u32) -> HANDLE {
+pub(crate) fn open(id: u32) -> HANDLE {
     // SAFETY: opens a thread of our own process.
     unsafe {
         OpenThread(
@@ -206,7 +206,7 @@ fn open(id: u32) -> HANDLE {
 }
 
 /// The thread's stack as `(low, high)` from its TEB.
-fn stack_of(thread: HANDLE) -> Option<(usize, usize)> {
+pub(crate) fn stack_of(thread: HANDLE) -> Option<(usize, usize)> {
     // SAFETY: zeroed is a valid BasicInfo.
     let mut info: BasicInfo = unsafe { std::mem::zeroed() };
     // SAFETY: writes `info`, whose layout and size are the system's.
@@ -254,7 +254,7 @@ fn walk(thread: HANDLE, frames: &mut Vec<u64>, checks: bool) {
 }
 
 /// The module holding `address`, as `(base, end)`.
-fn module_range(address: usize) -> Option<(usize, usize)> {
+pub(crate) fn module_range(address: usize) -> Option<(usize, usize)> {
     let mut module = std::ptr::null_mut();
     // SAFETY: looks up the module containing `address`; no reference taken.
     let found = unsafe {
@@ -276,7 +276,7 @@ fn module_range(address: usize) -> Option<(usize, usize)> {
     Some((base, base + size as usize))
 }
 
-fn within(ranges: &[(usize, usize)], address: u64) -> bool {
+pub(crate) fn within(ranges: &[(usize, usize)], address: u64) -> bool {
     let a = address as usize;
     ranges.iter().any(|&(lo, hi)| (lo..hi).contains(&a))
 }
@@ -374,10 +374,18 @@ fn probe() {
     );
 }
 
+/// One stop of the world at a time (the probe's and the hold's): two threads suspending each
+/// other's would both stay held.
+pub(crate) fn world() -> std::sync::MutexGuard<'static, ()> {
+    static WORLD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    WORLD.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Suspends every thread in `handles` at once, reads each one's instruction pointer (which
 /// waits for its suspension to land), then resumes them all. Returns the microseconds until all
 /// were held, until all were resumed, and the instruction pointers read.
 fn stop_world(handles: &[HANDLE]) -> (u64, u64, Vec<u64>) {
+    let _world = world();
     let mut suspended: Vec<HANDLE> = Vec::with_capacity(handles.len());
     let mut rips: Vec<u64> = Vec::with_capacity(handles.len());
     // SAFETY: zeroed is a valid CONTEXT.

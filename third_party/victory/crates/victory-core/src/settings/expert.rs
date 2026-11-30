@@ -360,6 +360,7 @@ pub(super) const EXPERT: &[(&str, Apply)] = &[
     ("VICTORY_QUEUE_INBOX", Apply::Live),
     ("VICTORY_QUEUE_MARKS", Apply::Live),
     ("VICTORY_QUEUE_WAIT", Apply::Restart),
+    ("VICTORY_QUICKRESUME_HOLD_MS", Apply::Live),
     ("VICTORY_QUIET_BACK_TOGETHER", Apply::Restart),
     ("VICTORY_QUIET_BACK_WATCHED", Apply::Restart),
     ("VICTORY_RAW_ARGS_WATCH", Apply::Restart),
