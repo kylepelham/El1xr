@@ -914,3 +914,27 @@ def test_a_run_leaves_the_calling_powershell_environment_as_it_found_it(tmp_path
     assert fini.returncode == CODE_SORTIE_VICTORY, fini.stderr
     assert appels[-1].startswith("victory run"), appels
     assert "after: dred=[] game=[] discord=[] target=[True]" in fini.stdout, fini.stdout
+
+
+def test_victory_exe_runs_a_given_build_without_cargo_or_a_checkout(tmp_path, faux_outil):
+    # The El1xr launcher app passes a release package's victory.exe: no cargo, no third_party/victory needed.
+    fini, appels, manifeste, jeu = _lancer(tmp_path, faux_outil, code_cargo=CODE_ECHEC_CARGO,
+                                           options=("-VictoryExe", str(tmp_path / "cible" / "release" / "victory.exe")))
+    assert fini.returncode == CODE_SORTIE_VICTORY, fini.stderr
+    assert appels == [f"victory run {jeu / 'game_scarlett_master.exe'} --execute"]
+    manifeste.unlink()
+    fini, appels, _, _ = _lancer(tmp_path / "manquant", faux_outil, options=("-VictoryExe", str(tmp_path / "nope.exe")))
+    assert fini.returncode != 0 and "does not exist" in fini.stderr
+
+
+def test_print_env_lists_the_games_variables_and_runs_nothing(tmp_path, faux_outil):
+    fini, appels, _, _ = _lancer(tmp_path, faux_outil, code_cargo=CODE_ECHEC_CARGO,
+                                 commande="-PrintEnv -Quality -Override @{ VICTORY_RAY_TRACING = 'on' }")
+    assert fini.returncode == 0, fini.stderr
+    assert appels == []
+    lignes = [ligne for ligne in fini.stdout.splitlines() if ligne.startswith("VICTORY_")]
+    assert len(lignes) == len({ligne.split('=', 1)[0] for ligne in lignes}) > 100
+    valeurs = _valeurs(fini.stdout)
+    assert valeurs["VICTORY_CARD_WINDOWS_MB"] == "0"
+    assert valeurs["VICTORY_RAY_TRACING"] == "on"
+    assert valeurs["VICTORY_WAVE_PAIRS"] == "0" and valeurs["VICTORY_THREAD_TICKET"] == "0"
