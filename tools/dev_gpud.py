@@ -520,7 +520,7 @@ def worst_s(req: dict) -> float:
     """The longest a request can take once taken: each phase's own timeout (dev_serve.Server) plus its measure."""
     t = dev_serve.SEND_WAIT_S + float(req.get("measure_s") or 0) + 10.0
     if req.get("script"):
-        t += dev_serve.TRAINER_WAIT_S
+        t += dev_serve.trainer_wait_s(req["script"])
     if (req.get("settle") or "none") != "none" or float(req.get("steady_s") or 0) > 0:
         t += dev_serve.SETTLE_WAIT_S
     return t + dev_serve.SNAP_WAIT_S * dev_serve.snap_count(req)

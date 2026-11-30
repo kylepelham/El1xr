@@ -39,13 +39,15 @@ mod fence_rest;
 mod maker;
 mod pool_classes;
 mod pool_trim;
+mod shared_split;
+pub(crate) use shared_split::as_window as shared_as_window;
 mod reuse;
 pub(crate) use pool_trim::{Frag, Trimmed};
 #[cfg(test)]
 mod unmap_costs;
 #[cfg(test)]
 mod zero_probe;
-pub(crate) use buffers::{buffer_desc, card_buffer, shared_buffer, upload_buffer};
+pub(crate) use buffers::{buffer_desc, card_buffer, shared_buffer, shared_split_tick, upload_buffer};
 
 /// Bytes of a block. Pieces of more than half of one are not cut (with
 /// blocks made ahead, [`ahead`]: of more than one).
@@ -436,7 +438,7 @@ impl<B: Clone> Pool<B> {
         freed.extend(self.reclaim_at(now, started, finished, self.spares()));
         let mut found = None;
         let fresh = self.only_unused();
-        let class = if self.classed { pool_classes::class_of(len) } else { 0 };
+        let class = if self.classed { shared_split::class_for(len) } else { 0 };
         if class != 0 {
             found = self.cut_classed(len, align, ripe, class);
         }
