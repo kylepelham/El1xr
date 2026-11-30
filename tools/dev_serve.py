@@ -76,8 +76,7 @@ STREAM_MIN_S = 5.0
 DSTORAGE_RE = re.compile(r"dstorage: last [0-9.]+ s.*?mb_per_s=([0-9.]+)")
 NUDGE_EVERY_S = 10.0
 NUDGE_FROM_S = 20.0
-NUDGE_RX = 0.35
-NUDGE_HOLD_S = 0.1
+NUDGE_HOLD_S = 0.05
 EXIT_WAIT_S = 30.0
 SNAP_EVERY_NEVER = 86400
 BASE_SCRIPT = "where@1"
@@ -165,14 +164,15 @@ def read_json(path: Path, tries: int = 20) -> dict | None:
 
 
 def nudge_script(seconds: float, every_s: float = NUDGE_EVERY_S) -> str:
-    """VICTORY_PAD_SCRIPT spans that push the right stick a third of the way right, then as far left, for
-    NUDGE_HOLD_S each, every `every_s` from NUDGE_FROM_S to `seconds`: pad input the title counts, so its idle
-    camera (letterbox bars after about 30 s without input) never starts; the camera turns a little and back."""
+    """VICTORY_PAD_SCRIPT spans that tap the right stick fully right, then fully left, for NUDGE_HOLD_S each, every
+    `every_s` from NUDGE_FROM_S to `seconds`: pad input the title counts, so its idle camera (letterbox bars after
+    about 30 s without input) never starts; the camera turns a little and back. Full taps (`RX+`, `RX-`) parse in
+    every build's pad script (part-way values `RX=<v>` only in builds from bcf60f3a on)."""
     spans = []
     t = NUDGE_FROM_S
     while t <= seconds:
-        spans.append(f"RX={NUDGE_RX:g}@{t:g}+{NUDGE_HOLD_S:g}")
-        spans.append(f"RX={-NUDGE_RX:g}@{t + NUDGE_HOLD_S:g}+{NUDGE_HOLD_S:g}")
+        spans.append(f"RX+@{t:g}+{NUDGE_HOLD_S:g}")
+        spans.append(f"RX-@{round(t + NUDGE_HOLD_S, 3):g}+{NUDGE_HOLD_S:g}")
         t += every_s
     return ";".join(spans)
 
@@ -192,22 +192,43 @@ def settle_mode(script: str | None, steady_s: float, settle: str | None) -> str:
 
 
 def make_request(job: str, script: str | None, sets: dict[str, str], steady_s: float, snap: bool,
-                 measure_s: float, timeout_s: float, now: float | None = None, settle: str | None = None) -> dict:
-    """A request as `ask` queues it; AskError for one that asks nothing or a set that is not VICTORY_*."""
-    for k in sets:
+                 measure_s: float, timeout_s: float, now: float | None = None, settle: str | None = None,
+                 priority: str = "visual", unset: list[str] | tuple = (), snaps: int = 0, grep: str | None = None,
+                 session: dict | None = None) -> dict:
+    """A request as `ask` queues it; AskError for one that asks nothing or a set that is not VICTORY_*.
+    `session` (gpud): {build, save, restart, until, seconds}, a launch of its own."""
+    for k in [*sets, *unset, *((session or {}).get("restart") or {})]:
         if not k.startswith("VICTORY_") or not re.fullmatch(r"[A-Z0-9_]+", k):
-            raise AskError(f"--set {k}: not a VICTORY_* name")
+            raise AskError(f"{k}: not a VICTORY_* name")
     if script:
         if any(t.strip().split("@", 1)[0].strip().lower() in ("exit", "quit") for t in script.split(";")):
             raise AskError("a request may not end the game (exit): the server is shared")
-    if not script and not sets and not snap and measure_s <= 0 and steady_s <= 0:
-        raise AskError("the request asks nothing: give --teleport/--spot/--script, --set, --steady, --snap or --measure")
+    if priority not in ("fps", "visual", "diag"):
+        raise AskError(f"--priority {priority}: one of fps, visual, diag")
+    if grep:
+        try:
+            re.compile(grep)
+        except re.error as exc:
+            raise AskError(f"--grep {grep!r}: {exc}") from exc
+    if session and session.get("until"):
+        try:
+            conds = dev_until.parse_spec(session["until"])
+        except dev_until.UntilError as exc:
+            raise AskError(str(exc)) from exc
+        if any(c.event == "trainer" for c in conds):
+            raise AskError("--until trainer is not for a session (its steps are live steps): use world or steady")
+    if not (script or sets or unset or snap or snaps or measure_s > 0 or steady_s > 0 or grep or session):
+        raise AskError("the request asks nothing: give --teleport/--spot/--script, --set/--unset, --steady, --snap, "
+                       "--measure, --grep or a session (--build/--save/--restart/--until/--seconds)")
     now = time.time() if now is None else now
     stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime(now)) + f"{int(now * 1000) % 1000:03d}"
     rid = f"{stamp}-{re.sub(r'[^A-Za-z0-9_-]', '_', job)[:24]}"
-    return {"id": rid, "job": job, "script": script or "", "set": dict(sets),
-            "settle": settle_mode(script, steady_s, settle), "steady_s": steady_s, "snap": snap,
-            "measure_s": measure_s, "timeout_s": timeout_s, "queued_at": now}
+    req = {"id": rid, "job": job, "priority": priority, "script": script or "", "set": dict(sets),
+           "unset": list(unset), "settle": settle_mode(script, steady_s, settle), "steady_s": steady_s, "snap": snap,
+           "snaps": snaps, "measure_s": measure_s, "grep": grep or "", "timeout_s": timeout_s, "queued_at": now}
+    if session:
+        req["session"] = session
+    return req
 
 
 def queue_request(root: Path, req: dict) -> Path:
@@ -231,7 +252,7 @@ def queued(root: Path) -> list[Path]:
 
 
 def wait_result(root: Path, rid: str, timeout_s: float, out=print, poll_s: float = 1.0,
-                clock=time.monotonic, sleep=time.sleep) -> dict | None:
+                clock=time.monotonic, sleep=time.sleep, withdraw: bool = True) -> dict | None:
     """The answer to `rid`, or None after timeout_s (the request is taken off the queue if still waiting) or
     when no server has been alive for ALIVE_S while the request waits."""
     result = root / "results" / f"{rid}.json"
@@ -243,20 +264,21 @@ def wait_result(root: Path, rid: str, timeout_s: float, out=print, poll_s: float
             return answer
         status = server_alive(root)
         mine = root / "queue" / f"{rid}.json"
-        if status is None and mine.exists():
+        if status is None and mine.exists() and withdraw:
             out(f"DEV ask: no server alive (none wrote {root / 'status.json'} in {ALIVE_S:.0f} s); request withdrawn")
             mine.unlink(missing_ok=True)
             return None
         if mine.exists():
             ahead = [p for p in queued(root) if p.name < mine.name]
-            line = f"DEV ask: queued, {len(ahead)} ahead; serving {status.get('current') or 'nothing'}"
+            line = f"DEV ask: queued, {len(ahead)} ahead; serving {(status or {}).get('current') or 'nothing'}"
         else:
             line = f"DEV ask: being served ({(status or {}).get('phase', '?')})"
         if line != said:
             out(line)
             said = line
         sleep(poll_s)
-    (root / "queue" / f"{rid}.json").unlink(missing_ok=True)
+    if withdraw:
+        (root / "queue" / f"{rid}.json").unlink(missing_ok=True)
     return None
 
 
@@ -279,6 +301,12 @@ def measure(windows: list[tuple]) -> dict:
     }
 
 
+def trainer_wait_s(script: str) -> float:
+    """How long a script's steps may take to be reported: TRAINER_WAIT_S past its last timed step (`@N`), so a long
+    drive (a step every 30 s for 15 min) is not cut at 120 s while its steps still land on time."""
+    return TRAINER_WAIT_S + max((s.world_s or 0.0 for s in dev_until.trainer_steps(script)), default=0.0)
+
+
 @dataclass
 class Trainer:
     """A pushed script's steps reported in order (`trainer script: <step> ok|failed`, `trainer state:`,
@@ -287,10 +315,11 @@ class Trainer:
     steps: list[str]
     lines: list[str] = field(default_factory=list)
     failed: list[str] = field(default_factory=list)
+    wait_s: float = TRAINER_WAIT_S
 
     @classmethod
     def of(cls, script: str) -> Trainer:
-        return cls([s.text for s in dev_until.trainer_steps(script)])
+        return cls([s.text for s in dev_until.trainer_steps(script)], wait_s=trainer_wait_s(script))
 
     def line(self, line: str) -> None:
         if not self.steps:
@@ -349,6 +378,9 @@ class Job:
     steady: dev_until.Until | None = None
     streaming: Streaming | None = None
     snaps: list[str] = field(default_factory=list)
+    snaps_asked: int = 0
+    grep: list[str] = field(default_factory=list)
+    grep_re: re.Pattern | None = None
     windows: list[tuple] = field(default_factory=list)
     measure_from: float = 0.0
     marks: dict[str, float] = field(default_factory=dict)
@@ -386,6 +418,12 @@ class Server:
         self.ended: dict | None = None
         self._partial = ""
         self.elapsed = 0.0
+        # (gpud) Hooks: which queued requests this session may take, in order (`pick(paths) -> paths`); why the
+        # session should end now that no request is in hand (`should_end(elapsed) -> str | None`); and a request
+        # whose answer waits for the end of its launch (`defer(result, req) -> bool`: True when it took it).
+        self.pick = None
+        self.should_end = None
+        self.defer = None
         for old in self.d["inbox"].glob("*"):
             old.unlink()
         self.status("boot")
@@ -445,6 +483,14 @@ class Server:
             self._step(elapsed)
             self.status("serving")
             return None
+        why = self.should_end(elapsed) if self.should_end is not None else None
+        if why:
+            self.out(f"DEV serve: ending the session ({why})")
+            self._send(["exit"])
+            self.exiting_at = elapsed
+            self.ended = {"how": "until", "why": why, "at_s": round(elapsed, 1)}
+            self.status("exiting")
+            return None
         if self.idle_since is None:
             self.idle_since = elapsed
         if elapsed - self.idle_since >= self.idle_s:
@@ -469,6 +515,8 @@ class Server:
         job = self.job
         if job is None:
             return
+        if job.grep_re is not None and job.grep_re.search(line):
+            job.grep.append(line)
         if job.trainer is not None:
             job.trainer.line(line)
         if job.steady is not None:
@@ -510,7 +558,8 @@ class Server:
         self.out(f"DEV serve: free roam at {elapsed:.0f}s ({why}); taking requests from {self.d['queue']}")
 
     def _take(self, elapsed: float) -> None:
-        for path in queued(self.root):
+        paths = queued(self.root)
+        for path in (self.pick(paths) if self.pick is not None else paths):
             taken = path.with_suffix(".taken")
             try:
                 os.replace(path, taken)
@@ -528,8 +577,15 @@ class Server:
             if self.cutscene and teleports(req.get("script")):
                 self._finish("a cutscene still plays (letterboxed snaps since the world): a teleport would be undone")
                 return
+            if req.get("grep"):
+                try:
+                    self.job.grep_re = re.compile(req["grep"])
+                except re.error as exc:
+                    self._finish(f"--grep {req['grep']!r}: {exc}")
+                    return
             lines = [f"mark request {req['id']} begin"]
             lines += [f"set {k}={v}" for k, v in req.get("set", {}).items()]
+            lines += [f"set {k}=" for k in req.get("unset", [])]
             if req.get("script"):
                 lines.append(f"script {req['script']}")
                 self.job.trainer = Trainer.of(req["script"])
@@ -580,8 +636,8 @@ class Server:
                 elif mode == "streaming":
                     job.streaming = Streaming(elapsed)
                 self._next(job, "settle", elapsed)
-            elif took() > TRAINER_WAIT_S:
-                self._finish(f"trainer steps not reported after {TRAINER_WAIT_S:.0f} s: {job.trainer.steps}")
+            elif took() > job.trainer.wait_s:
+                self._finish(f"trainer steps not reported after {job.trainer.wait_s:.0f} s: {job.trainer.steps}")
                 return
         if job.phase == "settle":
             done = (job.steady is None and job.streaming is None
@@ -593,7 +649,12 @@ class Server:
                     job.result["settle_mbs"] = job.streaming.mbs
                 self._snap_or_measure(job, elapsed)
         if job.phase == "snap":
-            if job.snaps:
+            if len(job.snaps) < snap_count(req) and len(job.snaps) >= job.snaps_asked:
+                job.snaps_asked += 1
+                self.seq += 1
+                job.seq = self.seq
+                self._send(["snap"])
+            elif len(job.snaps) >= snap_count(req) or (job.snaps and took() > SNAP_WAIT_S * job.snaps_asked):
                 dest = self.d["results"] / req["id"]
                 dest.mkdir(parents=True, exist_ok=True)
                 job.result["snaps"] = []
@@ -612,7 +673,7 @@ class Server:
                         "letterboxed: the idle camera (no pad input for a while; the player is still in free roam)"
                         " or a cutscene: look at the PNG")
                 self._measure_or_done(job, elapsed)
-            elif took() > SNAP_WAIT_S:
+            elif took() > SNAP_WAIT_S * job.snaps_asked:
                 job.result["snaps"] = []
                 job.result.setdefault("notes", []).append(f"no snap written in {SNAP_WAIT_S:.0f} s")
                 self._measure_or_done(job, elapsed)
@@ -621,9 +682,10 @@ class Server:
             self._finish(None)
 
     def _snap_or_measure(self, job: Job, elapsed: float) -> None:
-        if job.req.get("snap"):
+        if snap_count(job.req) > 0:
             self.seq += 1
             job.seq = self.seq
+            job.snaps_asked = 1
             self._send(["snap"])
             self._next(job, "snap", elapsed)
         else:
@@ -645,12 +707,19 @@ class Server:
         self._next(job, "done", self.elapsed)
         job.result.update(ok=error is None, error=error, served_s=round(self.elapsed - job.started, 1),
                           at_s=round(self.elapsed, 1), log=self.facts.get("log"))
+        if job.req.get("grep"):
+            dest = self.d["results"] / job.req["id"]
+            dest.mkdir(parents=True, exist_ok=True)
+            write_whole(dest / "grep.txt", "".join(line + "\n" for line in job.grep))
+            job.result["grep"] = {"regex": job.req["grep"], "lines": len(job.grep), "file": str(dest / "grep.txt"),
+                                  "first": job.grep[:20]}
         if job.req.get("set") and self.fatal is None:
             self.seq += 1
             job.seq = self.seq
             self._send([f"set {k}=" for k in job.req["set"]])
-        write_whole(self.d["results"] / f"{job.req['id']}.json", json.dumps(job.result, indent=1))
-        (self.d["queue"] / f"{job.req['id']}.taken").unlink(missing_ok=True)
+        if self.defer is None or not self.defer(job.result, job.req):
+            write_result(self.root, job.result)
+            (self.d["queue"] / f"{job.req['id']}.taken").unlink(missing_ok=True)
         self.out(f"DEV serve: request {job.req['id']} {'ok' if error is None else 'FAILED'} in "
                  f"{job.result['served_s']:.0f}s {json.dumps(job.result.get('phases_s', {}))}"
                  + (f" ({error})" if error else ""))
@@ -663,6 +732,20 @@ class Server:
         if self.job is not None:
             self._finish(why)
         self.status("ended")
+
+
+def snap_count(req: dict) -> int:
+    """How many snaps a request asks for (`snaps`, or 1 for `snap: true`)."""
+    return int(req.get("snaps") or (1 if req.get("snap") else 0))
+
+
+def write_result(root: Path, result: dict) -> None:
+    """A request's answer: results/<id>/result.json, then results/<id>.json (what `ask` waits for), both whole."""
+    d = root / "results" / result["id"]
+    d.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(result, indent=1)
+    write_whole(d / "result.json", text)
+    write_whole(root / "results" / f"{result['id']}.json", text)
 
 
 def result_fields(r: dict) -> str:
@@ -680,4 +763,10 @@ def result_fields(r: dict) -> str:
         parts.append(f"snaps={len(r['snaps'])}")
     if r.get("picture"):
         parts.append(f"picture={r['picture']}")
+    if r.get("grep"):
+        parts.append(f"grep_lines={r['grep']['lines']}")
+    sess = r.get("session") or {}
+    for k in ("boot_s", "settled_s", "fps"):
+        if sess.get(k) is not None:
+            parts.append(f"session_{k}={sess[k]}")
     return " ".join(parts)

@@ -123,6 +123,12 @@
   22 real in batch 5. The menu's Frame generation = dlss does the same at the next launch. Either way the launcher
   adds what it needs when unset: VICTORY_CAMERA_CAPTURE=1, VICTORY_DLSSG_EVERY_FRAME=1 and VICTORY_STREAMLINE_DIR.
 
+.PARAMETER FrameGenMult
+  Optional. Frame generation multiplier, 2 to 6 or auto (VICTORY_FRAME_GEN_MULT); implies -FrameGen. Never above what
+  the card can do: an RTX 40 shows 2x whatever is asked, an RTX 50 up to 6x; auto is Dynamic Multi Frame Generation to
+  the display refresh where the card and driver have it. Live: the menu's Frame generation multiplier changes it in game.
+  Set before -Override, so -Override @{ VICTORY_FRAME_GEN_MULT = '2' } still wins.
+
 .PARAMETER StreamlineDir
   Optional. Folder with the Streamline DLLs (sl.interposer.dll); default: a vendor\streamline\bin\x64 folder next to
   this copy of El1xr or one of its parent folders.
@@ -159,6 +165,7 @@ param(
     [switch]$SkipIntro,
     [ValidateSet('windowed', 'borderless')][string]$WindowMode,
     [switch]$FrameGen,
+    [ValidateSet('2', '3', '4', '5', '6', 'auto')][string]$FrameGenMult,
     [string]$StreamlineDir,
     [string]$DataDir,
     [string[]]$TitleArgs = @(),
@@ -431,6 +438,19 @@ if (-not $NoTunedSettings) {
         VICTORY_TABLE_VIEW_MEMO_KEEP     = '1'         # batch 9: with TABLE_VIEW_CACHE
         VICTORY_PRELUDE_SEND             = '1'         # batch 9: run_other -1.5 ms, 0 prelude waits (needs SEND_THREAD)
         VICTORY_REAP_IDLE                = '1'         # batch 9: idle staging/twins dropped on the reaper
+        VICTORY_SYNC_SHADOW              = '1'         # batch 9 restart arm: heap-sync skips unchanged blocks (records 84,961 -> 346 fingerprinted, guard wait 2.6-3.9 -> 1.7 ms)
+        VICTORY_TEXTURE_HASH_BACKOFF     = '16'        # batch 10 KEEP: hash-behind 5.09 -> 0.46 ms/frame, 0 textures found changed
+        VICTORY_STAGING_ZERO_SKIP        = '1'         # batch 10 KEEP: zeroing a taken buffer 0.6-0.76 -> 0 ms/frame
+        VICTORY_ASK_GAP_COST             = '1'         # batch 10 KEEP: ask_once 5.4 -> 5.0 ms, pages walked -3.5%
+        VICTORY_READ_BACK_POOL           = '1'         # batch 10 KEEP: committed creations on title threads 172 -> 0 per window
+        VICTORY_MERGE_SUBMISSIONS        = '1'         # batch 10 KEEP: batch_flush -1.2..-1.7 ms in four OFF/ON pairs, no visual change
+        VICTORY_ALIAS_DIRECT             = '1'         # batch 10 KEEP (picked at boot): alias copies 1.45-1.61 -> 0.50-0.61 ms card time
+        VICTORY_CARD_SKIP_COMPARE        = '1'         # cardbatch r2 live ABAB: card check 2.28 -> 1.84 ms, ours 7.16 -> 6.85 ms, PNGs clean
+        VICTORY_RESIDENT_LINE_SKIP       = '1'         # hitchfree r3: no 30 s whole-address-space walk (0.9-1.7 s each; hitches 3.2x denser inside walks); diag line only
+        VICTORY_SIM_MAX_STEP_MS          = '100'       # physdetach r3: frames under 15 fps keep game speed (ABAB 0.92/0.89 -> 0.97/0.98)
+        VICTORY_TRAINER_TELEPORT         = '1'         # modux r1: F8 Teleport tab works without Find (map marker, places, saved spots kept across launches)
+        VICTORY_TRAINER_VMCALL           = '1'         # modmenu r28/r29: F8 Spawn ped / Spawn vehicle run on a script thread (proven 27a/27c)
+        VICTORY_HELPERS_ANY_CORE         = '1'         # submitpipe: refresh helpers on any core (ABAB flush wait -1.3/-1.8 ms, fps 17.5 -> 22.4)
         VICTORY_MENU                     = '1'         # in-game settings menu: F9 (or View+Menu held 1 s); inert while closed
         VICTORY_MENU_PLAYER              = '1'         # F9 opens the player menu (Display/Performance/Game); the full menu is under Advanced
     }
@@ -474,6 +494,10 @@ if ($settingsFile -and $settingsFile -ne 'none' -and (Test-Path -LiteralPath $se
 }
 if ($Mute) {
     $env:VICTORY_MUTE = '1'
+}
+if ($FrameGenMult) {
+    $FrameGen = $true
+    $env:VICTORY_FRAME_GEN_MULT = $FrameGenMult
 }
 if ($FrameGen) {
     $env:VICTORY_FRAME_GEN = 'dlss'

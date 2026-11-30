@@ -267,6 +267,7 @@ mod dlss;
 pub mod framegen;
 #[cfg(windows)]
 mod dlssg;
+mod dlssg_status;
 #[cfg(windows)]
 mod streamline;
 #[cfg(windows)]
@@ -321,6 +322,8 @@ pub mod bvh_premap;
 #[cfg(windows)]
 mod bvh_declare;
 #[cfg(windows)]
+mod bvh_refresh_once;
+#[cfg(windows)]
 mod skin_fill;
 #[cfg(windows)]
 mod ramline;
@@ -332,6 +335,8 @@ mod working_set_floor;
 mod shadow;
 #[cfg(windows)]
 mod copy_profile;
+#[cfg(windows)]
+mod copy_again;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod trace_va;
 #[cfg(windows)]
@@ -407,6 +412,7 @@ mod wc_skip;
 mod default_back;
 #[cfg(windows)]
 mod machine_load;
+mod stall_test;
 
 #[cfg(windows)]
 pub fn place_process() {

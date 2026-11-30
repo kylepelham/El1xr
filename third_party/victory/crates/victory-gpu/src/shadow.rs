@@ -6851,6 +6851,7 @@ impl Shadow {
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
+        crate::copy_again::note(self.id, from, to);
         // (Neptune) A transient window has no CPU side: the whole pages go into a chunk of
         // pooled upload memory, to be sent as they are (no byte compare, no snapshot).
         if self.transient() {
@@ -8323,14 +8324,17 @@ fn loose_copy(start: u64, len: u64, ask: Option<u64>) -> Option<Arc<Shadow>> {
         None
     };
     let rebar_made = rebar.is_some();
-    let transient = if window_upload() && rebar.is_none() {
+    // (El1xr) A window the structure builder writes is made as without window
+    // upload (`builder_windows::keeps_cpu_side`).
+    let upload = window_upload() && !(rebar.is_none() && builder_windows::keeps_cpu_side(start, len));
+    let transient = if upload && rebar.is_none() {
         window_card_for(start, len)
     } else {
         None
     };
     // (El1xr) Without `window_upload` the card side is asked for after the
     // CPU side is made: such a window may still get one, so it is not tried.
-    let card = rebar_made || transient.is_some() || (!window_upload() && cards() && window_card_most() > 0);
+    let card = rebar_made || transient.is_some() || (!upload && cards() && window_card_most() > 0);
     if let Some(placed) = crate::inplace::place_window(start, len, ask, card) {
         return Some(Arc::new(Shadow::placed(placed, start, len, true)));
     }
@@ -8358,7 +8362,7 @@ fn loose_copy(start: u64, len: u64, ask: Option<u64>) -> Option<Arc<Shadow>> {
         };
         (on_card, std::ptr::null_mut(), Some(card))
     } else {
-        let (buffer, data) = host()?.shared_buffer(len)?;
+        let (buffer, data) = crate::texpool::shared_as_window(|| host()?.shared_buffer(len))?;
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
         // With room for windows on the card (`window_card_most`): shaders get a
         // buffer there, and the one just made is the CPU's side.
@@ -8514,7 +8518,7 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
             spare
         }
         None => {
-            let made = host()?.shared_buffer(width)?;
+            let made = crate::texpool::shared_as_window(|| host()?.shared_buffer(width))?;
             EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
             made
         }
