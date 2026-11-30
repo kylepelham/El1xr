@@ -276,6 +276,50 @@ fn walk_skipped() -> bool {
     skip
 }
 
+/// `VICTORY_RAMLINE_BESIDE=1` (live): the five-second lines ([`log`]) run on a thread of their
+/// own (`victory-ramline`) instead of on the presenting thread inside the present. They take in
+/// the heap pool trim (`VICTORY_HEAP_POOL_TRIM`: freeing 64 MiB blocks, `DestroyAllocation`) and,
+/// with `VICTORY_MACHINE_LOAD`, performance-counter queries: the perfaudit r4 present spikes
+/// (present 236 ms at the prison, gpud_22 f9242; 315 ms f5030: 30-43 of 42-51 stack samples of
+/// the presenting thread in `texpool::let_go` <- `heap_pool_trim` <- `commitline::log`; f5182:
+/// 17 of 44 in `machine_load::log`'s PDH calls). A run still going when the next is due is
+/// skipped.
+pub(crate) fn log_beside() {
+    static BESIDE: victory_core::settings::Live =
+        victory_core::settings::Live::new("VICTORY_RAMLINE_BESIDE", |v| u64::from(v.is_some_and(|v| v.trim() == "1")));
+    if !BESIDE.get_bool() {
+        log();
+        return;
+    }
+    static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static WAKE: std::sync::OnceLock<std::sync::mpsc::SyncSender<()>> = std::sync::OnceLock::new();
+    if BUSY.swap(true, Relaxed) {
+        let skipped = SKIPPED.fetch_add(1, Relaxed) + 1;
+        if skipped.is_power_of_two() {
+            tracing::info!(skipped, "ram line: the last run is still going; this one skipped (VICTORY_RAMLINE_BESIDE)");
+        }
+        return;
+    }
+    let wake = WAKE.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let spawned = std::thread::Builder::new().name("victory-ramline".into()).spawn(move || {
+            while rx.recv().is_ok() {
+                log();
+                BUSY.store(false, Relaxed);
+            }
+        });
+        if spawned.is_ok() {
+            tracing::info!("ram line: the five-second lines run beside the present (VICTORY_RAMLINE_BESIDE=1)");
+        }
+        tx
+    });
+    if wake.try_send(()).is_err() {
+        BUSY.store(false, Relaxed);
+        log();
+    }
+}
+
 /// Logs one line, called every five seconds from the host's frame stats.
 pub(crate) fn log() {
     sampler();
@@ -445,6 +489,11 @@ fn upload_line() -> String {
 
 #[cfg(test)]
 mod skip_tests {
+    #[test]
+    fn the_beside_switch_is_registered() {
+        assert!(victory_core::settings::info("VICTORY_RAMLINE_BESIDE").is_some());
+    }
+
     #[test]
     fn the_skip_switch_is_live() {
         victory_core::settings::check_live("VICTORY_RESIDENT_LINE_SKIP", "1", super::walk_skipped, false, true);
