@@ -5586,6 +5586,38 @@ pub fn title_memory_remapping_range(at: usize, len: usize) -> Remapping {
     }
 }
 
+/// [`title_memory_remapping_range`] for several ranges at once (a page-mapping
+/// copy's destinations, `VICTORY_MAP_ONCE`): every shard any of them meets,
+/// each taken once, in ascending order as for one range.
+#[track_caller]
+pub fn title_memory_remapping_ranges(ranges: &[(usize, usize)]) -> Remapping {
+    #[cfg(feature = "diagnostics")]
+    let asked = std::time::Instant::now();
+    let guards = shards_of(ranges)
+        .into_iter()
+        .map(|s| MAPPING[s].write().unwrap_or_else(|e| e.into_inner()))
+        .collect();
+    let lazy = crate::shadow::lazy_begin_remapping_barrier();
+    Remapping {
+        _guards: guards,
+        _lazy: lazy,
+        #[cfg(feature = "diagnostics")]
+        taken: (
+            std::time::Instant::now(),
+            asked.elapsed().as_micros() as u64,
+            std::panic::Location::caller(),
+        ),
+    }
+}
+
+/// The locks of [`MAPPING`] covering any of `ranges`, ascending, each once.
+fn shards_of(ranges: &[(usize, usize)]) -> Vec<usize> {
+    let mut all: Vec<usize> = ranges.iter().flat_map(|&(at, len)| shards(at, len.max(1))).collect();
+    all.sort_unstable();
+    all.dedup();
+    all
+}
+
 /// [`title_memory_remapping_range`] if every lock can be had at once (`None` otherwise, holding
 /// none): for the runtime's unmapping thread (`VICTORY_UNMAP_LATER`), which must never wait on a
 /// lock a title thread holds while that thread waits for it.
@@ -8371,6 +8403,18 @@ mod mapping_tests {
         // Spans that wrap past the last lock come back to the first.
         assert_eq!(shards(255 << 24, 32 * mb), vec![0, 255]);
         assert_eq!(shards(0, 256 << 24).len(), SHARDS);
+    }
+
+    /// Several ranges take each lock any of them meets once, ascending (a
+    /// page-mapping copy's destinations, `VICTORY_MAP_ONCE`).
+    #[test]
+    fn ranges_take_each_lock_once_ascending() {
+        let mb = 1 << 20;
+        let base = 0x1_0000_0000;
+        let ranges = [(base + 20 * mb, 2 * mb), (base + 3 * mb, mb), (base + 15 * mb, 2 * mb), (base + (40 << 24), mb)];
+        assert_eq!(shards_of(&ranges), vec![0, 1, 40]);
+        assert_eq!(shards_of(&[(base, 0)]), vec![0]);
+        assert!(shards_of(&[]).is_empty());
     }
 
     /// A read in place holds off a change of the addresses it reads, and
