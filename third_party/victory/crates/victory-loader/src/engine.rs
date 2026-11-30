@@ -88,26 +88,57 @@ impl Engine {
     /// of the same name. Nothing changes if the new copy lacks one of them. Returns the doors
     /// moved.
     pub fn reload(&mut self) -> Result<usize> {
+        let next = self.prepare()?;
+        next.commit_held();
+        Ok(self.finish(next))
+    }
+
+    /// The first half of a reload, done while everything runs: loads a fresh copy and finds
+    /// every export a door leads to. Nothing changes yet.
+    pub fn prepare(&self) -> Result<Prepared> {
         let (module, copy) = load_copy(&self.path)?;
-        let targets = self
+        let moves = self
             .doors
-            .keys()
-            .map(|name| {
+            .iter()
+            .map(|(name, &door)| {
                 export(module, name)
-                    .map(|t| (name.clone(), t))
+                    .map(|target| (door, target))
                     .with_context(|| format!("in {}", copy.display()))
             })
             .collect::<Result<Vec<_>>>()?;
-        for (name, target) in &targets {
-            crate::doors::repoint(self.doors[name], *target);
+        Ok(Prepared { module, moves })
+    }
+
+    /// The last half: the new copy becomes the piece's; returns the doors moved.
+    pub fn finish(&mut self, next: Prepared) -> usize {
+        for &(door, target) in &next.moves {
+            crate::doors::repoint(door, target);
         }
-        self.module = module;
+        self.module = next.module;
         self.loads += 1;
-        Ok(targets.len())
+        next.moves.len()
     }
 
     /// Copies loaded so far (the first load counts).
     pub fn loads(&self) -> u32 {
         self.loads
+    }
+}
+
+/// A loaded copy whose doors are not moved yet ([`Engine::prepare`]).
+pub struct Prepared {
+    module: usize,
+    /// Door and its new target.
+    moves: Vec<(usize, usize)>,
+}
+
+impl Prepared {
+    /// Points every door at the new copy: no lock, no allocation, so it may run while every
+    /// other thread is held (`quickresume_hold::at_clean_boundary`).
+    pub fn commit_held(&self) {
+        for &(door, target) in &self.moves {
+            // SAFETY: doors made by `Engine::door`.
+            unsafe { crate::doors::retarget(door, target) };
+        }
     }
 }

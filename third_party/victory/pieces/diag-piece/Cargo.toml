@@ -1,0 +1,18 @@
+# The first engine piece (quickresume #533, P1b step a): formats the `quickresume piece:` line.
+# Loaded by victory.exe from VICTORY_QUICKRESUME_PIECE and reloaded in a running game
+# (VICTORY_QUICKRESUME_RELOAD). NOT a workspace member: built on its own with
+#   cargo build --release --manifest-path pieces/diag-piece/Cargo.toml --target-dir target/piece
+[package]
+name = "diag-piece"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[profile.release]
+panic = "abort"
+
+[workspace]
