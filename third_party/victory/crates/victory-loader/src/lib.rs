@@ -26,6 +26,7 @@ mod alloc_fail;
 #[cfg(windows)]
 mod console_insn;
 mod crash;
+pub mod frame_counts;
 pub mod frame_rate;
 pub mod hud_layout;
 pub mod live_render;

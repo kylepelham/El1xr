@@ -244,6 +244,7 @@ fn set(spec: &str) {
     let done = unsafe { write(base, size, sites, &SCRIPT_RATE, rate) };
     // SAFETY: as above.
     let remade = !sites.is_empty() && unsafe { remake(base, size, rate.unwrap_or(PLAYING_RATE)) };
+    crate::frame_counts::refresh();
     let all = done.iter().all(|d| *d == Done::Done);
     let r = rate.unwrap_or(PLAYING_RATE);
     if all {
