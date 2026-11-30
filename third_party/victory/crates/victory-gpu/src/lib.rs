@@ -124,6 +124,7 @@ mod brlock;
 mod table_cbv_fast;
 mod table_prof;
 mod indirect_prof;
+mod ready_split;
 #[cfg(windows)]
 mod table_miss;
 #[cfg(windows)]
