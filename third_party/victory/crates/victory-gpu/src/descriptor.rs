@@ -24,6 +24,9 @@ mod sync_4k;
 /// (watchcut, #448) Where the heap-sync pass's time goes.
 #[cfg(windows)]
 mod sync_parts;
+/// (watchcut, #448) The title's descriptor writes: their lock waits; `VICTORY_MIRROR_FAST`.
+#[cfg(windows)]
+mod mirror_wait;
 #[cfg(windows)]
 mod tabled_all;
 #[cfg(windows)]
@@ -200,16 +203,10 @@ fn mirror(handle: u64) {
     let Some((heap, index)) = shader_slot(handle) else {
         return;
     };
-    let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
-    match heap.host.get() {
-        None => pending.push(index),
-        Some(host) => {
-            drop(pending);
-            if let Some(host) = host {
-                host.mirror(index, handle, false);
-            }
-        }
-    }
+    let _writing = mirror_wait::writing();
+    mirror_wait::route(&heap.host, &heap.pending, index, mirror_wait::fast(), || {}, |host| {
+        host.mirror(index, handle, false);
+    });
 }
 
 /// Mirrors records copied directly into placed shader-visible heaps. Calls
@@ -690,6 +687,7 @@ pub(crate) fn sync_line(frames: f64) {
     sync_in_place::line(frames);
     sync_4k::line(frames);
     sync_parts::line(frames);
+    mirror_wait::line(frames);
     host::copied_shadow::line(frames);
     busy_later::line(frames);
 }
