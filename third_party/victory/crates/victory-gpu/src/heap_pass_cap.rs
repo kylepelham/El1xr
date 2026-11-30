@@ -69,15 +69,38 @@ thread_local! {
 pub(crate) struct Carry {
     order: std::collections::VecDeque<(u64, u32)>,
     held: Vec<u64>,
+    /// With `VICTORY_HEAP_CAP_ORDERED` off: the carry as it was kept before, (slot, pass)
+    /// sorted by slot ([`cut_sorted`]). Only one of `order` and `sorted` holds slots.
+    sorted: Vec<(u32, u64)>,
+    /// Scratch of the ordered cut, kept so that a pass allocates nothing new.
+    index: Vec<(u64, u32)>,
+    tabled: Vec<(u64, u32)>,
 }
 
 impl Carry {
     pub(crate) fn is_empty(&self) -> bool {
-        self.order.is_empty()
+        self.order.is_empty() && self.sorted.is_empty()
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.order.len()
+        self.order.len() + self.sorted.len()
+    }
+
+    /// Into the form `ordered` asks for (the switch flipped): the same slots and passes.
+    fn into_form(&mut self, ordered: bool) {
+        if ordered && !self.sorted.is_empty() {
+            let mut v: Vec<(u64, u32)> = self.sorted.drain(..).map(|(s, at)| (at, s)).collect();
+            v.sort_unstable();
+            for &(_, s) in &v {
+                self.mark(s, true);
+            }
+            self.order = v.into();
+        } else if !ordered && !self.order.is_empty() {
+            let mut v: Vec<(u32, u64)> = self.order.drain(..).map(|(at, s)| (s, at)).collect();
+            v.sort_unstable();
+            self.sorted = v;
+            self.held.clear();
+        }
     }
 
     fn has(&self, slot: u32) -> bool {
@@ -99,7 +122,7 @@ impl Carry {
     /// (slot, pass first left at) of each, in slot order (tests).
     #[cfg(test)]
     pub(crate) fn by_slot(&self) -> Vec<(u32, u64)> {
-        let mut v: Vec<(u32, u64)> = self.order.iter().map(|&(at, s)| (s, at)).collect();
+        let mut v: Vec<(u32, u64)> = self.order.iter().map(|&(at, s)| (s, at)).chain(self.sorted.iter().copied()).collect();
         v.sort_unstable();
         v
     }
@@ -120,6 +143,13 @@ pub(crate) fn cut<C>(
     if cap == 0 && picked.carry.is_empty() {
         return due;
     }
+    let ordered = ordered();
+    picked.carry.into_form(ordered);
+    if !ordered {
+        return cut_sorted(&mut picked.carry.sorted, &mut picked.cap_passes, due, left_to_draws);
+    }
+    let began = std::time::Instant::now();
+    let due_len = due.len();
     picked.cap_passes += 1;
     let now = picked.cap_passes;
     let carry = &mut picked.carry;
@@ -133,35 +163,33 @@ pub(crate) fn cut<C>(
     }
     // In (pass, slot) order: what waits longest first (then by slot), so no slot is left
     // for good.
-    let mut index: Vec<(u64, u32)> = Vec::new();
-    let mut tabled: Vec<(u64, u32)> = Vec::new();
+    let carried = carry.order.len();
+    let (mut index, mut tabled) = (std::mem::take(&mut carry.index), std::mem::take(&mut carry.tabled));
+    index.clear();
+    tabled.clear();
+    let split_began = std::time::Instant::now();
     for (at, s) in carry.order.drain(..).chain(fresh.into_iter().map(|s| (now, s))) {
         if left_to_draws(s) { tabled.push((at, s)) } else { index.push((at, s)) }
     }
+    let split_us = split_began.elapsed().as_micros() as u64;
     let cap = cap as usize;
-    let (taken, index_left, tabled_left): (Vec<(u64, u32)>, Vec<(u64, u32)>, Vec<(u64, u32)>) = if index.len() > cap {
-        if index_all() {
-            (index, Vec::new(), tabled)
-        } else {
-            let left = index.split_off(cap);
-            (index, left, tabled)
-        }
+    // Taken: `index[..take_index]` and `tabled[..take_tabled]`; the rest is left.
+    let (take_index, take_tabled) = if index.len() > cap {
+        (if index_all() { index.len() } else { cap }, 0)
     } else {
-        let room = (cap - index.len()).min(tabled.len());
-        let rest = tabled.split_off(room);
-        index.append(&mut tabled);
-        (index, Vec::new(), rest)
+        (index.len(), (cap - index.len()).min(tabled.len()))
     };
+    let (index_left, tabled_left) = (&index[take_index..], &tabled[take_tabled..]);
     let oldest = |v: &[(u64, u32)]| v.iter().map(|e| now - e.0).max().unwrap_or(0);
     note(Note {
-        taken: taken.len(),
+        taken: take_index + take_tabled,
         left: tabled_left.len() + index_left.len(),
         index_left: index_left.len(),
-        index_oldest: oldest(&index_left),
-        oldest: oldest(&tabled_left).max(oldest(&index_left)),
+        index_oldest: oldest(index_left),
+        oldest: oldest(tabled_left).max(oldest(index_left)),
     });
     // The carry again, in (pass, slot) order: the two left runs merged.
-    let (mut a, mut b) = (index_left.into_iter().peekable(), tabled_left.into_iter().peekable());
+    let (mut a, mut b) = (index_left.iter().copied().peekable(), tabled_left.iter().copied().peekable());
     while let (Some(&x), Some(&y)) = (a.peek(), b.peek()) {
         carry.order.push_back(if x <= y { a.next() } else { b.next() }.expect("peeked"));
     }
@@ -171,19 +199,61 @@ pub(crate) fn cut<C>(
         carry.mark(s, true);
     }
     // Taken and left are apart: what is taken leaves the carry.
-    for &(_, s) in &taken {
+    let mut taken: Vec<u32> = Vec::with_capacity(take_index + take_tabled);
+    taken.extend(index[..take_index].iter().chain(&tabled[..take_tabled]).map(|e| e.1));
+    for &s in &taken {
         carry.mark(s, false);
     }
+    (carry.index, carry.tabled) = (index, tabled);
     // The pass takes its slots in index order, as uncapped.
-    let mut taken: Vec<u32> = taken.into_iter().map(|e| e.1).collect();
     taken.sort_unstable();
+    slow_cut(began, split_us, [due_len, carried, carry.order.len(), carry.held.len()]);
     taken
 }
 
-/// The cut as it was (`Vec` carry, sorted three times), for the test that the new one
-/// takes and leaves the same.
+/// A cut over [`SLOW_MS`]: its sizes and how much of it the split by `left_to_draws` took
+/// (two cuts stalled 1-3 s in game with ~30k carried, unexplained; this names the next).
+const SLOW_MS: u128 = 50;
+
+fn slow_cut(began: std::time::Instant, split_us: u64, [due, carried, left, held_words]: [usize; 4]) {
+    let ms = began.elapsed().as_millis();
+    if ms < SLOW_MS || cfg!(test) {
+        return;
+    }
+    tracing::warn!(
+        "heap pass cap: a cut took {ms} ms (VICTORY_HEAP_CAP_ORDERED=1): split by left-to-draws {:.1} ms; \
+         {due} due, {carried} carried in, {left} left; membership bits {held_words} words",
+        split_us as f64 / 1000.0
+    );
+}
+
+/// (heappass, #481; CPU audit r6 #3) `VICTORY_HEAP_CAP_ORDERED=1` (Live, off by default):
+/// the cut keeps its carry in (pass, slot) order ([`Carry`]); off: sorted as before
+/// ([`cut_sorted`]). The same slots are taken and left either way (test); the carry is put
+/// into the other form when the switch flips.
+static ORDERED: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_HEAP_CAP_ORDERED");
+
 #[cfg(test)]
-fn cut_before(carry_in: &mut Vec<(u32, u64)>, passes: &mut u64, due: Vec<u32>, left_to_draws: impl Fn(u32) -> bool) -> Vec<u32> {
+thread_local! {
+    static TEST_ORDERED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+fn ordered() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_ORDERED.get() {
+        return on;
+    }
+    ORDERED.get_bool()
+}
+
+/// The cut as it was (`Vec` carry, sorted three times): with `VICTORY_HEAP_CAP_ORDERED` off,
+/// and the oracle of the ordered one's tests.
+fn cut_sorted(
+    carry_in: &mut Vec<(u32, u64)>,
+    passes: &mut u64,
+    due: Vec<u32>,
+    left_to_draws: impl Fn(u32) -> bool,
+) -> Vec<u32> {
     let cap = cap();
     if cap == 0 && carry_in.is_empty() {
         return due;
@@ -193,6 +263,7 @@ fn cut_before(carry_in: &mut Vec<(u32, u64)>, passes: &mut u64, due: Vec<u32>, l
     let mut all: Vec<(u32, u64)> = due.into_iter().map(|s| (s, now)).collect();
     if !carry_in.is_empty() {
         all.append(carry_in);
+        // By slot, the oldest first; one of each slot, which keeps its oldest pass.
         all.sort_unstable();
         all.dedup_by_key(|e| e.0);
     }
@@ -203,6 +274,7 @@ fn cut_before(carry_in: &mut Vec<(u32, u64)>, passes: &mut u64, due: Vec<u32>, l
         all.into_iter().partition(|&(s, _)| !left_to_draws(s));
     let cap = cap as usize;
     let mut index_left = Vec::new();
+    // What waits longest is taken first (then by slot), so no slot is left for good.
     let by_age = |v: &mut Vec<(u32, u64)>| v.sort_unstable_by_key(|&(s, at)| (at, s));
     if taken.len() > cap {
         if !index_all() {
@@ -216,10 +288,19 @@ fn cut_before(carry_in: &mut Vec<(u32, u64)>, passes: &mut u64, due: Vec<u32>, l
         taken.append(&mut tabled);
         tabled = rest;
     }
+    let oldest = |v: &[(u32, u64)]| v.iter().map(|e| now - e.1).max().unwrap_or(0);
+    note(Note {
+        taken: taken.len(),
+        left: tabled.len() + index_left.len(),
+        index_left: index_left.len(),
+        index_oldest: oldest(&index_left),
+        oldest: oldest(&tabled).max(oldest(&index_left)),
+    });
     let mut carry = index_left;
     carry.append(&mut tabled);
     carry.sort_unstable();
     *carry_in = carry;
+    // The pass takes its slots in index order, as uncapped.
     let mut taken: Vec<u32> = taken.into_iter().map(|e| e.0).collect();
     taken.sort_unstable();
     taken
@@ -500,6 +581,7 @@ mod tests {
         for (cap, index) in [(1, false), (7, false), (64, false), (64, true), (300, false), (5000, false), (40, true)] {
             TEST_CAP.set(Some(cap));
             TEST_INDEX.set(Some(index));
+            TEST_ORDERED.set(Some(true));
             let mut p: Picked<u32> = Picked::new(false);
             let (mut carry, mut passes) = (Vec::new(), 0u64);
             for n in 0..400u64 {
@@ -511,7 +593,7 @@ mod tests {
                 due.dedup();
                 let flip = next(1000);
                 let tabled = move |s: u32| (u64::from(s) * 7 + flip) % 5 < 3;
-                let before = cut_before(&mut carry, &mut passes, due.clone(), tabled);
+                let before = cut_sorted(&mut carry, &mut passes, due.clone(), tabled);
                 let after = cut(&mut p, due, tabled);
                 assert_eq!(after, before, "cap {cap} index {index} pass {n}: taken");
                 let mut sorted = carry.clone();
@@ -526,5 +608,82 @@ mod tests {
         }
         TEST_CAP.set(None);
         TEST_INDEX.set(None);
+        TEST_ORDERED.set(None);
+    }
+
+    /// Game-sized passes (cap 2048 with `_INDEX`, 40-130k due a pass over a 1M-slot heap,
+    /// two thirds tables): the slowest cut, for both versions. Run by hand (`--ignored`).
+    #[test]
+    #[ignore]
+    fn cut_at_game_sizes() {
+        TEST_CAP.set(Some(2048));
+        TEST_INDEX.set(Some(true));
+        TEST_ORDERED.set(Some(true));
+        let mut seed = 0x5151_u64;
+        let mut next = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let mut p: Picked<u32> = Picked::new(false);
+        let (mut carry, mut passes) = (Vec::new(), 0u64);
+        let (mut new_most, mut old_most) = (0u128, 0u128);
+        for n in 0..300 {
+            let k = if n % 16 == 0 { 130_000 } else { 2_000 + next(40_000) };
+            let mut due: Vec<u32> = (0..k).map(|_| next(1_000_000) as u32).collect();
+            due.sort_unstable();
+            due.dedup();
+            let tabled = |s: u32| s % 3 != 0;
+            let t = std::time::Instant::now();
+            let a = cut(&mut p, due.clone(), tabled);
+            new_most = new_most.max(t.elapsed().as_micros());
+            let t = std::time::Instant::now();
+            let b = cut_sorted(&mut carry, &mut passes, due, tabled);
+            old_most = old_most.max(t.elapsed().as_micros());
+            assert_eq!(a, b);
+        }
+        eprintln!("slowest cut: ordered {new_most} us, sorted {old_most} us, carry {}", p.carry.len());
+        TEST_CAP.set(None);
+        TEST_INDEX.set(None);
+        TEST_ORDERED.set(None);
+    }
+
+    #[test]
+    fn the_ordered_switch_is_live_and_off_by_default() {
+        victory_core::settings::check_live("VICTORY_HEAP_CAP_ORDERED", "1", ordered, false, true);
+    }
+
+    /// `VICTORY_HEAP_CAP_ORDERED` flipped every few passes: the carry changes form and the
+    /// cut goes on taking and leaving what the sorted cut alone does.
+    #[test]
+    fn flipping_the_switch_keeps_the_cut_the_same() {
+        let mut seed = 0x7777_1234_u64;
+        let mut next = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        TEST_CAP.set(Some(50));
+        TEST_INDEX.set(Some(false));
+        let mut p: Picked<u32> = Picked::new(false);
+        let (mut carry, mut passes) = (Vec::new(), 0u64);
+        for n in 0..300u64 {
+            TEST_ORDERED.set(Some((n / 7) % 2 == 1));
+            let mut due: Vec<u32> = (0..next(120)).map(|_| next(2000) as u32).collect();
+            due.sort_unstable();
+            due.dedup();
+            let flip = next(1000);
+            let tabled = move |s: u32| (u64::from(s) * 7 + flip) % 5 < 3;
+            let want = cut_sorted(&mut carry, &mut passes, due.clone(), tabled);
+            assert_eq!(cut(&mut p, due, tabled), want, "pass {n}");
+            let mut sorted = carry.clone();
+            sorted.sort_unstable();
+            assert_eq!(p.carry.by_slot(), sorted, "pass {n}");
+        }
+        TEST_CAP.set(None);
+        TEST_INDEX.set(None);
+        TEST_ORDERED.set(None);
     }
 }

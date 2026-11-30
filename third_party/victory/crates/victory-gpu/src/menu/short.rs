@@ -201,6 +201,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_HDR_SCRUB_GLASS", "HDR scrub also counts the glass chain and names the first NaN writer."),
     ("VICTORY_HEAP_BUFFER_ADDRESS", "Heap-picked buffers and table constants are read by title address."),
     ("VICTORY_HEAP_CAP", "Title views past the card's 1M heap: null (1-2), packed (3-5)."),
+    ("VICTORY_HEAP_CAP_ORDERED", "Heap pass cap keeps its carry in order instead of sorting it."),
     ("VICTORY_HEAP_KEEP_BATCH", "Heap pass applies its slot keeps after the view makes, maps kept warm."),
     ("VICTORY_HEAP_MADE_STRIPES", "Host heap slot records in N stripes, each with its own lock."),
     ("VICTORY_HEAP_MIRROR", "Title tables read in place past the host heap (2: shaders too)."),

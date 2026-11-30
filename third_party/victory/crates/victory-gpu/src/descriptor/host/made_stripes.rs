@@ -11,7 +11,8 @@
 //! stripes but [`Made::lock`], which takes them all in order, for the passes over many slots.
 //! With N = 1 the one stripe is the old lock, and everything is done as before.
 
-use std::sync::{LockResult, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{LockResult, Mutex, MutexGuard, TryLockError};
 
 /// The most stripes.
 const MOST: u32 = 64;
@@ -54,8 +55,55 @@ pub(crate) struct MadeLock<'a> {
     deferred: Vec<u32>,
 }
 
+/// Since the last line: stripe locks taken; of them waited for; ns waited. (The made-lock
+/// wait watchcut's `mirror_wait` timed on the one lock, for every lock of `made`.)
+static WAITS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// A stripe, locked: tried first, and only a lock that is held elsewhere waited for, timed.
 fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
+    WAITS[0].fetch_add(1, Relaxed);
+    match m.try_lock() {
+        Ok(g) => g,
+        Err(TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(TryLockError::WouldBlock) => {
+            let began = std::time::Instant::now();
+            let g = m.lock().unwrap_or_else(|e| e.into_inner());
+            WAITS[1].fetch_add(1, Relaxed);
+            WAITS[2].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+            g
+        }
+    }
+}
+
+/// (taken, waited, ns waited) since the last call, for a line.
+pub(crate) fn take_waits() -> [u64; 3] {
+    WAITS.each_ref().map(|c| c.swap(0, Relaxed))
+}
+
+/// Every 10 s from the heap-sync scan: the made-lock waits per frame, over `frames` frames.
+pub(crate) fn line() {
+    static LAST: Mutex<Option<(std::time::Instant, u64)>> = Mutex::new(None);
+    let frame = crate::frame::current();
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    let Some((at, from)) = *last else {
+        *last = Some((now, frame));
+        return;
+    };
+    if now.duration_since(at) < std::time::Duration::from_secs(10) {
+        return;
+    }
+    *last = Some((now, frame));
+    drop(last);
+    let frames = frame.saturating_sub(from).max(1) as f64;
+    let [taken, waited, ns] = take_waits();
+    tracing::info!(
+        "heap made lock per frame (VICTORY_HEAP_MADE_STRIPES={}): {:.0} taken, {:.1} waited {:.3} ms",
+        stripes(),
+        taken as f64 / frames,
+        waited as f64 / frames,
+        ns as f64 / frames / 1e6,
+    );
 }
 
 impl Made {
@@ -316,5 +364,22 @@ mod tests {
         }
         let all = made.lock().unwrap();
         assert!(all.get(count as usize - 1).is_some());
+    }
+
+    /// A stripe another thread holds is waited for, and the wait counted; one free is not.
+    #[test]
+    fn a_held_stripe_is_waited_for_and_counted() {
+        let made = std::sync::Arc::new(Made::with_stripes(64, 4));
+        let held = made.lock_of(1).unwrap();
+        let other = made.clone();
+        let waiter = std::thread::spawn(move || {
+            let before = WAITS[1].load(Relaxed);
+            drop(other.lock_of(5).unwrap());
+            WAITS[1].load(Relaxed) > before
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        drop(held);
+        assert!(waiter.join().unwrap(), "the wait on stripe 1 is counted");
+        assert!(WAITS[0].load(Relaxed) > 0);
     }
 }
