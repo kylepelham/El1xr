@@ -361,6 +361,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_TRAINER_PED", "Lets Find ped try unconfirmed natives; may hang the game."),
     ("VICTORY_TRAINER_PINS", "The trainer uses natives confirmed for this game build at start."),
     ("VICTORY_TRAINER_RAW", "Lets the trainer script call natives as written (testing)."),
+    ("VICTORY_TRAINER_TELEPORT", "F8 teleports: map marker, places, saved spots, last vehicle."),
     ("VICTORY_TREE_CULL_WIDE", "Runs the four tree instance-culling compute shaders wave-wide."),
     ("VICTORY_TRIM_IDLE_RINGS", "Trims idle upload, staging, scratch, and spare rings every 5 seconds."),
     ("VICTORY_TYPELESS_VIEW_DESC", "Fixes typeless RTV/DSV dimensions and Format=0 views on typeless copies."),
