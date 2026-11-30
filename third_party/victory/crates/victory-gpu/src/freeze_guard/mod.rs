@@ -74,6 +74,11 @@ pub fn start() {
     STARTED.call_once(|| {
         if resume_on() {
             resume::load(&dir);
+            if !crate::modmenu::enabled() || !crate::modmenu::jump::on() {
+                tracing::warn!(
+                    "freeze guard: back where you were needs VICTORY_MOD_MENU=1 and VICTORY_TRAINER_TELEPORT=1"
+                );
+            }
         }
         let shown = dir.display().to_string();
         let spawned = std::thread::Builder::new()
