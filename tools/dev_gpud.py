@@ -627,6 +627,7 @@ def run_daemon(dev, args) -> int:
         with dev.acquire_gpu_lock("gpud", timeout_s=args.lock_wait_s):
             dev.GPU_LOCK_HELD = True
             try:
+                _drain_card_tests(dev, root, base_facts, launches, out)
                 launches, rc, reason, bin_dir, yield_tests = _serve(dev, args, root, d, train, out, cli, bins, snap_dir,
                                                                     launches, base_facts, stopped, ledger)
             finally:
@@ -647,6 +648,8 @@ TESTS_MAX_S = 1800.0
 # Card tests get the card at most once in this many seconds while requests are queued (each hand-over ends a launch
 # and costs a boot): the gates that wait meanwhile run together at the next hand-over. With nothing queued, at once.
 YIELD_GAP_S = 600.0
+# Test runs that ask for the card this soon after a hand-over starts join it (`_let_tests_run`).
+YIELD_JOIN_S = 20.0
 _last_yield: list[float | None] = [None]
 
 
@@ -659,18 +662,35 @@ def tests_waiting(dev) -> list[int]:
     return waiting
 
 
-def _let_tests_run(dev, root: Path, base_facts: dict, launches: int, out) -> None:
-    """With the game ended and the gpu lock let go: wait until no test run waits for the card or uses it
-    (TESTS_QUIET_S in a row, at most TESTS_MAX_S), keeping status.json fresh so asks do not give up."""
+def _card_pids(dev) -> tuple[list[int], list[int]]:
+    """(waiting for the card, running on it): test runs' live markers."""
     import dev_throttle
+    return (dev_throttle.card_waiting(dev.LOCKS_DIR),
+            dev_throttle.card_waiting(dev.LOCKS_DIR, sub=dev_throttle.CARD_TESTS_DIR))
+
+
+def _let_tests_run(dev, root: Path, base_facts: dict, launches: int, out) -> None:
+    """With the game ended and the gpu lock let go: let the test runs waiting for the card start, keeping
+    status.json fresh so asks do not give up. While requests are queued the hand-over is for a cohort: the runs
+    waiting at its start and those that ask within YIELD_JOIN_S; once all of them have started, gpud takes the lock
+    back (later runs wait for the next hand-over, YIELD_GAP_S on) and `_drain_card_tests` lets the started ones
+    finish. With nothing queued, or no cohort, as before: until no run waits or runs for TESTS_QUIET_S in a row. At
+    most TESTS_MAX_S either way."""
     sleep, clock = time.sleep, time.monotonic
     began = clock()
     quiet_since = None
+    cohort: set[int] = set()
     while clock() - began < TESTS_MAX_S:
-        busy = dev_throttle.card_waiting(dev.LOCKS_DIR) + dev_throttle.card_waiting(
-            dev.LOCKS_DIR, sub=dev_throttle.CARD_TESTS_DIR)
-        write_status(root, "yielding to card tests", {**base_facts, "launch": launches, "tests": busy})
-        if busy:
+        waiting, running = _card_pids(dev)
+        write_status(root, "yielding to card tests", {**base_facts, "launch": launches, "tests": waiting + running})
+        if clock() - began <= YIELD_JOIN_S:
+            cohort |= set(waiting)
+        if cohort and not cohort & set(waiting) and dev_serve.queued(root):
+            out(f"DEV gpud: card tests {sorted(cohort)} started after {clock() - began:.0f} s; taking the card back "
+                "(later ones wait for the next hand-over)")
+            _last_yield[0] = clock()
+            return
+        if waiting or running:
             quiet_since = None
         elif quiet_since is None:
             quiet_since = clock()
@@ -681,6 +701,23 @@ def _let_tests_run(dev, root: Path, base_facts: dict, launches: int, out) -> Non
         sleep(2.0)
     out(f"DEV gpud: card tests still running after {TESTS_MAX_S:.0f} s; taking the card back")
     _last_yield[0] = clock()
+
+
+def _drain_card_tests(dev, root: Path, base_facts: dict, launches: int, out) -> None:
+    """With the gpu lock held (new test runs now wait), before a launch: wait for the test runs already on the card
+    to end, so no test device meets the game; at most TESTS_MAX_S."""
+    sleep, clock = time.sleep, time.monotonic
+    began = clock()
+    running = _card_pids(dev)[1]
+    if not running:
+        return
+    out(f"DEV gpud: waiting for the card tests of pids {running} to end before the next launch")
+    while running and clock() - began < TESTS_MAX_S:
+        write_status(root, "waiting for card tests to end", {**base_facts, "launch": launches, "tests": running})
+        sleep(2.0)
+        running = _card_pids(dev)[1]
+    out(f"DEV gpud: card tests {'ended' if not running else 'still running'} after {clock() - began:.0f} s; "
+        "launching")
 
 
 def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_facts, stopped, ledger=None):

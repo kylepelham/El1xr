@@ -5,6 +5,7 @@ import json
 import os
 import sys
 import time
+import types
 from pathlib import Path
 
 import pytest
@@ -468,6 +469,55 @@ def test_card_tests_get_the_card_at_most_once_a_gap_while_requests_wait(monkeypa
     (queue / "20261130T000000000-x.json").unlink()
     assert dev_gpud.tests_waiting(dev) == [4242], "nothing queued: at once"
 
+
+
+def card_clock(monkeypatch, timeline):
+    """time for _let_tests_run/_drain_card_tests: each sleep is 2 s; `timeline(t) -> (waiting, running)`."""
+    tick = [0.0]
+    monkeypatch.setattr(dev_gpud.time, "monotonic", lambda: tick[0])
+    monkeypatch.setattr(dev_gpud.time, "sleep", lambda s: tick.__setitem__(0, tick[0] + s))
+    monkeypatch.setattr(dev_gpud, "_card_pids", lambda dev: timeline(tick[0]))
+    monkeypatch.setattr(dev_gpud, "_last_yield", [None])
+    return tick
+
+
+def test_a_hand_over_ends_once_its_cohort_has_started_while_requests_wait(monkeypatch, tmp_path):
+    root = tmp_path / "serve"
+    submit_at(root, 1.0, script="teleport=1,2,3")
+    # 1 and 2 wait at the hand-over, 3 joins at 10 s; 1 starts at 4 s, 2 and 3 at 30 s; 4 asks at 25 s and
+    # keeps asking (a stream of gates), 1-3 run until 200 s.
+
+    def timeline(t):
+        waiting = [p for p, start in ((1, 4), (2, 30), (3, 30)) if t < start and (p != 3 or t >= 10)]
+        waiting += [4] if t >= 25 else []
+        running = [p for p, start in ((1, 4), (2, 30), (3, 30)) if start <= t < 200]
+        return waiting, running
+
+    tick = card_clock(monkeypatch, timeline)
+    lines = []
+    dev = types.SimpleNamespace()
+    dev_gpud._let_tests_run(dev, root, {}, 1, lines.append)
+    assert tick[0] == 30.0, "back as soon as 1-3 have started, not when 4 stops asking"
+    assert "card tests [1, 2, 3] started" in lines[-1]
+    assert dev_gpud._last_yield[0] == 30.0
+    dev_gpud._drain_card_tests(dev, root, {}, 1, lines.append)
+    assert tick[0] == 200.0, "the started ones finish before the next launch"
+    assert "ended after 170 s" in lines[-1]
+
+
+def test_with_nothing_queued_a_hand_over_lasts_until_the_card_is_quiet(monkeypatch, tmp_path):
+    root = tmp_path / "serve"
+    (root / "queue").mkdir(parents=True)
+
+    def timeline(t):
+        return ([1] if t < 4 else []) + ([4] if 25 <= t < 40 else []), ([1] if 4 <= t < 60 else [])
+
+    tick = card_clock(monkeypatch, timeline)
+    lines = []
+    dev_gpud._let_tests_run(types.SimpleNamespace(), root, {}, 1, lines.append)
+    assert tick[0] == 66.0 and "card tests done" in lines[-1]
+    dev_gpud._drain_card_tests(types.SimpleNamespace(), root, {}, 1, lines.append)
+    assert tick[0] == 66.0, "nothing running: no wait"
 
 def test_direct_game_runs_are_refused_while_gpud_owns_the_card(monkeypatch, capsys):
     dev = load_dev()
