@@ -1201,7 +1201,12 @@ def _ask_session(args: argparse.Namespace) -> dict | None:
     if not (args.build or args.save or args.restart or args.until or args.seconds):
         return None
     if args.build and args.build != "train":
-        dev_gpud.build_dir(args.build)
+        build = dev_gpud.build_dir(args.build)
+        head = subprocess.run(["git", "-C", str(build), "log", "-1", "--format=%ct"], capture_output=True,
+                              text=True).stdout.strip()
+        why = dev_gpud.stale_build(build, float(head) if head.isdigit() else 0.0)
+        if why:
+            raise dev_gpud.GpudError(f"--build {args.build}: {why}")
     return {"build": args.build or "train", "save": args.save or dev_serve.SERVE_SAVE,
             "restart": parse_overrides(args.restart), "until": args.until or "", "seconds": float(args.seconds or 0)}
 

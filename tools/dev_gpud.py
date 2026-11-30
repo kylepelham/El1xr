@@ -111,6 +111,20 @@ def build_dir(build: str | None, train: Path = DEFAULT_TRAIN) -> Path:
     return p.resolve()
 
 
+def stale_build(build: Path, head_time: float, profile: str = "release") -> str | None:
+    """Why a worktree's victory.exe cannot stand for its branch (gpud snapshots the exe as it is and builds
+    nothing): missing, or older than the branch's last commit (`head_time`, seconds). None when it can.
+    rtport, 2026-11-30: a worktree's exe seeded from main on Nov 26 was launched 8 times for native-RT
+    requests; it logged no `frame pacing:` line, so gpud never saw the world and served nothing."""
+    exe = exe_of(build, profile)
+    if not exe.is_file():
+        return f"{exe} does not exist: run `python tools/dev.py build` in {build} first"
+    if exe.stat().st_mtime < head_time:
+        return (f"{exe} is older than {build}'s last commit: run `python tools/dev.py build` there first "
+                "(gpud launches the exe as it is)")
+    return None
+
+
 def is_session(req: dict) -> bool:
     return bool(req.get("session"))
 
