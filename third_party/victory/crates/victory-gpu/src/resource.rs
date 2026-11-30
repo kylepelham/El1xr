@@ -1947,6 +1947,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             MADE_AFTER_NO_ROOM.fetch_add(1, Relaxed);
         }
         let twin = twin_texture(&r.desc, &texture);
+        crate::residency_priority::made(&texture);
         // One line per depth texture with unordered access: its address is
         // the one target dumps and the captured frame's list of commands
         // name.
@@ -2236,6 +2237,18 @@ pub(crate) fn room() -> bool {
         }
         None => filled < WITHOUT_BUDGET,
     }
+}
+
+/// (lowmem #463) The percent of the card's budget in use as [`room`] counts it, and the line
+/// it refuses textures at (`crate::tiles::shrink`).
+#[cfg(windows)]
+pub(crate) fn room_percent_now() -> Option<(u64, u64)> {
+    let [budget, used, ..] = crate::host::host()?.video_memory()?;
+    if budget == 0 {
+        return None;
+    }
+    let counted = used + crate::shadow::card_room_kept() + targets_room_kept();
+    Some((counted.saturating_mul(100) / budget, room_percent()))
 }
 
 /// (Neptune) For the frame line's neighbours: while the texture queue is refused for want
@@ -3572,9 +3585,15 @@ fn host_texture_as(
         }
         value
     });
+    // (`VICTORY_FILL_FREE_PIECES`) Free pieces of the texture blocks only: nothing of its own.
+    let only_free = crate::texpool::fill_free_only();
+    if only_free && (reserved || !blockable || clear_value.is_some() || d.sample_count > 1) {
+        return Err(NoTexture::ForNow);
+    }
     // (`VICTORY_ALIAS_CAST=1`) A target placed views read in another format:
     // castable to it.
     if !reserved
+        && !only_free
         // SAFETY: the description has the host layout (as below).
         && let Some(t) = crate::texture::alias_cast::create(
             &host.device,
@@ -3605,6 +3624,9 @@ fn host_texture_as(
             format!("texture {}x{} f{} flags {:#x} in a block", d.width, d.height, d.format, d.flags)
         });
         return Ok(t);
+    }
+    if only_free {
+        return Err(NoTexture::ForNow);
     }
     let heap = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_DEFAULT,

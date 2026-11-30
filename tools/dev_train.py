@@ -64,8 +64,10 @@ next to the snap of run B (right) nearest in time.
 from __future__ import annotations
 
 import json
+import os
 import re
 import statistics
+import sys
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -398,15 +400,41 @@ def load_results(train_dir: Path) -> dict[int, dict[str, object]]:
     for path in train_dir.glob("*.json"):
         m = RESULT_RE.match(path.name)
         if m:
-            results[int(m.group(1))] = json.loads(path.read_text(encoding="utf-8"))
+            record = read_json_or_none(path)
+            if record is None:
+                print(f"DEV train: {path} does not parse (a save cut short): step {m.group(1)} counts as not run",
+                      file=sys.stderr)
+                continue
+            results[int(m.group(1))] = record
     return results
+
+
+def read_json_or_none(path: Path) -> dict | None:
+    """A JSON object file, or None when it is missing, truncated or not an object."""
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def write_atomic(path: Path, text: str) -> None:
+    """`text` into `path` through a temporary file and a rename: a Ctrl+C or a full disk leaves the old file or the
+    new one, never half of one."""
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def save_result(train_dir: Path, step: int, record: dict[str, object]) -> Path:
     path = train_dir / f"{run_id(step, str(record['set']))}.json"
+    write_atomic(path, json.dumps(record, indent=2, sort_keys=True))
     for old in train_dir.glob(f"{step:02d}_*.json"):
-        old.unlink()
-    path.write_text(json.dumps(record, indent=2, sort_keys=True), encoding="utf-8")
+        if old != path:
+            old.unlink()
     return path
 
 
