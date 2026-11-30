@@ -92,6 +92,47 @@ pub(super) fn reserved(at: usize, size: usize) {
     );
 }
 
+/// Says the first title calls on a private reservation (what the title does with it).
+pub(super) fn said(call: &str, at: usize, len: usize, kind: u32, result: usize) {
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if SAID.fetch_add(1, Relaxed) < 24 {
+        tracing::info!(
+            call,
+            at = format_args!("{at:#x}"),
+            len,
+            kind = format_args!("{kind:#x}"),
+            result = format_args!("{result:#x}"),
+            "VICTORY_LOW_PRIVATE_WATCH: a title call on the private 32-bit reservation"
+        );
+    }
+}
+
+/// The title's `VirtualFree` of `[at, at + len)` with `kind`: `Some` when it splits or joins
+/// placeholders in a private reservation (no placeholders there: nothing to do, success), or
+/// releases one (forgotten, then freed by the caller: `None`).
+pub fn virtual_free(at: usize, len: usize, kind: u32) -> Option<i32> {
+    use windows_sys::Win32::System::Memory::{MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE};
+    if !ANY.load(Relaxed) {
+        return None;
+    }
+    let mut reserved = RESERVED.lock().unwrap_or_else(|e| e.into_inner());
+    let inside = reserved.iter().any(|&(base, size)| at >= base && at.saturating_add(len) <= base + size);
+    if !inside {
+        return None;
+    }
+    if kind & (MEM_PRESERVE_PLACEHOLDER | 1 /* MEM_COALESCE_PLACEHOLDERS */) != 0 {
+        drop(reserved);
+        said("VirtualFree (placeholder split or join: nothing to do)", at, len, kind, 1);
+        return Some(1);
+    }
+    if kind & MEM_RELEASE != 0 {
+        reserved.retain(|&(base, _)| base != at);
+    }
+    drop(reserved);
+    said("VirtualFree", at, len, kind, 0);
+    None
+}
+
 /// Whether `[at, at + len)` lies in a private reservation.
 pub(super) fn holds(at: usize, len: usize) -> bool {
     if !ANY.load(Relaxed) {
@@ -399,6 +440,34 @@ mod tests {
             VirtualAlloc(again as *const c_void, 4 * PAGE, MEM_COMMIT, PAGE_READWRITE);
         }
         assert_ne!(read(again + 16, 6), b"before", "broken on purpose and the bytes are still there");
+    }
+
+    /// The title splits its placeholder before it maps (batch: the switch crashed at boot, a
+    /// breakpoint in the title right after the reservation): a split or a join is a success
+    /// that changes nothing, a sub-reservation or commit inside is answered, and the
+    /// pages still map. Broken on purpose: the host refuses the split on private memory.
+    #[test]
+    fn placeholder_splits_and_sub_allocations_inside_succeed() {
+        use windows_sys::Win32::System::Memory::{MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER};
+        let base = reserve(true);
+        let split = MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER;
+        // SAFETY: broken on purpose: the host's own VirtualFree on our private reservation.
+        assert_eq!(unsafe { VirtualFree(base as *mut c_void, 2 * MIB, split) }, 0, "broken on purpose and the host split it");
+        assert_eq!(virtual_free(base, 2 * MIB, split), Some(1));
+        assert_eq!(virtual_free(base + 2 * MIB, 2 * MIB, MEM_RELEASE | 1), Some(1));
+        assert_eq!(virtual_free(0x7000_0000_0000, PAGE, split), None, "outside: the host's");
+        let inner = base + 4 * MIB;
+        let replace = MEM_RESERVE | MEM_REPLACE_PLACEHOLDER;
+        assert_eq!(
+            XMemVirtualAlloc(inner as *mut c_void, 2 * MIB, replace, GRAPHICS | ADDRESS_32BIT, PAGE_READWRITE) as usize,
+            inner
+        );
+        let committed = XMemVirtualAlloc(inner as *mut c_void, PAGE, MEM_COMMIT, GRAPHICS | ADDRESS_32BIT, PAGE_READWRITE);
+        assert_eq!(committed as usize, inner);
+        // SAFETY: committed above.
+        unsafe { (inner as *mut u8).write_volatile(7) };
+        let pages = allocate_whole(2);
+        assert_eq!(XMemMapPhysicalPages(base as *mut c_void, 2, pages.as_ptr()), base as *mut c_void);
     }
 
     #[test]

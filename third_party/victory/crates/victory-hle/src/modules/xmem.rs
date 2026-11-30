@@ -37,6 +37,10 @@ mod alias_later;
 mod lock_runs;
 /// (watchcut, #448; POMXARK 4e591ded) `VICTORY_LOW_PRIVATE_WATCH=1`: the 32-bit graphics reservation under write watch.
 mod low_private;
+/// The title's `VirtualFree` on the private 32-bit reservation (`VICTORY_LOW_PRIVATE_WATCH`).
+pub(crate) fn low_private_free(at: usize, len: usize, kind: u32) -> Option<i32> {
+    low_private::virtual_free(at, len, kind)
+}
 pub use alias_later::map_aliases_later;
 mod probe;
 mod refused;
@@ -125,6 +129,17 @@ pub extern "system" fn XMemVirtualAlloc(
     // shortcut: committing part of such a reservation later would fail
     // (the title's 23 calls never do); replace that part of the
     // placeholder then.
+    if !base.is_null() && low_private::holds(base as usize, size) {
+        // Inside the private reservation: no placeholder to replace; committed if asked.
+        let done = if kind & MEM_COMMIT != 0 {
+            // SAFETY: pages of our own private reservation.
+            unsafe { VirtualAlloc(base, size, MEM_COMMIT, PAGE_READWRITE) }
+        } else {
+            base
+        };
+        low_private::said("XMemVirtualAlloc", base as usize, size, kind, done as usize);
+        return done;
+    }
     let placeholder = kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0;
     if placeholder {
         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
@@ -243,6 +258,9 @@ pub extern "system" fn XMemVirtualQuery(
             return 0;
         }
         let info = &mut *out;
+        if low_private::holds(address as usize, 1) {
+            low_private::said("XMemVirtualQuery", address as usize, info.host.RegionSize, info.host.State, info.host.Type as usize);
+        }
         info.flags = if info.host.State == MEM_COMMIT {
             GRAPHICS
         } else {
@@ -1171,7 +1189,11 @@ pub extern "system" fn XMemMapPhysicalPages(
             arrange(&mut physical, address as usize, pages);
         }
     }
-    if map_pages(&mut physical, address as usize, n, pages) {
+    let done = map_pages(&mut physical, address as usize, n, pages);
+    if low_private::holds(address as usize, n * PAGE) {
+        low_private::said("XMemMapPhysicalPages", address as usize, n * PAGE, u32::from(pages.is_some()), usize::from(done));
+    }
+    if done {
         address
     } else {
         std::ptr::null_mut()
