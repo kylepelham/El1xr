@@ -358,24 +358,59 @@ def summary(b: Build, steps: list[Step], wall: float) -> dict[str, str]:
     return fields
 
 
+# A gate over this long gets a WARN line naming where its time went (Kyle, 2026-11-30: "65 MINUTES?! FOR A GATE?").
+SLOW_GATE_S = 600.0
+TIMING_PARTS = (
+    ("slot_wait_s", "waiting for a build slot (other jobs' builds)"),
+    ("build_s", "the build (a cold or stale target, or a loaded machine)"),
+    ("room_wait_s", "waiting for commit room beside a game run"),
+    ("card_wait_s", "waiting for the gpu lock (a game run holds the card)"),
+    ("tests_s", "the tests (see slowest= on the DEV gate line)"),
+)
+
+
+def timing_lines(times: dict[str, float], card: str) -> list[str]:
+    """The gate's timing line, and a WARN line naming the biggest part when it took over SLOW_GATE_S."""
+    total = times.get("total_s", 0.0)
+    parts = " ".join(f"{k}={times.get(k, 0.0):.0f}" for k, _ in TIMING_PARTS)
+    lines = [f"DEV gate timing: {parts} total_s={total:.0f} card={card}"]
+    if total > SLOW_GATE_S:
+        key, why = max(TIMING_PARTS, key=lambda kw: times.get(kw[0], 0.0))
+        lines.append(f"DEV gate WARN: {total / 60:.0f} min, over {SLOW_GATE_S / 60:.0f}; most of it ({times[key] / 60:.0f} "
+                     f"min) {why}")
+    return lines
+
+
 def gate(
     victory_dir: Path, repo_root: Path, coord_dir: Path, log_path: Path, crate: str | None,
     build_slot: Callable[[], ContextManager[object]] = contextlib.nullcontext,
     wait_room: Callable[[], object] = lambda: None,
     card_guard: Callable[[], ContextManager[object]] = contextlib.nullcontext,
+    times: dict[str, float] | None = None,
 ) -> tuple[bool, Build, dict[str, str]]:
     """Builds inside `build_slot()`, then outside it runs every check at once and logs them;
     whether all passed, the build, and the DEV line's fields. `wait_room()` runs before the checks
     (they hold tens of GB of commit: `dev.py` waits there while a game run is short of it); the
-    checks run inside `card_guard()` (they make devices on the card: `dev_throttle.card_tests`)."""
+    checks run inside `card_guard()` (they make devices on the card: `dev_throttle.card_tests`; it
+    yields the seconds it waited). `times` gets each part's seconds (`TIMING_PARTS`, `total_s`)."""
+    times = {} if times is None else times
     t0 = time.monotonic()
     with build_slot():
+        times["slot_wait_s"] = time.monotonic() - t0
         b = build(victory_dir / "Cargo.toml", crate)
+    times["build_s"] = b.secs
     steps: list[Step] = []
     if b.ok:
+        t = time.monotonic()
         wait_room()
-        with card_guard():
+        times["room_wait_s"] = time.monotonic() - t
+        t = time.monotonic()
+        with card_guard() as waited:
+            times["card_wait_s"] = waited if isinstance(waited, (int, float)) else time.monotonic() - t
+            t = time.monotonic()
             steps = run_all(plan(b, victory_dir, repo_root, python_for_tests(repo_root, coord_dir)))
+            times["tests_s"] = time.monotonic() - t
     write_log(log_path, b, steps)
     ok = b.ok and all(s.ok for s in steps)
-    return ok, b, summary(b, steps, time.monotonic() - t0)
+    times["total_s"] = time.monotonic() - t0
+    return ok, b, summary(b, steps, times["total_s"])
