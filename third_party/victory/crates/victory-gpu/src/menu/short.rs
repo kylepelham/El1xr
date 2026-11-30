@@ -248,6 +248,8 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_HOST_READ_COUNT", "Logs how much heap-picked shader data sits in PC memory, not on the card."),
     ("VICTORY_HOST_SIDE_FAST", "Texture reads come from a per-thread cache, not the texture's lock."),
     ("VICTORY_HOST_WRITTEN_SHARED", "Texture lookups of host-written textures share a reader lock."),
+    ("VICTORY_HOT_CODE", "The shader translator loads anew from a rebuilt DLL while the game runs."),
+    ("VICTORY_HOT_CODE_DLL", "The translator DLL in use (empty: the built-in one); rebuilds load at once."),
     ("VICTORY_HOT_SHADERS", "Five translator switches change while the game runs; pipelines swap when ready."),
     ("VICTORY_HOT_SWITCHES", "Thirty restart-only switches change while the game runs, as Live ones."),
     ("VICTORY_HUD_LAYOUT_4K", "Below 4K output, the HUD, menus and maps are scaled down to fit, as at 4K."),

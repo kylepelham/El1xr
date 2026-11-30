@@ -72,6 +72,14 @@ pub fn var(name: &str) -> Option<Option<String>> {
     })
 }
 
+/// This thread's overlay (`None`: the launch values).
+pub fn current() -> Option<Arc<Overlay>> {
+    if !USED.load(Relaxed) {
+        return None;
+    }
+    CURRENT.with(|c| c.borrow().clone())
+}
+
 /// A switch made hot: the overlay's value of `name` when it names it, else the value read at
 /// start (kept in `launch`), both read by `parse`.
 pub fn flag(name: &str, launch: &OnceLock<bool>, parse: fn(Option<&str>) -> bool) -> bool {
