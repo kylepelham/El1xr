@@ -222,6 +222,9 @@ pub fn upscale(this: *const std::ffi::c_void, up: &Upscale) -> bool {
                 frame_ms: up.frame_ms,
             };
             done = crate::dlss::record(&host.device, &list.list, &inputs);
+            if done {
+                crate::sharpen::after_dlss(&host.device, list, to);
+            }
         }
 
         if !done {

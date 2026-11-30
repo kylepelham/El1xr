@@ -665,6 +665,29 @@ def test_mute_switch_sets_victory_mute_and_allows_override(tmp_path, faux_outil)
     assert _valeurs(fini.stdout)["VICTORY_MUTE"] == "0"
 
 
+def test_fps60_preset_lowers_the_render_scale_under_dlss_and_allows_override(tmp_path, faux_outil):
+    texte = _lanceur()
+    assert "[switch]$Fps60" in texte
+    noms = ("VICTORY_UPSCALE", "VICTORY_UPSCALE_QUALITY", "VICTORY_DLSS_PRESET", "VICTORY_SHARPEN")
+    assert all(n not in _table(texte) for n in noms)
+
+    fini, _, _, _ = _lancer(tmp_path / "default", faux_outil, echo=noms)
+    assert fini.returncode == CODE_SORTIE_VICTORY, fini.stderr
+    assert all(_valeurs(fini.stdout)[n] == "unset" for n in noms)
+
+    fini, _, _, _ = _lancer(tmp_path / "fps60", faux_outil, options=("-Fps60",), echo=noms)
+    assert fini.returncode == CODE_SORTIE_VICTORY, fini.stderr
+    valeurs = _valeurs(fini.stdout)
+    assert [valeurs[n] for n in noms] == ["dlss", "performance", "k", "0.3"]
+
+    fini, _, _, _ = _lancer(
+        tmp_path / "override", faux_outil, echo=noms,
+        commande="-Fps60 -Override @{ VICTORY_UPSCALE_QUALITY = 'ultra_performance' }",
+    )
+    assert fini.returncode == CODE_SORTIE_VICTORY, fini.stderr
+    assert _valeurs(fini.stdout)["VICTORY_UPSCALE_QUALITY"] == "ultra_performance"
+
+
 def test_window_mode_sets_victory_window_mode_and_allows_override(tmp_path, faux_outil):
     texte = _lanceur()
     assert "[ValidateSet('windowed', 'borderless')][string]$WindowMode" in texte
