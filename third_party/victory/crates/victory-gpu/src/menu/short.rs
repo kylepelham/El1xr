@@ -100,6 +100,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_DEFAULT_NO_BACK", "Large shader writes to big card buffers are not copied back to memory."),
     ("VICTORY_DETILE_FIXED_RUNS", "Detiles texture rows as fixed 16 to 64-byte copies, 2-5x faster."),
     ("VICTORY_DETILE_RUN_CACHE", "Textures keep their detile copy runs per mip across slices and refreshes."),
+    ("VICTORY_DISPATCH_GUARD", "Leaves out dispatches too large for D3D12 instead of risking the device."),
     ("VICTORY_DIV_INF_ZERO", "Divisions by infinity give 0 with its sign, as on the console."),
     ("VICTORY_DOT2_ACC_NEG", "Fixes a dot product instruction negating its accumulator twice."),
     ("VICTORY_DROP_DXIL_AHEAD", "Drops translated-ahead shader DXIL from RAM; reloads from disk on miss."),
