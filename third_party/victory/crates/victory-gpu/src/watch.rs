@@ -94,6 +94,8 @@ pub(crate) mod subpages_skip;
 pub(crate) mod heap_4k;
 /// (watchcut, #448) Which way the last `writes` on this thread was answered.
 pub(crate) mod take_path;
+/// (watchcut, #448) `VICTORY_WATCH_PER_SUBMIT=1`: one write-watch asking record per submission.
+pub(crate) mod per_submit;
 
 struct Journal {
     /// Room for the kernel's answer.
@@ -995,10 +997,7 @@ fn nothing_new_after_nonzero(
 ) -> bool {
     let (fb, lb) = (start / BLOCK, end.div_ceil(BLOCK));
     if !published_all(fb, lb) {
-        let ahead = {
-            let j = JOURNAL.read().unwrap_or_else(|e| e.into_inner());
-            reservation::covered(&j, first, last)
-        };
+        let ahead = per_submit::standing(first, last).is_some();
         if !ahead {
             return false;
         }
@@ -1077,10 +1076,7 @@ pub(crate) fn nothing_new_atomic(
     }
     let (fb, lb) = (start / BLOCK, end.div_ceil(BLOCK));
     if !published_all(fb, lb) {
-        let ahead = {
-            let j = JOURNAL.read().unwrap_or_else(|e| e.into_inner());
-            reservation::covered(&j, first, last)
-        };
+        let ahead = per_submit::standing(first, last).is_some();
         if !ahead {
             return false;
         }
@@ -1127,10 +1123,7 @@ pub(crate) fn nothing_new_cold(
     };
     let (fb, lb) = (start / BLOCK, end.div_ceil(BLOCK));
     if !published_all(fb, lb) {
-        let ahead = {
-            let j = JOURNAL.read().unwrap_or_else(|e| e.into_inner());
-            reservation::covered(&j, first, last)
-        };
+        let ahead = per_submit::standing(first, last).is_some();
         if !ahead {
             return false;
         }
@@ -2943,10 +2936,7 @@ fn ask_kernel_found(j: &mut Journal, first: usize, last: usize) -> Option<usize>
 /// it). `None` if the kernel would have to be asked.
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    let standing = {
-        let j = JOURNAL.read().unwrap_or_else(|e| e.into_inner());
-        reservation::covered(&j, first, last).then_some(j.ahead_asked)
-    };
+    let standing = per_submit::standing(first, last);
     standing.map(|asked| (asked, written_in(first, last)))
 }
 
@@ -2990,10 +2980,7 @@ fn writes_with(
     // Asked ahead with the submission's other ranges: the journal has it. (Neptune) The lock
     // is held for the look alone, and the kernel is asked without it: the pages are
     // noted in a table of their own (`written_set`).
-    let standing = {
-        let j = JOURNAL.read().unwrap_or_else(|e| e.into_inner());
-        reservation::covered(&j, first, last).then_some(j.ahead_asked)
-    };
+    let standing = per_submit::standing(first, last);
     if let Some(asked) = standing {
         take_path::set(take_path::JOURNAL);
         return Some((asked, read_pages(marks.as_deref_mut())));
