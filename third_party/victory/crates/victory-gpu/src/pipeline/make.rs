@@ -35,6 +35,7 @@ use super::host::{GraphicsState, HostPipeline};
 
 mod compile_wait;
 mod compute_wait;
+mod wait_once;
 mod exposure_early;
 #[cfg(windows)]
 mod rescue;
@@ -88,6 +89,8 @@ pub(crate) struct Pending {
     /// (`crate::host::now_ms`) ([`compile_wait`]).
     compiling: AtomicBool,
     compile_at: AtomicU64,
+    /// A frame waited for it and it was not made by the wait's end ([`wait_once`]).
+    waited_out: AtomicBool,
 }
 
 /// Why a pipeline with these shaders is not made, if it is not.
@@ -327,6 +330,7 @@ impl Pending {
             rescued: AtomicBool::new(false),
             compiling: AtomicBool::new(false),
             compile_at: AtomicU64::new(0),
+            waited_out: AtomicBool::new(false),
         }
     }
 
@@ -586,6 +590,7 @@ pub(crate) fn note_dropped(p: &Pending) {
 pub(crate) fn presented(frame: u64) {
     screen_wait::presented(frame);
     compile_wait::presented(frame);
+    wait_once::presented(frame);
 }
 
 /// How `p` came to be queued, at its first draw or dispatch
@@ -866,7 +871,7 @@ fn wait(p: &Pending, frame: u64) {
     let compute = p.computes();
     let base = wait_budget(compute);
     let grace = compile_wait::grace_for(p);
-    if base.is_zero() || p.slow() || compile_wait::over(p, grace) {
+    if base.is_zero() || p.slow() || compile_wait::over(p, grace) || wait_once::skip(p) {
         return;
     }
     // What was waited past the base budget since the start, in
@@ -914,6 +919,7 @@ fn wait(p: &Pending, frame: u64) {
     }
     drop(held);
     compile_wait::after_wait(p, grace);
+    wait_once::after(p);
     let waited = started.elapsed().min(left);
     past.fetch_add(
         waited.saturating_sub(base).as_millis() as u64,
