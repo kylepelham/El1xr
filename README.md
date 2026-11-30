@@ -136,7 +136,7 @@ tools\lancer_victory.ps1 -GameDir <game folder> -Precompile -Warm   # first laun
 tools\lancer_victory.ps1 -GameDir <game folder>                     # after that
 ```
 
-The first launch builds El1xr and translates the game's shaders before the game starts. The [quick start](docs/running-gta6.md#quick-start-el1xr-november-2026) lists every step, the 64 GB page file included.
+The first launch builds El1xr and translates the game's shaders before the game starts. [Getting started](docs/running-gta6.md#getting-started) lists every step, the page file setting included.
 
 The full guide (install, settings, troubleshooting) is in [docs/running-gta6.md](docs/running-gta6.md).
 

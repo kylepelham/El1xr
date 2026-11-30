@@ -136,7 +136,7 @@ tools\lancer_victory.ps1 -GameDir <ゲームのフォルダー> -Precompile -War
 tools\lancer_victory.ps1 -GameDir <ゲームのフォルダー>                     # 2 回目以降
 ```
 
-初回起動では、ゲームの開始前に El1xr をビルドし、ゲームのシェーダーを変換します。64 GB のページファイルを含む全手順は[クイックスタート](../running-gta6.md#quick-start-el1xr-november-2026)（英語）にあります。
+初回起動では、ゲームの開始前に El1xr をビルドし、ゲームのシェーダーを変換します。ページファイルの設定を含む全手順は[はじめに](../running-gta6.md#getting-started)（英語）にあります。
 
 完全なガイド（インストール、設定、トラブルシューティング）は [docs/running-gta6.md](../running-gta6.md) にあります。
 

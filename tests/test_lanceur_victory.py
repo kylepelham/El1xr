@@ -170,6 +170,7 @@ REGLAGES = {
     "VICTORY_TRAINER_VMCALL": "1",
     "VICTORY_HELPERS_ANY_CORE": "1",
     "VICTORY_MEMO_TEXTURE_GEN": "1",
+    "VICTORY_PHOTO_SAVE": "1",
     "VICTORY_MEMO_WIDE": "1",
     "VICTORY_SIM_FREE_STEP": "1",
     "VICTORY_SHADER_KEY_NORMAL": "1",
@@ -188,7 +189,20 @@ REGLAGES = {
     "VICTORY_TRAINER_NEVER_FLAG": "1",
     "VICTORY_TRAINER_PLACE": "1",
     "VICTORY_MENU_V2": "1",
+    "VICTORY_RT_REFLECT_BOUND": "1",
+    "VICTORY_PRIORITY_LIVE": "1",
+    "VICTORY_SHADOW_FAST": "1",
+    "VICTORY_KEEP_PER_LIST": "1",
+    "VICTORY_HOT_SWITCHES": "1",
+    "VICTORY_HOT_SHADERS": "1",
+    "VICTORY_DROP_SPLIT": "1",
+    "VICTORY_CLOSE_DROP": "1",
+    "VICTORY_ASK_OUTSIDE": "1",
+    "VICTORY_HEAP_MADE_STRIPES": "64",
+    "VICTORY_HEAP_PASS_THREADS": "4",
+    "VICTORY_REAL_OCCLUSION_STRICT": "1",
     "VICTORY_REFUSAL_RELIEF": "1",
+    "VICTORY_UPLOAD_REFUSAL_SURVIVE": "1",
     "VICTORY_ASYNC_SUBMIT": "1",
 }
 # -Quality, par-dessus la table (lu dans le bloc `if ($Quality)` du lanceur).
@@ -957,3 +971,27 @@ def test_override_wins_over_the_low_memory_profile(tmp_path, faux_outil):
 def test_launcher_keeps_crlf_line_endings():
     octets = (RACINE / "tools" / "lancer_victory.ps1").read_bytes()
     assert octets.count(b"\n") == octets.count(b"\r\n")
+
+
+def test_victory_exe_runs_a_given_build_without_cargo_or_a_checkout(tmp_path, faux_outil):
+    # The El1xr launcher app passes a release package's victory.exe: no cargo, no third_party/victory needed.
+    fini, appels, manifeste, jeu = _lancer(tmp_path, faux_outil, code_cargo=CODE_ECHEC_CARGO,
+                                           options=("-VictoryExe", str(tmp_path / "cible" / "release" / "victory.exe")))
+    assert fini.returncode == CODE_SORTIE_VICTORY, fini.stderr
+    assert appels == [f"victory run {jeu / 'game_scarlett_master.exe'} --execute"]
+    manifeste.unlink()
+    fini, appels, _, _ = _lancer(tmp_path / "manquant", faux_outil, options=("-VictoryExe", str(tmp_path / "nope.exe")))
+    assert fini.returncode != 0 and "does not exist" in fini.stderr
+
+
+def test_print_env_lists_the_games_variables_and_runs_nothing(tmp_path, faux_outil):
+    fini, appels, _, _ = _lancer(tmp_path, faux_outil, code_cargo=CODE_ECHEC_CARGO,
+                                 commande="-PrintEnv -Quality -Override @{ VICTORY_RAY_TRACING = 'on' }")
+    assert fini.returncode == 0, fini.stderr
+    assert appels == []
+    lignes = [ligne for ligne in fini.stdout.splitlines() if ligne.startswith("VICTORY_")]
+    assert len(lignes) == len({ligne.split('=', 1)[0] for ligne in lignes}) > 100
+    valeurs = _valeurs(fini.stdout)
+    assert valeurs["VICTORY_CARD_WINDOWS_MB"] == "0"
+    assert valeurs["VICTORY_RAY_TRACING"] == "on"
+    assert valeurs["VICTORY_WAVE_PAIRS"] == "0" and valeurs["VICTORY_THREAD_TICKET"] == "0"

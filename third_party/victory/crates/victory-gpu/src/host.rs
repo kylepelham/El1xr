@@ -3657,7 +3657,7 @@ impl Host {
     /// A minimal WARP host device for unit tests that exercise D3D12 fences
     /// and queues directly without touching the global [`host`] singleton.
     #[cfg(test)]
-    fn new_warp() -> Option<Host> {
+    pub(crate) fn new_warp() -> Option<Host> {
         // SAFETY: plain WARP D3D12 object creation for unit tests.
         unsafe {
             crate::test_d3d12_debug::enable();
@@ -4823,7 +4823,9 @@ impl Host {
                     if let Some(prelude) = run_wait::prelude(|| list.prelude(&uploads)) {
                         lists.push(Some(prelude));
                     }
-                    lists.push(list.list.cast().ok());
+                    if !crate::close_drop::dead(list) {
+                        lists.push(list.list.cast().ok());
+                    }
                 }
             };
         // The gate's own time is on the line as ask_once and stale_flights, not run_other.
@@ -5397,6 +5399,9 @@ impl HostList {
         }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
+            if crate::close_drop::on() {
+                return crate::close_drop::refused(self, &e);
+            }
             fail(format_args!(
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
@@ -5460,7 +5465,8 @@ impl HostList {
             }
         }
         // Open and empty since it was made or last reset (`crate::fresh_open`).
-        if !crate::fresh_open::skip_reset(self) {
+        // (`VICTORY_CLOSE_DROP`) a list whose close failed can never be reset
+        if !crate::fresh_open::skip_reset(self) && !crate::close_drop::dead(self) {
             // SAFETY: the list is not executing.
             let reset = unsafe {
                 self.allocator
@@ -6721,8 +6727,8 @@ impl HostList {
 /// The write-watch journal and the guards are behind their own locks, as
 /// they are for the title's threads.
 fn wide_refresh() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_REFRESH").is_some_and(|v| v == "1"))
+    static ON: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_WIDE_REFRESH");
+    ON.get_bool()
 }
 
 /// Fast integer/pointer hasher for [`Batch`] maps keyed by `Arc::as_ptr` addresses.
@@ -8236,6 +8242,7 @@ impl Meter {
             [0, 1].map(|i| COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames);
         let dropped = crate::draw::take_dropped() as f64 / frames;
         let indirect = crate::list::take_indirect() as f64 / frames;
+        let (dropped, indirect, left_out) = crate::drop_split::split(dropped, indirect, frames);
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
         let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
         tracing::info!(
@@ -8672,7 +8679,7 @@ impl Meter {
                  {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \
                  GPU; {back_ms:.1} copying back {back_mb:.1} MB), {draws:.0} draws/frame, \
                  dropped {dropped:.0} without a host pipeline ({making} being made) and \
-                 {indirect:.0} indirect; heap buffers {picked:.1} passes {picked_ms:.1} ms;                  texture slots written so far: {placed} placed, {objects} of objects; \
+                 {indirect:.0} indirect{left_out}; heap buffers {picked:.1} passes {picked_ms:.1} ms;                  texture slots written so far: {placed} placed, {objects} of objects; \
                  textures picked by index: {picked_textures} uploaded so far ({picked_mb} MB), \
                  {picked_waiting} waiting, {picked_away} passed over unmapped; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}; \
                  cpu {cpu_pct:.1}% gpu {gpu_pct:.0}% busy ram {ram_mb:.0} MB",
