@@ -423,6 +423,8 @@ mod ws_trim;
 mod cache_files;
 #[cfg(windows)]
 mod driver_quiet;
+#[cfg(windows)]
+mod residency_priority;
 
 #[cfg(windows)]
 pub fn place_process() {
