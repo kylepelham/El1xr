@@ -187,6 +187,9 @@ pub fn run(
         // VICTORY_NO_WATCHDOG=1 (off without it): the title's 30 s watchdog disarmed.
         // SAFETY: as above.
         unsafe { victory_loader::no_watchdog::apply_asked(image.base(), size) };
+        // VICTORY_WATCHDOG_S (30 without it): the title's watchdog waits that long.
+        // SAFETY: as above.
+        unsafe { victory_loader::watchdog_s::apply_asked(image.base(), size) };
         // VICTORY_TITLE_HEAP_EXTRA_MB (off without it): the graphics heap enlarged,
         // and at scale 1.0 with it the upscale kept at render == output.
         // SAFETY: as above.

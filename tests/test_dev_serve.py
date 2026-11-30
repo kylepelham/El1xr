@@ -79,7 +79,7 @@ def saved(path):
 
 def ask(root, **kw):
     req = dev_serve.make_request("job1", kw.get("script"), kw.get("sets", {}), kw.get("steady", 0.0),
-                                 kw.get("snap", False), kw.get("measure", 0.0), 600.0)
+                                 kw.get("snap", False), kw.get("measure", 0.0), 600.0, settle=kw.get("settle"))
     dev_serve.queue_request(root, req)
     return req
 
@@ -110,10 +110,10 @@ def test_a_request_is_served_phase_by_phase_and_its_switches_undone(tmp_path):
     s.feed(log, 31.0)
     assert s.job.phase == "trainer"
     s.feed("2026-11-29T13:00:00Z  INFO victory_gpu::modmenu::script: trainer script: teleport=1,2,3 ok at_s=1 (landed)\n", 33.0)
-    assert s.job.phase == "steady"
+    assert s.job.phase == "settle"
     s.feed(pace(over=6), 38.0)
     s.feed(pace(), 43.0)
-    assert s.job.phase == "steady"
+    assert s.job.phase == "settle"
     s.feed(pace(), 48.0)
     assert s.job.phase == "snap"
     game.answer()
@@ -129,11 +129,11 @@ def test_a_request_is_served_phase_by_phase_and_its_switches_undone(tmp_path):
     s.feed("", 70.0)
     assert s.job is None
     result = json.loads((root / "results" / f"{req['id']}.json").read_text())
-    assert result["ok"] and result["steady"] and result["trainer"][0].startswith("trainer script: teleport=1,2,3 ok")
+    assert result["ok"] and result["settled"] and result["settle"] == "steady" and result["trainer"][0].startswith("trainer script: teleport=1,2,3 ok")
     assert result["snaps"] == [str(root / "results" / req["id"] / png.name)]
     assert result["measure"] == {"windows": 2, "secs": 10.0, "frames": 250, "fps": 25.0, "p50_ms": 33.0,
                                  "p99_ms": 60.0, "max_ms": 140.0, "over100": 2, "draws": 1500}
-    assert result["phases_s"] == {"send": 1.0, "trainer": 2.0, "steady": 15.0, "snap": 2.0, "measure": 20.0}
+    assert result["phases_s"] == {"send": 1.0, "trainer": 2.0, "settle": 15.0, "snap": 2.0, "measure": 20.0}
     assert game.answer() == "" or game.seen[-1] == ["set VICTORY_A="], "the switch goes back after the request"
     assert game.seen[-1] == ["set VICTORY_A="]
     assert any("request" in p and " ok in 40s" in p for p in printed), printed
@@ -196,18 +196,18 @@ def test_dev_py_ask_needs_a_live_server_and_prints_the_answer(tmp_path, monkeypa
     monkeypatch.setattr(dev, "SERVE_DIR", tmp_path / "serve")
     assert dev.main(["ask", "--measure", "5"]) == 1
     assert "DEV ask FAIL reason=no_server" in capsys.readouterr().out
-    assert dev.main(["ask"]) == 1
+    assert dev.main(["ask", "--no-snap"]) == 1
     assert "asks nothing" in capsys.readouterr().out
 
     def fake_wait(root, rid, timeout_s, out=print):
-        return {"id": rid, "ok": True, "waited_s": 3.0, "served_s": 25.0, "phases_s": {"steady": 10.0},
-                "steady": True, "measure": {"fps": 31.5, "p50_ms": 31.0, "windows": 3}, "snaps": ["a.png"]}
+        return {"id": rid, "ok": True, "waited_s": 3.0, "served_s": 25.0, "phases_s": {"settle": 10.0},
+                "settle": "streaming", "settled": True, "measure": {"fps": 31.5, "p50_ms": 31.0, "windows": 3}, "snaps": ["a.png"]}
 
     monkeypatch.setattr(dev.dev_serve, "server_alive", lambda root: {"pid": 1})
     monkeypatch.setattr(dev.dev_serve, "wait_result", fake_wait)
     assert dev.main(["ask", "--teleport", "1,2,3", "--set", "VICTORY_A=1", "--snap", "--measure", "20"]) == 0
     out = capsys.readouterr().out
-    assert "DEV ask PASS" in out and "fps=31.5" in out and "steady_s=10" in out and "snaps=1" in out
+    assert "DEV ask PASS" in out and "fps=31.5" in out and "settle_s=10" in out and "settle=streaming settled=yes" in out and "snaps=1" in out
     queued = json.loads(next((tmp_path / "serve" / "queue").glob("*.json")).read_text())
     assert queued["script"] == "teleport=1,2,3" and queued["set"] == {"VICTORY_A": "1"}
 
@@ -293,7 +293,7 @@ def test_a_letterboxed_snap_after_free_roam_is_only_noted_the_idle_camera_does_i
     root = tmp_path / "serve"
     game = Game(root)
     s.feed(window(), 30.0)
-    req = ask(root, script="teleport=1,2,3", snap=True, measure=20)
+    req = ask(root, script="teleport=1,2,3", snap=True, measure=20, settle="none")
     s.feed("", 31.0)
     s.feed(game.answer(), 32.0)
     s.feed("2026-11-29T13:00:00Z  INFO x: trainer script: teleport=1,2,3 ok at_s=1 (landed)\n", 33.0)
@@ -366,3 +366,107 @@ def test_a_game_ended_by_the_servers_exit_request_did_not_die():
     dev = load_dev()
     text = "2026-11-29T16:06:00Z  INFO victory_gpu::serve: serve: request 9004 exit ok (ending the title)\n"
     assert dev.game_death(dev.RunEnd(False, 0, 300.0), text) is None
+
+
+DS = "2026-11-29T13:00:00Z  INFO victory_hle::modules::dstorage: dstorage: last 5.0 s: 10 reads mb_per_s={mbs}\n"
+
+
+def test_settle_defaults_follow_what_the_request_does():
+    assert dev_serve.settle_mode("teleport=1,2,3", 0, None) == "streaming"
+    assert dev_serve.settle_mode("spot=last", 0, None) == "streaming"
+    assert dev_serve.settle_mode(None, 0, None) == "none", "measure-only: nothing to wait for"
+    assert dev_serve.settle_mode("teleport=1,2,3", 10, None) == "steady"
+    assert dev_serve.settle_mode(None, 0, "streaming") == "streaming"
+    with pytest.raises(dev_serve.AskError, match="needs --steady"):
+        dev_serve.settle_mode(None, 0, "steady")
+    with pytest.raises(dev_serve.AskError, match="one of"):
+        dev_serve.settle_mode(None, 0, "pacing")
+
+
+def test_streaming_settles_once_reads_fall_off_for_two_windows():
+    st = dev_serve.Streaming(100.0)
+    for t, mbs in ((101, 81.4), (106, 23.9)):
+        st.line(DS.format(mbs=mbs), float(t))
+    assert st.done_at is None, "one quiet window is not enough"
+    st.line(DS.format(mbs=20.2), 111.0)
+    assert st.done_at == 111.0 and st.peak == 81.4
+    st = dev_serve.Streaming(100.0)
+    for t, mbs in ((101, 5.0), (102, 4.0)):
+        st.line(DS.format(mbs=mbs), float(t))
+    assert st.done_at is None, "at least STREAM_MIN_S after the steps"
+    st.line(DS.format(mbs=3.0), 106.0)
+    assert st.done_at == 106.0
+    st = dev_serve.Streaming(0.0)
+    for t, mbs in ((5, 63.0), (10, 43.8), (15, 26.4), (20, 40.0), (25, 26.9), (30, 27.0)):
+        st.line(DS.format(mbs=mbs), float(t))
+    assert st.done_at == 30.0, "a burst back over half the peak starts the count again"
+
+
+def test_a_teleport_settles_on_streaming_and_a_measure_only_request_does_not_wait(tmp_path):
+    s, _ = server(tmp_path)
+    root = tmp_path / "serve"
+    game = Game(root)
+    s.feed(window(), 30.0)
+    tp = ask(root, script="teleport=1,2,3", measure=5)
+    s.feed("", 31.0)
+    s.feed(game.answer(), 32.0)
+    s.feed("2026-11-29T13:00:00Z  INFO x: trainer script: teleport=1,2,3 ok at_s=1 (landed)\n", 33.0)
+    assert s.job.phase == "settle"
+    s.feed(DS.format(mbs=90.0) + pace(over=30), 38.0)
+    s.feed(DS.format(mbs=30.0) + pace(over=30), 43.0)
+    assert s.job.phase == "settle", "pacing never steadies here; streaming is what it waits for"
+    s.feed(DS.format(mbs=12.0) + pace(over=30), 48.0)
+    assert s.job.phase == "measure"
+    s.feed("", 54.0)
+    r = json.loads((root / "results" / f"{tp['id']}.json").read_text())
+    assert r["settle"] == "streaming" and r["settled"] and r["phases_s"]["settle"] == 15.0
+    assert r["settle_mbs"] == [90.0, 30.0, 12.0]
+    m = ask(root, sets={"VICTORY_A": "1"}, measure=5)
+    s.feed("", 55.0)
+    s.feed(game.answer(), 56.0)
+    assert s.job.phase == "measure" and s.job.result["phases_s"]["settle"] == 0.0
+    assert m["settle"] == "none"
+
+
+def test_with_the_nudge_a_letterboxed_teleport_snap_is_a_cutscene(tmp_path):
+    printed = []
+    s = dev_serve.Server(tmp_path / "serve", 300, tmp_path / "snaps", {"log": "x", "nudge": True}, out=printed.append)
+    s.ready = True
+    root = tmp_path / "serve"
+    game = Game(root)
+    s.feed(window(), 30.0)
+    req = ask(root, script="teleport=1,2,3", snap=True, settle="none")
+    s.feed("", 31.0)
+    s.feed(game.answer(), 32.0)
+    s.feed("2026-11-29T13:00:00Z  INFO x: trainer script: teleport=1,2,3 ok at_s=1 (landed)\n", 33.0)
+    s.feed("", 34.0)
+    game.answer()
+    s.feed(saved(png(tmp_path / "snaps" / "snap-9.png", letterbox=True)), 35.0)
+    r = json.loads((root / "results" / f"{req['id']}.json").read_text())
+    assert not r["ok"] and "cutscene" in r["error"]
+
+
+def test_the_nudge_turns_the_camera_a_little_and_back_every_ten_seconds():
+    spans = dev_serve.nudge_script(45).split(";")
+    assert spans == ["RX+@20+0.05", "RX-@20.05+0.05", "RX+@30+0.05", "RX-@30.05+0.05",
+                     "RX+@40+0.05", "RX-@40.05+0.05"]
+    assert len(dev_serve.nudge_script(1800 + 120)) < 16000, "fits the launcher's command line"
+
+
+def test_dev_py_serve_nudges_unless_told_not_to(tmp_path, monkeypatch):
+    dev = load_dev()
+    monkeypatch.setattr(dev, "SERVE_DIR", tmp_path / "serve")
+    monkeypatch.setattr(dev, "DEV_DIR", tmp_path / "dev")
+    seen = []
+
+    def fake_bench(args, overrides, log_path, snap_dir, what):
+        seen.append(overrides)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text("x", encoding="utf-8")
+        return {"boot_s": 28.0}, 0, 0, 0
+
+    monkeypatch.setattr(dev, "run_bench", fake_bench)
+    assert dev.main(["serve", "--override", "VICTORY_PAD_SCRIPT=LT@5+1"]) == 0
+    assert seen[-1]["VICTORY_PAD_SCRIPT"].startswith("LT@5+1;RX+@20+0.05;")
+    assert dev.main(["serve", "--no-nudge"]) == 0
+    assert "VICTORY_PAD_SCRIPT" not in seen[-1]

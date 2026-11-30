@@ -1946,7 +1946,14 @@ extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mu
     if this.is_null() || !align.is_power_of_two() {
         return std::ptr::null_mut();
     }
-    let mut block = vec![0u8; len];
+    // (lowmem #463) Null, as for a bad request, when the heap has no block
+    // that large: `vec!` ended the process.
+    let mut block = Vec::new();
+    if block.try_reserve_exact(len).is_err() {
+        tracing::warn!(size, alignment, "list upload memory refused: the heap has no block that large");
+        return std::ptr::null_mut();
+    }
+    block.resize(len, 0);
     let start = block.as_mut_ptr();
     // SAFETY: the offset is below `align`, so `size` bytes fit after it.
     let at = unsafe { start.add(start.align_offset(align)) };
@@ -2893,6 +2900,7 @@ mod tests {
             allocate_upload(list, 8, 0x30).is_null(),
             "not a power of two"
         );
+        assert!(allocate_upload(list, 1 << 46, 16).is_null(), "more than the heap gives");
         assert_eq!(reset(list, allocator, null), S_OK);
         // SAFETY: the list is ours.
         assert!(

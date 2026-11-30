@@ -135,6 +135,17 @@ impl Retries {
             self.next = Some(self.next.map_or(retry_at, |next| next.min(retry_at)));
         }
     }
+
+    /// (watchcut, #448) Part of page `page` was looked at (`VICTORY_HEAP_SYNC_4K=1`): what it
+    /// left is read again in frame `retry_at` at the latest, and a retry of the rest stands.
+    pub(crate) fn after_read_part(&mut self, page: usize, retry_at: u64) {
+        if retry_at == u64::MAX {
+            return;
+        }
+        let at = self.pages.get(&page).map_or(retry_at, |&at| at.min(retry_at));
+        self.pages.insert(page, at);
+        self.next = Some(self.next.map_or(at, |next| next.min(at)));
+    }
 }
 
 #[cfg(test)]

@@ -18,6 +18,9 @@ pub(crate) mod copies;
 pub(crate) mod host;
 #[cfg(windows)]
 mod sync_in_place;
+/// (watchcut, #448) `VICTORY_HEAP_SYNC_4K=1`: the heap-sync pass reads written 4 KiB pages only.
+#[cfg(windows)]
+mod sync_4k;
 #[cfg(windows)]
 mod tabled_all;
 #[cfg(windows)]
@@ -235,6 +238,7 @@ pub(crate) fn sync_heaps() {
     let mut all_held = sync_in_place::on().then(sync_in_place::all);
     let mut live: Vec<u64> = Vec::new();
     let mut scratch = sync_in_place::Scratch::default();
+    let mut scratch_4k = sync_4k::Scratch::default();
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     for &(start, end, at) in heaps.iter() {
         // SAFETY: registered heaps are live (removed when dropped, which takes `.write()`).
@@ -260,6 +264,12 @@ pub(crate) fn sync_heaps() {
             .as_mut()
             .filter(|_| step == 32)
             .map(|all| all.of(host.id(), mirrored_count));
+        if held.is_none() && sync_4k::fits(start, step) {
+            let (p, l, m) =
+                sync_4k::heap(heap, host, written, start, end, step, mirrored_count, &mut scratch_4k);
+            (pages, looked, mirrored) = (pages + p, looked + l, mirrored + m);
+            continue;
+        }
         let mut ranges = written.take(start as usize, end as usize);
         let mut retries = heap
             .table_retries
@@ -349,6 +359,9 @@ pub(crate) fn sync_heaps() {
     drop(heaps);
     if let Some(all) = all_held.as_mut() {
         all.keep_only(&live);
+    }
+    if sync_4k::on() {
+        sync_4k::keep_only(&live);
     }
     drop(all_held);
     for (count, n) in SYNCED.iter().zip([
@@ -655,6 +668,8 @@ pub(crate) fn sync_line(frames: f64) {
         place.join(", ")
     );
     sync_in_place::line(frames);
+    sync_4k::line(frames);
+    host::copied_shadow::line(frames);
     busy_later::line(frames);
 }
 
