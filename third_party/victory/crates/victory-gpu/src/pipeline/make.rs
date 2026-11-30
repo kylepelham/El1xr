@@ -43,6 +43,7 @@ mod head_map;
 mod scene_said;
 mod screen_wait;
 mod siblings;
+mod waited_first;
 
 pub(super) use compile_wait::{Translating, compile_begins, translating, translation_fresh};
 
@@ -62,6 +63,8 @@ pub(crate) struct Pending {
     left_out: Option<&'static str>,
     /// When a worker began it ([`slow`]).
     begun: OnceLock<Instant>,
+    /// `VICTORY_PIPELINE_WAITED_FIRST`'s notes ([`waited_first`]).
+    waited_first: waited_first::Mark,
     /// A pass the picture depends on once per run (character bakes, the
     /// face network): made at creation and waited for, not dropped
     /// ([`scene_input`]).
@@ -313,6 +316,7 @@ impl Pending {
             graphics,
             left_out,
             begun: OnceLock::new(),
+            waited_first: Default::default(),
             queue_state: AtomicU8::new(NOT_QUEUED),
             made: OnceLock::new(),
             completion: (Mutex::new(()), Condvar::new()),
@@ -553,6 +557,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             super::library_beside::needed(true, || p.make());
         }
         screen_wait::front(p);
+        waited_first::waited(p);
         if p.scene_input {
             wait_scene_input(p, crate::frame::current());
         } else {
@@ -1108,6 +1113,7 @@ fn workers() -> bool {
                 // address space; committed only as used).
                 .stack_size(WORKER_STACK_BYTES)
                 .spawn(|| {
+                    waited_first::worker_started();
                     if crate::ccd_place::is_placed() {
                         crate::ccd_place::keep_off_the_frames_cores("victory-pipelines");
                     } else {
@@ -1122,7 +1128,10 @@ fn workers() -> bool {
                     }
                     loop {
                         let (p, needed) = next();
-                        super::library_beside::needed(needed, || p.make());
+                        crate::other_die::place("victory-pipelines");
+                        waited_first::making(&p, worker_priority().0, || {
+                            super::library_beside::needed(needed, || p.make())
+                        });
                         if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
                             drained();
                         } else {

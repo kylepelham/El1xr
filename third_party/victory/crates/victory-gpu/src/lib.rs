@@ -411,6 +411,8 @@ pub mod titlemem;
 #[cfg(windows)]
 mod ccd_place;
 #[cfg(windows)]
+mod other_die;
+#[cfg(windows)]
 pub mod topology;
 #[cfg(windows)]
 pub mod priority;

@@ -195,6 +195,7 @@ pub(super) fn wait_taken(
     frames: &Mutex<FrameTake>,
 ) -> Result<Duration, (Dropped, Duration)> {
     to_front(p);
+    super::waited_first::waited(p);
     let allowed = frames
         .lock()
         .unwrap_or_else(|e| e.into_inner())
