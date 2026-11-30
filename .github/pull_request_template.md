@@ -11,14 +11,14 @@ Linked issue: Fixes # / Refs #
      If you could not run a check, say so and name what was missing. -->
 
 ```
-python -m pytest                → … passed
-python -m ruff check --select W605,F,E9 PrototypeScarlett tests tools → All checks passed!
+python tools/dev.py gate        → … passed, 0 warnings
+python -m ruff check --select W605,F,E9 tests tools → All checks passed!
 ```
 
 ## Oracle and test data
 
-<!-- Decoder: compared with the LLVM tables (`tools/rdna2_mnemonics.py … --verifier`).
-     HLSL translation: compared with the reference interpreter, byte for byte.
+<!-- Shader translation (third_party/victory): the test that pins the translated output, and the switch in the shader cache key.
+     In-game change: the VICTORY_* switch and its OFF/ON runs (numbers from the log, pictures checked).
      New test data: where it comes from (built in the tests, LLVM…) and its licence.
      Failure case: which test fails without this change? -->
 
