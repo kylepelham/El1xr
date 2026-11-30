@@ -1,0 +1,387 @@
+//! (pacing #427) `VICTORY_PRESENT_PROBE=<ms>` (Live, diag; unset or 0 is off): a present that takes
+//! at least `<ms>` from the title's turn to its return (`queue::present_now`) is told part by part
+//! in one line. hitchfree r17 found every long frame at the prison (1.1-5.8 s) inside the present
+//! (the hitch line's `present` phase), with nothing else of ours behind it; this says which call:
+//! - the presenting thread: the settle of what was sent ahead, what the queues still held, the hold
+//!   (`VICTORY_PRESENT_CAP`/`_SMOOTH`/`_PACE`), the wait for `victory-send`, DLSS-G's markers, the
+//!   swap chain's `Present`, the Reflex sleep, and the rest (the copy to the back buffer and its
+//!   execute, snaps);
+//! - `victory-send`: whether it was in one job (ExecuteCommandLists/Signal) and for how long, and the
+//!   jobs it still held;
+//! - the card: the host queue's fence reached and signalled, at `Present`'s entry and exit;
+//! - the swap chain: `Present`'s HRESULT (occluded, device removed), the present count before and
+//!   after, `GetFrameStatistics`, the window (foreground, minimised, visible, size), fullscreen,
+//!   buffers and flags (whether it has a frame-latency waitable object).
+//!
+//! Every present with the probe on also adds to the counts of [`line`], said with each `frame
+//! pacing:` window: presents over the threshold and the longest one's parts.
+
+use std::cell::Cell;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+static MS: victory_core::settings::Live =
+    victory_core::settings::Live::new("VICTORY_PRESENT_PROBE", |v| {
+        v.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0)
+    });
+
+pub(crate) fn on() -> bool {
+    MS.get() > 0
+}
+
+/// A present's parts on the presenting thread, by index.
+#[derive(Clone, Copy)]
+#[repr(usize)]
+pub(crate) enum Part {
+    Settle,
+    Release,
+    Hold,
+    SendWait,
+    DlssgBefore,
+    Present,
+    DlssgAfter,
+}
+
+const PARTS: usize = Part::DlssgAfter as usize + 1;
+const NAMES: [&str; PARTS] = [
+    "settle sent-ahead",
+    "queues run out",
+    "hold",
+    "send-thread wait",
+    "DLSS-G before",
+    "Present",
+    "Reflex/DLSS-G after",
+];
+
+/// What the swap chain and the card said around `Present`.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub(crate) struct Chain {
+    pub hr: i32,
+    pub count_before: u32,
+    pub count_after: u32,
+    /// `GetFrameStatistics`: its HRESULT, PresentCount, PresentRefreshCount, SyncRefreshCount.
+    pub stats_hr: i32,
+    pub stats: [u32; 3],
+    /// The host fence: reached and signalled at entry, reached at exit.
+    pub card: [u64; 3],
+    /// Jobs `victory-send` held at entry; how long it had been in its current job (ms, 0 idle).
+    pub send_jobs: u64,
+    pub send_in_job_ms: f64,
+    pub foreground: bool,
+    pub iconic: bool,
+    pub visible: bool,
+    pub fullscreen: bool,
+    pub size: (u32, u32),
+    pub buffers: u32,
+    pub flags: u32,
+    pub sync: u32,
+}
+
+thread_local! {
+    static BEGAN: Cell<Option<Instant>> = const { Cell::new(None) };
+    static TAKEN: Cell<[u64; PARTS]> = const { Cell::new([0; PARTS]) };
+    static CHAIN: Cell<Option<Chain>> = const { Cell::new(None) };
+}
+
+/// `queue::present_now` began.
+pub(crate) fn begin() {
+    if on() {
+        BEGAN.set(Some(Instant::now()));
+        TAKEN.set([0; PARTS]);
+        CHAIN.set(None);
+    }
+}
+
+/// `us` of a part of the present on this thread.
+pub(crate) fn part(p: Part, us: u64) {
+    if on() {
+        let mut t = TAKEN.get();
+        t[p as usize] += us;
+        TAKEN.set(t);
+    }
+}
+
+pub(crate) fn chain(c: Chain) {
+    CHAIN.set(Some(c));
+}
+
+/// When `victory-send` began its current job (µs since [`epoch`] plus one; 0 while idle).
+static SEND_SINCE: AtomicU64 = AtomicU64::new(0);
+
+fn epoch() -> Instant {
+    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    *EPOCH.get_or_init(Instant::now)
+}
+
+pub(crate) fn send_began(name: &str) {
+    if name == "victory-send" {
+        SEND_SINCE.store(epoch().elapsed().as_micros() as u64 + 1, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn send_ended(name: &str) {
+    if name == "victory-send" {
+        SEND_SINCE.store(0, Ordering::Relaxed);
+    }
+}
+
+/// How long `victory-send` has been in its current job, in ms (0 while idle).
+pub(crate) fn send_in_job_ms() -> f64 {
+    match SEND_SINCE.load(Ordering::Relaxed) {
+        0 => 0.0,
+        since => (epoch().elapsed().as_micros() as u64).saturating_sub(since - 1) as f64 / 1000.0,
+    }
+}
+
+/// Since the last [`line`]: presents probed, those over the threshold, and the longest one.
+struct Window {
+    presents: u64,
+    slow: u64,
+    longest: Option<(u64, [u64; PARTS])>,
+}
+
+static WINDOW: Mutex<Window> = Mutex::new(Window {
+    presents: 0,
+    slow: 0,
+    longest: None,
+});
+
+/// `queue::present_now` ends: frame `frame`'s present is told when it took the threshold or more.
+pub(crate) fn end(frame: u64) {
+    let Some(began) = BEGAN.take() else {
+        return;
+    };
+    let threshold_ms = MS.get();
+    if threshold_ms == 0 {
+        return;
+    }
+    let total_us = began.elapsed().as_micros() as u64;
+    let taken = TAKEN.get();
+    let slow = total_us >= threshold_ms * 1000;
+    {
+        let mut w = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+        w.presents += 1;
+        w.slow += u64::from(slow);
+        if w.longest.is_none_or(|(us, _)| total_us > us) {
+            w.longest = Some((total_us, taken));
+        }
+    }
+    if slow {
+        tracing::info!(
+            "{}",
+            slow_line(threshold_ms, frame, total_us, &taken, CHAIN.get())
+        );
+    }
+}
+
+fn parts_text(total_us: u64, taken: &[u64; PARTS]) -> String {
+    let rest = total_us.saturating_sub(taken.iter().sum());
+    let mut s = String::new();
+    for (name, us) in NAMES.iter().zip(taken) {
+        s.push_str(&format!("{name} {:.1}, ", *us as f64 / 1000.0));
+    }
+    s.push_str(&format!("the rest {:.1} ms", rest as f64 / 1000.0));
+    s
+}
+
+fn slow_line(
+    threshold_ms: u64,
+    frame: u64,
+    total_us: u64,
+    taken: &[u64; PARTS],
+    chain: Option<Chain>,
+) -> String {
+    let mut s = format!(
+        "slow present (VICTORY_PRESENT_PROBE={threshold_ms}): frame {frame}, {:.1} ms in the present: {}",
+        total_us as f64 / 1000.0,
+        parts_text(total_us, taken)
+    );
+    match chain {
+        None => s.push_str("; no swap chain Present on this thread"),
+        Some(c) => s.push_str(&format!(
+            "; Present hr {:#010x} sync {}, present count {} -> {}, frame statistics hr {:#010x} present {} refresh {} sync refresh {}; \
+             card fence reached {} of {} signalled at entry, {} at exit; victory-send {} jobs held, {:.1} ms in its job; \
+             window foreground {} minimised {} visible {} {}x{}, fullscreen {}, {} buffers, flags {:#x} (waitable {})",
+            c.hr as u32,
+            c.sync,
+            c.count_before,
+            c.count_after,
+            c.stats_hr as u32,
+            c.stats[0],
+            c.stats[1],
+            c.stats[2],
+            c.card[0],
+            c.card[1],
+            c.card[2],
+            c.send_jobs,
+            c.send_in_job_ms,
+            c.foreground,
+            c.iconic,
+            c.visible,
+            c.size.0,
+            c.size.1,
+            c.fullscreen,
+            c.buffers,
+            c.flags,
+            c.flags & WAITABLE != 0,
+        )),
+    }
+    s
+}
+
+/// `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`.
+const WAITABLE: u32 = 0x40;
+
+/// With each `frame pacing:` window.
+pub(crate) fn line() {
+    let w = {
+        let mut w = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::replace(
+            &mut *w,
+            Window {
+                presents: 0,
+                slow: 0,
+                longest: None,
+            },
+        )
+    };
+    if !on() || w.presents == 0 {
+        return;
+    }
+    let (us, taken) = w.longest.unwrap_or_default();
+    tracing::info!(
+        "present probe (VICTORY_PRESENT_PROBE={}): {} presents, {} slow; longest {:.1} ms: {}",
+        MS.get(),
+        w.presents,
+        w.slow,
+        us as f64 / 1000.0,
+        parts_text(us, &taken)
+    );
+}
+
+/// The swap chain's and the window's state around a `Present`, with the probe on.
+#[cfg(windows)]
+pub(crate) mod around {
+    use super::Chain;
+    use windows::Win32::Graphics::Dxgi::*;
+
+    /// Before `Present`: the present count, the card, `victory-send`.
+    pub(crate) fn before(swap_chain: &IDXGISwapChain3, sync: u32) -> Chain {
+        let (send_jobs, reached, signalled) = crate::host::send_thread::probe();
+        Chain {
+            // SAFETY: our swap chain.
+            count_before: unsafe { swap_chain.GetLastPresentCount() }.unwrap_or(0),
+            card: [reached, signalled, 0],
+            send_jobs,
+            send_in_job_ms: super::send_in_job_ms(),
+            sync,
+            ..Chain::default()
+        }
+    }
+
+    /// After `Present` returned `hr`: the rest, only when the present was slow enough to be told
+    /// (the window and statistics calls are not made on every frame).
+    pub(crate) fn after(
+        swap_chain: &IDXGISwapChain3,
+        mut c: Chain,
+        hr: windows::core::HRESULT,
+        slow: bool,
+    ) -> Chain {
+        c.hr = hr.0;
+        // SAFETY: our swap chain.
+        c.count_after = unsafe { swap_chain.GetLastPresentCount() }.unwrap_or(0);
+        c.card[2] = crate::host::send_thread::probe().1;
+        if !slow {
+            return c;
+        }
+        let mut stats = DXGI_FRAME_STATISTICS::default();
+        // SAFETY: our swap chain; `stats` is written.
+        c.stats_hr = match unsafe { swap_chain.GetFrameStatistics(&mut stats) } {
+            Ok(()) => 0,
+            Err(e) => e.code().0,
+        };
+        c.stats = [
+            stats.PresentCount,
+            stats.PresentRefreshCount,
+            stats.SyncRefreshCount,
+        ];
+        // SAFETY: our swap chain.
+        if let Ok(desc) = unsafe { swap_chain.GetDesc1() } {
+            c.size = (desc.Width, desc.Height);
+            c.buffers = desc.BufferCount;
+            c.flags = desc.Flags as u32;
+        }
+        let mut full = windows::core::BOOL::default();
+        // SAFETY: our swap chain; `full` is written.
+        c.fullscreen = unsafe { swap_chain.GetFullscreenState(Some(&mut full), None) }.is_ok()
+            && full.as_bool();
+        // SAFETY: our swap chain.
+        if let Ok(hwnd) = unsafe { swap_chain.GetHwnd() } {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                GetForegroundWindow, IsIconic, IsWindowVisible,
+            };
+            let h = hwnd.0 as windows_sys::Win32::Foundation::HWND;
+            // SAFETY: plain window queries on our window.
+            unsafe {
+                c.foreground = GetForegroundWindow() == h;
+                c.iconic = IsIconic(h) != 0;
+                c.visible = IsWindowVisible(h) != 0;
+            }
+        }
+        c
+    }
+}
+
+/// Whether the present so far (from [`begin`]) has taken the threshold: `after` then reads the rest.
+pub(crate) fn slow_so_far() -> bool {
+    let ms = MS.get();
+    ms > 0
+        && BEGAN
+            .get()
+            .is_some_and(|b| b.elapsed().as_micros() as u64 >= ms * 1000)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_switch_is_live() {
+        victory_core::settings::check_live("VICTORY_PRESENT_PROBE", "250", on, false, true);
+    }
+
+    #[test]
+    fn a_slow_present_names_each_part_and_the_rest() {
+        let mut taken = [0u64; PARTS];
+        taken[Part::SendWait as usize] = 40_000;
+        taken[Part::Present as usize] = 5_700_000;
+        let c = Chain {
+            hr: 0x087A_0001,
+            count_before: 10,
+            count_after: 11,
+            card: [100, 104, 104],
+            send_jobs: 2,
+            send_in_job_ms: 12.5,
+            buffers: 2,
+            flags: 0x800,
+            ..Chain::default()
+        };
+        let line = slow_line(250, 8111, 5_845_300, &taken, Some(c));
+        assert!(
+            line.starts_with(
+                "slow present (VICTORY_PRESENT_PROBE=250): frame 8111, 5845.3 ms in the present: settle sent-ahead 0.0, queues run out 0.0, hold 0.0, send-thread wait 40.0, DLSS-G before 0.0, Present 5700.0, Reflex/DLSS-G after 0.0, the rest 105.3 ms; Present hr 0x087a0001 sync 0, present count 10 -> 11"
+            ),
+            "{line}"
+        );
+        assert!(line.contains("card fence reached 100 of 104 signalled at entry, 104 at exit; victory-send 2 jobs held, 12.5 ms in its job"), "{line}");
+        assert!(
+            line.ends_with("2 buffers, flags 0x800 (waitable false)"),
+            "{line}"
+        );
+        assert!(
+            slow_line(250, 1, 300_000, &[0; PARTS], None)
+                .ends_with("the rest 300.0 ms; no swap chain Present on this thread")
+        );
+    }
+}
