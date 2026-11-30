@@ -88,6 +88,42 @@ impl HostList {
     }
 }
 
+impl HostList {
+    /// The list's refresh and write-back steps (0 refresh, 1 write back; address, bytes) and
+    /// the ranges noted written (tests).
+    #[cfg(test)]
+    pub(crate) fn write_steps_for_test(&self) -> (Vec<(u8, usize, usize)>, Vec<(usize, usize)>) {
+        let d = self.deferred();
+        let steps = d
+            .copies
+            .iter()
+            .filter_map(|s| match s {
+                Step::Refresh(_, a, n) => Some((0, *a, *n)),
+                Step::GpuWrite(_, a, n) => Some((1, *a, *n)),
+                _ => None,
+            })
+            .collect();
+        (steps, d.gpu_ranges.clone())
+    }
+
+    /// The list's texture states (host copy, first, last; sorted), twins it uses, textures it
+    /// copies back, and its count of changes (tests).
+    #[cfg(test)]
+    pub(crate) fn states_for_test(&self) -> (Vec<(usize, u32, u32)>, usize, usize, u64) {
+        let mut states: Vec<_> = self
+            .states
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(k, (first, last, _))| (*k, *first, *last))
+            .collect();
+        states.sort_unstable();
+        let twins = self.twins.lock().unwrap().len();
+        let backs = self.deferred().back_wanted.len();
+        (states, twins, backs, self.changes.load(std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

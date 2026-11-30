@@ -5,7 +5,10 @@
 //!   memory behind it (alias), a slot the draw's shader does not name, the
 //!   draw's tested depth target among its textures, a slot left to the
 //!   deferred texture pass, or ready tables off (`VICTORY_READY_TABLES=0`);
-//! - root UAV binds and `SLOT_STRIDES` binds.
+//! - root UAV binds and `SLOT_STRIDES` binds;
+//! - (`VICTORY_UAV_TABLE_READY`) ready tables made again because what found their written
+//!   slots' copies moved (`table_uav_ready::Notes::stands`), and ready hits that noted written
+//!   slots again.
 //!
 //! Summed per thread (`local_counts`), written with the binding split.
 
@@ -24,11 +27,13 @@ pub(crate) enum Why {
 
 const ROOT_UAV: usize = 6;
 const STRIDES: usize = 7;
+const UAV_MOVED: usize = 8;
+const UAV_HIT: usize = 9;
 
-static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static COUNTS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
 thread_local! {
-    static HERE: crate::local_counts::Local<8> = const { crate::local_counts::Local::new(&COUNTS) };
+    static HERE: crate::local_counts::Local<10> = const { crate::local_counts::Local::new(&COUNTS) };
 }
 
 /// A table was made (or made ready again) and not remembered, for `why`.
@@ -39,6 +44,11 @@ pub(crate) fn left(why: Why) {
 /// A root UAV was bound.
 pub(crate) fn root_uav() {
     HERE.with(|h| h.add(ROOT_UAV, 1));
+}
+
+/// A ready table's written slots' notes no longer stood (`moved`), or were noted again on a hit.
+pub(crate) fn uav_notes(moved: bool) {
+    HERE.with(|h| h.add(if moved { UAV_MOVED } else { UAV_HIT }, 1));
 }
 
 /// The `SLOT_STRIDES` view heap was bound.
@@ -68,7 +78,7 @@ pub(crate) fn line(frames: f64) {
         "tables left unready per frame by cause (the next bind of each is `not noted ready`): {:.0} a slot shaders write, \
          {:.0} a texture with another's memory, {:.0} a slot the shader does not name, {:.0} the tested depth among its \
          textures, {:.0} a slot left to the texture pass, {:.0} VICTORY_READY_TABLES=0; binds per frame: {:.0} root UAV, \
-         {:.0} SLOT_STRIDES",
+         {:.0} SLOT_STRIDES; notes of written slots asked by a bind of a ready table: {:.0} stood, {:.0} moved (made again)",
         c[0],
         c[1],
         c[2],
@@ -76,7 +86,9 @@ pub(crate) fn line(frames: f64) {
         c[4],
         c[5],
         c[ROOT_UAV],
-        c[STRIDES]
+        c[STRIDES],
+        c[UAV_HIT],
+        c[UAV_MOVED]
     );
 }
 

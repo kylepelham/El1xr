@@ -498,6 +498,8 @@ pub(super) const EXPERT: &[(&str, Apply)] = &[
     ("VICTORY_TRAINER_SPOTS_FILE", Apply::Restart),
     ("VICTORY_TRANSLATE_ONLY", Apply::Restart),
     ("VICTORY_TRAP_LOG", Apply::Restart),
+    ("VICTORY_UAV_TABLE_READY", Apply::Live),
+    ("VICTORY_UAV_TABLE_READY_BUFFERS", Apply::Live),
     ("VICTORY_UNDERWATER_WIDE", Apply::Retranslate),
     ("VICTORY_UNIFORM_STRICT", Apply::Retranslate),
     ("VICTORY_UNIFORM_STRICT_ALL", Apply::Retranslate),
