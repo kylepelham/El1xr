@@ -1928,6 +1928,13 @@ pub(crate) mod pieces;
 mod early;
 #[cfg(windows)]
 mod library;
+
+/// (freezeguard #514) Host pipelines made or loaded since the start.
+#[cfg(windows)]
+pub(crate) fn pipelines_done() -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    library::MADE.load(Relaxed) + library::LOADED.load(Relaxed)
+}
 #[cfg(windows)]
 mod library_beside;
 #[cfg(windows)]

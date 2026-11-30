@@ -884,3 +884,28 @@ def test_skip_build_fails_clearly_when_victory_exe_is_missing(tmp_path, faux_out
     assert fini.returncode != 0
     assert "-SkipBuild requested" in fini.stderr and "does not exist" in fini.stderr
     assert not journal.exists() or journal.read_text(encoding="utf-8").strip() == ""
+
+
+def test_freeze_guard_starts_the_watcher_and_keeps_the_game_log(tmp_path, faux_outil):
+    # freezeguard #514: -FreezeGuard turns its three switches on, starts `victory guard` beside the game and writes
+    # the game's log into the guard's folder too; the exit code still passes through. Off by default.
+    assert "[switch]$FreezeGuard" in _lanceur()
+    dossier = tmp_path / "guard"
+    noms = ("VICTORY_FREEZE_GUARD", "VICTORY_FREEZE_GUARD_KEY", "VICTORY_FREEZE_GUARD_RESUME")
+    fini, appels, _, jeu = _lancer(
+        tmp_path / "on",
+        faux_outil,
+        echo=noms,
+        commande=f"-FreezeGuard -Override @{{ VICTORY_FREEZE_GUARD_DIR = '{dossier}' }}",
+    )
+    assert fini.returncode == CODE_SORTIE_VICTORY, fini.stderr
+    vals = _valeurs(fini.stdout)
+    assert [vals[n] for n in noms] == ["1", "ctrl+alt+end", "1"]
+    assert f"victory run {jeu / 'game_scarlett_master.exe'} --execute" in appels
+    # The watcher is started with Start-Process and stopped when the game ends: it may not have logged its call yet.
+    assert f"Freeze guard: watching (window 'victory guard', folder {dossier})" in fini.stdout, fini.stdout
+    assert "VICTORY_FREEZE_GUARD=1" in (dossier / "game.log").read_text(encoding="utf-8")
+
+    fini, appels, _, _ = _lancer(tmp_path / "off", faux_outil)
+    assert fini.returncode == CODE_SORTIE_VICTORY, fini.stderr
+    assert not any(a.startswith("victory guard") for a in appels), appels

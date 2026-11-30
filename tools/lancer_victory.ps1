@@ -105,6 +105,16 @@
   Optional. Isolated data directory for saves and persistent local storage (VICTORY_DATA_DIR). Set before -Override so
   -Override @{ VICTORY_DATA_DIR = '...' } still wins.
 
+.PARAMETER FreezeGuard
+  Optional. Turns on the freeze guard (freezeguard #514): VICTORY_FREEZE_GUARD=1, VICTORY_FREEZE_GUARD_KEY=ctrl+alt+end
+  and VICTORY_FREEZE_GUARD_RESUME=1, each also settable on its own (settings file, -Override). A watcher
+  (`victory guard`) runs beside the game: when no frame and no shader or pipeline work came for 30 s
+  (VICTORY_FREEZE_GUARD_S) it saves a minidump, the log's last lines and the memory figures in
+  %LOCALAPPDATA%\victory\freezeguard\freeze-<time> (VICTORY_FREEZE_GUARD_DIR), then asks: start the game
+  again, end it, or wait (VICTORY_FREEZE_GUARD_RESTART_S=<s>: starts again by itself). Ctrl+Alt+End ends a
+  frozen game at once. After a restart it offers to go back where the player was. The game's log is also
+  written to game.log in that folder.
+
 .PARAMETER TitleArgs
   Optional. Arguments forwarded to the title executable after `--` (e.g. -TitleArgs @('-skipToIIS')).
 
@@ -168,6 +178,7 @@ param(
     [ValidateSet('2', '3', '4', '5', '6', 'auto')][string]$FrameGenMult,
     [string]$StreamlineDir,
     [string]$DataDir,
+    [switch]$FreezeGuard,
     [string[]]$TitleArgs = @(),
     [hashtable]$Override = @{}
 )
@@ -543,6 +554,11 @@ if ($WindowMode) {
 if ($PSBoundParameters.ContainsKey('DataDir') -and $DataDir) {
     $env:VICTORY_DATA_DIR = $DataDir
 }
+if ($FreezeGuard) {
+    $env:VICTORY_FREEZE_GUARD = '1'
+    if (-not $env:VICTORY_FREEZE_GUARD_KEY) { $env:VICTORY_FREEZE_GUARD_KEY = 'ctrl+alt+end' }
+    $env:VICTORY_FREEZE_GUARD_RESUME = '1'
+}
 foreach ($name in $Override.Keys) {
     if ($name -notlike 'VICTORY_*') { throw "-Override takes VICTORY_* names only: '$name'." }
     Set-Item -Path "Env:$name" -Value ([string]$Override[$name])
@@ -643,16 +659,57 @@ if ($NoGame) {
     exit 0
 }
 
+$titleTail = @()
+if ($TitleArgs.Count -gt 0) { $titleTail = @('--') + $TitleArgs }
+
+# (freezeguard #514) The freeze guard's watcher beside the game: a separate process, since a frozen game
+# cannot save itself. Off unless VICTORY_FREEZE_GUARD=1 or VICTORY_FREEZE_GUARD_KEY is set.
+$guard = $null
+$guardKey = $env:VICTORY_FREEZE_GUARD_KEY -and $env:VICTORY_FREEZE_GUARD_KEY -ne '0'
+if ($env:VICTORY_FREEZE_GUARD -eq '1' -or $guardKey) {
+    if (-not $env:VICTORY_FREEZE_GUARD_DIR) {
+        $env:VICTORY_FREEZE_GUARD_DIR = Join-Path $env:LOCALAPPDATA 'victory\freezeguard'
+    }
+    $guardDir = $env:VICTORY_FREEZE_GUARD_DIR
+    New-Item -ItemType Directory -Force -Path $guardDir | Out-Null
+    $gameLog = Join-Path $guardDir 'game.log'
+    $guard = Start-Process -FilePath $exe -PassThru -WindowStyle Minimized `
+        -ArgumentList @('guard', '--launcher', $PID, '--log', "`"$gameLog`"", '--dir', "`"$guardDir`"")
+    Write-Host "Freeze guard: watching (window 'victory guard', folder $guardDir)$(if ($guardKey) { "; $($env:VICTORY_FREEZE_GUARD_KEY) ends the game at once" })"
+}
+
 $prevErrorAction = $ErrorActionPreference
 try {
     $ErrorActionPreference = 'Continue'
-    if ($TitleArgs.Count -gt 0) {
-        $titleTail = @('--') + $TitleArgs
-        & $exe run $gameExe --execute @titleTail
-    } else {
-        & $exe run $gameExe --execute
-    }
+    do {
+        $again = $false
+        if ($guard) {
+            Remove-Item -LiteralPath (Join-Path $guardDir 'relaunch') -ErrorAction SilentlyContinue
+            # The game's log goes on to the console (or the caller's file) and into game.log for the evidence.
+            $logWriter = New-Object System.IO.StreamWriter($gameLog, $false, (New-Object System.Text.UTF8Encoding($false)))
+            $logWriter.AutoFlush = $true
+            try {
+                & $exe run $gameExe --execute @titleTail 2>&1 | ForEach-Object { $line = "$_"; $logWriter.WriteLine($line); $line }
+                $code = $LASTEXITCODE
+            } finally {
+                $logWriter.Dispose()
+            }
+            if (Test-Path -LiteralPath (Join-Path $guardDir 'relaunch')) {
+                $again = $true
+                $position = Join-Path $guardDir 'position.txt'
+                if ($env:VICTORY_FREEZE_GUARD_RESUME -eq '1' -and (Test-Path -LiteralPath $position)) {
+                    Copy-Item -LiteralPath $position -Destination (Join-Path $guardDir 'resume.txt') -Force
+                }
+                Copy-Item -LiteralPath $gameLog -Destination (Join-Path $guardDir 'game.before-freeze.log') -Force
+                Write-Host 'Freeze guard: the game froze and was ended; starting it again...'
+            }
+        } else {
+            & $exe run $gameExe --execute @titleTail
+            $code = $LASTEXITCODE
+        }
+    } while ($again)
 } finally {
     $ErrorActionPreference = $prevErrorAction
+    if ($guard -and -not $guard.HasExited) { Stop-Process -Id $guard.Id -ErrorAction SilentlyContinue }
 }
-exit $LASTEXITCODE
+exit $code
