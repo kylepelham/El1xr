@@ -61,7 +61,6 @@ from pathlib import Path
 
 import dev_abab
 import dev_early
-import dev_timeline
 import dev_until
 import dev_window
 
@@ -588,7 +587,6 @@ class Job:
     windows: list[tuple] = field(default_factory=list)
     measure_from: float = 0.0
     steps_at: float | None = None
-    timeline: dev_timeline.Timeline | None = None
     marks: dict[str, float] = field(default_factory=dict)
     flip: dev_abab.Flip | None = None
     same_spot: bool = False
@@ -755,8 +753,6 @@ class Server:
         m = SNAP_SAVED_RE.search(line)
         if m and job.phase == "snap":
             job.snaps.append(m.group(1).strip())
-        if m and job.phase == "timeline":
-            job.timeline.saved(m.group(1).strip(), elapsed)
         if job.phase == "measure" and elapsed >= job.measure_from:
             w = PACING_FULL_RE.search(line)
             if w:
@@ -986,20 +982,6 @@ class Server:
             self._finish(None)
         if job.phase == "abab":
             self._abab_step(job, elapsed)
-        if job.phase == "timeline":
-            self._timeline_step(job, elapsed)
-
-    def _timeline_step(self, job: Job, elapsed: float) -> None:
-        """A folded timeline request (tools/dev_timeline.py): its time and its snaps-at, then its snap or measure."""
-
-        def send(lines: list[str]) -> None:
-            self.seq += 1
-            job.seq = self.seq
-            self._send(lines)
-
-        if job.timeline.step(elapsed, send):
-            job.result["session_snaps"] = job.timeline.answer(self.d["results"] / job.req["id"])
-            self._snap_or_measure(job, elapsed)
 
     def _abab_segment(self, job: Job, elapsed: float) -> None:
         """Starts the next --abab segment: its mark line and, after the first (whose value went out with the
@@ -1093,14 +1075,6 @@ class Server:
         write_whole(dest / "abab.txt", "".join(row + "\n" for row in ab["table"]))
 
     def _snap_or_measure(self, job: Job, elapsed: float) -> None:
-        if job.req.get("timeline") and job.timeline is None:
-            # Its pad script and menu drive start now; its --seconds and --snaps-at count from here.
-            job.timeline = dev_timeline.Timeline(job.req["timeline"], elapsed)
-            self.seq += 1
-            job.seq = self.seq
-            self._send([f"mark request {job.req['id']} timeline"] + dev_timeline.lines(job.req["timeline"]))
-            self._next(job, "timeline", elapsed)
-            return
         if snap_count(job.req) > 0:
             note_adapting(job, elapsed)
             self.seq += 1
