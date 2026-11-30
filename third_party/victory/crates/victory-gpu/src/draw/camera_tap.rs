@@ -48,6 +48,9 @@ pub(super) enum Role {
     /// `PS_GaussianAberrativePrePass`: the full-screen blur behind a menu
     /// (weapon wheel), for `VICTORY_FG_BLUR_RESET`.
     ScreenBlur,
+    /// `CS_DeformControlPoints*`: a vehicle's damage moving its control
+    /// points, for `VICTORY_FG_DEFORM_RESET` and the window line.
+    Deform,
 }
 
 /// What a shader of this program name is to the camera.
@@ -64,6 +67,8 @@ pub(super) fn role_of(name: &str) -> Role {
         Role::SceneOut
     } else if name.starts_with("PS_GaussianAberrativePrePass") {
         Role::ScreenBlur
+    } else if name.contains("CS_DeformControlPoints") {
+        Role::Deform
     } else if crate::camera_diag::is_scaleform(name) {
         Role::UiDraw
     } else {
@@ -143,6 +148,7 @@ impl State {
                 Role::SceneOut => self.camera_scene_out(list, compute),
                 Role::UiDraw => self.camera_ui_draw(list, compute),
                 Role::ScreenBlur => crate::dlssg::note_screen_blur(),
+                Role::Deform => crate::dlssg::note_deform(),
                 r => {
                     self.camera_velocity(stage, compute);
                     self.camera_targets(list, stage, compute, r);
@@ -343,6 +349,7 @@ mod tests {
     fn roles_follow_the_program_names() {
         assert_eq!(role_of("PS_VelocityFill_4f86a26b_Wrapped"), Role::VelocityFill);
         assert_eq!(role_of("PS_GaussianAberrativePrePass_63207683_Wrapped"), Role::ScreenBlur);
+        assert_eq!(role_of("CS_DeformControlPointsCopyRegion_4f8b0160_Wrapped"), Role::Deform);
         assert_eq!(role_of("PS_LateComposite_f0b98a13_Wrapped"), Role::None);
         assert_eq!(
             role_of("deferred_to_gbuffer_fill:CS_2GBufFixupAndClearTemp_Velocity_2b5e7808_Wrapped"),

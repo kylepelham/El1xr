@@ -310,6 +310,21 @@ fn the_menu_blur_counts_for_its_frame_and_the_two_after() {
 }
 
 #[test]
+fn a_deformation_resets_for_its_frame_and_the_frames_after() {
+    assert!(!deform_recent(11, 10, 0), "off");
+    assert!(!deform_recent(0, 10, 8), "never deformed");
+    // Deformed in frame 10 (stored 11), 8 frames.
+    assert!(deform_recent(11, 10, 8));
+    assert!(deform_recent(11, 17, 8));
+    assert!(!deform_recent(11, 19, 8));
+}
+
+#[test]
+fn deform_reset_is_live() {
+    victory_core::settings::check_live("VICTORY_FG_DEFORM_RESET", "8", deform_reset_frames, 0, 8);
+}
+
+#[test]
 fn blur_reset_is_live() {
     victory_core::settings::check_live("VICTORY_FG_BLUR_RESET", "1", blur_reset_on, false, true);
 }

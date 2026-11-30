@@ -143,6 +143,8 @@ pub(super) const EXPERT: &[(&str, Apply)] = &[
     ("VICTORY_FAIL_DUMP", Apply::Restart),
     ("VICTORY_FAST_COPY", Apply::Restart),
     ("VICTORY_FAST_CORES", Apply::Restart),
+    ("VICTORY_FG_MV_DUMP", Apply::Restart),
+    ("VICTORY_FG_SHOTS", Apply::Restart),
     ("VICTORY_FIRSTLANE_OWN", Apply::Retranslate),
     ("VICTORY_FIRST_HALF", Apply::Retranslate),
     ("VICTORY_FLICKER_CATCH", Apply::Live),

@@ -114,6 +114,8 @@ struct Session {
     /// Presents of this window whose history was reset for the menu blur
     /// (`VICTORY_FG_BLUR_RESET=1`).
     blur_resets: u64,
+    /// Presents reset after a vehicle deformation (`VICTORY_FG_DEFORM_RESET`).
+    deform_resets: u64,
     reset_next: bool,
     last: Option<Upscaled>,
     /// An upscale tagged this frame's depth and motion.
@@ -215,6 +217,36 @@ pub(crate) fn note_screen_blur() {
 /// frame plus one, 0 never); the present can come either side of the count.
 fn blur_recent(seen: u64, now: u64) -> bool {
     seen != 0 && now < seen + 2
+}
+
+/// `VICTORY_FG_DEFORM_RESET=<frames>` (live, 0 off by default): DLSS-G's
+/// history reset on every present for `frames` frames after a vehicle's
+/// damage ran `CS_DeformControlPoints*`. Lead (skinbreak, a friend at
+/// DLSS 2x): a damaged car shows a second, undamaged outline in generated
+/// frames only, as if its motion vectors still pointed at the shape before
+/// the damage; a reset makes DLSS-G not warp by them.
+fn deform_reset_frames() -> u64 {
+    static N: victory_core::settings::Live = victory_core::settings::Live::new("VICTORY_FG_DEFORM_RESET", |v| {
+        v.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0).min(600)
+    });
+    N.get()
+}
+
+/// `crate::camera::frame()` a deformation last ran in, plus one (0: never);
+/// deformation dispatches since the last window line.
+static DEFORM_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DEFORM_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A `CS_DeformControlPoints*` dispatch (`draw::camera_tap`).
+pub(crate) fn note_deform() {
+    DEFORM_FRAME.store(crate::camera::frame() + 1, Ordering::Relaxed);
+    DEFORM_COUNT.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Whether frame `now` is within `frames` frames after a deformation
+/// (`seen`: its frame plus one, 0 never); `frames` 0: never.
+fn deform_recent(seen: u64, now: u64, frames: u64) -> bool {
+    frames > 0 && seen != 0 && now < seen + frames
 }
 
 /// Whether the title's window has the keyboard focus (DLSS-G generates only then).
@@ -520,8 +552,12 @@ fn start_after_init(
             st_generating: 0,
             st_since: Instant::now(),
             last_fpp: 0,
-            hwnd: hwnd.0 as isize,
+            hwnd: {
+                crate::fg_shots::start(hwnd.0 as isize);
+                hwnd.0 as isize
+            },
             blur_resets: 0,
+            deform_resets: 0,
             reset_next: true,
             last: None,
             upscaled_now: false,
@@ -622,6 +658,7 @@ pub(crate) fn tag_from_camera(list: &crate::host::HostList, point: crate::camera
         crate::camera_copy::move_to(list, &motion, SHADER_READ),
     ];
     tag_depth_motion(s, &list.list, &depth.texture, &motion.texture, render);
+    crate::fg_mv_dump::record(&list.list, &motion.texture, D3D12_RESOURCE_STATES(SHADER_READ as i32));
     for (t, b) in [&depth, &motion].into_iter().zip(back) {
         if let Some(before) = b {
             crate::camera_copy::move_to(list, t, before);
@@ -912,9 +949,14 @@ fn before_present_with(latest: Option<std::sync::Arc<FrameCamera>>) {
             c.reset = sl::TRUE;
             s.reset_next = false;
         }
-        if blur_reset_on() && blur_recent(SCREEN_BLUR_FRAME.load(Ordering::Relaxed), crate::camera::frame()) {
+        let now = crate::camera::frame();
+        if blur_reset_on() && blur_recent(SCREEN_BLUR_FRAME.load(Ordering::Relaxed), now) {
             c.reset = sl::TRUE;
             s.blur_resets += 1;
+        }
+        if deform_recent(DEFORM_FRAME.load(Ordering::Relaxed), now, deform_reset_frames()) {
+            c.reset = sl::TRUE;
+            s.deform_resets += 1;
         }
         let (mv, jit) = signs();
         c.mvec_scale = c.mvec_scale.map(|v| v * mv);
@@ -991,6 +1033,7 @@ pub(crate) fn after_present() {
     if !active() {
         return;
     }
+    crate::fg_mv_dump::after_present();
     let (sleep, marker, token, next_frame) = {
         let mut guard = SESSION.lock().unwrap_or_else(|e| e.into_inner());
         let Some(s) = guard.as_mut() else {
@@ -1048,6 +1091,8 @@ pub(crate) fn after_present() {
                 vram_mb = state.estimated_vram_usage_in_bytes >> 20,
                 focused = focused(s.hwnd),
                 blur_resets = s.blur_resets,
+                deform_frames = DEFORM_COUNT.swap(0, Ordering::Relaxed),
+                deform_resets = s.deform_resets,
                 aside = crate::dlssg_aside::on(),
                 aside_calls,
                 aside_skipped,
@@ -1055,6 +1100,7 @@ pub(crate) fn after_present() {
                 "DLSS-G: window"
             );
             s.blur_resets = 0;
+            s.deform_resets = 0;
             (s.real, s.generating, s.since) = (0, 0, Instant::now());
             (s.upscale_tags, s.camera_tags) = (0, 0);
             (s.held_tags, s.held_cameras) = (0, 0);
