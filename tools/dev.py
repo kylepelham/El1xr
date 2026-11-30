@@ -1245,11 +1245,18 @@ def cmd_gpud(args: argparse.Namespace) -> int:
         (SERVE_DIR / "stop").write_text("stop\n", encoding="utf-8")
         print("DEV gpud: stop asked: it ends after the request in hand (the game exits cleanly)")
         return 0
+    if args.reload_tools:
+        dev_serve.dirs(SERVE_DIR)
+        (SERVE_DIR / dev_gpud.RELOAD).write_text("reload\n", encoding="utf-8")
+        print("DEV gpud: reload asked: gpud starts again with the tools on disk at the next launch boundary "
+              "(the launch in hand and the queue are kept)")
+        return 0
     if args.bump:
         ok = dev_gpud.bump(SERVE_DIR, args.bump, args.priority)
         print(f"DEV gpud {'PASS' if ok else 'FAIL'} bump {args.bump}" + ("" if ok else " (not queued)"))
         return 0 if ok else 1
-    return dev_gpud.run_daemon(_ThisModule(), args)
+    return dev_gpud.run_reloading(lambda: dev_gpud.run_daemon(_ThisModule(), args), sys.argv,
+                                  out=lambda line: print(line, flush=True))
 
 
 def _ask_session(args: argparse.Namespace) -> dict | None:
@@ -2611,6 +2618,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_gpud = sub.add_parser("gpud", help="The one GPU owner: serves `dev.py ask` requests (tools/dev_gpud.py).")
     p_gpud.add_argument("--status", action="store_true", help="Session, build, queue with ETAs, last results.")
     p_gpud.add_argument("--stop", action="store_true", help="Ask the running gpud to stop after the request in hand.")
+    p_gpud.add_argument("--reload-tools", action="store_true",
+                        help="Ask the running gpud to start again with the tools on disk at its next launch boundary "
+                             "(a tools-only deploy; no session cut, queue kept).")
     p_gpud.add_argument("--bump", metavar="ID", help="Move a queued request ahead of all (or to --priority).")
     p_gpud.add_argument("--priority", choices=dev_gpud.PRIORITIES, help="With --bump: this class instead.")
     p_gpud.add_argument("--train", default=str(dev_gpud.DEFAULT_TRAIN), help="The train worktree (base session build).")
