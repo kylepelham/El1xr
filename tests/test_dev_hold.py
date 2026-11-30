@@ -83,6 +83,11 @@ def test_a_hold_that_cannot_be_confirmed_is_given_up_for_the_launch_not_per_requ
     assert not other.ready(req, 0.0, sent.append)
     other.line("trainer script: direct=never:on failed at_s=1 (MOD_DIRECT_NEVER: not in this build)")
     assert other.off and other.ready(req, 1.0, sent.append)
+    # The serve channel's own answer when the trainer has no such row (train build, 2026-11-30 17:14).
+    third = dev_hold.Hold(lambda _l: None)
+    assert not third.ready(req, 0.0, sent.append)
+    third.line("serve: request 9001 script direct=never:on failed (direct=never:on: direct: no such action)")
+    assert third.off and third.ready(req, 1.0, sent.append)
 
 
 def test_the_result_says_whether_the_hold_was_on(tmp_path):

@@ -857,6 +857,13 @@ def choose(root: Path, train: Path, ledger: Ledger, now: float | None = None) ->
     return group
 
 
+def base_yields(root: Path, train: Path, ledger: Ledger, now: float | None = None) -> bool:
+    """Whether the base session ends for a session request: as `choose` would decide now. A base session started
+    for a live request that waited too long serves the overdue live requests first (2026-11-30 17:18: it ended
+    at once, was chosen again, and booted 10+ times without serving anything)."""
+    return session_first(root) and choose(root, train, ledger, now) is not None
+
+
 # The daemon ------------------------------------------------------------------------------------------------------------
 
 
@@ -1102,7 +1109,7 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
         def base_end(elapsed: float, server=server, facts=facts) -> str | None:
             if (root / "stop").exists():
                 return "stop requested"
-            if session_first(root):
+            if base_yields(root, train, ledger):
                 return "a session request is next"
             if tests_turn(elapsed):
                 return f"card tests waiting (pids {facts['tests_waiting']})"
