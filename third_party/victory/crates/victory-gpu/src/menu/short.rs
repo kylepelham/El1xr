@@ -268,6 +268,8 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_PARALLEL_REFRESH", "Runs a submission's texture checks in parallel on helper threads."),
     ("VICTORY_PARTIAL_WRITE_REREAD", "Partly mapped textures re-read at once when guards see a write."),
     ("VICTORY_PC_CONTROLS", "Keyboard and mouse as PC controls: bindings per context, linear mouse look."),
+    ("VICTORY_PC_INVERT_Y", "PC controls: mouse up looks down."),
+    ("VICTORY_PC_MOUSE_SENS", "PC controls: how fast the camera turns for a mouse move."),
     ("VICTORY_PENDING_SHARED", "Read-only looks at pending shader writes share the lock across threads."),
     ("VICTORY_PICKED_OWN_SHOW", "Shows host-owned textures picked by index (terrain page table: black shore)."),
     ("VICTORY_PIPELINE_COMPILE_NO_WAIT", "Draws skip a pipeline being compiled instead of freezing the frame."),
