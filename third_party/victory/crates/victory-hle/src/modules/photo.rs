@@ -495,6 +495,7 @@ mod tests {
         victory_core::settings::set("VICTORY_PHOTO_SAVE", "").unwrap();
         assert_eq!(hr, S_OK);
         assert_eq!(&result[..12], b"el1xr-photo\0");
-        assert_eq!(result[12], 0xaa, "only the id is written");
+        assert_eq!(result[12], 0xaa, "the id's array past its NUL is left");
+        assert_eq!(u32::from_le_bytes(result[252..256].try_into().unwrap()), 1, "the SDR flag");
     }
 }
