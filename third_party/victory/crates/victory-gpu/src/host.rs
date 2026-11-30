@@ -6882,8 +6882,9 @@ fn push_refresh_step(
         Some((from, to)) => (from.min(address), to.max(end)),
         None => (address, end),
     });
+    let gap = refresh_runs::gap();
     match steps.last_mut() {
-        Some(ShadowStep::Refresh(from, to)) => {
+        Some(ShadowStep::Refresh(from, to)) if refresh_runs::joins(gap, *from, *to, address, end) => {
             (*from, *to) = ((*from).min(address), (*to).max(end))
         }
         _ => steps.push(ShadowStep::Refresh(address, end)),
@@ -6954,7 +6955,13 @@ impl<C: Clone> CopyOps<C> {
     fn take(&mut self) -> Vec<ShadowBatch<C>> {
         self.index.clear();
         self.last_ahead = (0, usize::MAX);
-        std::mem::take(&mut self.copies)
+        let mut copies = std::mem::take(&mut self.copies);
+        if let Some(gap) = refresh_runs::gap() {
+            for c in &mut copies {
+                refresh_runs::normalize(&mut c.steps, gap);
+            }
+        }
+        copies
     }
 }
 
@@ -8383,6 +8390,7 @@ impl Meter {
         crate::gpucost::log(frames, ms);
         crate::submit_chunk::line(frames);
         crate::copy_profile::line(frames);
+        crate::copy_again::line(frames);
         crate::watch::reservation_line(frames);
         crate::alias_later::line(frames);
         crate::list::sample_mask_line(frames);
@@ -8518,7 +8526,7 @@ impl Meter {
         });
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
-            crate::ramline::log();
+            crate::ramline::log_beside();
             tracing::info!(
                 "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made); \
                  {} writes of a view of another texture (it kept showing the old texture until then, VICTORY_KEEP_OTHER_VIEWS=0: null at once)",
@@ -9601,6 +9609,8 @@ mod step_reads;
 mod run_split;
 #[path = "host_scoped_flush.rs"]
 mod scoped_flush;
+#[path = "host_refresh_runs.rs"]
+mod refresh_runs;
 #[path = "host_keep_ahead.rs"]
 mod keep_ahead;
 #[path = "host_prelude_send.rs"]
