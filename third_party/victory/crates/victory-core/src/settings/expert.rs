@@ -269,6 +269,7 @@ pub(super) const EXPERT: &[(&str, Apply)] = &[
     ("VICTORY_MESH_PRIM_9BIT", Apply::Retranslate),
     ("VICTORY_MESH_TEST", Apply::Restart),
     ("VICTORY_MIRROR_COPY_FIRST", Apply::Live),
+    ("VICTORY_MIRROR_FAST", Apply::Live),
     ("VICTORY_MODULE_NAME_CLEARS_ERROR", Apply::Live),
     ("VICTORY_MOD_MENU_CENSUS", Apply::Restart),
     ("VICTORY_MOD_MENU_FOUND", Apply::Restart),
