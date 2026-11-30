@@ -82,6 +82,7 @@ pub(super) fn ranges(runs: &[&HostList]) -> Vec<(usize, usize)> {
     use crate::watch::ask_split::{self as split, add, add_us};
     crate::watch::look_skip::submission(runs.iter().map(|&list| std::ptr::from_ref(list) as usize));
     let started = std::time::Instant::now();
+    crate::refresh_skip::next_submission();
     if let Some(gap) = runs_gap() {
         let mut items: Vec<(usize, usize, usize)> = Vec::new();
         for list in runs {

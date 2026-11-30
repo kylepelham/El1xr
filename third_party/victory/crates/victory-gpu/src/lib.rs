@@ -347,6 +347,8 @@ mod card_compare_top;
 mod send_own_copied;
 #[cfg(windows)]
 mod wide_help;
+#[cfg(windows)]
+mod refresh_skip;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod trace_va;
 #[cfg(windows)]
