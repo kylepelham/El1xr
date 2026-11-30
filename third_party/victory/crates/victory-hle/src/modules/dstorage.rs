@@ -269,6 +269,25 @@ fn staging_limit(title: u64) -> u64 {
     staging_at_least(title, mb)
 }
 
+/// (hitchfree, MiniVI #249) `VICTORY_DSTORAGE_BCPACK_CAP=N` (0, the default: no cap): at most
+/// N BCPack reads decode at once. A BCPack decode is CPU work of tens of milliseconds; with all
+/// workers on them, small plain reads (geometry, interiors) wait behind them and the decodes
+/// take cores the frame wants. The workers left over take the other reads.
+fn bcpack_cap() -> usize {
+    let cap = bcpack_cap_of(std::env::var("VICTORY_DSTORAGE_BCPACK_CAP").ok().as_deref());
+    if cap != usize::MAX {
+        tracing::info!(cap, "dstorage: BCPack decodes capped (VICTORY_DSTORAGE_BCPACK_CAP)");
+    }
+    cap
+}
+
+fn bcpack_cap_of(value: Option<&str>) -> usize {
+    match value.and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(n) if n > 0 => n,
+        _ => usize::MAX,
+    }
+}
+
 /// [`staging_limit`] for `mb` MiB, kept to 2048.
 fn staging_at_least(title: u64, mb: u64) -> u64 {
     title.max(mb.min(2048) << 20)
@@ -443,8 +462,13 @@ struct Lanes {
     /// Bytes of staging held by running requests, and the limit.
     staged: u64,
     staging: u64,
-    /// A start waited for staging space since the last finish.
+    /// A start waited for staging space (or the BCPack cap) since the last finish.
     starved: bool,
+    /// BCPack reads running, the most that may (`VICTORY_DSTORAGE_BCPACK_CAP`; `usize::MAX`:
+    /// no cap), and starts that passed a BCPack read over for the cap since the debug line.
+    bcpack_running: usize,
+    bcpack_cap: usize,
+    bcpack_waits: u64,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
@@ -513,6 +537,9 @@ fn scheduler() -> Option<&'static Scheduler> {
                     staged: 0,
                     staging: staging_limit(STAGING),
                     starved: false,
+                    bcpack_running: 0,
+                    bcpack_cap: bcpack_cap(),
+                    bcpack_waits: 0,
                     clock: [0; 3],
                     now: 0,
                     lane_now: [0; 3],
@@ -669,6 +696,7 @@ impl Lanes {
                 arrays_trusted = TRUSTED.swap(0, Ordering::Relaxed),
                 staging_waits = std::mem::take(&mut self.refused),
                 bcpack_mb = self.bcpack.0 / 1_000_000,
+                bcpack_cap_waits = std::mem::take(&mut self.bcpack_waits),
                 bcpack_workers = format_args!("{:.2}", self.bcpack.1.as_secs_f64() / elapsed.as_secs_f64()),
                 waiting,
                 "dstorage: last {:.1} s",
@@ -682,10 +710,19 @@ impl Lanes {
 
     /// Starts the next read of the class with the least virtual time, from
     /// its lane that has started the fewest bytes, if the staging buffer
-    /// has room for it (or nothing else holds any).
+    /// has room for it (or nothing else holds any). With the BCPack cap
+    /// reached, lanes whose next read is BCPack are passed over.
     fn start(&mut self) -> Option<Job> {
-        let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
-        let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
+        let capped = self.bcpack_running >= self.bcpack_cap;
+        let ready = |l: &Lane| l.reads.front().is_some_and(|(_, r, _)| !capped || r.options & BCPACK == 0);
+        let busy = || self.lanes.iter().filter(|(_, l)| ready(l));
+        let Some((_, class)) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min() else {
+            if capped && self.lanes.values().any(|l| !l.reads.is_empty()) {
+                self.starved = true;
+                self.bcpack_waits += 1;
+            }
+            return None;
+        };
         let (_, _, id) = busy()
             .filter(|(_, l)| l.class == class)
             .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
@@ -701,6 +738,9 @@ impl Lanes {
         let (_, _, file) = lane.reads.pop_front()?;
         lane.running.insert(seq);
         self.staged += staging;
+        if request.options & BCPACK != 0 {
+            self.bcpack_running += 1;
+        }
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
         self.now = self.clock[class];
         self.clock[class] += size * COST[class];
@@ -717,6 +757,9 @@ impl Lanes {
 
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
         self.staged -= job.staging;
+        if job.request.options & BCPACK != 0 {
+            self.bcpack_running -= 1;
+        }
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
             lane.running.remove(&job.seq);
             if let Err(hr) = result {
@@ -1632,11 +1675,20 @@ fn filled(array: *const usize, n: usize) -> Vec<usize> {
         return pages;
     }
     let began = std::time::Instant::now();
-    // Tests run starved for CPU beside builds: give the filling thread longer there.
-    let most = std::time::Duration::from_millis(if cfg!(test) { 2000 } else { 100 });
-    while pages.contains(&0) && began.elapsed() < most {
+    let most = std::time::Duration::from_millis(100);
+    // Polls at least once, even when this thread was descheduled past the whole wait.
+    loop {
         std::thread::sleep(std::time::Duration::from_millis(2));
+        #[cfg(test)]
+        WHILE_WAITING.with(|title| {
+            if let Some(title) = title.borrow_mut().as_mut() {
+                title();
+            }
+        });
         pages = read();
+        if !pages.contains(&0) || began.elapsed() >= most {
+            break;
+        }
     }
     let late = LATE.fetch_add(1, Ordering::Relaxed) + 1;
     if late <= 8 || late.is_power_of_two() {
@@ -1653,6 +1705,13 @@ fn filled(array: *const usize, n: usize) -> Vec<usize> {
         last.get_or_insert_with(HashMap::new).insert(array as usize, pages.clone());
     }
     pages
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs on each poll while [`filled`] waits for a page number: a test's title, filling
+    /// its array only once the wait has begun.
+    static WHILE_WAITING: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Queues that submitted themselves, half full (diagnostics).
@@ -1832,15 +1891,25 @@ mod tests {
     #[test]
     fn a_page_array_filled_late_is_waited_for() {
         let array: &'static [std::sync::atomic::AtomicUsize] = Box::leak(Box::new([std::sync::atomic::AtomicUsize::new(7), std::sync::atomic::AtomicUsize::new(0)]));
-        let title = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-            array[1].store(8, Ordering::Release);
+        // The title fills the array once the request is waiting on it, from its first poll:
+        // the wait, not the scheduler, decides whether the page is seen.
+        let polls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counted = std::rc::Rc::clone(&polls);
+        WHILE_WAITING.with(|title| {
+            *title.borrow_mut() = Some(Box::new(move || {
+                counted.set(counted.get() + 1);
+                if counted.get() == 1 {
+                    array[1].store(8, Ordering::Release);
+                }
+            }))
         });
         assert_eq!(filled(array.as_ptr().cast(), 2), [7, 8]);
-        title.join().unwrap();
+        assert_eq!(polls.get(), 1, "the wait ends on the poll that sees the page");
         // One never filled is given up on.
         array[0].store(0, Ordering::Release);
         assert_eq!(filled(array.as_ptr().cast(), 2), [0, 8]);
+        assert!(polls.get() > 1, "the never-filled page was polled for");
+        WHILE_WAITING.with(|title| title.borrow_mut().take());
     }
 
     #[test]
@@ -1978,6 +2047,9 @@ mod tests {
             staged: 0,
             staging,
             starved: false,
+            bcpack_running: 0,
+            bcpack_cap: usize::MAX,
+            bcpack_waits: 0,
             clock: [0; 3],
             now: 0,
             lane_now: [0; 3],
@@ -1993,6 +2065,56 @@ mod tests {
         (r.destination_size, r.source_size) = (size, size);
         let lane = lanes.lanes.get_mut(&id).unwrap();
         lane.unsubmitted.push(Command::Read(r, file_hold::FileHold::default()));
+    }
+
+    #[test]
+    fn the_bcpack_cap_is_off_unless_asked() {
+        assert_eq!(bcpack_cap_of(None), usize::MAX);
+        assert_eq!(bcpack_cap_of(Some("0")), usize::MAX);
+        assert_eq!(bcpack_cap_of(Some("x")), usize::MAX);
+        assert_eq!(bcpack_cap_of(Some(" 4 ")), 4);
+    }
+
+    #[test]
+    fn plain_reads_pass_bcpack_reads_held_by_the_cap() {
+        let mut l = lanes(STAGING);
+        l.bcpack_cap = 1;
+        l.lanes.insert(0, Lane::new(1, 64));
+        l.lanes.insert(1, Lane::new(1, 64));
+        read(&mut l, 0, BCPACK, 100);
+        read(&mut l, 0, BCPACK, 100);
+        read(&mut l, 1, 0, 100);
+        l.submit(0);
+        l.submit(1);
+        let first = l.start().unwrap();
+        assert_eq!((first.lane, first.request.options & BCPACK != 0), (0, true));
+        let plain = l.start().unwrap();
+        assert_eq!((plain.lane, plain.request.options & BCPACK), (1, 0));
+        assert!(l.start().is_none(), "the second BCPack read waits for the first");
+        assert!(l.starved);
+        assert_eq!(l.bcpack_waits, 1);
+        l.finish(&plain, Ok(()));
+        assert!(l.start().is_none());
+        l.finish(&first, Ok(()));
+        let second = l.start().unwrap();
+        assert_eq!((second.lane, l.bcpack_running), (0, 1));
+        l.finish(&second, Ok(()));
+        assert_eq!(l.bcpack_running, 0);
+    }
+
+    #[test]
+    fn without_the_cap_bcpack_reads_start_as_before() {
+        let mut l = lanes(STAGING);
+        l.lanes.insert(0, Lane::new(1, 64));
+        for _ in 0..3 {
+            read(&mut l, 0, BCPACK, 100);
+        }
+        l.submit(0);
+        let jobs: Vec<Job> = (0..3).map(|_| l.start().unwrap()).collect();
+        assert_eq!(l.bcpack_running, 3);
+        assert_eq!(l.bcpack_waits, 0);
+        jobs.iter().for_each(|j| l.finish(j, Ok(())));
+        assert_eq!(l.bcpack_running, 0);
     }
 
     #[test]

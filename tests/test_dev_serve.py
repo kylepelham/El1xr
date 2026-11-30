@@ -31,9 +31,10 @@ def pace(fps=30.0, p50=33.0, p99=50.0, mx=80.0, over=0):
 class Game:
     """Plays the game's side: answers every .req in the inbox as victory-gpu `serve.rs` would."""
 
-    def __init__(self, root, refuse=()):
+    def __init__(self, root, refuse=(), why="VICTORY_X is Restart, not Live"):
         self.inbox = root / "inbox"
         self.refuse = refuse
+        self.why = why
         self.seen = []
 
     def answer(self):
@@ -45,7 +46,7 @@ class Game:
             out = []
             for x in lines:
                 bad = any(x.startswith(r) for r in self.refuse)
-                out.append(f"serve: request {seq} {x} " + ("failed (VICTORY_X is Restart, not Live)" if bad else "ok"))
+                out.append(f"serve: request {seq} {x} " + (f"failed ({self.why})" if bad else "ok"))
             out.append(f"serve: request {seq} done")
             (self.inbox / f"{seq}.out").write_text("\n".join(out) + "\n", encoding="utf-8")
             req.unlink()
@@ -470,3 +471,46 @@ def test_dev_py_serve_nudges_unless_told_not_to(tmp_path, monkeypatch):
     assert seen[-1]["VICTORY_PAD_SCRIPT"].startswith("LT@5+1;RX+@20+0.05;")
     assert dev.main(["serve", "--no-nudge"]) == 0
     assert "VICTORY_PAD_SCRIPT" not in seen[-1]
+
+
+@pytest.mark.parametrize("field", ["value", "name", "script", "unset", "cr", "nul", "u2028"])
+def test_a_line_break_in_any_value_is_refused_before_it_reaches_the_game(tmp_path, field):
+    sets, script, unset = {"VICTORY_A": "1"}, "teleport=1,2,3", []
+    if field == "value":
+        sets = {"VICTORY_A": "1\nexit"}
+    elif field == "name":
+        sets = {"VICTORY_A\nexit\nset VICTORY_B": "1"}
+    elif field == "script":
+        script = "teleport=1,2,3\nexit"
+    elif field == "unset":
+        unset = ["VICTORY_A\nexit"]
+    elif field == "cr":
+        sets = {"VICTORY_A": "1\rexit"}
+    elif field == "nul":
+        sets = {"VICTORY_A": "1\x00"}
+    else:
+        script = "teleport=1,2,3\u2028exit"
+    root = tmp_path / "serve"
+    req = {"id": "20261130T000000000-j", "job": "j", "script": script, "set": sets, "unset": unset,
+           "settle": "none", "snaps": 0, "measure_s": 0, "queued_at": 0.0}
+    with pytest.raises(dev_serve.AskError, match="line break or control character"):
+        dev_serve.queue_request(root, req)
+    assert not root.exists() or not list((root / "queue").glob("*"))
+    dev_serve.dirs(root)
+    # Written by hand (or an older ask) straight into the queue: the server fails it and sends the game nothing.
+    dev_serve.write_whole(root / "queue" / f"{req['id']}.json", json.dumps(req))
+    s, printed = server(tmp_path)
+    game = Game(root)
+    s.feed(window(), 30.0)
+    game.answer()
+    assert game.seen == [], "no .req went to the game"
+    r = json.loads((root / "results" / f"{req['id']}.json").read_text())
+    assert not r["ok"] and "line break or control character" in r["error"]
+
+
+def test_send_drops_a_line_with_a_control_character(tmp_path):
+    s, printed = server(tmp_path)
+    s._send(["mark request x begin", "set VICTORY_A=1\nexit"])
+    seen = Game(tmp_path / "serve")
+    seen.answer()
+    assert seen.seen == [["mark request x begin"]] and "not sent" in printed[-1]
