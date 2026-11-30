@@ -1,12 +1,15 @@
-//! The launcher window: its state, the work it starts in the background and
-//! the tab bar. Each page draws itself in its own file.
+//! The launcher window: its state, the work it starts in the background, and
+//! the three views: first-run setup, home (Play) and settings.
 
 mod advanced;
-mod graphics;
+mod firstrun;
 mod help;
-mod play;
-mod setup;
+mod home;
+mod motion;
+mod pc;
+mod settings;
 pub mod theme;
+mod titlebar;
 mod widgets;
 
 use std::collections::BTreeMap;
@@ -17,36 +20,53 @@ use el1xr_launcher::caps::{self, Adapter};
 use el1xr_launcher::config::{self, Config};
 use el1xr_launcher::install::{self, Install, LauncherInfo};
 use el1xr_launcher::launch::{self, Plan, Runner};
-use el1xr_launcher::process::{self, Running};
-use el1xr_launcher::system::Memory;
 use el1xr_launcher::probe;
-use gpui::prelude::FluentBuilder;
+use el1xr_launcher::process::{self, Running};
+use el1xr_launcher::source::Build;
+use el1xr_launcher::system::Memory;
+use el1xr_launcher::textedit::TextEdit;
 use gpui::{
-    Context, FocusHandle, InteractiveElement, IntoElement, StatefulInteractiveElement, ParentElement, PathPromptOptions, Render, SharedString,
-    Styled, Window, div, px,
+    AnimationExt, Context, FocusHandle, IntoElement, ParentElement, PathPromptOptions, Render, SharedString, Styled,
+    Window, div, px,
 };
 
-use el1xr_launcher::source::Build;
+use motion::{MEDIUM, Motion, anim};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tab {
-    Play,
+pub enum View {
+    FirstRun,
+    Home,
+    Settings,
+}
+
+/// Where the window opens (`--tab`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Start {
+    Default,
+    Home,
+    FirstRun,
+    Settings(Section),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Section {
     Graphics,
+    Game,
+    Pc,
+    Source,
     Advanced,
-    Setup,
     Help,
 }
 
-impl Tab {
-    const ALL: [Tab; 5] = [Tab::Play, Tab::Graphics, Tab::Advanced, Tab::Setup, Tab::Help];
-
-    fn label(self) -> &'static str {
+impl Section {
+    pub fn label(self) -> &'static str {
         match self {
-            Tab::Play => "Play",
-            Tab::Graphics => "Graphics",
-            Tab::Advanced => "Advanced",
-            Tab::Setup => "Setup",
-            Tab::Help => "If it crashes",
+            Section::Graphics => "Graphics",
+            Section::Game => "Game",
+            Section::Pc => "Folders and PC",
+            Section::Source => "Source",
+            Section::Advanced => "Advanced",
+            Section::Help => "If it crashes",
         }
     }
 }
@@ -63,12 +83,14 @@ pub struct Pc {
 /// A text being typed into an Advanced switch.
 pub struct Edit {
     pub name: &'static str,
-    pub text: String,
+    pub text: TextEdit,
 }
 
 pub struct Launcher {
     pub cfg: Config,
-    pub tab: Tab,
+    pub view: View,
+    pub section: Section,
+    pub step: usize,
     pub pc: Option<Pc>,
     pub install: Option<Install>,
     pub info: LauncherInfo,
@@ -84,6 +106,8 @@ pub struct Launcher {
     pub build: Option<Build>,
     pub branches: Option<Result<(String, Vec<String>), String>>,
     pub note: Option<String>,
+    pub motion: Motion,
+    pub version: String,
 }
 
 impl Launcher {
@@ -97,7 +121,9 @@ impl Launcher {
         }
         let mut this = Launcher {
             cfg,
-            tab: Tab::Play,
+            view: View::Home,
+            section: Section::Graphics,
+            step: 0,
             pc: None,
             install: None,
             info: LauncherInfo::parse(install::EMBEDDED_LAUNCHER),
@@ -112,11 +138,42 @@ impl Launcher {
             build: None,
             branches: None,
             note: None,
+            motion: Motion::default(),
+            version: install::version(),
         };
         this.find_install(cx);
+        if !this.cfg.setup_done || this.missing().is_some() {
+            this.view = View::FirstRun;
+        }
         this.probe(cx);
         this.ticker(cx);
         this
+    }
+
+    pub fn start_at(&mut self, start: Start) {
+        match start {
+            Start::Default => {}
+            Start::Home => self.view = View::Home,
+            Start::FirstRun => self.view = View::FirstRun,
+            Start::Settings(s) => {
+                self.view = View::Settings;
+                self.section = s;
+            }
+        }
+    }
+
+    pub fn go(&mut self, view: View) {
+        if self.view != view {
+            self.view = view;
+            self.edit = None;
+            self.motion.view_seq += 1;
+        }
+    }
+
+    pub fn open_section(&mut self, section: Section) {
+        self.section = section;
+        self.edit = None;
+        self.motion.section_seq += 1;
     }
 
     fn probe(&mut self, cx: &mut Context<Self>) {
@@ -159,20 +216,29 @@ impl Launcher {
         .detach();
     }
 
-    /// The script to run: the El1xr folder's own, else the copy built into this app.
+    /// The script to run: the El1xr folder's own, else the copy built into this app,
+    /// written into the package's tools\ (so it finds VERSION and vendor\) or the app's folder.
     pub fn script_path(&self) -> std::io::Result<PathBuf> {
         if let Some(p) = self.install.as_ref().and_then(Install::launcher_path).filter(|p| p.is_file()) {
             return Ok(p);
         }
-        let p = config::app_dir().join("lancer_victory.ps1");
-        std::fs::create_dir_all(config::app_dir())?;
-        if std::fs::read_to_string(&p).ok().as_deref() != Some(install::EMBEDDED_LAUNCHER) {
-            std::fs::write(&p, install::EMBEDDED_LAUNCHER)?;
+        let write = |dir: PathBuf| -> std::io::Result<PathBuf> {
+            std::fs::create_dir_all(&dir)?;
+            let p = dir.join("lancer_victory.ps1");
+            if std::fs::read_to_string(&p).ok().as_deref() != Some(install::EMBEDDED_LAUNCHER) {
+                std::fs::write(&p, install::EMBEDDED_LAUNCHER)?;
+            }
+            Ok(p)
+        };
+        if let Some(Install::Package { dir, .. }) = &self.install
+            && let Ok(p) = write(dir.join("tools"))
+        {
+            return Ok(p);
         }
-        Ok(p)
+        write(config::app_dir())
     }
 
-    /// Twice a second: the running game, the build and the log's last lines.
+    /// Twice a second while something runs: the game, the build and the log's last lines.
     fn ticker(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             loop {
@@ -191,9 +257,9 @@ impl Launcher {
             self.tail = process::tail(&run.log, 4);
             if let Some(status) = run.poll() {
                 self.ended = Some(match status.code() {
-                    Some(0) => "The game ended.".into(),
-                    Some(c) => format!("The game stopped with code {c}. See If it crashes."),
-                    None => "The game was stopped.".into(),
+                    Some(0) => "Game closed".into(),
+                    Some(c) => format!("The game stopped (code {c})"),
+                    None => "Stopped".into(),
                 });
                 self.running = None;
             }
@@ -219,9 +285,20 @@ impl Launcher {
 
     pub fn game_ok(&self) -> Result<(), String> {
         match &self.cfg.game_dir {
-            None => Err("Choose the game folder.".into()),
+            None => Err("Game folder not found".into()),
             Some(dir) => install::check_game_dir(dir),
         }
+    }
+
+    /// What stops Play, in a few words.
+    pub fn missing(&self) -> Option<String> {
+        if let Err(e) = self.game_ok() {
+            return Some(e);
+        }
+        if self.install.is_none() {
+            return Some("El1xr files not found".into());
+        }
+        None
     }
 
     pub fn runner(&self) -> Runner {
@@ -244,19 +321,15 @@ impl Launcher {
         launch::plan(&self.cfg, self.card(), &self.info, &self.runner())
     }
 
-    pub fn play(&mut self, _cx: &mut Context<Self>) {
+    pub fn play(&mut self) {
         if self.running.is_some() {
             return;
         }
-        if let Err(e) = self.game_ok() {
-            self.note = Some(e);
+        if let Some(m) = self.missing() {
+            self.note = Some(m);
             return;
         }
         let Some(game) = self.cfg.game_dir.clone() else { return };
-        if self.install.is_none() {
-            self.note = Some("Choose the El1xr folder (the one with victory.exe) on the Setup page.".into());
-            return;
-        }
         let started = self.script_path().and_then(|script| Running::start(&script, &game, &self.plan(), &log_dir()));
         match started {
             Ok(run) => {
@@ -266,18 +339,30 @@ impl Launcher {
                 self.note = None;
                 self.tail.clear();
             }
-            Err(e) => self.note = Some(format!("Could not start the launcher: {e}")),
+            Err(e) => self.note = Some(format!("Could not start: {e}")),
+        }
+    }
+
+    /// `--demo-starting`: the starting state with a stand-in script that only waits (screenshots; no game).
+    pub fn demo_start(&mut self) {
+        let dir = std::env::temp_dir().join("el1xr-demo");
+        let script = dir.join("wait.ps1");
+        let started = std::fs::create_dir_all(&dir)
+            .and_then(|_| std::fs::write(&script, "param([string]$GameDir)\r\nWrite-Output 'Starting VIctory'\r\nStart-Sleep 60\r\n"))
+            .and_then(|_| Running::start(&script, &dir, &Plan::default(), &dir));
+        if let Ok(run) = started {
+            self.running = Some(run);
         }
     }
 
     pub fn stop(&mut self) {
         if let Some(mut run) = self.running.take() {
             run.stop();
-            self.ended = Some("The game was stopped.".into());
+            self.ended = Some("Stopped".into());
         }
     }
 
-    /// Asks for a folder, then hands it to `then`.
+    /// Asks for a folder with Windows' folder dialog, then hands it to `then`.
     pub fn choose_folder(&mut self, cx: &mut Context<Self>, then: fn(&mut Launcher, PathBuf, &mut Context<Launcher>)) {
         let rx = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: None });
         cx.spawn(async move |this, cx| {
@@ -292,17 +377,6 @@ impl Launcher {
             }
         })
         .detach();
-    }
-
-    fn status(&self) -> (SharedString, gpui::Rgba) {
-        if let Some(run) = &self.running {
-            let s = run.started.elapsed().as_secs();
-            return (format!("Running {}:{:02}", s / 60, s % 60).into(), theme::accent());
-        }
-        if self.game_ok().is_err() || self.install.is_none() {
-            return ("Not set up".into(), theme::warn());
-        }
-        ("Ready".into(), theme::muted())
     }
 }
 
@@ -319,46 +393,20 @@ fn default_el1xr_dir() -> Option<PathBuf> {
 
 impl Render for Launcher {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (status, color) = self.status();
-        let mut tabs = div().flex().flex_row().gap(px(22.)).h_full().items_end();
-        for tab in Tab::ALL {
-            let on = self.tab == tab;
-            tabs = tabs.child(
-                div()
-                    .id(tab.label())
-                    .pb(px(10.))
-                    .border_b_2()
-                    .border_color(if on { gpui::Hsla::from(theme::accent()) } else { gpui::transparent_black() })
-                    .text_color(if on { theme::text() } else { theme::muted() })
-                    .cursor_pointer()
-                    .hover(|s| s.text_color(theme::text()))
-                    .child(tab.label())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.tab = tab;
-                        this.edit = None;
-                        cx.notify();
-                    })),
-            );
+        if self.motion.moving() {
+            window.request_animation_frame();
         }
-        let top = div()
-            .flex()
-            .flex_row()
-            .items_end()
-            .h(px(52.))
-            .px(px(28.))
-            .border_b_1()
-            .border_color(theme::line())
-            .child(div().pb(px(10.)).mr(px(36.)).text_size(px(18.)).font_weight(gpui::FontWeight::SEMIBOLD).child("El1xr"))
-            .child(tabs)
-            .child(div().flex_1())
-            .child(div().pb(px(10.)).text_color(color).child(status));
-        let page = match self.tab {
-            Tab::Play => play::render(self, cx).into_any_element(),
-            Tab::Graphics => graphics::render(self, cx).into_any_element(),
-            Tab::Advanced => advanced::render(self, window, cx).into_any_element(),
-            Tab::Setup => setup::render(self, cx).into_any_element(),
-            Tab::Help => help::render(self, cx).into_any_element(),
+        let (body, dx) = match self.view {
+            View::FirstRun => (firstrun::render(self, cx).into_any_element(), 0.),
+            View::Home => (home::render(self, cx).into_any_element(), -16.),
+            View::Settings => (settings::render(self, window, cx).into_any_element(), 24.),
         };
+        let seq = self.motion.view_seq;
+        let body = div().flex_1().min_h_0().flex().relative().child(body).with_animation(
+            SharedString::from(format!("view-{seq}")),
+            anim(MEDIUM),
+            move |el, t| el.opacity(t).left(px(dx * (1. - t))),
+        );
         div()
             .size_full()
             .flex()
@@ -366,11 +414,8 @@ impl Render for Launcher {
             .bg(theme::bg())
             .text_color(theme::text())
             .font_family(theme::FONT)
-            .text_size(px(14.))
-            .child(top)
-            .child(div().flex_1().min_h_0().child(page))
-            .when_some(self.note.clone(), |d, note| {
-                d.child(div().px(px(28.)).py(px(8.)).border_t_1().border_color(theme::line()).text_color(theme::warn()).child(note))
-            })
+            .text_size(px(theme::T_BODY))
+            .child(titlebar::render(self, window, cx))
+            .child(body)
     }
 }

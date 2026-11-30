@@ -12,27 +12,24 @@ pub enum Preset {
     #[default]
     Balanced,
     Performance,
-    LowMemory,
 }
 
 impl Preset {
-    pub const ALL: [Preset; 4] = [Preset::Quality, Preset::Balanced, Preset::Performance, Preset::LowMemory];
+    pub const ALL: [Preset; 3] = [Preset::Quality, Preset::Balanced, Preset::Performance];
 
     pub fn label(self) -> &'static str {
         match self {
-            Preset::Quality => "Quality",
+            Preset::Quality => "Best looking",
             Preset::Balanced => "Balanced",
-            Preset::Performance => "Performance",
-            Preset::LowMemory => "Low memory",
+            Preset::Performance => "Smoothest",
         }
     }
 
     pub fn help(self) -> &'static str {
         match self {
-            Preset::Quality => "Best picture, about half the frame rate.",
-            Preset::Balanced => "The measured default set.",
-            Preset::Performance => "Renders at half size and upscales: more frames.",
-            Preset::LowMemory => "Smaller pools and caches for 32 GB PCs and 12 GB cards.",
+            Preset::Quality => "Sharpest picture, fewer frames",
+            Preset::Balanced => "Recommended",
+            Preset::Performance => "More frames, softer picture",
         }
     }
 }
@@ -147,6 +144,10 @@ pub struct Config {
     /// `VICTORY_CACHE_DIR`; unset: `%LOCALAPPDATA%\victory\cache`.
     pub cache_dir: Option<PathBuf>,
     pub preset: Preset,
+    /// Smaller pools and caches, for 32 GB PCs and 12 GB cards.
+    pub low_memory: bool,
+    /// The first-run setup was finished once.
+    pub setup_done: bool,
     pub ray_tracing: RayTracing,
     pub upscaler: Upscaler,
     pub render_quality: RenderQuality,
@@ -174,6 +175,8 @@ impl Default for Config {
             el1xr_dir: None,
             cache_dir: None,
             preset: Preset::Balanced,
+            low_memory: false,
+            setup_done: false,
             ray_tracing: RayTracing::Off,
             upscaler: Upscaler::Game,
             render_quality: RenderQuality::Quality,
@@ -213,10 +216,16 @@ impl Config {
         }
     }
 
-    /// Everything back to the defaults, keeping the folders.
+    /// Everything back to the defaults, keeping the folders and the finished setup.
     pub fn reset_choices(&mut self) {
         let keep = (self.game_dir.take(), self.el1xr_dir.take(), self.cache_dir.take());
-        *self = Config { game_dir: keep.0, el1xr_dir: keep.1, cache_dir: keep.2, ..Config::default() };
+        *self = Config {
+            game_dir: keep.0,
+            el1xr_dir: keep.1,
+            cache_dir: keep.2,
+            setup_done: self.setup_done,
+            ..Config::default()
+        };
     }
 
     pub fn load(path: &Path) -> Config {

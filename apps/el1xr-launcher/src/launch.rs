@@ -72,13 +72,13 @@ pub fn plan(cfg: &Config, card: Option<&Adapter>, info: &LauncherInfo, runner: &
                 p.flag("Fps60");
             }
         }
-        Preset::LowMemory => {
-            if info.low_memory_profile {
-                p.env.insert("VICTORY_LOW_MEMORY".into(), "1".into());
-            } else {
-                p.flag("Quality");
-                p.notes.push("This launcher has no low-memory profile: Quality's smaller pools are used.".into());
-            }
+    }
+    if cfg.low_memory {
+        if info.low_memory_profile {
+            p.env.insert("VICTORY_LOW_MEMORY".into(), "1".into());
+        } else if cfg.preset != Preset::Quality {
+            p.flag("Quality");
+            p.notes.push("Low memory uses the Best looking set's smaller pools here.".into());
         }
     }
 

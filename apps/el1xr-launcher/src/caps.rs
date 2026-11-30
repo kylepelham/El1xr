@@ -84,7 +84,7 @@ pub fn rtx_generation(name: &str) -> Option<u32> {
     }
     if token.len() == 4 && token.bytes().all(|b| b.is_ascii_digit()) {
         let generation: u32 = token[..2].parse().ok()?;
-        if (20..=90).contains(&generation) && generation % 10 == 0 && !up.contains("QUADRO") {
+        if (20..=90).contains(&generation) && generation.is_multiple_of(10) && !up.contains("QUADRO") {
             return Some(generation);
         }
     }

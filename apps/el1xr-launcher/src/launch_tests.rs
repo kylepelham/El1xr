@@ -39,7 +39,8 @@ fn presets_map_to_the_launchers_switches() {
     assert_eq!(p.overrides["VICTORY_DLSS_PRESET"], "k");
     assert_eq!(p.overrides[sharpen_variable()], "0.3");
 
-    cfg.apply_preset(Preset::LowMemory, true);
+    cfg.apply_preset(Preset::Balanced, true);
+    cfg.low_memory = true;
     let low = plan(&cfg, Some(&rtx5090()), &info(), &Runner::default());
     let with_profile = LauncherInfo { low_memory_profile: true, ..info() };
     let low_profile = plan(&cfg, Some(&rtx5090()), &with_profile, &Runner::default());

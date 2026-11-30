@@ -11,3 +11,4 @@ pub mod process;
 pub mod source;
 pub mod switches;
 pub mod system;
+pub mod textedit;

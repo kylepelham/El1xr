@@ -28,11 +28,9 @@ impl Install {
             return Some(Install::Source { root: root.to_path_buf() });
         }
         let victory = dir.join(VICTORY_EXE);
-        victory.is_file().then(|| Install::Package {
-            dir: dir.to_path_buf(),
-            victory,
-            launcher: Some(dir.join(LAUNCHER)).filter(|p| p.is_file()),
-        })
+        // The package keeps the script in tools\ (it takes its parent as the package root: VERSION, vendor\).
+        let launcher = [dir.join("tools").join(LAUNCHER), dir.join(LAUNCHER)].into_iter().find(|p| p.is_file());
+        victory.is_file().then(|| Install::Package { dir: dir.to_path_buf(), victory, launcher })
     }
 
     pub fn is_source(&self) -> bool {
@@ -73,6 +71,17 @@ impl Install {
             Install::Source { root } => Some(root.join("tools").join(LAUNCHER)),
         }
     }
+}
+
+/// The El1xr version: `VERSION` beside this app, else the one the release build set, else `dev`.
+pub fn version() -> String {
+    let beside = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("VERSION")));
+    beside
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .or_else(|| option_env!("EL1XR_VERSION").map(str::to_string))
+        .unwrap_or_else(|| "dev".into())
 }
 
 fn is_checkout(dir: &Path) -> bool {
@@ -164,6 +173,11 @@ mod tests {
         assert!(!found.is_source());
         assert_eq!(found.built_exe(), pkg.join("victory.exe"));
         assert_eq!(found.launcher_text(), EMBEDDED_LAUNCHER);
+        std::fs::write(pkg.join("lancer_victory.ps1"), "beside").unwrap();
+        assert_eq!(Install::find(&pkg).unwrap().launcher_text(), "beside");
+        std::fs::create_dir_all(pkg.join("tools")).unwrap();
+        std::fs::write(pkg.join("tools/lancer_victory.ps1"), "tools").unwrap();
+        assert_eq!(Install::find(&pkg).unwrap().launcher_path(), Some(pkg.join("tools/lancer_victory.ps1")));
 
         let repo = tmp.path().join("El1xr");
         std::fs::create_dir_all(repo.join("tools")).unwrap();
