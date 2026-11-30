@@ -465,6 +465,8 @@ pub use defrag::log_defrag_counters;
 #[cfg(windows)]
 pub use host::on_failure;
 #[cfg(windows)]
+pub use screenshot::request_photo;
+#[cfg(windows)]
 pub use inplace::{before_virtual_free, free_hook_on, free_with_eviction, note_err87, title_memory_freeing, title_memory_section, title_memory_view};
 #[cfg(windows)]
 pub use wc_skip::title_memory_reserved;

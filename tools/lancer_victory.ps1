@@ -458,6 +458,7 @@ if (-not $NoTunedSettings) {
         VICTORY_TRAINER_VMCALL           = '1'         # modmenu r28/r29: F8 Spawn ped / Spawn vehicle run on a script thread (proven 27a/27c)
         VICTORY_HELPERS_ANY_CORE         = '1'         # submitpipe: refresh helpers on any core (ABAB flush wait -1.3/-1.8 ms, fps 17.5 -> 22.4)
         VICTORY_MEMO_TEXTURE_GEN         = '1'         # tablereuse r2: a texture let-go stales only its memo entries (ABAB -6..-23% us/bind)
+        VICTORY_PHOTO_SAVE               = '1'         # photomode #502: Photo Studio (hold A) saves to Pictures\GTA VI (pair OFF 162120066 'screenshot not taken' / ON 162120077 two 3840x2160 PNGs, no HUD)
         VICTORY_MEMO_WIDE                = '1'         # tablereuse r3: 64k-slot per-thread view memo (wraps -90%, misses -2..-5 pts)
         VICTORY_SIM_FREE_STEP            = '1'
         VICTORY_SHADER_KEY_NORMAL        = '1'
@@ -480,6 +481,7 @@ if (-not $NoTunedSettings) {
         VICTORY_PRIORITY_LIVE            = '1'         # base.env KEEP: thread priorities follow the switches while running
         VICTORY_SHADOW_FAST              = '1'         # base.env KEEP (ABAB in STATE 2026-11-30)
         VICTORY_KEEP_PER_LIST            = '1'         # base.env KEEP (ABAB in STATE 2026-11-30)
+        VICTORY_REAL_OCCLUSION_STRICT    = '1'         # auditfix r6: overlapping occlusion queries no longer cut short (320-394 per segment -> 0), visible objects no longer culled; fps same
         VICTORY_REFUSAL_RELIEF           = '1'         # lowmem r26: on an out-of-memory refusal, pools free their empty blocks (no-op until memory runs out)
         VICTORY_UPLOAD_REFUSAL_SURVIVE   = '1'         # lowmem r28: a refused upload steps down and retries within 150 ms a frame (2 s cool-down) instead of ending the run; no-op in play (ABAB 190138500)
     }

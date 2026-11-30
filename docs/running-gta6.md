@@ -85,7 +85,7 @@ Without a pad, the keyboard acts as one while the game window has the focus:
 
 Hold each key for a moment: the game reads input 30 times a second, so a very short tap can be missed.
 
-Photo mode (pause menu, Photo Studio) cannot save photos yet: the game says the photo was not taken. Use F12 instead.
+Photo mode works: in the pause menu choose Photo Studio, frame the shot, then hold A. The photo is saved as a PNG in `Pictures\GTA VI`, at the game's output resolution and without the menus (`VICTORY_PHOTO_SAVE`, on in the launcher).
 
 ## Settings that matter
 
