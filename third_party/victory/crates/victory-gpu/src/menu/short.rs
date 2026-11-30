@@ -165,6 +165,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_HEAP_PASS_CAP", "Spreads big heap-buffers passes over frames (hitches about once a second)."),
     ("VICTORY_HEAP_PASS_CAP_INDEX", "Heap pass cap never delays index-picked slots."),
     ("VICTORY_HEAP_PASS_SPLIT", "Looks at the heap-buffers pass's slots on helper threads."),
+    ("VICTORY_HEAP_PASS_SPREAD", "Spreads the heap-buffers pass's every-16th-pass scans over the passes."),
     ("VICTORY_HEAP_PASS_TABLED", "Leaves slots of draws' tables out of the heap-buffers pass."),
     ("VICTORY_HEAP_PASS_THREADS", "Makes the heap-buffers pass's views on N threads."),
     ("VICTORY_HEAP_POOL_CLASSES", "Texture pool cuts small, mid and large pieces from blocks of their own."),

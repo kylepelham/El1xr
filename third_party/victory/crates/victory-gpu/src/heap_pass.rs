@@ -195,6 +195,8 @@ pub(crate) struct Picked<C> {
     /// Parts of the net under way: done, and how many in all; whether the last plan took one.
     net_parts: (u32, u32),
     net_took: bool,
+    /// `VICTORY_HEAP_PASS_SPREAD`: written ranges pending ([`spread`]).
+    spread: spread::Spread,
 }
 
 impl<C: Clone> Picked<C> {
@@ -227,6 +229,7 @@ impl<C: Clone> Picked<C> {
             net_from: 0,
             net_parts: (0, 0),
             net_took: false,
+            spread: spread::Spread::default(),
         }
     }
 
@@ -449,7 +452,10 @@ impl<C: Clone> Picked<C> {
             }
         }
         let scan = self.scan_every == 1 || pass.is_multiple_of(self.scan_every);
-        if scan {
+        // `VICTORY_HEAP_PASS_SPREAD`: the written ranges scanned a share a pass (`spread`).
+        let spread_mode = spread::mode();
+        let spread = self.spread_scan(pass, spread_mode, dirty_slots, &mut record, &mut due);
+        if scan && spread.is_none() {
             match dirty_slots {
                 Some(ranges) => {
                     for &(lo, hi) in ranges {
@@ -472,9 +478,8 @@ impl<C: Clone> Picked<C> {
                 }
             }
         }
-        if pass.is_multiple_of(ORPHANS_EVERY) {
-            due.extend(self.orphans.keys().copied());
-        } else if scan {
+        if self.spread_orphans(pass, spread_mode, &mut due) {
+        } else if scan && spread.is_none() {
             match dirty_slots {
                 Some(ranges) => {
                     for &(lo, hi) in ranges {
@@ -679,6 +684,9 @@ impl<C: Clone> Picked<C> {
 /// (feedcard, #88) `VICTORY_HEAP_KEEP_BATCH`: a pass's keeps applied after its makes.
 #[path = "heap_pass_batch.rs"]
 pub(crate) mod batch;
+/// (heappass, #481) `VICTORY_HEAP_PASS_SPREAD`: the every-16th-pass work spread over the passes.
+#[path = "heap_pass_spread.rs"]
+pub(crate) mod spread;
 
 #[cfg(test)]
 mod tests {

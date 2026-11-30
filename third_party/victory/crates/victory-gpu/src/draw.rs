@@ -3090,7 +3090,8 @@ impl State {
         let record = |index: u32| heap.handle(index).map(crate::descriptor::record_at);
         // Always take dirty pages (including on pass 0) so `buffer_written`
         // records its baseline stamps before pass 0 reads every slot.
-        let dirty_slots: Option<Vec<(u32, u32)>> = if ranges.will_scan() {
+        // `VICTORY_HEAP_PASS_SPREAD`: every pass (`heap_pass::spread`).
+        let dirty_slots: Option<Vec<(u32, u32)>> = if ranges.will_scan() || crate::heap_pass::spread::mode() > 0 {
             heap.dirty_buffer_pages()
         } else {
             None
@@ -3367,11 +3368,15 @@ impl State {
                 shadow.refresh(list, from, to - from);
             });
         }
+        let spread_pending = ranges.spread_pending();
         drop(kept);
         times.spans = spanning.elapsed().as_micros() as u64;
         crate::heap_pass_split::line(slots.len(), all, net, threads, counts, copies, times);
         pass_tabled::line();
         crate::heap_span_counts::line();
+        if crate::heap_pass::spread::mode() > 0 {
+            crate::heap_pass::spread::line(spread_pending);
+        }
         if threaded {
             pass_threads::line(made_threads);
         }
