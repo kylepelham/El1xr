@@ -36,6 +36,7 @@ const PLAIN: &[(&str, &str)] = &[
     ("VICTORY_REFLEX_ASIDE", "With DLSS frame generation: Reflex's wait on a thread of its own"),
     ("VICTORY_FG_BLUR_RESET", "Frame generation starts over while a menu blurs the screen"),
     ("VICTORY_FG_SHOW_GENERATED", "Diagnostic: only the frames frame generation makes are shown"),
+    ("VICTORY_FG_HUDLESS_AT_COMPOSITE", "Frame generation's picture without the HUD taken at the last HUD draw"),
     ("VICTORY_FG_DEFORM_RESET", "Frames frame generation starts over for after a car is damaged; 0 off"),
     ("VICTORY_FRAME_GEN_MULT", "Frames shown per rendered one with DLSS, 2x to 6x; never above the card's most"),
     ("VICTORY_DLSS_PRESET", "Which DLSS model: K is the newest, Default lets DLSS choose"),

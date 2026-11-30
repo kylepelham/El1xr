@@ -276,6 +276,7 @@ pub mod framegen;
 mod dlssg;
 mod dlssg_aside;
 mod fg_capture;
+mod fg_hudless_order;
 mod fg_mv_dump;
 mod dlssg_status;
 #[cfg(windows)]
