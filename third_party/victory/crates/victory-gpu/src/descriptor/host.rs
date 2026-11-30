@@ -55,7 +55,8 @@ pub(crate) mod copied_shadow;
 pub(crate) mod view_cache;
 pub(crate) mod view_cache_fast;
 pub(crate) mod null_copy;
-/// (watchcut, #448) `VICTORY_HEAP_SYNC_4K=1`: slots looked at and not compared whose record may be new.
+/// (watchcut, #448) `VICTORY_HEAP_SYNC_4K=1` tests: the prints' compare.
+#[cfg(test)]
 pub(crate) mod sync_4k_prints;
 pub(crate) mod fast_alloc;
 pub(crate) mod keep_per_list;
