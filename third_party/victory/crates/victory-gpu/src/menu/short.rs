@@ -352,6 +352,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_TEXTURE_HASH_BACKOFF_AFTER", "Unchanged looks before a texture's missed-write looks back off."),
     ("VICTORY_TEXTURE_HASH_BEHIND", "Runs the periodic texture change hash on its own threads."),
     ("VICTORY_TEXTURE_HEAPS", "Places host copies of streamed textures in shared memory blocks."),
+    ("VICTORY_TEXTURE_SHRINK", "On a full card new textures get their small levels: blurred, not black."),
     ("VICTORY_TEX_EARLY", "Starts texture checks as soon as they are reached, on helper threads."),
     ("VICTORY_TILES_AHEAD", "Gives streamed textures card memory ahead, off the submitting thread."),
     ("VICTORY_TILES_BATCH_SEND", "Queues tile mapping calls onto victory-send without waiting per texture."),
@@ -408,6 +409,8 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_WINDOW_REACH_KB", "Root-view windows reach this many KiB past their 4 MiB cell."),
     ("VICTORY_WORKING_SET_FLOOR", "Keeps a floor of game RAM Windows cannot trim when the PC runs short."),
     ("VICTORY_WREXEC_SCC", "Waterfall loops leave SCC false after them, instead of a refusal."),
+    ("VICTORY_WS_TRIM", "Hands untouched memory back to Windows when the PC runs short."),
+    ("VICTORY_WS_TRIM_MB", "Free memory (MB) under which the working set trim runs; 0: a tenth."),
     ("VICTORY_ZERO_OUT", "Listed shader programs clear their outputs instead of running."),
 ];
 

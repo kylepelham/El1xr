@@ -2180,6 +2180,18 @@ pub(crate) fn room() -> bool {
     }
 }
 
+/// (lowmem #463) The percent of the card's budget in use as [`room`] counts it, and the line
+/// it refuses textures at (`crate::tiles::shrink`).
+#[cfg(windows)]
+pub(crate) fn room_percent_now() -> Option<(u64, u64)> {
+    let [budget, used, ..] = crate::host::host()?.video_memory()?;
+    if budget == 0 {
+        return None;
+    }
+    let counted = used + crate::shadow::card_room_kept() + targets_room_kept();
+    Some((counted.saturating_mul(100) / budget, room_percent()))
+}
+
 /// (Neptune) For the frame line's neighbours: while the texture queue is refused for want
 /// of room ([`room`]), what that room is made of.
 #[cfg(windows)]

@@ -3684,7 +3684,7 @@ impl State {
         host.texture_views_remade();
         // And with room, the textures whose upload left a held level
         // without the card's memory are uploaded again.
-        if room {
+        if room && crate::tiles::shrink::grown() {
             host.texture_slots_waiting(frame);
         }
         host.texture_sweep(heap, frame);
@@ -4025,7 +4025,12 @@ impl State {
                 // ready (its host copy made while the card had room).
                 let prepared = is_ready;
                 // (`VICTORY_BAKE_ROOM=1`: a bake draw's own input is made all the same.)
-                if !has_its_texture && !prepared && !crate::bake_fresh::room_lets(i < pinned) {
+                // (`VICTORY_TEXTURE_SHRINK=1`: made anyway, with card memory for its small levels.)
+                if !has_its_texture
+                    && !prepared
+                    && !crate::bake_fresh::room_lets(i < pinned)
+                    && !crate::tiles::shrink::lets_new()
+                {
                     refused += 1;
                     if full_card_pass() {
                         // Held back for the frames of about four seconds
