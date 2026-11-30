@@ -96,6 +96,11 @@ MAX_GROUPS_IN_ROW = 3
 # `gpud --group-hold-s 0` turns it off.
 GROUP_MIN = 3
 GROUP_HOLD_S = 600.0
+# Once the game was asked to exit, the launch is killed when the exit's pipeline library save is in the log (the
+# results are collected and the game state is throwaway; the teardown after it took 5-7 s of every exit, 14.5 min in
+# 6 h), or after EXIT_KILL_S without one. `ask --clean-exit` keeps its launch's own exit.
+EXIT_KILL_S = 4.0
+EXIT_SAVED = "host pipeline library saved"
 # How long a stop waits for a group launch's served requests to reach their --seconds, --snaps-at and --until.
 STOP_GRACE_S = 300.0
 BASE_CRASHES_MAX = 3
@@ -741,6 +746,7 @@ class Group:
     def __post_init__(self) -> None:
         self.waiting: dict[str, dict] = {}
         self.schedule = dev_session.Schedule()
+        self.clean_exit = False
 
     @classmethod
     def of(cls, root: Path, key: tuple, train: Path = DEFAULT_TRAIN) -> Group:
@@ -765,6 +771,7 @@ class Group:
                 max([float(r["session"].get("seconds") or 0) for r in reqs] + [dev_session.least_seconds(times)],
                     default=0.0))
         g.schedule = dev_session.Schedule(times)
+        g.clean_exit = any((r.get("session") or {}).get("clean_exit") for r in reqs)
         return g
 
     def defer(self, result: dict, req: dict) -> bool:
@@ -775,6 +782,7 @@ class Group:
         dev_serve.write_whole(d / "partial.json", json.dumps(result, indent=1))
         self.waiting[req["id"]] = {"result": result, "req": req}
         self.schedule.add(dev_session.times_of(req))
+        self.clean_exit = self.clean_exit or bool((req.get("session") or {}).get("clean_exit"))
         return True
 
     def done(self, elapsed: float, fits=None) -> bool:
@@ -859,6 +867,7 @@ class Monitor:
         self.fed = threading.Event()
         self.fed_lock = threading.Lock()
         self.low_since: float | None = None
+        self.exit_saved = False
         if commit_free is None:
             import dev_throttle
             commit_free = dev_throttle.commit_free_gb
@@ -877,10 +886,24 @@ class Monitor:
                 self.fed.set()
         if self.group is not None and self.group.until is not None:
             self.group.until.feed(text, elapsed)
+        exiting = self.server.exiting_at is not None
         why = self.server.feed(text, elapsed)
         if self.group is not None:
             self.group.schedule.feed(text, elapsed, self.server)
-        return why or self._commit_floor(elapsed)
+        return why or self._fast_exit(text, elapsed, exiting) or self._commit_floor(elapsed)
+
+    def _fast_exit(self, text: str, elapsed: float, was_exiting: bool) -> str | None:
+        """Kill the exiting game once its exit's library save is logged, or EXIT_KILL_S after the exit request."""
+        s = self.server
+        if s.exiting_at is None or (self.group is not None and self.group.clean_exit):
+            return None
+        if was_exiting and EXIT_SAVED in text:
+            self.exit_saved = True
+        if self.exit_saved or elapsed - s.exiting_at >= EXIT_KILL_S:
+            if s.ended is not None:
+                s.ended["killed_after_s"] = round(elapsed - s.exiting_at, 1)
+            return "exit: killed"
+        return None
 
     def _commit_floor(self, elapsed: float) -> str | None:
         """Ends the session (the request in hand failed, named) once free commit has stayed under the floor for
