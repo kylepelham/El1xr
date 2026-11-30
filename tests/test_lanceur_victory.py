@@ -906,3 +906,13 @@ def test_skip_build_fails_clearly_when_victory_exe_is_missing(tmp_path, faux_out
     assert fini.returncode != 0
     assert "-SkipBuild requested" in fini.stderr and "does not exist" in fini.stderr
     assert not journal.exists() or journal.read_text(encoding="utf-8").strip() == ""
+
+
+def test_a_run_leaves_the_calling_powershell_environment_as_it_found_it(tmp_path, faux_outil):
+    # Kyle runs the launcher twice in one console: -Dred, the game folder and the tuned set must not stay behind.
+    apres = ("; Write-Output ('after: dred=[' + $env:VICTORY_D3D12_DRED + '] game=[' + $env:VICTORY_GAME_DIR + "
+             "'] discord=[' + $env:VICTORY_DISCORD + '] target=[' + ($env:CARGO_TARGET_DIR -ne $null) + ']')")
+    fini, appels, _, _ = _lancer(tmp_path, faux_outil, commande="-Dred" + apres)
+    assert fini.returncode == CODE_SORTIE_VICTORY, fini.stderr
+    assert appels[-1].startswith("victory run"), appels
+    assert "after: dred=[] game=[] discord=[] target=[True]" in fini.stdout, fini.stdout
