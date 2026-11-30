@@ -158,3 +158,46 @@ fn writes_are_told_after_the_lock() {
     assert_eq!(WRITES.with(|w| w.borrow().clone()), [(0x1_0000, PAGE)]);
     WRITES.with(|w| w.borrow_mut().clear());
 }
+
+/// (`VICTORY_MAP_MERGE`) Pool ranges that follow on mapped as one range show
+/// the same physical pages as mapped one by one, in fewer views, and a later
+/// change of part of them (an unmap inside, a write through the alias) acts
+/// the same.
+#[test]
+fn ranges_that_follow_on_map_as_one() {
+    let split = |pool: usize, dest: usize| {
+        let op = |k: usize, n: usize| (dest + k * PAGE, pool + k * PAGE, n * PAGE);
+        [op(0, 2), op(2, 3), op(5, 1)]
+            .iter()
+            .fold(true, |ok, &(to, from, len)| ok & map_alias(to as u64, from as u64, len as u64))
+    };
+    let joined = |pool: usize, dest: usize| map_alias(dest as u64, pool as u64, (6 * PAGE) as u64);
+    let shown = |map: &dyn Fn(usize, usize) -> bool| {
+        let pages = allocate_pages(8);
+        let (pool, dest) = (reserve_pages(8), reserve_pages(8));
+        assert_eq!(XMemMapPhysicalPages(pool, 8, pages.as_ptr()), pool);
+        for k in 0..8 {
+            // SAFETY: mapped read-write.
+            unsafe { pool.wrapping_byte_add(k * PAGE).cast::<u8>().write(70 + k as u8) };
+        }
+        assert!(map(pool as usize, dest as usize));
+        let views = views_of(dest, 8).len();
+        let mapped = bytes(dest, 8);
+        assert!(map_alias((dest as usize + 3 * PAGE) as u64, 0, PAGE as u64));
+        // SAFETY: page 1 of dest is mapped read-write.
+        unsafe { dest.wrapping_byte_add(PAGE).cast::<u8>().write(99) };
+        // SAFETY: page 1 of the pool is mapped.
+        let through = unsafe { pool.wrapping_byte_add(PAGE).cast::<u8>().read() };
+        let out = (mapped, bytes(dest, 8), through);
+        assert!(map_alias(dest as u64, 0, (8 * PAGE) as u64));
+        assert_eq!(XMemMapPhysicalPages(pool, 8, std::ptr::null()), pool);
+        assert_eq!(XMemFreePhysicalPages(8, pages.as_ptr()), 1);
+        (out, views)
+    };
+    let ((one_by_one, views_split), (as_one, views_joined)) = (shown(&split), shown(&joined));
+    assert_eq!(as_one, one_by_one);
+    assert!(views_joined <= views_split, "{views_joined} views joined, {views_split} split");
+    assert_eq!(as_one.0, [Some(70), Some(71), Some(72), Some(73), Some(74), Some(75), None, None]);
+    assert_eq!(as_one.1, [Some(70), Some(99), Some(72), None, Some(74), Some(75), None, None]);
+    assert_eq!(as_one.2, 99);
+}
