@@ -36,6 +36,7 @@ mod commit_rest;
 mod idle_rings;
 #[cfg(windows)]
 mod vram_cap;
+mod wait_mask;
 #[cfg(windows)]
 mod targets_settle;
 #[cfg(windows)]
@@ -112,6 +113,10 @@ mod brlock;
 #[cfg(windows)]
 mod table_cbv_fast;
 mod table_prof;
+mod indirect_prof;
+mod ready_split;
+#[cfg(windows)]
+mod table_miss;
 #[cfg(windows)]
 mod bake_watch;
 #[cfg(windows)]
@@ -197,6 +202,8 @@ mod screenshot;
 #[cfg(windows)]
 mod snap;
 #[cfg(windows)]
+pub mod serve;
+#[cfg(windows)]
 mod scratch_spare;
 #[cfg(windows)]
 mod indirect;
@@ -258,11 +265,14 @@ mod table_null;
 #[cfg(windows)]
 mod readable_once;
 #[cfg(windows)]
+mod reap_idle;
+#[cfg(windows)]
 mod dlss;
 #[cfg(windows)]
 pub mod framegen;
 #[cfg(windows)]
 mod dlssg;
+mod dlssg_status;
 #[cfg(windows)]
 mod streamline;
 #[cfg(windows)]
@@ -317,6 +327,8 @@ pub mod bvh_premap;
 #[cfg(windows)]
 mod bvh_declare;
 #[cfg(windows)]
+mod bvh_refresh_once;
+#[cfg(windows)]
 mod skin_fill;
 #[cfg(windows)]
 mod ramline;
@@ -328,6 +340,8 @@ mod working_set_floor;
 mod shadow;
 #[cfg(windows)]
 mod copy_profile;
+#[cfg(windows)]
+mod copy_again;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod trace_va;
 #[cfg(windows)]
@@ -403,6 +417,7 @@ mod wc_skip;
 mod default_back;
 #[cfg(windows)]
 mod machine_load;
+mod stall_test;
 
 #[cfg(windows)]
 pub fn place_process() {

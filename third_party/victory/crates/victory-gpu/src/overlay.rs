@@ -448,16 +448,31 @@ pub(crate) fn render(stats: &Stats, frame_h: usize) -> Option<Bitmap> {
         ("RAM", format!("{:.1} GB  \u{b7}  {:.1} / {:.0} GB", stats.ram.0, stats.ram.1, stats.ram.2)),
         ("VRAM", stats.vram.map_or("n/a".into(), |(u, b)| format!("{u:.1} / {b:.1} GB"))),
     ];
-    // The split leads: where the frame's time goes reads first under the frame rate.
+    // The split leads (after frame generation's row): where the frame's time goes reads first.
     if let Some(split) = &stats.split {
         rows.splice(0..0, crate::overlay_split::rows(split));
     }
+    // With frame generation the big number is the frames shown (rendered x DLSS-G's frames per
+    // rendered one); the rendered rate leads the rows and sets the colour, since latency
+    // follows it. The 30 s lines stay rendered fps.
+    let generated = crate::dlssg_status::overlay();
+    let shown_fps = match &generated {
+        Some(crate::dlssg_status::Overlay::Generating { mult, factor }) => {
+            rows.insert(0, ("Rendered", format!("{:.0} fps  (DLSS {mult})", stats.fps)));
+            stats.fps * factor
+        }
+        Some(crate::dlssg_status::Overlay::Off(why)) => {
+            rows.insert(0, ("Frame gen", why.clone()));
+            stats.fps
+        }
+        None => stats.fps,
+    };
     let hardware = [
         short_cpu(&stats.cpu_name),
         short_gpu(&stats.gpu_name),
         format!("{:.0} GB RAM  \u{b7}  build {}", stats.ram.2.round(), option_env!("VICTORY_BUILD").unwrap_or("?")),
     ];
-    let fps_text = format!("{:.0}", stats.fps);
+    let fps_text = format!("{shown_fps:.0}");
     let ms_text = format!("{:.1} ms", stats.ms);
     // Width: the widest line, with at least a comfortable minimum.
     let top = g.measure(BIG, &fps_text).0 + px(6.0) + g.measure(SMALL, "FPS").0 + gap * 2 + g.measure(VALUE, &ms_text).0;

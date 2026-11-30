@@ -1047,6 +1047,9 @@ impl Drop for BindLap {
             BIND_NS[part].fetch_add(ns, Ordering::Relaxed);
             if part == 0 {
                 BIND_NS[4].fetch_add(1, Ordering::Relaxed);
+                if crate::indirect_prof::on() {
+                    crate::indirect_prof::bound(ns);
+                }
             }
             crate::hitch_bind::lap(part, ns);
         }
@@ -1056,6 +1059,10 @@ impl Drop for BindLap {
 /// With the frame line: [`BIND_NS`] per frame over `frames`, taken.
 pub(crate) fn bind_split_line(frames: f64) {
     crate::table_prof::line(frames);
+    crate::table_miss::line(frames);
+    crate::indirect_prof::line(frames);
+    crate::ready_split::line(frames);
+    crate::descriptor::host::null_copy::line(frames);
     crate::root_memo::stats::line(frames);
     crate::descriptor::host::mirror_known::line(frames);
     if !bind_split() {
@@ -5261,6 +5268,10 @@ impl State {
             };
             let cbv_epoch = *cbv_epoch.get_or_insert_with(|| list.cbv_epoch());
             let here = (table, n, key.2);
+            let miss_seen = crate::table_miss::on().then(|| {
+                // SAFETY: `[table, table + n * 32)` lies inside `heap` (checked above).
+                unsafe { crate::table_miss::look(key, std::ptr::from_ref(list) as usize, table, n) }
+            });
             if let Some(&(first, epoch)) = self.fresh_tables.get(&key)
                 && epoch.is_none_or(|e| e == cbv_epoch)
             {
@@ -5404,6 +5415,10 @@ impl State {
                 crate::table_prof::done(crate::table_prof::P::Again, prof);
                 made.push((slot, first * 32));
                 continue;
+            }
+            if let Some(seen) = &miss_seen {
+                // SAFETY: as for `look`.
+                unsafe { crate::table_miss::made(seen, self.fresh_tables.contains_key(&key), table, n) };
             }
             let Some(first) = self.alloc_dynamic(std::ptr::from_ref(heap) as usize, host, n)
             else {
@@ -7048,15 +7063,25 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
     // (`VICTORY_LIST_READABLE_ONCE`) Made ready earlier in this list, nothing changed since.
     if kind == ResourceType::Srv
         && let View::Shader(resource, _) = view
-        && crate::readable_once::ready(list, *resource, TESTED_DEPTH.get().0)
+        && {
+            let began = crate::ready_split::now();
+            let ready = crate::readable_once::ready(list, *resource, TESTED_DEPTH.get().0);
+            if ready {
+                crate::ready_split::part(crate::ready_split::Part::Skipped, began);
+            }
+            ready
+        }
     {
         return;
     }
+    let began = crate::ready_split::now();
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_ref().unwrap_or(view);
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.
-    if let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view) {
+    let buffer = crate::descriptor::host::buffer_copy(view);
+    let _buffer_lap = crate::ready_split::Lap::new(crate::ready_split::Part::Buffer, began, buffer.is_some());
+    if let Some((shadow, address, len)) = buffer {
         #[cfg(feature = "diagnostics")]
         crate::trace_va::view(kind == ResourceType::Uav, address, len);
         crate::bake_watch::view(address as u64, len as u64, kind == ResourceType::Uav);
@@ -7076,8 +7101,11 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             }
         }
     }
+    drop(_buffer_lap);
+    let began = crate::ready_split::now();
     match (view, kind) {
         (View::Shader(resource, _), ResourceType::Srv) => {
+            let _lap = crate::ready_split::Lap::new(crate::ready_split::Part::Texture, began, true);
             let marks = crate::readable_once::marks(*resource);
             // A view the title placed, in another format, in the memory of
             // a texture the host writes: that texture's texels, copied on
@@ -7139,6 +7167,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             }
         }
         (View::Unordered(resource, _, _), ResourceType::Uav) => {
+            let _lap = crate::ready_split::Lap::new(crate::ready_split::Part::Unordered, began, true);
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(*resource as This);
             #[cfg(feature = "diagnostics")]

@@ -1377,6 +1377,7 @@ pub(crate) mod find_facts;
 #[cfg(windows)]
 pub(crate) mod idle_sweep;
 pub(crate) mod host_side_fast;
+pub(crate) mod view_gen;
 pub(crate) mod console_formats;
 #[cfg(test)]
 mod format_table_tests;
@@ -1735,7 +1736,7 @@ pub(crate) fn test_let_go_host_copy(this: This) {
         crate::texture::unstage(this);
         let gone = made.take();
         r.host.made_gen.store(host_side_fast::next_gen(), std::sync::atomic::Ordering::Release);
-        bump_view_epoch();
+        view_gen::let_go(this as usize);
         gone
     };
     if gone.is_some() {
@@ -1984,6 +1985,24 @@ fn hosted_gen(this: This) -> Option<(Made, u64)> {
     drop(held);
     // Changed in between: used once, not cached (generation 0 never matches).
     Some((made, if same { generation } else { 0 }))
+}
+
+/// (tablereuse, `VICTORY_VIEW_CACHE_FAST`) Title texture `this`'s host copy lent to `f` (made now
+/// if not there, as [`host_copy`]) from this thread's generation-checked cache
+/// ([`host_side_fast`]), whatever `VICTORY_HOST_SIDE_FAST` says.
+#[cfg(windows)]
+pub(crate) fn with_host_copy_cached<R>(
+    this: This,
+    f: impl FnOnce(&std::sync::Arc<HostTexture>) -> R,
+) -> Option<R> {
+    if this.is_null() {
+        return None;
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER {
+        return None;
+    }
+    host_side_fast::with(this as usize, &r.host, |copy, _| f(copy), || hosted_gen(this))
 }
 
 /// Title texture `this`'s host copy and twin lent to `f` (made now if not there), as
@@ -2795,13 +2814,16 @@ pub(crate) fn let_go_idle() {
                 crate::texture::unstage(at as This);
                 let gone = made.take();
                 r.host.made_gen.store(host_side_fast::next_gen(), std::sync::atomic::Ordering::Release);
-                bump_view_epoch();
+                view_gen::let_go(at);
                 gone
             } else {
                 None
             }
         };
-        if let Some((host, _)) = gone {
+        if let Some((host, twin)) = gone {
+            if let Some(twin) = twin {
+                crate::reap_idle::hand(twin);
+            }
             r.host.gone.store(true, Relaxed);
             KINDS[2].fetch_add(1, Relaxed);
             KINDS[3].fetch_add(host.bytes, Relaxed);
@@ -2968,7 +2990,7 @@ fn slot_evict_with(all: &std::collections::BTreeSet<usize>, need: u64, idle_ms: 
                     .store(crate::host::moment().max(1), Relaxed);
                 let gone = made.take();
                 r.host.made_gen.store(host_side_fast::next_gen(), std::sync::atomic::Ordering::Release);
-                bump_view_epoch();
+                view_gen::let_go(at);
                 gone
             } else {
                 None
