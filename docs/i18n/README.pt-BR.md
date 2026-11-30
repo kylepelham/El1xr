@@ -11,7 +11,7 @@ O El1xr roda a versão de Xbox Series de Grand Theft Auto VI (build 1.0.2.1) em 
 ## Status
 
 > [!NOTE]
-> **Em 29 de novembro de 2026, GTA VI (Xbox Series, build 1.0.2.1) inicializa, chega aos menus e é jogável no mundo aberto no Windows.** Jogando no mundo aberto em uma RTX 5090 + Ryzen 9 9950X3D em 2560x1440 (1440p), o jogo roda a **cerca de 24 fps ao longo de uma sessão de 30 minutos, estável, com zero travamentos e zero reinicializações do driver da GPU**. Água do oceano, exteriores e interiores sombreados, escala do HUD em 1440p e estabilidade da iluminação interna estão todos corrigidos no perfil padrão do inicializador, com **0 pipelines de GPU recusados**. O par de benchmark sem carga anterior do lote 5 na cena da lanchonete (28 de novembro, antes das correções de 29 de novembro) mediu 15,5-17,0 fps com saída em 3840x2160 renderizada em 2560x1440. A próxima meta é 30 fps estáveis, seguida pelo polimento visual restante (como espelhos e reflexos com ray tracing desligado).
+> **Em 29 de novembro de 2026, GTA VI (Xbox Series, build 1.0.2.1) inicializa, chega aos menus e é jogável no mundo aberto no Windows.** Jogando no mundo aberto em uma RTX 5090 + Ryzen 9 9950X3D em 2560x1440 (1440p), o jogo roda a **cerca de 24 fps ao longo de uma sessão de 30 minutos, estável, com zero travamentos e zero reinicializações do driver da GPU**. Água do oceano, exteriores e interiores sombreados, escala do HUD em 1440p e estabilidade da iluminação interna estão todos corrigidos no perfil padrão do inicializador, com **0 pipelines de GPU recusados**. O par de benchmark sem carga anterior do lote 5 na cena da lanchonete (28 de novembro, antes das correções de 29 de novembro) mediu 15,5-17,0 fps com saída em 3840x2160 renderizada em 2560x1440. A próxima meta é 30 fps estáveis, seguida pelo polimento visual restante (como os espelhos).
 
 ![Marcos: inicialização, menu principal e jogo até 24 de novembro de 2026; jogável em 27 de novembro de 2026, agora cerca de 24 fps em 1440p por 30 minutos com zero travamentos; 30 fps a seguir; estabilidade em andamento](../images/milestones.svg)
 
@@ -80,7 +80,7 @@ Em 29 de novembro de 2026, uma rodada de correções de renderização e estabil
 - **Escala de HUD e menus em 1440p corrigida** (`VICTORY_HUD_LAYOUT_4K=1`): abaixo de saída 4K, o jogo organiza o HUD, o minimapa e o mapa de pausa em 3840x2160 e reduz a escala, mantendo as proporções de 4K em vez de uma interface 1,5x superdimensionada.
 - **Mais itens mantidos do lote 5AF**: `VICTORY_LAND_BEFORE_REMAP=1`, `VICTORY_BUDGET_END_NO_WAIT=1`, `VICTORY_SUBPAGES_SKIP=1`, `VICTORY_HEAP_KEEP_BATCH=1`, `VICTORY_HEAP_NET_SPREAD=1` (engasgos de 7 para 1), `VICTORY_AMBIENT_TILED=1`, `VICTORY_SCRUB_KEEP_INT=1`, `VICTORY_FIXED_TRIPS_CHAIN=1` (iluminação interna mais cheia), além do menu F9 compacto para jogadores (`VICTORY_MENU_PLAYER=1`), modo sem bordas/janela ao vivo (`VICTORY_WINDOW_MODE`) e trainer F8 (`VICTORY_MOD_MENU=1`).
 
-O upscaling para uma saída em 3840x2160 não trava mais: três inicializações com upscaling rodaram sem divisão por zero (0xc0000094). O upscaling DLSS fica nítido, mas não aumenta a taxa de quadros em relação ao upscaler do próprio jogo, que renderiza os mesmos 2560x1440. A geração de quadros DLSS (`-FrameGen`, ou Frame generation = dlss no menu F9) exibe cerca de dois quadros para cada quadro real; ela fica desligada por padrão até que os quadros gerados sejam conferidos a olho. O lote 5 também descartou switches que quebravam algo, entre eles `PIPELINE_PIECES` (tela preta), `GUARD_PUBLISH_TRY` (um travamento) e `SPLIT_RAW` (congelamento). O construtor de ray tracing do jogo funciona quando ligado, mas roda a 0,6-1,1 fps, por isso continua desligado.
+O upscaling para uma saída em 3840x2160 não trava mais: três inicializações com upscaling rodaram sem divisão por zero (0xc0000094). O upscaling DLSS fica nítido, mas não aumenta a taxa de quadros em relação ao upscaler do próprio jogo, que renderiza os mesmos 2560x1440. A geração de quadros DLSS (`-FrameGen`, ou Frame generation = dlss no menu F9) exibe cerca de dois quadros para cada quadro real; ela fica desligada por padrão até que os quadros gerados sejam conferidos a olho. O lote 5 também descartou switches que quebravam algo, entre eles `PIPELINE_PIECES` (tela preta), `GUARD_PUBLISH_TRY` (um travamento) e `SPLIT_RAW` (congelamento). O ray tracing (Ray tracing = on no menu F9, ou `VICTORY_RAY_TRACING=on`) agora roda a praticamente a mesma taxa de quadros que sem ele, contra 0,6-1,1 fps antes: 19,7 fps com ele e 17,6 fps sem ele em execuções seguidas na casa (29 de novembro). Ele exige muita memória de vídeo (cerca de 20 GB dos 32 GB da RTX 5090 nos testes), por isso continua desligado por padrão.
 
 ### Execução longa
 
@@ -157,7 +157,7 @@ python tools/dev.py gate       # todos os testes, falha com qualquer aviso
 
 ## Problemas conhecidos
 
-- **Espelhos e reflexos brilhantes com ray tracing desligado.** Como o ray tracing roda desligado por padrão (`VICTORY_BVH_NO_HIT=1`), espelhos de banheiro e retrovisores laterais de veículos ficam pretos e os reflexos são limitados até chegarem caminhos de reflexão SSR/probe ou RT por hardware.
+- **Espelhos.** Espelhos de banheiro e retrovisores laterais de veículos ficam pretos com ray tracing ligado ou desligado: a passada do espelho lê uma textura por um índice de descritor além do limite de 1.000.000 de views por heap da RTX 5090 (o heap do jogo tem 1.245.184 posições). Uma correção está em andamento.
 - **A pele pode ficar preta.** Em algumas execuções, a pele de um personagem, na maioria das vezes na lanchonete, fica totalmente preta por alguns segundos e depois volta ao normal ([#35](https://github.com/kylepelham/El1xr/issues/35)).
 - **Quadrados escuros sobre uma janela.** Na cutscene de abertura, por volta dos 44 s, quadrados escuros em degraus cobrem a janela atrás de Jason. O lote 5 descartou duas causas suspeitas; a busca continua.
 - **Limite do heap de descritores.** O jogo endereça até 1.245.184 slots de descritores, mas o heap do host na RTX 5090 comporta cerca de 1.000.000. Nas execuções do lote 5, 313.000-504.000 das views ativas do jogo ficaram além da parte que o heap do host consegue comportar. Nenhuma forma de acomodá-las foi mantida até agora.
@@ -167,7 +167,7 @@ python tools/dev.py gate       # todos os testes, falha com qualquer aviso
 - **A renderização em 4K nativo fica sem memória.** Renderizar os 3840x2160 completos (escala 1.0), em vez do upscaling do próprio jogo a partir de 2560x1440, esgota hoje a memória do jogo. Isso está sendo trabalhado ([#317](https://github.com/kylepelham/El1xr/issues/317)).
 - **Streaming lento.** Depois de entrar no mundo, leva cerca de 72 s para todos os assets chegarem, com pop-in enquanto isso.
 - **O quadro espera pela CPU.** Preparar e enviar um quadro leva 15,7-21,2 ms de tempo de CPU.
-- **A iluminação com ray tracing está desligada.** O jogo constrói suas estruturas de ray tracing em software; esse construtor funciona, mas roda a 0,6-1,1 fps, então continua desligado.
+- **O ray tracing fica desligado por padrão.** Agora ele roda a praticamente a mesma taxa de quadros que sem ele, mas exige cerca de 20 GB de memória de vídeo, então só é viável em placas com muita memória de vídeo, como a RTX 5090.
 - **Uma única máquina de referência.** Os números atuais são da RTX 5090 acima. Outras GPUs ainda não foram medidas com a build atual.
 
 ## Próximos passos
@@ -177,14 +177,14 @@ A meta é 30 fps estáveis com saída em 3840x2160 (renderizada em 2560x1440 pel
 - **Menos tempo de CPU por quadro**: o quadro é limitado pela CPU, então os próximos lotes continuam tirando o trabalho de envio e de verificação de texturas da thread do quadro.
 - **Os quadrados da janela**, **a pele que fica preta** ([#35](https://github.com/kylepelham/El1xr/issues/35)) e **a inspeção da foto preta** ([#337](https://github.com/kylepelham/El1xr/issues/337)).
 - **O heap de descritores**: acomodar os 1.245.184 slots do jogo no heap do host.
-- **Ray tracing por hardware nos RT cores**, o que traria de volta a iluminação com ray tracing.
+- **Ray tracing por hardware nos RT cores**, o que reduziria a memória de vídeo que o ray tracing exige e o tornaria utilizável em placas menores.
 - **Geração de quadros do DLSS por padrão**, depois que seus quadros gerados forem verificados a olho.
 
 ## Em números
 
 | Número | O quê |
 |---|---|
-| 4700+ testes aprovados | crates em Rust (`cargo test`) e ferramentas em Python (`pytest`), executados por `dev.py gate` (4.712 aprovados, 0 avisos) |
+| 3700+ testes aprovados | crates em Rust (`cargo test`) e ferramentas em Python (`pytest`), executados por `dev.py gate` (3.795 aprovados, 0 avisos) |
 | 26.148 programas de shader | traduzidos de RDNA 2 para DXIL e em cache no disco; 6 ainda não são traduzidos |
 | 25.751 pipelines de GPU | construídos antes do jogo por `dev.py prewarm` |
 | 0 pipelines recusados | na RTX 5090, em execuções pré-aquecidas com o perfil padrão do inicializador |
@@ -203,4 +203,4 @@ Issues e pull requests são bem-vindos. Rode `python tools/dev.py gate` antes de
 
 ## Licença
 
-O El1xr é distribuído sob a [GNU GPL 3.0 ou posterior](../../LICENSE). Partes de terceiros mantêm sua própria licença: o módulo `Task` da libHttpClient (MIT, `runtime/third_party/libhttpclient-task`) e as tabelas RDNA 2 geradas a partir dos testes públicos de codificação do LLVM (Apache 2.0 com exceção LLVM, `PrototypeScarlett/emu/rdna2_ops.py` e `rdna2_shapes.py`).
+O El1xr é distribuído sob a [GNU GPL 3.0 ou posterior](../../LICENSE). Partes de terceiros mantêm sua própria licença, indicada em [THIRD_PARTY.md](../../THIRD_PARTY.md).

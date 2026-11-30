@@ -54,6 +54,12 @@ pub(crate) mod wide_wake;
 pub(crate) mod warm;
 #[path = "shadow_run_lean.rs"]
 pub(crate) mod run_lean;
+/// (faultcut, #435) `VICTORY_LOOKUP_SPAN=1`: big parent buffers found past 64 buffers inside them.
+#[path = "shadow_lookup_span.rs"]
+mod lookup_span;
+/// (faultcut, #435) `VICTORY_REFRESH_GAPS=1`: one asking over the gaps between pending shader writes.
+#[path = "shadow_refresh_gaps.rs"]
+pub(crate) mod refresh_gaps;
 pub use lazy::LazyAccessHold;
 pub(crate) use lazy::{
     LAZY_ARMED_COUNT, LAZY_EAGER, LAZY_RESYNC, LazyRemapGuard, has_lazy_mapped_view_pages,
@@ -6126,6 +6132,12 @@ impl Shadow {
             if stale.is_empty() {
                 continue;
             }
+            if crate::shadow_under::on() {
+                if self.merge_under_writes_slots(a, e, start, end, base, now, &stale, runs_left) {
+                    return true;
+                }
+                continue;
+            }
             if page_buf.0.is_empty() {
                 page_buf.0.resize(PAGE, 0u8);
             }
@@ -6256,6 +6268,243 @@ impl Shadow {
         false
     }
 
+    /// Lock-free `UnderSlots` fast path for [`Self::merge_under_writes`]
+    /// (`VICTORY_UNDER_SLOTS=1`, port of `trustno1-coder` PR #1400): holds
+    /// `card.lock_side` / `self.before` once for `(a, e)`, writes per-page
+    /// results into lock-free `UnderSlots`, and batches `card.dirty`,
+    /// `self.copied`, and `MERGED` updates into one lock / atomic add each.
+    #[allow(clippy::too_many_arguments)]
+    fn merge_under_writes_slots(
+        &self,
+        a: usize,
+        e: usize,
+        start: usize,
+        end: usize,
+        base: usize,
+        now: u64,
+        stale: &[(usize, u64)],
+        runs_left: &mut usize,
+    ) -> bool {
+        use crate::shadow_under::{PageMerge, UnderSlots, for_each_page, push_dirty_runs};
+        use std::sync::atomic::{AtomicBool, AtomicI64};
+
+        let _side = self.card.as_ref().map(|c| c.lock_side(a - start, e - a));
+        let mut before = self
+            .card
+            .is_none()
+            .then(|| self.before.lock().unwrap_or_else(|e| e.into_inner()));
+        let held_base = if self.card.is_some() {
+            debug_assert!(
+                !self.transient(),
+                "no shader writes reach a transient window"
+            );
+            self.data as usize
+        } else {
+            let Some(snapshot) = before.as_mut().and_then(|g| g.as_mut()) else {
+                MERGED[6].fetch_add(1, Ordering::Relaxed);
+                return true;
+            };
+            snapshot.as_mut_ptr() as usize
+        };
+        let carded = self.card.is_some();
+        let data_base = self.data as usize;
+        let done = UnderSlots::new(stale.len());
+        let left = AtomicI64::new(*runs_left as i64);
+        let over = AtomicBool::new(false);
+        let resync_hit = AtomicBool::new(false);
+        let fast_on = fast::on();
+        let words_on = under_writes_words();
+
+        for_each_page(stale.len(), |i| {
+            if over.load(Ordering::Relaxed) || resync_hit.load(Ordering::Relaxed) {
+                return;
+            }
+            let (page, prev_at) = stale[i];
+            let st_before = self.lazy_state[page - base].load(Ordering::Acquire);
+            if is_lazy_held(st_before) {
+                return;
+            }
+            if st_before == LAZY_RESYNC {
+                resync_hit.store(true, Ordering::Relaxed);
+                return;
+            }
+            let mask = crate::watch::stale_mask(page, prev_at);
+            let sub_ranges = mask_sub_ranges(page, mask, a, e);
+            let mut page_buf = MergePage::take();
+            if page_buf.0.is_empty() {
+                page_buf.0.resize(PAGE, 0u8);
+            }
+            let mut any_read = false;
+            let mut all_read = true;
+            let mut runs_abs: Vec<(usize, usize)> = Vec::new();
+            let mut run_count = 0usize;
+            let mut bytes = 0usize;
+            for (lo, hi) in sub_ranges {
+                if over.load(Ordering::Relaxed) || resync_hit.load(Ordering::Relaxed) {
+                    return;
+                }
+                let n = hi - lo;
+                let title = &mut page_buf.0[..n];
+                let at = lo - start;
+                if !crate::host::read_into_fast(lo as *const u8, title) {
+                    all_read = false;
+                    continue;
+                }
+                if self.lazy_state[page - base].load(Ordering::Acquire) == LAZY_RESYNC {
+                    resync_hit.store(true, Ordering::Relaxed);
+                    return;
+                }
+                any_read = true;
+                if carded {
+                    // SAFETY: distinct pages `page` in `stale`, and `_side` is held
+                    // for `[a - start, e - start)` covering `[at, at + n)`.
+                    let held =
+                        unsafe { std::slice::from_raw_parts_mut((held_base as *mut u8).add(at), n) };
+                    let cur_left = left.load(Ordering::Relaxed);
+                    let runs = if fast_on && words_on && cur_left >= (n / 8 + 2) as i64 {
+                        let runs = fast::word_runs_and_update(lo, title, held);
+                        left.fetch_sub(runs.len() as i64, Ordering::Relaxed);
+                        runs
+                    } else {
+                        let runs = changed_runs(title, held);
+                        let runs = if words_on {
+                            widen_to_words(lo, n, runs)
+                        } else {
+                            runs
+                        };
+                        if left.fetch_sub(runs.len() as i64, Ordering::Relaxed)
+                            < runs.len() as i64
+                        {
+                            over.store(true, Ordering::Relaxed);
+                            return;
+                        }
+                        for &(r, m) in &runs {
+                            held[r..r + m].copy_from_slice(&title[r..r + m]);
+                        }
+                        runs
+                    };
+                    run_count += runs.len();
+                    for (r, m) in runs {
+                        bytes += m;
+                        runs_abs.push((at + r, at + r + m));
+                    }
+                } else {
+                    // SAFETY: distinct pages `page` in `stale`, and `before` lock is held.
+                    let held =
+                        unsafe { std::slice::from_raw_parts_mut((held_base as *mut u8).add(at), n) };
+                    for (r, m) in changed_runs(title, held) {
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                title.as_ptr().add(r),
+                                (data_base as *mut u8).add(at + r),
+                                m,
+                            );
+                        }
+                        held[r..r + m].copy_from_slice(&title[r..r + m]);
+                        run_count += 1;
+                        bytes += m;
+                    }
+                }
+            }
+            let mark_copied =
+                all_read && (page * PAGE).max(start) >= a && ((page + 1) * PAGE).min(end) <= e;
+            // SAFETY: disjoint index `i`.
+            unsafe {
+                done.put(
+                    i,
+                    PageMerge::Done {
+                        any_read,
+                        mark_copied,
+                        runs: runs_abs,
+                        run_count,
+                        bytes,
+                    },
+                );
+            }
+        });
+
+        drop(before);
+        drop(_side);
+
+        let results = done.into_vec();
+        let mut total_pages_read = 0usize;
+        let mut total_runs = 0usize;
+        let mut total_bytes = 0usize;
+        let mut total_dirty_runs = 0usize;
+        let mut any_mark_copied = false;
+        for r in &results {
+            if let PageMerge::Done {
+                any_read,
+                mark_copied,
+                runs,
+                run_count,
+                bytes,
+            } = r
+            {
+                if *any_read {
+                    total_pages_read += 1;
+                }
+                if *mark_copied {
+                    any_mark_copied = true;
+                }
+                total_runs += *run_count;
+                total_bytes += *bytes;
+                total_dirty_runs += runs.len();
+            }
+        }
+
+        if let Some(card) = &self.card
+            && total_dirty_runs > 0
+        {
+            let mut dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
+            dirty.reserve(total_dirty_runs);
+            for r in &results {
+                if let PageMerge::Done { runs, .. } = r {
+                    push_dirty_runs(&mut dirty, runs);
+                }
+            }
+            if !dirty.is_empty() {
+                card.has_dirty.store(true, Ordering::Release);
+            }
+            drop(dirty);
+            self.card_flag(card);
+        }
+
+        if any_mark_copied {
+            let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+            for (idx, r) in results.iter().enumerate() {
+                if let PageMerge::Done {
+                    mark_copied: true, ..
+                } = r
+                {
+                    let page = stale[idx].0;
+                    copied.set(page - base, now);
+                    copied.forget_page(page);
+                }
+            }
+        }
+
+        if total_pages_read > 0 {
+            MERGED[0].fetch_add(total_pages_read as u64, Ordering::Relaxed);
+        }
+        if total_runs > 0 {
+            MERGED[1].fetch_add(total_runs as u64, Ordering::Relaxed);
+        }
+        if total_bytes > 0 {
+            MERGED[2].fetch_add(total_bytes as u64, Ordering::Relaxed);
+        }
+        *runs_left = left.load(Ordering::Relaxed).max(0) as usize;
+
+        if resync_hit.load(Ordering::Relaxed) {
+            return true;
+        }
+        if over.load(Ordering::Relaxed) {
+            MERGED[5].fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        false
+    }
+
     /// At submission: copies what changed of `[address, address + len)`
     /// since it was last copied (all of it if the memory is not
     /// write-watched). Returns the bytes copied.
@@ -6352,6 +6601,11 @@ impl Shadow {
             // (in the world most submissions have such ranges; copying the
             // gaps whole cost ~1 s per frame).
             busy.sort_unstable();
+            if refresh_gaps::on()
+                && let Some(bytes) = self.update_gaps(&refresh_gaps::gaps(from, to, &busy), &busy)
+            {
+                return bytes;
+            }
             let (mut at, mut bytes) = (from, 0);
             for &(a, e) in &busy {
                 if a > at {
@@ -6840,6 +7094,7 @@ impl Shadow {
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
+        crate::copy_again::note(self.id, from, to);
         // (Neptune) A transient window has no CPU side: the whole pages go into a chunk of
         // pooled upload memory, to be sent as they are (no byte compare, no snapshot).
         if self.transient() {
@@ -7416,6 +7671,16 @@ impl Shadow {
         let mut changed = false;
         if skip.is_empty() {
             changed = merge_piece(gpu, held, title);
+        } else if crate::shadow_under::on() {
+            let skip = joined(skip);
+            let mut parts = Vec::new();
+            crate::shadow_under::outside_sorted_into(at, at + n, &skip, &mut parts);
+            for (a, b) in parts {
+                let (a, b) = (a - at, b - at);
+                // Title memory that is not mapped: the CPU's side keeps what
+                // the card wrote, as before; `title` is scratch then.
+                changed |= merge_piece(&gpu[a..b], &mut held[a..b], &mut title[a..b]);
+            }
         } else {
             for (a, b) in outside(at, at + n, skip) {
                 let (a, b) = (a - at, b - at);
@@ -7603,6 +7868,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
     let mut map = buffers();
+    lookup_span::registered(resource, start, len);
     map.insert(
         (start, resource),
         Entry {
@@ -7618,6 +7884,7 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
 pub(crate) fn unregister(resource: usize, start: u64) {
     let removed = {
         let mut map = buffers();
+        lookup_span::unregistered(resource, start);
         let removed = map.remove(&(start, resource)).and_then(|e| e.shadow);
         bump_view_epoch();
         removed
@@ -7635,12 +7902,9 @@ pub(crate) fn unregister(resource: usize, start: u64) {
 /// its copy (diagnostics: which buffer a dropped program's root view names).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
-    buffers()
-        .range(..=(address, usize::MAX))
-        .rev()
-        .take(64)
-        .find(|(_, e)| e.end > address)
-        .map(|(k, e)| (k.0, e.end - k.0))
+    let map = buffers();
+    let key = lookup_span::holding(&map, address, address.saturating_add(1))?;
+    map.get(&key).map(|e| (key.0, e.end - key.0))
 }
 
 /// Title memory `[at, at + len)` is about to show something else or be
@@ -7672,6 +7936,15 @@ pub(crate) fn in_place_take(at: u64, len: u64) -> Vec<Arc<Shadow>> {
         let before = gone.len();
         for (_, entry) in map.range_mut(..(end, 0)).rev().take(256) {
             if entry.end > at && entry.shadow.as_ref().is_some_and(|s| s.place.is_some()) {
+                gone.extend(entry.shadow.take());
+            }
+        }
+        // `VICTORY_LOOKUP_SPAN=1`: big buffers found further back than these 256.
+        for key in lookup_span::overlapping(at, end) {
+            if let Some(entry) = map.get_mut(&key)
+                && entry.end > at
+                && entry.shadow.as_ref().is_some_and(|s| s.place.is_some())
+            {
                 gone.extend(entry.shadow.take());
             }
         }
@@ -7725,12 +7998,7 @@ pub(crate) fn find_existing(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
     {
         let map = BUFFERS.read();
-        if let Some((_, entry)) = map
-            .range(..=(address, usize::MAX))
-            .rev()
-            .take(64)
-            .find(|(_, e)| e.end >= end)
-        {
+        if let Some(entry) = lookup_span::holding(&map, address, end).and_then(|k| map.get(&k)) {
             return entry.shadow.clone();
         }
     }
@@ -7776,13 +8044,8 @@ fn lookup_tables(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // (Neptune) The buffer's copy is there already, the usual case: found beside the
         // other readers.
         let map = BUFFERS.read();
-        match map
-            .range(..=(address, usize::MAX))
-            .rev()
-            .take(64)
-            .find(|(_, e)| e.end >= end)
-        {
-            Some((_, entry)) => {
+        match lookup_span::holding(&map, address, end).and_then(|k| map.get(&k)) {
+            Some(entry) => {
                 if let Some(shadow) = &entry.shadow {
                     return Some(shadow.clone());
                 }
@@ -7794,12 +8057,7 @@ fn lookup_tables(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         }
     }
     let mut map = buffers();
-    let key = map
-        .range(..=(address, usize::MAX))
-        .rev()
-        .take(64)
-        .find(|(_, e)| e.end >= end)
-        .map(|(k, _)| *k);
+    let key = lookup_span::holding(&map, address, end);
     let Some(key) = key else {
         drop(map);
         return loose(address, end, len <= 1, any);
@@ -8319,14 +8577,17 @@ fn loose_copy(start: u64, len: u64, ask: Option<u64>) -> Option<Arc<Shadow>> {
         None
     };
     let rebar_made = rebar.is_some();
-    let transient = if window_upload() && rebar.is_none() {
+    // (El1xr) A window the structure builder writes is made as without window
+    // upload (`builder_windows::keeps_cpu_side`).
+    let upload = window_upload() && !(rebar.is_none() && builder_windows::keeps_cpu_side(start, len));
+    let transient = if upload && rebar.is_none() {
         window_card_for(start, len)
     } else {
         None
     };
     // (El1xr) Without `window_upload` the card side is asked for after the
     // CPU side is made: such a window may still get one, so it is not tried.
-    let card = rebar_made || transient.is_some() || (!window_upload() && cards() && window_card_most() > 0);
+    let card = rebar_made || transient.is_some() || (!upload && cards() && window_card_most() > 0);
     if let Some(placed) = crate::inplace::place_window(start, len, ask, card) {
         return Some(Arc::new(Shadow::placed(placed, start, len, true)));
     }
@@ -8354,7 +8615,7 @@ fn loose_copy(start: u64, len: u64, ask: Option<u64>) -> Option<Arc<Shadow>> {
         };
         (on_card, std::ptr::null_mut(), Some(card))
     } else {
-        let (buffer, data) = host()?.shared_buffer(len)?;
+        let (buffer, data) = crate::texpool::shared_as_window(|| host()?.shared_buffer(len))?;
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
         // With room for windows on the card (`window_card_most`): shaders get a
         // buffer there, and the one just made is the CPU's side.
@@ -8510,7 +8771,7 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
             spare
         }
         None => {
-            let made = host()?.shared_buffer(width)?;
+            let made = crate::texpool::shared_as_window(|| host()?.shared_buffer(width))?;
             EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
             made
         }
@@ -9000,7 +9261,7 @@ mod card_merge_tests {
             let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
             let adapter: IDXGIAdapter = factory.EnumWarpAdapter().ok()?;
             let mut device: Option<ID3D12Device> = None;
-            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).ok()?;
+            crate::no_card::D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).ok()?;
             let device = device?;
             let heap = D3D12_HEAP_PROPERTIES {
                 Type: D3D12_HEAP_TYPE_DEFAULT,
