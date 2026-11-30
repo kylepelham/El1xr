@@ -3,6 +3,7 @@ steady wait, snap, measured window). The game never starts: the tests play its p
 request folder."""
 
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -514,3 +515,31 @@ def test_send_drops_a_line_with_a_control_character(tmp_path):
     seen = Game(tmp_path / "serve")
     seen.answer()
     assert seen.seen == [["mark request x begin"]] and "not sent" in printed[-1]
+
+
+def test_two_asks_in_the_same_millisecond_get_their_own_ids_and_answers(tmp_path):
+    root = tmp_path / "serve"
+    off = dev_serve.make_request("job", None, {"VICTORY_A": "0"}, 0, False, 0, 60, now=1000.0)
+    on = dev_serve.make_request("job", None, {"VICTORY_A": "1"}, 0, False, 0, 60, now=1000.0)
+    third = dev_serve.make_request("job", None, {"VICTORY_A": "2"}, 0, False, 0, 60, now=1000.0)
+    assert off["id"] == on["id"], "same millisecond, same job: the same stamp"
+    paths = [dev_serve.queue_request(root, r) for r in (off, on, third)]
+    assert [r["id"] for r in (off, on, third)] == [off["id"], off["id"] + "-2", off["id"] + "-3"]
+    assert [json.loads(p.read_text())["set"]["VICTORY_A"] for p in paths] == ["0", "1", "2"]
+    assert not list((root / "queue").glob("*.claim")), "claims go once written"
+    # An id already answered, or one another process holds a claim on, is not reused either.
+    os.replace(paths[0], paths[0].with_suffix(".taken"))
+    dev_serve.write_result(root, {"id": off["id"], "ok": True})
+    paths[0].with_suffix(".taken").unlink()
+    (root / "queue" / f"{off['id']}-4.claim").write_text("")
+    again = dev_serve.make_request("job", None, {"VICTORY_A": "3"}, 0, False, 0, 60, now=1000.0)
+    dev_serve.queue_request(root, again)
+    assert again["id"] == off["id"] + "-5"
+
+
+def test_a_second_abab_value_with_a_line_break_is_refused_up_front(tmp_path):
+    abab = {"name": "VICTORY_A", "values": ["0", "1\nexit"], "segments": 4, "segment_s": 10.0}
+    req = dev_serve.make_request("j", "teleport=1,2,3", {}, 0, False, 0, 60, abab=abab)
+    assert dev_serve.unsafe_values(req) == ["abab VICTORY_A=1\nexit"]
+    with pytest.raises(dev_serve.UnsafeRequest, match="abab VICTORY_A"):
+        dev_serve.queue_request(tmp_path / "serve", req)
