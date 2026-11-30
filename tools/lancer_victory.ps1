@@ -468,6 +468,7 @@ if (-not $NoTunedSettings) {
         VICTORY_RAMLINE_BESIDE           = '1'
         VICTORY_HEAP_PASS_CAP            = '2048'
         VICTORY_HEAP_PASS_CAP_INDEX      = '1'
+        VICTORY_SWEEP_ASYNC              = '1'
         VICTORY_MENU                     = '1'         # in-game settings menu: F9 (or View+Menu held 1 s); inert while closed
         VICTORY_MENU_PLAYER              = '1'         # F9 opens the player menu (Display/Performance/Game); the full menu is under Advanced
     }
