@@ -679,7 +679,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod tests {
+mod gone_tests {
     use super::*;
 
     /// (auditfix #506) A list that goes takes its stamps with it.
