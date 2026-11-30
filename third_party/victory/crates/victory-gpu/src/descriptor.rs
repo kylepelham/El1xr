@@ -746,6 +746,7 @@ impl Drop for Heap {
         {
             let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
             heaps.retain(|&(_, _, h)| h != at);
+            crate::watch::keep_heaps::set(heaps.iter().map(|h| (h.0, h.1)));
         }
         copies::unregister(at);
         if let Some(Some(host)) = self.host.get() {
@@ -2171,6 +2172,7 @@ pub(crate) extern "system" fn create_heap(
         let at = std::ptr::from_ref::<Heap>(&heap) as usize;
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
         heaps.push((start, start + size, at));
+        crate::watch::keep_heaps::set(heaps.iter().map(|h| (h.0, h.1)));
     }
     #[cfg(windows)]
     if desc.kind == VIEWS_KIND {

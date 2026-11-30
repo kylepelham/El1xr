@@ -3,9 +3,16 @@
 //! times: the part a cheaper query could leave out (scout r23 #2: trustno1 #3905 measured 99.4%
 //! of 8.8 GB a frame unchanged). Sampled: one frame in [`EVERY`] is counted, a map of the 64 KiB
 //! pages walked in it; the line gives per-frame figures of the sampled frames.
+//!
+//! (CPU audit r6 #25) A frame is the presented one (`queue::presented`, as the askings' own
+//! frame), not the title's tick; the map holds 64 pages a slot as two bitmasks (it is filled
+//! under `JOURNAL.write`).
 
 use super::super::{KERNEL_PAGE, PAGE};
 use std::collections::HashMap;
+
+/// 64 KiB pages walked this frame, 64 a slot: walked, and unchanged at the last walk.
+type Walked = HashMap<usize, [u64; 2]>;
 use std::sync::Mutex;
 
 /// One frame in this many is counted.
@@ -16,8 +23,7 @@ const SUBS: u64 = (PAGE / KERNEL_PAGE) as u64;
 #[derive(Default)]
 struct Sample {
     frame: u64,
-    /// 64 KiB page: whether it was found unchanged at its last walk this frame.
-    walked: HashMap<usize, bool>,
+    walked: Walked,
     /// 4 KiB pages: walked, walked again this frame, walked again and unchanged both times,
     /// found written; askings; frames counted.
     told: [u64; 6],
@@ -27,33 +33,41 @@ static SAMPLE: Mutex<Option<Sample>> = Mutex::new(None);
 
 /// What [`note`] adds to a sample's counts for one asking of 64 KiB pages `[first, last)` that
 /// found the 4 KiB pages at `found` (addresses) written.
-fn count(
-    walked: &mut HashMap<usize, bool>,
-    first: usize,
-    last: usize,
-    found: &[usize],
-) -> [u64; 4] {
+fn count(walked: &mut Walked, first: usize, last: usize, found: &[usize]) -> [u64; 4] {
     let mut written: Vec<usize> = found.iter().map(|&at| at / PAGE).collect();
     written.sort_unstable();
     written.dedup();
     let mut w = written.iter().peekable();
     let (mut again, mut wasted) = (0, 0);
-    for page in first..last {
-        while w.next_if(|&&n| n < page).is_some() {}
-        let clean = w.next_if_eq(&&page).is_none();
-        if let Some(was_clean) = walked.insert(page, clean) {
-            again += 1;
-            if was_clean && clean {
-                wasted += 1;
+    let mut page = first;
+    while page < last {
+        let slot = walked.entry(page / 64).or_default();
+        let end = ((page / 64 + 1) * 64).min(last);
+        for page in page..end {
+            while w.next_if(|&&n| n < page).is_some() {}
+            let clean = w.next_if_eq(&&page).is_none();
+            let bit = 1u64 << (page % 64);
+            if slot[0] & bit != 0 {
+                again += 1;
+                if slot[1] & bit != 0 && clean {
+                    wasted += 1;
+                }
+            }
+            slot[0] |= bit;
+            if clean {
+                slot[1] |= bit;
+            } else {
+                slot[1] &= !bit;
             }
         }
+        page = end;
     }
     [(last - first) as u64, again, wasted, found.len() as u64]
 }
 
 /// An asking of 64 KiB pages `[first, last)` found the 4 KiB pages at `found` written.
 pub(super) fn note(first: usize, last: usize, found: &[usize]) {
-    let frame = crate::frame::current();
+    let frame = crate::queue::presented();
     if frame % EVERY != 0 || first >= last {
         return;
     }
@@ -107,7 +121,7 @@ mod tests {
 
     #[test]
     fn repeats_and_unchanged_repeats_are_told_apart() {
-        let mut walked = HashMap::new();
+        let mut walked = Walked::new();
         // First walk of pages 10..14: page 11 written.
         assert_eq!(
             count(&mut walked, 10, 14, &[11 * PAGE + 4096]),
@@ -117,5 +131,10 @@ mod tests {
         assert_eq!(count(&mut walked, 12, 16, &[13 * PAGE]), [4, 2, 1, 1]);
         // Again over 11..12: 11 was written at its last walk, clean now: again, not wasted.
         assert_eq!(count(&mut walked, 11, 12, &[]), [1, 1, 0, 0]);
+        // Across a slot's edge: 60..70 again over 62..66 with 64 written.
+        let mut walked = Walked::new();
+        assert_eq!(count(&mut walked, 60, 70, &[]), [10, 0, 0, 0]);
+        assert_eq!(count(&mut walked, 62, 66, &[64 * PAGE]), [4, 4, 3, 1]);
+        assert_eq!(count(&mut walked, 63, 65, &[]), [2, 2, 1, 0]);
     }
 }
