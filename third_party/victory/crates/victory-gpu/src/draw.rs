@@ -27,6 +27,8 @@ mod root_slots;
 pub(crate) mod table_plan;
 /// (cpuhot, #469) `VICTORY_TABLE_CBV_APART=1`: table constant buffers in slots of their own.
 pub(crate) mod table_cbv_apart;
+/// (cpuhot, #469) `VICTORY_TABLE_CBV_SKIP=1`: tables made afresh leave out constant buffers read apart.
+pub(crate) mod table_cbv_skip;
 #[cfg(windows)]
 pub(crate) use table_plan::TablePlan;
 #[cfg(all(test, windows))]
@@ -2483,6 +2485,8 @@ impl State {
                 crate::heap_mirror::allow(
                     !p.is_bake && stage.shader.ambient.is_none() && stage.shader.hdr.is_none(),
                 );
+                // (`VICTORY_TABLE_CBV_SKIP`) Our code reads views in these stages' tables.
+                table_cbv_skip::set_whole(stage.shader.ambient.is_some() || stage.shader.hdr.is_some());
                 self.tables(list, &t.tables, compute, &mut made);
                 if let Some(began) = why {
                     crate::heap_mirror_why::bind(began, !made.is_empty());
@@ -5454,6 +5458,7 @@ impl State {
                 once!(slot, n, "fresh descriptor table exceeds the available span");
                 continue;
             }
+            let skip_cbvs = table_cbv_skip::skips(group);
             // The table and what its entries hold (record words).
             let key = {
                 let hash = if fast_alloc_on {
@@ -5488,6 +5493,13 @@ impl State {
                 let hash = group.address_srvs.iter().fold(hash, |h, &d| {
                     (h.rotate_left(5) ^ u64::from(d)).wrapping_mul(0x517c_c1b7_2722_0a95)
                 });
+                // (`VICTORY_TABLE_CBV_SKIP`) Another table than the same slots made with their
+                // constant buffers.
+                let hash = if skip_cbvs {
+                    (hash.rotate_left(5) ^ 0xcb5c).wrapping_mul(0x517c_c1b7_2722_0a95)
+                } else {
+                    hash
+                };
                 // (Neptune) By contents alone (`tables_by_content`): the title writes every
                 // draw's table at a place of its own, and two thirds of a frame's tables
                 // (9,600 of 15,200, 73,000 slots) were made afresh although others with the
@@ -5678,6 +5690,7 @@ impl State {
             let _keep_scope = crate::descriptor::host::keep_per_list::Scope::new(list);
             let mut plain = ready_tables_on() && !group.has_uav;
             let mut deferred = false;
+            let mut skipped_cbvs = 0u64;
             textures.clear();
             let views = &mut self.table_views;
             let looked = crate::table_prof::now();
@@ -5717,6 +5730,11 @@ impl State {
                         } else {
                             host.make_null(index);
                         }
+                    }
+                    // (`VICTORY_TABLE_CBV_SKIP`) Read through a slot of its own: never read here.
+                    Some(View::Constant(..)) if skip_cbvs && group.only_constants_at(k) => {
+                        skipped_cbvs += 1;
+                        host.make_null(index);
                     }
                     Some(View::Constant(address, size)) => {
                         if cbv_fast_on {
@@ -5944,6 +5962,10 @@ impl State {
             }
             if null_run_len > 0 {
                 host.make_null_dynamic_run(null_run_start, null_run_len);
+            }
+            if skipped_cbvs > 0 {
+                table_cbv_skip::STATS[0].fetch_add(1, Ordering::Relaxed);
+                table_cbv_skip::STATS[1].fetch_add(skipped_cbvs, Ordering::Relaxed);
             }
             if cbv_fast_on {
                 pending_cbv_fills.flush(list);

@@ -75,6 +75,12 @@ struct Inner {
 }
 
 impl PerList {
+    /// Whether a card copy of this list may have written constants
+    /// ([`snapshot`] could answer for one).
+    pub(crate) fn any(&self) -> bool {
+        on() && self.any.load(Ordering::Relaxed)
+    }
+
     fn inner(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
