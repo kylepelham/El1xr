@@ -73,6 +73,8 @@ mod alloc_backoff;
 #[cfg(windows)]
 mod refusal_relief;
 #[cfg(windows)]
+mod upload_survive;
+#[cfg(windows)]
 mod stack_commit;
 #[cfg(windows)]
 mod buffer_ahead;

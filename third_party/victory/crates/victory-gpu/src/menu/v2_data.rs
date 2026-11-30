@@ -29,25 +29,74 @@ pub struct Vehicle {
 pub struct Weapon {
     /// The game's name (`WEAPONSPEC_PISTOL_MILITARY_DEFAULT`), what `give` and `equip` take.
     pub game: String,
+    pub hash: u32,
+    /// The game's own label ("Girardi ES9") when its item list has one, else a plain name.
     pub name: String,
     /// Index into [`cat::GROUPS`].
     pub group: usize,
     pub carried: bool,
 }
 
-/// Whether giving weapons works in this build: off until modmenu proves give and equip in game
-/// (weapons v3 through the game's inventory functions, posted 16:10, unproven); the group pages
-/// carry one "not working yet" row meanwhile and carried weapons are not equipped.
-pub const GIVE_WORKS: bool = false;
+/// Whether giving weapons works in this build: modmenu's weapons v3 (the game's inventory
+/// functions) gave and equipped in game in r32 and r33 (prison, dock). The game refuses weapons
+/// in Jason's neighbourhood; the toast says so.
+pub const GIVE_WORKS: bool = true;
 
-/// How many weapons the player may carry; unmeasured (`None`: no replace slot yet).
-pub const CARRY_LIMIT: Option<u64> = None;
+/// How many items the player may carry, Unarmed and tools included: modmenu r33 measured the
+/// 10th refused.
+pub const CARRY_LIMIT: Option<u64> = Some(9);
+
+/// One weapon item of the game's registry (modmenu's `weapons` word): carried or not.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Item {
+    pub hash: u32,
+    pub label: String,
+    pub carried: bool,
+}
+
+/// The game's weapon items: this launch's list, else the cache file of an earlier one.
+pub fn items() -> Vec<Item> {
+    let live = if cfg!(test) { Vec::new() } else { crate::modmenu::weapons::items() };
+    if !live.is_empty() {
+        return live
+            .into_iter()
+            .map(|i| Item { hash: i.hash, label: i.label, carried: i.carried })
+            .collect();
+    }
+    cache_text(crate::modmenu::weapons::ITEMS_FILE)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(cat::parse_item_line)
+        .map(|(hash, carried, label)| Item { hash, label, carried })
+        .collect()
+}
+
+/// What the player carries, as the game's item list last read it: weapons first, tools, then
+/// Unarmed last.
+pub fn carried_items() -> Vec<Item> {
+    let mut v: Vec<Item> = items().into_iter().filter(|i| i.carried).collect();
+    v.sort_by_key(|i| (i.label == "Unarmed", i.label.clone()));
+    v.dedup_by_key(|i| i.hash);
+    v
+}
+
+/// Whether the player carries as many items as the game allows.
+pub fn full() -> bool {
+    CARRY_LIMIT.is_some_and(|l| carried_items().len() as u64 >= l)
+}
+
+/// Asks the game for its weapon list with carried marks (modmenu's `weapons`, about a frame).
+pub fn read_weapons() {
+    if cheat::extras_enabled() {
+        cheat::extra("weapons");
+    }
+}
 
 #[cfg(test)]
 thread_local! {
     /// Tests' stand-in for the cache files: (vehicle classes, weapons).
-    pub static TEST_CACHE: std::cell::RefCell<(String, String)> = const {
-        std::cell::RefCell::new((String::new(), String::new()))
+    pub static TEST_CACHE: std::cell::RefCell<(String, String, String)> = const {
+        std::cell::RefCell::new((String::new(), String::new(), String::new()))
     };
 }
 
@@ -63,7 +112,11 @@ fn cache_text(file: &str) -> Option<String> {
 fn test_cache(file: &str) -> Option<String> {
     Some(TEST_CACHE.with(|c| {
         let c = c.borrow();
-        if file == survey::CLASSES_FILE { c.0.clone() } else { c.1.clone() }
+        match file {
+            survey::CLASSES_FILE => c.0.clone(),
+            crate::modmenu::weapons::ITEMS_FILE => c.2.clone(),
+            _ => c.1.clone(),
+        }
     }))
 }
 
@@ -136,64 +189,51 @@ pub fn in_class(c: u32) -> Vec<Vehicle> {
 
 /// The weapons the survey found, animals left out, by group then name.
 pub fn weapons() -> Vec<Weapon> {
-    let mut raw: Vec<(String, bool)> = survey::weapons()
+    let mut raw: Vec<(String, bool, u32)> = survey::weapons()
         .into_iter()
-        .map(|w| (w.name, w.carried))
+        .map(|w| (w.name, w.carried, w.hash))
         .collect();
     if raw.is_empty() {
         raw = cache_text(survey::WEAPONS_FILE)
             .unwrap_or_default()
             .lines()
             .filter_map(cat::parse_weapon_line)
-            .map(|(_, c, n)| (n, c))
+            .map(|(h, c, n)| (n, c, h))
             .collect();
     }
+    let labels: std::collections::HashMap<u32, Item> =
+        items().into_iter().map(|i| (i.hash, i)).collect();
     if raw.is_empty() {
         ask_survey("survey weapons", &ASKED_WEAPONS);
     }
-    let names: Vec<&str> = raw.iter().map(|(n, _)| n.as_str()).collect();
+    let names: Vec<&str> = raw.iter().map(|(n, ..)| n.as_str()).collect();
     let offered = cat::offered(&names);
     let mut out: Vec<Weapon> = raw
         .iter()
-        .filter(|(n, _)| offered.contains(&n.as_str()))
-        .filter_map(|(n, carried)| {
-            cat::plain(n).map(|(group, name)| Weapon {
+        .filter(|(n, ..)| offered.contains(&n.as_str()))
+        .filter_map(|(n, carried, hash)| {
+            let item = labels.get(hash);
+            cat::plain(n).map(|(group, plain)| Weapon {
                 game: n.clone(),
-                name,
+                hash: *hash,
+                name: item
+                    .map(|i| i.label.clone())
+                    .filter(|l| cat::real_label(l))
+                    .unwrap_or(plain),
                 group,
-                carried: *carried,
+                carried: item.map_or(*carried, |i| i.carried),
             })
         })
         .collect();
-    out.sort_by(|a, b| (a.group, &a.name).cmp(&(b.group, &b.name)));
+    out.sort_by(|a, b| (a.group, &a.name, !a.carried).cmp(&(b.group, &b.name, !b.carried)));
+    out.dedup_by(|b, a| a.group == b.group && a.name == b.name);
     out
 }
 
-/// Re-reads what the player carries (a fresh weapon survey).
-pub fn refresh_carried() {
-    if cheat::extras_enabled() {
-        cheat::extra("survey weapons");
-    }
-}
-
-/// The weapons the player carries at the last read, and how many the game counted.
-pub fn carried() -> Option<(Vec<String>, Option<u64>)> {
-    let w = weapons();
-    if w.is_empty() {
-        return None;
-    }
-    let names = w.into_iter().filter(|w| w.carried).map(|w| w.name).collect();
-    Some((names, survey::inventory().1))
-}
-
-/// The words that give `game` (modmenu's weapons v3, exp/modmenu 6b371293): give then equip, or
-/// at the carry limit `swap` (GTA V's replace slot: modmenu drops the weapon in hand, gives,
-/// equips).
-pub fn give_words(game: &str, at_limit: bool) -> Vec<String> {
-    if at_limit {
-        return vec![format!("swap {game}")];
-    }
-    vec![format!("give {game}"), format!("equip {game}")]
+/// The word that gives `game` (modmenu's weapons v3): `give` (it equips once given), or `swap`
+/// to replace a carried one when the player chose to (GTA V's replace slot).
+pub fn give_word(game: &str, replace: bool) -> String {
+    format!("{} {game}", if replace { "swap" } else { "give" })
 }
 
 /// How many recent spawns are kept.
@@ -345,7 +385,7 @@ mod tests {
         assert_eq!(classes(&list), vec![(7, 2), (28, 1)]);
         assert_eq!(class_title(7, &list), "Super");
         assert_eq!(class_title(28, &list), "C", "named by its one model");
-        assert_eq!(give_words("WEAPON_SMG_MICRO", false), ["give WEAPON_SMG_MICRO", "equip WEAPON_SMG_MICRO"]);
-        assert_eq!(give_words("X", true), ["swap X"], "modmenu's swap is the replace slot");
+        assert_eq!(give_word("WEAPON_SMG_MICRO", false), "give WEAPON_SMG_MICRO", "give equips too");
+        assert_eq!(give_word("X", true), "swap X", "modmenu's swap is the replace slot");
     }
 }

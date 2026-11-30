@@ -1903,3 +1903,5 @@ def test_gpud_holds_a_lone_group_request_in_the_base_session_and_launches_it_whe
     for r in (reqs[0], reqs[2], reqs[3]):
         res = result(root, r["id"])
         assert res["ok"] and res["log"].endswith("gpud_2.log"), "all three in one launch"
+
+

@@ -759,3 +759,30 @@ def test_a_request_without_a_known_spot_is_not_checked(tmp_path):
     s.feed("2026-11-29T13:00:00Z  INFO x: trainer script: spot=1 ok at_s=1 (landed)\n", 32.0)
     s.feed(DS.format(mbs=9.0) + DS.format(mbs=9.0), 40.0)
     assert s.job.phase == "snap"
+
+
+def test_a_request_stopped_at_its_refusal_is_answered_refused_and_only_its_applied_sets_go_back(tmp_path):
+    """VICTORY_SERVE_STOP_ON_REFUSAL=1 (serve.rs): the game answers the lines after a failed one `skipped`; the
+    request fails as refused, lists them, and puts back only the sets the game answered ok."""
+    s, printed = server(tmp_path)
+    root = tmp_path / "serve"
+    req = ask(root, script="teleport=1,2,3", sets={"VICTORY_A": "1", "VICTORY_B": "1", "VICTORY_C": "1"})
+    s.feed(window(), 30.0)
+    inbox = root / "inbox"
+    first = sorted(inbox.glob("*.req"))[0]
+    seq = first.stem
+    lines = [f"serve: request {seq} mark request {req['id']} begin ok",
+             f"serve: request {seq} set VICTORY_A=1 ok (Live)",
+             f"serve: request {seq} set VICTORY_B=1 failed (VICTORY_B is Restart, not Live)",
+             f"serve: request {seq} set VICTORY_C=1 skipped (after set VICTORY_B=1 failed)",
+             f"serve: request {seq} script teleport=1,2,3 skipped (after set VICTORY_B=1 failed)",
+             f"serve: request {seq} done"]
+    (inbox / f"{seq}.out").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    first.unlink()
+    s.feed("", 31.0)
+    assert s.job is None
+    r = json.loads((root / "results" / f"{req['id']}.json").read_text())
+    assert not r["ok"] and r["error"].startswith("refused: set VICTORY_B=1: VICTORY_B is Restart")
+    assert r["skipped"] == ["set VICTORY_C=1", "script teleport=1,2,3"]
+    undo = [p.read_text(encoding="utf-8").split() for p in inbox.glob("*.req")]
+    assert undo == [["set", "VICTORY_A="]], "B was refused and C skipped: neither changed"

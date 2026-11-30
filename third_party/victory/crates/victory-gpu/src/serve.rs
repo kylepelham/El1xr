@@ -15,6 +15,12 @@
 //! - `mark <text>`: only the log line, for `dev.py` to cut a measured window at.
 //! - `exit`: the title ends cleanly, as a trainer script's `exit` step does.
 //!
+//! With `VICTORY_SERVE_STOP_ON_REFUSAL=1` (Live, read at each failed line) the first line that fails
+//! ends the request: every later line, its `script` too, is not run and is answered
+//! `serve: request <id> <command> skipped (<the failed line>)`. Without it a refused `set` still
+//! let the request's script run, and its steps moved the player during the requests after it
+//! (itspeed #423: 58 refused requests on 2026-11-30 queued 75 steps).
+//!
 //! Each command is logged as `serve: request <id> <command> ok|failed (<why>)`, then
 //! `serve: request <id> done`, and the same lines are written to `<id>.out` (whole, then renamed)
 //! before the `.req` is removed. Scripts, snaps and the measurement finish later: `dev.py` reads
@@ -24,6 +30,13 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const POLL: Duration = Duration::from_millis(200);
+
+static STOP_ON_REFUSAL: victory_core::settings::Live =
+    victory_core::settings::Live::flag("VICTORY_SERVE_STOP_ON_REFUSAL");
+
+fn stop_on_refusal() -> bool {
+    STOP_ON_REFUSAL.get_bool()
+}
 
 /// One command of a request.
 #[derive(Debug, PartialEq)]
@@ -75,23 +88,37 @@ fn run_one(c: &Command) -> Result<String, String> {
     }
 }
 
-/// The request's result lines, each command run in order; a wrong line fails alone.
+/// The request's result lines, each command run in order; a wrong line fails alone, or, when
+/// `stop` says so at that failure, ends the request (the lines after it are skipped, not run).
 fn answer(
     id: &str,
     text: &str,
     run: &mut dyn FnMut(&Command) -> Result<String, String>,
+    stop: &dyn Fn() -> bool,
 ) -> Vec<String> {
     let mut out = Vec::new();
+    let mut stopped: Option<String> = None;
     for line in text
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
     {
+        if let Some(first) = &stopped {
+            out.push(format!(
+                "serve: request {id} {line} skipped (after {first} failed)"
+            ));
+            continue;
+        }
         let r = command(line).and_then(|c| run(&c));
         out.push(match r {
             Ok(why) if why.is_empty() => format!("serve: request {id} {line} ok"),
             Ok(why) => format!("serve: request {id} {line} ok ({why})"),
-            Err(why) => format!("serve: request {id} {line} failed ({why})"),
+            Err(why) => {
+                if stop() {
+                    stopped = Some(line.to_string());
+                }
+                format!("serve: request {id} {line} failed ({why})")
+            }
         });
     }
     out.push(format!("serve: request {id} done"));
@@ -104,9 +131,10 @@ fn answer_bytes(
     id: &str,
     bytes: Vec<u8>,
     run: &mut dyn FnMut(&Command) -> Result<String, String>,
+    stop: &dyn Fn() -> bool,
 ) -> Vec<String> {
     match String::from_utf8(bytes) {
-        Ok(text) => answer(id, &text, run),
+        Ok(text) => answer(id, &text, run, stop),
         Err(e) => vec![
             format!(
                 "serve: request {id} read failed (not UTF-8 at byte {}; nothing run)",
@@ -140,7 +168,7 @@ fn serve(dir: PathBuf) {
                 Ok(b) => b,
                 Err(_) => continue,
             };
-            let lines = answer_bytes(&id, bytes, &mut run_one);
+            let lines = answer_bytes(&id, bytes, &mut run_one, &stop_on_refusal);
             for l in &lines {
                 tracing::info!("{l}");
             }
@@ -200,14 +228,19 @@ mod tests {
     #[test]
     fn a_request_answers_each_line_in_order_and_ends_with_done() {
         let mut ran = Vec::new();
-        let out = answer("0007", "# a comment\nmark a\n\njump\nsnap\n", &mut |c| {
-            ran.push(format!("{c:?}"));
-            if *c == Command::Snap {
-                Err("snaps off".into())
-            } else {
-                Ok(String::new())
-            }
-        });
+        let out = answer(
+            "0007",
+            "# a comment\nmark a\n\njump\nsnap\n",
+            &mut |c| {
+                ran.push(format!("{c:?}"));
+                if *c == Command::Snap {
+                    Err("snaps off".into())
+                } else {
+                    Ok(String::new())
+                }
+            },
+            &|| false,
+        );
         assert_eq!(ran, ["Mark(\"a\")", "Snap"]);
         assert_eq!(out[0], "serve: request 0007 mark a ok");
         assert!(
@@ -222,10 +255,15 @@ mod tests {
     #[test]
     fn a_request_that_is_not_utf8_runs_nothing_and_is_answered() {
         let mut ran = 0;
-        let out = answer_bytes("0009", b"mark a\n\xff\xfeexit\n".to_vec(), &mut |_| {
-            ran += 1;
-            Ok(String::new())
-        });
+        let out = answer_bytes(
+            "0009",
+            b"mark a\n\xff\xfeexit\n".to_vec(),
+            &mut |_| {
+                ran += 1;
+                Ok(String::new())
+            },
+            &|| true,
+        );
         assert_eq!(ran, 0);
         assert_eq!(
             out,
@@ -234,7 +272,12 @@ mod tests {
                 "serve: request 0009 done"
             ]
         );
-        let out = answer_bytes("0010", b"mark a\n".to_vec(), &mut |_| Ok(String::new()));
+        let out = answer_bytes(
+            "0010",
+            b"mark a\n".to_vec(),
+            &mut |_| Ok(String::new()),
+            &|| true,
+        );
         assert_eq!(out[0], "serve: request 0010 mark a ok");
     }
 
@@ -252,5 +295,50 @@ mod tests {
             .collect();
         assert_eq!(names, ["0001.req", "0002.req"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn with_stop_on_refusal_a_failed_line_ends_the_request_and_its_script_is_not_run() {
+        let text = "mark request r begin\nset VICTORY_HOST_ALONE=1\nset VICTORY_PRELUDE_AHEAD=1\nscript teleport=1,2,3\nsnap\n";
+        let run_all = |stop: bool| {
+            let mut ran = Vec::new();
+            let out = answer(
+                "0002",
+                text,
+                &mut |c| {
+                    ran.push(format!("{c:?}"));
+                    match c {
+                        Command::Set(v) if v.contains("PRELUDE_AHEAD") => {
+                            Err("restart only".into())
+                        }
+                        _ => Ok(String::new()),
+                    }
+                },
+                &|| stop,
+            );
+            (ran, out)
+        };
+        let (ran, out) = run_all(true);
+        assert_eq!(
+            ran.len(),
+            3,
+            "mark, set A, set B; not the script or the snap: {ran:?}"
+        );
+        assert_eq!(
+            out[2],
+            "serve: request 0002 set VICTORY_PRELUDE_AHEAD=1 failed (restart only)"
+        );
+        assert_eq!(
+            out[3],
+            "serve: request 0002 script teleport=1,2,3 skipped (after set VICTORY_PRELUDE_AHEAD=1 failed)"
+        );
+        assert_eq!(
+            out[4],
+            "serve: request 0002 snap skipped (after set VICTORY_PRELUDE_AHEAD=1 failed)"
+        );
+        assert_eq!(out[5], "serve: request 0002 done");
+        let (ran, out) = run_all(false);
+        assert_eq!(ran.len(), 5, "off: every line runs, as before");
+        assert_eq!(out[3], "serve: request 0002 script teleport=1,2,3 ok");
     }
 }

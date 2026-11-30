@@ -58,6 +58,7 @@ pub fn hints(
     };
     let mut v: Vec<(String, &'static str)> = list
         .iter()
+        .filter(|&&(_, w)| w != "favourite" || enter == "spawn")
         .map(|&(c, w)| (c.to_string(), if w == "open" { enter } else { w }))
         .collect();
     if device == super::input::Device::Keys {
@@ -88,6 +89,8 @@ pub enum Page {
     Teleport,
     Places,
     Spots,
+    /// The carry limit is reached: which way to take the weapon with this hash.
+    Full(u32),
     World,
     Peds,
     Settings,
@@ -121,6 +124,7 @@ impl Page {
             Page::Teleport => "Teleport",
             Page::Places => "Places",
             Page::Spots => "Saved spots",
+            Page::Full(_) => "Your weapons are full",
             Page::World => "World",
             Page::Peds => "Peds",
             Page::Settings => "Settings",
@@ -146,6 +150,19 @@ pub enum Act {
         game: String,
         name: String,
     },
+    /// Gives a weapon in place of a carried one of its kind (modmenu's `swap`).
+    Swap {
+        game: String,
+        name: String,
+    },
+    /// Sends a game-side word (`road`) and says `toast`.
+    Word {
+        word: &'static str,
+        toast: &'static str,
+    },
+    /// Turns a Live switch on or off (`VICTORY_TRAINER_PLACE`).
+    Switch(&'static str),
+    Back,
     Place(&'static crate::modmenu::places::Place),
     Toggle(Opt),
     /// Reads what the player carries again.
@@ -274,6 +291,12 @@ fn is_spot(r: &Row) -> bool {
     r.label.contains("spot")
 }
 
+const PLACE: &str = "VICTORY_TRAINER_PLACE";
+
+fn on_off(model: &dyn MenuModel, var: &str) -> &'static str {
+    if model.get(var).is_some_and(|v| v.trim() == "1") { "On" } else { "Off" }
+}
+
 const NOT_YET: &str = "Not available in this game build yet";
 
 fn vehicle_rows(list: impl IntoIterator<Item = data::Vehicle>, favs: &[String]) -> Vec<Row> {
@@ -312,22 +335,24 @@ pub fn rows(model: &dyn MenuModel, page: Page, search: &str) -> Vec<Row> {
                 "",
                 "Spawn a vehicle by class, search or favourites.",
             ),
-            Row::open(Page::Weapons, "", "Pick a weapon by type; ammo."),
-            Row::open(Page::Teleport, "", "Map marker, places and saved spots."),
+            Row::open(Page::Weapons, "", "What you carry, and any weapon by type; ammo."),
+            Row::open(Page::Teleport, "", "Map marker, nearest road, places and saved spots."),
             Row::open(Page::World, "", "Time of day and weather."),
             Row::open(Page::Peds, "", "Put a person next to you."),
             Row::open(Page::Settings, "", "Controls and the full trainer."),
         ],
         Page::Player => entries(model, PLAYER, &WEAPON_ROWS),
         Page::Weapons => {
-            let carried = match data::carried() {
-                Some((names, _)) => format!("{} weapons", names.len()),
-                None => "Not read yet".into(),
+            let n = data::carried_items().len();
+            let carried = match (n, data::CARRY_LIMIT) {
+                (0, _) => "Not read yet".into(),
+                (n, Some(l)) => format!("{n} of {l}"),
+                (n, None) => n.to_string(),
             };
             let mut v = vec![Row::open(
                 Page::Carrying,
                 carried,
-                "What you carry now. The game lets you carry a few; a new one takes a slot.",
+                "What you carry. The game allows 9, counting Unarmed and tools.",
             )];
             v.extend(
                 ["Refill ammo", "Infinite ammo"]
@@ -345,16 +370,16 @@ pub fn rows(model: &dyn MenuModel, page: Page, search: &str) -> Vec<Row> {
             v
         }
         Page::Carrying => {
-            let mut v: Vec<Row> = data::weapons()
+            let mut v: Vec<Row> = data::carried_items()
                 .into_iter()
-                .filter(|w| w.carried)
-                .map(|w| {
-                    if data::GIVE_WORKS {
-                        let help = "Enter puts it in your hands.";
-                        Row::new(w.name.clone(), "", help, Act::Equip { game: w.game, name: w.name })
+                .map(|i| {
+                    let game = format!("0x{:08x}", i.hash);
+                    let help = if i.label == "Unarmed" {
+                        "Enter puts your weapon away."
                     } else {
-                        Row::new(w.name, "", "A weapon you carry.", Act::Show)
-                    }
+                        "Enter puts it in your hands (not in a vehicle)."
+                    };
+                    Row::new(i.label.clone(), "", help, Act::Equip { game, name: i.label })
                 })
                 .collect();
             v.push(Row::new(
@@ -375,14 +400,19 @@ pub fn rows(model: &dyn MenuModel, page: Page, search: &str) -> Vec<Row> {
                     Act::Say("Giving weapons does not work in this game build yet".into()),
                 ));
             }
+            let full = data::full();
             v.extend(data::weapons().into_iter().filter(|w| w.group == g).map(|w| {
                 Row::new(
                     w.name.clone(),
                     if w.carried { "Carrying" } else { "" },
-                    if data::GIVE_WORKS {
-                        "Enter gives it and puts it in your hands; at the limit it takes the slot of the one in hand."
-                    } else {
+                    if !data::GIVE_WORKS {
                         "Giving weapons does not work in this game build yet."
+                    } else if w.carried {
+                        "You carry it: Enter puts it in your hands."
+                    } else if full {
+                        "Your 9 slots are full: Enter asks which one to replace."
+                    } else {
+                        "Enter gives it and puts it in your hands."
                     },
                     Act::Give {
                         game: w.game,
@@ -489,6 +519,14 @@ pub fn rows(model: &dyn MenuModel, page: Page, search: &str) -> Vec<Row> {
             .map(|(o, help)| {
                 Row::new(o.label(), if o.get(&p) { "On" } else { "Off" }, help, Act::Toggle(o))
             })
+            .chain((model.infos().iter().any(|i| i.name == PLACE) || model.get(PLACE).is_some()).then(|| {
+                Row::new(
+                    "Place on land",
+                    on_off(model, PLACE),
+                    "On: a new vehicle goes on dry land beside you or on the nearest road, wheels down.",
+                    Act::Switch(PLACE),
+                )
+            }))
             .collect()
         }
         Page::Teleport => {
@@ -496,10 +534,19 @@ pub fn rows(model: &dyn MenuModel, page: Page, search: &str) -> Vec<Row> {
                 .map(|e| entry_row(model, e))
                 .into_iter()
                 .collect();
+            if crate::modmenu::cheat::extras_enabled() {
+                v.push(Row::new(
+                    "Nearest road",
+                    "",
+                    "Puts you on the nearest dry road.",
+                    Act::Word { word: "road", toast: "Going to the nearest road" },
+                ));
+            }
             if ready(model, "MOD_TP_PLACE_GO") {
                 v.push(Row::open(Page::Places, "", "Named places."));
             }
-            let rest = entries(model, TELEPORT, &["To map marker", "Place", "Go to place"]);
+            let rest =
+                entries(model, TELEPORT, &["To map marker", "Place", "Go to place", "Last jump"]);
             let mut spots = rest.iter().any(is_spot).then(|| {
                 Row::open(Page::Spots, "", "Save where you stand; go back there later.")
             });
@@ -519,6 +566,25 @@ pub fn rows(model: &dyn MenuModel, page: Page, search: &str) -> Vec<Row> {
                 .partition(|r| r.label.starts_with("Go"));
             go.extend(save);
             go
+        }
+        Page::Full(hash) => {
+            let name = data::weapons()
+                .into_iter()
+                .find(|w| w.hash == hash)
+                .map_or_else(|| format!("0x{hash:08x}"), |w| w.name);
+            let mut v = vec![
+                Row::new(
+                    format!("Replace one with the {name}"),
+                    "",
+                    "Drops a weapon of the same kind, else the last one the trainer gave you, then gives this one.",
+                    Act::Swap { game: format!("0x{hash:08x}"), name: name.clone() },
+                ),
+                Row::new("Keep what I carry", "", "Goes back to the list.", Act::Back),
+            ];
+            v.extend(data::carried_items().into_iter().map(|i| {
+                Row::new(i.label, "Carrying", "", Act::Show)
+            }));
+            v
         }
         Page::Places => crate::modmenu::places::with_coords()
             .map(|p| Row::new(p.label, "", "Enter takes you there.", Act::Place(p)))
@@ -568,7 +634,7 @@ pub fn rows(model: &dyn MenuModel, page: Page, search: &str) -> Vec<Row> {
 pub fn line(r: &Row) -> Line {
     let (control, left, right) = match &r.act {
         Act::Entry(_) => r.shape.unwrap_or((Control::Info, false, false)),
-        Act::Toggle(_) => (Control::Step, r.value == "On", r.value != "On"),
+        Act::Toggle(_) | Act::Switch(_) => (Control::Step, r.value == "On", r.value != "On"),
         Act::Show => (Control::Info, false, false),
         _ => (Control::Press, false, false),
     };
@@ -630,13 +696,22 @@ impl Nav {
 
     /// What Enter (A) does on the selected row, for the footer.
     pub fn enter_word(&self, model: &dyn MenuModel, selected: usize) -> &'static str {
-        match self.rows(model).get(selected).map(|r| &r.act) {
-            Some(Act::Spawn { .. }) => "spawn",
-            Some(Act::Give { .. }) => "give",
-            Some(Act::Equip { .. }) => "equip",
-            Some(Act::Place(_)) => "go",
-            Some(Act::Toggle(_)) => "switch",
-            Some(Act::Entry(_) | Act::Refresh | Act::Say(_)) => "use",
+        let rows = self.rows(model);
+        let Some(row) = rows.get(selected) else { return "open" };
+        match &row.act {
+            Act::Spawn { .. } => "spawn",
+            Act::Give { .. } if row.value == "Carrying" => "equip",
+            Act::Give { .. } if data::full() => "replace",
+            Act::Give { .. } => "give",
+            Act::Equip { .. } => "equip",
+            Act::Swap { .. } => "replace",
+            Act::Place(_) | Act::Word { .. } => "go",
+            Act::Back => "back",
+            Act::Toggle(_) | Act::Switch(_) => "switch",
+            Act::Entry(_) if line(row).control == Control::Step => {
+                if matches!(row.value.as_str(), "On" | "Off") { "switch" } else { "change" }
+            }
+            Act::Entry(_) | Act::Refresh | Act::Say(_) => "use",
             _ => "open",
         }
     }
@@ -654,8 +729,8 @@ impl Nav {
         }
         self.memory.insert(self.page(), menu.selected);
         self.stack.push((page, 0));
-        if page == Page::Carrying {
-            data::refresh_carried();
+        if matches!(page, Page::Weapons | Page::Carrying) {
+            data::read_weapons();
         }
         menu.selected = self.memory.get(&page).copied().unwrap_or(0);
         menu.scroll = 0;
@@ -795,13 +870,45 @@ impl Nav {
                         menu.status =
                             Some(format!("{} {}", o.label(), if want { "on" } else { "off" }));
                     }
+                    Act::Switch(var) => {
+                        let want = if enter { on_off(model, var) == "Off" } else { dir > 0 };
+                        if want == (on_off(model, var) == "On") {
+                            return false;
+                        }
+                        let ok = model.set(var, if want { "1" } else { "0" }).is_ok();
+                        menu.status = Some(match (ok, want) {
+                            (false, _) => format!("{} could not change", row.label),
+                            (true, w) => format!("{} {}", row.label, if w { "on" } else { "off" }),
+                        });
+                    }
                     _ if action == Action::Left => return self.back(menu),
                     _ if !enter => return false,
                     Act::Spawn { model: m, name } => menu.status = Some(spawn(model, m, name)),
-                    Act::Give { game, name } => menu.status = Some(give(game, name)),
+                    Act::Give { game, name } => {
+                        let w = data::weapons().into_iter().find(|w| &w.game == game);
+                        match w {
+                            Some(w) if w.carried => menu.status = Some(equip(game, name)),
+                            Some(w) if data::GIVE_WORKS && data::full() => {
+                                self.push(menu, Page::Full(w.hash));
+                            }
+                            _ => menu.status = Some(give(game, name, false)),
+                        }
+                    }
+                    Act::Swap { game, name } => {
+                        menu.status = Some(give(game, name, true));
+                        self.back(menu);
+                    }
+                    Act::Back => {
+                        self.back(menu);
+                    }
+                    Act::Word { word, toast } => {
+                        crate::modmenu::cheat::extra(word);
+                        super::v2_feedback::arm();
+                        menu.status = Some((*toast).to_string());
+                    }
                     Act::Equip { game, name } => menu.status = Some(equip(game, name)),
                     Act::Refresh => {
-                        data::refresh_carried();
+                        data::read_weapons();
                         menu.status = Some("Reading what you carry".into());
                     }
                     Act::Place(p) => {
@@ -860,11 +967,12 @@ fn spawn(model: &mut dyn MenuModel, m: &str, name: &str) -> String {
             crate::modmenu::cheat::extra("engine on");
         });
     }
+    super::v2_feedback::arm();
     format!("Spawning {name}")
 }
 
-/// Gives the weapon `game` (drop, give, equip at the carry limit); the toast.
-fn give(game: &str, name: &str) -> String {
+/// Gives the weapon `game` and equips it (`replace`: in place of a carried one); the toast.
+fn give(game: &str, name: &str, replace: bool) -> String {
     use crate::modmenu::cheat;
     if !data::GIVE_WORKS {
         return "Giving weapons does not work in this game build yet".into();
@@ -872,20 +980,19 @@ fn give(game: &str, name: &str) -> String {
     if !cheat::extras_enabled() {
         return "Giving weapons is not available yet".into();
     }
-    let at_limit = match (data::CARRY_LIMIT, crate::modmenu::survey::inventory().1) {
-        (Some(limit), Some(n)) => n >= limit,
-        _ => false,
-    };
-    for w in data::give_words(game, at_limit) {
-        cheat::extra(&w);
-    }
-    format!("Giving the {name}")
+    cheat::extra(&data::give_word(game, replace));
+    super::v2_feedback::arm();
+    if replace { format!("Making room for the {name}") } else { format!("Giving the {name}") }
 }
 
 /// Puts the carried weapon `game` in the player's hands; the toast.
 fn equip(game: &str, name: &str) -> String {
+    if !crate::modmenu::cheat::extras_enabled() {
+        return "Taking out weapons is not available yet".into();
+    }
     crate::modmenu::cheat::extra(&format!("equip {game}"));
-    format!("Taking out the {name}")
+    super::v2_feedback::arm();
+    if name == "Unarmed" { "Putting your weapon away".into() } else { format!("Taking out the {name}") }
 }
 
 #[cfg(test)]

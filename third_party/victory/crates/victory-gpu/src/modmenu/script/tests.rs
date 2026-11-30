@@ -72,6 +72,8 @@ struct Fake {
     /// `cam=` steps handed to the pin, and the pin's answer.
     cams: Vec<super::super::campin::Step>,
     cam_line: Option<Result<String, String>>,
+    /// The spawn reports its outcome once seated (`vehicle_settled`).
+    early: bool,
 }
 
 impl Fake {
@@ -94,6 +96,7 @@ impl Fake {
             spot: None,
             cams: Vec::new(),
             cam_line: None,
+            early: false,
         }
     }
 
@@ -218,6 +221,9 @@ impl World for Fake {
     }
     fn cam_line(&mut self) -> Option<Result<String, String>> {
         self.cam_line.take()
+    }
+    fn vehicle_settled(&self, _: &Action) -> bool {
+        self.early && self.seated
     }
 }
 
@@ -684,6 +690,27 @@ fn without_a_seat_native_the_vehicle_still_spawns_and_says_why_it_is_empty() {
             && car.contains("not seated: run Find seat"),
         "{car}"
     );
+}
+
+#[test]
+fn a_vehicle_step_ends_once_seated_with_vehicle_early_and_waits_its_settle_without() {
+    let ok_by = |early: bool, ticks: usize| {
+        let mut fake = Fake::new([true; 9]);
+        fake.early = early;
+        let (log, _) = run("vehicle=found@0;state@0", &mut fake, ticks);
+        log.iter()
+            .any(|l| l.contains("vehicle=found ok") && l.contains("seated in Test Car"))
+            && log.iter().any(|l| l.starts_with("trainer state:"))
+    };
+    assert!(
+        ok_by(true, 30),
+        "made and seated: the step and the next end within a few ticks"
+    );
+    assert!(
+        !ok_by(false, 300),
+        "the fixed settle (LOAD_TICKS * 6) still holds without it"
+    );
+    assert!(ok_by(false, 400));
 }
 
 #[test]

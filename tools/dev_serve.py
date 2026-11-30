@@ -140,6 +140,8 @@ PACING_FULL_RE = re.compile(
     r"p95 ([0-9.]+) ms p99 ([0-9.]+) ms max ([0-9.]+) ms.*?, (\d+) over 100 ms, .*?; ([0-9.]+) draws/frame"
 )
 OUT_RE = re.compile(r"serve: request (\S+) (.*) (ok|failed)(?: \((.*)\))?$")
+# A line the game did not run: an earlier one failed and VICTORY_SERVE_STOP_ON_REFUSAL=1 ended the request there.
+SKIPPED_RE = re.compile(r"serve: request (\S+) (.*) skipped \((.*)\)$")
 SNAP_SAVED_RE = re.compile(r"snap saved path=(.+?\.png)")
 
 
@@ -500,6 +502,22 @@ def measure(windows: list[tuple]) -> dict:
         "over100": sum(int(w[7]) for w in windows),
         "draws": round(statistics.median(w[8] for w in windows)),
     }
+
+
+def applied_sets(job) -> list[str]:
+    """The request's `set` names to put back after it: those the game answered ok. Without its answer (it never came)
+    all of them; a refused or skipped one never changed (and putting back a refused one would only fail again, which
+    with VICTORY_SERVE_STOP_ON_REFUSAL=1 would skip the put-backs after it)."""
+    names = list(job.req.get("set") or {})
+    game = job.result.get("game")
+    if not names or not game:
+        return names
+    ok = set()
+    for line in game:
+        m = OUT_RE.search(line)
+        if m and m.group(3) == "ok" and m.group(2).startswith("set "):
+            ok.add(m.group(2)[4:].split("=", 1)[0].strip())
+    return [k for k in names if k in ok]
 
 
 def trainer_wait_s(script: str) -> float:
@@ -903,6 +921,10 @@ class Server:
             out = self.d["inbox"] / f"{job.seq:04d}.out"
             if out.exists():
                 for line in out.read_text(encoding="utf-8").splitlines():
+                    if SKIPPED_RE.search(line):
+                        job.result.setdefault("game", []).append(line)
+                        job.result.setdefault("skipped", []).append(SKIPPED_RE.search(line).group(2))
+                        continue
                     m = OUT_RE.search(line)
                     if m:
                         job.result.setdefault("game", []).append(line)
@@ -1171,10 +1193,11 @@ class Server:
             write_whole(dest / "grep.txt", "".join(line + "\n" for line in job.grep))
             job.result["grep"] = {"regex": job.req["grep"], "lines": len(job.grep), "file": str(dest / "grep.txt"),
                                   "first": job.grep[:20]}
-        if job.req.get("set") and self.fatal is None:
+        undo = applied_sets(job)
+        if undo and self.fatal is None:
             self.seq += 1
             job.seq = self.seq
-            self._send([f"set {k}=" for k in job.req["set"]])
+            self._send([f"set {k}=" for k in undo])
         requeued = error is not None and self.requeue is not None and self.requeue(job.result, job.req)
         note_request(self.root, job.result, bool(requeued), self.clock())
         if requeued:

@@ -1044,6 +1044,13 @@ impl Host {
                 own.buffer = self
                     .shared_buffer(size)
                     .map(|(buffer, data)| (buffer, data as usize, size));
+                // (lowmem #463, `VICTORY_UPLOAD_REFUSAL_SURVIVE`) Its own bytes, after relief and a wait.
+                if own.buffer.is_none() && crate::upload_survive::on() {
+                    own.buffer = crate::upload_survive::fetch_buffer("a relay fetch of kept pieces", kept_total as u64, |n| {
+                        self.shared_buffer(n)
+                    })
+                    .map(|((buffer, data), n)| (buffer, data as usize, n));
+                }
             }
             let Some((buffer, data, _)) = own.buffer.clone() else {
                 fail(format_args!(
@@ -1085,6 +1092,11 @@ impl Host {
                 f.buffer = self
                     .shared_buffer(size)
                     .map(|(buffer, data)| (buffer, data as usize, size));
+                // (lowmem #463, `VICTORY_UPLOAD_REFUSAL_SURVIVE`) Its own bytes, after relief and a wait.
+                if f.buffer.is_none() && crate::upload_survive::on() {
+                    f.buffer = crate::upload_survive::fetch_buffer("a relay fetch", total as u64, |n| self.shared_buffer(n))
+                        .map(|((buffer, data), n)| (buffer, data as usize, n));
+                }
             }
             let Some((buffer, data, _)) = f.buffer.clone() else {
                 fail(format_args!(

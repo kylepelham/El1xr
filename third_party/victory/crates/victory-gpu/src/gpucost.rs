@@ -745,7 +745,7 @@ mod gone_tests {
 pub(crate) static TEST_LEVEL: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
-mod tests {
+mod level_tests {
     use super::*;
 
     #[test]

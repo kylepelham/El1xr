@@ -166,14 +166,28 @@ const CLASSES: &str = "c5dfeb180225a12a 7 tempesta
 090032e09079f6fe 28 bison1800
 ";
 
-fn with_cache(f: impl FnOnce()) {
-    data::TEST_CACHE.with(|c| *c.borrow_mut() = (CLASSES.into(), WEAPONS.into()));
+const ITEMS: &str = "362c337e 1 Girardi ES9
+6b992eee 1 Hunting Knife
+5595784f 1 Unarmed
+22222222 0 WEAPON 22222222
+";
+
+fn with_items(items: &str, f: impl FnOnce()) {
+    data::TEST_CACHE.with(|c| *c.borrow_mut() = (CLASSES.into(), WEAPONS.into(), items.into()));
     f();
-    data::TEST_CACHE.with(|c| *c.borrow_mut() = (String::new(), String::new()));
+    data::TEST_CACHE.with(|c| *c.borrow_mut() = Default::default());
+}
+
+fn with_cache(f: impl FnOnce()) {
+    with_items(ITEMS, f);
+}
+
+fn pairs(menu: &Menu, m: &Fake) -> Vec<(String, String)> {
+    menu.compact_lines(m).into_iter().map(|l| (l.label, l.value)).collect()
 }
 
 #[test]
-fn weapons_list_by_group_and_say_give_does_not_work_yet() {
+fn weapons_show_the_games_labels_what_is_carried_and_the_slots() {
     with_cache(|| {
         let mut menu = open();
         let mut m = Fake::new(true);
@@ -181,29 +195,50 @@ fn weapons_list_by_group_and_say_give_does_not_work_yet() {
         let lines = menu.compact_lines(&m);
         let rows: Vec<&str> = lines.iter().map(|l| l.label.as_str()).collect();
         assert_eq!(rows, ["Carrying", "Pistols", "Rifles", "Melee"], "animals and bare hands out");
-        assert_eq!(lines[0].value, "2 weapons");
+        assert_eq!(lines[0].value, "3 of 9", "Unarmed and tools take slots too");
         go(&mut menu, &mut m, &[Action::Activate]);
         assert_eq!(menu.crumb().as_deref(), Some("Weapons / Carrying"));
-        let carried = labels(&menu, &m);
-        assert_eq!(carried, ["Military pistol", "Knife", "Read again"]);
+        assert_eq!(labels(&menu, &m), ["Girardi ES9", "Hunting Knife", "Unarmed", "Read again"]);
+        assert_eq!(menu.v2_enter(&m), "equip");
         go(&mut menu, &mut m, &[Action::Close, Action::Down, Action::Activate]);
-        let lines = menu.compact_lines(&m);
-        let pistols: Vec<(&str, &str)> = lines.iter().map(|l| (l.label.as_str(), l.value.as_str())).collect();
+        let s = |a: &str, b: &str| (a.to_string(), b.to_string());
         assert_eq!(
-            pistols,
-            [
-                ("Giving weapons is not working yet", ""),
-                ("Military pistol", "Carrying"),
-                ("Military pistol (burst)", "")
-            ],
-            "one note row, not a value on every weapon; a spec stands for its type"
+            pairs(&menu, &m),
+            [s("Girardi ES9", "Carrying"), s("Military pistol (burst)", "")],
+            "the game's label when it has one; a spec stands for its type"
         );
-        go(&mut menu, &mut m, &[Action::Down, Action::Down, Action::Activate]);
+        assert_eq!(menu.v2_enter(&m), "equip", "a carried one is taken out, not given again");
+        go(&mut menu, &mut m, &[Action::Down]);
+        assert_eq!(menu.v2_enter(&m), "give");
+        go(&mut menu, &mut m, &[Action::Activate]);
         assert_eq!(
             menu.status.as_deref(),
-            Some("Giving weapons does not work in this game build yet"),
-            "never silent"
+            Some("Giving weapons is not available yet"),
+            "never silent without the extras"
         );
+    });
+}
+
+#[test]
+fn a_full_inventory_asks_which_way_before_giving() {
+    let mut items = ITEMS.to_string();
+    for i in 0..6 {
+        items.push_str(&format!("3333333{i} 1 Tool {i}\n"));
+    }
+    with_items(&items, || {
+        let mut menu = open();
+        let mut m = Fake::new(true);
+        go(&mut menu, &mut m, &[Action::Down, Action::Down, Action::Activate]);
+        assert_eq!(menu.compact_lines(&m)[0].value, "9 of 9");
+        go(&mut menu, &mut m, &[Action::Down, Action::Activate, Action::Down]);
+        assert_eq!(menu.v2_enter(&m), "replace");
+        go(&mut menu, &mut m, &[Action::Activate]);
+        assert_eq!(menu.crumb().as_deref(), Some("Weapons / Pistols / Your weapons are full"));
+        let rows = labels(&menu, &m);
+        assert_eq!(rows[..2], ["Replace one with the Military pistol (burst)", "Keep what I carry"]);
+        assert_eq!(rows.len(), 11, "the nine carried listed below: {rows:?}");
+        go(&mut menu, &mut m, &[Action::Down, Action::Activate]);
+        assert_eq!(menu.crumb().as_deref(), Some("Weapons / Pistols"), "keep goes back");
     });
 }
 
@@ -326,4 +361,26 @@ fn a_walk_finds_rows_by_label() {
     let line = d.drive(super::super::v2_drive::Do::Go("Nothing".into()));
     assert!(line.contains("no such row") && line.contains("Player, Vehicles"), "{line}");
     assert_eq!(d.menu.selected, 3, "a miss leaves the cursor");
+}
+
+#[test]
+fn place_on_land_is_a_live_switch_and_the_footer_drops_favourite_off_vehicles() {
+    let mut menu = open();
+    let mut m = Fake::new(true);
+    m.values.insert("VICTORY_TRAINER_PLACE", "0".into());
+    go(&mut menu, &mut m, &[Action::Down, Action::Activate]);
+    menu.act(&mut m, Action::SelectRow(3));
+    go(&mut menu, &mut m, &[Action::Activate]);
+    assert_eq!(menu.crumb().as_deref(), Some("Vehicles / Spawn options"));
+    let rows = pairs(&menu, &m);
+    let at = rows.iter().position(|(l, _)| l == "Place on land").expect("Place on land row");
+    assert_eq!(rows[at].1, "Off");
+    menu.act(&mut m, Action::SelectRow(at));
+    assert_eq!(menu.v2_enter(&m), "switch");
+    go(&mut menu, &mut m, &[Action::Activate]);
+    assert_eq!(m.sets.last(), Some(&("VICTORY_TRAINER_PLACE".to_string(), "1".to_string())));
+    assert_eq!(menu.status.as_deref(), Some("Place on land on"));
+    use crate::menu::input::Device;
+    assert!(!hints(Device::Keys, "F8", false, "switch").iter().any(|(_, w)| *w == "favourite"));
+    assert!(hints(Device::Pad, "F8", false, "spawn").iter().any(|(_, w)| *w == "favourite"));
 }

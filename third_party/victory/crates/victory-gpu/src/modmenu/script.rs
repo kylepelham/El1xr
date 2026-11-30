@@ -547,12 +547,27 @@ pub trait World {
     fn jump_said(&self) -> String {
         String::new()
     }
+    /// Whether a vehicle step's spawn (and seat) has its final outcome, so its fixed
+    /// [`settle`] may end early (`VICTORY_TRAINER_VEHICLE_EARLY`).
+    fn vehicle_settled(&self, _action: &Action) -> bool {
+        false
+    }
 }
+
+/// (itspeed #423) `VICTORY_TRAINER_VEHICLE_EARLY=1` (Live): a vehicle step made through the game's
+/// cheats (`VICTORY_TRAINER_DIRECT=1`) ends once [`super::cheat::settled`] says the spawn and its
+/// seat have their outcome, not after the fixed `LOAD_TICKS * 6` ticks (about 12 s, a full second
+/// or less of which the spawn takes).
+static VEHICLE_EARLY: victory_core::settings::Live =
+    victory_core::settings::Live::flag("VICTORY_TRAINER_VEHICLE_EARLY");
 
 /// The live trainer.
 pub struct Live;
 
 impl World for Live {
+    fn vehicle_settled(&self, action: &Action) -> bool {
+        VEHICLE_EARLY.get_bool() && direct(action) && super::cheat::settled()
+    }
     fn has(&self, stage: usize) -> bool {
         match stage {
             0 => teleport::native().is_some(),
@@ -916,7 +931,11 @@ impl Runner {
                 }
                 return;
             }
-            if job.settle > 0 && !(matches!(step.action, Action::Jump(_)) && !world.jumping()) {
+            if job.settle > 0
+                && !(matches!(step.action, Action::Jump(_)) && !world.jumping())
+                && !(matches!(step.action, Action::Vehicle(_))
+                    && world.vehicle_settled(&step.action))
+            {
                 job.settle -= 1;
                 return;
             }
