@@ -169,6 +169,7 @@ pub(crate) fn log(frames: f64) {
     crate::descriptor::host::host_textures::log(frames);
     crate::descriptor::host::queue_marks::log(frames);
     crate::descriptor::host::queue_inbox::log(frames);
+    crate::shadow::stream_copy::log(frames);
     let [batches, textures, sum_us, wall_us] =
         [0, 1, 2, 3].map(|i| WINDOW_STATS[i].swap(0, Relaxed));
     if batches == 0 {

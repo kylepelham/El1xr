@@ -404,6 +404,7 @@ pub(super) const EXPERT: &[(&str, Apply)] = &[
     ("VICTORY_STALE_WIDE_MIN", Apply::Live),
     ("VICTORY_STEP_INDEX", Apply::Restart),
     ("VICTORY_STREAMLINE_DIR", Apply::Restart),
+    ("VICTORY_STREAM_COPY", Apply::Live),
     ("VICTORY_STRICT_JOINS", Apply::Retranslate),
     ("VICTORY_SUBMIT_CHUNKS", Apply::Restart),
     ("VICTORY_SWAP_WATCH", Apply::Live),
