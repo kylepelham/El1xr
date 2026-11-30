@@ -133,14 +133,43 @@ fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
         .sqrt()
 }
 
+/// The rotation `[x, y, z]` (radians) as the title composes it for [`ROT_ORDER`]: z, then x,
+/// then y (`Rz * Rx * Ry`). Read back from game: a pin at `-8, 0, 0` given as degrees came back
+/// as `-1.425, pi, pi`, the same rotation as `-8` radians in this order (gpud, 20261130T043133266).
+fn matrix(rot: [f32; 3]) -> [[f64; 3]; 3] {
+    let [x, y, z] = rot.map(f64::from);
+    let (sx, cx) = x.sin_cos();
+    let (sy, cy) = y.sin_cos();
+    let (sz, cz) = z.sin_cos();
+    [
+        [cz * cy - sz * sx * sy, -sz * cx, cz * sy + sz * sx * cy],
+        [sz * cy + cz * sx * sy, cz * cx, sz * sy - cz * sx * cy],
+        [-cx * sy, sx, cx * cy],
+    ]
+}
+
+/// Degrees (pitch, roll, yaw) as the natives take them: radians.
+pub fn to_game(rot: [f32; 3]) -> [f32; 3] {
+    rot.map(f32::to_radians)
+}
+
+/// Radians from the natives as degrees, in one form: pitch in -90..90, roll and yaw in -180..180.
+pub fn from_game(rot: [f32; 3]) -> [f32; 3] {
+    let m = matrix(rot);
+    let x = m[2][1].clamp(-1.0, 1.0).asin();
+    let y = (-m[2][0]).atan2(m[2][2]);
+    let z = (-m[0][1]).atan2(m[1][1]);
+    [x, y, z].map(|v| {
+        let d = v.to_degrees() as f32;
+        if d.abs() < 5e-4 { 0.0 } else { d }
+    })
+}
+
+/// The angle in degrees between two rotations given in degrees.
 fn deg(a: [f32; 3], b: [f32; 3]) -> f32 {
-    a.iter()
-        .zip(b)
-        .map(|(x, y)| {
-            let d = (x - y).rem_euclid(360.0);
-            d.min(360.0 - d)
-        })
-        .fold(0.0, f32::max)
+    let (m, n) = (matrix(to_game(a)), matrix(to_game(b)));
+    let trace: f64 = (0..3).map(|i| (0..3).map(|k| m[k][i] * n[k][i]).sum::<f64>()).sum();
+    ((trace - 1.0) / 2.0).clamp(-1.0, 1.0).acos().to_degrees() as f32
 }
 
 /// The camera on screen, or what was not readable.
@@ -152,7 +181,7 @@ pub fn on_screen(call: &mut Native) -> Result<Pose, String> {
     let fov = call(GET_FINAL_RENDERED_CAM_FOV, &[]).ok_or("rendered camera fov not readable")?;
     Ok(Pose {
         pos: unpack(pos),
-        rot: unpack(rot),
+        rot: from_game(unpack(rot)),
         fov: f32::from_bits(fov[0] as u32),
     })
 }
@@ -160,7 +189,7 @@ pub fn on_screen(call: &mut Native) -> Result<Pose, String> {
 fn gameplay(call: &mut Native) -> Option<Pose> {
     Some(Pose {
         pos: unpack(call(GET_GAMEPLAY_CAM_COORD, &[])?),
-        rot: unpack(call(GET_GAMEPLAY_CAM_ROT, &[ROT_ORDER])?),
+        rot: from_game(unpack(call(GET_GAMEPLAY_CAM_ROT, &[ROT_ORDER])?)),
         fov: f32::from_bits(call(GET_GAMEPLAY_CAM_FOV, &[])?[0] as u32),
     })
 }
@@ -197,7 +226,7 @@ pub const CREATE_CALLS: usize = 6;
 /// A camera of type `ty` at `p`, active and rendering, in one batch.
 pub fn create_calls(ty: u32, p: Pose) -> Vec<(u64, Vec<u64>)> {
     let [a, b] = pack(p.pos);
-    let [c, d] = pack(p.rot);
+    let [c, d] = pack(to_game(p.rot));
     let fov = u64::from(p.fov.to_bits());
     vec![
         (CREATE_CAMERA_WITH_PARAMS, vec![u64::from(ty), a, b, c, d, fov, 1, ROT_ORDER]),
@@ -585,7 +614,7 @@ impl Pin {
 /// again through SET_CAM_COORD/ROT/FOV, for types that take it only one way.
 fn make(ty: u32, p: Pose, call: &mut Native) -> Result<i64, String> {
     let [a, b] = pack(p.pos);
-    let [c, d] = pack(p.rot);
+    let [c, d] = pack(to_game(p.rot));
     let fov = u64::from(p.fov.to_bits());
     let args = [u64::from(ty), a, b, c, d, fov, 1, ROT_ORDER];
     let r = call(CREATE_CAMERA_WITH_PARAMS, &args).ok_or("not called: no script thread to lend, or faulted")?;
@@ -730,7 +759,7 @@ mod tests {
                     self.next += 1;
                     let p = Pose {
                         pos: unpack([a[1], a[2], 0, 0]),
-                        rot: unpack([a[3], a[4], 0, 0]),
+                        rot: from_game(unpack([a[3], a[4], 0, 0])),
                         fov: f32::from_bits(a[5] as u32),
                     };
                     self.cams.push((self.next, ty, p, false));
@@ -762,7 +791,10 @@ mod tests {
                         GET_FINAL_RENDERED_CAM_COORD => {
                             Some([pack(p.pos)[0], pack(p.pos)[1], 0, 0])
                         }
-                        GET_FINAL_RENDERED_CAM_ROT => Some([pack(p.rot)[0], pack(p.rot)[1], 0, 0]),
+                        GET_FINAL_RENDERED_CAM_ROT => {
+                            let r = pack(to_game(p.rot));
+                            Some([r[0], r[1], 0, 0])
+                        }
                         _ => r(u64::from(p.fov.to_bits())),
                     }
                 }
@@ -778,6 +810,26 @@ mod tests {
                 None => GAME,
             }
         }
+    }
+
+    /// The same pose up to the float error of the radians round trip.
+    fn same(a: Pose, b: Pose) -> bool {
+        dist(a.pos, b.pos) < 1e-3 && deg(a.rot, b.rot) < 1e-2 && (a.fov - b.fov).abs() < 1e-4
+    }
+
+    #[test]
+    fn rotations_go_to_the_title_in_radians_and_come_back_in_one_degree_form() {
+        // What the title gave back for a pin asked at -8, 0, 0 as radians (gpud 20261130T043133266).
+        let back = from_game([-1.425, std::f32::consts::PI, std::f32::consts::PI]);
+        let asked = from_game([-8.0, 0.0, 0.0]);
+        assert!(deg(back, asked) < 0.05, "{back:?} {asked:?}");
+        for r in [[-8.0, 0.0, 0.0], [-15.0, 0.0, 180.0], [10.0, 5.0, -135.0], [0.0, 0.0, 90.0]] {
+            let b = from_game(to_game(r));
+            assert!(deg(r, b) < 1e-2, "{r:?} {b:?}");
+            assert!((r[0] - b[0]).abs() < 1e-2 && (r[1] - b[1]).abs() < 1e-2, "pitch and roll kept: {r:?} {b:?}");
+        }
+        assert!((deg([0.0, 0.0, 0.0], [0.0, 0.0, 90.0]) - 90.0).abs() < 1e-3);
+        assert!((deg([-8.0, 0.0, 0.0], [-8.0, 0.0, 10.0]) - 10.0).abs() < 0.05);
     }
 
     const GAME: Pose = Pose {
@@ -816,7 +868,7 @@ mod tests {
         let want = Pose::parse("10,20,30,-15,0,180,45").unwrap();
         let (mut pin, mut f) = (Pin::default(), Fake::default());
         let lines = run(&mut pin, &mut f, Some(want), VERIFY_TICKS + 2);
-        assert_eq!(f.shown(), want);
+        assert!(same(f.shown(), want));
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(
             lines[0].starts_with(
@@ -854,7 +906,7 @@ mod tests {
         let lines = run(&mut pin, &mut f, Some(want), VERIFY_TICKS + 2);
         assert!(lines[0].starts_with("trainer cam: DEFAULT_SCRIPTED_CAMERA 019286a9 made no camera (gave -1)"), "{lines:?}");
         assert!(lines.iter().any(|l| l.starts_with("trainer cam: pinned") && l.contains(TYPES[1].1)), "{lines:?}");
-        assert_eq!(f.shown(), want);
+        assert!(same(f.shown(), want));
     }
 
     #[test]
@@ -869,7 +921,7 @@ mod tests {
         assert_eq!(lines.len(), 4, "{lines:?}");
         assert_eq!(lines[2], "trainer cam: scan found no camera types (nothing readable)");
         assert!(lines[3].starts_with("trainer cam: not pinned"), "{}", lines[3]);
-        assert_eq!(f.shown(), GAME);
+        assert!(same(f.shown(), GAME));
     }
 
     #[test]
@@ -892,7 +944,7 @@ mod tests {
         assert!(lines[3].starts_with("trainer cam: not shown at") && lines[3].contains("type 5c410001"), "{lines:?}");
         assert!(lines[4].starts_with("trainer cam: pinned at") && lines[4].contains("type 0b1d0001"), "{lines:?}");
         assert_eq!(lines.len(), 5, "{lines:?}");
-        assert_eq!(f.shown(), want);
+        assert!(same(f.shown(), want), "{:?} {want:?}", f.shown());
     }
 
     /// The hook: runs a batch on the fake title a few ticks after it is queued.
@@ -955,7 +1007,10 @@ mod tests {
             let shown = vm.f.shown();
             let mut screen = |h: u64, a: &[u64]| match h {
                 GET_FINAL_RENDERED_CAM_COORD => Some([pack(shown.pos)[0], pack(shown.pos)[1], 0, 0]),
-                GET_FINAL_RENDERED_CAM_ROT => Some([pack(shown.rot)[0], pack(shown.rot)[1], 0, 0]),
+                GET_FINAL_RENDERED_CAM_ROT => {
+                    let r = pack(to_game(shown.rot));
+                    Some([r[0], r[1], 0, 0])
+                }
                 GET_FINAL_RENDERED_CAM_FOV => Some([u64::from(shown.fov.to_bits()), 0, 0, 0]),
                 _ => idle(h, a),
             };
@@ -963,11 +1018,11 @@ mod tests {
         }
         assert!(lines[0].starts_with("trainer cam: DEFAULT_SCRIPTED_CAMERA 019286a9 made no camera on a script thread (gave -1; no handle)"), "{lines:?}");
         assert!(lines.iter().any(|l| l.starts_with("trainer cam: pinned at") && l.contains(TYPES[1].1)), "{lines:?}");
-        assert_eq!(vm.f.shown(), want);
+        assert!(same(vm.f.shown(), want));
         for _ in 0..10 {
             pin.tick(None, &mut idle, Some(&mut vm), &mut no_scan, &mut |l| lines.push(l));
         }
-        assert_eq!(vm.f.shown(), GAME);
+        assert!(same(vm.f.shown(), GAME));
         assert!(vm.f.cams.is_empty(), "destroyed on the script thread");
         assert_eq!(vm.batches, 3, "create -1, create, release");
     }
@@ -1008,7 +1063,7 @@ mod tests {
             lines.iter().any(|l| l.contains("stopped rendering")),
             "{lines:?}"
         );
-        assert_eq!(f.shown(), want, "asked to render again");
+        assert!(same(f.shown(), want), "asked to render again");
         f.cams.clear();
         let lines = run(
             &mut pin,
@@ -1023,13 +1078,13 @@ mod tests {
                 .any(|l| l.starts_with("trainer cam: pinned at")),
             "{lines:?}"
         );
-        assert_eq!(f.shown(), want);
+        assert!(same(f.shown(), want));
         let lines = run(&mut pin, &mut f, None, 2);
         assert_eq!(
             lines,
             ["trainer cam: released (the game's own camera again)"]
         );
-        assert_eq!(f.shown(), GAME);
+        assert!(same(f.shown(), GAME));
         assert!(f.cams.is_empty());
     }
 
@@ -1040,7 +1095,7 @@ mod tests {
         let (mut pin, mut f) = (Pin::default(), Fake::default());
         run(&mut pin, &mut f, Some(a), VERIFY_TICKS + 2);
         run(&mut pin, &mut f, Some(b), VERIFY_TICKS + 2);
-        assert_eq!(f.shown(), b);
+        assert!(same(f.shown(), b));
         assert_eq!(f.cams.len(), 1);
     }
 
@@ -1058,6 +1113,6 @@ mod tests {
             .unwrap()
             .strip_prefix("cam=")
             .unwrap();
-        assert_eq!(Pose::parse(back).unwrap(), GAME);
+        assert!(same(Pose::parse(back).unwrap(), GAME));
     }
 }
