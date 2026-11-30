@@ -516,8 +516,6 @@ pub const EXTRAS: &[&str] = &[
     "survey vehicles",
     "inventory",
     "drop",
-    "ammo max",
-    "fill clip",
     "engine on",
     "engine off",
     "replace spawn on",

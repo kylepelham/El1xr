@@ -6,7 +6,7 @@
 //!   +0x24, flag +0x28 (layout from scripthook-vi's trainer, see THIRD_PARTY.md);
 //! - `drop`: drops the weapon in hand (frees a slot before a give replaces it);
 //! - `inventory`: the carried weapons of the last survey's list, the one in hand, the count;
-//! - `ammo max`, `fill clip`: ammo of the weapon in hand's type raised to its maximum, its clip filled;
+//! - `ammo max`, `fill clip`: refused until their natives' cells are measured (r30 faulted);
 //! - `engine on|off`: the last spawned vehicle's engine; `replace spawn on|off`: the next cheat
 //!   spawn removes the previous one (the game's own behaviour when the last handle is kept).
 
@@ -19,16 +19,10 @@ use super::teleport::{Native, player};
 use super::vmcall::{self, GIVE, Job as VmJob};
 
 pub const DROP_WEAPON: u64 = 0x1afd_2c98_310b_39a2;
-pub const AMMO_TYPE_FROM_WEAPON: u64 = 0xcd94_608b_8015_2c74;
-pub const SET_AMMO_BY_TYPE: u64 = 0xee18_9281_a02e_1e0f;
-pub const MAX_AMMO_IN_CLIP: u64 = 0x1576_9d05_5c72_3003;
-pub const SET_AMMO_IN_CLIP: u64 = 0x29a3_4b68_232d_56cb;
 pub const ENGINE_ON: u64 = 0x3465_d187_49b3_05eb;
 /// The give's reason and the item block's fixed words, as scripts fill them.
 pub const GIVE_REASON: u64 = 0xe4df_46d5;
 pub const ALL_ONES: u64 = 0xffff_ffff;
-/// More than any ammo type holds: the native caps it at the type's maximum.
-pub const AMMO_MAX: u64 = 9999;
 
 static REPLACE: AtomicBool = AtomicBool::new(false);
 
@@ -42,8 +36,6 @@ enum Job {
     Give(u32, u32),
     Drop,
     Inventory,
-    AmmoMax,
-    FillClip,
     Engine(bool),
 }
 
@@ -85,8 +77,15 @@ pub fn word(t: &str, raw: &str) -> bool {
     let job = match t {
         "drop" | "drop weapon" => Job::Drop,
         "inventory" => Job::Inventory,
-        "ammo max" | "max ammo" => Job::AmmoMax,
-        "fill clip" => Job::FillClip,
+        // In game (r30) SET_AMMO_IN_CLIP faulted reading the weapon hash as an address and the
+        // script stalled after it: both ammo words stay off until their cells are measured.
+        "ammo max" | "max ammo" | "fill clip" => {
+            cheat::report(
+                false,
+                &format!("{t}: off until its native's cells are measured"),
+            );
+            return true;
+        }
         "engine on" => Job::Engine(true),
         "engine off" => Job::Engine(false),
         "replace spawn on" | "replace spawn off" => {
@@ -178,38 +177,6 @@ pub fn tick(call: &mut Native) {
                 ),
             )
         }
-        Job::AmmoMax => match hand {
-            Some(h) => {
-                let t =
-                    call(AMMO_TYPE_FROM_WEAPON, &[p[0], p[1], u64::from(h)]).map(|r| r[0] as u32);
-                let r = t
-                    .and_then(|t| call(SET_AMMO_BY_TYPE, &[p[0], p[1], u64::from(t), AMMO_MAX, 0]));
-                (
-                    r.is_some(),
-                    format!(
-                        "ammo max for {h:#010x}: type {t:x?}, {}",
-                        if r.is_some() { "set" } else { "not set" }
-                    ),
-                )
-            }
-            None => (false, "ammo max: no weapon in hand read".into()),
-        },
-        Job::FillClip => match hand {
-            Some(h) => {
-                let n = call(MAX_AMMO_IN_CLIP, &[p[0], p[1], u64::from(h)]).map(|r| r[0] as u32);
-                let r = n.and_then(|n| {
-                    call(SET_AMMO_IN_CLIP, &[p[0], p[1], u64::from(h), u64::from(n)])
-                });
-                (
-                    r.is_some(),
-                    format!(
-                        "fill clip {h:#010x}: clip {n:?}, {}",
-                        if r.is_some() { "set" } else { "not set" }
-                    ),
-                )
-            }
-            None => (false, "fill clip: no weapon in hand read".into()),
-        },
         Job::Engine(on) => match cheat::last_vehicle() {
             Some(v) => {
                 let r = call(ENGINE_ON, &[v[0], v[1], u64::from(on), 1, 0]);
