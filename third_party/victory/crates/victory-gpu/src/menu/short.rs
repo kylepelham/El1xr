@@ -98,6 +98,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_CS_STORE_CLAMP", "Compute float image stores keep infinities bright instead of black."),
     ("VICTORY_CS_STORE_CLAMP_ONLY", "Which compute programs the store clamp covers: all, glass or a list."),
     ("VICTORY_D16_INT", "Preserves 16-bit integer values on d16 texture loads instead of converting as f16."),
+    ("VICTORY_DECLARED_ONCE", "A submission's declared shader writes are collected once."),
     ("VICTORY_DEFAULT_NO_BACK", "Large shader writes to big card buffers are not copied back to memory."),
     ("VICTORY_DETILE_FIXED_RUNS", "Detiles texture rows as fixed 16 to 64-byte copies, 2-5x faster."),
     ("VICTORY_DETILE_RUN_CACHE", "Textures keep their detile copy runs per mip across slices and refreshes."),

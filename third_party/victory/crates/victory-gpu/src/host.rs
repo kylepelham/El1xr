@@ -3615,6 +3615,8 @@ fn step_index() -> bool {
 
 #[path = "host_late.rs"]
 mod late;
+#[path = "host_declared_once.rs"]
+mod declared_once;
 #[path = "host_staged_stale.rs"]
 pub(crate) mod staged_stale;
 #[cfg(test)]
@@ -4931,7 +4933,8 @@ impl Host {
         }
         let t_card = std::time::Instant::now();
         let defer = late && send_thread::on() && card_rec::on();
-        let (card, mut card_order, mut card_pending) = self.card_before(runs, flown, defer);
+        let once = declared_once::on().then(|| declared_once::collect(runs));
+        let (card, mut card_order, mut card_pending) = self.card_before(runs, flown, defer, once.as_deref());
         if let Some(sync) = card.as_ref().and_then(|c| c.sync.clone()) {
             lists.insert(0, Some(sync));
             for f in firsts.iter_mut().skip(1) {
@@ -4955,7 +4958,7 @@ impl Host {
             PREP_PARTS[1].fetch_add(t_wait.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         let prepared = std::time::Instant::now();
-        let back = declared_writes(runs);
+        let back = once.unwrap_or_else(|| declared_writes(runs));
         if late {
             let t_exec = std::time::Instant::now();
             *submitted += 1;
