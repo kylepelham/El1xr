@@ -137,6 +137,7 @@ mod rect;
 mod sampler;
 mod shader;
 mod shadow_raster;
+mod program_loop;
 mod store_hold;
 mod keep_inf;
 mod sync_full;
@@ -498,6 +499,10 @@ pub struct UserData {
 /// already translated came out changed (an extra evaluation in each), for
 /// the sake of 9 that did not translate.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    program_loop::with_container(container, || translate_held(container))
+}
+
+fn translate_held(container: &[u8]) -> Result<HostShader, ShaderError> {
     store_hold::with_container(container, || {
         keep_inf::with_container(container, || match translate_retried(container) {
             Err(ShaderError::Unsupported { what, .. }) if what == lower::CONSTANT_MASK => {

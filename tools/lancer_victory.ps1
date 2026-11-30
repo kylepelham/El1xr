@@ -487,6 +487,11 @@ if ($settingsFile -and $settingsFile -ne 'none' -and (Test-Path -LiteralPath $se
         Set-Item -Path "Env:$name" -Value $value
     }
 }
+# rtbudget (#460): VICTORY_RAYMISS_LEAVE_OUT is for ray tracing off (sky grain under BVH_NO_HIT); with ray tracing on
+# it would leave traced metal and glass black (trustno1 #3058) should the builder stop. -Override still wins.
+if ($env:VICTORY_RAY_TRACING -in @('on', 'native')) {
+    Remove-Item -Path Env:VICTORY_RAYMISS_LEAVE_OUT -ErrorAction SilentlyContinue
+}
 if ($Mute) {
     $env:VICTORY_MUTE = '1'
 }
