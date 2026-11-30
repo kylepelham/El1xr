@@ -132,6 +132,15 @@ fn build(wave_wide: bool, wave_pairs: bool, wave_pairs_vt: bool, strict: bool) -
     if victory_shader::emit::native_vbuffer() {
         h.update(b"VICTORY_NATIVE_VBUFFER=1");
     }
+    if victory_shader::emit::ray_guard() {
+        h.update(b"VICTORY_NATIVE_RAY_GUARD=1");
+    }
+    if victory_shader::emit::native_first_hit() {
+        h.update(b"VICTORY_NATIVE_FIRST_HIT=1");
+    }
+    if victory_shader::emit::ray_share() {
+        h.update(b"VICTORY_NATIVE_RAY_SHARE=1");
+    }
     match victory_shader::emit::native_vbuffer_near_level() {
         0 => {}
         1 => {
@@ -565,6 +574,9 @@ fn host_shader_as(container: &[u8], mask: Option<PixelMask>) -> Result<HostShade
     let vt = allow_wave_pairs_vt(container);
     let strict = allow_uniform_strict(container);
     let translate = |c: &[u8]| {
+        // Not in the translations on disk: a compile for what waits for it.
+        #[cfg(windows)]
+        crate::pipeline::translation_fresh();
         let run = || victory_shader::emit::with_uniform_strict(strict, || translate_vt(c, wide, pairs, vt));
         match mask {
             Some(mask) => victory_shader::emit::with_pixel_mask(mask, run),

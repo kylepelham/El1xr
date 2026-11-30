@@ -13,6 +13,10 @@ use super::HostShader;
 use super::container::SigElement;
 use crate::dxbc::{Container, FourCC};
 
+/// Why [`Host::new`] gives no hardware device while gpud holds the card
+/// (`ANYXBOXX_TEST_NO_CARD=1`); the tests that need one skip.
+pub const NO_CARD: &str = "the card is held by gpud (ANYXBOXX_TEST_NO_CARD=1); hardware tests run in train's gate";
+
 pub struct Host {
     pub device: ID3D12Device,
     /// The direct queue every test draw and dispatch runs on: making one
@@ -62,6 +66,25 @@ fn target_format(e: &SigElement) -> DXGI_FORMAT {
     }
 }
 
+/// A readback mapping that gave no pointer (a device lost under memory
+/// pressure beside a game) is an error, never a read through null.
+#[cfg(test)]
+fn mapped(p: *mut std::ffi::c_void) -> Result<(), String> {
+    if p.is_null() {
+        Err("Map gave no pointer (device lost or out of memory)".into())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_mapping_without_a_pointer_is_an_error() {
+    assert!(mapped(std::ptr::null_mut()).unwrap_err().contains("no pointer"));
+    let mut word = 0u32;
+    assert!(mapped((&raw mut word).cast()).is_ok());
+}
+
 fn err(e: windows::core::Error) -> String {
     e.message().to_string()
 }
@@ -70,6 +93,10 @@ impl Host {
     /// The default adapter, or WARP with `warp` (or `VICTORY_WARP=1`).
     pub fn new(warp: bool) -> Result<Self, String> {
         let warp = warp || std::env::var("VICTORY_WARP").is_ok_and(|v| v == "1");
+        // `dev.py gate` while gpud runs the game: no hardware device.
+        if !warp && std::env::var_os("ANYXBOXX_TEST_NO_CARD").is_some_and(|v| v == "1") {
+            return Err(NO_CARD.into());
+        }
         // SAFETY: plain D3D12/DXGI calls with valid out pointers.
         unsafe {
             // `VICTORY_D3D12_DEBUG`: the debug layer, whose messages a
@@ -740,6 +767,7 @@ impl<'a> RootUav<'a> {
         unsafe {
             let mut p = std::ptr::null_mut();
             self.readback.Map(0, None, Some(&mut p)).map_err(err)?;
+            mapped(p)?;
             let n = back.len();
             back.copy_from_slice(std::slice::from_raw_parts(p.cast::<u32>(), n));
             self.readback.Unmap(0, None);
@@ -1083,6 +1111,7 @@ impl Host {
             }
             let mut p = std::ptr::null_mut();
             readback.Map(0, None, Some(&mut p)).map_err(err)?;
+            mapped(p)?;
             let mut out = Vec::with_capacity((w * h) as usize);
             for y in 0..h as usize {
                 let row = std::slice::from_raw_parts(
@@ -1753,10 +1782,15 @@ impl Host {
                 }
                 std::thread::yield_now();
             }
+            // A removed device completes every fence (u64::MAX): read nothing back from it.
+            if let Err(e) = dev.GetDeviceRemovedReason() {
+                return Err(format!("device removed: {}", err(e)));
+            }
             let mut out = Vec::new();
             for (_, size, n, rb) in &uavs {
                 let mut p = std::ptr::null_mut();
                 rb.Map(0, None, Some(&mut p)).map_err(err)?;
+                mapped(p)?;
                 let words = match size {
                     Some((w, h)) => {
                         let words = *n as usize;

@@ -23,9 +23,57 @@ Le lancement passe par [VIctory](https://github.com/Marvisak/VIctory) (Marvisak,
    .\tools\lancer_victory.ps1 -GameDir <dossier du jeu> -Precompile -Warm
    ```
 
-5. Ensuite, lancez-le avec `.\tools\lancer_victory.ps1 -GameDir <dossier du jeu>`. En jeu, F9 ouvre le menu des réglages et F12 enregistre une capture d'écran.
+5. Ensuite, lancez-le avec `.\tools\lancer_victory.ps1 -GameDir <dossier du jeu>`. En jeu, F9 ouvre le menu des réglages, F8 ouvre le menu de mods (voir [le menu F8](#le-menu-f8)) et F12 enregistre une capture d'écran.
 
 Le dossier du jeu est votre propre copie du build Xbox Series 1.0.2.1 (le dossier qui contient `game_scarlett_master.exe`) ; il n'est pas fourni et doit rester hors du dépôt. Chaque réglage qu'active le lanceur a été mesuré sur une seule machine, une RTX 5090 avec un Ryzen 9 9950X3D ; les autres GPU n'ont pas été mesurés avec la version actuelle. La suite de cette page retrace l'historique du projet et sert de référence.
+
+## Jouer sur `el1xr` (30 novembre)
+
+### Le menu F8
+
+F8 au clavier, ou LS + RS enfoncés ensemble à la manette, ouvre et ferme le menu. Le jeu ignore vos commandes tant qu'il est ouvert. Le lanceur l'active (`VICTORY_MOD_MENU`, `VICTORY_MENU_V2` et les réglages `VICTORY_TRAINER_*`) ; aucune étape de configuration n'est nécessaire.
+
+| Touche | Clavier | Manette |
+| --- | --- | --- |
+| Se déplacer, changer une valeur | Flèches | Croix directionnelle |
+| Valider | Entrée | A |
+| Retour (ferme au premier niveau) | Échap ou Retour arrière | B |
+| Sauter de dix lignes | Page préc., Page suiv. | LB, RB |
+| Marquer un véhicule en favori | F | X |
+| Chercher un véhicule | `/`, puis tapez | |
+
+Le pied du menu indique ce que fait Valider sur la ligne choisie. Chaque action répond en orange en bas à droite.
+
+- **Player** : mode dieu, santé remplie, niveau de recherche, effacer le niveau de recherche, jamais recherché, course rapide. Avec jamais recherché actif, la police ne vous poursuit pas et les étoiles qui apparaissent sont effacées.
+- **Vehicles** : recherche par nom, favoris, les dix derniers apparus, puis chaque catégorie avec les modèles les plus populaires en tête. Options d'apparition : apparaître à bord (actif par défaut), remplacer le véhicule précédent, moteur allumé, et poser sur la terre ferme, qui place un nouveau véhicule sur un sol sec à côté de vous ou sur la route la plus proche, roues au sol. Monter dans le véhicule et le réparer se trouvent ici aussi.
+- **Weapons** : Carrying indique combien d'armes vous portez, « N of 9 » ; ouvrez-le pour en prendre une en main (pas depuis un véhicule). Choisissez ensuite un type puis une arme : Valider vous la donne et la met en main. Recharger les munitions et munitions infinies sont en haut.
+- **Teleport** : vers le repère de la carte (posez-en un d'abord), la route la plus proche (route sèche la plus proche), des lieux nommés, dans le dernier véhicule, les emplacements enregistrés, et votre position. Saved spots offre trois emplacements : enregistrez où vous êtes, revenez-y plus tard ; ils sont conservés d'un lancement à l'autre.
+- **World** : heure, figer l'heure, météo.
+- **Peds** : faire apparaître une personne à côté de vous.
+- **Settings** : les commandes, et le trainer complet des versions précédentes.
+
+Le jeu vous laisse porter 9 objets, Unarmed (mains nues) et les outils compris. Avec 9 objets portés, choisir une nouvelle arme demande d'abord : « Replace one » jette une arme du même type (sinon la dernière que le menu vous a donnée) et donne la nouvelle ; « Keep what I carry » revient à la liste. Le jeu refuse les armes à certains endroits, comme le quartier de Jason au début ; le menu affiche alors « No room for the ... (full, or not allowed here) ».
+
+Les favoris, les derniers véhicules apparus et les options d'apparition sont gardés dans `%LOCALAPPDATA%\victory\trainer_menu.txt`.
+
+### Cartes de 12 à 16 Go et PC avec 32 Go de RAM
+
+Sur ces machines, le plantage vu jusqu'ici vient de Windows à court de mémoire engagée (RAM plus fichier d'échange), pas de la carte : le journal montre des lignes `0x8007000E`, puis le périphérique est perdu. Dans l'ordre :
+
+1. **Fichier d'échange** : Win+R, `SystemPropertiesAdvanced`, Paramètres de Performances, Avancé, Mémoire virtuelle, Modifier. Décochez « Gestion automatique », choisissez un disque avec au moins 60 Go libres, Taille personnalisée : initiale 49152 et maximale 49152 (48 Go), Définir, OK, puis redémarrez Windows. Avec 32 Go de RAM, cela donne environ 80 Go de mémoire engagée ; la partie qui a planté culminait à 65-68 Go. Un fichier d'échange géré par le système ne peut pas grandir quand son disque est presque plein.
+2. **Redémarrez Windows après un plantage** (Démarrer, Marche/Arrêt, Redémarrer, pas Arrêter). Un `victory.exe` planté peut rester en mémoire en gardant ce qu'il a pris, et le pilote peut avoir besoin d'un redémarrage après un périphérique perdu. Si le jeu ne démarre toujours pas, terminez tout `victory.exe` restant dans le Gestionnaire des tâches, onglet Détails.
+3. **Fermez les autres programmes** avant de jouer : navigateurs, lanceurs et overlays puisent dans la même mémoire engagée.
+
+Deux réglages aident quand la mémoire vient à manquer. Le lanceur allume les deux ; ils ne font rien tant que Windows ne refuse pas de mémoire.
+
+- `VICTORY_REFUSAL_RELIEF` : au premier refus, les réserves de mémoire rendent aussitôt leurs blocs vides, et pendant 10 secondes ne gardent aucun bloc d'avance.
+- `VICTORY_UPLOAD_REFUSAL_SURVIVE` : un envoi refusé est découpé en morceaux plus petits et retenté au lieu de mettre fin à la partie, dans 150 ms par image pour tous les threads ; après un abandon, il n'attend plus pendant 2 secondes. Allumé par défaut.
+
+Les plantages après le chargement d'une sauvegarde depuis le menu pause sont en cours de correction. D'ici là, quittez et relancez le jeu plutôt que de charger une sauvegarde depuis le menu pause.
+
+### Mode photo
+
+Menu pause, Photo Studio, puis maintenez A pour prendre une photo. Enregistrer la photo dans `Images\GTA VI` demande `VICTORY_PHOTO_SAVE=1`. Ce réglage n'est pas encore actif par défaut et n'est pas dans la version `el1xr` du 30 novembre ; d'ici là, le jeu indique que la photo n'a pas été prise. F12 enregistre toujours une capture d'écran dans Images.
 
 ## Base Neptune (25 novembre, soir)
 
@@ -427,9 +475,9 @@ El1xr lui-même (voir la section Setup d'[AGENTS.md](../../AGENTS.md)) :
 
 ```powershell
 py -3.12 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt -r requirements-dev.txt
-.\.venv\Scripts\python.exe -m pytest
-.\.venv\Scripts\python.exe -m ruff check --select W605,F,E9 PrototypeScarlett tests tools
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+python tools/dev.py gate
+.\.venv\Scripts\python.exe -m ruff check --select W605,F,E9 tests tools
 ```
 
 ## Où signaler un problème

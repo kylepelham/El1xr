@@ -25,7 +25,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
@@ -35,10 +35,14 @@ use crate::object::Object;
 
 mod batch;
 mod gpu_instances;
+mod hold;
 mod packed;
 mod refit;
 #[cfg(test)]
 mod refit_bench;
+mod pooled;
+mod safe;
+mod trace_quality;
 
 /// Whether host structures are built (`VICTORY_NATIVE_BVH=1`).
 pub fn on() -> bool {
@@ -96,6 +100,56 @@ struct Structure {
     built: bool,
     updatable: bool,
     shape: u64,
+    /// A top level's bottom levels (title addresses, once each), as read on
+    /// the CPU at its build: kept from idling out while it is traced
+    /// ([`safe`]).
+    names: Vec<u64>,
+    /// Refits in a row since its last build from scratch
+    /// (`VICTORY_NATIVE_BVH_REBUILD_REFITS`, [`trace_quality`]).
+    refits: u32,
+    /// Built or last refit preferring fast trace
+    /// (`VICTORY_NATIVE_BVH_FAST_TRACE`, [`trace_quality`]).
+    fast: bool,
+    /// Its buffer is also a copy's ([`copy`]): a build into it makes a new
+    /// one rather than change the copy (`VICTORY_NATIVE_BVH_SAFE`).
+    shared: bool,
+    /// A top level's bottom-level buffers as built, held by the lists that
+    /// read it (`VICTORY_NATIVE_BVH_KEEP_REFS`, [`hold`]).
+    refs: Option<hold::Refs<ID3D12Resource>>,
+    /// Its buffer's building list is not submitted yet
+    /// (`VICTORY_NATIVE_BVH_PUBLISH_AT_SUBMIT`, [`hold`]).
+    pending: Option<hold::Pending<ID3D12Resource>>,
+}
+
+impl Structure {
+    /// What the list `owner` names of it, and its bottom levels ([`hold::shown`]).
+    fn shown(&self, owner: usize) -> Option<(hold::Shown<&ID3D12Resource>, Option<&hold::Refs<ID3D12Resource>>)> {
+        let own = hold::Shown {
+            buffer: &self.buffer,
+            built: self.built,
+            top_built: self.top_built,
+        };
+        hold::shown(own, self.refs.as_ref(), self.pending.as_ref(), owner)
+    }
+}
+
+/// A host list's identity for [`hold::Pending`].
+fn owner_of(host: &crate::host::HostList) -> usize {
+    std::ptr::from_ref(host) as usize
+}
+
+fn va_of(buffer: &ID3D12Resource) -> u64 {
+    // SAFETY: a live buffer.
+    unsafe { buffer.GetGPUVirtualAddress() }
+}
+
+/// A structure's kind for a `native bvh va:` line.
+fn kind_of(st: &Structure) -> &'static str {
+    match (st.size, st.top_built) {
+        (0, _) => "alias",
+        (_, true) => "top",
+        _ => "bottom",
+    }
 }
 
 /// Structures neither built nor named by a top level for this many frames
@@ -106,6 +160,9 @@ const IDLE_FRAMES: u64 = 300;
 /// bits) and mask (high 8) in the dword at 48, the bottom level's address
 /// at 56.
 const INSTANCE_SIZE: usize = 64;
+/// `D3D12_RAYTRACING_MAX_INSTANCES_PER_TOP_LEVEL_ACCELERATION_STRUCTURE`: a
+/// larger title count is refused before anything is sized by it.
+const MAX_INSTANCES: u32 = 1 << 24;
 const INSTANCE_MASK_AT: usize = 48;
 const INSTANCE_BLAS_AT: usize = 56;
 
@@ -116,6 +173,12 @@ const ALLOW_UPDATE: u32 = 1;
 struct Store {
     by_title: HashMap<u64, Structure>,
     scratch: Option<Structure>,
+    /// Buffers held past their last use and scratch arenas at rest ([`safe`]).
+    held: safe::Held<ID3D12Resource>,
+    /// On-card instance arrays at rest (`VICTORY_NATIVE_BVH_POOLED`).
+    instance_pool: safe::Held<ID3D12Resource>,
+    /// Pending buffers by building list (`VICTORY_NATIVE_BVH_PUBLISH_AT_SUBMIT`).
+    unpublished: hold::Ledger,
 }
 
 static STORE: Mutex<Option<Store>> = Mutex::new(None);
@@ -147,6 +210,14 @@ static GPU_INSTANCES: AtomicU64 = AtomicU64::new(0);
 static PACKED_INDICES: AtomicU64 = AtomicU64::new(0);
 static PACKED_POSITIONS: AtomicU64 = AtomicU64::new(0);
 static PACKED_REFUSED: AtomicU64 = AtomicU64::new(0);
+/// Geometries refused for indices past their vertices or misaligned
+/// addresses ([`safe`]).
+static SAFE_REFUSED: AtomicU64 = AtomicU64::new(0);
+/// Instances read on the CPU whose flag byte held more than DXR's four
+/// standard bits ([`safe::standard_flags`]).
+static SAFE_FLAGS: AtomicU64 = AtomicU64::new(0);
+/// Updates built from scratch for trace quality ([`trace_quality`]).
+static QUALITY_REBUILDS: AtomicU64 = AtomicU64::new(0);
 
 /// What a bottom level is built from: its flags and each geometry's
 /// description (addresses, counts, formats). Equal: the same structure, unless
@@ -235,17 +306,23 @@ fn copy_keeps_rays(mode: u32) -> bool {
 }
 
 /// The title copied the structure at `source` to `dest` (a clone or a
-/// compaction): top levels naming `dest` get the host structure of `source`.
-pub fn copy(dest: u64, source: u64, mode: u32) {
+/// compaction) in its list `list`: top levels naming `dest` get the host
+/// structure of `source`.
+pub fn copy(list: *const Object, dest: u64, source: u64, mode: u32) {
     if !on() || !copy_keeps_rays(mode) || dest == source {
         return;
     }
     let mut store = STORE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(store) = store.as_mut() else { return };
-    let Some(src) = store.by_title.get(&source) else {
+    apply_published(store);
+    let Some(src) = store.by_title.get_mut(&source) else {
         SKIPPED.fetch_add(1, Ordering::Relaxed);
         return;
     };
+    let safe = safe::on();
+    if safe {
+        src.shared = true;
+    }
     let alias = Structure {
         buffer: src.buffer.clone(),
         // Not counted again in the live bytes: the same buffer.
@@ -256,9 +333,33 @@ pub fn copy(dest: u64, source: u64, mode: u32) {
         built: src.built,
         updatable: src.updatable,
         shape: src.shape,
+        names: src.names.clone(),
+        refits: src.refits,
+        fast: src.fast,
+        shared: safe,
+        refs: src.refs.clone(),
+        pending: src.pending.clone(),
     };
-    store.by_title.insert(dest, alias);
+    if let Some(p) = &alias.pending {
+        store.unpublished.note(p.owner, dest);
+    }
+    let old = store.by_title.insert(dest, alias);
     ALIASED.fetch_add(1, Ordering::Relaxed);
+    if let Some(old) = old {
+        let frame = crate::queue::presented();
+        if hold::copy_hold() {
+            // Lists recorded before may still read it: held like the other
+            // replacements, not let go at record time.
+            if let Some(host) = crate::list::host_list(list) {
+                host.keep(&old.buffer);
+            }
+            hold::say(hold::Event::Bury, kind_of(&old), dest, va_of(&old.buffer), old.size, frame);
+            sub_bytes(old.size);
+            store.held.bury(frame, old.buffer, old.size);
+        } else {
+            hold::say(hold::Event::Release, kind_of(&old), dest, va_of(&old.buffer), old.size, frame);
+        }
+    }
 }
 
 /// The instances read from title memory with each bottom level's title
@@ -358,7 +459,12 @@ pub fn build(list: *const Object, builds: &[Build]) {
         let store = store.get_or_insert_with(|| Store {
             by_title: HashMap::new(),
             scratch: None,
+            held: safe::Held::default(),
+            instance_pool: safe::Held::default(),
+            unpublished: hold::Ledger::default(),
         });
+        apply_published(store);
+        let safe = safe::on();
         // Once a frame: let go of structures the title stopped using.
         let frame = crate::queue::presented();
         static SWEPT: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -368,10 +474,46 @@ pub fn build(list: *const Object, builds: &[Build]) {
                 if !keep {
                     // The list may still read it: it holds it until done.
                     host.keep(&st.buffer);
+                    let event = if safe { hold::Event::Bury } else { hold::Event::Release };
+                    hold::say(event, kind_of(st), 0, va_of(&st.buffer), st.size, frame);
+                    if safe {
+                        store.held.bury(frame, st.buffer.clone(), st.size);
+                    }
                     sub_bytes(st.size);
                     FREED.fetch_add(1, Ordering::Relaxed);
                 }
                 keep
+            });
+            if safe || hold::copy_hold() {
+                store.held.sweep_with(frame, |b, size| {
+                    hold::say(hold::Event::Release, "held", 0, va_of(b), size, frame);
+                });
+            }
+            store.instance_pool.sweep(frame);
+        }
+        if safe {
+            // This call's own arena: no other list builds into it while
+            // this one may run.
+            if let Some(old) = store.scratch.take() {
+                store.held.give_arena(frame, old.buffer, old.size);
+            }
+            store.scratch = store.held.take_arena(frame, safe::ARENA_MIN).map(|(buffer, size)| {
+                Structure {
+                    buffer,
+                    size,
+                    sig: 0,
+                    used: frame,
+                    top_built: false,
+                    built: false,
+                    updatable: false,
+                    shape: 0,
+                    names: Vec::new(),
+                    refits: 0,
+                    fast: false,
+                    shared: false,
+                    refs: None,
+                    pending: None,
+                }
             });
         }
         let mut batch = batch::on().then(batch::Batch::default);
@@ -382,9 +524,44 @@ pub fn build(list: *const Object, builds: &[Build]) {
             // The structures are ready before the list reads them.
             barrier_all(&l4);
         }
+        if safe && let Some(used) = store.scratch.take() {
+            store.held.give_arena(frame, used.buffer, used.size);
+        }
+        let owner = owner_of(host);
+        if hold::publish_at_submit() && store.unpublished.has(owner) {
+            // Named to other lists once this one is submitted.
+            host.defer_host_alone(move || publish(owner));
+        }
         state.replay(host);
     });
     summary();
+}
+
+/// Lists submitted since the store was last taken
+/// (`VICTORY_NATIVE_BVH_PUBLISH_AT_SUBMIT`): the submission only notes
+/// them, so it never waits for the store while a build holds it.
+static SUBMITTED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// The list `owner` is being submitted: the buffers it made are named to
+/// every list from the next time the store is taken, which is before that
+/// list can make new ones.
+fn publish(owner: usize) {
+    SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()).push(owner);
+}
+
+/// Names the buffers of the lists submitted since to every list.
+fn apply_published(store: &mut Store) {
+    if !hold::publish_at_submit() {
+        return;
+    }
+    let owners = std::mem::take(&mut *SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()));
+    for owner in owners {
+        for title in store.unpublished.take(owner) {
+            if let Some(st) = store.by_title.get_mut(&title) {
+                hold::publish(&mut st.pending, owner);
+            }
+        }
+    }
 }
 
 fn sub_bytes(size: u64) {
@@ -402,6 +579,7 @@ fn build_one(
     batch: Option<&mut batch::Batch>,
 ) {
     let frame = crate::queue::presented();
+    let owner = owner_of(host);
     let (title_flags, source_title, shape) = match b {
         Build::Bottom {
             dest,
@@ -422,6 +600,20 @@ fn build_one(
         UPDATES_ASKED.fetch_add(1, Ordering::Relaxed);
     }
     let refit = update && refit::on() && refit_planned(store, b, source_title, shape);
+    let source_refits = store.by_title.get(&source_title).map_or(0, |s| s.refits);
+    let bottom = matches!(b, Build::Bottom { .. });
+    let fast_now = bottom && trace_quality::fast_trace();
+    let refit = refit
+        && store
+            .by_title
+            .get(&source_title)
+            .is_none_or(|s| trace_quality::refit_keeps_flags(s.fast, fast_now));
+    let refit = if refit && bottom && trace_quality::rebuild_due(source_refits, trace_quality::rebuild_after()) {
+        QUALITY_REBUILDS.fetch_add(1, Ordering::Relaxed);
+        false
+    } else {
+        refit
+    };
     // A bottom level built from the same inputs, not one that moves: kept.
     let mut sig = 0;
     if let Build::Bottom {
@@ -444,6 +636,9 @@ fn build_one(
         }
     }
     // The inputs, with host addresses.
+    let mut names = Vec::new();
+    // A top level's bottom levels (`VICTORY_NATIVE_BVH_KEEP_REFS`).
+    let mut refs: Option<hold::Refs<ID3D12Resource>> = None;
     let mut geometry = Vec::new();
     let mut uploads: Vec<ID3D12Resource> = Vec::new();
     let (dest, inputs) = match b {
@@ -473,6 +668,10 @@ fn build_one(
                     SKIPPED.fetch_add(1, Ordering::Relaxed);
                     return;
                 };
+                if safe::on() && !safe::aligned_ok(ib.0, index_size(ib.1), vb.0, vb.1, tr) {
+                    SAFE_REFUSED.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
                 geometry.push(D3D12_RAYTRACING_GEOMETRY_DESC {
                     Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
                     Flags: if g.opaque {
@@ -500,7 +699,10 @@ fn build_one(
                 *dest,
                 D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
                     Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
-                    Flags: flags(*f, refit),
+                    Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(trace_quality::bottom_flags(
+                        refit::host_flags(*f, refit),
+                        fast_now,
+                    ) as i32),
                     NumDescs: geometry.len() as u32,
                     DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
                     Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
@@ -517,6 +719,11 @@ fn build_one(
             ..
         } => {
             // The instances from title memory, each bottom level replaced by ours.
+            if *count > MAX_INSTANCES {
+                // More than DXR allows: not instances.
+                REFUSED.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
             let n = *count as usize;
             let mut raw = vec![0u8; n * INSTANCE_SIZE];
             let on_card = gpu_instances::on();
@@ -525,29 +732,65 @@ fn build_one(
                 SKIPPED.fetch_add(1, Ordering::Relaxed);
                 return;
             }
+            if read && safe::on() {
+                names = raw
+                    .chunks_exact(INSTANCE_SIZE)
+                    .map(|i| u64::from_le_bytes(i[INSTANCE_BLAS_AT..].try_into().unwrap_or_default()))
+                    .filter(|&t| t != 0)
+                    .collect();
+                names.sort_unstable();
+                names.dedup();
+            }
             if read {
                 // On the card's path only to keep the named bottom levels
                 // and count those without ours.
+                let keep_refs = hold::keep_refs() && !on_card;
+                let mut cpu_refs = Vec::new();
+                let mut seen = std::collections::HashSet::new();
                 let missing = retarget_instances(&mut raw, |title| {
                     store.by_title.get_mut(&title).map_or(0, |s| {
                         s.used = frame;
-                        // SAFETY: a live buffer.
-                        unsafe { s.buffer.GetGPUVirtualAddress() }
+                        let Some((v, _)) = s.shown(owner) else { return 0 };
+                        if keep_refs && seen.insert(title) {
+                            cpu_refs.push(v.buffer.clone());
+                        }
+                        va_of(v.buffer)
                     })
                 });
+                if keep_refs {
+                    refs = Some(Arc::new(cpu_refs));
+                }
                 MISSING_BLAS.fetch_add(missing, Ordering::Relaxed);
+                if safe::on() {
+                    SAFE_FLAGS.fetch_add(safe::standard_flags(&mut raw), Ordering::Relaxed);
+                }
             }
             let size = (n * INSTANCE_SIZE).max(INSTANCE_SIZE) as u64;
             let va = if on_card {
-                let pairs = store
+                let shown: Vec<(u64, hold::Shown<&ID3D12Resource>)> = store
                     .by_title
                     .iter()
-                    .filter(|(_, s)| s.built && !s.top_built)
-                    // SAFETY: live buffers.
-                    .map(|(t, s)| (*t, unsafe { s.buffer.GetGPUVirtualAddress() }))
+                    .filter_map(|(t, s)| s.shown(owner).map(|(v, _)| (*t, v)))
                     .collect();
+                if hold::keep_refs() {
+                    let entries = shown.iter().map(|(_, v)| (v.built, v.top_built, v.buffer));
+                    refs = Some(Arc::new(hold::bottom_refs(entries)));
+                }
+                let pairs = shown
+                    .iter()
+                    .filter(|(_, v)| v.built && !v.top_built)
+                    .map(|(t, v)| (*t, va_of(v.buffer)))
+                    .collect();
+                if !read && safe::on() {
+                    // The card reads the instances: any bottom level kept may
+                    // be named, so none idles out while this top level is made.
+                    for st in store.by_title.values_mut().filter(|s| s.built && !s.top_built) {
+                        st.used = frame;
+                    }
+                }
+                let pool = pooled::on().then_some(&mut store.instance_pool);
                 let made = host_address(host, *instances, size)
-                    .and_then(|title_va| gpu_instances::record(device, host, title_va, *count, pairs));
+                    .and_then(|title_va| gpu_instances::record(device, host, title_va, *count, pairs, pool, frame));
                 let Some(array) = made else {
                     SKIPPED.fetch_add(1, Ordering::Relaxed);
                     return;
@@ -556,6 +799,12 @@ fn build_one(
                 // SAFETY: a live buffer.
                 let va = unsafe { array.GetGPUVirtualAddress() };
                 uploads.push(array);
+                va
+            } else if pooled::on() {
+                let Some(va) = pooled::upload(host, &raw) else {
+                    SKIPPED.fetch_add(1, Ordering::Relaxed);
+                    return;
+                };
                 va
             } else {
                 let upload = crate::host::host().and_then(|h| h.upload_buffer(size));
@@ -601,12 +850,11 @@ fn build_one(
     // A refit reads its source: its address before the destination may be
     // made again below, and the source held until the list is done.
     let source_va = if refit {
-        let Some(src) = store.by_title.get(&source_title) else {
+        let Some((src, _)) = store.by_title.get(&source_title).and_then(|s| s.shown(owner)) else {
             return;
         };
-        host.keep(&src.buffer);
-        // SAFETY: a live buffer.
-        unsafe { src.buffer.GetGPUVirtualAddress() }
+        host.keep(src.buffer);
+        va_of(src.buffer)
     } else {
         0
     };
@@ -614,7 +862,7 @@ fn build_one(
     let fits = store
         .by_title
         .get(&dest)
-        .is_some_and(|s| s.size >= result_size);
+        .is_some_and(|s| result_fits(s.size, s.shared, result_size));
     if !fits {
         let Some(buf) = buffer(
             device,
@@ -624,6 +872,28 @@ fn build_one(
             return;
         };
         BYTES.fetch_add(result_size, Ordering::Relaxed);
+        let kind = if matches!(b, Build::Top { .. }) { "top" } else { "bottom" };
+        hold::say(hold::Event::Create, kind, dest, va_of(&buf), result_size, frame);
+        // Named to other lists once this one is submitted: until then the
+        // one before, or none.
+        let pending = hold::publish_at_submit().then(|| match store.by_title.get(&dest) {
+            Some(old) => {
+                let own = hold::Shown {
+                    buffer: &old.buffer,
+                    built: old.built,
+                    top_built: old.top_built,
+                };
+                hold::Pending::replacing(owner, own, old.refs.as_ref(), old.pending.as_ref())
+            }
+            None => hold::Pending {
+                owner,
+                prev: None,
+                prev_refs: None,
+            },
+        });
+        if pending.is_some() {
+            store.unpublished.note(owner, dest);
+        }
         let fresh = Structure {
             buffer: buf,
             size: result_size,
@@ -633,10 +903,21 @@ fn build_one(
             built: false,
             updatable: false,
             shape: 0,
+            names: Vec::new(),
+            refits: 0,
+            fast: false,
+            shared: false,
+            refs: None,
+            pending,
         };
         if let Some(old) = store.by_title.insert(dest, fresh) {
             // The list may still read the old one: it holds it until done.
             host.keep(&old.buffer);
+            let event = if safe::on() { hold::Event::Bury } else { hold::Event::Release };
+            hold::say(event, kind_of(&old), dest, va_of(&old.buffer), old.size, frame);
+            if safe::on() {
+                store.held.bury(frame, old.buffer, old.size);
+            }
             sub_bytes(old.size);
         }
     } else if let Some(st) = store.by_title.get_mut(&dest) {
@@ -656,7 +937,8 @@ fn build_one(
             barrier_all(l4);
             batch.flushed();
         }
-        scratch_want = scratch_size.max(batch::ARENA_MIN);
+        let least = if safe::on() { safe::ARENA_MIN } else { batch::ARENA_MIN };
+        scratch_want = scratch_size.max(least);
     }
     let scratch_fits = store
         .scratch
@@ -674,6 +956,7 @@ fn build_one(
         let Some(buf) = buffer(device, scratch_want, D3D12_RESOURCE_STATE_UNORDERED_ACCESS) else {
             return;
         };
+        hold::say(hold::Event::Create, "scratch", 0, va_of(&buf), scratch_want, frame);
         let fresh = Structure {
             buffer: buf,
             size: scratch_want,
@@ -683,9 +966,20 @@ fn build_one(
             built: false,
             updatable: false,
             shape: 0,
+            names: Vec::new(),
+            refits: 0,
+            fast: false,
+            shared: false,
+            refs: None,
+            pending: None,
         };
         if let Some(old) = store.scratch.replace(fresh) {
             host.keep(&old.buffer);
+            if safe::on() {
+                store.held.give_arena(frame, old.buffer, old.size);
+            } else {
+                hold::say(hold::Event::Release, "scratch", 0, va_of(&old.buffer), old.size, frame);
+            }
         }
     }
     let (Some(result), Some(scratch)) = (store.by_title.get(&dest), store.scratch.as_ref()) else {
@@ -717,10 +1011,20 @@ fn build_one(
     for upload in &uploads {
         host.keep(upload);
     }
+    if let Some(r) = &refs {
+        // The build reads the bottom levels' bounds.
+        host.keep_shared(r.clone());
+    }
     if let Some(st) = store.by_title.get_mut(&dest) {
+        if matches!(b, Build::Top { .. }) {
+            st.names = names;
+            st.refs = refs;
+        }
         st.built = true;
         st.updatable = refit::host_flags(title_flags, refit) & refit::ALLOW_UPDATE != 0;
         st.shape = shape;
+        st.refits = if refit { source_refits.saturating_add(1) } else { 0 };
+        st.fast = fast_now;
     }
     match b {
         _ if refit => {
@@ -757,7 +1061,7 @@ fn unpacked(
         let flip = packed::flips(g.stride);
         let ix = packed::indices(g.index_buffer, tris, g.vertex_count, flip, &mut read)?;
         let bytes: Vec<u8> = ix.iter().flat_map(|i| i.to_le_bytes()).collect();
-        let Some(va) = upload(&bytes, uploads) else {
+        let Some(va) = upload(host, &bytes, uploads) else {
             return Ok(None);
         };
         PACKED_INDICES.fetch_add(1, Ordering::Relaxed);
@@ -765,6 +1069,14 @@ fn unpacked(
         (va, packed::R16_UINT)
     } else {
         let len = u64::from(g.index_count) * index_size(g.index_format);
+        if safe::on() && g.index_buffer != 0 {
+            let mut ix = vec![0u8; len as usize];
+            let size = index_size(g.index_format) as usize;
+            if !read(g.index_buffer, &mut ix) || !safe::index_range_ok(&ix, size, g.vertex_count) {
+                SAFE_REFUSED.fetch_add(1, Ordering::Relaxed);
+                return Ok(None);
+            }
+        }
         let Some(va) = host_address(host, g.index_buffer, len) else {
             return Ok(None);
         };
@@ -773,7 +1085,7 @@ fn unpacked(
     let vb = if g.vertex_format == packed::QUANTIZED_POSITIONS {
         let ps = packed::positions(g.vertex_buffer, g.vertex_count, stride, &mut read)?;
         let bytes: Vec<u8> = ps.iter().flatten().flat_map(|c| c.to_le_bytes()).collect();
-        let Some(va) = upload(&bytes, uploads) else {
+        let Some(va) = upload(host, &bytes, uploads) else {
             return Ok(None);
         };
         PACKED_POSITIONS.fetch_add(1, Ordering::Relaxed);
@@ -795,8 +1107,19 @@ fn unpacked(
     Ok(Some((ib, vb)))
 }
 
-/// `bytes` in a fresh upload buffer held in `uploads`: its host address.
-fn upload(bytes: &[u8], uploads: &mut Vec<ID3D12Resource>) -> Option<u64> {
+/// Whether a build of `need` bytes goes into the buffer it had (`have`
+/// bytes): not when it is too small, nor when a copy shares it (the copy
+/// keeps that one).
+fn result_fits(have: u64, shared: bool, need: u64) -> bool {
+    have >= need && !shared
+}
+
+/// `bytes` in a fresh upload buffer held in `uploads` (with
+/// `VICTORY_NATIVE_BVH_POOLED`, in the list's scratch): its host address.
+fn upload(host: &crate::host::HostList, bytes: &[u8], uploads: &mut Vec<ID3D12Resource>) -> Option<u64> {
+    if pooled::on() {
+        return pooled::upload(host, bytes);
+    }
     let (buffer, data) = crate::host::host()?.upload_buffer(bytes.len().max(4) as u64)?;
     // SAFETY: the mapped upload buffer holds at least `bytes`.
     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len()) };
@@ -873,20 +1196,40 @@ fn refit_planned(store: &Store, b: &Build, source_title: u64, shape: u64) -> boo
 }
 
 /// The host GPU address of the top level built for title address
-/// `address`, if one was built and is kept (`crate::rt_bind`). Asking keeps
-/// it from being let go.
-pub(crate) fn top_level(address: u64) -> Option<u64> {
+/// `address`, if one was built and is kept (`crate::rt_bind`), for a trace
+/// recorded in `list`. Asking keeps it from being let go; with
+/// `VICTORY_NATIVE_BVH_KEEP_REFS=1` `list` holds it and its bottom levels
+/// until the card has run it.
+pub(crate) fn top_level(address: u64, list: &crate::host::HostList) -> Option<u64> {
     if !on() {
         return None;
     }
     let mut store = STORE.lock().unwrap_or_else(|e| e.into_inner());
-    let st = store.as_mut()?.by_title.get_mut(&address)?;
-    if !st.top_built {
+    let store = store.as_mut()?;
+    apply_published(store);
+    let by_title = &mut store.by_title;
+    let st = by_title.get_mut(&address)?;
+    let (shown, refs) = st.shown(owner_of(list))?;
+    if !shown.top_built {
         return None;
     }
-    st.used = crate::queue::presented();
-    // SAFETY: a live buffer.
-    Some(unsafe { st.buffer.GetGPUVirtualAddress() })
+    let va = va_of(shown.buffer);
+    if hold::keep_refs() {
+        hold::hold_traced(shown.buffer, refs, |b| list.keep(b), |r| list.keep_shared(r));
+    }
+    let frame = crate::queue::presented();
+    let first_today = st.used != frame;
+    st.used = frame;
+    if first_today && safe::on() {
+        // The bottom levels it names stay while it is traced ([`safe`]).
+        let names = st.names.clone();
+        for name in names {
+            if let Some(b) = by_title.get_mut(&name) {
+                b.used = frame;
+            }
+        }
+    }
+    Some(va)
 }
 
 /// How many top levels are kept, for `crate::rt_bind`'s summary.
@@ -937,11 +1280,14 @@ fn summary() {
         return;
     }
     *last = Some(now);
-    let kept = STORE
+    let (kept, held, pool, unpublished) = STORE
         .lock()
         .ok()
-        .and_then(|s| s.as_ref().map(|s| s.by_title.len()))
-        .unwrap_or(0);
+        .and_then(|s| {
+            s.as_ref()
+                .map(|s| (s.by_title.len(), s.held.counts(), s.instance_pool.counts(), s.unpublished.lists()))
+        })
+        .unwrap_or_default();
     tracing::info!(
         bottom = BUILT_BOTTOM.swap(0, Ordering::Relaxed),
         top = BUILT_TOP.swap(0, Ordering::Relaxed),
@@ -959,8 +1305,18 @@ fn summary() {
         packed_indices = PACKED_INDICES.swap(0, Ordering::Relaxed),
         packed_positions = PACKED_POSITIONS.swap(0, Ordering::Relaxed),
         packed_refused = PACKED_REFUSED.swap(0, Ordering::Relaxed),
+        safe_refused = SAFE_REFUSED.swap(0, Ordering::Relaxed),
+        safe_flags_cleared = SAFE_FLAGS.swap(0, Ordering::Relaxed),
+        quality_rebuilds = QUALITY_REBUILDS.swap(0, Ordering::Relaxed),
         structures_kept = kept,
         mb_live = BYTES.load(Ordering::Relaxed) >> 20,
+        held_buffers = held.0,
+        mb_held = held.1 >> 20,
+        scratch_arenas = held.2,
+        mb_scratch = held.3 >> 20,
+        pooled_arrays = pool.2,
+        mb_pooled = pool.3 >> 20,
+        unpublished_lists = unpublished,
         "native bvh: host structures built in the last 5 s"
     );
 }
@@ -1077,7 +1433,7 @@ mod tests {
         assert!(!copy_keeps_rays(3));
         assert!(!copy_keeps_rays(4));
         // Off: nothing is recorded.
-        copy(0x2000, 0x1000, 1);
+        copy(std::ptr::null(), 0x2000, 0x1000, 1);
         assert_eq!(ALIASED.load(Ordering::Relaxed), 0);
     }
 
@@ -1125,5 +1481,20 @@ mod tests {
         };
         assert_eq!((blas(0), mask(0)), (0xdead_0000, 0xff00_0007));
         assert_eq!((blas(1), mask(1)), (0, 0));
+    }
+
+    /// A copy shares its source's buffer: the source's next build goes into
+    /// a new one, so the copy keeps what it was made from (audit #12).
+    #[test]
+    fn a_shared_buffer_is_never_built_into_again() {
+        assert!(result_fits(1 << 20, false, 1 << 19));
+        assert!(!result_fits(1 << 20, true, 1 << 19), "a copy holds it");
+        assert!(!result_fits(1 << 18, false, 1 << 19), "too small");
+        assert!(!result_fits(0, false, 1), "an alias has no size of its own");
+    }
+
+    #[test]
+    fn the_instance_cap_is_dxr_s() {
+        assert_eq!(MAX_INSTANCES, 16_777_216);
     }
 }
