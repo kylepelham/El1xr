@@ -121,6 +121,8 @@ mod heap_mirror_why;
 #[cfg(windows)]
 mod heap_mirror;
 #[cfg(windows)]
+mod heap_mirror_pool;
+#[cfg(windows)]
 mod bake_watch;
 #[cfg(windows)]
 mod bake_why;

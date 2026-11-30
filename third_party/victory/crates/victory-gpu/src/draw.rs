@@ -5184,7 +5184,9 @@ impl State {
                     group.entries.iter().map(|u| u.table_offset_dwords),
                     |low, view| {
                         readable(list, ResourceType::Srv, view);
-                        host.texture_slot_tabled(low, true);
+                        if let Some(low) = low {
+                            host.texture_slot_tabled(low, true);
+                        }
                     },
                 )
             {

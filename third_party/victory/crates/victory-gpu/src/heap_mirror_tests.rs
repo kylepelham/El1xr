@@ -10,7 +10,7 @@ impl Heap {
 }
 
 fn rec(k: u64) -> Record {
-    [k, k.wrapping_mul(3), 0x1234, k ^ 0xff]
+    [crate::descriptor::VIEW_TAG, k as u32, 7]
 }
 
 const HOST: u32 = 8;
@@ -18,7 +18,7 @@ const NULL: u32 = 99;
 
 /// Low slots 0..8 hold records 10..18; slots 8..16 (the ring) zero.
 fn setup() -> (Heap, Core) {
-    let mut heap = Heap(vec![[0; 4]; 16]);
+    let mut heap = Heap(vec![[0; 3]; 16]);
     let core = Core::new(HOST, NULL, 16, None);
     for i in 0..HOST {
         heap.0[i as usize] = rec(10 + u64::from(i));
@@ -45,7 +45,7 @@ fn a_ring_copy_of_a_low_record_reads_the_low_slot_with_the_same_bytes() {
     heap.0[10] = rec(77);
     assert_eq!(core.note(10, &heap.0[10], &heap.read()), Note::Unmatched);
     assert_eq!(core.entry(10), NULL);
-    assert_eq!(core.note(11, &[0; 4], &heap.read()), Note::Zero);
+    assert_eq!(core.note(11, &[0; 3], &heap.read()), Note::Zero);
     assert_eq!(core.bind_slot(10, &heap.0[10], &heap.read()), None);
 }
 
@@ -96,7 +96,7 @@ fn a_hash_match_with_other_bytes_is_not_taken() {
 fn the_mapped_table_gets_every_change_and_starts_as_identity() {
     let mut out = vec![0u32; 16];
     let core = Core::new(HOST, NULL, 16, Some(out.as_mut_ptr()));
-    let mut heap = Heap(vec![[0; 4]; 16]);
+    let mut heap = Heap(vec![[0; 3]; 16]);
     heap.0[0] = rec(1);
     core.note(0, &heap.0[0], &heap.read());
     heap.0[15] = rec(1);
@@ -116,4 +116,32 @@ fn a_ring_slot_heap_sync_never_noted_is_found_at_its_first_bind() {
     assert_eq!(core.bind_slot(11, &heap.0[11], &heap.read()), Some(7));
     assert_eq!(core.entry(11), 7);
     assert_eq!(heap.0[core.entry(11) as usize], heap.0[11]);
+}
+
+#[test]
+fn one_view_in_two_low_slots_survives_the_rewrite_of_either() {
+    let (mut heap, core) = setup();
+    // low slot 6 takes the view of low slot 2 as well
+    heap.0[6] = heap.0[2];
+    core.note(6, &heap.0[6], &heap.read());
+    // then the title rewrites slot 2 (the first the index saw)
+    heap.0[2] = rec(600);
+    core.note(2, &heap.0[2], &heap.read());
+    heap.0[9] = heap.0[6];
+    assert_eq!(core.note(9, &heap.0[9], &heap.read()), Note::Matched);
+    assert_eq!(core.entry(9), 6);
+    // and slot 6 too: no slot holds it now
+    heap.0[6] = rec(601);
+    core.note(6, &heap.0[6], &heap.read());
+    assert_eq!(core.bind_slot(9, &heap.0[9], &heap.read()), None);
+}
+
+#[test]
+fn a_record_naming_no_view_is_never_matched() {
+    let (mut heap, core) = setup();
+    heap.0[3] = [0x1234_5678, 3, 7];
+    assert_eq!(core.note(3, &heap.0[3], &heap.read()), Note::Low);
+    heap.0[10] = heap.0[3];
+    assert_eq!(core.note(10, &heap.0[10], &heap.read()), Note::Zero);
+    assert_eq!(core.entry(10), NULL);
 }
