@@ -294,6 +294,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_RAYMISS_LEAVE_OUT", "Skip sky ray-miss on opaque/alpha layers; removes indoor white grain."),
     ("VICTORY_READ_BACK_POOL", "Reuses read-back buffers across lists instead of making new ones."),
     ("VICTORY_REAL_OCCLUSION_QUERIES", "Runs real GPU occlusion queries instead of always reporting visible."),
+    ("VICTORY_REAL_OCCLUSION_STRICT", "Occlusion queries overlap as on the console; unended ones read visible."),
     ("VICTORY_REAP_IDLE", "Frees idle staging buffers and depth twins on the reaper thread, not the submitting one."),
     ("VICTORY_REFRESH_GAPS", "One watch asking over the gaps between pending shader writes."),
     ("VICTORY_REFRESH_RUNS", "Refreshes only the ranges lists asked for, joined within this many KiB."),
