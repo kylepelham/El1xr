@@ -131,6 +131,8 @@ mod hang_watch;
 #[cfg(windows)]
 mod raw_watch;
 #[cfg_attr(not(windows), allow(dead_code))]
+mod drop_split;
+#[cfg_attr(not(windows), allow(dead_code))]
 mod drop_why;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod pieces_diag;
