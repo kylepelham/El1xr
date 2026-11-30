@@ -444,10 +444,10 @@ def test_a_snap_soon_after_a_teleport_is_noted_as_still_adapting(tmp_path):
     r = json.loads((root / "results" / f"{early['id']}.json").read_text())
     assert r["ok"] and r["snap_after_steps_s"] == 0.0 and "still adapting" in r["notes"][0]
     assert "snap_after_steps_s=0.0" in dev_serve.result_fields(r)
-    late = ask(root, script="teleport=1,2,3", snap=True)
+    late = ask(root, script="teleport=1,2,4", snap=True)
     s.feed("", 36.0)
     s.feed(game.answer(), 37.0)
-    s.feed("2026-11-29T13:00:00Z  INFO x: trainer script: teleport=1,2,3 ok at_s=6 (landed)\n", 38.0)
+    s.feed("2026-11-29T13:00:00Z  INFO x: trainer script: teleport=1,2,4 ok at_s=6 (landed)\n", 38.0)
     s.feed(DS.format(mbs=10.0), 43.0)
     s.feed(DS.format(mbs=10.0), 46.0)
     game.answer()
