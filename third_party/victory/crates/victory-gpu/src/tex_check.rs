@@ -175,6 +175,7 @@ pub(crate) fn log(frames: f64) {
     crate::mip_copy::log(frames);
     crate::heap_order::log(frames);
     crate::texback::log_lost();
+    crate::texpool::trim_later::log();
     crate::descriptor::host::queue_marks::log(frames);
     let [batches, textures, sum_us, wall_us] =
         [0, 1, 2, 3].map(|i| WINDOW_STATS[i].swap(0, Relaxed));
