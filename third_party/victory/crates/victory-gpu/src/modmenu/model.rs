@@ -11,7 +11,11 @@ use std::time::{Duration, Instant};
 
 use super::queue::{Call, Outcome, Queue, Script};
 use super::{
+<<<<<<< HEAD
     clock, finder, jump, names, ped, pedspawn, rawcall, spot, stats, teleport, vehicle, weather,
+=======
+    clock, finder, names, ped, pedspawn, rawcall, spawn, spot, stats, teleport, vehicle, weather,
+>>>>>>> exp/modmenu
 };
 use crate::menu::model::{Applied, Apply, Info, Kind, MenuModel, SetError};
 
@@ -432,8 +436,8 @@ pub const OPTIONS: &[Opt] = &[
             Kind::Choice(REFILL),
         ),
         effect: Effect::Own {
-            get: stats::refill_get,
-            set: stats::refill_set,
+            get: spawn::heal_get,
+            set: spawn::heal_set,
         },
         verified: false,
     },
@@ -446,8 +450,8 @@ pub const OPTIONS: &[Opt] = &[
             Kind::Choice(ON_OFF),
         ),
         effect: Effect::Own {
-            get: stats::god_get,
-            set: stats::god_set,
+            get: spawn::god_get,
+            set: spawn::god_set,
         },
         verified: false,
     },
@@ -530,8 +534,8 @@ pub const OPTIONS: &[Opt] = &[
             Kind::Text,
         ),
         effect: Effect::Own {
-            get: ped::weapon_get,
-            set: ped::weapon_set,
+            get: spawn::weapon_get,
+            set: spawn::weapon_set,
         },
         verified: false,
     },
@@ -545,7 +549,7 @@ pub const OPTIONS: &[Opt] = &[
         ),
         effect: Effect::Own {
             get: ped::last_get,
-            set: ped::seat_set,
+            set: spawn::seat_set,
         },
         verified: false,
     },
@@ -588,8 +592,8 @@ pub const OPTIONS: &[Opt] = &[
             Kind::Choice(stats::WANTED_LEVELS),
         ),
         effect: Effect::Own {
-            get: stats::wanted_level_get,
-            set: stats::wanted_level_set,
+            get: spawn::wanted_get,
+            set: spawn::wanted_set,
         },
         verified: false,
     },
@@ -630,8 +634,8 @@ pub const OPTIONS: &[Opt] = &[
             Kind::Choice(vehicle::SPAWN_CHOICES),
         ),
         effect: Effect::Own {
-            get: vehicle::spawn_get,
-            set: vehicle::spawn_set,
+            get: spawn::vehicle_get,
+            set: spawn::vehicle_set,
         },
         verified: false,
     },
@@ -659,7 +663,7 @@ pub const OPTIONS: &[Opt] = &[
         ),
         effect: Effect::Own {
             get: vehicle::name_get,
-            set: vehicle::name_set,
+            set: spawn::vehicle_name_set,
         },
         verified: false,
     },
@@ -728,8 +732,8 @@ pub const OPTIONS: &[Opt] = &[
             Kind::Choice(pedspawn::SPAWN_CHOICES),
         ),
         effect: Effect::Own {
-            get: pedspawn::spawn_get,
-            set: pedspawn::spawn_set,
+            get: spawn::ped_get,
+            set: spawn::ped_set,
         },
         verified: false,
     },
