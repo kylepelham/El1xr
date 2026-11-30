@@ -184,7 +184,7 @@ L'objectif est un 30 fps stable en sortie 3840x2160 (rendue en 2560x1440 par l'u
 
 | Chiffre | Quoi |
 |---|---|
-| 4700+ tests réussis | crates Rust (`cargo test`) et outils Python (`pytest`), lancés par `dev.py gate` (4 712 réussis, 0 avertissement) |
+| 3700+ tests réussis | crates Rust (`cargo test`) et outils Python (`pytest`), lancés par `dev.py gate` (3 795 réussis, 0 avertissement) |
 | 26 148 programmes de shaders | traduits de RDNA 2 en DXIL et mis en cache sur disque ; 6 ne se traduisent pas encore |
 | 25 751 pipelines GPU | construits avant la partie par `dev.py prewarm` |
 | 0 pipeline refusé | sur la RTX 5090, lors d'essais préchauffés avec le profil par défaut du lanceur |
@@ -203,4 +203,4 @@ Les issues et les pull requests sont les bienvenues. Lancez `python tools/dev.py
 
 ## Licence
 
-El1xr est distribué sous la [GNU GPL 3.0 ou ultérieure](../../LICENSE). Les parties tierces gardent leur propre licence : le module `Task` de libHttpClient (MIT, `runtime/third_party/libhttpclient-task`) et les tables RDNA 2 générées à partir des tests d'encodage publics de LLVM (Apache 2.0 avec exception LLVM, `PrototypeScarlett/emu/rdna2_ops.py` et `rdna2_shapes.py`).
+El1xr est distribué sous la [GNU GPL 3.0 ou ultérieure](../../LICENSE). Les parties tierces gardent leur propre licence, indiquée dans [THIRD_PARTY.md](../../THIRD_PARTY.md).

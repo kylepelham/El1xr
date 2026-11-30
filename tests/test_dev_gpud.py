@@ -3,6 +3,7 @@ the tests play its side through the log text and the request folder, as test_dev
 
 import json
 import os
+import shutil
 import sys
 import time
 import types
@@ -284,7 +285,7 @@ def test_gpud_serves_base_then_a_group_then_stops_holding_one_lock(tmp_path, mon
     import contextlib
 
     @contextlib.contextmanager
-    def lock(tag, timeout_s=0.0):
+    def lock(tag, timeout_s=0.0, clear_tests=True):
         locks.append(tag)
         yield
 
@@ -349,7 +350,7 @@ def test_gpud_stops_and_fails_the_request_in_hand_on_a_device_removed(tmp_path, 
     monkeypatch.setattr(dev, "LOCKS_DIR", tmp_path / "locks")
     train = worktree(tmp_path / "train")
     import contextlib
-    monkeypatch.setattr(dev, "acquire_gpu_lock", lambda tag, timeout_s=0.0: contextlib.nullcontext())
+    monkeypatch.setattr(dev, "acquire_gpu_lock", lambda tag, timeout_s=0.0, clear_tests=True: contextlib.nullcontext())
     seen = {}
 
     def fake_bench(args, overrides, log_path, snap_dir, what):
@@ -407,7 +408,7 @@ def test_gpud_lets_waiting_card_tests_run_then_takes_the_card_back(tmp_path, mon
     held = []
 
     @contextlib.contextmanager
-    def lock(tag, timeout_s=0.0):
+    def lock(tag, timeout_s=0.0, clear_tests=True):
         held.append("take")
         yield
         held.append("let go")
@@ -566,15 +567,18 @@ def test_only_a_reset_hang_or_device_removed_stops_gpud():
     assert dev_gpud.classify_end(False, None, None) == (None, None)
 
 
-def daemon(tmp_path, monkeypatch, script):
-    """dev.main(["gpud"]) with run_bench played by `script(n, mon, game) -> stats` for launch n (1-based)."""
+def daemon(tmp_path, monkeypatch, script, dev_out=None):
+    """dev.main(["gpud"]) with run_bench played by `script(n, mon, game) -> stats` for launch n (1-based); `dev_out`
+    (a list) gets the dev module."""
     import contextlib
     dev = load_dev()
+    if dev_out is not None:
+        dev_out.append(dev)
     root = tmp_path / "serve"
     monkeypatch.setattr(dev, "SERVE_DIR", root)
     monkeypatch.setattr(dev, "DEV_DIR", tmp_path / "dev")
     monkeypatch.setattr(dev, "LOCKS_DIR", tmp_path / "locks")
-    monkeypatch.setattr(dev, "acquire_gpu_lock", lambda tag, timeout_s=0.0: contextlib.nullcontext())
+    monkeypatch.setattr(dev, "acquire_gpu_lock", lambda tag, timeout_s=0.0, clear_tests=True: contextlib.nullcontext())
     train = worktree(tmp_path / "train")
     launches = []
 
@@ -666,7 +670,7 @@ def test_a_reset_still_stops_gpud(tmp_path, monkeypatch):
     monkeypatch.setattr(dev, "SERVE_DIR", root)
     monkeypatch.setattr(dev, "DEV_DIR", tmp_path / "dev")
     monkeypatch.setattr(dev, "LOCKS_DIR", tmp_path / "locks")
-    monkeypatch.setattr(dev, "acquire_gpu_lock", lambda tag, timeout_s=0.0: contextlib.nullcontext())
+    monkeypatch.setattr(dev, "acquire_gpu_lock", lambda tag, timeout_s=0.0, clear_tests=True: contextlib.nullcontext())
     train = worktree(tmp_path / "train")
     n = []
 
@@ -912,6 +916,149 @@ def test_a_worktree_exe_older_than_its_last_commit_is_refused(tmp_path):
     assert dev_gpud.stale_build(tmp_path, 999.0) is None
     assert "older than" in dev_gpud.stale_build(tmp_path, 1001.0)
 
+
+def test_a_base_session_busy_with_live_asks_still_hands_the_card_to_waiting_tests(tmp_path, monkeypatch, capsys):
+    gate = {"waiting": False, "handed": 0}
+    monkeypatch.setattr(dev_gpud, "tests_waiting", lambda dev: [4242] if gate["waiting"] else [])
+
+    def let_run(*a):
+        gate["handed"] += 1
+        gate["waiting"] = False
+
+    monkeypatch.setattr(dev_gpud, "_let_tests_run", let_run)
+    monkeypatch.setattr(dev_gpud, "_drain_card_tests", lambda *a: None)
+    ids = []
+
+    def script(n, mon, game):
+        root = mon.server.root
+        if n == 1:
+            ids.extend(submit_at(root, time.time() + i, sets={"VICTORY_A": "1"}, settle="none")["id"] for i in range(200))
+            mon.feed(window(), 30.0)
+            t = 30.0
+            while not mon.ended and t < 400:
+                t += 1
+                gate["waiting"] = t >= 100
+                mon.feed(game.answer(), t)
+            assert mon.ended and "card tests waiting" in mon.ended["why"], mon.ended
+            assert t >= 30 + dev_gpud.TESTS_MIN_UP_S and t < 30 + dev_gpud.TESTS_MIN_UP_S + 30, t
+            assert mon.server.served, "it served live asks first"
+            return {"boot_s": 28.0}
+        (root / "stop").write_text("stop")
+        serve_some(mon, game, n=1)
+        return {"boot_s": 27.0}
+
+    rc, root, launches = daemon(tmp_path, monkeypatch, script)
+    assert rc == 0 and len(launches) == 2 and gate["handed"] == 1, capsys.readouterr().out
+    assert len(list((root / "queue").glob("*.json"))) > 40, "asks were still queued when it handed over"
+
+
+def test_a_launch_refused_for_want_of_ram_is_tried_again_not_counted_as_a_crash(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(dev_gpud, "RAM_RETRY_S", 0.03)
+    monkeypatch.setattr(dev_gpud, "HEARTBEAT_S", 0.01)
+    devs, reqs = [], {}
+
+    def script(n, mon, game):
+        root = mon.server.root
+        if n == 1:
+            reqs["a"] = submit_at(root, time.time(), session=SESSION, settle="none")
+        if n <= 4:
+            raise devs[0].RoomRefused("gpud refused: PC free RAM 3.1 GB is under 8 GB")
+        if n == 5:
+            serve_some(mon, game)
+            return {"boot_s": 28.0}
+        (root / "stop").write_text("stop")
+        serve_some(mon, game, n=1)
+        return {"boot_s": 27.0}
+
+    rc, root, launches = daemon(tmp_path, monkeypatch, script, devs)
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert result(root, reqs["a"]["id"])["ok"], "four refusals, then served"
+    assert "crashed" not in out and "served nothing" not in out
+    assert out.count("not started (gpud refused: PC free RAM") == 4
+
+
+def test_status_stays_fresh_while_a_launch_makes_room_and_boots(tmp_path):
+    from test_dev_serve import server as serve_server
+    s, _ = serve_server(tmp_path)
+    mon = dev_gpud.Monitor(s, None)
+    status = tmp_path / "serve" / "status.json"
+    with dev_gpud.heartbeat(mon, every_s=0.01):
+        time.sleep(0.1)
+        first = json.loads(status.read_text())
+        time.sleep(0.05)
+        assert json.loads(status.read_text())["updated"] > first["updated"], "rewritten while nothing is fed"
+        assert first["state"] == "starting"
+        mon.feed("mapped at 0x0\n", 1.0)
+        time.sleep(0.05)
+        assert json.loads(status.read_text())["state"] == "boot", "the server's own status from the first text"
+
+
+def test_gpud_taking_the_card_back_lets_handed_over_tests_finish_and_stops_only_hangers(tmp_path, monkeypatch):
+    dev = load_dev()
+    monkeypatch.setattr(dev, "LOCKS_DIR", tmp_path / "locks")
+    monkeypatch.setattr(dev, "SERVE_DIR", tmp_path / "serve")
+    monkeypatch.setattr(dev, "builds_free", lambda: False)
+    cleared = []
+    monkeypatch.setattr(dev.dev_throttle, "clear_card_tests", lambda d, tag, out=None: cleared.append(tag))
+    with dev.acquire_gpu_lock("gpud", timeout_s=1.0, clear_tests=False):
+        pass
+    assert cleared == [], "gpud's take-back does not stop the runs it handed the card to"
+    with dev.acquire_gpu_lock("bench:x", timeout_s=1.0):
+        pass
+    assert cleared == ["bench:x"]
+    import dev_throttle
+    monkeypatch.setattr(dev_throttle, "clear_card_tests", lambda d, tag, out=None: cleared.append(tag))
+    dev_serve.dirs(tmp_path / "serve")
+    tick = card_clock(monkeypatch, lambda t: ([], [77]))
+    dev_gpud._drain_card_tests(dev, tmp_path / "serve", {}, 1, lambda line: None)
+    assert tick[0] >= dev_gpud.DRAIN_MAX_S and cleared == ["bench:x", "gpud"], "a run past the drain cap is stopped"
+    cleared.clear()
+    card_clock(monkeypatch, lambda t: ([], [77] if t < 20 else []))
+    dev_gpud._drain_card_tests(dev, tmp_path / "serve", {}, 1, lambda line: None)
+    assert cleared == [], "one that ends in time is not"
+
+
+def test_a_request_whose_build_or_until_went_bad_cannot_crash_group_of(tmp_path):
+    root = tmp_path / "serve"
+    train = worktree(tmp_path / "train")
+    job = worktree(tmp_path / "job")
+    good = submit(root, session={**SESSION, "build": str(job)})
+    bad_until = submit(root, session={**SESSION, "build": str(job), "until": "world+5"})
+    path = root / "queue" / f"{bad_until['id']}.json"
+    path.write_text(json.dumps({**bad_until, "session": {**bad_until["session"], "until": "nonsense+5"}}))
+    gone = worktree(tmp_path / "gone")
+    vanished = submit(root, session={**SESSION, "build": str(gone)})
+    key = dev_gpud.group_key(good, train)
+    shutil.rmtree(gone)
+    group = dev_gpud.Group.of(root, key, train)
+    assert group.until is None
+    bad = {r["id"] for _, r, _ in dev_gpud.bad_requests(root, train)}
+    assert bad == {bad_until["id"], vanished["id"]}
+
+
+def test_old_snapshots_are_pruned_at_each_session_boundary_not_only_at_exit(tmp_path, monkeypatch):
+    def script(n, mon, game):
+        if n >= 7:
+            (mon.server.root / "stop").write_text("stop")
+        else:
+            worktree(tmp_path / "train", exe=f"exe{n + 10}".encode())
+            mon.server.ended = {"how": "until", "why": "test", "at_s": 1.0}
+        return {"boot_s": 1.0}
+
+    monkeypatch.setattr(dev_gpud, "STABLE_S", 0.0)
+    sizes = []
+    real_prune = dev_gpud.prune
+
+    def prune(bin_root, keep, n=dev_gpud.KEEP_BINS):
+        gone = real_prune(bin_root, keep, n)
+        sizes.append(len([p for p in bin_root.glob("*") if (p / "ready").is_file()]))
+        return gone
+
+    monkeypatch.setattr(dev_gpud, "prune", prune)
+    rc, root, launches = daemon(tmp_path, monkeypatch, script)
+    assert rc == 0 and len(launches) == 7
+    assert len(sizes) >= 7 and max(sizes) <= dev_gpud.KEEP_BINS
 
 # In-request ABAB (`ask --abab`, tools/dev_abab.py) ---------------------------------------------------------------------
 
@@ -1226,38 +1373,3 @@ def test_gpud_status_carries_the_throughput_lines_and_write_status_notes_its_sta
     assert json.loads((root / "status.json").read_text())["state_since"] == pytest.approx(hist[0]["t1"], abs=0.1)
     text = "\n".join(dev_gpud.status_lines(root, worktree(tmp_path / "train")))
     assert "throughput (last" in text and "waste: refused 0" in text and "queued per job: none" in text
-
-
-def test_a_base_session_busy_with_live_asks_still_hands_the_card_to_waiting_tests(tmp_path, monkeypatch, capsys):
-    gate = {"waiting": False, "handed": 0}
-    monkeypatch.setattr(dev_gpud, "tests_waiting", lambda dev: [4242] if gate["waiting"] else [])
-
-    def let_run(*a):
-        gate["handed"] += 1
-        gate["waiting"] = False
-
-    monkeypatch.setattr(dev_gpud, "_let_tests_run", let_run)
-    monkeypatch.setattr(dev_gpud, "_drain_card_tests", lambda *a: None)
-    ids = []
-
-    def script(n, mon, game):
-        root = mon.server.root
-        if n == 1:
-            ids.extend(submit_at(root, time.time() + i, sets={"VICTORY_A": "1"}, settle="none")["id"] for i in range(200))
-            mon.feed(window(), 30.0)
-            t = 30.0
-            while not mon.ended and t < 400:
-                t += 1
-                gate["waiting"] = t >= 100
-                mon.feed(game.answer(), t)
-            assert mon.ended and "card tests waiting" in mon.ended["why"], mon.ended
-            assert t >= 30 + dev_gpud.TESTS_MIN_UP_S and t < 30 + dev_gpud.TESTS_MIN_UP_S + 30, t
-            assert mon.server.served, "it served live asks first"
-            return {"boot_s": 28.0}
-        (root / "stop").write_text("stop")
-        serve_some(mon, game, n=1)
-        return {"boot_s": 27.0}
-
-    rc, root, launches = daemon(tmp_path, monkeypatch, script)
-    assert rc == 0 and len(launches) == 2 and gate["handed"] == 1, capsys.readouterr().out
-    assert len(list((root / "queue").glob("*.json"))) > 40, "asks were still queued when it handed over"
