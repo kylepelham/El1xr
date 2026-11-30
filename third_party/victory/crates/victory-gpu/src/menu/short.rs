@@ -232,6 +232,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_MENU_RENDER_INFO", "Resolution and upscaler rows show the render size; Reset goes native."),
     ("VICTORY_MENU_V2", "F8 trainer as categories with submenus, search and favourites."),
     ("VICTORY_MERGE_SUBMISSIONS", "Sends consecutive game submissions as one host submission."),
+    ("VICTORY_MESH_ALLOC_COUNTS", "Mesh programs ask the card for the counts they output, not their maxima."),
     ("VICTORY_MESH_DISPATCH_ONE", "Indirect mesh records of x alone run as (x, 1, 1), not as nothing."),
     ("VICTORY_MESH_LAUNCH", "Launches single indirect mesh records through an amplification shader."),
     ("VICTORY_MESH_LINK", "Mesh programs over 32 KiB of outputs keep only what the pixel reads."),
