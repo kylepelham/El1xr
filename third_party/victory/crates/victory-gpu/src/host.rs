@@ -3674,7 +3674,7 @@ impl Host {
     /// A minimal WARP host device for unit tests that exercise D3D12 fences
     /// and queues directly without touching the global [`host`] singleton.
     #[cfg(test)]
-    fn new_warp() -> Option<Host> {
+    pub(crate) fn new_warp() -> Option<Host> {
         // SAFETY: plain WARP D3D12 object creation for unit tests.
         unsafe {
             crate::test_d3d12_debug::enable();
@@ -4835,7 +4835,9 @@ impl Host {
                     if let Some(prelude) = run_wait::prelude(|| list.prelude(&uploads)) {
                         lists.push(Some(prelude));
                     }
-                    lists.push(list.list.cast().ok());
+                    if !crate::close_drop::dead(list) {
+                        lists.push(list.list.cast().ok());
+                    }
                 }
             };
         // The gate's own time is on the line as ask_once and stale_flights, not run_other.
@@ -5412,6 +5414,9 @@ impl HostList {
         }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
+            if crate::close_drop::on() {
+                return crate::close_drop::refused(self, &e);
+            }
             fail(format_args!(
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
@@ -5475,7 +5480,8 @@ impl HostList {
             }
         }
         // Open and empty since it was made or last reset (`crate::fresh_open`).
-        if !crate::fresh_open::skip_reset(self) {
+        // (`VICTORY_CLOSE_DROP`) a list whose close failed can never be reset
+        if !crate::fresh_open::skip_reset(self) && !crate::close_drop::dead(self) {
             // SAFETY: the list is not executing.
             let reset = unsafe {
                 self.allocator

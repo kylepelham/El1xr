@@ -386,7 +386,8 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
         drop(_uploads);
-        if !ran.contains(&i)
+        if crate::close_drop::let_go(&host)
+            || !ran.contains(&i)
             || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= idle_most().0
         {
             continue;
@@ -803,6 +804,13 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         list.earlier.clear();
         list.gate.clear();
+        // (`VICTORY_CLOSE_DROP`) a host list that would not close is let go for a fresh one
+        if list.host.as_ref().is_some_and(crate::close_drop::dead)
+            && let Some(fresh) = fresh_list()
+        {
+            crate::fresh_open::leave_open(&fresh);
+            list.host.replace(fresh).inspect(|dead| _ = crate::close_drop::let_go(dead));
+        }
         // Before `host_list` below: a list left open is not closed for it.
         if let Some(host) = list.host.as_ref() {
             crate::fresh_open::title_reset(host);
