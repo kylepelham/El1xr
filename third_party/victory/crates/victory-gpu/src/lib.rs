@@ -36,6 +36,7 @@ mod commit_rest;
 mod idle_rings;
 #[cfg(windows)]
 mod vram_cap;
+mod wait_mask;
 #[cfg(windows)]
 mod targets_settle;
 #[cfg(windows)]
@@ -117,6 +118,9 @@ mod brlock;
 #[cfg(windows)]
 mod table_cbv_fast;
 mod table_prof;
+mod indirect_prof;
+#[cfg(windows)]
+mod table_miss;
 #[cfg(windows)]
 mod bake_watch;
 #[cfg(windows)]
@@ -340,6 +344,8 @@ mod working_set_floor;
 mod shadow;
 #[cfg(windows)]
 mod copy_profile;
+#[cfg(windows)]
+mod copy_again;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod trace_va;
 #[cfg(windows)]

@@ -1388,6 +1388,10 @@ def _quiet(args: argparse.Namespace, what: str) -> Iterator[None]:
                   f"{paused} build/tool processes suspended for the run", flush=True)
             yield
         return
+    if bug_phase():
+        print(f"DEV {what}: bug phase: builds and tests left running beside the game", flush=True)
+        yield
+        return
     # Worktree test programs are suspended for loud runs too: about 29 victory_shader tests beside a
     # launch failed its D3D12 device (0x8007000E). Builds go on at idle priority.
     with dev_throttle.free_build_slots(LOCKS_DIR, tag) as held, dev_throttle.builds_idle() as idled, \

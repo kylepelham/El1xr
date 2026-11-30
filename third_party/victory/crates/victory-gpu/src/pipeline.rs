@@ -502,6 +502,10 @@ impl Shader {
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
+        // (`VICTORY_PIPELINE_COMPILE_NO_WAIT`) A translation afresh is a compile.
+        #[cfg(windows)]
+        let _translating: Option<make::Translating> =
+            self.translated.get().is_none().then(|| make::translating(self as *const Self as usize)).flatten();
         let done = self.translated
             .get_or_init(|| {
                 let _hitch = crate::hitch::span(crate::hitch::Phase::ShaderTranslate);
@@ -1938,6 +1942,12 @@ mod library_cap;
 pub(crate) mod samplers;
 #[cfg(windows)]
 mod make;
+/// The shader this thread asks for is translated afresh: a compile for
+/// the pipelines that wait for it (`make::translation_fresh`).
+#[cfg(windows)]
+pub(crate) fn translation_fresh() {
+    make::translation_fresh();
+}
 #[cfg(windows)]
 mod eager;
 #[cfg(windows)]
