@@ -791,7 +791,7 @@ extern "system" fn current_reading(
     victory_gpu::modmenu::game_tick();
     victory_gpu::serve::start();
     if victory_gpu::modmenu::script::exit_requested() {
-        super::lifecycle::end_title("trainer script exit", Box::new(|| {}));
+        super::lifecycle::end_title_now("trainer script exit");
     }
     let hub = hub(this);
     let state = hub.state();
