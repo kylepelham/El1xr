@@ -971,6 +971,7 @@ impl Host {
                     }
                     crate::shadow::CARD_STATS[2]
                         .fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
+                    crate::card_compare_top::note(&r.shadow, r.span.pieces);
                 }
             }
         }
@@ -1367,6 +1368,7 @@ impl Host {
         for plan in plans {
             for r in &plan.ranges {
                 crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
+                crate::card_compare_top::note(&r.shadow, r.span.pieces);
             }
         }
         COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);

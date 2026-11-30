@@ -4142,6 +4142,7 @@ impl Host {
                     }
                 }
                 crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
+                crate::card_compare_top::note(&r.shadow, r.span.pieces);
             },
             |r| std::sync::Arc::as_ptr(&r.shadow) as usize,
             seen,
@@ -5972,6 +5973,7 @@ impl HostList {
         self.card_constants.overwritten(dst as usize, len);
         let mut deferred = self.deferred();
         deferred.title_write_range(dst as usize, len);
+        crate::send_own_copied::note_copied(dst as usize, len);
         self.cbv_epoch.fetch_add(1, Ordering::Relaxed);
         COPIES_JOINED[0].fetch_add(1, Ordering::Relaxed);
         // A copy that goes on where the one recorded just before it ended,
