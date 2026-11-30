@@ -430,6 +430,7 @@ static LOST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// The line for [`LOST`], when any were dropped since the last.
 pub(crate) fn log_lost() {
+    tile_back::log();
     let [map, short] = LOST.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     if map + short > 0 {
         tracing::warn!(map, short, "texture read-backs dropped (a failed Map, or texels past the bytes read back)");

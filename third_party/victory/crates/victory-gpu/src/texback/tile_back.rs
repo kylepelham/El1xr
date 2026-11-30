@@ -9,9 +9,25 @@
 //! (`tests::tile_back_matches_the_old_path`).
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use victory_formats::texture::Layout;
 use windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT;
+
+/// Read-backs tiled since the last line: over an allocation they cover, over one read first.
+static TILED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The line, when any were tiled since the last.
+pub(super) fn log() {
+    let [covered, read_first] = TILED.each_ref().map(|c| c.swap(0, Relaxed));
+    if covered + read_first > 0 {
+        tracing::info!(
+            covered,
+            read_first,
+            "texture read-backs tiled: over allocations their texels cover (no zeroing or pre-read), over ones read first"
+        );
+    }
+}
 
 /// Why a read-back was not tiled.
 pub(super) enum Fail {
@@ -63,7 +79,9 @@ pub(super) fn tile(
     tiled: &mut Vec<u8>,
     pre_read: impl FnOnce(&mut [u8]),
 ) -> Result<(), Fail> {
-    if covers(subs, size) {
+    let covered = covers(subs, size);
+    TILED[usize::from(!covered)].fetch_add(1, Relaxed);
+    if covered {
         tiled.resize(size, 0);
     } else {
         tiled.clear();
