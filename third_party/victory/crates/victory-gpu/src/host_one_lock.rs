@@ -105,6 +105,23 @@ impl HostList {
             .collect();
         (steps, d.gpu_ranges.clone())
     }
+
+    /// The list's texture states (host copy, first, last; sorted), twins it uses, textures it
+    /// copies back, and its count of changes (tests).
+    #[cfg(test)]
+    pub(crate) fn states_for_test(&self) -> (Vec<(usize, u32, u32)>, usize, usize, u64) {
+        let mut states: Vec<_> = self
+            .states
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(k, (first, last, _))| (*k, *first, *last))
+            .collect();
+        states.sort_unstable();
+        let twins = self.twins.lock().unwrap().len();
+        let backs = self.deferred().back_wanted.len();
+        (states, twins, backs, self.changes.load(std::sync::atomic::Ordering::Relaxed))
+    }
 }
 
 #[cfg(test)]

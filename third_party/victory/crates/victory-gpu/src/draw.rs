@@ -5588,7 +5588,7 @@ impl State {
                     !named || self.ready_named.get(key).is_none_or(|m| crate::table_named::covers(m, named_slots()))
                 };
                 // Written slots to note again on a hit: none to note, or the notes standing.
-                let uav_again: Option<Vec<crate::descriptor::host::BufferCopy>> = match self.ready_uav.get(&key) {
+                let uav_again: Option<Vec<crate::table_uav_ready::Slot>> = match self.ready_uav.get(&key) {
                     None => Some(Vec::new()),
                     Some(notes) if crate::table_uav_ready::on() => notes.stands(),
                     Some(_) => None,
@@ -5603,8 +5603,8 @@ impl State {
                             && uav_again.is_some() =>
                     {
                         // (`VICTORY_UAV_TABLE_READY`) Its written slots, noted again.
-                        for (shadow, address, len) in uav_again.iter().flatten() {
-                            buffer_ready(list, ResourceType::Uav, shadow, *address, *len, crate::buffer_view_memo::on());
+                        for slot in uav_again.iter().flatten() {
+                            crate::table_uav_ready::again(list, slot, crate::buffer_view_memo::on());
                         }
                         count_table(0, 1);
                         crate::table_prof::done(crate::table_prof::P::Ready, prof);
@@ -5632,7 +5632,7 @@ impl State {
                     // remembered.)
                     if kind == ResourceType::Uav {
                         match uav_ready.then(|| crate::table_uav_ready::eligible(view)).flatten() {
-                            Some(copy) => uav_notes.push(&copy),
+                            Some(slot) => uav_notes.push(slot),
                             None => {
                                 plain = false;
                                 why = crate::table_unready::first(why, crate::table_unready::Why::Uav);
@@ -5990,7 +5990,7 @@ impl State {
                             if plain && kind != ResourceType::Cbv {
                                 if kind == ResourceType::Uav {
                                     match uav_ready.then(|| crate::table_uav_ready::eligible(&view)).flatten() {
-                                        Some(copy) => uav_notes.push(&copy),
+                                        Some(slot) => uav_notes.push(slot),
                                         None => {
                                             plain = false;
                                             why = crate::table_unready::first(why, crate::table_unready::Why::Uav);

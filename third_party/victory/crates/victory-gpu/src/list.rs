@@ -958,6 +958,13 @@ pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: 
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The transitions [`ensure_held_state`] recorded on this thread: list, host copy, from, to.
+    pub(crate) static BARRIERS: std::cell::RefCell<Vec<(usize, usize, u32, u32)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// [`ensure_state`] of a host copy the caller holds.
 #[cfg(windows)]
 pub(crate) fn ensure_held_state(
@@ -967,6 +974,10 @@ pub(crate) fn ensure_held_state(
 ) {
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
     if let Some((before, state)) = list.transition_held(copy, state) {
+        #[cfg(test)]
+        BARRIERS.with(|b| {
+            b.borrow_mut().push((std::ptr::from_ref(list) as usize, std::sync::Arc::as_ptr(copy) as usize, before, state))
+        });
         let barrier =
             crate::host::transition(&copy.texture, State(before as i32), State(state as i32));
         #[cfg(windows)]
