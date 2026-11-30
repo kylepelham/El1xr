@@ -484,7 +484,7 @@ fn upload_line() -> String {
         mb(crate::windowup::SENT.swap(0, Relaxed)),
         TRANSIENT[1].load(Relaxed),
         TRANSIENT[2].load(Relaxed),
-    )
+    ) + &crate::window_cold::line()
 }
 
 #[cfg(test)]

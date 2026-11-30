@@ -1266,6 +1266,9 @@ fn window_card_for(start: u64, size: u64) -> Option<ID3D12Resource> {
     if most == 0 || !cards() {
         return None;
     }
+    if crate::window_cold::keep_in_pc(start, size) {
+        return None;
+    }
     let host = host()?;
     if !host.card_ready() {
         return None;
@@ -7273,6 +7276,7 @@ impl Shadow {
             return 0;
         }
         let n = to - from;
+        crate::window_cold::sent(self.start, self.len, n as u64);
         let Some(chunk) = crate::windowup::alloc(n as u64) else {
             // (lowmem #463, `VICTORY_UPLOAD_REFUSAL_SURVIVE`) Relief, pieces, a wait; else the
             // pages are left to be sent again.

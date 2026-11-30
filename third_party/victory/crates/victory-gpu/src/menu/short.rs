@@ -82,6 +82,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_CARD_SKIP_COMPARE", "Skips GPU card compare and rehash for WC/DEFAULT ranges not copied back."),
     ("VICTORY_CARD_SYNC_UPLOAD", "Stages card sync copies into upload heap to avoid snooped PCIe DMA."),
     ("VICTORY_CARD_WINDOWS_CAP_MB", "Caps the automatic card budget for draw data windows (1536 is best on 5090)."),
+    ("VICTORY_CARD_WINDOWS_COLD", "Keeps windows the game writes during play in PC memory, not on the card."),
     ("VICTORY_CARD_WRITE_KEEP", "Bake writes into a new on-demand mip still get tiles, so they land."),
     ("VICTORY_CBV_SUBWORD", "Extract byte and 16-bit CBV buffer loads instead of full dwords."),
     ("VICTORY_CCD_PLACE", "Places the game on V-Cache CCD0 with a dedicated submit core and CCD1 offload."),

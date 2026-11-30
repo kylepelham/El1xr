@@ -393,6 +393,7 @@ mod title_path;
 mod merge_runs;
 #[cfg(windows)]
 mod windowup;
+mod window_cold;
 #[cfg(windows)]
 mod tiles;
 pub mod signature;
