@@ -150,6 +150,7 @@ pub mod dxgi;
 #[cfg(windows)]
 pub mod external;
 pub mod fence;
+mod fence_block;
 #[cfg(windows)]
 mod flight_settle;
 pub mod frame;
