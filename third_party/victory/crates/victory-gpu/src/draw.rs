@@ -213,6 +213,40 @@ fn early_done_before_config(compute: bool, is_bake: bool, early_frame: u64, fram
     compute || (!is_bake && early_frame == frame)
 }
 
+/// (cpuhot) The `SLOT_STRIDES` address a list found with its view heaps
+/// (`heap_buffers`), per thread: one list at a time records here.
+mod strides_seen {
+    use std::cell::Cell;
+
+    /// The list, its reset generation, the view heaps bound.
+    pub(super) type Key = (usize, u64, [usize; 2]);
+
+    thread_local! {
+        static SEEN: Cell<Option<(Key, u64)>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn get(key: Key) -> Option<u64> {
+        SEEN.get().filter(|&(k, _)| k == key).map(|(_, gpu)| gpu)
+    }
+
+    pub(super) fn put(key: Key, gpu: u64) {
+        SEEN.set(Some((key, gpu)));
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn found_again_only_for_the_same_list_generation_and_heaps() {
+            let key = (0x1000, 7, [0x20, 0x30]);
+            super::put(key, 0xABC0);
+            assert_eq!(super::get(key), Some(0xABC0));
+            assert_eq!(super::get((0x1000, 8, [0x20, 0x30])), None, "reset since");
+            assert_eq!(super::get((0x1000, 7, [0x20, 0x40])), None, "other heaps");
+            assert_eq!(super::get((0x2000, 7, [0x20, 0x30])), None, "another list");
+        }
+    }
+}
+
 #[cfg(test)]
 mod early_done_tests {
     /// Whether `early_textures_plain` returned before its pass, as it
@@ -3141,6 +3175,20 @@ impl State {
     /// copy. A list refreshes them where it first runs such a shader;
     /// title writes recorded later in the same list are not seen.
     fn heap_buffers(&mut self, list: &HostList) -> Option<u64> {
+        // (cpuhot; CPU audit round 6 #11) After the list's first bind with
+        // these view heaps, the address is the one found then: the list's
+        // first use of `ONCE` is not reset before the list is, and a host
+        // heap's table never moves.
+        let seen_key = (std::ptr::from_ref(list) as usize, list.reset_gen(), self.heaps);
+        if let Some(gpu) = strides_seen::get(seen_key) {
+            return Some(gpu);
+        }
+        let gpu = self.heap_buffers_first(list)?;
+        strides_seen::put(seen_key, gpu);
+        Some(gpu)
+    }
+
+    fn heap_buffers_first(&mut self, list: &HostList) -> Option<u64> {
         let _hitch = crate::hitch::span(crate::hitch::Phase::HeapBuffers);
         let heap = self
             .heaps
