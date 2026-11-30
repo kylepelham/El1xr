@@ -67,6 +67,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_BVH_OUTPUT_WINDOWS", "Ray-tracing builder writes land in game memory, not only on the card."),
     ("VICTORY_BVH_REFRESH_ONCE", "Ray tracing refreshes game memory once a frame; less CPU time."),
     ("VICTORY_BVH_RESIDENT_BOXES", "BVH box tests ignore children whose head or tail page is not resident."),
+    ("VICTORY_BVH_WIDE", "Ray tracing: leaner BVH box test, same results; 2 adds 16-byte node loads."),
     ("VICTORY_CARD_AWAKE", "Sends small jobs while the card is idle to keep its clocks up."),
     ("VICTORY_CARD_BATCH", "Fetches card-compared changes of settled submissions in one wait."),
     ("VICTORY_CARD_BLOCK_REUSE", "Zeroes and reuses returned card buffer pieces, keeping blocks smaller."),

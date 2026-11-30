@@ -29,6 +29,9 @@ use super::{Attr, Bin, Fields, Inst, Lower, Operand, Reg, Term, V, Why, flags, p
 use crate::bvh;
 use crate::resource::BvhNodes;
 
+#[path = "intersect_wide.rs"]
+pub(in crate::emit) mod wide;
+
 #[cfg(test)]
 thread_local! {
     /// The tests' stand-in for title memory ([`Lower::bvh_memory`]): a
@@ -611,6 +614,9 @@ impl<'a> Lower<'a> {
     /// The box test ([`bvh::boxes`]): four result dwords. Starts in the
     /// current block and leaves `self.cur` at the block it ends in.
     fn bvh_boxes(&mut self, at: NodeAt, kind: V, ray: &Ray, sort: bool, grow: u32) -> [V; 4] {
+        if wide::wide() > 0 {
+            return self.bvh_boxes_wide(at, kind, ray, sort, grow);
+        }
         let head = self.cur;
         let children = self.bvh_node_words(at, None, 0, 4);
         let k5 = self.s.m.i32(5);

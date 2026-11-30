@@ -301,6 +301,18 @@ fn scene() -> (Scene, Vec<Vec<Case>>) {
     let ids2 = [8, bvh::NONE, 24, 0x1fff_fffc];
     box_nodes.push((s.add(nodes::box32(ids2, around), 32), 5));
     box_nodes.push((s.add(nodes::box16(ids2, around), 16), 4));
+    // Inverted boxes (min above max), as the title's builder leaves empty
+    // or collapsed slots: on every axis, on one axis, a point, and a whole
+    // box for comparison.
+    let inverted = [
+        [1.0, 1.0, 1.0, -1.0, -1.0, -1.0],
+        [-1.0, 1.0, -1.0, 1.0, -1.0, 1.0],
+        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        moved(UNIT, [0.0, 0.0, 3.0]),
+    ];
+    let ids3 = [0x2005, 0x200d, 0x2015, 0x201d];
+    box_nodes.push((s.add(nodes::box32(ids3, inverted), 32), 5));
+    box_nodes.push((s.add(nodes::box16(ids3, inverted), 16), 4));
     // Random boxes.
     for n in 0..6 {
         let boxes: [[f32; 6]; 4] = std::array::from_fn(|_| {
@@ -637,6 +649,31 @@ fn the_32_bit_node_test_over_title_memory_matches_the_reference_on_the_card() {
         (structure >> 40) as u32 | bvh::BOX_SORT,
     );
     run(false, descriptor, 0, true);
+}
+
+/// `VICTORY_BVH_WIDE=1` and `=2` (`lower::intersect::wide`): every node
+/// test above, NaN lanes, box growing and resident pages give the same
+/// dwords as the plain box test.
+#[test]
+fn the_wide_box_test_gives_the_same_dwords_on_the_card() {
+    use super::lower::intersect::wide::TEST_WIDE;
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_WIDE.set(None);
+        }
+    }
+    let _reset = Reset;
+    for v in [1, 2] {
+        TEST_WIDE.set(Some(v));
+        the_64_bit_node_test_in_a_host_buffer_matches_the_reference_on_the_card();
+        the_32_bit_node_test_in_a_host_buffer_matches_the_reference_on_the_card();
+        the_64_bit_node_test_over_title_memory_matches_the_reference_on_the_card();
+        the_32_bit_node_test_over_title_memory_matches_the_reference_on_the_card();
+        nan_and_bounds::nan_inactive_lanes_miss_boxes_and_triangles_without_clamping_nan_inverse();
+        nan_and_bounds::descriptor_box_grow_and_size_bounds_match_reference_on_gpu_and_warp();
+        residency::box_children_require_the_pages_containing_their_pointer_and_bounds();
+    }
 }
 
 #[test]
