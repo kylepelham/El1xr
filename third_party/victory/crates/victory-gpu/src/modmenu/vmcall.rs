@@ -69,6 +69,15 @@ pub const PED_WRAPPER_CODE: [u8; 35] = [
 pub const VEHICLE: u32 = 0xffff_ff01;
 pub const VEHICLE_TASK_TYPE: u32 = 0xafa;
 pub const VEHICLE_NATIVE: u32 = 0x4a8_0260;
+/// `%ffffff02`: the game's own wrapper of `VI_GIVE_ITEM_TO_PED_ASYNC` (handler `+0x4a87f20`):
+/// found in module `native` by its native call ([`super::wrapper`]), then called with
+/// [`GIVE_CELLS`] cells. A give is never retried: a task done at once may be a give that took.
+pub const GIVE: u32 = 0xffff_ff02;
+pub const GIVE_NATIVE: u32 = 0x4a8_7f20;
+pub const GIVE_CELLS: usize = 9;
+/// How much of module `native`'s code the scan reads, in chunks.
+pub const SCAN_MAX: usize = 16 << 20;
+pub const SCAN_CHUNK: usize = 1 << 16;
 /// The wrapper's two operands (byte offsets of their instructions) and what they hold in the
 /// ped wrapper: its task type and `_0x84FAC91ED5FE7B56` (`+0x4bc8cf0`).
 pub const TYPE_OPERAND: usize = 19;
@@ -550,7 +559,16 @@ unsafe fn run(base: usize, thread: usize, p: &mut Pending) -> Step {
                 return Step::Wait;
             };
             let code = le(read, module + PROGRAM_CODE, 8).unwrap_or(0) as usize;
-            let offset = &if *offset == VEHICLE {
+            let once = *offset == GIVE;
+            let offset = &if once {
+                match give_wrapper(read, module, code, args.len()) {
+                    Ok(o) => o,
+                    Err(e) => {
+                        say(format!("vm call: give wrapper not used: {e}"));
+                        return Step::Done;
+                    }
+                }
+            } else if *offset == VEHICLE {
                 // SAFETY: the caller's contract.
                 match unsafe { place_vehicle_wrapper(read, module, code) } {
                     Ok(o) => o,
@@ -617,6 +635,12 @@ unsafe fn run(base: usize, thread: usize, p: &mut Pending) -> Step {
             }
             let status = le(read, task + TASK_STATUS, 1).map(|s| s as u8);
             let made = le(read, task + TASK_RESULT, 8).unwrap_or(0);
+            if once && status == Some(DONE) {
+                say(format!(
+                    "vm call {offset:#x} on {who}: give task {task:#x} done at once, result {made:#x}"
+                ));
+                return Step::Done;
+            }
             if status == Some(DONE) && made == 0 {
                 p.tries += 1;
                 if p.tries == 1 || p.tries % 10 == 0 {
@@ -645,15 +669,17 @@ unsafe fn run(base: usize, thread: usize, p: &mut Pending) -> Step {
                 },
                 *holder
             ));
-            *lock(&WATCHED) = Some(Watch {
-                task,
-                holder,
-                since: Instant::now(),
-                last: None,
-                release: false,
-            });
-            if !pinned {
-                lock(&WATCHED).as_mut().expect("just set").holder[0] = 0;
+            // An unpinned task is only weakly held and freed on a later tick: never read again.
+            if pinned {
+                *lock(&WATCHED) = Some(Watch {
+                    task,
+                    holder,
+                    since: Instant::now(),
+                    last: None,
+                    release: false,
+                });
+            } else {
+                say(format!("vm task {task:#x} not pinned: not watched"));
             }
             Step::Done
         }
@@ -661,6 +687,44 @@ unsafe fn run(base: usize, thread: usize, p: &mut Pending) -> Step {
 }
 
 static VEHICLE_AT: AtomicUsize = AtomicUsize::new(0);
+static GIVE_AT: AtomicUsize = AtomicUsize::new(0);
+
+/// Module `native`'s code as far as it reads, up to [`SCAN_MAX`] or its data.
+fn module_code(read: Read, module: usize, code: usize) -> Vec<u8> {
+    let data = le(read, module + 0xf0, 8).unwrap_or(0) as usize;
+    let end = if data > code && data - code <= SCAN_MAX {
+        data
+    } else {
+        code + SCAN_MAX
+    };
+    let mut out = Vec::new();
+    let mut at = code;
+    while at < end {
+        match read(at, SCAN_CHUNK.min(end - at)) {
+            Some(b) => out.extend_from_slice(&b),
+            None => break,
+        }
+        at += SCAN_CHUNK;
+    }
+    out
+}
+
+/// The give wrapper's offset in `code` (scanned once), when it takes `cells` cells.
+fn give_wrapper(read: Read, module: usize, code: usize, cells: usize) -> Result<u32, String> {
+    let known = GIVE_AT.load(Relaxed);
+    if known != 0 {
+        return Ok(known as u32);
+    }
+    let bytes = module_code(read, module, code);
+    let found = super::wrapper::find(&bytes, GIVE_NATIVE);
+    say(format!(
+        "vm call: give wrapper scan of {:#x} code bytes: {found:x?}",
+        bytes.len()
+    ));
+    let f = super::wrapper::pick(&found, cells)?;
+    GIVE_AT.store(f.start as usize, Relaxed);
+    Ok(f.start)
+}
 
 /// Puts the vehicle wrapper after `module`'s code (once) and returns its offset from `code`.
 ///

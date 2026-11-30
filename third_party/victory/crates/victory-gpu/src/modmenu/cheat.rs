@@ -492,6 +492,18 @@ pub fn extra(v: &str) {
     if !extras_enabled() {
         return fail(&format!("{t}: needs {EXTRAS_VAR}=1 and {VAR}=1"));
     }
+    lock(&STATE).result = None;
+    let raw = v.trim();
+    if raw
+        .get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case("equip "))
+    {
+        super::survey::word(&format!("equip {}", &raw[6..]));
+        return;
+    }
+    if super::actions::word(&t, raw) {
+        return;
+    }
     match t.as_str() {
         "repair" | "fix" | "fix vehicle" => repair(),
         "never wanted on" | "never wanted" => never_wanted(true),
@@ -499,11 +511,23 @@ pub fn extra(v: &str) {
         "fast run on" | "fast run" => fast_run(true),
         "fast run off" => fast_run(false),
         "next weather" | "weather" => next_weather(),
+        w if super::survey::word(w) => {}
         _ => fail(&format!("{t}: want {}", EXTRAS.join(", "))),
     }
 }
 
 pub const EXTRAS: &[&str] = &[
+    "survey weapons",
+    "survey vehicles",
+    "inventory",
+    "drop",
+    "engine on",
+    "engine off",
+    "replace spawn on",
+    "replace spawn off",
+    "armour",
+    "invisible on",
+    "invisible off",
     "repair",
     "never wanted on",
     "never wanted off",
@@ -513,6 +537,13 @@ pub const EXTRAS: &[&str] = &[
 ];
 
 /// Ends a request at once with `line` (the rows say it, the script's check fails).
+/// Ends the current request with `line` (from [`super::survey`]).
+pub fn report(ok: bool, line: &str) {
+    let mut s = lock(&STATE);
+    s.note = line.to_string();
+    done(&mut s, ok, line);
+}
+
 pub fn fail(line: &str) {
     let mut s = lock(&STATE);
     s.note = line.to_string();
@@ -949,7 +980,10 @@ pub fn tick() {
                 since,
             } if since.elapsed() >= LOAD_TIME => {
                 let at = (base + LAST_SPAWNED) as *mut u32;
-                at.write(at.read() | NO_HANDLE);
+                // Kept, the last handle makes the cheat spawn remove that vehicle first.
+                if !super::actions::replace_spawn() {
+                    at.write(at.read() | NO_HANDLE);
+                }
                 let r = call(base + SPAWN_VEHICLE, &[key]);
                 log.push(format!(
                     "vehicle {label} ({key:#018x}): spawn {:?}",

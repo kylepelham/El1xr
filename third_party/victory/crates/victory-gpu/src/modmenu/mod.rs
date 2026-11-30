@@ -64,9 +64,12 @@ pub mod queue;
 pub mod script;
 pub mod spot;
 pub mod stats;
+pub mod survey;
+pub mod actions;
 pub mod teleport;
 pub mod vehicle;
 pub mod vmcall;
+pub mod wrapper;
 pub mod weather;
 
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering::Relaxed};
@@ -333,6 +336,8 @@ pub fn game_tick() {
     pedspawn::tick(&mut native);
     spawn::tick(&mut native);
     cheat::tick();
+    survey::tick(&mut native);
+    actions::tick(&mut native);
     if rawcall::allowed() {
         rawcall::tick(&mut native);
     }
