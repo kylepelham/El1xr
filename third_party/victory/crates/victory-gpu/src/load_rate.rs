@@ -159,6 +159,7 @@ static LAST_BAKE: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn bake_seen() {
     if on() {
         LAST_BAKE.store(since_start_ms() + 1, Ordering::Relaxed);
+        victory_core::BAKE_SEEN.store(true, Ordering::Relaxed);
     }
 }
 

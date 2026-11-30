@@ -56,6 +56,31 @@ pub fn parse_load_rate(spec: &str) -> Option<u32> {
     spec.trim().parse::<u32>().ok().filter(|r| (1..1000).contains(r))
 }
 
+/// (loadfast) `VICTORY_LOAD_RUSH=<rate>` (off without it; needs
+/// `VICTORY_LOAD_FPS`, and a rate above it): until the title's first skin
+/// and decoration bake draw, its frame time and own limiter follow this rate
+/// while the timers' shortest step stays `1 / VICTORY_LOAD_FPS`, so the
+/// loading screen runs as fast as frames come and game time races (the
+/// race the unlimited splash already runs, physdetach r4); from the first
+/// bake draw the frame time is `VICTORY_LOAD_FPS`'s again ([`change_frame_time`]).
+pub fn asked_rush_rate(load: u32) -> Option<u32> {
+    parse_rush_rate(&std::env::var("VICTORY_LOAD_RUSH").ok()?, load)
+}
+
+/// A rush rate above the loading rate `load`, else `None`.
+pub fn parse_rush_rate(spec: &str, load: u32) -> Option<u32> {
+    parse_load_rate(spec).filter(|r| *r > load)
+}
+
+/// The rate a site of `kind` loads while the title rushes: the frame time's
+/// reads `rush`, the timers' shortest step `load`.
+pub fn rush_rate_of(kind: Kind, load: u32, rush: u32) -> u32 {
+    match kind {
+        Kind::Load => rush,
+        Kind::SimRate => load,
+    }
+}
+
 /// The title's own rate on Series X, its playing rate once loading is over.
 pub const PLAYING_RATE: u32 = 30;
 
@@ -280,6 +305,58 @@ pub unsafe fn change(base: usize, size: usize, from: u32, rate: u32, sites: &[Si
     changed
 }
 
+/// [`apply`] for `VICTORY_LOAD_RUSH`: each site at [`rush_rate_of`].
+///
+/// # Safety
+/// As [`apply`].
+#[cfg(windows)]
+pub unsafe fn apply_rush(base: usize, size: usize, load: u32, rush: u32, sites: &[Site]) -> Vec<Patched> {
+    // SAFETY: as the caller's.
+    sites.iter().flat_map(|site| unsafe { apply(base, size, rush_rate_of(site.kind, load, rush), std::slice::from_ref(site)) }).collect()
+}
+
+/// (loadfast) The end of `VICTORY_LOAD_RUSH`: each frame-time read ([`Kind::Load`])
+/// patched for `from` loads `rate`, and the frame time ([`FRAME_US`]) is
+/// made of `rate`; the timers' shortest step is left as it is. Returns the
+/// sites changed.
+///
+/// # Safety
+/// The image at `base` is the title's, `size` bytes, mapped.
+#[cfg(windows)]
+pub unsafe fn change_frame_time(base: usize, size: usize, from: u32, rate: u32, sites: &[Site]) -> usize {
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut changed = 0;
+    for site in sites.iter().filter(|s| s.kind == Kind::Load) {
+        let (old, new) = (replacement(site.kind, from), replacement(site.kind, rate));
+        if site.at.checked_add(old.len()).is_none_or(|end| end > size) {
+            continue;
+        }
+        let at = base + site.at;
+        // SAFETY: inside the mapped image (checked above).
+        if unsafe { std::slice::from_raw_parts(at as *const u8, old.len()) } != old.as_slice() {
+            continue;
+        }
+        let mut was = 0;
+        // SAFETY: the bytes `apply` wrote (immediates only), made writable and put back.
+        unsafe {
+            if VirtualProtect(at as *const _, new.len(), PAGE_EXECUTE_READWRITE, &mut was) == 0 {
+                continue;
+            }
+            std::ptr::copy_nonoverlapping(new.as_ptr(), at as *mut u8, new.len());
+            VirtualProtect(at as *const _, new.len(), was, &mut was);
+            FlushInstructionCache(GetCurrentProcess(), at as *const _, new.len());
+        }
+        changed += 1;
+    }
+    if FRAME_US + 4 <= size {
+        // SAFETY: title data inside the image, a u32 the title writes.
+        unsafe { ((base + FRAME_US) as *mut u32).write_volatile(title_frame_us(rate)) };
+    }
+    changed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -290,6 +367,21 @@ mod tests {
         assert_eq!(parse_load_rate("0"), None);
         assert_eq!(parse_load_rate("1000"), None);
         assert_eq!(parse_load_rate("slow"), None);
+    }
+
+    /// (loadfast) A rush rate counts only above the loading rate; the
+    /// frame time's reads take it, the timers' step keeps the loading rate.
+    #[test]
+    fn rush_rates() {
+        assert_eq!(parse_rush_rate("999", 60), Some(999));
+        assert_eq!(parse_rush_rate("60", 60), None);
+        assert_eq!(parse_rush_rate("30", 60), None);
+        assert_eq!(parse_rush_rate("1000", 60), None);
+        assert_eq!(parse_rush_rate("fast", 60), None);
+        assert_eq!(rush_rate_of(Kind::Load, 60, 999), 999);
+        assert_eq!(rush_rate_of(Kind::SimRate, 60, 999), 60);
+        // The title's own limiter at 999: a frame time of 1 ms.
+        assert_eq!(title_frame_us(999), 1001);
     }
 
     /// The title's own arithmetic: its 30 is the 33,333 us the log shows,
@@ -415,5 +507,38 @@ mod tests {
         }
         assert_eq!(effective(0), 1000);
         assert_eq!(effective(5), 5);
+    }
+
+    /// (loadfast) `VICTORY_LOAD_RUSH`: the frame-time reads take the rush
+    /// rate and the step the loading rate; the rush's end puts the loading
+    /// rate in the reads alone, and loading's end the playing rate in all.
+    #[cfg(windows)]
+    #[test]
+    fn a_rush_ends_at_the_loading_rate_then_the_playing_one() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree};
+        // SAFETY: fresh memory of our own.
+        unsafe {
+            let place = VirtualAlloc(std::ptr::null(), 0x10000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as *mut u8;
+            assert!(!place.is_null());
+            std::ptr::copy_nonoverlapping(SITES[0].bytes.as_ptr(), place.add(0x100), SITES[0].bytes.len());
+            std::ptr::copy_nonoverlapping(SITES[2].bytes.as_ptr(), place.add(0x200), SITES[2].bytes.len());
+            let mine = [
+                Site { at: 0x100, kind: Kind::Load, bytes: SITES[0].bytes },
+                Site { at: 0x200, kind: Kind::SimRate, bytes: SITES[2].bytes },
+            ];
+            let load_at = |p: *mut u8| std::slice::from_raw_parts(p.add(0x100), 6).to_vec();
+            let step_at = |p: *mut u8| std::slice::from_raw_parts(p.add(0x200), 7).to_vec();
+            assert_eq!(apply_rush(place as usize, 0x10000, 60, 999, &mine), [Patched::Done, Patched::Done]);
+            assert_eq!(load_at(place), replacement(Kind::Load, 999));
+            assert_eq!(step_at(place), replacement(Kind::SimRate, 60));
+            assert_eq!(change_frame_time(place as usize, 0x10000, 999, 60, &mine), 1);
+            assert_eq!(load_at(place), replacement(Kind::Load, 60));
+            assert_eq!(step_at(place), replacement(Kind::SimRate, 60));
+            assert_eq!(change_frame_time(place as usize, 0x10000, 999, 60, &mine), 0, "done once");
+            assert_eq!(change(place as usize, 0x10000, 60, 30, &mine), 2);
+            assert_eq!(load_at(place), replacement(Kind::Load, 30));
+            assert_eq!(step_at(place), replacement(Kind::SimRate, 30));
+            VirtualFree(place.cast(), 0, MEM_RELEASE);
+        }
     }
 }
