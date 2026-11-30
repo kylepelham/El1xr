@@ -3605,6 +3605,8 @@ fn step_index() -> bool {
 
 #[path = "host_late.rs"]
 mod late;
+#[path = "host_staged_stale.rs"]
+pub(crate) mod staged_stale;
 #[cfg(test)]
 use late::Landings;
 pub(crate) use late::{
@@ -4753,7 +4755,7 @@ impl Host {
         } else if crate::watch::once() {
             let t_ask = std::time::Instant::now();
             let ranges = ask::ranges(runs);
-            crate::staged_prep::ask(&ranges);
+            staged_stale::ask(runs, &ranges);
             PREP_PARTS[2].fetch_add(t_ask.elapsed().as_micros() as u64, Ordering::Relaxed);
             // Behind flights: the title wrote memory that a flight's shaders
             // may write too, and this submission refreshes it. The flights
@@ -4761,7 +4763,7 @@ impl Host {
             // title memory, which other copies of it must see.
             if behind {
                 let t_stale = std::time::Instant::now();
-                let is_stale = stale_under_flights(runs);
+                let is_stale = staged_stale::check(runs);
                 PREP_PARTS[3].fetch_add(t_stale.elapsed().as_micros() as u64, Ordering::Relaxed);
                 if is_stale {
                     let settling = std::time::Instant::now();

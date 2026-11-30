@@ -113,6 +113,24 @@ fn usable(early: &Early, during: u64, wanted: &[(usize, usize)], settles: u64) -
     early.during == during && early.settles == settles && covers(&early.ranges, wanted)
 }
 
+/// The submission prepared before the one being prepared (0: none).
+static PREVIOUS: AtomicU64 = AtomicU64::new(0);
+
+/// The submission the submitting thread prepares (0: none).
+pub(crate) fn preparing_id() -> u64 {
+    preparing()
+}
+
+/// The submission prepared before this one ([`ask`] sets it).
+pub(crate) fn previous_id() -> u64 {
+    PREVIOUS.load(Relaxed)
+}
+
+/// Landings so far.
+pub(crate) fn settles() -> u64 {
+    SETTLES.load(Relaxed)
+}
+
 /// The submission the submitting thread prepares (0: none).
 fn preparing() -> u64 {
     MINE.with(|m| m.borrow().as_ref().map_or(0, |m| m.0))
@@ -141,6 +159,7 @@ pub(crate) fn ask(ranges: &[(usize, usize)]) {
         return;
     }
     let before = finish_mine();
+    PREVIOUS.store(before, Relaxed);
     let early = EARLY.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some(early) = early {
         if usable(&early, before, ranges, SETTLES.load(Relaxed)) {
@@ -191,7 +210,7 @@ pub(crate) fn ahead() {
     {
         return;
     }
-    let Some(spans) = crate::queue::next_run_spans() else {
+    let Some((spans, snapshot)) = crate::queue::next_run() else {
         return;
     };
     let t = std::time::Instant::now();
@@ -214,10 +233,13 @@ pub(crate) fn ahead() {
     if let Some(old) = old {
         per_submit::finish(old.id);
     }
+    // (`VICTORY_STAGED_STALE`) The next submission's merges under writes, as far as they may go.
+    crate::host::staged_stale::ahead(snapshot);
 }
 
 /// With the flush-beside line.
 pub(crate) fn line(frames: f64) {
+    crate::host::staged_stale::line(frames);
     let [made, used, ranges, us] = [0, 1, 2, 3].map(|i| STATS[i].swap(0, Relaxed) as f64 / frames);
     if ON.get_bool() {
         tracing::info!(
