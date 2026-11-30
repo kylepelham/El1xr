@@ -95,7 +95,8 @@ fn parse(script: &str) -> Vec<Span> {
                     input: input(&name)?,
                     name,
                     start,
-                    end: start + hold,
+                    // A huge start+hold ("A@1e19+1e19") would overflow and panic on the input path: left out.
+                    end: start.checked_add(hold)?,
                 })
             })();
             if span.is_none() {
@@ -182,6 +183,14 @@ mod tests {
 
     fn s(secs: f64) -> Duration {
         Duration::from_secs_f64(secs)
+    }
+
+    #[test]
+    fn a_start_and_hold_past_the_duration_range_is_left_out_not_a_panic() {
+        let spans = parse("A@1e19+1e19;B@1+2");
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].name, "B");
+        assert!(parse(&format!("A@{}+1", u64::MAX as f64)).is_empty());
     }
 
     #[test]

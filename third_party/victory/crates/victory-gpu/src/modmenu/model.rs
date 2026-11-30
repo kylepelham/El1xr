@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 
 use super::queue::{Call, Outcome, Queue, Script};
 use super::{
-    clock, finder, jump, names, ped, pedspawn, rawcall, spawn, spot, stats, teleport, vehicle, weather,
+    clock, direct, finder, jump, names, ped, pedspawn, rawcall, spawn, spot, stats, teleport,
+    vehicle, weather,
 };
 use crate::menu::model::{Applied, Apply, Info, Kind, MenuModel, SetError};
 
@@ -420,6 +421,160 @@ pub const OPTIONS: &[Opt] = &[
             args: &[],
             script: Some(stats::max_health_script),
             show: show_int,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_DIRECT_GOD",
+            "Player",
+            "God mode, direct (unverified)",
+            "Keeps the player from being hurt (the game's invincible flag; no Find step).",
+            Kind::Choice(&["on", "off"]),
+        ),
+        effect: Effect::Own {
+            get: direct::god_get,
+            set: direct::god_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_DIRECT_HEAL",
+            "Player",
+            "Refill health, direct (unverified)",
+            "Fills the player's health through the game's heal cheat (no Find step).",
+            Kind::Choice(&["refill"]),
+        ),
+        effect: Effect::Own {
+            get: direct::heal_get,
+            set: direct::heal_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_DIRECT_WANTED",
+            "Player",
+            "Wanted level, direct (unverified)",
+            "Sets the wanted level and the most the police may reach, 0 to 5 (no Find step).",
+            Kind::Choice(&["0", "1", "2", "3", "4", "5"]),
+        ),
+        effect: Effect::Own {
+            get: direct::wanted_get,
+            set: direct::wanted_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_DIRECT_NEVER",
+            "Player",
+            "Never wanted, direct (unverified)",
+            "Holds the most wanted level at 0, so the police never come; off lets them again.",
+            Kind::Choice(&["on", "off"]),
+        ),
+        effect: Effect::Own {
+            get: direct::never_get,
+            set: direct::never_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_DIRECT_WEAPON",
+            "Player",
+            "Weapon, direct (unverified)",
+            "The weapon Give weapon gives: a mission loadout by word, or all.",
+            Kind::Text,
+        ),
+        effect: Effect::Own {
+            get: direct::weapon_get,
+            set: direct::weapon_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_DIRECT_GIVE",
+            "Player",
+            "Give weapon, direct (unverified)",
+            "Gives the weapon picked in Weapon, with ammo (no Find step).",
+            Kind::Choice(&["give"]),
+        ),
+        effect: Effect::Own {
+            get: direct::give_get,
+            set: direct::give_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_DIRECT_AMMO",
+            "Player",
+            "Refill ammo, direct (unverified)",
+            "Fills the ammo of the weapon in hand.",
+            Kind::Choice(&["refill"]),
+        ),
+        effect: Effect::Own {
+            get: direct::ammo_get,
+            set: direct::ammo_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_DIRECT_INFINITE",
+            "Player",
+            "Infinite ammo, direct (unverified)",
+            "Every weapon keeps its ammo and needs no reload while on.",
+            Kind::Choice(&["on", "off"]),
+        ),
+        effect: Effect::Own {
+            get: direct::infinite_get,
+            set: direct::infinite_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_DIRECT_FAST",
+            "Player",
+            "Fast run, direct (unverified)",
+            "The player runs faster while on (needs VICTORY_TRAINER_EXTRAS).",
+            Kind::Choice(&["on", "off"]),
+        ),
+        effect: Effect::Own {
+            get: direct::fast_get,
+            set: direct::fast_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_DIRECT_REPAIR",
+            "Player",
+            "Repair vehicle, direct (unverified)",
+            "Fixes the vehicle in use, else the last spawned (needs VICTORY_TRAINER_EXTRAS).",
+            Kind::Choice(&["repair"]),
+        ),
+        effect: Effect::Own {
+            get: direct::repair_get,
+            set: direct::repair_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_DIRECT_WEATHER",
+            "World",
+            "Next weather, direct (unverified)",
+            "The game's own next-weather cheat (needs VICTORY_TRAINER_EXTRAS).",
+            Kind::Choice(&["next"]),
+        ),
+        effect: Effect::Own {
+            get: direct::weather_get,
+            set: direct::weather_set,
         },
         verified: false,
     },
@@ -1546,7 +1701,7 @@ mod tests {
             "no ped, no read"
         );
         assert!(
-            working_status().starts_with("7 of 58 confirmed"),
+            working_status().starts_with("7 of 69 confirmed"),
             "{}",
             working_status()
         );

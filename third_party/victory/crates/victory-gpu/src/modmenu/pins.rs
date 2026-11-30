@@ -77,7 +77,7 @@ pub fn active() -> bool {
 /// first), and never called without a thread to lend. Not the weapon gives: three faulted the same
 /// with a lent thread as without (`write 0xfa`, parts 21g/h), so their argument shape is wrong.
 pub fn lends(hash: u64) -> bool {
-    on() && vehicle::CREATE.iter().any(|c| c.0 == hash) || pedspawn::CREATE.iter().any(|c| c.0 == hash)
+    on() && (vehicle::CREATE.iter().any(|c| c.0 == hash) || pedspawn::CREATE.iter().any(|c| c.0 == hash))
 }
 
 /// Whether `v` is this run's pinned vehicle create (the finds cache does not keep a pin).

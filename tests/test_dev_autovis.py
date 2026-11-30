@@ -96,3 +96,15 @@ def test_update_sets_every_run_against_its_baseline_caches_and_writes_visual_jso
     lines = dev_autovis.summary_lines(summary)
     assert lines[0].startswith("noise (baseline vs baseline): 2 pairs")
     assert any(ln.startswith("flagged 01_on 30s vs 02_off 30s (time)") for ln in lines)
+
+
+def test_a_truncated_cache_is_measured_again_not_an_error(tmp_path):
+    plan = dev_train.parse_plan("p", {"sets": {"on": {}, "off": {}}})
+    done = {s: {"step": s, "set": n, "ok": True} for s, n in enumerate(plan.order, 1)}
+    for s, name in enumerate(plan.order, 1):
+        write(tmp_path / f"{dev_train.run_id(s, name)}_snaps", 15, scene(15))
+    dev_autovis.update(plan, done, tmp_path)
+    cache = tmp_path / "autovis" / f"{dev_train.run_id(1, plan.order[0])}.json"
+    cache.write_text('{"pairs": [', encoding="utf-8")
+    assert "pairs" in dev_autovis.update(plan, done, tmp_path)
+    assert json.loads(cache.read_text(encoding="utf-8"))["sig"], "rewritten whole"
