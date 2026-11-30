@@ -10,7 +10,10 @@ use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use super::queue::{Call, Outcome, Queue, Script};
-use super::{clock, finder, ped, spot, stats, teleport, vehicle, weather};
+use super::{
+    clock, direct, finder, jump, names, ped, pedspawn, rawcall, spawn, spot, stats, teleport,
+    vehicle, weather,
+};
 use crate::menu::model::{Applied, Apply, Info, Kind, MenuModel, SetError};
 
 /// What an option does.
@@ -423,6 +426,160 @@ pub const OPTIONS: &[Opt] = &[
     },
     Opt {
         info: info(
+            "MOD_DIRECT_GOD",
+            "Player",
+            "God mode, direct (unverified)",
+            "Keeps the player from being hurt (the game's invincible flag; no Find step).",
+            Kind::Choice(&["on", "off"]),
+        ),
+        effect: Effect::Own {
+            get: direct::god_get,
+            set: direct::god_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_DIRECT_HEAL",
+            "Player",
+            "Refill health, direct (unverified)",
+            "Fills the player's health through the game's heal cheat (no Find step).",
+            Kind::Choice(&["refill"]),
+        ),
+        effect: Effect::Own {
+            get: direct::heal_get,
+            set: direct::heal_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_DIRECT_WANTED",
+            "Player",
+            "Wanted level, direct (unverified)",
+            "Sets the wanted level and the most the police may reach, 0 to 5 (no Find step).",
+            Kind::Choice(&["0", "1", "2", "3", "4", "5"]),
+        ),
+        effect: Effect::Own {
+            get: direct::wanted_get,
+            set: direct::wanted_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_DIRECT_NEVER",
+            "Player",
+            "Never wanted, direct (unverified)",
+            "Holds the most wanted level at 0, so the police never come; off lets them again.",
+            Kind::Choice(&["on", "off"]),
+        ),
+        effect: Effect::Own {
+            get: direct::never_get,
+            set: direct::never_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_DIRECT_WEAPON",
+            "Player",
+            "Weapon, direct (unverified)",
+            "The weapon Give weapon gives: a mission loadout by word, or all.",
+            Kind::Text,
+        ),
+        effect: Effect::Own {
+            get: direct::weapon_get,
+            set: direct::weapon_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_DIRECT_GIVE",
+            "Player",
+            "Give weapon, direct (unverified)",
+            "Gives the weapon picked in Weapon, with ammo (no Find step).",
+            Kind::Choice(&["give"]),
+        ),
+        effect: Effect::Own {
+            get: direct::give_get,
+            set: direct::give_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_DIRECT_AMMO",
+            "Player",
+            "Refill ammo, direct (unverified)",
+            "Fills the ammo of the weapon in hand.",
+            Kind::Choice(&["refill"]),
+        ),
+        effect: Effect::Own {
+            get: direct::ammo_get,
+            set: direct::ammo_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_DIRECT_INFINITE",
+            "Player",
+            "Infinite ammo, direct (unverified)",
+            "Every weapon keeps its ammo and needs no reload while on.",
+            Kind::Choice(&["on", "off"]),
+        ),
+        effect: Effect::Own {
+            get: direct::infinite_get,
+            set: direct::infinite_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_DIRECT_FAST",
+            "Player",
+            "Fast run, direct (unverified)",
+            "The player runs faster while on (needs VICTORY_TRAINER_EXTRAS).",
+            Kind::Choice(&["on", "off"]),
+        ),
+        effect: Effect::Own {
+            get: direct::fast_get,
+            set: direct::fast_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_DIRECT_REPAIR",
+            "Player",
+            "Repair vehicle, direct (unverified)",
+            "Fixes the vehicle in use, else the last spawned (needs VICTORY_TRAINER_EXTRAS).",
+            Kind::Choice(&["repair"]),
+        ),
+        effect: Effect::Own {
+            get: direct::repair_get,
+            set: direct::repair_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_DIRECT_WEATHER",
+            "World",
+            "Next weather, direct (unverified)",
+            "The game's own next-weather cheat (needs VICTORY_TRAINER_EXTRAS).",
+            Kind::Choice(&["next"]),
+        ),
+        effect: Effect::Own {
+            get: direct::weather_get,
+            set: direct::weather_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
             "MOD_HEALTH_REFILL",
             "Player",
             "Refill health (unverified)",
@@ -430,8 +587,8 @@ pub const OPTIONS: &[Opt] = &[
             Kind::Choice(REFILL),
         ),
         effect: Effect::Own {
-            get: stats::refill_get,
-            set: stats::refill_set,
+            get: spawn::heal_get,
+            set: spawn::heal_set,
         },
         verified: false,
     },
@@ -444,8 +601,8 @@ pub const OPTIONS: &[Opt] = &[
             Kind::Choice(ON_OFF),
         ),
         effect: Effect::Own {
-            get: stats::god_get,
-            set: stats::god_set,
+            get: spawn::god_get,
+            set: spawn::god_set,
         },
         verified: false,
     },
@@ -528,8 +685,8 @@ pub const OPTIONS: &[Opt] = &[
             Kind::Text,
         ),
         effect: Effect::Own {
-            get: ped::weapon_get,
-            set: ped::weapon_set,
+            get: spawn::weapon_get,
+            set: spawn::weapon_set,
         },
         verified: false,
     },
@@ -543,7 +700,7 @@ pub const OPTIONS: &[Opt] = &[
         ),
         effect: Effect::Own {
             get: ped::last_get,
-            set: ped::seat_set,
+            set: spawn::seat_set,
         },
         verified: false,
     },
@@ -586,8 +743,8 @@ pub const OPTIONS: &[Opt] = &[
             Kind::Choice(stats::WANTED_LEVELS),
         ),
         effect: Effect::Own {
-            get: stats::wanted_level_get,
-            set: stats::wanted_level_set,
+            get: spawn::wanted_get,
+            set: spawn::wanted_set,
         },
         verified: false,
     },
@@ -628,8 +785,8 @@ pub const OPTIONS: &[Opt] = &[
             Kind::Choice(vehicle::SPAWN_CHOICES),
         ),
         effect: Effect::Own {
-            get: vehicle::spawn_get,
-            set: vehicle::spawn_set,
+            get: spawn::vehicle_get,
+            set: spawn::vehicle_set,
         },
         verified: false,
     },
@@ -638,12 +795,12 @@ pub const OPTIONS: &[Opt] = &[
             "MOD_VEHICLE_MODEL",
             "Player",
             "Vehicle model (unverified)",
-            "Picks the model Spawn vehicle spawns from the title's own vehicle registry (left and right step through it); named when the hash is a known name, else shown as its hash.",
+            "Picks a vehicle model by name from the 327 this build has (left and right step through them, sorted by name).",
             Kind::Choice(vehicle::PICK_CHOICES),
         ),
         effect: Effect::Own {
-            get: vehicle::pick_get,
-            set: vehicle::pick_set,
+            get: names::vehicle_get,
+            set: names::vehicle_set,
         },
         verified: false,
     },
@@ -657,7 +814,7 @@ pub const OPTIONS: &[Opt] = &[
         ),
         effect: Effect::Own {
             get: vehicle::name_get,
-            set: vehicle::name_set,
+            set: spawn::vehicle_name_set,
         },
         verified: false,
     },
@@ -672,6 +829,62 @@ pub const OPTIONS: &[Opt] = &[
         effect: Effect::Own {
             get: finder::vehicle_get,
             set: finder::vehicle_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_RAW_CALL",
+            "Player",
+            "Raw native call (unverified)",
+            "Calls one native as written, for testing.",
+            Kind::Text,
+        ),
+        effect: Effect::Own {
+            get: rawcall_get,
+            set: rawcall_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_PED_FIND",
+            "Player",
+            "Find ped (unverified)",
+            "Calls each candidate create native with models from the title's model registry and keeps the one whose new entity reads back where it was asked to stand.",
+            Kind::Choice(RUN),
+        ),
+        effect: Effect::Own {
+            get: pedspawn::find_get,
+            set: pedspawn::find_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_PED_MODEL",
+            "Player",
+            "Ped model (unverified)",
+            "Picks a ped model by name from the 800 named ones this build has (left and right step through them).",
+            Kind::Choice(pedspawn::PICK_CHOICES),
+        ),
+        effect: Effect::Own {
+            get: names::ped_get,
+            set: names::ped_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_PED_SPAWN",
+            "Player",
+            "Spawn ped (unverified)",
+            "Spawns the model picked in Ped model (else the one Find ped found) 3 m from the player and reads its position back.",
+            Kind::Choice(pedspawn::SPAWN_CHOICES),
+        ),
+        effect: Effect::Own {
+            get: spawn::ped_get,
+            set: spawn::ped_set,
         },
         verified: false,
     },
@@ -700,10 +913,21 @@ pub const OPTIONS: &[Opt] = &[
     },
     Opt {
         info: info(
+            "MOD_TP_JUMP",
+            "Teleport",
+            "Last jump",
+            "What the last map marker, place, spot or vehicle jump did.",
+            Kind::Text,
+        ),
+        effect: Effect::Status(jump::status),
+        verified: true,
+    },
+    Opt {
+        info: info(
             "MOD_TP_SAVE_1",
             "Teleport",
             "Save spot 1 (unverified)",
-            "Saves where the player stands as spot 1 (kept until the game closes). Shows the spot.",
+            "Saves where the player stands as spot 1. Shows the spot.",
             Kind::Choice(teleport::SAVE),
         ),
         effect: Effect::Own {
@@ -717,7 +941,7 @@ pub const OPTIONS: &[Opt] = &[
             "MOD_TP_SAVE_2",
             "Teleport",
             "Save spot 2 (unverified)",
-            "Saves where the player stands as spot 2 (kept until the game closes). Shows the spot.",
+            "Saves where the player stands as spot 2. Shows the spot.",
             Kind::Choice(teleport::SAVE),
         ),
         effect: Effect::Own {
@@ -731,7 +955,7 @@ pub const OPTIONS: &[Opt] = &[
             "MOD_TP_SAVE_3",
             "Teleport",
             "Save spot 3 (unverified)",
-            "Saves where the player stands as spot 3 (kept until the game closes). Shows the spot.",
+            "Saves where the player stands as spot 3. Shows the spot.",
             Kind::Choice(teleport::SAVE),
         ),
         effect: Effect::Own {
@@ -797,6 +1021,76 @@ pub const OPTIONS: &[Opt] = &[
         effect: Effect::Own {
             get: finder::tp_get,
             set: finder::tp_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_TP_WAYPOINT",
+            "Teleport",
+            "To map marker (unverified)",
+            "Takes the player to the map marker, set down on the ground there.",
+            Kind::Choice(teleport::GO),
+        ),
+        effect: Effect::Own {
+            get: jump::waypoint_get,
+            set: jump::waypoint_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_TP_PLACE",
+            "Teleport",
+            "Place (unverified)",
+            "The named place Go to place takes the player to.",
+            Kind::Text,
+        ),
+        effect: Effect::Own {
+            get: jump::place_get,
+            set: jump::place_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_TP_PLACE_GO",
+            "Teleport",
+            "Go to place (unverified)",
+            "Takes the player to the place picked in Place.",
+            Kind::Choice(teleport::GO),
+        ),
+        effect: Effect::Own {
+            get: jump::place_go_get,
+            set: jump::place_go_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_TP_VEHICLE",
+            "Teleport",
+            "Into last vehicle (unverified)",
+            "Seats the player in the last vehicle they used, else sets them beside it.",
+            Kind::Choice(teleport::GO),
+        ),
+        effect: Effect::Own {
+            get: jump::vehicle_get,
+            set: jump::vehicle_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_TP_MARKER",
+            "Teleport",
+            "Set map marker (unverified)",
+            "Puts the map marker at x,y,z (for tests: the marker a player sets on the map).",
+            Kind::Text,
+        ),
+        effect: Effect::Own {
+            get: jump::marker_get,
+            set: jump::marker_set,
         },
         verified: false,
     },
@@ -979,6 +1273,10 @@ pub const SHORT: &[(&str, &str)] = &[
     ("MOD_GOD_MODE", "Invincible flag (once found) and a health refill every 10 ticks."),
     ("MOD_HEADING", "Turns the player to this many degrees through the found setter."),
     ("MOD_HEADING_FIND", "Finds the heading setter and getter: a set of 400 reads back 40."),
+    ("MOD_PED_FIND", "Finds the ped create native: its new entity reads back at the spot."),
+    ("MOD_PED_MODEL", "Steps through the title's model registry for Spawn ped."),
+    ("MOD_PED_SPAWN", "Spawns the picked (else found) model 3 m from the player."),
+    ("MOD_RAW_CALL", "Calls one native as written, or dumps the model stores (testing)."),
     ("MOD_SEAT", "Puts the player in the last spawned vehicle through the found seat native."),
     ("MOD_SEAT_FIND", "Finds the native that seats the player in a vehicle; may spawn one."),
     ("MOD_TITLE_FPS", "The title's frame rate read through its own native (30 in game)."),
@@ -1124,6 +1422,25 @@ impl MenuModel for Trainer {
 
     fn title(&self) -> &'static str {
         "Trainer"
+    }
+}
+
+fn rawcall_get() -> String {
+    if rawcall::allowed() { "hash:args or dump".into() } else { format!("off: needs {}=1", rawcall::VAR) }
+}
+
+fn rawcall_set(v: &str) {
+    if !rawcall::allowed() {
+        return;
+    }
+    if v.trim() == "dump" {
+        rawcall::queue_dump();
+    } else if v.trim() == "models" {
+        rawcall::queue_models();
+    } else if v.trim() == "types" {
+        rawcall::queue_types();
+    } else if let Ok(spec) = rawcall::parse(v) {
+        rawcall::queue(spec);
     }
 }
 
@@ -1384,7 +1701,7 @@ mod tests {
             "no ped, no read"
         );
         assert!(
-            working_status().starts_with("7 of 49 confirmed"),
+            working_status().starts_with("7 of 69 confirmed"),
             "{}",
             working_status()
         );

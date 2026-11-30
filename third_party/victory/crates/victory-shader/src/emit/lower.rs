@@ -92,6 +92,12 @@ pub(super) use half_meet::{half_meets, meet_lds_sites, meet_sites, with_half_mee
 
 #[path = "halves.rs"]
 pub(super) mod halves;
+/// Lane branch regions that take in the loops they split (`VICTORY_LANE_LOOP_REGIONS=1`).
+#[path = "lane_loops.rs"]
+pub(super) mod lane_loops;
+/// Dword accesses drop their address's two low bits (`VICTORY_VMEM_ALIGN4=1`).
+#[path = "align4.rs"]
+pub(super) mod align4;
 #[path = "f16_round.rs"]
 pub(super) mod f16_round;
 #[path = "fma16.rs"]
@@ -2505,6 +2511,7 @@ impl<'a> Lower<'a> {
             self.tail[b] = Some(self.cur);
             self.exchange_exit(b);
         }
+        self.exchange_phis();
         self.fill_phis()?;
         // (the paired form: the other lane's joins too; filling one lane's can ask for lane
         // masks joined in either lane, until neither has any left)
@@ -3527,6 +3534,7 @@ impl<'a> Lower<'a> {
         for first in (0..count).step_by(4) {
             let n = (count - first).min(4);
             let (lo, hi) = self.address_plus(lo, hi, offset + 4 * i32::from(first));
+            let lo = self.align4(lo);
             let (h, byte) = self.memory(lo, hi, None);
             let mask = self.s.m.i8((1u8 << n) - 1);
             let r = self.s.op(
@@ -3602,6 +3610,14 @@ impl<'a> Lower<'a> {
         let made = self.def_block.get(&lo).copied();
         let whole = self.twin.is_some()
             || self.exchange.is_some() && !self.local && made.is_none_or(|b| self.all_lanes(b));
+        // (`VICTORY_MASK_PARTIAL_GROUP=1`) in a group whose last console wave is partial, where
+        // the structure's EXEC on entry (every lane) holds lanes the group does not have
+        if whole
+            && !self.ballots.contains_key(&lo)
+            && let Some(x) = self.mask_by_writer_partial(v)
+        {
+            return Ok(x);
+        }
         if !self.x.st.active.contains(&lo) && !whole {
             // (`VICTORY_MASK_ELSEWHERE`) A scalar result is a number of its operands.
             if let Some(x) = self.mask_by_writer(v) {
@@ -6206,6 +6222,7 @@ impl<'a> Lower<'a> {
             let so = self.operand(inst, soffset)?;
             addr = self.s.m.bin(c, Bin::Add, addr, so);
         }
+        addr = self.align4(addr);
         if matches!(src, Source::Built { address, .. } if address.param == CODE) {
             // A descriptor built around a table in the code.
             for k in 0..count {

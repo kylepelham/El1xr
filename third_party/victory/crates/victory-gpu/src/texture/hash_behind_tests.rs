@@ -233,3 +233,32 @@ fn line_is_per_frame_and_silent_without_looks() {
     assert!(text.contains("1 found changed, 2 not readable"), "{text}");
     assert!(text.contains("3 dropped"), "{text}");
 }
+
+#[test]
+fn a_look_that_panics_leaves_its_thread_and_its_texture_read_whole_with_the_catch() {
+    use victory_core::settings::{check_live, set};
+    if std::env::var_os("VICTORY_HASH_BEHIND_CATCH").is_some() {
+        return;
+    }
+    check_live("VICTORY_HASH_BEHIND_CATCH", "1", || CATCH.get_bool(), false, true);
+    // Off: the panic goes on up, as before (the look thread ends).
+    let off = std::panic::catch_unwind(|| guarded(|| panic!("a look"), || unreachable!()));
+    assert!(off.is_err());
+    set("VICTORY_HASH_BEHIND_CATCH", "1").unwrap();
+    let expect = h(7);
+    let mut behind = Behind::Pending(expect);
+    let before = PANICKED.load(Relaxed);
+    guarded(
+        || panic!("a look"),
+        || {
+            landed(&mut behind, Some(expect), expect, Seen::Unread);
+        },
+    );
+    assert_eq!(behind, Behind::Found, "the next check reads the texture whole");
+    assert!(PANICKED.load(Relaxed) > before);
+    // A look that does not panic runs as it is.
+    let mut ran = false;
+    guarded(|| ran = true, || unreachable!());
+    assert!(ran);
+    set("VICTORY_HASH_BEHIND_CATCH", "").unwrap();
+}

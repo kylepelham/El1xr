@@ -773,8 +773,6 @@ def build_local_index(repo_path: Path) -> LocalRepoIndex:
     # Scan source directories for VICTORY_* env vars and key identifiers
     scan_roots = [
         repo_path / "third_party" / "victory",
-        repo_path / "runtime",
-        repo_path / "rust",
         repo_path / "tools",
     ]
     skip_dirs = {"target", ".git", "__pycache__", "node_modules", "dist", "build", ".venv", "venv"}

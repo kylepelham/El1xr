@@ -137,6 +137,19 @@ impl Lower<'_> {
         if let Some(x) = extra {
             off = self.s.m.bin(c, Bin::Add, off, x);
         }
+        // (`VICTORY_VMEM_ALIGN4=1`) A dword or wider untyped access drops the two low bits of
+        // its final byte: a raw buffer's index joins the offset first; a structured buffer's
+        // stride is a multiple of 4.
+        let mut index = index;
+        if super::align4::on() && !typed && narrow.is_none() && format.is_none() && !d16 {
+            if let Some(i) = index
+                && used.is_some_and(|u| u.stride == 1)
+            {
+                off = self.s.m.bin(c, Bin::Add, i, off);
+                index = None;
+            }
+            off = self.align4(off);
+        }
         // (`VICTORY_HEAP_BUFFER_ADDRESS=1`) A buffer the program picks from the view heap, read
         // whole dwords at a time with no format: by its title address, no host descriptor.
         if !typed
