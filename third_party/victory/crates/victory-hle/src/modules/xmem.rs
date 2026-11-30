@@ -14,7 +14,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, ERROR_COMMITMENT_LIMIT, ERROR_NOT_ENOUGH_MEMORY, HANDLE, INVALID_HANDLE_VALUE,
+    SetLastError,
 };
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
@@ -35,8 +36,11 @@ use crate::{HleModule, hle_export};
 /// (mandy 6e80eb8648) `VICTORY_ALIAS_LATER=1`: page-mapping copies looked up in the call, mapped behind it.
 mod alias_later;
 mod lock_runs;
+/// (heapcap, after trustno1 #3765) `VICTORY_XMEM_OWN_SEARCH=1`: our own search of a reservation's window.
+mod own_search;
 pub use alias_later::map_aliases_later;
 mod probe;
+mod refused;
 mod section_mb;
 mod side_by_side;
 mod tell_joined;
@@ -76,6 +80,8 @@ const HOST_PROTECTION: u32 = 0x1ff;
 const GRAPHICS: u64 = 3;
 /// XMem flag bit of 32-bit graphics memory.
 const ADDRESS_32BIT: u64 = 4;
+/// The host's top-down placement (not in windows-sys' memory module).
+const MEM_TOP_DOWN: u32 = 0x10_0000;
 /// The host's write watching (not in windows-sys' memory module).
 const MEM_WRITE_WATCH: u32 = 0x20_0000;
 
@@ -148,9 +154,22 @@ pub extern "system" fn XMemVirtualAlloc(
             kind |= MEM_WRITE_WATCH;
         }
     }
+    // (`VICTORY_XMEM_OWN_SEARCH=1`) placed by our search, no kernel search under its lock
+    // A window it found with no run that fits is refused, never searched by the kernel (#3787).
+    let own = match (constrained && kind & MEM_TOP_DOWN == 0 && own_search::on())
+        .then(|| own_search::reserve(size, kind, protect, lowest, highest, requirements.Alignment))
+    {
+        Some(own_search::Reserved::At(at)) => Some(at),
+        Some(own_search::Reserved::Full) => {
+            // SAFETY: plain call.
+            unsafe { SetLastError(ERROR_NOT_ENOUGH_MEMORY) };
+            Some(std::ptr::null_mut())
+        }
+        Some(own_search::Reserved::Lost) | None => None,
+    };
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
-    let at = unsafe {
+    let at = own.unwrap_or_else(|| unsafe {
         VirtualAlloc2(
             GetCurrentProcess(),
             base,
@@ -164,7 +183,10 @@ pub extern "system" fn XMemVirtualAlloc(
             },
             constrained.into(),
         )
-    };
+    });
+    if constrained && at.is_null() {
+        refused::said(size, kind, flags, lowest, highest);
+    }
     if base.is_null() && !at.is_null() {
         victory_gpu::title_memory_reserved(at as usize, size, asked_protect);
     }

@@ -48,6 +48,7 @@ pub(super) fn line(frames: f64) {
     let [joined, joined_blocks, split] =
         [0, 1, 2].map(|i| RUN_STATS[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
     super::fault_unlocked::line(frames);
+    super::fault_trust::line(frames);
     tracing::info!(
         "4 KiB guards per frame (VICTORY_GUARD_4K=1): {opened:.0} pages opened alone; checks noted {alone:.0} blocks \
          at their 4 KiB pages alone and {whole:.0} written whole too; {failed:.1} pages not made read-only again; \
@@ -97,6 +98,7 @@ pub(super) fn ready(from: usize, to: usize) {
     if !on() {
         return;
     }
+    super::fault_trust::ready(from, to);
     let mut block = from;
     while block < to {
         let end = ((block / super::PART + 1) * super::PART).min(to);
@@ -122,7 +124,7 @@ pub(super) fn not_clean(block: usize) {
 pub(super) fn fault(g: &Guards, block: usize, at: usize) -> Option<(usize, bool)> {
     let cell = &part_of(&OPEN, block, false)?.0[block % super::PART];
     let bit = 1u64 << ((at % BLOCK) / KERNEL_PAGE);
-    if cell.load(Acquire) & bit != 0 && writable(at) {
+    if cell.load(Acquire) & bit != 0 && super::fault_trust::page_writable(block, bit, at) {
         // Open already (another thread's fault opened it first): the fault is not ours. Noted
         // open and still read-only (a check that could not make the whole run read-only again
         // left it so): opened again below; it stays noted, so the next check takes it.
@@ -146,6 +148,9 @@ pub(super) fn fault(g: &Guards, block: usize, at: usize) -> Option<(usize, bool)
     ) {
         // Left noted open: the block's check protects and notes it, harmless.
         return None;
+    }
+    if super::fault_trust::on() {
+        super::fault_trust::opened(block, bit);
     }
     // Noted open above; a run left read-only faults and is opened as any noted page.
     for (first, end) in super::fault_predict::runs(ahead) {
@@ -192,6 +197,7 @@ pub(super) fn close(block: usize, now: &mut dyn FnMut() -> u64) -> Closed {
     if pages == 0 {
         return Closed::None;
     }
+    super::fault_trust::closing(block, pages);
     let base = block * BLOCK;
     for (run, end) in close_runs(pages, join()) {
         let (from, len) = (base + run * KERNEL_PAGE, (end - run) * KERNEL_PAGE);
@@ -290,6 +296,7 @@ fn close_keeping(
             break (pages, keep, close, only, kept & close);
         }
     };
+    super::fault_trust::closing(block, close);
     let base = block * BLOCK;
     for (run, end) in close_runs(close, keep == 0 && join()) {
         let (from, len) = (base + run * KERNEL_PAGE, (end - run) * KERNEL_PAGE);
@@ -406,6 +413,7 @@ pub(super) fn close_many(blocks: &[usize], bridge: impl Fn(usize) -> bool, now: 
     let mut taken: Vec<u64> = Vec::with_capacity(blocks.len());
     for &block in blocks {
         taken.push(part_of(&OPEN, block, false).map_or(0, |p| p.0[block % super::PART].swap(0, AcqRel)));
+        super::fault_trust::closing(block, taken.last().copied().unwrap_or(0) & SUBS);
     }
     let mut i = 0;
     while i < blocks.len() {
