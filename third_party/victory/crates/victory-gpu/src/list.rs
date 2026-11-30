@@ -1049,8 +1049,9 @@ fn card_copy(list: &crate::host::HostList, to: *mut u8, from: *const u8, len: u6
     // (Neptune) A buffer changes at this place in the list (see `HostList::changes`).
     list.changes
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_CARD_COPIES").is_none_or(|v| v != "0"))
+    static ON: victory_core::settings::Live =
+        victory_core::settings::Live::new("VICTORY_CARD_COPIES", |v| u64::from(v != Some("0")));
+    if !ON.get_bool()
         || len == 0
     {
         return false;

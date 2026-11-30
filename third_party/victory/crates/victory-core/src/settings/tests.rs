@@ -653,7 +653,10 @@ fn every_live_setting_is_read_through_a_live_cell_or_a_hook() {
         .collect::<String>()
         .split_whitespace()
         .collect();
-    for i in infos().iter().filter(|i| i.apply == Apply::Live) {
+    for i in infos()
+        .iter()
+        .filter(|i| i.apply == Apply::Live || hot::listed(i.name))
+    {
         assert!(
             text.contains(&format!("Live::new(\"{}\"", i.name))
                 || text.contains(&format!("Live::flag(\"{}\"", i.name))
@@ -759,4 +762,42 @@ fn default_on_var_os_bool_switches_declare_default_one_in_table() {
         bad.is_empty(),
         "default-on Bool switches with non-\"1\" default in table.rs: {bad:?}"
     );
+}
+
+#[test]
+fn hot_switches_are_sorted_registered_restart_settings() {
+    assert!(hot::HOT.windows(2).all(|w| w[0] < w[1]), "sorted, unique");
+    for name in hot::HOT {
+        let info = info(name).unwrap_or_else(|| panic!("{name} is not a setting"));
+        assert_eq!(info.apply, Apply::Restart, "{name}: only Restart switches are made hot");
+    }
+    hot::force(Some(false));
+    assert_eq!(apply_of("VICTORY_MERGE_SUBMISSIONS"), Some(Apply::Restart));
+    hot::force(Some(true));
+    assert_eq!(apply_of("VICTORY_MERGE_SUBMISSIONS"), Some(Apply::Live));
+    assert_eq!(apply_of("VICTORY_CARD_WINDOWS_MB"), Some(Apply::Restart), "not listed");
+    hot::force(None);
+}
+
+#[test]
+fn a_hot_switch_follows_a_change_only_with_the_master_switch() {
+    static ON: Live = Live::flag("VICTORY_JOINED_APART");
+    static OTHER: Live = Live::flag("VICTORY_OVERLAY");
+    if std::env::var_os("VICTORY_JOINED_APART").is_some()
+        || std::env::var_os("VICTORY_OVERLAY").is_some()
+    {
+        return;
+    }
+    hot::force(Some(false));
+    assert!(!ON.get_bool());
+    assert_eq!(set("VICTORY_JOINED_APART", "1"), Ok(Applied::OnRestart));
+    // Another setting's change makes every cell read again: the restart one keeps its value.
+    assert_eq!(set("VICTORY_OVERLAY", "0"), Ok(Applied::Now));
+    assert!(!OTHER.get_bool());
+    assert!(!ON.get_bool(), "a change waiting for the next start is not read");
+    set("VICTORY_JOINED_APART", "").unwrap();
+    hot::force(Some(true));
+    assert!(check_live("VICTORY_JOINED_APART", "1", || ON.get_bool(), false, true));
+    hot::force(None);
+    set("VICTORY_OVERLAY", "").unwrap();
 }
