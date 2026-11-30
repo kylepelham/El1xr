@@ -128,9 +128,6 @@ pub unsafe fn point(
     known: &[Ceiling],
     to: Ceiling,
 ) -> Vec<Pointed> {
-    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
     if to.at.checked_add(4).is_none_or(|end| end > size) {
         return vec![Pointed::Failed("ceiling outside the image"); sites.len()];
     }
@@ -160,16 +157,15 @@ pub unsafe fn point(
             let Some(d) = displacement(site.at, to.at) else {
                 return Pointed::Failed("ceiling out of reach");
             };
-            let mut old = 0;
             // SAFETY: the displacement's 4 bytes, made writable for this and
             // put back; one aligned-or-not store inside a cache line.
-            unsafe {
-                if VirtualProtect((at + 4) as *const _, 4, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
-                    return Pointed::Failed("Windows would not make it writable");
-                }
-                ((at + 4) as *mut [u8; 4]).write_volatile(d.to_le_bytes());
-                VirtualProtect((at + 4) as *const _, 4, old, &mut old);
-                FlushInstructionCache(GetCurrentProcess(), at as *const _, 8);
+            let written = unsafe {
+                crate::code_patch::with_writable(at + 4, 4, || {
+                    ((at + 4) as *mut [u8; 4]).write_volatile(d.to_le_bytes());
+                })
+            };
+            if !written {
+                return Pointed::Failed("Windows would not make it writable");
             }
             Pointed::Done
         })

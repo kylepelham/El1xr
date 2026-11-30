@@ -314,7 +314,6 @@ pub fn request_ffx_scale(scale: f32) -> Result<f32, &'static str> {
 /// `slot` is 4 aligned bytes of mapped memory that only loads data from.
 #[cfg(windows)]
 unsafe fn write_live_scale(slot: usize, start: f32, asked: f32) -> Result<f32, &'static str> {
-    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
     if !asked.is_finite() {
         return Err("not a number");
     }
@@ -323,15 +322,15 @@ unsafe fn write_live_scale(slot: usize, start: f32, asked: f32) -> Result<f32, &
     }
     let floor = start.min(0.5);
     let scale = asked.clamp(floor, start.max(floor));
-    let mut old = 0;
     // SAFETY: the caller's promise; an aligned 4-byte store is atomic for the
     // title's loads, and the page stays executable throughout.
-    unsafe {
-        if VirtualProtect(slot as *const _, 4, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
-            return Err("Windows would not make it writable");
-        }
-        (*(slot as *const AtomicU32)).store(scale.to_bits(), Ordering::Relaxed);
-        VirtualProtect(slot as *const _, 4, old, &mut old);
+    let written = unsafe {
+        crate::code_patch::with_writable(slot, 4, || {
+            (*(slot as *const AtomicU32)).store(scale.to_bits(), Ordering::Relaxed);
+        })
+    };
+    if !written {
+        return Err("Windows would not make it writable");
     }
     Ok(scale)
 }
@@ -372,9 +371,6 @@ pub unsafe fn matches(base: usize, size: usize, site: &Site) -> Patched {
 /// The image stays mapped and no thread runs its code yet.
 #[cfg(windows)]
 pub unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -> Patched {
-    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
     if code.len() > site.bytes.len() {
         return Patched::Failed("replacement longer than the bytes compared");
     }
@@ -384,16 +380,15 @@ pub unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -> Patch
         return found;
     }
     let at = base + site.at;
-    let mut old = 0;
     // SAFETY: inside the image (checked); made writable for this and put
     // back; nothing runs it yet.
-    unsafe {
-        if VirtualProtect(at as *const _, code.len(), PAGE_EXECUTE_READWRITE, &mut old) == 0 {
-            return Patched::Failed("Windows would not make it writable");
-        }
-        std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, code.len());
-        VirtualProtect(at as *const _, code.len(), old, &mut old);
-        FlushInstructionCache(GetCurrentProcess(), at as *const _, code.len());
+    let written = unsafe {
+        crate::code_patch::with_writable(at, code.len(), || {
+            std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, code.len());
+        })
+    };
+    if !written {
+        return Patched::Failed("Windows would not make it writable");
     }
     Patched::Done
 }

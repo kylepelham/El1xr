@@ -171,9 +171,6 @@ pub enum Patched {
 /// The image stays mapped and no thread runs its code yet.
 #[cfg(windows)]
 pub unsafe fn apply(base: usize, size: usize, rate: u32, sites: &[Site]) -> Vec<Patched> {
-    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
     sites
         .iter()
         .map(|site| {
@@ -189,16 +186,15 @@ pub unsafe fn apply(base: usize, size: usize, rate: u32, sites: &[Site]) -> Vec<
                 if there != site.bytes {
                     return Patched::Differs;
                 }
-                let mut old = 0;
                 // SAFETY: the load's bytes, made writable for this and put
                 // back; nothing runs them yet.
-                unsafe {
-                    if VirtualProtect(at as *const _, len, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
-                        return Patched::Failed("Windows would not make it writable");
-                    }
-                    std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, len);
-                    VirtualProtect(at as *const _, len, old, &mut old);
-                    FlushInstructionCache(GetCurrentProcess(), at as *const _, len);
+                let written = unsafe {
+                    crate::code_patch::with_writable(at, len, || {
+                        std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, len);
+                    })
+                };
+                if !written {
+                    return Patched::Failed("Windows would not make it writable");
                 }
                 Patched::Done
             })();
@@ -232,9 +228,6 @@ fn effective(rate: u32) -> u32 {
 /// The image at `base` is the title's, `size` bytes, mapped.
 #[cfg(windows)]
 pub unsafe fn change(base: usize, size: usize, from: u32, rate: u32, sites: &[Site]) -> usize {
-    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut changed = 0;
     for site in sites {
         let (old, new) = (replacement(site.kind, from), replacement(site.kind, rate));
@@ -246,17 +239,16 @@ pub unsafe fn change(base: usize, size: usize, from: u32, rate: u32, sites: &[Si
         if unsafe { std::slice::from_raw_parts(at as *const u8, old.len()) } != old.as_slice() {
             continue;
         }
-        let mut was = 0;
         // SAFETY: the bytes `apply` wrote, made writable for this and put
         // back. (Only the immediates change; the title runs these when it
         // applies its settings.)
-        unsafe {
-            if VirtualProtect(at as *const _, new.len(), PAGE_EXECUTE_READWRITE, &mut was) == 0 {
-                continue;
-            }
-            std::ptr::copy_nonoverlapping(new.as_ptr(), at as *mut u8, new.len());
-            VirtualProtect(at as *const _, new.len(), was, &mut was);
-            FlushInstructionCache(GetCurrentProcess(), at as *const _, new.len());
+        let written = unsafe {
+            crate::code_patch::with_writable(at, new.len(), || {
+                std::ptr::copy_nonoverlapping(new.as_ptr(), at as *mut u8, new.len());
+            })
+        };
+        if !written {
+            continue;
         }
         changed += 1;
     }
