@@ -281,7 +281,10 @@ pub(crate) fn sync_heaps() {
         }
         let taking = std::time::Instant::now();
         written.drop_partly();
+        crate::watch::take_path::take();
+        let asking = std::time::Instant::now();
         let mut ranges = written.take(start as usize, end as usize);
+        sync_parts::took(asking, (end - start) as usize);
         let mut retries = heap
             .table_retries
             .as_ref()
@@ -2134,6 +2137,16 @@ pub(crate) extern "system" fn create_heap(
         }
     };
     let visible = desc.flags & SHADER_VISIBLE != 0 && matches!(desc.kind, VIEWS_KIND | SAMPLERS);
+    if placed && visible {
+        // (watchcut, #448) Where the heap-sync pass's takes walk.
+        tracing::info!(
+            start = format_args!("{start:#x}"),
+            mib = size >> 20,
+            count = desc.count,
+            kind = desc.kind,
+            "placed shader-visible descriptor heap"
+        );
+    }
     let heap = Box::new(Heap {
         object: Object::new(&FUNCTIONS),
         desc,

@@ -95,6 +95,8 @@ mod page_ask;
 pub(crate) mod subpages_skip;
 /// (watchcut, #448) `VICTORY_HEAP_SYNC_4K=1`: the heap-sync pass takes written 4 KiB pages only.
 pub(crate) mod heap_4k;
+/// (watchcut, #448) Which way the last `writes` on this thread was answered.
+pub(crate) mod take_path;
 
 struct Journal {
     /// Room for the kernel's answer.
@@ -3014,11 +3016,13 @@ fn writes_with(
         reservation::covered(&j, first, last).then_some(j.ahead_asked)
     };
     if let Some(asked) = standing {
+        take_path::set(take_path::JOURNAL);
         return Some((asked, read_pages(marks.as_deref_mut())));
     }
     let (first_b, last_b) = (start / BLOCK, end.div_ceil(BLOCK));
     if guarded && light() && start < end && published_all(first_b, last_b) {
         crate::refresh_prof::add(crate::refresh_prof::P::PublishedCalls, 1);
+        take_path::set(take_path::PUBLISHED);
         return Some((next_asking(), read_pages(marks.as_deref_mut())));
     }
     let t_path = crate::refresh_prof::start();
@@ -3114,6 +3118,7 @@ fn writes_with(
             slow(started.elapsed().as_micros() as u64);
         }
         let now = next_asking();
+        take_path::set(if failed { take_path::GUARDS } else { take_path::KERNEL });
         note_kernel_batch(&found[..count], now);
         let noting = if failed { guard_split::start() } else { None };
         guard_split::note_written(&guarded_pages, now);

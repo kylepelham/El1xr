@@ -35,6 +35,8 @@ use crate::{HleModule, hle_export};
 /// (mandy 6e80eb8648) `VICTORY_ALIAS_LATER=1`: page-mapping copies looked up in the call, mapped behind it.
 mod alias_later;
 mod lock_runs;
+/// (watchcut, #448; POMXARK 4e591ded) `VICTORY_LOW_PRIVATE_WATCH=1`: the 32-bit graphics reservation under write watch.
+mod low_private;
 pub use alias_later::map_aliases_later;
 mod probe;
 mod refused;
@@ -141,6 +143,10 @@ pub extern "system" fn XMemVirtualAlloc(
     parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
     // Address requirements apply to reservations at an address of our choice.
     let constrained = base.is_null();
+    let private_low = low_private::wanted(constrained, kind, flags, size);
+    if private_low {
+        kind &= !MEM_RESERVE_PLACEHOLDER;
+    }
     if constrained {
         kind |= MEM_RESERVE;
         // The GPU side copies only the pages the title wrote since its last
@@ -186,10 +192,21 @@ pub extern "system" fn XMemVirtualAlloc(
     // without the 64 KiB page bits: not `placeholder` above, though the host
     // makes a placeholder of it all the same.)
     if !at.is_null() && constrained && kind & MEM_COMMIT == 0 && flags & ADDRESS_32BIT != 0 {
-        LOW_RESERVATIONS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push((at as usize, size));
+        tracing::info!(
+            at = format_args!("{at:p}"),
+            mib = size >> 20,
+            kind = format_args!("{kind:#x}"),
+            flags = format_args!("{flags:#x}"),
+            "32-bit graphics reservation"
+        );
+        if private_low {
+            low_private::reserved(at as usize, size);
+        } else {
+            LOW_RESERVATIONS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((at as usize, size));
+        }
     }
     if base.is_null() {
         tracing::debug!(
@@ -848,6 +865,14 @@ fn flush_and_hold_shown(slice: &Slice, n: usize) -> Vec<victory_gpu::LazyAccessH
 /// costs a map, a commit and an unmap (which flushes every core's TLB).
 /// False if a page is unknown or the host fails.
 pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> bool {
+    if let Some(done) = low_private::write(pages, offset, data) {
+        return done;
+    }
+    write_physical_slices(pages, offset, data)
+}
+
+/// [`write_physical`] through the pages' slices.
+fn write_physical_slices(pages: &[usize], offset: usize, data: &[u8]) -> bool {
     let Some(runs) = runs(pages, offset, data.len(), true) else {
         return false;
     };
@@ -928,6 +953,9 @@ impl PageWindow {
 /// unknown, or a host failure), which `write_physical` then handles or
 /// reports.
 pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<PageWindow> {
+    if low_private::any_shown(pages, offset, len) {
+        return None;
+    }
     let runs = runs(pages, offset, len, true)?;
     let [(slice, n)] = runs.as_slice() else {
         return None;
@@ -959,7 +987,8 @@ pub(crate) fn shown_at(pages: &[usize], offset: usize, len: usize) -> Vec<(usize
     let Some(touched) = pages.get(first..end.div_ceil(PAGE)) else {
         return Vec::new();
     };
-    let pieces = shown_pieces(&physical(), touched, first, offset, end);
+    let mut pieces = shown_pieces(&physical(), touched, first, offset, end);
+    pieces.extend(low_private::pieces(pages, offset, len));
     merge_pieces(pieces)
 }
 
@@ -1166,6 +1195,9 @@ pub extern "system" fn XMemMapPhysicalPages(
 fn map_pages(physical: &mut Physical, base: usize, n: usize, pages: Option<&[usize]>) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     WORK[7].fetch_add(n as u64, Relaxed);
+    if let Some(done) = low_private::map(physical, base, n, pages) {
+        return done;
+    }
     // (Neptune) The pages are there already, each where it is asked for, or nothing is
     // there and nothing is asked for: on the console that costs the title next to nothing,
     // and it asks all the time (a thread of its own stood in these calls for 84% of its
@@ -1344,6 +1376,11 @@ fn scatter_run(
 fn map_scattered(physical: &mut Physical, base: usize, want: &[Option<usize>]) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     WORK[7].fetch_add(want.len() as u64, Relaxed);
+    if low_private::holds(base, want.len() * PAGE) {
+        return want.iter().enumerate().all(|(k, page)| {
+            low_private::map(physical, base + k * PAGE, 1, page.as_ref().map(std::slice::from_ref)) == Some(true)
+        });
+    }
     let mode = remap_same();
     let there = |physical: &Physical, k: usize| {
         let at = base + k * PAGE;
@@ -1456,6 +1493,9 @@ static SCATTER: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// heap. Page by page; false if a source page is not mapped physical memory.
 pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let (to, from, len) = (to as usize, from as usize, len as usize);
+    if low_private::alias_touches(to, from, len) {
+        return false;
+    }
     victory_gpu::priority::stream_thread();
     let _making = probe::Making::begin(probe::Kind::Copy);
     let _call = Call::begin();
@@ -1775,6 +1815,7 @@ fn work_line() {
         return;
     }
     *last = Some(now);
+    low_private::line();
     let w = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11].map(|i| WORK[i].swap(0, Relaxed));
     let s = [0, 1, 2, 3, 4].map(|i| SCATTER[i].swap(0, Relaxed));
     let split = SPLITS.swap(0, Relaxed);
