@@ -41,6 +41,13 @@ struct Queue {
 }
 const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
 
+/// (`VICTORY_GATHER_AT_CLOSE`) The run's write-watch asking ranges, gathered now.
+#[cfg(windows)]
+fn gather_at_close(taken: &[crate::list::Detached]) {
+    let hosts: Vec<&crate::host::HostList> = taken.iter().map(crate::list::Detached::host).collect();
+    crate::host::ask::gather_at_close(&hosts);
+}
+
 /// One thing a waiting queue holds back.
 #[cfg(windows)]
 enum Held {
@@ -356,6 +363,7 @@ fn submit_cut(this: This, lists: &[This]) {
         let mut pieces: Vec<Held> = Vec::new();
         for (waits, taken, order) in parts {
             pieces.extend(waits.into_iter().map(Held::Value));
+            gather_at_close(&taken);
             pieces.push(Held::Run(taken, order));
         }
         let Some(pieces) = later(this as usize, pieces) else {
@@ -468,6 +476,7 @@ fn submit_split(this: This, lists: &[This]) {
             let waits: Vec<crate::list::ValueWait> = by[from..to].concat();
             pieces.extend(waits.into_iter().map(Held::Value));
             let (taken, order) = crate::list::detach(&lists[from..to]);
+            gather_at_close(&taken);
             pieces.push(Held::Run(taken, order));
             from = to;
         }

@@ -2956,6 +2956,9 @@ struct Deferred {
     cbv_snapshots: crate::bind_hash::Map<(u64, u32), u64>,
     /// Pre-aggregated refresh spans per shadow (`ask_once`, `stale_under_flights`).
     refresh_spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    /// (`VICTORY_GATHER_AT_CLOSE`) The asking's ranges of the run this list opens, gathered at
+    /// the title's submit (empty on the run's other lists).
+    gathered: Option<Vec<(usize, usize)>>,
     refresh_map: crate::bind_hash::Map<usize, usize>,
     /// Exact `(shadow, address, len)` refreshes for ReBAR windows only.
     rebar_refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
@@ -9620,7 +9623,7 @@ mod prelude_send;
 #[path = "host_run_wait.rs"]
 mod run_wait;
 #[path = "host_ask.rs"]
-mod ask;
+pub(crate) mod ask;
 /// (critpath #88) `VICTORY_ASK_ASIDE=1`: the submission's asking beside the walk of its lists.
 #[path = "host_ask_aside.rs"]
 mod ask_aside;
