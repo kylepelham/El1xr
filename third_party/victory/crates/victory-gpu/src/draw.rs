@@ -5499,6 +5499,8 @@ impl State {
                 // textures without another texture's memory behind them.
                 let mut plain = true;
                 textures.clear();
+                // (cpuhot; speed audit round 5 #25) Gives the placed texture it
+                // found, so `readable_with` does not look it up again.
                 let mut note = |kind: ResourceType, view: &View| {
                     // (A sampler needs nothing made ready; only what shaders write is not
                     // remembered.)
@@ -5514,6 +5516,7 @@ impl State {
                         }
                         textures.push(*resource);
                     }
+                    placed
                 };
                 let views = &mut self.table_views;
                 let looked = crate::table_prof::now();
@@ -5531,9 +5534,9 @@ impl State {
                     let view = views.get(handle);
                     crate::table_prof::part(crate::table_prof::P::Lookup, looked);
                     if let Some(view) = view {
-                        note(u.kind, &view);
+                        let placed = note(u.kind, &view);
                         let checked = crate::table_prof::now();
-                        readable(list, u.kind, &view);
+                        readable_with(list, u.kind, &view, Some(placed));
                         crate::table_prof::part(crate::table_prof::P::Readable, checked);
                     }
                 }
@@ -5548,9 +5551,9 @@ impl State {
                     if let Some(view) = view
                         && let Some(kind) = view_kind(&view)
                     {
-                        note(kind, &view);
+                        let placed = note(kind, &view);
                         let checked = crate::table_prof::now();
-                        readable(list, kind, &view);
+                        readable_with(list, kind, &view, Some(placed));
                         crate::table_prof::part(crate::table_prof::P::Readable, checked);
                     }
                 }
@@ -5823,6 +5826,7 @@ impl State {
                                 .and_then(|_| view_kind(&view))
                         });
                         if let Some(kind) = kind {
+                            let mut known = None;
                             if plain && kind != ResourceType::Cbv {
                                 if kind == ResourceType::Uav {
                                     plain = false;
@@ -5836,11 +5840,12 @@ impl State {
                                         }
                                         textures.push(*resource);
                                     }
+                                    known = Some(placed);
                                 }
                             }
                             crate::table_defer::serving(title_first.map(|t| t + k));
                             let checked = crate::table_prof::now();
-                            readable(list, kind, &view);
+                            readable_with(list, kind, &view, known);
                             crate::table_prof::part(crate::table_prof::P::Readable, checked);
                             crate::table_defer::serving(None);
                         } else {
@@ -7221,7 +7226,7 @@ fn ready_packed(list: &HostList, view: &View) -> u64 {
         _ => None,
     };
     let tabled = resource.is_some_and(crate::texture::is_staged);
-    readable(list, ResourceType::Srv, view);
+    readable_with(list, ResourceType::Srv, view, Some(placed));
     let Some(resource) = resource.filter(|_| !tabled) else {
         return 0;
     };
@@ -7234,6 +7239,13 @@ fn ready_packed(list: &HostList, view: &View) -> u64 {
 }
 
 fn readable(list: &HostList, kind: ResourceType, view: &View) {
+    readable_with(list, kind, view, None);
+}
+
+/// [`readable`]; `known`: what `placed_texture` gave for `view` when the
+/// caller asked it already in this bind (the same texture while nothing is
+/// taken out of the placed table, which only tests do).
+fn readable_with(list: &HostList, kind: ResourceType, view: &View, known: Option<Option<View>>) {
     const UNORDERED_ACCESS: u32 = 0x8;
     // (`VICTORY_LIST_READABLE_ONCE`) Made ready earlier in this list, nothing changed since.
     if kind == ResourceType::Srv
@@ -7242,7 +7254,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
     {
         return;
     }
-    let placed = crate::descriptor::host::placed_texture(view);
+    let placed = known.unwrap_or_else(|| crate::descriptor::host::placed_texture(view));
     let view = placed.as_ref().unwrap_or(view);
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.
