@@ -19,7 +19,9 @@
 //! its camera yaw). The camera itself is not set.
 //! The Teleport tab's jumps ([`super::jump`], `VICTORY_TRAINER_TELEPORT=1`): `waypoint`,
 //! `place=<name>`, `lastvehicle`, `gospot=<1..3>`; `savespot=<1..3>` saves a spot and
-//! `marker=<x>,<y>,<z>` puts the map marker there.
+//! `marker=<x>,<y>,<z>` puts the map marker there. `direct=god:on|god:off|heal|wanted:<0..5>|
+//! never:on|never:off` sets the Player tab's direct rows ([`super::direct`]); their calls log
+//! `mod menu: direct ...`.
 //! Heading, weapons and the seat come from [`super::ped`]'s finders.
 //!
 //! Before the first step the script runs the finders its actions need that the finds cache
@@ -78,6 +80,8 @@ pub enum Action {
     Marker([f32; 3]),
     /// Save spot 1..3 of the Teleport tab.
     SaveSpot(usize),
+    /// A direct Player row and its value.
+    Direct(&'static str, String),
     Where,
     State,
     /// End the title cleanly (suspend, keep the pipeline cache, end the process), as a window close does.
@@ -302,6 +306,20 @@ fn action(name: &str, value: Option<&str>) -> Result<Action, String> {
                 Action::SaveSpot(n)
             }
         }
+        "direct" => {
+            let v = need()?;
+            let (what, arg) = v.split_once(':').unwrap_or((v, ""));
+            let ok_flag = matches!(arg, "on" | "off");
+            match what {
+                "god" if ok_flag => Action::Direct("MOD_DIRECT_GOD", arg.into()),
+                "never" if ok_flag => Action::Direct("MOD_DIRECT_NEVER", arg.into()),
+                "heal" => Action::Direct("MOD_DIRECT_HEAL", "refill".into()),
+                "wanted" if arg.parse::<u8>().is_ok_and(|n| n <= 5) => {
+                    Action::Direct("MOD_DIRECT_WANTED", arg.into())
+                }
+                _ => return Err(format!("{v}: want god:on|off, heal, wanted:0-5, never:on|off")),
+            }
+        }
         "marker" => {
             let v = need()?;
             Action::Marker(parse_xyz(v).ok_or(format!("{v}: want x,y,z"))?)
@@ -400,6 +418,7 @@ pub fn rows(action: &Action) -> Result<Vec<(&'static str, String)>, String> {
         Action::SpotSave => vec![("MOD_SPOT_SAVE", "save".into())],
         Action::Jump(rows) => rows.clone(),
         Action::Marker([x, y, z]) => vec![("MOD_TP_MARKER", format!("{x},{y},{z}"))],
+        Action::Direct(row, v) => vec![(*row, v.clone())],
         Action::SaveSpot(n) => vec![(
             ["MOD_TP_SAVE_1", "MOD_TP_SAVE_2", "MOD_TP_SAVE_3"][n - 1],
             "save".into(),
@@ -466,6 +485,7 @@ fn settle(action: &Action) -> u32 {
         Action::Invincible(_) => 15,
         Action::SpotSave => spot::WAIT_TICKS + 5,
         Action::Jump(_) => super::jump::SCRIPT_TICKS,
+        Action::Direct(..) => 10,
         // A survey asks [`super::survey::PER_TICK`] names a tick: about 15 ticks for the lists.
         Action::Extra(v) if v.trim().starts_with("survey") => 60,
         _ => 5,
@@ -1178,6 +1198,11 @@ fn check(action: &Action, call: &mut Native, world: &mut dyn World) -> Result<St
         Action::Marker(_) => match super::jump::waypoint(call) {
             Some(at) => Ok(format!("marker reads {}", xyz(at))),
             None => Err(format!("no marker reads back; {}", world.jump_said())),
+        },
+        Action::Direct(row, v) => match super::cheat::ready() {
+            Some(true) => Ok(format!("{row}={v}; {}", super::cheat::note())),
+            Some(false) => Err(format!("{row}: not in this build")),
+            None => Err(format!("{row}: the image check has not run")),
         },
         Action::SaveSpot(n) => teleport::saved(*n)
             .map(|at| format!("spot {n} at {}", xyz(at)))

@@ -331,6 +331,16 @@ fn every_action_sets_shipped_rows_or_says_what_is_missing() {
         "weapon=pistol",
         "heading=90",
         "teleport=1,2,3,180",
+        "waypoint",
+        "place=dock",
+        "lastvehicle",
+        "gospot=2",
+        "savespot=1",
+        "marker=1,2,3",
+        "direct=god:on",
+        "direct=heal",
+        "direct=wanted:0",
+        "direct=never:off",
     ];
     for a in actions {
         let step = &parse(a).unwrap()[0];
@@ -345,6 +355,9 @@ fn every_action_sets_shipped_rows_or_says_what_is_missing() {
     ] {
         let e = rows(&parse(a).unwrap()[0].action).unwrap_err();
         assert!(e.contains(says), "{a}: {e}");
+    }
+    for a in ["direct=god", "direct=wanted:6", "direct=fly", "place=bridge", "gospot=4"] {
+        assert!(parse(a).is_err(), "{a}");
     }
     for (i, row) in STAGE_ROWS.iter().enumerate() {
         assert!(
