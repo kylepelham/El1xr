@@ -447,6 +447,7 @@ fn soft(action: &Action, stage: usize) -> bool {
 fn settle(action: &Action) -> u32 {
     match action {
         Action::Vehicle(_) => vehicle::LOAD_TICKS * 6,
+        Action::Ped(false) if super::vmcall::installed() => vehicle::LOAD_TICKS * 2,
         Action::Ped(true) => {
             super::pedspawn::WAIT + 4 * (super::pedspawn::TRY + super::pedspawn::LOADED_TRY) as u32 + 20
         }
@@ -1105,6 +1106,9 @@ pub fn near_deg(a: f32, b: f32) -> bool {
 fn check(action: &Action, call: &mut Native, world: &mut dyn World) -> Result<String, String> {
     if direct(action) {
         return super::cheat::take_result().unwrap_or_else(|| Err("no direct result in time".into()));
+    }
+    if matches!(action, Action::Ped(false)) && super::vmcall::installed() {
+        return super::spawn::take_result().unwrap_or_else(|| Err("no spawn result in time".into()));
     }
     match action {
         Action::Teleport { heading, .. } => {
