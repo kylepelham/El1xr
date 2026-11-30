@@ -43,12 +43,11 @@ pub(crate) fn lock<T>(m: &Mutex<T>, which: Which) -> MutexGuard<'_, T> {
     if !on() {
         return m.lock().unwrap_or_else(|e| e.into_inner());
     }
-    counted(m, which)
+    counted(m, &STATS[which as usize])
 }
 
-/// [`lock`] with the switch on.
-fn counted<T>(m: &Mutex<T>, which: Which) -> MutexGuard<'_, T> {
-    let row = &STATS[which as usize];
+/// [`lock`] with the switch on, counted in `row`.
+fn counted<'a, T>(m: &'a Mutex<T>, row: &[AtomicU64; 3]) -> MutexGuard<'a, T> {
     row[0].fetch_add(1, Relaxed);
     match m.try_lock() {
         Ok(guard) => guard,
@@ -95,20 +94,31 @@ mod tests {
 
     #[test]
     fn a_held_lock_is_counted_as_a_wait() {
+        // A row of its own; tries again while a loaded machine lets the
+        // holder let go before the other thread came to the lock.
+        static ROW: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
         let m = std::sync::Arc::new(Mutex::new(0u32));
-        let before = STATS[Which::Placed as usize][1].load(Relaxed);
-        let held = m.lock().unwrap();
-        let other = {
-            let m = m.clone();
-            std::thread::spawn(move || {
-                *counted(&m, Which::Placed) += 1;
-            })
-        };
-        std::thread::sleep(std::time::Duration::from_millis(30));
-        drop(held);
-        other.join().unwrap();
-        assert_eq!(*m.lock().unwrap(), 1);
-        assert!(STATS[Which::Placed as usize][1].load(Relaxed) > before);
+        for round in 1..=20u32 {
+            let held = m.lock().unwrap();
+            let other = {
+                let m = m.clone();
+                std::thread::spawn(move || {
+                    *counted(&m, &ROW) += 1;
+                })
+            };
+            while ROW[0].load(Relaxed) < u64::from(round) {
+                std::thread::yield_now();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10 * u64::from(round)));
+            drop(held);
+            other.join().unwrap();
+            assert_eq!(*m.lock().unwrap(), round);
+            if ROW[1].load(Relaxed) > 0 {
+                assert!(ROW[2].load(Relaxed) > 0, "a wait has a duration");
+                return;
+            }
+        }
+        panic!("a held lock was never counted as a wait");
     }
 
     #[test]
