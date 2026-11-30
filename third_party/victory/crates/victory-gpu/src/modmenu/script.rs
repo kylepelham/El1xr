@@ -401,8 +401,25 @@ pub fn rows(action: &Action) -> Result<Vec<(&'static str, String)>, String> {
     })
 }
 
+/// Actions [`super::cheat`] runs when `VICTORY_TRAINER_DIRECT=1`: no finder stage needed, and
+/// checked by its own outcome.
+fn direct(action: &Action) -> bool {
+    super::cheat::enabled()
+        && matches!(
+            action,
+            Action::Vehicle(_)
+                | Action::Weapon(_)
+                | Action::Invincible(_)
+                | Action::Wanted(_)
+                | Action::HealthFull
+        )
+}
+
 /// The finder stages ([`finder::STAGES`]) an action needs.
 pub fn needs(action: &Action) -> &'static [usize] {
+    if direct(action) {
+        return &[];
+    }
     match action {
         Action::Teleport { heading: None, .. } => &[0],
         Action::Teleport { .. } => &[0, 6],
@@ -1086,6 +1103,9 @@ pub fn near_deg(a: f32, b: f32) -> bool {
 
 /// Reads back what an action set: what it reads, or why it failed.
 fn check(action: &Action, call: &mut Native, world: &mut dyn World) -> Result<String, String> {
+    if direct(action) {
+        return super::cheat::take_result().unwrap_or_else(|| Err("no direct result in time".into()));
+    }
     match action {
         Action::Teleport { heading, .. } => {
             let (aim, now) = world.landed().ok_or(

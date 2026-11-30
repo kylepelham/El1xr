@@ -30,6 +30,46 @@ pub const COLLECTIONS: [(&str, u32); 6] = [
     ("rifle", 0xb718_0766),
     ("revolver", 0x4bd7_8a34),
 ];
+/// Distances (metres) tried along the camera, then to the sides and behind, for ground near the
+/// player's height: a car needs more room than a ped.
+pub const CAR_STEPS: [f32; 4] = [6.0, 8.0, 5.0, 10.0];
+pub const PED_STEPS: [f32; 4] = [3.0, 4.0, 2.5, 6.0];
+/// Ground counts as land when it is this far below or above the player's feet at most (water:
+/// the probe meets the sea floor further down).
+pub const LAND_BELOW: f32 = 2.5;
+pub const LAND_ABOVE: f32 = 3.0;
+pub const PROBE_ABOVE: f32 = 10.0;
+pub const CAR_LIFT: f32 = 0.6;
+pub const PED_LIFT: f32 = 0.2;
+
+/// The first spot with land under it: each distance in `steps` along `dir` (made level and unit),
+/// then left, right and behind. `ground(x, y)` probes the ground height there.
+pub fn land_spot(
+    p: [f32; 3],
+    dir: [f32; 2],
+    steps: &[f32],
+    mut ground: impl FnMut(f32, f32) -> Option<f32>,
+) -> Option<[f32; 3]> {
+    let n = (dir[0] * dir[0] + dir[1] * dir[1]).sqrt();
+    let [dx, dy] = if n > 1e-3 {
+        [dir[0] / n, dir[1] / n]
+    } else {
+        [1.0, 0.0]
+    };
+    for [ux, uy] in [[dx, dy], [-dy, dx], [dy, -dx], [-dx, -dy]] {
+        for &d in steps {
+            let (x, y) = (p[0] + ux * d, p[1] + uy * d);
+            if let Some(g) = ground(x, y)
+                && g >= p[2] - LAND_BELOW
+                && g <= p[2] + LAND_ABOVE
+            {
+                return Some([x, y, g]);
+            }
+        }
+    }
+    None
+}
+
 /// Spawns go this far apart along the camera so two in a row do not overlap.
 pub const VEHICLE_AHEAD: f32 = 2.0;
 
@@ -300,22 +340,40 @@ pub fn tick(call: &mut Native) {
         Want::Vehicle(m) | Want::Ped(m) => {
             let Some(p) = coords(call, me) else { return };
             let ahead = vehicle::in_view(p, vehicle::camera_forward());
-            match want {
-                Want::Vehicle(_) => {
-                    let far = [
-                        p[0] + (ahead[0] - p[0]) * VEHICLE_AHEAD,
-                        p[1] + (ahead[1] - p[1]) * VEHICLE_AHEAD,
-                        ahead[2],
-                    ];
-                    Some(Job::Script {
-                        offset: vmcall::VEHICLE,
-                        args: vehicle_args(m, far, 0.0),
-                    })
+            let dir = [ahead[0] - p[0], ahead[1] - p[1]];
+            let car = matches!(want, Want::Vehicle(_));
+            let steps: &[f32] = if car { &CAR_STEPS } else { &PED_STEPS };
+            let spot = land_spot(p, dir, steps, |x, y| {
+                super::jump::ground_z(call, x, y, p[2] + PROBE_ABOVE)
+            });
+            let at = match spot {
+                Some(g) => [g[0], g[1], g[2] + if car { CAR_LIFT } else { PED_LIFT }],
+                None if car => [
+                    p[0] + dir[0] * VEHICLE_AHEAD,
+                    p[1] + dir[1] * VEHICLE_AHEAD,
+                    ahead[2],
+                ],
+                None => ahead,
+            };
+            tracing::info!(
+                "mod menu: spawn spot {} ({})",
+                show(at),
+                if spot.is_some() {
+                    "ground found"
+                } else {
+                    "no ground near: ahead"
                 }
-                _ => Some(Job::Script {
+            );
+            if car {
+                Some(Job::Script {
+                    offset: vmcall::VEHICLE,
+                    args: vehicle_args(m, at, 0.0),
+                })
+            } else {
+                Some(Job::Script {
                     offset: vmcall::PED_WRAPPER,
-                    args: ped_args(m, ahead, 0.0),
-                }),
+                    args: ped_args(m, at, 0.0),
+                })
             }
         }
     };
@@ -339,6 +397,26 @@ pub fn tick(call: &mut Native) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_spawn_spot_needs_land_near_the_players_height() {
+        let p = [0.0, 0.0, 5.0];
+        // Water ahead (the sea floor at -3), land to the left (y > 0).
+        let ground = |_x: f32, y: f32| Some(if y > 1.0 { 5.2 } else { -3.0 });
+        let at = land_spot(p, [1.0, 0.0], &PED_STEPS, ground).unwrap();
+        assert!((at[0]).abs() < 1e-4 && (at[1] - 3.0).abs() < 1e-4, "{at:?}");
+        assert!((at[2] - 5.2).abs() < 1e-4);
+        assert_eq!(
+            land_spot(p, [0.0, 2.0], &CAR_STEPS, |_, _| Some(5.0)),
+            Some([0.0, 6.0, 5.0])
+        );
+        assert_eq!(land_spot(p, [1.0, 0.0], &CAR_STEPS, |_, _| None), None);
+        assert_eq!(
+            land_spot(p, [1.0, 0.0], &CAR_STEPS, |_, _| Some(9.0)),
+            None,
+            "a roof above"
+        );
+    }
 
     #[test]
     fn collections_by_name_or_hash() {
