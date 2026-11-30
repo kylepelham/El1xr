@@ -13,8 +13,13 @@
 //! the first free aligned run that fits, from where the last one in that window ended, wrapping
 //! once; the reservation is then made at that base with no address requirements, which the
 //! kernel places without a search. Another thread taking the run in between: the walk goes on
-//! past it, a few times. Nothing found or every try lost: the caller makes the constrained call
-//! as before. Top-down requests stay with the kernel.
+//! past it, a few times; every try lost (room seen each time): the caller makes the constrained
+//! call as before. A window the walk found with no run that fits is refused here
+//! (`ERROR_NOT_ENOUGH_MEMORY`, a null result, as the console and Windows refuse it), never handed
+//! to the constrained call: trustno1 #3787 (Lyrnc; repro rlenci99) shows that call with no run
+//! that fits in a window of 1 GiB or more staying in the kernel for good, the process unkillable,
+//! only a power-off clearing it. Our reservations take turns ([`SEARCHES`]) so one of ours cannot
+//! take the run another has just seen. Top-down requests stay with the kernel.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -56,23 +61,39 @@ pub(super) struct Region {
     pub free: bool,
 }
 
-/// Reservations placed by our search, those that fell back to the kernel's, and the
-/// microseconds our walks took.
-static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Reservations placed by our search, those that fell back to the kernel's (room seen, every try
+/// lost), those refused because the window had no run that fits, and the microseconds our walks
+/// took.
+static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-/// Counts one reservation; says the totals at the 1st, 4th, 16th, ... reservation and at the
-/// 1st, 2nd, 4th, ... fall-back.
-fn count(placed: bool, us: u64) {
-    let k = usize::from(!placed);
+/// What [`reserve`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Reserved {
+    /// Reserved here.
+    At(*mut c_void),
+    /// The window has no free run that fits: refuse, never make the constrained call.
+    Full,
+    /// Room seen every time, every try lost to another thread: the constrained call may run.
+    Lost,
+}
+
+/// Our reservations, one at a time: between the walk that saw a run and the call that takes it,
+/// none of ours takes it.
+static SEARCHES: Mutex<()> = Mutex::new(());
+
+/// Counts one outcome (0 placed, 1 fell back, 2 refused full); says the totals at the 1st, 4th,
+/// 16th, ... reservation and at the 1st, 2nd, 4th, ... fall-back or refusal.
+fn count(k: usize, us: u64) {
     let mine = COUNTS[k].fetch_add(1, Relaxed) + 1;
-    let walk_us = COUNTS[2].fetch_add(us, Relaxed) + us;
-    let [placed_n, fell_back] = [0, 1].map(|k| COUNTS[k].load(Relaxed));
-    let n = placed_n + fell_back;
+    let walk_us = COUNTS[3].fetch_add(us, Relaxed) + us;
+    let [placed, fell_back, refused_full] = [0, 1, 2].map(|k| COUNTS[k].load(Relaxed));
+    let n = placed + fell_back + refused_full;
     let power_of_4 = n.is_power_of_two() && n.trailing_zeros() % 2 == 0;
-    if power_of_4 || !placed && mine.is_power_of_two() {
+    if power_of_4 || k != 0 && mine.is_power_of_two() {
         tracing::info!(
-            placed = placed_n,
+            placed,
             fell_back,
+            refused_full,
             walk_us,
             "xmem own search (VICTORY_XMEM_OWN_SEARCH=1): title reservations placed by our search of the window, not the kernel's"
         );
@@ -165,11 +186,17 @@ pub(super) fn reserve(
     lowest: usize,
     highest: usize,
     align: usize,
-) -> Option<*mut c_void> {
+) -> Reserved {
+    let _turn = SEARCHES.lock().unwrap_or_else(|e| e.into_inner());
     let started = std::time::Instant::now();
-    let at = place(size, kind, protect, lowest, highest, align);
-    count(at.is_some(), started.elapsed().as_micros() as u64);
-    at
+    let r = place(size, kind, protect, lowest, highest, align);
+    let k = match r {
+        Reserved::At(_) => 0,
+        Reserved::Lost => 1,
+        Reserved::Full => 2,
+    };
+    count(k, started.elapsed().as_micros() as u64);
+    r
 }
 
 fn place(
@@ -179,7 +206,7 @@ fn place(
     lowest: usize,
     highest: usize,
     align: usize,
-) -> Option<*mut c_void> {
+) -> Reserved {
     let align = align.max(GRANULE);
     let window = (lowest, highest);
     let mut from = NEXT
@@ -189,7 +216,9 @@ fn place(
         .copied()
         .unwrap_or(lowest);
     for _ in 0..TRIES {
-        let base = find_wrapping(query, lowest, highest, size, align, from)?;
+        let Some(base) = find_wrapping(query, lowest, highest, size, align, from) else {
+            return Reserved::Full;
+        };
         // SAFETY: a reservation at a base we chose, with no extended parameters.
         let at = unsafe {
             VirtualAlloc2(
@@ -206,12 +235,22 @@ fn place(
             NEXT.lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(window, base.saturating_add(size));
-            return Some(at);
+            return Reserved::At(at);
         }
         // Taken since the walk: on past it.
         from = base.saturating_add(align);
     }
-    None
+    Reserved::Lost
+}
+
+#[cfg(test)]
+impl Reserved {
+    fn at(self) -> *mut c_void {
+        match self {
+            Reserved::At(at) => at,
+            other => panic!("not reserved: {other:?}"),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -322,15 +361,14 @@ mod tests {
         let (lo, hi) = (1usize << 32, (1usize << 40) - 1);
         let mut kept = Vec::new();
         for (size, align) in [(64 << 20, 0usize), (3 * G, G), (8 << 20, 2 << 20)] {
-            let at = reserve(size, MEM_RESERVE, PAGE_NOACCESS, lo, hi, align).expect("reserved")
-                as usize;
+            let at = reserve(size, MEM_RESERVE, PAGE_NOACCESS, lo, hi, align).at() as usize;
             assert!(at >= lo && at + size - 1 <= hi, "{at:#x} in the window");
             assert_eq!(at % align.max(GRANULE), 0, "{at:#x} aligned to {align:#x}");
             kept.push(at);
         }
         // the next walk starts past the last: a second reservation does not overlap the first
-        let a = reserve(G, MEM_RESERVE, PAGE_NOACCESS, lo, hi, 0).expect("reserved") as usize;
-        let b = reserve(G, MEM_RESERVE, PAGE_NOACCESS, lo, hi, 0).expect("reserved") as usize;
+        let a = reserve(G, MEM_RESERVE, PAGE_NOACCESS, lo, hi, 0).at() as usize;
+        let b = reserve(G, MEM_RESERVE, PAGE_NOACCESS, lo, hi, 0).at() as usize;
         assert_ne!(a, b);
         kept.extend([a, b]);
         for at in kept {
@@ -362,10 +400,42 @@ mod tests {
             )
         } as usize;
         assert_eq!(taken, first);
-        let at = reserve(G, MEM_RESERVE, PAGE_NOACCESS, lo, hi, 0).expect("reserved") as usize;
+        let at = reserve(G, MEM_RESERVE, PAGE_NOACCESS, lo, hi, 0).at() as usize;
         assert_ne!(at, first);
         assert!(at >= lo && at <= hi);
         for p in [taken, at] {
+            // SAFETY: our own reservations.
+            unsafe { VirtualFree(p as *mut c_void, 0, MEM_RELEASE) };
+        }
+    }
+
+    #[test]
+    fn a_window_with_no_run_that_fits_is_refused_not_searched() {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualFree};
+        // a window of our own, filled whole
+        let lo = 0x7d_0000_0000usize;
+        let len = 16 << 20;
+        let hi = lo + len - 1;
+        // SAFETY: a reservation at a free base (the test's own window).
+        let filled = unsafe {
+            VirtualAlloc2(GetCurrentProcess(), lo as *const c_void, len, MEM_RESERVE, PAGE_NOACCESS, std::ptr::null_mut(), 0)
+        } as usize;
+        assert_eq!(filled, lo, "the test's window is free");
+        let started = std::time::Instant::now();
+        assert_eq!(reserve(G, MEM_RESERVE, PAGE_NOACCESS, lo, hi, 0), Reserved::Full);
+        assert!(started.elapsed() < std::time::Duration::from_secs(1), "refused at once");
+        // a run that is free but too small: still full
+        // SAFETY: our own reservation.
+        unsafe { VirtualFree(filled as *mut c_void, 0, MEM_RELEASE) };
+        // SAFETY: as above.
+        let half = unsafe {
+            VirtualAlloc2(GetCurrentProcess(), lo as *const c_void, len - G, MEM_RESERVE, PAGE_NOACCESS, std::ptr::null_mut(), 0)
+        } as usize;
+        assert_eq!(half, lo);
+        assert_eq!(reserve(2 * G, MEM_RESERVE, PAGE_NOACCESS, lo, hi, 0), Reserved::Full);
+        let one = reserve(G, MEM_RESERVE, PAGE_NOACCESS, lo, hi, 0).at() as usize;
+        assert_eq!(one, lo + len - G, "the last granule fits");
+        for p in [half, one] {
             // SAFETY: our own reservations.
             unsafe { VirtualFree(p as *mut c_void, 0, MEM_RELEASE) };
         }
