@@ -3136,6 +3136,8 @@ impl State {
         let cut_began = std::time::Instant::now();
         let slots = crate::heap_pass_cap::cut(ranges, slots, |i| host.left_to_draws_now(i));
         let cut_us = cut_began.elapsed().as_micros() as u64;
+        // `VICTORY_HEAP_PASS_CAP_US`: what the slots taken in cost, for the next passes' budget.
+        let taking_began = std::time::Instant::now();
         // Whether the device was there before the pass: a view that removes
         // it is named below.
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -3376,6 +3378,7 @@ impl State {
         let spread_pending = ranges.spread_pending();
         drop(kept);
         times.spans = spanning.elapsed().as_micros() as u64;
+        crate::heap_pass_time::note(slots.len(), taking_began.elapsed().as_micros() as u64);
         crate::heap_pass_split::line(slots.len(), all, net, threads, counts, copies, times);
         pass_tabled::line();
         crate::heap_span_counts::line();
