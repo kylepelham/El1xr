@@ -100,10 +100,7 @@ pub(crate) fn write(ask: Ask, w: usize, h: usize, mut rgb: Vec<u8>) {
     if let Some((bm, drawn_for)) = &ask.menu {
         compose(&mut rgb, w, h, bm, *drawn_for);
     }
-    let dir = std::env::var_os("VICTORY_SNAP_DIR").map_or_else(
-        || std::path::PathBuf::from("snaps"),
-        std::path::PathBuf::from,
-    );
+    let dir = crate::snap::folder();
     let path = dir.join(&ask.name);
     let png = crate::screenshot::encode_png(w as u32, h as u32, &rgb);
     let menu = if ask.menu.is_some() {

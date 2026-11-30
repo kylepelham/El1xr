@@ -138,6 +138,14 @@ const STAGE_WHAT: [&str; 9] = [
 /// later ones, and a crash leaves its candidate in the trying marker (`found::take_trying`).
 pub const PROBING: [usize; 5] = [1, 5, 6, 7, 8];
 pub const PROBE_VAR: &str = "VICTORY_TRAINER_PROBE";
+/// [`PROBE_VAR`], live: the game thread takes a change at its next step ([`tick`]), so a step
+/// given after it is set may run a probing finder held back before.
+static PROBE: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_TRAINER_PROBE");
+
+/// Whether the probing finders may run now ([`PROBE`]).
+pub fn probe_wanted() -> bool {
+    PROBE.get_bool()
+}
 
 /// A finder gets this long before the script gives up on it and goes on.
 pub const FINDER_TIMEOUT_S: f64 = 300.0;
@@ -1301,7 +1309,7 @@ pub fn init() {
             }
             let t = super::model::Trainer::new(super::model::OPTIONS, &super::QUEUE);
             let mut runner = Runner::new(steps);
-            runner.probe = std::env::var(PROBE_VAR).is_ok_and(|v| v.trim() == "1");
+            runner.probe = probe_wanted();
             *RUNNER.lock().unwrap_or_else(|e| e.into_inner()) = Some((runner, t));
         }
         Err(e) => tracing::warn!("trainer script: {VAR} refused ({e}); nothing runs"),
@@ -1324,6 +1332,7 @@ pub fn tick(call: &mut Native) {
         world: crate::load_rate::world_ms().map(|w| ms.saturating_sub(w) as f64 / 1000.0),
         launch: ms as f64 / 1000.0,
     };
+    runner.probe = probe_wanted();
     let pushed = std::mem::take(&mut *PUSHED.lock().unwrap_or_else(|e| e.into_inner()));
     if !pushed.is_empty() {
         runner.append(pushed, now);

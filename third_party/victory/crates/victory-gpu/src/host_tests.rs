@@ -25,6 +25,7 @@ fn fresh_open_lists_record_and_run_after_each_way_out() {
     use crate::fresh_open::{NO, OPEN, leave_open, title_reset, touched};
     use std::sync::atomic::Ordering::Relaxed;
     let Some(host) = host() else { return };
+    let _level = crate::gpucost::TEST_LEVEL.lock().unwrap_or_else(|e| e.into_inner());
     if crate::gpucost::on() {
         return;
     }

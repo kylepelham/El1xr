@@ -823,3 +823,9 @@ fn appended_steps_run_after_the_rest_with_times_from_when_they_came() {
     assert_eq!(log.iter().filter(|l| l.starts_with("trainer script: where ok")).count(), 2, "{log:?}");
     assert!(runner.exit && runner.done());
 }
+
+#[test]
+fn probing_is_live() {
+    assert_eq!(PROBE.name(), PROBE_VAR);
+    victory_core::settings::check_live(PROBE_VAR, "1", probe_wanted, false, true);
+}
