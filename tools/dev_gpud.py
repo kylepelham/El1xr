@@ -696,13 +696,20 @@ def bump(root: Path, rid: str, priority: str | None = None) -> bool:
 
 
 def recover(root: Path) -> list[str]:
-    """Answers the requests a stopped daemon left in hand (`queue/*.taken`) as failed, keeping any live part
-    (`results/<id>/partial.json`); their ids."""
+    """Answers the requests a stopped daemon left in hand (`queue/*.taken`); their ids. One a group launch had
+    already served (its whole live answer in `results/<id>/partial.json`, waiting for the launch's numbers) keeps
+    that answer, ok or not, with a note (19:51: glassfix served ok, then marked failed when gpud stopped mid-group);
+    only the one actually in hand is failed, keeping any live part."""
     out = []
     for taken in sorted((root / "queue").glob("*.taken")):
         req = dev_serve.read_json(taken) or {"id": taken.stem}
         partial = dev_serve.read_json(root / "results" / req["id"] / "partial.json") or {}
-        if not (root / "results" / f"{req['id']}.json").exists():
+        if (root / "results" / f"{req['id']}.json").exists():
+            pass
+        elif "ok" in partial:
+            notes = [*partial.get("notes", []), "gpud stopped before its launch ended: no launch numbers (session)"]
+            dev_serve.write_result(root, {**partial, "notes": notes})
+        else:
             fail_request(root, req, "gpud stopped while serving it (resubmit it)", {"partial": partial} if partial else None)
         taken.unlink(missing_ok=True)
         out.append(req["id"])
@@ -786,12 +793,14 @@ class Group:
                 r["session_grep"] = greps[rid]
             if dev_session.times_of(w["req"]):
                 r["session_snaps"] = self.schedule.answer(w["req"], self.root / "results" / rid)
-            if error:
-                mine = error if culprit in (None, rid) else (
-                    f"game died in group with {culprit} ({error}); this request was served before it: resubmit")
-                if culprit is None:
-                    mine = f"game died in this group's launch ({error}); resubmit"
-                r.update(ok=False, error=f"{r.get('error') or ''}{'; ' if r.get('error') else ''}{mine}")
+            if error and culprit == rid:
+                r.update(ok=False, error=f"{r.get('error') or ''}{'; ' if r.get('error') else ''}{error}")
+            elif error:
+                # Served whole before the game died: its own answer stands (19:51); the launch's numbers may not.
+                r.setdefault("notes", []).append(
+                    f"the game died later in this launch ({error}"
+                    + (f", with {culprit} in hand" if culprit else "") + "): the session numbers cover a launch "
+                    "that did not end normally")
             dev_serve.write_result(self.root, r)
             (self.root / "queue" / f"{rid}.taken").unlink(missing_ok=True)
         ids = list(self.waiting)

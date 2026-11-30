@@ -694,7 +694,7 @@ def test_a_crash_in_a_group_fails_that_group_once_retries_the_rest_once_and_gpud
     assert result(root, reqs["live"]["id"])["ok"]
     a, b, c, d = (result(root, reqs[k]["id"]) for k in "abcd")
     assert "unhandled_exception_0xc0000005" in b["error"] and "group with" not in b["error"]
-    assert not a["ok"] and f"game died in group with {reqs['b']['id']}" in a["error"]
+    assert a["ok"] and any(f"with {reqs['b']['id']} in hand" in n for n in a["notes"]), "served whole: it stands"
     assert not c["ok"] and "unhandled_exception" in c["error"]
     assert not d["ok"] and "crashed in two launches" in d["error"], "not launched a third time"
     st = json.loads((root / "status.json").read_text())
@@ -2084,3 +2084,19 @@ def test_gpud_status_shows_the_oldest_wait(tmp_path):
     submit_at(root, time.time() - 1500, sets={"VICTORY_A": "1"}, measure=2)
     text = "\n".join(dev_gpud.status_lines(root, train))
     assert "queue: 1, oldest waited 25 min (aged past" in text
+
+
+def test_recover_keeps_the_answer_of_a_group_request_already_served(tmp_path):
+    root = tmp_path / "serve"
+    dev_serve.dirs(root)
+    served, hand = submit(root, measure=5), submit(root, measure=5)
+    for r in (served, hand):
+        os.replace(root / "queue" / f"{r['id']}.json", root / "queue" / f"{r['id']}.taken")
+    (root / "results" / served["id"]).mkdir()
+    (root / "results" / served["id"] / "partial.json").write_text(json.dumps(
+        {"id": served["id"], "ok": True, "error": None, "measure": {"fps": 31}}), encoding="utf-8")
+    assert sorted(dev_gpud.recover(root)) == sorted([served["id"], hand["id"]])
+    s = json.loads((root / "results" / f"{served['id']}.json").read_text())
+    assert s["ok"] and s["measure"]["fps"] == 31 and "no launch numbers" in s["notes"][-1]
+    h = json.loads((root / "results" / f"{hand['id']}.json").read_text())
+    assert not h["ok"] and "gpud stopped while serving it" in h["error"]
