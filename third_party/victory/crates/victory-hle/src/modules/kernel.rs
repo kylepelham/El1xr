@@ -52,10 +52,8 @@ pub extern "system" fn GetModuleFileNameW(module: *mut c_void, out: *mut u16, si
         return host::get_module_file_name_w(module, out, size);
     };
     let wide: Vec<u16> = path.encode_utf16().collect();
-    // SAFETY: the title passes a buffer of `size` characters.
-    copy_truncated(&wide, unsafe {
-        std::slice::from_raw_parts_mut(out, size as usize)
-    })
+    // SAFETY: the title passes a buffer of `size` characters (or null).
+    copy_truncated(&wide, unsafe { title_buffer(out, size) })
 }
 
 /// See [`GetModuleFileNameW`].
@@ -63,10 +61,21 @@ pub extern "system" fn GetModuleFileNameA(module: *mut c_void, out: *mut u8, siz
     let Some(path) = title_path(module) else {
         return host::get_module_file_name_a(module, out, size);
     };
-    // SAFETY: the title passes a buffer of `size` bytes.
-    copy_truncated(path.as_bytes(), unsafe {
-        std::slice::from_raw_parts_mut(out, size as usize)
-    })
+    // SAFETY: the title passes a buffer of `size` bytes (or null).
+    copy_truncated(path.as_bytes(), unsafe { title_buffer(out, size) })
+}
+
+/// The title's buffer of `size` elements; empty for a null one (#506), so the call fails
+/// with `ERROR_INSUFFICIENT_BUFFER` instead of writing through null.
+///
+/// # Safety
+/// A non-null `out` points to `size` writable elements.
+unsafe fn title_buffer<'a, T>(out: *mut T, size: u32) -> &'a mut [T] {
+    if out.is_null() {
+        return &mut [];
+    }
+    // SAFETY: as the caller promises.
+    unsafe { std::slice::from_raw_parts_mut(out, size as usize) }
 }
 
 fn title_path(module: *mut c_void) -> Option<String> {
@@ -740,6 +749,18 @@ mod host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (#506) A null buffer with a size is an empty one: nothing is written and the call fails.
+    #[test]
+    fn a_null_name_buffer_fails_the_call() {
+        let out = unsafe { title_buffer::<u16>(std::ptr::null_mut(), 260) };
+        assert!(out.is_empty());
+        assert_eq!(copy_truncated_as(&[1u16, 2], out, false), 0);
+        let mut room = [0u8; 4];
+        let out = unsafe { title_buffer(room.as_mut_ptr(), 4) };
+        assert_eq!(copy_truncated_as(b"ab", out, false), 2);
+        assert_eq!(&room, b"ab\0\0");
+    }
 
     /// A title-chosen exit's line names the call, the code and the caller,
     /// and the code the host exits with. The text is the one the harness
