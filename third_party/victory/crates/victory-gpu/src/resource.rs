@@ -1850,7 +1850,12 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         {
             prefill = Some(found);
         }
-        if prefill.is_none() && shape_fits && r.host.placed.load(Relaxed) && crate::tiles::wanted()
+        // (`VICTORY_BAKE_SOURCES_WHOLE=1`: a bake draw's own texture is made whole.)
+        if prefill.is_none()
+            && shape_fits
+            && r.host.placed.load(Relaxed)
+            && crate::tiles::wanted()
+            && !crate::bake_whole::making()
         {
             let bytes = footprint(&r.desc).map_or(0, |f| f.size);
             let start = r.data() as u64;

@@ -115,6 +115,8 @@ mod table_prof;
 #[cfg(windows)]
 mod bake_watch;
 #[cfg(windows)]
+mod bake_whole;
+#[cfg(windows)]
 mod bake_why;
 #[cfg(windows)]
 mod bake_zero;
