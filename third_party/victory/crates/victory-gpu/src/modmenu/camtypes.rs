@@ -18,6 +18,11 @@ pub const REGISTRY_RVA: usize = 0xab5_d090;
 /// The class every camera type's metadata derives from.
 pub const CAMERA_CLASS: u32 = 0xd708_2681;
 
+/// The byte the create tests for 1 before its lookup (`+0x5a734c6`; 0: every create gives -1).
+pub const READY_RVA: usize = 0xab7_f998;
+/// The count of the class factory map the lookup's object is made through (`+0x11c5f16`).
+pub const FACTORIES_RVA: usize = 0x801_28e8;
+
 const MAX_STORES: u64 = 1 << 16;
 const MAX_BUCKETS: u64 = 1 << 22;
 const MAX_CHAIN: usize = 256;
@@ -139,6 +144,13 @@ pub fn order(kinds: &[Kind]) -> Vec<(u32, u32)> {
     let mut v: Vec<&Kind> = kinds.iter().filter(|k| !k.names.is_empty()).collect();
     v.sort_by_key(|k| (std::cmp::Reverse(children(k.class)), k.names.len(), k.class));
     v.iter().map(|k| (k.names[0], k.class)).collect()
+}
+
+/// What the create checks before and after its lookup, for when every type gives -1.
+pub fn diag(read: Read, base: usize) -> String {
+    let ready = le(read, base + READY_RVA, 1).map_or_else(|| "?".into(), |v| v.to_string());
+    let factories = le(read, base + FACTORIES_RVA, 4).map_or_else(|| "?".into(), |v| v.to_string());
+    format!("ready byte {ready} (want 1), {factories} class factories")
 }
 
 /// The scan's log line.

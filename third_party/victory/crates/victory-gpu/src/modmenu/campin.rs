@@ -508,6 +508,7 @@ pub fn tick(call: &mut Native) {
     let want = live.switch.1.or(live.script);
     let mut scan = || {
         let base = super::image_base().ok_or("image base not known")?;
+        tracing::info!("trainer cam: create checks: {}", super::camtypes::diag(&super::vehicle::live_read, base));
         super::camtypes::scan(&super::vehicle::live_read, base)
     };
     live.pin.tick(want, &mut lent, &mut scan, &mut |l| tracing::info!("{l}"));
