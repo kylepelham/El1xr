@@ -3145,9 +3145,14 @@ impl State {
         // of one frame is seen a frame late.
         static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
         let frame = crate::frame::current();
-        if FRAME.swap(frame, Ordering::Relaxed) == frame {
+        // (`VICTORY_HEAP_PASS_UNSENT`) Again while this frame's pass list is unsent.
+        let list_at = std::ptr::from_ref(list) as usize;
+        let ran_this_frame = FRAME.swap(frame, Ordering::Relaxed) == frame;
+        let again = crate::heap_order::reads(list_at, frame, ran_this_frame);
+        if ran_this_frame && !again {
             return Some(gpu);
         }
+        crate::heap_order::ran(list_at, frame);
         let started = std::time::Instant::now();
         // `VICTORY_HEAP_SLOT_SAME`: the copy tables as this pass begins, before any lookup of it.
         let same_mode = crate::descriptor::host::slot_same::mode();

@@ -51,6 +51,8 @@ mod short_remap;
 mod slice_len;
 mod stage_unlocked;
 pub(crate) mod staged_ask;
+pub(crate) mod stage_first;
+pub(crate) mod detile_retry;
 mod stale_audit;
 mod staging_flight;
 pub(crate) mod stream_ahead;
@@ -2079,6 +2081,7 @@ impl Staging {
         let start = self.memory as usize;
         let mut last = waited(0, || self.last.lock().unwrap_or_else(|e| e.into_inner()));
         let last = &mut *last;
+        detile_retry::forget(self.resource, &mut last.hash, &mut last.asked);
         let asked_before = last.asked;
         if let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, false))
         {
@@ -2444,6 +2447,8 @@ impl Staging {
                     .detile(tiled, mip, slice, linear, pitch, pitch * rows as usize)
             {
                 tracing::warn!(?e, mip, slice, "texture not detiled");
+                // (`VICTORY_DETILE_RETRY`) Read and detiled again at the next refresh.
+                detile_retry::failed(self.resource, detile_retry::on());
                 if data == self.data {
                     // SAFETY: our own buffer's mapping of `bytes`, under `last`.
                     unsafe { self.unzeroed.detiled(data, self.bytes as usize, Some(footprint.Offset as usize)) };
@@ -3107,27 +3112,40 @@ fn build_staging_untimed(
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
     let (first, size) = staged_part(&layout, u32::from(d.MipLevels), first);
-    let count = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
-        u32::from(d.MipLevels)
-    } else {
-        u32::from(d.MipLevels) * u32::from(d.DepthOrArraySize) - first
-    };
+    let three_d = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    stage_first::note(three_d, u32::from(d.DepthOrArraySize), first);
+    // (`VICTORY_STAGE_FIRST_FIX`) The runs of subresources the parts are, laid out in a row.
+    let runs = stage_first::runs(
+        three_d,
+        u32::from(d.MipLevels),
+        u32::from(d.DepthOrArraySize),
+        first,
+        stage_first::on(),
+    );
+    let count: u32 = runs.iter().map(|r| r.1).sum();
     let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); count as usize];
     let mut rows = vec![0u32; count as usize];
     let mut row_bytes = vec![0u64; count as usize];
-    let mut total = 0;
-    // SAFETY: outputs for `count` subresources.
-    unsafe {
-        host.device.GetCopyableFootprints(
-            &d,
-            first,
-            count,
-            0,
-            Some(footprints.as_mut_ptr()),
-            Some(rows.as_mut_ptr()),
-            Some(row_bytes.as_mut_ptr()),
-            Some(&mut total),
-        );
+    let mut total = 0u64;
+    let mut at = 0usize;
+    for (from, n) in runs {
+        let base = total.next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT));
+        let mut run_total = 0;
+        // SAFETY: outputs for `n` subresources, inside the vectors of `count`.
+        unsafe {
+            host.device.GetCopyableFootprints(
+                &d,
+                from,
+                n,
+                base,
+                Some(footprints.as_mut_ptr().add(at)),
+                Some(rows.as_mut_ptr().add(at)),
+                Some(row_bytes.as_mut_ptr().add(at)),
+                Some(&mut run_total),
+            );
+        }
+        total = if at == 0 { run_total } else { base + run_total };
+        at += n as usize;
     }
     // On the card's way (`VICTORY_GPU_DETILE=1`): its dispatches and buffer,
     // and the staging buffer holds the bytes as laid out, the mask and tables.

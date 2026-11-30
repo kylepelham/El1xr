@@ -91,6 +91,8 @@ mod reflect_fallback;
 mod pick_own;
 #[cfg(windows)]
 mod mip_copy;
+#[cfg(windows)]
+mod heap_order;
 mod twin_close;
 mod query_guard;
 #[cfg_attr(not(windows), allow(dead_code))]

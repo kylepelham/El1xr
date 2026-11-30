@@ -422,6 +422,18 @@ fn arm_log(resource: usize, at: usize, desc: &D3D12_RESOURCE_DESC, size: usize, 
 /// Texture copy-backs landed in title memory since the last frame line.
 pub(crate) static LANDED: AtomicU64 = AtomicU64::new(0);
 
+/// (#425, audit #8) Read-backs dropped: the buffer would not map; a subresource's texels ran
+/// past the bytes read back (the buffer is sized to every pitched extent, so none expected).
+static LOST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The line for [`LOST`], when any were dropped since the last.
+pub(crate) fn log_lost() {
+    let [map, short] = LOST.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    if map + short > 0 {
+        tracing::warn!(map, short, "texture read-backs dropped (a failed Map, or texels past the bytes read back)");
+    }
+}
+
 /// Texture copy-backs replaced by a newer copy of the same allocation before
 /// the background writer got to them.
 static REPLACED: AtomicU64 = AtomicU64::new(0);
@@ -565,6 +577,8 @@ pub(crate) fn land(back: &Back) {
     // created with at least `buffer_bytes` bytes.
     let data = unsafe {
         if buffer.resource.Map(0, None, Some(&mut mapped)).is_err() || mapped.is_null() {
+            // (#425, audit #8) Counted: a read-back dropped here was silent.
+            LOST[0].fetch_add(1, Ordering::Relaxed);
             return;
         }
         let bytes = std::slice::from_raw_parts(mapped.cast::<u8>().cast_const(), back.buffer_bytes)
@@ -604,6 +618,7 @@ fn write(back: &Landing) {
         let len = pitch * rows as usize * f.Depth as usize;
         let off = footprint.Offset as usize;
         let Some(linear) = back.data.get(off..off.saturating_add(len)) else {
+            LOST[1].fetch_add(1, Ordering::Relaxed);
             tiled_ok = false;
             break;
         };
