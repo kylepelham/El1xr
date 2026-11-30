@@ -4149,8 +4149,18 @@ impl Host {
                 work.fetched = self
                     .shared_buffer(size)
                     .map(|(buffer, data)| (buffer, data as usize, size));
+                if work.fetched.is_none() && crate::upload_survive::on() {
+                    work.fetched = crate::upload_survive::fetch_buffer("a fetch", total as u64, 0, |n| self.shared_buffer(n))
+                        .map(|((buffer, data), n)| (buffer, data as usize, n));
+                }
             }
             let Some((fetched, data, _)) = &work.fetched else {
+                // (lowmem #463, `VICTORY_UPLOAD_REFUSAL_SURVIVE`) None after relief and one try
+                // (no wait under the submission lock).
+                if crate::upload_survive::on() {
+                    crate::upload_survive::fetch_skipped(total as u64);
+                    return;
+                }
                 fail(format_args!(
                     "no memory to fetch what shaders wrote to the card's memory ({total} bytes)"
                 ));
