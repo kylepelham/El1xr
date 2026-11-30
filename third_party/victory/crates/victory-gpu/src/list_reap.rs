@@ -33,7 +33,7 @@ use std::sync::{Arc, OnceLock};
 
 /// Parses `VICTORY_LIST_REAP`: on unless `"0"`.
 fn parse_switch(value: Option<&str>) -> bool {
-    value.is_none_or(|v| v.trim() != "0")
+    value.map_or(cfg!(test), |v| v.trim() != "0")
 }
 
 fn wanted() -> bool {

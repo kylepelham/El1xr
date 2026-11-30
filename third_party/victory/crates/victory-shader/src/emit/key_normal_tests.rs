@@ -158,3 +158,79 @@ fn diagnostic_switches_leave_the_dxil_as_it_is() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// (defaultsoff #510) The switches' part of the key for the launcher's tuned set: with the
+/// translator switches that were on unless `0` now spelt out (`=1`), it is byte for byte what
+/// the build before keyed for the set that left them unset; `0` keys as it did, and unset
+/// (now off) keys as `0` did.
+#[test]
+fn the_launchers_set_keys_as_before_the_defaults_went_off() {
+    // The build before: each switch read as `build.rs` found it then; LIVE_QUADS had no name.
+    let old = |set: &HashMap<&str, OsString>, on: bool| {
+        let mut out = Vec::new();
+        for name in env!("VICTORY_SHADER_SWITCHES").split(',').filter(|n| !n.is_empty()) {
+            if crate::emit::was_on::NEW.contains(&name) {
+                continue;
+            }
+            out.extend_from_slice(name.as_bytes());
+            out.push(b'=');
+            let kind = crate::emit::was_on::before(name).unwrap_or_else(|| kind(name));
+            let value = set.get(name).cloned();
+            let value = if on { normal(DIAG.contains(&name), kind, value) } else { value };
+            if let Some(value) = value {
+                out.extend_from_slice(value.as_encoded_bytes());
+            }
+            out.push(0);
+        }
+        out
+    };
+    let names: Vec<&str> = env!("VICTORY_SHADER_SWITCHES").split(',').collect();
+    for (n, _) in crate::emit::was_on::WAS_ON {
+        assert!(names.contains(n), "{n} is a switch the translator names");
+    }
+    assert!(names.contains(&"VICTORY_LIVE_QUADS"));
+    // The launcher before (lancer_victory.ps1): of these it set only two.
+    let before: HashMap<&str, OsString> =
+        [("VICTORY_WAVE_LDS_LOOSE", "0"), ("VICTORY_NAN_SCRUB", "1"), ("VICTORY_SHADER_KEY_NORMAL", "1")]
+            .into_iter()
+            .map(|(n, v)| (n, OsString::from(v)))
+            .collect();
+    let mut after = before.clone();
+    for (n, _) in crate::emit::was_on::WAS_ON {
+        after.entry(*n).or_insert_with(|| OsString::from("1"));
+    }
+    after.insert("VICTORY_LIVE_QUADS", OsString::from("1"));
+    let new = |set: &HashMap<&str, OsString>, on: bool| {
+        let mut out = Vec::new();
+        switches(&mut out, |name| set.get(name).cloned(), on);
+        out
+    };
+    assert_eq!(new(&after, true), old(&before, true), "the launcher's set, key normal on");
+    // Key normal off (not the launcher's way): `=1` keys as unset did before, which is what a
+    // run that left it unset made (the old launcher's NAN_SCRUB=1 keyed apart then too).
+    let mut unset_before = before.clone();
+    unset_before.remove("VICTORY_NAN_SCRUB");
+    let (a, b) = (new(&after, false), old(&unset_before, false));
+    let diff: Vec<_> = a.split(|&c| c == 0).zip(b.split(|&c| c == 0)).filter(|(x, y)| x != y).map(|(x, y)| (String::from_utf8_lossy(x).into_owned(), String::from_utf8_lossy(y).into_owned())).take(3).collect();
+    assert_eq!(a, b, "the launcher's set, key normal off: {diff:?}");
+    // Each switch turned off (`0`) keys as `0` did, and unset now keys as `0` did.
+    for (n, _) in crate::emit::was_on::WAS_ON.iter().copied().chain([("VICTORY_LIVE_QUADS", None)]) {
+        let mut off = after.clone();
+        off.insert(n, OsString::from("0"));
+        let mut unset = after.clone();
+        unset.remove(n);
+        let mut was_off = before.clone();
+        was_off.insert(n, OsString::from("0"));
+        if n == "VICTORY_LIVE_QUADS" {
+            // It had no switch: off is a translation the build before never made.
+            assert_ne!(new(&off, true), old(&before, true));
+            assert_eq!(new(&off, true), new(&unset, true), "{n}");
+            continue;
+        }
+        assert_eq!(new(&off, true), old(&was_off, true), "{n}=0");
+        assert_eq!(new(&unset, true), old(&was_off, true), "{n} unset");
+        if after[n] != "0" {
+            assert_ne!(new(&unset, true), new(&after, true), "{n} off keys apart from on");
+        }
+    }
+}

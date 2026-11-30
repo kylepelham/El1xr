@@ -118,7 +118,7 @@ pub(crate) fn waits_taken() -> [u64; 9] {
 /// Frames begun so far (frame waits that ended).
 /// (Neptune) `VICTORY_PACE=0`: the waits do not sleep.
 static PACED: victory_core::settings::Live =
-    victory_core::settings::Live::new("VICTORY_PACE", |v| u64::from(v.is_none_or(|v| v != "0")));
+    victory_core::settings::Live::new("VICTORY_PACE", |v| u64::from(v.map_or(cfg!(test), |v| v != "0")));
 
 pub(crate) fn current() -> u64 {
     FRAME.load(Ordering::Relaxed)

@@ -553,7 +553,7 @@ fn twin_texture(
         return None;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_DEPTH_TWINS").is_none_or(|v| v != "0")) {
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_DEPTH_TWINS").map_or(cfg!(test), |v| v != "0")) {
         return None;
     }
     // R32G8X24 and R24G8 typeless: depth with a stencil plane, whose twin
@@ -1523,7 +1523,7 @@ pub(crate) fn alias_of(this: This) -> Option<Held> {
     use std::sync::atomic::Ordering::Relaxed;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if this.is_null()
-        || !*ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_COPY").is_none_or(|v| v != "0"))
+        || !*ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_COPY").map_or(cfg!(test), |v| v != "0"))
     {
         return None;
     }
@@ -1605,7 +1605,7 @@ fn same_shape(o: &ResourceDesc, r: &ResourceDesc, one: impl Fn(&ResourceDesc) ->
 #[cfg(windows)]
 fn lazy() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LAZY_TEXTURES").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LAZY_TEXTURES").map_or(cfg!(test), |v| v != "0"))
 }
 
 /// Whether a texture described by `desc` takes its contents from title
@@ -2771,7 +2771,7 @@ pub(crate) fn let_go_idle() {
     card_kept::tick();
     crate::bake_reuse::keep::tick();
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").map_or(cfg!(test), |v| v != "0")) {
         return;
     }
     let video = crate::host::host().and_then(|h| h.video_memory());

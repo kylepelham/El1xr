@@ -222,7 +222,7 @@ fn mirror(handle: u64) {
 pub(crate) fn sync_heaps() {
     use std::sync::atomic::Ordering::Relaxed;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_SYNC").is_none_or(|v| v != "0")) {
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_SYNC").map_or(cfg!(test), |v| v != "0")) {
         return;
     }
     let started = std::time::Instant::now();
@@ -379,7 +379,7 @@ pub(crate) fn sync_heaps() {
 #[cfg(windows)]
 pub(crate) fn async_sync_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_ASYNC_HEAP_SYNC").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ASYNC_HEAP_SYNC").map_or(cfg!(test), |v| v != "0"))
 }
 
 #[cfg(windows)]
@@ -1032,7 +1032,7 @@ type Shape = (bool, [u32; 14], [u32; 14]);
 /// makes every view a table entry, as before.
 fn inline() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_INLINE").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_INLINE").map_or(cfg!(test), |v| v != "0"))
 }
 
 /// Views named whole in their records since the start: constant buffer

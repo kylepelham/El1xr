@@ -113,7 +113,7 @@ pub(crate) fn staging_blocks() -> bool {
 /// with the blocks; `VICTORY_WAIT_RESIDENT=0`: not).
 fn wait_resident() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WAIT_RESIDENT").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAIT_RESIDENT").map_or(cfg!(test), |v| v != "0"))
 }
 
 /// How many empty texture blocks are made ahead, so that the block a piece

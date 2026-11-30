@@ -2063,7 +2063,7 @@ impl Staging {
         // sample alone.
         let mut sampling = false;
         let mut sampled_look = false;
-        if *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
+        if *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").map_or(cfg!(test), |v| v != "0"))
             && let Some((now, written)) =
                 waited(1, || crate::watch::writes(start, start + size, true))
         {

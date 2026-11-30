@@ -93,7 +93,7 @@ fn async_submit() -> bool {
 #[cfg(windows)]
 fn async_present() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    async_submit() && *ON.get_or_init(|| std::env::var_os("VICTORY_ASYNC_PRESENT").is_none_or(|v| v != "0"))
+    async_submit() && *ON.get_or_init(|| std::env::var_os("VICTORY_ASYNC_PRESENT").map_or(cfg!(test), |v| v != "0"))
 }
 
 /// A present that waits its turn ([`async_present`]): whether one does, its job, and what
@@ -218,7 +218,7 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[cfg(windows)]
 fn waits() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_QUEUE_WAIT").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_QUEUE_WAIT").map_or(cfg!(test), |v| v != "0"))
 }
 
 /// Whether a submission is held list by list: the lists before the first
@@ -237,7 +237,7 @@ fn waits() -> bool {
 #[cfg(windows)]
 fn split() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SPLIT_WAITS").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SPLIT_WAITS").map_or(cfg!(test), |v| v != "0"))
 }
 
 /// Whether a list is cut into host lists at its waits for memory values
@@ -256,7 +256,7 @@ fn split() -> bool {
 #[cfg(windows)]
 pub(crate) fn cuts() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    waits() && split() && *ON.get_or_init(|| std::env::var_os("VICTORY_CUT_WAITS").is_none_or(|v| v != "0"))
+    waits() && split() && *ON.get_or_init(|| std::env::var_os("VICTORY_CUT_WAITS").map_or(cfg!(test), |v| v != "0"))
 }
 
 /// Whether a present runs what queues still hold (on by default: a wait
@@ -266,7 +266,7 @@ pub(crate) fn cuts() -> bool {
 #[cfg(windows)]
 fn forces() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WAIT_FORCE").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAIT_FORCE").map_or(cfg!(test), |v| v != "0"))
 }
 
 /// A submission to a queue whose lists are cut at their waits ([`cuts`]).

@@ -141,7 +141,7 @@ unsafe fn zero_through_fault(line: usize) -> bool {
 fn patch_wait(rip: usize, len: usize, bytes: [u8; 3]) {
     use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if len != 3 || !*ON.get_or_init(|| std::env::var_os("VICTORY_PATCH_WAITS").is_none_or(|v| v != "0")) {
+    if len != 3 || !*ON.get_or_init(|| std::env::var_os("VICTORY_PATCH_WAITS").map_or(cfg!(test), |v| v != "0")) {
         return;
     }
     if !readable(rip, 4) {
@@ -184,7 +184,7 @@ static NEAR: std::sync::Mutex<(usize, usize, usize)> = std::sync::Mutex::new((0,
 fn patch_clzero_loop(rip: usize, end_reg: u8) {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualProtect};
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_PATCH_CLZERO").is_none_or(|v| v != "0")) {
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_PATCH_CLZERO").map_or(cfg!(test), |v| v != "0")) {
         return;
     }
     let r = end_reg & 15;

@@ -988,7 +988,7 @@ impl Card {
 /// range holds its piece (before: never).
 pub(crate) fn cards() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_BUFFERS").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_BUFFERS").map_or(cfg!(test), |v| v != "0"))
 }
 
 /// The smallest title buffer whose copy goes to the card's memory, and the
@@ -1052,7 +1052,7 @@ static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// and the room of a copy turned down is given up ([`CARD_REFUSED`]).
 fn card_room_kept_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_ROOM_FOR_BUFFERS").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_ROOM_FOR_BUFFERS").map_or(cfg!(test), |v| v != "0"))
 }
 
 /// Title buffers big enough for a copy in the card's memory that were
@@ -1090,7 +1090,7 @@ static CARD_CHANGED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new()
 
 fn card_changed_list() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_CHANGED_LIST").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_CHANGED_LIST").map_or(cfg!(test), |v| v != "0"))
 }
 
 /// Since the last frame line: bytes copied to card sides and the ranges
@@ -3176,7 +3176,7 @@ unsafe fn copy_wide(src: *const u8, dst: *mut u8, len: usize) {
 pub(crate) fn wide_back() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // On by default; `VICTORY_WIDE_BACK=0` turns it off.
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_BACK").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_BACK").map_or(cfg!(test), |v| v != "0"))
 }
 
 type Job = Box<dyn FnOnce() + Send>;
@@ -7577,7 +7577,7 @@ thread_local! {
 /// threads' working time.
 fn lookup_cache() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LOOKUP_CACHE").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LOOKUP_CACHE").map_or(cfg!(test), |v| v != "0"))
 }
 
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
@@ -7963,7 +7963,7 @@ fn copied_buffer(key: (u64, usize), len: u64, size: u64) -> Option<Arc<Shadow>> 
 /// 179.2 -> 160.1 ms a frame, settles 4.5 -> 1.0 a frame.
 fn fold_buffers() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_FOLD_BUFFERS").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FOLD_BUFFERS").map_or(cfg!(test), |v| v != "0"))
 }
 
 /// Buffers folded into windows so far ([`fold_buffers`]).
@@ -8103,7 +8103,7 @@ fn window_of(address: u64, end: u64, grid: u64) -> (u64, u64) {
 /// with a length in the same cell makes the whole cell's window, and the
 /// tail is that.
 fn tails_enabled(val: Option<&std::ffi::OsStr>) -> bool {
-    val.is_none_or(|v| v != "0")
+    val.map_or(cfg!(test), |v| v != "0")
 }
 
 fn tails() -> bool {
@@ -8551,7 +8551,7 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
 /// (`VICTORY_EXACT_REUSE`, on unless `0`).
 fn exact_reuse() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_EXACT_REUSE").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EXACT_REUSE").map_or(cfg!(test), |v| v != "0"))
 }
 
 /// Submissions past those begun when a spare was let go of that must have

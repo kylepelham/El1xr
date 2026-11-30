@@ -237,7 +237,7 @@ fn vram_idle_times(usual: [u64; 3]) -> [u64; 3] {
 pub(crate) fn vram_idle_ms_by_room(video_memory: Option<[u64; 4]>, room: bool) -> u64 {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let by_share = vram_idle_ms(video_memory);
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_VRAM_IDLE_BY_ROOM").is_none_or(|v| v != "0")) {
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_VRAM_IDLE_BY_ROOM").map_or(cfg!(test), |v| v != "0")) {
         return by_share;
     }
     let [normal, moderate, _] = vram_idle_times([5_000, 2_500, 1_000]);
@@ -289,7 +289,7 @@ fn sweep() {
     // The in-place probe and census, if asked for (`VICTORY_INPLACE_PROBE`).
     crate::inplace::tick();
     static ON: OnceLock<bool> = OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP").is_none_or(|v| v != "0")) {
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP").map_or(cfg!(test), |v| v != "0")) {
         return;
     }
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -401,6 +401,7 @@ fn reaper_on() -> bool {
         let asked = match std::env::var_os("VICTORY_REAPER") {
             Some(v) if v == "0" => 0,
             Some(v) if v == "alt" => 2,
+            None if !cfg!(test) => 0,
             _ => 1,
         };
         if asked == 0 || std::thread::Builder::new().name("victory-reaper".into()).spawn(reaper).is_err() {
@@ -529,7 +530,7 @@ const TRAIL_MOST: usize = 96;
 
 fn trail_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TRAIL").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TRAIL").map_or(cfg!(test), |v| v != "0"))
 }
 
 /// Microseconds since the first call.
@@ -1129,7 +1130,7 @@ type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 /// `VICTORY_LAZY_PRELUDE=0`: made with the list, as before.
 fn lazy_prelude() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LAZY_PRELUDE").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LAZY_PRELUDE").map_or(cfg!(test), |v| v != "0"))
 }
 
 /// Timestamps per list (diagnostics); commands past them are not timed.
@@ -1844,7 +1845,7 @@ const SCRATCH_FIRST: u64 = 256 << 10;
 /// `VICTORY_SCRATCH_POOL=0`: chunks of 4 MiB kept by their list, as before.
 fn scratch_pool() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SCRATCH_POOL").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SCRATCH_POOL").map_or(cfg!(test), |v| v != "0"))
 }
 
 /// Things of some sizes that nothing holds now, kept for whoever next asks
@@ -3344,7 +3345,7 @@ fn late_most() -> usize {
 /// such a value from one that does not).
 fn late_writes() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LATE_WAIT_WRITES").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LATE_WAIT_WRITES").map_or(cfg!(test), |v| v != "0"))
 }
 
 /// Per host copy, the ranges a submission's shaders may write, as declared
@@ -3597,7 +3598,7 @@ fn under_writes_runs() -> usize {
 /// the title's bytes there would reach the card a submission late.
 fn step_index() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_STEP_INDEX").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STEP_INDEX").map_or(cfg!(test), |v| v != "0"))
 }
 
 #[path = "host_late.rs"]
@@ -7318,7 +7319,7 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     if title_dst && (src as usize + len <= dst as usize || dst as usize + len <= src as usize) {
         static PLAIN: OnceLock<bool> = OnceLock::new();
         if *PLAIN
-            .get_or_init(|| std::env::var_os("VICTORY_TITLE_COPY_PLAIN").is_none_or(|v| v != "0"))
+            .get_or_init(|| std::env::var_os("VICTORY_TITLE_COPY_PLAIN").map_or(cfg!(test), |v| v != "0"))
         {
             FAST_COPY_TOO.with(|too| too.set((dst as usize, dst as usize + len)));
             let whole = fast_copy(src, dst, len);
@@ -7519,7 +7520,7 @@ pub(crate) fn reuse_cbv_snapshots_on() -> bool {
 
 fn reuse_cbv_snapshots() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_CBV_SNAPSHOT_REUSE").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CBV_SNAPSHOT_REUSE").map_or(cfg!(test), |v| v != "0"))
 }
 
 thread_local! {
@@ -7588,7 +7589,7 @@ fn ensure_veh() -> bool {
     }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("VICTORY_FAST_COPY").is_none_or(|v| v != "0");
+        let on = std::env::var_os("VICTORY_FAST_COPY").map_or(cfg!(test), |v| v != "0");
         if on {
             // SAFETY: a handler that takes only this code's own faults.
             unsafe { AddVectoredExceptionHandler(1, Some(missing_page)) };
@@ -7816,7 +7817,7 @@ unsafe extern "system" {
 /// (run 24). On by default; `VICTORY_DIRECT_WRITES=0` writes as before.
 fn direct_writes() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_DIRECT_WRITES").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DIRECT_WRITES").map_or(cfg!(test), |v| v != "0"))
 }
 
 /// Copies host memory into title memory after a submission (what shaders

@@ -322,7 +322,7 @@ struct File {
 /// once.
 fn own_handles() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_DSTORAGE_OWN_HANDLES").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DSTORAGE_OWN_HANDLES").map_or(cfg!(test), |v| v != "0"))
 }
 
 /// Another handle of `file`, with a file object of its own.

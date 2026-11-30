@@ -132,7 +132,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         let dropped_on = *seen.lock().unwrap();
-        if std::env::var_os("VICTORY_REAPER").is_none_or(|v| v != "0") {
+        if std::env::var_os("VICTORY_REAPER").map_or(true, |v| v != "0") {
             assert_ne!(dropped_on, Some(std::thread::current().id()));
         }
         FORCED.with(|f| f.set(None));

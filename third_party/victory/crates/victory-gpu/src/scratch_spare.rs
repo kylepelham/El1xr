@@ -33,7 +33,7 @@ fn spare_bytes(mb: Option<&str>) -> u64 {
 /// (`VICTORY_SCRATCH_ANY_SIZE`, on; `=0`: only one of its own size).
 fn any_size() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SCRATCH_ANY_SIZE").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SCRATCH_ANY_SIZE").map_or(cfg!(test), |v| v != "0"))
 }
 
 /// A kept chunk of `size` bytes from `take`; or, for a list's small first

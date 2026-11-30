@@ -341,7 +341,7 @@ fn stale(pushed_at: impl Iterator<Item = u64>, now: u64, max_age: u64) -> usize 
 #[cfg(windows)]
 fn pools() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_POOL").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_POOL").map_or(cfg!(test), |v| v != "0"))
 }
 
 /// A host list open for recording: one that has run, as a title's list is
@@ -1050,7 +1050,7 @@ fn card_copy(list: &crate::host::HostList, to: *mut u8, from: *const u8, len: u6
     list.changes
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_CARD_COPIES").is_none_or(|v| v != "0"))
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_CARD_COPIES").map_or(cfg!(test), |v| v != "0"))
         || len == 0
     {
         return false;
@@ -1357,6 +1357,7 @@ extern "system" fn copy_texture_region(
             *OVER.get_or_init(
                 || match std::env::var("VICTORY_COPY_OVER_TITLE").as_deref() {
                     Ok("0") => 0,
+                    Err(_) if !cfg!(test) => 0,
                     Ok("2" | "zeros") => 2,
                     _ => 1,
                 },
@@ -1470,7 +1471,7 @@ fn read_back(
     use windows::core::Interface;
     const FOOTPRINT: u32 = 1;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_READ_BACK").is_none_or(|v| v != "0")) {
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_READ_BACK").map_or(cfg!(test), |v| v != "0")) {
         return Err("switched off");
     }
     if dst.kind != FOOTPRINT || src.kind == FOOTPRINT {
@@ -2820,7 +2821,7 @@ fn list_functions(newer: bool) -> &'static Table<160> {
     #[cfg(windows)]
     {
         static CLEARS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-            std::env::var_os("VICTORY_CONSOLE_UAV_CLEAR").is_none_or(|v| v != "0")
+            std::env::var_os("VICTORY_CONSOLE_UAV_CLEAR").map_or(cfg!(test), |v| v != "0")
         });
         if *CLEARS {
             static OLD: Table<160> = Table(uav_clear::table(false));

@@ -186,7 +186,7 @@ fn signs() -> (f32, f32) {
 }
 
 fn sleep_on() -> bool {
-    std::env::var_os("VICTORY_DLSSG_SLEEP").is_none_or(|v| v != "0")
+    std::env::var_os("VICTORY_DLSSG_SLEEP").map_or(cfg!(test), |v| v != "0")
 }
 
 /// The most frames Streamline generates per real one (6x).

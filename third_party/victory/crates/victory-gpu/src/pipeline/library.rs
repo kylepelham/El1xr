@@ -110,7 +110,7 @@ pub(crate) fn is_mapped() -> bool {
 
 fn mapped() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_MAP").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_MAP").map_or(cfg!(test), |v| v != "0"))
 }
 
 /// Whether the mapped library file's handle is kept open while it is
@@ -119,7 +119,7 @@ fn mapped() -> bool {
 /// `VICTORY_LIBRARY_HANDLE=0` closes it after mapping, as before.
 fn holds() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_HANDLE").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_HANDLE").map_or(cfg!(test), |v| v != "0"))
 }
 
 /// A whole file mapped into memory: read-only (the library's file) or
@@ -399,7 +399,7 @@ pub(crate) fn trim() {
     let (at, len) = (VIEW[0].load(Ordering::Relaxed), VIEW[1].load(Ordering::Relaxed));
     if at == 0
         || TRIMMED.load(Ordering::Relaxed)
-        || !*ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_TRIM").is_none_or(|v| v != "0"))
+        || !*ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_TRIM").map_or(cfg!(test), |v| v != "0"))
     {
         return;
     }

@@ -29,6 +29,7 @@ fn parse_settle_room(value: Option<&str>) -> u8 {
     match value.map(str::trim) {
         Some("0") => MODE_OFF,
         Some("alt") => MODE_ALT,
+        None if !cfg!(test) => MODE_OFF,
         _ => MODE_ON,
     }
 }

@@ -55,10 +55,21 @@ pub(crate) fn switches(
     on: bool,
 ) {
     for name in env!("VICTORY_SHADER_SWITCHES").split(',').filter(|n| !n.is_empty()) {
+        // (defaultsoff #510) A switch now off unless set: keyed as the build before keyed it.
+        let before = super::was_on::before(name);
+        let new = super::was_on::NEW.contains(&name);
+        let value = if before.is_some() || new { super::was_on::as_before(get(name)) } else { get(name) };
+        if new && value.is_none() {
+            continue;
+        }
         out.extend_from_slice(name.as_bytes());
         out.push(b'=');
-        let value = get(name);
-        let value = if on { normal(DIAG.contains(&name), kind(name), value) } else { value };
+        let kind = match before {
+            Some(k) => k,
+            None if new => None,
+            None => kind(name),
+        };
+        let value = if on { normal(DIAG.contains(&name), kind, value) } else { value };
         if let Some(value) = value {
             out.extend_from_slice(value.as_encoded_bytes());
         }

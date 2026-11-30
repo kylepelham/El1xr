@@ -470,8 +470,16 @@ impl Structured {
 }
 
 thread_local! {
-    /// Killed lanes of a live quad go on ([`without_live_quads`]).
-    static LIVE_QUADS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// Killed lanes of a live quad go on ([`without_live_quads`]); `VICTORY_LIVE_QUADS=1`.
+    static LIVE_QUADS: std::cell::Cell<bool> = std::cell::Cell::new(live_quads_switch());
+}
+
+/// (defaultsoff #510) `VICTORY_LIVE_QUADS=1` (retranslate, off unless set): a pixel program's
+/// killed lanes go on as helpers of their quad where `s_wqm` widens the live mask (5c93a9e7).
+/// Off: each lane takes "no lane is live" on its own bit, as the second try does.
+fn live_quads_switch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIVE_QUADS").map_or(cfg!(test), |v| v != "0"))
 }
 
 /// `f` with a pixel program's killed lanes leaving where the wave's other lanes go on in
@@ -479,13 +487,18 @@ thread_local! {
 /// they went on: for a program that goes on to a lane test the lowering cannot make (a
 /// constant lane mask) and translated that way.
 pub fn without_live_quads<T>(f: impl FnOnce() -> T) -> T {
+    with_live_quads(false, f)
+}
+
+/// `f` with [`LIVE_QUADS`] set to `on`.
+fn with_live_quads<T>(on: bool, f: impl FnOnce() -> T) -> T {
     struct Restore(bool);
     impl Drop for Restore {
         fn drop(&mut self) {
             LIVE_QUADS.set(self.0);
         }
     }
-    let _restore = Restore(LIVE_QUADS.replace(false));
+    let _restore = Restore(LIVE_QUADS.replace(on));
     f()
 }
 
@@ -2001,7 +2014,7 @@ mod tests {
                 ],
                 false,
             );
-            let s = structure(&p).unwrap();
+            let s = with_live_quads(true, || structure(&p)).unwrap();
             let LaneExit::Branch { when, .. } = s.exits[0] else {
                 panic!()
             };
@@ -2016,14 +2029,16 @@ mod tests {
             let support = s.bools.support(when);
             assert!(!support.iter().any(|a| matches!(a, Atom::Quad(_))));
         }
-        assert!(LIVE_QUADS.get());
-        let _ = std::panic::catch_unwind(|| {
-            without_live_quads(|| {
-                assert!(!LIVE_QUADS.get());
-                panic!("synthetic structure panic");
+        let _ = with_live_quads(true, || {
+            assert!(LIVE_QUADS.get());
+            let _ = std::panic::catch_unwind(|| {
+                without_live_quads(|| {
+                    assert!(!LIVE_QUADS.get());
+                    panic!("synthetic structure panic");
+                });
             });
+            assert!(LIVE_QUADS.get());
         });
-        assert!(LIVE_QUADS.get());
     }
 
     #[test]

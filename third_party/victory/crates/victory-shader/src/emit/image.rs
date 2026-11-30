@@ -108,7 +108,7 @@ impl Lower<'_> {
         let guard = self.thread_limit_guard(name, guard);
         let c = self.cur;
         static MSAA_INFO: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-            std::env::var_os("VICTORY_RESINFO_MSAA").is_none_or(|v| v != "0")
+            std::env::var_os("VICTORY_RESINFO_MSAA").map_or(cfg!(test), |v| v != "0")
         });
         let ms_info = *dim >= 6 && name == "image_get_resinfo" && *MSAA_INFO;
         let (kind, coords) = match dim {
@@ -377,10 +377,10 @@ impl Lower<'_> {
         };
         if op == 72 {
             static BOUNDS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-                std::env::var_os("VICTORY_RESINFO_MIP_BOUNDS").is_none_or(|v| v != "0")
+                std::env::var_os("VICTORY_RESINFO_MIP_BOUNDS").map_or(cfg!(test), |v| v != "0")
             });
             static SHAPE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-                std::env::var_os("VICTORY_RESINFO_SHAPE").is_none_or(|v| v != "0")
+                std::env::var_os("VICTORY_RESINFO_SHAPE").map_or(cfg!(test), |v| v != "0")
             });
             let h = self.handle(site, src, false, props)?;
             if ms_info && uav {
@@ -420,7 +420,7 @@ impl Lower<'_> {
                 return Err("an image result");
             };
             static PACK: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-                std::env::var_os("VICTORY_RESINFO_D16").is_none_or(|v| v != "0")
+                std::env::var_os("VICTORY_RESINFO_D16").map_or(cfg!(test), |v| v != "0")
             });
             let channels = sizes
                 .into_iter()

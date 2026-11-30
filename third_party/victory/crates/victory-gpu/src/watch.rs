@@ -167,7 +167,7 @@ static PUBLISHED: [std::sync::atomic::AtomicPtr<Part>; 1 << 16] =
 /// Whether `VICTORY_LIGHT_REFRESH` is enabled (on by default; `=0` turns it off).
 pub(crate) fn light() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LIGHT_REFRESH").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIGHT_REFRESH").map_or(cfg!(test), |v| v != "0"))
 }
 
 /// A bit per [`BLOCK`] of the 48-bit address space, in 8 KiB pieces (4 GiB of
@@ -652,7 +652,7 @@ static VIEWS: Bits = Bits::new();
 /// on by default when [`light`] is on; `=0` turns it off).
 fn skip_views() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WATCH_SKIP_VIEWS").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WATCH_SKIP_VIEWS").map_or(cfg!(test), |v| v != "0"))
 }
 
 /// Renderer port #6 (`VICTORY_PORT_GUARD=1`, off by default): the guards'
@@ -1288,7 +1288,7 @@ pub(super) fn placeholder_skip_enabled() -> bool {
 /// syscalls (`VICTORY_WATCH_COALESCE=0|1`, default `1`).
 fn watch_coalesce() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| parse_bool_flag(std::env::var_os("VICTORY_WATCH_COALESCE").as_deref(), true))
+    *ON.get_or_init(|| parse_bool_flag(std::env::var_os("VICTORY_WATCH_COALESCE").as_deref(), cfg!(test)))
 }
 
 /// Whether alias tracking uses batched section lookups (`aliases_in_range` /
@@ -1298,7 +1298,7 @@ fn watch_alias_batch() -> bool {
     *ON.get_or_init(|| {
         parse_bool_flag(
             std::env::var_os("VICTORY_WATCH_ALIAS_BATCH").as_deref(),
-            true,
+            cfg!(test),
         )
     })
 }
@@ -1310,7 +1310,7 @@ fn watch_single_lock() -> bool {
     *ON.get_or_init(|| {
         parse_bool_flag(
             std::env::var_os("VICTORY_WATCH_SINGLE_LOCK").as_deref(),
-            true,
+            cfg!(test),
         )
     })
 }
@@ -2045,7 +2045,7 @@ pub(crate) fn once() -> bool {
     // On by default since run 81 (with card buffers: 375-450 ms a frame
     // against 573-647, the picture unchanged over four minutes);
     // `VICTORY_ASK_ONCE=0` asks per range, as before.
-    *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_ONCE").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_ONCE").map_or(cfg!(test), |v| v != "0"))
 }
 
 /// Whether [`ask_once`] spreads its write-watch kernel askings across the
@@ -2053,7 +2053,7 @@ pub(crate) fn once() -> bool {
 /// sequentially on the submitting thread).
 fn spread() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_SPREAD").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_SPREAD").map_or(cfg!(test), |v| v != "0"))
 }
 
 /// Runs `each(i)` for every `i` below `n`, on the threads kept for refreshes
@@ -2662,7 +2662,7 @@ pub(crate) fn ours_after(at: usize, len: usize) -> Vec<(usize, u64, u64)> {
 /// our own ranges the title wrote, and the journal is told so.
 fn ours_together() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_QUIET_BACK_TOGETHER").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_QUIET_BACK_TOGETHER").map_or(cfg!(test), |v| v != "0"))
 }
 
 /// Ranges of whole 4 KiB pages the copy-back wrote and the kernel has not forgotten yet.
@@ -4518,7 +4518,7 @@ fn is_view(start: usize, end: usize) -> bool {
     };
     static HOLES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let holes =
-        *HOLES.get_or_init(|| std::env::var_os("VICTORY_GUARD_HOLES").is_none_or(|v| v != "0"));
+        *HOLES.get_or_init(|| std::env::var_os("VICTORY_GUARD_HOLES").map_or(cfg!(test), |v| v != "0"));
     let mut at = start;
     loop {
         // SAFETY: plain data filled in by the query.
@@ -4677,7 +4677,7 @@ pub(crate) const MANY_VIEWS: usize = 64;
 /// (`VICTORY_VIEW_GUARD`).
 fn view_guard() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_GUARD").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_GUARD").map_or(cfg!(test), |v| v != "0"))
 }
 
 /// Diagnostics: blocks guarded together with their other views, blocks
