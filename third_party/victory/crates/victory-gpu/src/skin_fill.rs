@@ -21,6 +21,13 @@
 //!
 //! LNX's `VICTORY_SKIN_AT_DRAW=0` (fill at the next light resolve instead: skin stayed black)
 //! and `VICTORY_SKIN_WIDE=1` (the player's `SKIN` materials too: see-through) are not ported.
+//! `VICTORY_SKIN_BOUND=<multiple>` (#466, peds lit in the dark): instead of setting the atlas
+//! to one value, each texel keeps its light but is brought down, hue kept, to at most that
+//! multiple of the same ambient light (the room's slow mean times its share). The stand-in
+//! bounds the light world surfaces resolve (`VICTORY_AMBIENT_MOST`); skin and cloth read
+//! this atlas instead, which nothing bounds, so in a dark place characters keep a fill the
+//! walls and ground around them do not have. `VICTORY_SKIN_FILL=1` wins when both are set.
+//!
 //! Not in the shader or pipeline key: no translated shader or title pipeline changes.
 
 use std::sync::Mutex;
@@ -40,6 +47,29 @@ pub(crate) static ON: victory_core::settings::Live =
 
 pub(crate) fn on() -> bool {
     ON.get_bool() && !crate::ambient::probe_diffuse_live()
+}
+
+/// `VICTORY_SKIN_BOUND=<multiple>`: live, 0 (off) unless a finite number above 0.
+static BOUND: victory_core::settings::Live =
+    victory_core::settings::Live::new("VICTORY_SKIN_BOUND", |v| {
+        u64::from(parse_bound(v.unwrap_or_default()).to_bits())
+    });
+
+fn parse_bound(set: &str) -> f32 {
+    set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0).unwrap_or(0.0)
+}
+
+/// The multiple skin's atlas is bounded by (0: off, or `VICTORY_SKIN_FILL` sets it instead).
+pub(crate) fn bound() -> f32 {
+    if ON.get_bool() || crate::ambient::probe_diffuse_live() {
+        return 0.0;
+    }
+    f32::from_bits(BOUND.get() as u32)
+}
+
+/// Whether skin draws are looked at: a fill or a bound is asked for.
+pub(crate) fn wanted() -> bool {
+    on() || bound() > 0.0
 }
 
 /// What the layers take: `Some(first_only)`, or `None` (left as they are).
@@ -111,7 +141,7 @@ pub(crate) fn first_this_frame(texture: usize) -> bool {
 pub(crate) enum C {
     /// Skin lighting draws that read both inputs.
     Draws,
-    /// Atlases filled.
+    /// Atlases filled (or bounded).
     Atlas,
     /// Layer arrays or volumes filled.
     Layers,
@@ -160,7 +190,7 @@ fn line(c: &[u64; N]) -> String {
 const SOURCE: &str = r#"
 #define RS "RootConstants(num32BitConstants=4, b0), UAV(u1), DescriptorTable(UAV(u0))"
 #define CELLS (64 * 36)
-cbuffer Fill : register(b0) { float level; float constant; uint first_only; uint unused; };
+cbuffer Fill : register(b0) { float level; float constant; uint first_only; float bound; };
 // The ambient stand-in's cells: the room's slow mean at CELLS.
 RWStructuredBuffer<float4> cells : register(u1);
 #ifdef VOLUME
@@ -177,6 +207,9 @@ uint pack(float3 c) {
     uint3 m = min(uint3(c * scale + 0.5), 511u);
     return m.r | (m.g << 9) | (m.b << 18) | (uint(e) << 27);
 }
+float3 unpack(uint v) {
+    return float3(v & 511u, (v >> 9) & 511u, (v >> 18) & 511u) * exp2(float(int(v >> 27) - 24));
+}
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void fill(uint3 at : SV_DispatchThreadID) {
@@ -189,6 +222,14 @@ void fill(uint3 at : SV_DispatchThreadID) {
     } else {
         light = cells[CELLS].rgb;
         light = any(isnan(light)) || any(isinf(light)) ? 0.0 : max(light, 0.0) * level;
+    }
+    if (bound > 0.0) {
+        // Brought down to the bound, hue kept; light under it stays as it is.
+        float3 was = unpack(image[at]);
+        float top = dot(light, float3(0.2126, 0.7152, 0.0722)) * bound;
+        float now = dot(was, float3(0.2126, 0.7152, 0.0722));
+        if (now > top) image[at] = pack(was * (top / now));
+        return;
     }
     image[at] = (first_only == 0 || at.z == 0) ? pack(light) : 0u;
 }
@@ -222,6 +263,8 @@ mod pass {
         pub(crate) cells: &'a ID3D12Resource,
         pub(crate) level: f32,
         pub(crate) constant: f32,
+        /// Above 0: the atlas is bounded by this multiple of the light, not set to it.
+        pub(crate) bound: f32,
     }
 
     struct Pass {
@@ -397,7 +440,7 @@ mod pass {
             light.level.to_bits(),
             light.constant.to_bits(),
             u32::from(first_only && layers),
-            0,
+            if layers { 0.0f32 } else { light.bound }.to_bits(),
         ];
         let l = &list.list;
         // SAFETY: an open list; a live texture the list keeps, in the unordered-access state;
@@ -441,6 +484,7 @@ mod pass {
                 layers,
                 volume,
                 first_only,
+                bound = light.bound,
                 width = d.Width,
                 height = d.Height,
                 slices,
@@ -461,6 +505,18 @@ mod tests {
             on(),
             std::env::var_os("VICTORY_SKIN_FILL").is_some_and(|v| v == "1")
         );
+    }
+
+    #[test]
+    fn bound_settings() {
+        assert_eq!(parse_bound(""), 0.0, "off unless set");
+        assert_eq!(parse_bound("1.5"), 1.5);
+        assert_eq!(parse_bound(" 2 "), 2.0);
+        assert_eq!(parse_bound("0"), 0.0);
+        assert_eq!(parse_bound("-1"), 0.0);
+        assert_eq!(parse_bound("nan"), 0.0);
+        assert_eq!(parse_bound("inf"), 0.0);
+        assert_eq!(parse_bound("x"), 0.0);
     }
 
     #[test]

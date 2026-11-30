@@ -43,12 +43,17 @@ impl State {
         if !crate::skin_fill::first_this_frame(atlas) {
             return false;
         }
-        let Some(light) = crate::ambient::skin_light() else {
+        let Some(mut light) = crate::ambient::skin_light() else {
             add(C::NotReady, 1);
             return false;
         };
+        let fill = crate::skin_fill::on();
+        if !fill {
+            // `VICTORY_SKIN_BOUND`: the atlas only, bounded; the layers are not probe light.
+            light.bound = crate::skin_fill::bound();
+        }
         let mut recorded = false;
-        if let Some(first_only) = crate::skin_fill::layers() {
+        if let Some(first_only) = crate::skin_fill::layers().filter(|_| fill) {
             match view(LAYERS) {
                 Some(layers) => {
                     recorded |=

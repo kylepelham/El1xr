@@ -1428,7 +1428,7 @@ pub(crate) fn skin_light() -> Option<crate::skin_fill::Light<'static>> {
     if constant == 0.0 && !KEPT.load(std::sync::atomic::Ordering::Relaxed) {
         return None;
     }
-    Some(crate::skin_fill::Light { cells: &pass()?.cells, level, constant })
+    Some(crate::skin_fill::Light { cells: &pass()?.cells, level, constant, bound: 0.0 })
 }
 
 /// What the passes read and write, as views in the heap the list has set.

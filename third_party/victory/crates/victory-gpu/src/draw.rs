@@ -2257,8 +2257,8 @@ impl State {
             crate::drop_why::set("exposure reset skipped (VICTORY_EXPOSURE_RESET_SKIP, a hack)");
             return false;
         }
-        // `VICTORY_SKIN_FILL=1`: skin's probe inputs before its first draw of a frame.
-        if crate::skin_fill::on() {
+        // `VICTORY_SKIN_FILL=1` / `VICTORY_SKIN_BOUND`: skin's probe inputs before its first draw of a frame.
+        if crate::skin_fill::wanted() {
             self.skin_fill(list, p);
         }
         if self.depth != 0 {
