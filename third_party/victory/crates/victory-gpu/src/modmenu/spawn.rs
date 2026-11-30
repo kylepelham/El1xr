@@ -70,6 +70,9 @@ pub fn land_spot(
     None
 }
 
+/// What Spawn ped makes before a model is picked (spawned in game in part 27a).
+pub const DEFAULT_PED: &str = "ie_allam_m_00";
+
 /// Spawns go this far apart along the camera so two in a row do not overlap.
 pub const VEHICLE_AHEAD: f32 = 2.0;
 
@@ -195,6 +198,9 @@ pub fn vehicle_get() -> String {
 pub fn ped_set(v: &str) {
     if !on() {
         return pedspawn::spawn_set(v);
+    }
+    if names::PED.picked(names::peds()).is_none() {
+        names::PED.set(names::peds(), DEFAULT_PED);
     }
     *lock(&LAST) = match picked(names::peds(), &names::PED) {
         Some(e) => {
@@ -416,6 +422,11 @@ mod tests {
             None,
             "a roof above"
         );
+    }
+
+    #[test]
+    fn the_default_ped_is_listed() {
+        assert!(names::find(names::peds(), DEFAULT_PED).is_some());
     }
 
     #[test]
