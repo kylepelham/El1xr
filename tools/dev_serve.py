@@ -50,6 +50,7 @@ import os
 import re
 import shutil
 import statistics
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -138,8 +139,9 @@ def dirs(root: Path) -> dict[str, Path]:
 
 def write_whole(path: Path, text: str, tries: int = 40) -> None:
     """`text` into `path` whole (a temporary file renamed over it). Windows refuses the rename while another
-    process has `path` open (an `ask` reading status.json): try again for up to about 2 s."""
-    tmp = path.with_name(path.name + ".tmp")
+    process has `path` open (an `ask` reading status.json): try again for up to about 2 s. The temporary name is the
+    thread's own: gpud's status heartbeat writes status.json beside the serving thread."""
+    tmp = path.with_name(f"{path.name}.{threading.get_ident()}.tmp")
     tmp.write_text(text, encoding="utf-8")
     for i in range(tries):
         try:
@@ -234,7 +236,29 @@ def make_request(job: str, script: str | None, sets: dict[str, str], steady_s: f
     return req
 
 
+# A line break (or another control character) in a value would start a new command in the game's .req (`exit`
+# ends the shared game): every value the game sees is refused with one (Rust's lines() splits on \n; \r, NUL, the
+# other C0 controls and the Unicode line breaks are refused too).
+UNSAFE_RE = re.compile("[\x00-\x1f\x7f\x85\u2028\u2029]")
+
+
+def unsafe_values(req: dict) -> list[str]:
+    """The fields of `req` that would reach the game's .req with a control character in them."""
+    fields = [("id", req.get("id")), ("script", req.get("script"))]
+    fields += [(f"set {k}", f"{k}={v}") for k, v in (req.get("set") or {}).items()]
+    fields += [(f"unset {k}", k) for k in (req.get("unset") or [])]
+    return [name for name, value in fields if value is not None and UNSAFE_RE.search(str(value))]
+
+
+class UnsafeRequest(AskError):
+    pass
+
+
 def queue_request(root: Path, req: dict) -> Path:
+    bad = unsafe_values(req)
+    if bad:
+        raise UnsafeRequest(f"a line break or control character in {', '.join(bad)}: refused (it would inject "
+                            "commands into the game)")
     d = dirs(root)
     path = d["queue"] / f"{req['id']}.json"
     write_whole(path, json.dumps(req, indent=1))
@@ -580,6 +604,12 @@ class Server:
             self.job.result = {"id": req["id"], "job": req.get("job"), "waited_s": round(self.clock() - float(
                 req.get("queued_at", self.clock())), 1)}
             self.out(f"DEV serve: request {req['id']} taken ({len(queued(self.root))} more queued)")
+            bad = unsafe_values(req)
+            if bad:
+                self.job.req = {k: v for k, v in req.items() if k not in ("set", "unset", "script")}
+                self._finish(f"refused: a line break or control character in {', '.join(bad)} (it would inject "
+                             "commands into the game)")
+                return
             if self.cutscene and teleports(req.get("script")):
                 self._finish("a cutscene still plays (letterboxed snaps since the world): a teleport would be undone")
                 return
@@ -599,6 +629,12 @@ class Server:
             return
 
     def _send(self, lines: list[str]) -> None:
+        bad = [line for line in lines if UNSAFE_RE.search(line)]
+        if bad:
+            self.out(f"DEV serve: not sent (a control character would inject commands): {bad!r}")
+            lines = [line for line in lines if line not in bad]
+            if not lines:
+                return
         seq = self.job.seq if self.job else 9000 + self.seq
         write_whole(self.d["inbox"] / f"{seq:04d}.req", "\n".join(lines) + "\n")
 
