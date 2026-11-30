@@ -29,11 +29,13 @@ pub fn on() -> bool {
 /// Threads per group of the pass.
 const GROUP: u32 = 64;
 
-/// Root parameters: 2 constants (instance count, table entries), the
-/// title's instances (t0), the table (t1), the host instances (u0).
+/// Root parameters: 3 constants (instance count, table entries, whether
+/// instances with a transform that is not finite are masked out:
+/// `VICTORY_NATIVE_BVH_SAFE`), the title's instances (t0), the table (t1),
+/// the host instances (u0).
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=2, b0), SRV(t0), SRV(t1), UAV(u0)"
-cbuffer C : register(b0) { uint count; uint entries; };
+#define RS "RootConstants(num32BitConstants=3, b0), SRV(t0), SRV(t1), UAV(u0)"
+cbuffer C : register(b0) { uint count; uint entries; uint safe; };
 ByteAddressBuffer title : register(t0);
 ByteAddressBuffer table : register(t1);
 RWByteAddressBuffer host : register(u0);
@@ -69,6 +71,15 @@ void main(uint3 id : SV_DispatchThreadID)
         uint4 e = table.Load4(first * 16);
         if (e.x == d.z && e.y == d.w)
             found = e.zw;
+    }
+    if (safe != 0) {
+        float4 fa = asfloat(a), fb = asfloat(b), fc = asfloat(c);
+        bool finite = all(isfinite(fa)) && all(isfinite(fb)) && all(isfinite(fc));
+        if (!finite)
+            found = uint2(0, 0);
+        // DXR's four standard instance flags only: the console's own
+        // (0x40, 0xC0) mean nothing or opacity micromaps on the PC.
+        d.y &= 0x0fffffffu;
     }
     if (found.x == 0 && found.y == 0)
         d.x = 0;
@@ -141,7 +152,9 @@ pub(super) fn table(mut pairs: Vec<(u64, u64)>) -> (Vec<u8>, u32) {
 }
 
 /// Records the pass: `count` instances from `title_va` through the table at
-/// `table_va` (`entries`) into `host_va`.
+/// `table_va` (`entries`) into `host_va`; with `safe`, an instance whose
+/// transform is not finite is masked out too, and every flag byte keeps
+/// DXR's four standard bits only.
 ///
 /// # Safety
 /// `list` is open; the addresses name live buffers of the sizes the counts
@@ -154,12 +167,14 @@ pub(super) unsafe fn dispatch(
     entries: u32,
     host_va: u64,
     count: u32,
+    safe: bool,
 ) {
     // SAFETY: by the caller.
     unsafe {
         list.SetComputeRootSignature(&kit.root);
         list.SetPipelineState(&kit.pso);
-        list.SetComputeRoot32BitConstants(0, 2, [count, entries].as_ptr().cast(), 0);
+        let constants = [count, entries, u32::from(safe)];
+        list.SetComputeRoot32BitConstants(0, 3, constants.as_ptr().cast(), 0);
         list.SetComputeRootShaderResourceView(1, title_va);
         list.SetComputeRootShaderResourceView(2, table_va);
         list.SetComputeRootUnorderedAccessView(3, host_va);
@@ -198,6 +213,7 @@ pub(super) fn record(
             entries,
             out.GetGPUVirtualAddress(),
             count,
+            super::safe::on(),
         );
         host.list.ResourceBarrier(&[crate::host::transition(
             &out,

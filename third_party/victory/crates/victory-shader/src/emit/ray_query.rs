@@ -13,7 +13,7 @@
 //! Source: Linox-IDK/LNX-victory 44280ad213 (GPL-3.0-or-later).
 #![allow(dead_code)] // not every committed-hit op is lowered yet
 
-use super::bitcode::{Attr, Md, V};
+use super::bitcode::{Attr, Bin, Md, V, pred};
 use super::shader::{ROOT_CBV_SPACE, SLOT_TLAS, SLOT_TLAS_NEAR, Shader, flags};
 
 /// DXIL resource kind of a ray-tracing acceleration structure.
@@ -66,6 +66,49 @@ impl Shader {
         self.flags |= flags::RAYTRACING_1_1;
         self.root_srvs.push((slot, h));
         h
+    }
+
+    /// A ray DXR may trace (`VICTORY_NATIVE_RAY_GUARD`, [`ray_guard`]):
+    /// `(mask, origin, tmin, direction, tmax)` as given when every
+    /// component is a number, the origin finite and `0 <= tmin <= tmax`;
+    /// else mask 0 (nothing is hit: the console's hardware makes such a
+    /// lane inactive, so it never hits) and a plain ray in place, since
+    /// DXR leaves a trace of any other undefined.
+    #[allow(clippy::type_complexity)]
+    pub fn guarded_ray(
+        &mut self,
+        block: usize,
+        mask: V,
+        origin: [V; 3],
+        tmin: V,
+        dir: [V; 3],
+        tmax: V,
+    ) -> (V, [V; 3], V, [V; 3], V) {
+        let inf = self.m.f32(f32::INFINITY.to_bits());
+        let minus_inf = self.m.f32(f32::NEG_INFINITY.to_bits());
+        let zero = self.m.f32(0);
+        let one = self.m.f32(1.0f32.to_bits());
+        let mut ok = self.m.cmp(block, pred::OGE, tmin, zero);
+        let le = self.m.cmp(block, pred::OLE, tmin, tmax);
+        ok = self.m.bin(block, Bin::And, ok, le);
+        for &o in &origin {
+            let below = self.m.cmp(block, pred::OLT, o, inf);
+            let above = self.m.cmp(block, pred::OGT, o, minus_inf);
+            ok = self.m.bin(block, Bin::And, ok, below);
+            ok = self.m.bin(block, Bin::And, ok, above);
+        }
+        for &d in &dir {
+            let num = self.m.cmp(block, pred::ORD, d, d);
+            ok = self.m.bin(block, Bin::And, ok, num);
+        }
+        let none = self.m.i32(0);
+        let mask = self.m.select(block, ok, mask, none);
+        let origin = origin.map(|o| self.m.select(block, ok, o, zero));
+        let plain = [zero, zero, one];
+        let dir = [0, 1, 2].map(|k| self.m.select(block, ok, dir[k], plain[k]));
+        let tmin = self.m.select(block, ok, tmin, zero);
+        let tmax = self.m.select(block, ok, tmax, one);
+        (mask, origin, tmin, dir, tmax)
     }
 
     /// `AllocateRayQuery` with constant ray `flags`: a ray query's handle.
@@ -179,6 +222,15 @@ impl Shader {
             &[rq, c],
         )
     }
+}
+
+/// Whether the splices' rays are made safe for DXR before they are traced
+/// (`VICTORY_NATIVE_RAY_GUARD=1`, El1xr rtport #476; in the shader key):
+/// a ray with a NaN, an infinite origin or `tmin` outside `[0, tmax]` is
+/// traced with mask 0 instead ([`Shader::guarded_ray`]).
+pub fn ray_guard() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NATIVE_RAY_GUARD").is_some_and(|v| v == "1"))
 }
 
 /// The committed hit's indices an inline ray query reports, by DXIL opcode.

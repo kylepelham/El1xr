@@ -14,6 +14,10 @@
 //!   walk returns the instance node's index), the primitive index, the
 //!   geometry index, the instance's contribution to the hit group index.
 //!
+//! With `VICTORY_NATIVE_RAY_GUARD=1` a ray DXR leaves undefined (a NaN, an
+//! infinite origin, `tmin` outside `[0, extent]`) is traced with mask 0: a
+//! miss, as the console's hardware gives for such a lane.
+//!
 //! A miss writes what the title's walk leaves for one: 0, -1.0 and zeros for
 //! the hit part, -1 for each index. A null top level (none matched for the
 //! dispatch) misses.
@@ -55,6 +59,11 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let rq = self.s.ray_query(c, CULL_NON_OPAQUE);
         let flags = self.s.m.i32(0);
+        let (mask, origin, tmin, direction, extent) = if super::super::ray_query::ray_guard() {
+            self.s.guarded_ray(c, mask, origin, tmin, direction, extent)
+        } else {
+            (mask, origin, tmin, direction, extent)
+        };
         self.s
             .trace_ray_inline(c, rq, slot, flags, mask, origin, tmin, direction, extent);
         let _ = self.s.ray_query_proceed(c, rq);
