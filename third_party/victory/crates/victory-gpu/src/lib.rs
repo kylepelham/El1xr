@@ -36,6 +36,7 @@ mod commit_rest;
 mod idle_rings;
 #[cfg(windows)]
 mod vram_cap;
+mod wait_mask;
 #[cfg(windows)]
 mod targets_settle;
 #[cfg(windows)]
