@@ -101,6 +101,9 @@ pub(super) mod halves;
 /// Lane branch regions that take in the loops they split (`VICTORY_LANE_LOOP_REGIONS=1`).
 #[path = "lane_loops.rs"]
 pub(super) mod lane_loops;
+/// Dword accesses drop their address's two low bits (`VICTORY_VMEM_ALIGN4=1`).
+#[path = "align4.rs"]
+pub(super) mod align4;
 #[path = "f16_round.rs"]
 pub(super) mod f16_round;
 #[path = "fma16.rs"]
@@ -3667,6 +3670,7 @@ impl<'a> Lower<'a> {
         for first in (0..count).step_by(4) {
             let n = (count - first).min(4);
             let (lo, hi) = self.address_plus(lo, hi, offset + 4 * i32::from(first));
+            let lo = self.align4(lo);
             let (h, byte) = self.memory(lo, hi, None);
             let mask = self.s.m.i8((1u8 << n) - 1);
             let r = self.s.op(
@@ -6369,6 +6373,7 @@ impl<'a> Lower<'a> {
             let so = self.operand(inst, soffset)?;
             addr = self.s.m.bin(c, Bin::Add, addr, so);
         }
+        addr = self.align4(addr);
         if matches!(src, Source::Built { address, .. } if address.param == CODE) {
             // A descriptor built around a table in the code.
             for k in 0..count {
