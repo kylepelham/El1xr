@@ -413,10 +413,12 @@ pub(crate) mod raw_check;
 #[derive(Default)]
 pub(crate) struct San {
     seq: u64,
-    writes: std::collections::HashMap<(usize, usize), u64>,
-    passed: std::collections::HashMap<u64, u64>,
-    clean: std::collections::HashMap<usize, (u32, u64)>,
-    raw_flushed: std::collections::HashMap<u64, u64>,
+    // (cpuhot; CPU audit round 6 #12) `bind_hash` maps, not SipHash: root UAV binds add to
+    // `writes` on every bind. Their order was already the hasher's (a random seed).
+    writes: crate::bind_hash::Map<(usize, usize), u64>,
+    passed: crate::bind_hash::Map<u64, u64>,
+    clean: crate::bind_hash::Map<usize, (u32, u64)>,
+    raw_flushed: crate::bind_hash::Map<u64, u64>,
 }
 
 impl San {
