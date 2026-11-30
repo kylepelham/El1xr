@@ -84,6 +84,9 @@ STREAM_IDLE_MBS = 15.0
 STREAM_DROP = 0.5
 STREAM_QUIET_WINDOWS = 2
 STREAM_MIN_S = 5.0
+# The title adapts its exposure over a few seconds: a snap sooner than this after a teleport from a dark room
+# into daylight is washed out white (sunglare #490: 60% of pixels over 0.9 at 1 s, normal from 7 s).
+ADAPT_S = 6.0
 DSTORAGE_RE = re.compile(r"dstorage: last [0-9.]+ s.*?mb_per_s=([0-9.]+)")
 NUDGE_EVERY_S = 10.0
 NUDGE_FROM_S = 20.0
@@ -455,6 +458,7 @@ class Job:
     grep_re: re.Pattern | None = None
     windows: list[tuple] = field(default_factory=list)
     measure_from: float = 0.0
+    steps_at: float | None = None
     marks: dict[str, float] = field(default_factory=dict)
     flip: dev_abab.Flip | None = None
     same_spot: bool = False
@@ -724,6 +728,7 @@ class Server:
                     job.result["trainer"] = job.trainer.lines
                     if job.trainer.failed:
                         job.result["trainer_failed"] = job.trainer.failed
+                job.steps_at = elapsed
                 mode = req.get("settle") or ("steady" if float(req.get("steady_s", 0)) > 0 else "none")
                 if job.same_spot:
                     mode = "same_spot"
@@ -874,6 +879,7 @@ class Server:
 
     def _snap_or_measure(self, job: Job, elapsed: float) -> None:
         if snap_count(job.req) > 0:
+            note_adapting(job, elapsed)
             self.seq += 1
             job.seq = self.seq
             job.snaps_asked = 1
@@ -937,6 +943,19 @@ def snap_count(req: dict) -> int:
     return int(req.get("snaps") or (1 if req.get("snap") else 0))
 
 
+def note_adapting(job: Job, elapsed: float) -> None:
+    """Records how long after the trainer steps the first snap was asked for, and notes a snap of a teleport
+    taken before the exposure can have adapted (ADAPT_S)."""
+    if job.steps_at is None or not teleports(job.req.get("script")):
+        return
+    age = elapsed - job.steps_at
+    job.result["snap_after_steps_s"] = round(age, 1)
+    if age < ADAPT_S:
+        job.result.setdefault("notes", []).append(
+            f"snap {age:.1f} s after a teleport: the exposure is still adapting (a dark room to daylight is washed out"
+            f" white for a few seconds); judge the look from a snap {ADAPT_S:.0f} s or more after it")
+
+
 def write_result(root: Path, result: dict) -> None:
     """A request's answer: results/<id>/result.json, then results/<id>.json (what `ask` waits for), both whole."""
     d = root / "results" / result["id"]
@@ -963,6 +982,8 @@ def result_fields(r: dict) -> str:
         parts.append(f"snaps={len(r['snaps'])}")
     if r.get("picture"):
         parts.append(f"picture={r['picture']}")
+    if r.get("snap_after_steps_s") is not None:
+        parts.append(f"snap_after_steps_s={r['snap_after_steps_s']}")
     if r.get("grep"):
         parts.append(f"grep_lines={r['grep']['lines']}")
     if r.get("abab"):
