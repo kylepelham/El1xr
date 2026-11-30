@@ -166,7 +166,7 @@ impl Census {
 /// Memory for thunks within reach of a 32-bit jump from `lo..hi`, tried every 16 MiB above and
 /// below.
 #[cfg(windows)]
-fn near_alloc(lo: usize, hi: usize, size: usize) -> Option<usize> {
+pub(super) fn near_alloc(lo: usize, hi: usize, size: usize) -> Option<usize> {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc,
     };

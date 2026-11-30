@@ -11,7 +11,7 @@ El1xr runs the Xbox Series version of Grand Theft Auto VI (build 1.0.2.1) on a W
 ## Status
 
 > [!NOTE]
-> **As of 29 November 2026, GTA VI (Xbox Series, build 1.0.2.1) boots, reaches the menus and is playable in the open world on Windows.** In open-world play on an RTX 5090 + Ryzen 9 9950X3D at 2560x1440 (1440p), the game runs at **about 24 fps over a 30-minute session, stable with zero crashes and zero GPU driver resets**. Ocean water, shaded exteriors and interiors, 1440p HUD scaling and indoor lighting stability are all fixed in the default launcher profile, with **0 refused GPU pipelines**. The earlier quiet batch 5 benchmark pair in the diner scene (28 November, before the 29 November fixes) measured 15.5-17.0 fps at 3840x2160 output rendered at 2560x1440. The next goal is a steady 30 fps, followed by remaining visual polish (such as mirrors/reflections with ray tracing off).
+> **As of 29 November 2026, GTA VI (Xbox Series, build 1.0.2.1) boots, reaches the menus and is playable in the open world on Windows.** In open-world play on an RTX 5090 + Ryzen 9 9950X3D at 2560x1440 (1440p), the game runs at **about 24 fps over a 30-minute session, stable with zero crashes and zero GPU driver resets**. Ocean water, shaded exteriors and interiors, 1440p HUD scaling and indoor lighting stability are all fixed in the default launcher profile, with **0 refused GPU pipelines**. The earlier quiet batch 5 benchmark pair in the diner scene (28 November, before the 29 November fixes) measured 15.5-17.0 fps at 3840x2160 output rendered at 2560x1440. The next goal is a steady 30 fps, followed by remaining visual polish (such as mirrors).
 
 ![Milestones: boots, main menu and in-game by 24 November 2026; playable on 27 November 2026, now about 24 fps at 1440p over 30 minutes with zero crashes; 30 fps next; stable in progress](docs/images/milestones.svg)
 
@@ -80,7 +80,7 @@ On 29 November 2026, a round of open-world rendering and stability fixes landed 
 - **1440p HUD & menu scaling fixed** (`VICTORY_HUD_LAYOUT_4K=1`): below 4K output, the game lays out its HUD, minimap and pause map at 3840x2160 and scales down, matching 4K proportions instead of 1.5x oversized UI.
 - **More batch 5AF keepers**: `VICTORY_LAND_BEFORE_REMAP=1`, `VICTORY_BUDGET_END_NO_WAIT=1`, `VICTORY_SUBPAGES_SKIP=1`, `VICTORY_HEAP_KEEP_BATCH=1`, `VICTORY_HEAP_NET_SPREAD=1` (hitches 7 down to 1), `VICTORY_AMBIENT_TILED=1`, `VICTORY_SCRUB_KEEP_INT=1`, `VICTORY_FIXED_TRIPS_CHAIN=1` (fuller indoor lighting), plus the compact player F9 menu (`VICTORY_MENU_PLAYER=1`), live borderless/windowed mode (`VICTORY_WINDOW_MODE`), and F8 trainer (`VICTORY_MOD_MENU=1`).
 
-Upscaling to 3840x2160 output no longer crashes: three upscaling launches ran with no divide by zero (0xc0000094). DLSS upscaling looks sharp but adds no frame rate over the game's own upscaler, which renders the same 2560x1440. DLSS frame generation (`-FrameGen`, or Frame generation = dlss in the F9 menu) presents about two frames for each real one; it stays off by default until generated frames have been checked by eye. Batch 5 also dropped switches that broke something, among them `PIPELINE_PIECES` (black screen), `GUARD_PUBLISH_TRY` (a crash), and `SPLIT_RAW` (hang). The game's ray-tracing builder works when turned on but runs at 0.6-1.1 fps, so it stays off.
+Upscaling to 3840x2160 output no longer crashes: three upscaling launches ran with no divide by zero (0xc0000094). DLSS upscaling looks sharp but adds no frame rate over the game's own upscaler, which renders the same 2560x1440. DLSS frame generation (`-FrameGen`, or Frame generation = dlss in the F9 menu) presents about two frames for each real one; it stays off by default until generated frames have been checked by eye. Batch 5 also dropped switches that broke something, among them `PIPELINE_PIECES` (black screen), `GUARD_PUBLISH_TRY` (a crash), and `SPLIT_RAW` (hang). Ray tracing (Ray tracing = on in the F9 menu, or `VICTORY_RAY_TRACING=on`) now runs at about the same frame rate as with it off, up from 0.6-1.1 fps: 19.7 fps with it on and 17.6 fps with it off in back-to-back runs at the house (29 November). It needs a lot of video memory (about 20 GB of the RTX 5090's 32 GB in testing), so it stays off by default.
 
 ### Long run
 
@@ -136,9 +136,17 @@ tools\lancer_victory.ps1 -GameDir <game folder> -Precompile -Warm   # first laun
 tools\lancer_victory.ps1 -GameDir <game folder>                     # after that
 ```
 
-The first launch builds El1xr and translates the game's shaders before the game starts. The [quick start](docs/running-gta6.md#quick-start-el1xr-november-2026) lists every step, the 64 GB page file included.
+The first launch builds El1xr and translates the game's shaders before the game starts. [Getting started](docs/running-gta6.md#getting-started) lists every step, the page file setting included.
 
 The full guide (install, settings, troubleshooting) is in [docs/running-gta6.md](docs/running-gta6.md).
+
+**DLSS frame generation (NVIDIA RTX 40 and 50).** NVIDIA's licence does not let this repository ship the Streamline and DLSS DLLs, so download them yourself: `streamline-sdk-v2.14.16.zip` from the [NVIDIA-RTX/Streamline v2.14.16 release](https://github.com/NVIDIA-RTX/Streamline/releases/tag/v2.14.16), unzip it, and find the `bin\x64` folder holding `sl.interposer.dll` and `nvngx_dlssg.dll`. Then:
+
+```powershell
+tools\lancer_victory.ps1 -GameDir <game folder> -FrameGenMult 2 -StreamlineDir <unzipped folder>\bin\x64
+```
+
+`-FrameGenMult` takes 2 to 6 or `auto`; El1xr never asks for more than the card can do (an RTX 40 shows 2x, an RTX 50 up to 6x), and the F9 menu's Frame generation multiplier changes it in game. Unzipped into `vendor\streamline` next to (or above) the El1xr folder, `-StreamlineDir` can be left out. Frame generation works only while the game window has the focus; the log's `DLSS-G: multiplier` line says what the card took.
 
 > [!IMPORTANT]
 > This repository contains no game files, keys or executables, and does not explain how to get them.
@@ -157,7 +165,7 @@ python tools/dev.py gate       # every test, fails on any warning
 
 ## Known issues
 
-- **Mirrors and glossy reflections with ray tracing off.** Because ray tracing runs off by default (`VICTORY_BVH_NO_HIT=1`), bathroom and vehicle side mirrors render black and reflections are limited until SSR/probe or hardware RT reflection paths land.
+- **Mirrors.** Bathroom and vehicle side mirrors render black with ray tracing on or off: the mirror pass reads a texture through a descriptor index past the RTX 5090's 1,000,000-view heap limit (the game's heap has 1,245,184 slots). A fix is in progress.
 - **Skin can turn black.** In some runs a character's skin, most often in the diner, turns solid black for a few seconds and then comes back ([#35](https://github.com/kylepelham/El1xr/issues/35)).
 - **Dark squares over a window.** In the opening cutscene, about 44 s in, stair-stepped dark squares cover the window behind Jason. Batch 5 ruled out two suspected causes; the search goes on.
 - **Descriptor heap limit.** The game addresses up to 1,245,184 descriptor slots, but the host heap on the RTX 5090 holds about 1,000,000. In batch 5 runs, 313,000-504,000 of the game's live views sat past the part the host heap can hold. No way of fitting them has been kept yet.
@@ -167,7 +175,7 @@ python tools/dev.py gate       # every test, fails on any warning
 - **Native 4K rendering runs out of memory.** Rendering the full 3840x2160 (scale 1.0), instead of the game's own upscale from 2560x1440, runs out of the game's memory today. It is being worked on ([#317](https://github.com/kylepelham/El1xr/issues/317)).
 - **Slow streaming.** After entering the world it takes about 72 s for every asset to arrive, with pop-in meanwhile.
 - **The frame waits on the CPU.** Preparing and sending a frame takes 15.7-21.2 ms of CPU time.
-- **Ray-traced lighting is off.** The game builds its ray-tracing structures in software; that builder works but runs at 0.6-1.1 fps, so it stays off.
+- **Ray tracing is off by default.** It now runs at about the same frame rate as with it off, but it needs about 20 GB of video memory, so it is only practical on cards with a lot of video memory, such as the RTX 5090.
 - **One reference machine.** Current figures are from the RTX 5090 above. Other GPUs have not been measured with the current build.
 
 ## What's next
@@ -177,14 +185,14 @@ The target is a steady 30 fps at 3840x2160 output (rendered at 2560x1440 by the 
 - **Less CPU time per frame**: the frame is CPU-bound, so the next batches keep moving submission and texture-check work off the frame thread.
 - **The window squares**, **skin that turns black** ([#35](https://github.com/kylepelham/El1xr/issues/35)) and **the black photo inspect** ([#337](https://github.com/kylepelham/El1xr/issues/337)).
 - **The descriptor heap**: fitting the game's 1,245,184 slots into the host heap.
-- **Hardware ray tracing on the RT cores**, which would bring back ray-traced lighting.
+- **Hardware ray tracing on the RT cores**, which would cut the video memory ray tracing needs and make it usable on smaller cards.
 - **DLSS frame generation by default**, once its generated frames have been checked by eye.
 
 ## In numbers
 
 | Figure | What |
 |---|---|
-| 4700+ tests passing | Rust crates (`cargo test`) and Python tools (`pytest`), run by `dev.py gate` (4,712 passed, 0 warnings) |
+| 3700+ tests passing | Rust crates (`cargo test`) and Python tools (`pytest`), run by `dev.py gate` (3,795 passed, 0 warnings) |
 | 26,148 shader programs | translated from RDNA 2 to DXIL and cached on disk; 6 do not translate yet |
 | 25,751 GPU pipelines | built ahead of play by `dev.py prewarm` |
 | 0 refused pipelines | on the RTX 5090, in prewarmed runs with the default launcher profile |
@@ -203,4 +211,4 @@ Issues and pull requests are welcome. Run `python tools/dev.py gate` before you 
 
 ## License
 
-El1xr is distributed under the [GNU GPL 3.0 or later](LICENSE). Third-party parts keep their own license: the `Task` module of libHttpClient (MIT, `runtime/third_party/libhttpclient-task`) and the RDNA 2 tables generated from LLVM's public encoding tests (Apache 2.0 with LLVM exception, `PrototypeScarlett/emu/rdna2_ops.py` and `rdna2_shapes.py`).
+El1xr is distributed under the [GNU GPL 3.0 or later](LICENSE). Third-party parts keep their own license, listed in [THIRD_PARTY.md](THIRD_PARTY.md).

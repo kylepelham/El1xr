@@ -30,6 +30,9 @@ pub fn use_shader_cache(dir: PathBuf) {
             if let Some(cache) = CACHE.get() {
                 crate::shader_prefetch::opened(cache);
             }
+            // (hotswap) `VICTORY_HOT_SHADERS`: its switches made live before anything sets them.
+            #[cfg(windows)]
+            crate::hot_shaders::start();
         }
         Err(e) => tracing::warn!(error = %e, "no shader cache"),
     }
@@ -565,6 +568,9 @@ fn host_shader_as(container: &[u8], mask: Option<PixelMask>) -> Result<HostShade
     let vt = allow_wave_pairs_vt(container);
     let strict = allow_uniform_strict(container);
     let translate = |c: &[u8]| {
+        // Not in the translations on disk: a compile for what waits for it.
+        #[cfg(windows)]
+        crate::pipeline::translation_fresh();
         let run = || victory_shader::emit::with_uniform_strict(strict, || translate_vt(c, wide, pairs, vt));
         match mask {
             Some(mask) => victory_shader::emit::with_pixel_mask(mask, run),
@@ -694,7 +700,7 @@ fn root_type(code: u32) -> RootType {
 }
 
 /// Little-endian words and length-prefixed lists.
-fn encode(s: &HostShader) -> Vec<u8> {
+pub(crate) fn encode(s: &HostShader) -> Vec<u8> {
     let mut out = MAGIC.to_vec();
     let word = |out: &mut Vec<u8>, v: u32| out.extend(v.to_le_bytes());
     let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u32;
