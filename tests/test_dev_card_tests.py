@@ -80,8 +80,11 @@ def test_a_real_held_gpu_lock_blocks_tests_until_released(tmp_path):
 
 
 class Proc:
-    def __init__(self, pid, kids=(), cmd=("python", "dev.py", "gate")):
-        self.pid, self.kids, self.cmd, self.killed = pid, list(kids), list(cmd), False
+    def __init__(self, pid, kids=(), cmd=("python", "dev.py", "gate"), created=100.0):
+        self.pid, self.kids, self.cmd, self.killed, self.created = pid, list(kids), list(cmd), False, created
+
+    def create_time(self):
+        return self.created
 
     def children(self, recursive=False):
         return list(self.kids)
@@ -98,7 +101,10 @@ class Ps:
         self.me, self.procs, self.waited = me, procs, []
 
     def Process(self, pid=None):  # noqa: N802 (psutil's name)
-        return self.procs[self.me if pid is None else pid]
+        pid = self.me if pid is None else pid
+        if pid not in self.procs:
+            raise ProcessLookupError(pid)
+        return self.procs[pid]
 
     def pid_exists(self, pid):
         return pid in self.procs
@@ -116,7 +122,7 @@ def test_taking_the_gpu_lock_stops_live_test_runs_and_drops_stale_markers(tmp_pa
     folder = tmp_path / dev_throttle.CARD_TESTS_DIR
     folder.mkdir()
     for pid in (10, 99, 1):  # live gate, a dead process's, this process's own
-        (folder / str(pid)).write_text("gate\n", encoding="utf-8")
+        (folder / str(pid)).write_text(dev_throttle.marker_text("gate", pid, ps), encoding="utf-8")
     lines = []
     stopped = dev_throttle.clear_card_tests(tmp_path, "bench", psutil_module=ps, out=lines.append)
     assert stopped == 1
@@ -257,3 +263,36 @@ def test_the_gate_times_each_part(tmp_path, monkeypatch):
     dev_gate.gate(tmp_path, tmp_path, tmp_path, tmp_path / "gate.log", None, card_guard=guard, times=times)
     assert times["build_s"] == 7.0 and times["card_wait_s"] == 12.0
     assert set(times) == {"slot_wait_s", "build_s", "room_wait_s", "card_wait_s", "tests_s", "total_s"}
+
+
+def test_a_marker_whose_pid_was_reused_never_gets_another_program_killed(tmp_path):
+    browser_kid = Proc(21, cmd=("chrome.exe", "--type=renderer"))
+    browser = Proc(20, kids=[browser_kid], cmd=("chrome.exe",), created=500.0)
+    editor = Proc(30, kids=[Proc(31)], cmd=("code.exe",), created=100.0)
+    cargo = Proc(40, kids=[Proc(41)], cmd=("python", "tools/other.py"), created=100.0)
+    ps = Ps(1, {1: Proc(1), 20: browser, 21: browser_kid, 30: editor, 31: editor.kids[0], 40: cargo,
+                41: cargo.kids[0]})
+    folder = tmp_path / dev_throttle.CARD_TESTS_DIR
+    folder.mkdir()
+    # 20: a gate killed hard at create time 100; Windows gave its pid to a browser started at 500.
+    (folder / "20").write_text("gate\ncreated=100.0\n", encoding="utf-8")
+    # 30, 40: the create time matches but the process does not run tools/dev.py.
+    (folder / "30").write_text("gate\ncreated=100.0\n", encoding="utf-8")
+    (folder / "40").write_text("gate\ncreated=100.0\n", encoding="utf-8")
+    # 50: an old marker without a create time (and no such process): cannot be checked, dropped.
+    (folder / "50").write_text("gate\n", encoding="utf-8")
+    assert dev_throttle.clear_card_tests(tmp_path, "gpud", psutil_module=ps, out=lambda _l: None) == 0
+    assert not any(p.killed for p in (browser, browser_kid, editor, *editor.kids, cargo, *cargo.kids))
+    assert list(folder.iterdir()) == [], "stale markers dropped"
+    assert not dev_throttle.preempt_marker(tmp_path, 20).exists()
+
+
+def test_a_waiting_marker_counts_only_while_its_writer_lives(tmp_path):
+    folder = tmp_path / dev_throttle.CARD_WAITING_DIR
+    folder.mkdir()
+    ps = Ps(1, {1: Proc(1), 7: Proc(7, created=300.0), 8: Proc(8, cmd=("chrome.exe",), created=900.0)})
+    (folder / "7").write_text(dev_throttle.marker_text("gate", 7, ps), encoding="utf-8")
+    (folder / "8").write_text("gate\ncreated=300.0\n", encoding="utf-8")  # pid 8 now another program
+    assert dev_throttle.card_waiting(tmp_path, psutil_module=ps) == [7]
+    assert sorted(p.name for p in folder.iterdir()) == ["7"], "the reused pid's marker goes"
+    assert dev_throttle.marker_created(dev_throttle.marker_text("gate", 7, ps)) == 300.0

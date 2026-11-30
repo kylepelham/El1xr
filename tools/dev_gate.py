@@ -274,11 +274,28 @@ def tally(output: str) -> tuple[int, int]:
     return done.count("ok"), done.count("FAILED")
 
 
+# libtest's exit code when tests failed; any other non-zero exit of a shard with a test in flight is a crash
+# (0xC0000005: an access violation, seen in hardware shader tests beside the game).
+LIBTEST_FAILED = 101
+NTSTATUS = {0xC0000005: "access violation", 0xC0000409: "stack buffer overrun", 0xC00000FD: "stack overflow",
+            0xC0000374: "heap corruption"}
+
+
+def crash_name(code: int) -> str:
+    code &= 0xFFFFFFFF
+    return f"0x{code:08X}" + (f" ({NTSTATUS[code]})" if code in NTSTATUS else "")
+
+
 def run_step(step: Step) -> Step:
+    """Runs a step's binary. In a one-thread shard a hung test (TEST_STALL_S) is killed and failed, and a test
+    whose process crashed is run once more in a new process (a card test beside a game can die in the driver):
+    passing then, it counts as passed and the log names the crash; crashing again, it fails. Either way the shard's
+    tests after it still run."""
     t0 = time.monotonic()
     names = shard_names(step.cmd)
     cmd = step.cmd
     step.ok = True
+    retried: set[str] = set()
     while True:
         proc = subprocess.Popen(
             cmd, cwd=str(step.cwd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -286,6 +303,27 @@ def run_step(step: Step) -> Step:
         )
         out, why = wait_running(proc, STEP_TIMEOUT_S, stall_s=TEST_STALL_S if names else None)
         step.output += out
+        done = TEST_LINE_RE.findall(out)
+        in_flight = done[-1][0] if done and not done[-1][1] else None
+        if why is None and names and proc.returncode not in (0, LIBTEST_FAILED) and in_flight is not None:
+            passed, failed = tally(out)
+            step.passed += passed
+            step.failed += failed
+            rest = [n for n in shard_names(cmd) if n not in {name for name, _ in done} or n == in_flight]
+            if in_flight in retried:
+                step.ok = False
+                step.failed += 1
+                rest = [n for n in rest if n != in_flight]
+                step.output += (f"\n(test {in_flight} crashed the shard again: exit {crash_name(proc.returncode)}; "
+                                f"failed; {len(rest)} of the shard's tests go on in a new process)\n")
+            else:
+                retried.add(in_flight)
+                step.output += (f"\n(test {in_flight} crashed the shard: exit {crash_name(proc.returncode)}; it and "
+                                f"the {len(rest) - 1} tests after it go on in a new process, it once more)\n")
+            if not rest:
+                break
+            cmd = cmd[:cmd.index("--exact") + 1] + rest
+            continue
         if why is None:
             if proc.returncode != 0:
                 step.ok = False
@@ -303,8 +341,7 @@ def run_step(step: Step) -> Step:
         if why == "timeout":
             step.output += f"\n(timed out after {STEP_TIMEOUT_S:.0f} s of running)\n"
             break
-        done = TEST_LINE_RE.findall(out)
-        hung = done[-1][0] if done and not done[-1][1] else "?"
+        hung = in_flight or "?"
         rest = [n for n in shard_names(cmd) if n not in {name for name, _ in done}]
         step.output += (f"\n(test {hung} printed nothing for {TEST_STALL_S:.0f} s of running: killed as hung; "
                         f"{len(rest)} of the shard's tests go on in a new process)\n")
@@ -312,6 +349,8 @@ def run_step(step: Step) -> Step:
             break
         cmd = cmd[:cmd.index("--exact") + 1] + rest
     step.secs = time.monotonic() - t0
+    if retried and step.ok:
+        step.output += f"\n(WARN: crashed once and passed when run again: {', '.join(sorted(retried))})\n"
     return step
 
 

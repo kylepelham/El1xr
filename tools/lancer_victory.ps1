@@ -245,6 +245,12 @@ if ($SkipBuild) {
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed (exit code $LASTEXITCODE)." }
 }
 
+# Every variable from here on goes into this PowerShell's own environment for victory.exe: a second run in the same
+# console would inherit them (-Dred would leave DRED on). They are put back as they were when the script ends.
+$envBefore = @{}
+Get-ChildItem Env: | ForEach-Object { $envBefore[$_.Name] = $_.Value }
+try {
+
 # No victory.toml is needed: VIctory reads the game folder from VICTORY_GAME_DIR.
 $env:VICTORY_GAME_DIR = $GameDir
 # Neptune's Discord Rich Presence stays off (our copy also needs VICTORY_DISCORD=1 to turn it on).
@@ -475,6 +481,13 @@ if (-not $NoTunedSettings) {
         VICTORY_SWEEP_ASYNC              = '1'
         VICTORY_MENU                     = '1'         # in-game settings menu: F9 (or View+Menu held 1 s); inert while closed
         VICTORY_MENU_PLAYER              = '1'         # F9 opens the player menu (Display/Performance/Game); the full menu is under Advanced
+        VICTORY_TRAINER_DIRECT           = '1'         # modmenu r27-r33: spawns, weapons give/equip/swap, god, wanted clear through the game's own calls (proven r32/r33 PNGs)
+        VICTORY_TRAINER_EXTRAS           = '1'         # modmenu r28: repair, never wanted, fast run, next weather rows
+        VICTORY_TRAINER_NEVER_FLAG       = '1'         # modmenu r32: never wanted holds (r33: stars stayed gone 37 s)
+        VICTORY_TRAINER_PLACE            = '1'         # modmenu r34/r35: spawned vehicles on dry land or the nearest road, wheels down
+        VICTORY_MENU_V2                  = '1'         # modux r4-r7: F8 menu v2 (categories, search, favourites, weapons with the 9-slot limit)
+        VICTORY_REFUSAL_RELIEF           = '1'         # lowmem r26: on an out-of-memory refusal, pools free their empty blocks (no-op until memory runs out)
+        VICTORY_UPLOAD_REFUSAL_SURVIVE   = '1'         # lowmem r28: a refused upload steps down and retries within 150 ms a frame (2 s cool-down) instead of ending the run; no-op in play (ABAB 190138500)
     }
     foreach ($name in $tuned.Keys) {
         Set-Item -Path "Env:$name" -Value $tuned[$name]
@@ -672,4 +685,14 @@ try {
 } finally {
     $ErrorActionPreference = $prevErrorAction
 }
-exit $LASTEXITCODE
+$launcherExit = $LASTEXITCODE
+} finally {
+    Get-ChildItem Env: | Where-Object { -not $envBefore.ContainsKey($_.Name) } |
+        ForEach-Object { Remove-Item -LiteralPath "Env:$($_.Name)" -ErrorAction SilentlyContinue }
+    foreach ($name in @($envBefore.Keys)) {
+        if ([Environment]::GetEnvironmentVariable($name) -cne $envBefore[$name]) {
+            Set-Item -LiteralPath "Env:$name" -Value $envBefore[$name]
+        }
+    }
+}
+exit $launcherExit

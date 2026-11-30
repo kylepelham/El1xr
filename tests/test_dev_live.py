@@ -473,3 +473,16 @@ def test_apply_kinds_reads_the_settings_registry():
     assert kinds["VICTORY_CARD_WINDOWS_MB"] == "Restart"
     assert kinds["VICTORY_PORT_CBV"] == "Retranslate"
     assert kinds["VICTORY_CARD_DECL_JOIN"] == "Live" and kinds["VICTORY_LATE_WAIT"] == "Restart"
+
+
+def test_a_run_that_never_launched_or_lost_the_driver_is_inconclusive_not_drop():
+    sets = {"off": {}, "on": {"VICTORY_FOO": "1"}, "half": {"VICTORY_FOO": "2"}, "broke": {"VICTORY_FOO": "3"}}
+    never = {**rec(2, "on", ok=False), "prewarm_failed": True, "resets_before": None, "resets_after": None}
+    reset = {**rec(3, "half", ok=False), "resets_before": 4, "resets_after": 5}
+    done = {1: rec(1, "off"), 2: never, 3: reset, 4: rec(4, "half", fps=31.0), 5: rec(5, "broke", ok=False)}
+    rows, _, _ = dev_verdict.set_verdicts(sets, "off", done, {})
+    got = {r["set"]: r for r in rows}
+    assert got["on"]["verdict"] == "INCONCLUSIVE" and "02 prewarm failed (never launched)" in got["on"]["why"][0]
+    assert got["half"]["verdict"] == "INCONCLUSIVE", "judged on its one clean run (within noise)"
+    assert any("03 driver reset during the run (4 -> 5)" in w for w in got["half"]["why"])
+    assert got["broke"]["verdict"] == "DROP", "a run that launched and failed still drops its switch"
