@@ -184,7 +184,7 @@ python tools/dev.py gate       # 全テスト、警告が 1 つでもあれば�
 
 | 数値 | 内容 |
 |---|---|
-| 4700+ 件のテストが合格 | Rust のクレート（`cargo test`）と Python のツール（`pytest`）、`dev.py gate` で実行（4,712 件合格、警告 0 件） |
+| 3700+ 件のテストが合格 | Rust のクレート（`cargo test`）と Python のツール（`pytest`）、`dev.py gate` で実行（3,795 件合格、警告 0 件） |
 | 26,148 個のシェーダープログラム | RDNA 2 から DXIL に変換し、ディスクにキャッシュ。6 個はまだ変換できない |
 | 25,751 個の GPU パイプライン | `dev.py prewarm` でプレイ前に構築 |
 | 0 件の拒否されたパイプライン | RTX 5090 上、ランチャーの既定プロファイルでの事前ウォーム済み実行で |
@@ -203,4 +203,4 @@ issue とプルリクエストを歓迎します。プルリクエストを開�
 
 ## ライセンス
 
-El1xr は [GNU GPL 3.0 以降](../../LICENSE) の下で配布されています。サードパーティの部分はそれぞれ独自のライセンスを保持します：libHttpClient の `Task` モジュール（MIT、`runtime/third_party/libhttpclient-task`）と、LLVM の公開エンコーディングテストから生成された RDNA 2 のテーブル（Apache 2.0 with LLVM exception、`PrototypeScarlett/emu/rdna2_ops.py` と `rdna2_shapes.py`）。
+El1xr は [GNU GPL 3.0 以降](../../LICENSE) の下で配布されています。サードパーティの部分はそれぞれ独自のライセンスを保持します。一覧は [THIRD_PARTY.md](../../THIRD_PARTY.md) にあります。
