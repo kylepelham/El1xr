@@ -428,6 +428,17 @@ def test_streaming_that_holds_level_after_its_peak_settles_without_the_whole_wai
         st.line(DS.format(mbs=mbs), float(t))
     assert st.done_at == 15.0 and st.how == "quiet"
 
+def test_a_line_a_second_settles_four_quiet_seconds_after_the_burst():
+    # VICTORY_DSTORAGE_LINE_S=1: the same rule over 1 s windows; the peak is the rate over the last 5 s.
+    one = "2026-11-29T13:00:00Z  INFO victory_hle::modules::dstorage: dstorage: last 1.0 s requests=9 mb_per_s={mbs}\n"
+    st = dev_serve.Streaming(0.0)
+    for t, mbs in ((1, 600.0), (2, 500.0), (3, 120.0), (4, 30.0), (5, 12.0), (6, 9.0), (7, 14.0)):
+        st.line(one.format(mbs=mbs), float(t))
+    assert st.peak == pytest.approx(252.4), "what 5 s read, per second"
+    assert st.done_at is None, "3 quiet seconds (at most a tenth of the peak for a 1 s line) are not enough"
+    st.line(one.format(mbs=10.0), 8.0)
+    assert st.done_at == 8.0 and st.how == "quiet", "4 quiet seconds: 8 s after the steps, not the 10-15 s of 5 s lines"
+
 def test_a_teleport_settles_on_streaming_and_a_measure_only_request_does_not_wait(tmp_path):
     s, _ = server(tmp_path)
     root = tmp_path / "serve"
