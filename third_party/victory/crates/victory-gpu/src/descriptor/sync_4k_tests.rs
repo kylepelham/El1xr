@@ -136,6 +136,37 @@ struct Narrow {
 }
 
 impl Narrow {
+    /// The whole-page pass on this model's state, as `sync_heaps` runs it with the switch
+    /// turned off live: pages last taken in part first made changed again (`drop_partly`).
+    fn pass_off(&mut self, w: &World, asked: &dyn Fn(usize) -> bool, drop: bool) -> Mirrored {
+        if drop {
+            for p in 0..PAGES {
+                if self.partly[p].take().is_some() {
+                    self.seen[p] = None;
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for p in 0..PAGES {
+            let stamp = w.page[p].load(Acquire);
+            if stamp == 0 || self.seen[p].is_some_and(|l| l >= stamp) {
+                continue;
+            }
+            self.seen[p] = Some(stamp);
+            let slots = p * PAGE / REC..(p + 1) * PAGE / REC;
+            let bytes = w.bytes(slots.clone());
+            let list: Vec<u32> = slots.clone().filter(|&s| asked(s)).map(|s| s as u32).collect();
+            compare(&mut self.prints, &bytes, slots, &list, &mut out);
+        }
+        out.sort();
+        out
+    }
+
+    /// The switch turned on live (`sync_4k::begin`): every slot pending.
+    fn turn_on(&mut self, all_pending: bool) {
+        self.pending.fill(if all_pending { u64::MAX } else { 0 });
+    }
+
     fn new() -> Self {
         Self {
             seen: vec![None; PAGES],
@@ -267,6 +298,61 @@ fn the_same_records_as_the_whole_page_pass() {
         }
         assert!(narrowed > 0, "seed {seed}: never narrowed");
         if !pending_on {
+            assert!(differed > 0, "broken on purpose and still the same");
+        }
+    }
+}
+
+/// The switch turned on and off live every few passes: every record the whole-page pass
+/// mirrors, the host holds by the same pass. Broken on purpose (no slot pending when it
+/// turns on): records are missed.
+#[test]
+fn turned_on_and_off_live_the_same_records() {
+    for (seed, all_pending) in [(5u64, true), (9, true), (5, false)] {
+        let mut next = rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let w = World::new();
+        let (mut full, mut mixed) = (Full::new(), Narrow::new());
+        let (mut on, mut differed, mut flips) = (false, 0, 0);
+        for round in 0..900 {
+            let at = w.next();
+            for _ in 0..next() % 6 {
+                let slot = (next() as usize) % SLOTS;
+                w.write(slot, (next() % 4) as usize, next() % 3);
+                if next() % 12 == 0 {
+                    w.note_whole(slot * REC / PAGE, at);
+                } else {
+                    w.note(slot, at);
+                }
+            }
+            if next() % 7 == 0 {
+                on = !on;
+                flips += 1;
+                if on {
+                    mixed.turn_on(all_pending);
+                }
+            }
+            let left: Vec<bool> = (0..SLOTS).map(|_| next() % 3 == 0).collect();
+            let asked = |s: usize| !left[s];
+            let a = full.pass(&w, &asked);
+            if on {
+                mixed.pass(&w, &asked);
+            } else {
+                mixed.pass_off(&w, &asked, true);
+            }
+            // Every record the whole-page pass mirrored, the host holds (mirrored now or
+            // earlier: re-reading a page taken in part may mirror a record before it would).
+            let missed: Vec<usize> = a
+                .iter()
+                .filter(|(slot, record)| mixed.prints[*slot] != print_of(record))
+                .map(|m| m.0)
+                .collect();
+            if !missed.is_empty() {
+                assert!(!all_pending, "seed {seed} round {round} on={on}: missed {missed:?}");
+                differed += 1;
+            }
+        }
+        assert!(flips > 50);
+        if !all_pending {
             assert!(differed > 0, "broken on purpose and still the same");
         }
     }

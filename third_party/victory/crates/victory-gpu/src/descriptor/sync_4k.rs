@@ -1,4 +1,4 @@
-//! (watchcut, #448) `VICTORY_HEAP_SYNC_4K=1` (read at start; off by default): the pass over
+//! (watchcut, #448) `VICTORY_HEAP_SYNC_4K=1` (live; off by default): the pass over
 //! records the title copies into its placed descriptor heaps as bytes ([`super::sync_heaps`])
 //! looks, of each changed 64 KiB heap page, only at the slots of the 4 KiB pages written since
 //! its last look (`crate::watch::heap_4k`, where the journal knows them; other pages whole),
@@ -278,7 +278,10 @@ pub(super) fn heap(
         .or_default();
     let words = (count as usize).div_ceil(64);
     if pending.len() < words {
-        pending.resize(words, 0);
+        // Slots never looked at with the switch: pending, so each is compared at its page's
+        // next change, as the whole-page pass would (the switch turned on live, or the heap
+        // grew).
+        pending.resize(words, u64::MAX);
     }
     let (mut looked, mut mirrored, mut read, mut part, mut for_pending) =
         (0u64, 0u64, 0u64, 0u64, 0u64);
@@ -351,6 +354,20 @@ pub(super) fn heap(
         cell.fetch_add(n, Relaxed);
     }
     (pages.len() as u64, looked, mirrored)
+}
+
+/// At the start of a pass: when the switch turned on since the last pass, forgets every
+/// heap's pending slots, so all start pending ([`heap`]).
+pub(super) fn begin() {
+    static WAS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let now = on();
+    if now && !WAS.swap(true, Relaxed) {
+        if let Some(all) = PENDING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            all.clear();
+        }
+    } else if !now {
+        WAS.store(false, Relaxed);
+    }
 }
 
 /// Lets go of the pending slots of heaps that are gone (ids not in `live`).

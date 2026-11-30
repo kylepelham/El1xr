@@ -242,6 +242,7 @@ pub(crate) fn sync_heaps() {
     let mut live: Vec<u64> = Vec::new();
     let mut scratch = sync_in_place::Scratch::default();
     let mut scratch_4k = sync_4k::Scratch::default();
+    sync_4k::begin();
     sync_parts::pass();
     let locking = std::time::Instant::now();
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
@@ -279,6 +280,7 @@ pub(crate) fn sync_heaps() {
             continue;
         }
         let taking = std::time::Instant::now();
+        written.drop_partly();
         let mut ranges = written.take(start as usize, end as usize);
         let mut retries = heap
             .table_retries

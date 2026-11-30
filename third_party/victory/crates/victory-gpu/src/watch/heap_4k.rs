@@ -1,4 +1,4 @@
-//! (watchcut, #448) `VICTORY_HEAP_SYNC_4K=1` (read at start; off by default): the pass over
+//! (watchcut, #448) `VICTORY_HEAP_SYNC_4K=1` (live; off by default): the pass over
 //! records the title copies into its descriptor heaps as bytes (`descriptor::sync_heaps`)
 //! takes, of a changed 64 KiB heap page, only the 4 KiB pages written since it last took the
 //! page ([`Tracked::take_4k_pages`]), where the journal knows them (`VICTORY_WATCH_4K=1`: the
@@ -18,10 +18,11 @@
 use super::*;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-/// Whether the heap-sync pass takes written 4 KiB pages only.
+/// Whether the heap-sync pass takes written 4 KiB pages only (live: `descriptor::sync_4k`
+/// starts every slot pending when it turns on).
 pub(crate) fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_SYNC_4K").is_some_and(|v| v == "1"))
+    static ON: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_HEAP_SYNC_4K");
+    ON.get_bool()
 }
 
 /// 4 KiB pages to a 64 KiB page.
@@ -43,6 +44,12 @@ static PARTLY: Mutex<Option<std::collections::HashMap<usize, BTreeMap<usize, Par
 /// Since the last line: pages taken newer, of them in part, the 4 KiB pages taken of those,
 /// 4 KiB pages found by a recheck.
 static TOLD: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Since the last line, of [`Tracked::take_4k_pages`]: ns asking (the journal or the kernel or
+/// the guards, `watch::writes`), ns walking the pages it returned, pages returned (ever
+/// written), takes, 4 KiB pages of the ranges asked about, takes of view memory the guards hold
+/// (asked of the guards, not the kernel).
+static TAKE_PARTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// The 4 KiB pages of `subs` stamped after `at`.
 fn above(subs: &[u64; SUBS_PER_PAGE], at: u64) -> u16 {
@@ -117,7 +124,27 @@ fn stamps(page: usize) -> ([u64; SUBS_PER_PAGE], u64) {
     (subs, whole)
 }
 
+/// Whether [`PARTLY`] may hold pages (set by a take with the switch).
+static ANY_PARTLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 impl Tracked {
+    /// With the switch off (turned off live): the pages last taken in part are made changed
+    /// again, so the whole-page take reads them whole once (notes that landed after their last
+    /// take at the same stamp are found as the switch would have found them).
+    pub(crate) fn drop_partly(&self) {
+        if !ANY_PARTLY.load(Relaxed) {
+            return;
+        }
+        let mut held = PARTLY.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pages) = held.as_mut().and_then(|all| all.remove(&self.start)) else {
+            return;
+        };
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        for page in pages.keys() {
+            seen.remove(page);
+        }
+    }
+
     /// [`Tracked::take`], with each page narrowed to its 4 KiB pages written since the last
     /// take ([`pick`]): the changed pages and their 4 KiB pages (bit k: the k-th; [`ALL`]:
     /// whole). Pages not wholly inside `[from, to)` are taken whole and stay changed, as `take`
@@ -127,11 +154,21 @@ impl Tracked {
         if from >= to {
             return Vec::new();
         }
+        if super::is_known_view(from) {
+            TAKE_PARTS[5].fetch_add(1, Relaxed);
+        }
+        let asking = std::time::Instant::now();
         let Some((_, pages)) = writes(from, to, true) else {
             return Vec::new();
         };
+        let walking = std::time::Instant::now();
+        TAKE_PARTS[0].fetch_add((walking - asking).as_nanos() as u64, Relaxed);
+        TAKE_PARTS[2].fetch_add(pages.len() as u64, Relaxed);
+        TAKE_PARTS[3].fetch_add(1, Relaxed);
+        TAKE_PARTS[4].fetch_add(((to - from) / KERNEL_PAGE) as u64, Relaxed);
         let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
         let mut held = PARTLY.lock().unwrap_or_else(|e| e.into_inner());
+        ANY_PARTLY.store(true, Relaxed);
         let partly = held
             .get_or_insert_with(Default::default)
             .entry(self.start)
@@ -180,6 +217,7 @@ impl Tracked {
                 cell.fetch_add(n, Relaxed);
             }
         }
+        TAKE_PARTS[1].fetch_add(walking.elapsed().as_nanos() as u64, Relaxed);
         out
     }
 }
@@ -193,6 +231,13 @@ pub(crate) fn line(frames: f64) {
     tracing::info!(
         "heap-sync pages taken per frame (VICTORY_HEAP_SYNC_4K=1): {newer:.1} changed, {part:.1} of them \
          narrowed to {subs:.1} written 4 KiB pages (the rest whole), {late:.1} 4 KiB pages found by a recheck"
+    );
+    let [ask, walk, returned, takes, asked, views] = TAKE_PARTS.each_ref().map(|n| n.swap(0, Relaxed) as f64 / frames);
+    tracing::info!(
+        "heap-sync takes per frame (VICTORY_HEAP_SYNC_4K=1): {takes:.1} takes ({views:.1} of view memory the guards hold) over {asked:.0} pages of 4 KiB; asking \
+         (journal, kernel or guards) {:.2} ms, walking {returned:.0} pages ever written {:.2} ms",
+        ask / 1e6,
+        walk / 1e6
     );
 }
 
