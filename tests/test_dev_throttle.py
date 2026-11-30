@@ -174,10 +174,15 @@ def test_free_build_slots_take_only_what_is_free(tmp_path, monkeypatch):
 def test_free_build_slots_do_not_wait_when_all_are_busy(tmp_path, monkeypatch):
     monkeypatch.setenv("ANYXBOXX_BUILD_SLOTS", "2")
     with dev_throttle.all_build_slots(tmp_path, "builds", timeout_s=0.3):
+        # No poll sleep, and no blocking lock (msvcrt's LK_LOCK retries for about 10 s): a wall bound well under
+        # that, loose enough for a loaded machine.
+        def no_sleep(s):
+            raise AssertionError(f"free_build_slots slept {s} s")
+        monkeypatch.setattr(dev_throttle.time, "sleep", no_sleep)
         started = time.monotonic()
         with dev_throttle.free_build_slots(tmp_path, "run") as held:
             assert held == []
-        assert time.monotonic() - started < 0.2
+        assert time.monotonic() - started < 5.0
 
 
 def test_a_single_slot_is_left_to_writers(tmp_path, monkeypatch):
