@@ -3752,6 +3752,14 @@ impl<'a> Lower<'a> {
         let made = self.def_block.get(&lo).copied();
         let whole = self.twin.is_some()
             || self.exchange.is_some() && !self.local && made.is_none_or(|b| self.all_lanes(b));
+        // (`VICTORY_MASK_PARTIAL_GROUP=1`) in a group whose last console wave is partial, where
+        // the structure's EXEC on entry (every lane) holds lanes the group does not have
+        if whole
+            && !self.ballots.contains_key(&lo)
+            && let Some(x) = self.mask_by_writer_partial(v)
+        {
+            return Ok(x);
+        }
         if !self.x.st.active.contains(&lo) && !whole {
             // (`VICTORY_MASK_ELSEWHERE`) A scalar result is a number of its operands.
             if let Some(x) = self.mask_by_writer(v) {

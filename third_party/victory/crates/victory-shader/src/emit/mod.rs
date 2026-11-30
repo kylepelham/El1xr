@@ -874,6 +874,17 @@ pub fn defrag_lds_sites() -> (u32, u32) {
     lower::meet_lds_sites()
 }
 
+/// `VICTORY_SCENE_KERNEL_WIDE=1` (off by default; the launcher sets it): the one-wave scene
+/// kernels of [`is_scene_kernel`] take the wave-wide form while `VICTORY_WAVE_WIDE` is unset.
+/// That list came from DoubleGhosty/cool_fox `3c1f8bd4ff` (port 05769baa, 2026-11-26) with
+/// unit tests and DXIL validation only; no A/B in game proved it, so it is opt-in. Every
+/// launcher run since 2026-11-26 ran with it, and none of the device losses on record names
+/// these programs (runs 121-124 were `ptfx_CS_lightAtlas_Sprite`/`_Trail`, not in the list).
+pub fn scene_kernel_wide() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_SCENE_KERNEL_WIDE").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// One logical wave per group (64 threads), with a validated wave32 PSO on RTX.
 fn is_scene_kernel(io: &crate::native::StageIo, digest: [u8; 16]) -> bool {
     matches!(io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
@@ -1026,7 +1037,7 @@ fn emit_forms(
         };
         let tree_wide =
             tree_cull::listed(threads, c.digest) && wide_option.as_ref().is_none_or(|v| v != "0");
-        let scene_kernel = is_scene_kernel(&native.io, c.digest)
+        let scene_kernel = scene_kernel_wide() && is_scene_kernel(&native.io, c.digest)
             || underwater::listed(threads, c.digest)
             || tree_wide;
         let wide_on = wide_option.as_ref().map_or(scene_kernel, |v| v == "1");
