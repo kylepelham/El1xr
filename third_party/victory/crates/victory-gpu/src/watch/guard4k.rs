@@ -119,6 +119,12 @@ pub(super) fn not_clean(block: usize) {
     }
 }
 
+/// Whether the 4 KiB page `bit` of `block` is noted open (before the claim:
+/// [`super::fault_first`]).
+pub(super) fn noted_open(block: usize, bit: u64) -> bool {
+    part_of(&OPEN, block, false).is_some_and(|p| p.0[block % super::PART].load(Acquire) & bit != 0)
+}
+
 /// A write fault at `at` in `block`, protected and not aliased, its claim held: opens the 4 KiB
 /// page alone. `None`: not done, open the block as before; else what the handler returns.
 pub(super) fn fault(g: &Guards, block: usize, at: usize) -> Option<(usize, bool)> {

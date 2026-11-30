@@ -116,6 +116,28 @@ fn again_at(at: usize, now: std::time::Instant) -> bool {
     true
 }
 
+/// [`super::fault_first`]: whether a fault at `at` on page `bit` of `block`, before its claim, is
+/// let go by the page's bit. A repeat (this thread's last let-go at `at`, within a millisecond) is
+/// left in place, not taken, so the claimed path that follows finds it and asks Windows.
+pub(super) fn let_go_first(block: usize, bit: u64, at: usize) -> bool {
+    if !on() || !open_now(block, bit) {
+        return false;
+    }
+    const NEAR: std::time::Duration = std::time::Duration::from_millis(1);
+    let now = std::time::Instant::now();
+    let (last, when) = LAST.get();
+    if last == at && when.is_some_and(|w| now.saturating_duration_since(w) < NEAR) {
+        return false;
+    }
+    LAST.set((at, Some(now)));
+    COUNTS[BY_PAGE].fetch_add(1, Relaxed);
+    FIRST.fetch_add(1, Relaxed);
+    true
+}
+
+/// Since the last line: of the faults let go by the page's bit, those before the claim.
+static FIRST: AtomicU64 = AtomicU64::new(0);
+
 fn asked(at: usize) -> bool {
     COUNTS[ASKED].fetch_add(1, Relaxed);
     super::writable(at)
@@ -152,13 +174,16 @@ pub(super) fn line(frames: f64) {
     let [page, block, asked, again] = COUNTS
         .each_ref()
         .map(|c| c.swap(0, Relaxed) as f64 / frames);
+    let first = FIRST.swap(0, Relaxed) as f64 / frames;
     if !on() && page + block + asked == 0.0 {
         return;
     }
     tracing::info!(
-        "write faults on pages already open per frame (VICTORY_FAULT_TRUST={}): {page:.0} let go by the page's bit, \
-         {block:.0} on blocks no longer guarded, {asked:.0} asked Windows, {again:.1} faulted again at once",
-        u8::from(on())
+        "write faults on pages already open per frame (VICTORY_FAULT_TRUST={}): {page:.0} let go by the page's bit \
+         ({first:.0} before the claim, VICTORY_FAULT_BIT_FIRST={}), {block:.0} on blocks no longer guarded, \
+         {asked:.0} asked Windows, {again:.1} faulted again at once",
+        u8::from(on()),
+        u8::from(super::fault_first::on())
     );
 }
 

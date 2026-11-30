@@ -37,8 +37,11 @@ const KERNEL_PAGE: usize = 4096;
 pub(crate) struct Tracked {
     start: usize,
     end: usize,
-    seen: Mutex<std::collections::BTreeMap<usize, u64>>,
+    seen: Mutex<seen::Seen>,
 }
+
+/// (watchcut, #448; CPU audit r6 #17) [`Tracked`]'s last-taken stamps, one slot a page.
+mod seen;
 
 /// Tracks a runtime GPU-memory range, including physical-page views when
 /// `views` is true. Other process memory is not tracked.
@@ -50,12 +53,14 @@ pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
     Some(Tracked {
         start,
         end,
-        seen: Mutex::default(),
+        seen: Mutex::new(seen::Seen::new(start, end)),
     })
 }
 
 mod fault_predict;
 mod guard4k;
+/// (watchcut, #448) `VICTORY_FAULT_BIT_FIRST=1`: a fault on a page noted open is let go before the claim.
+mod fault_first;
 
 /// (feedcard, #88) `VICTORY_GUARD_4K_JOIN`, for the flush profile's line.
 pub(crate) fn guard_4k_join() -> bool {
@@ -5182,11 +5187,23 @@ fn open_faulted(at: usize) -> (usize, bool) {
 /// [`open_faulted`], untimed.
 fn open_faulted_untimed(at: usize) -> (usize, bool) {
     let block = at / BLOCK;
-    let began = std::time::Instant::now();
-    let g = guards_shard::read_one(block);
-    let waited = began.elapsed();
-    port6_count(P6_FAULT_WAIT_NS, waited.as_nanos() as u64);
-    guard_split::add(guard_split::S::FaultLockUs, waited.as_micros() as u64);
+    // (watchcut, #448; CPU audit r6 #19) Timed only for `VICTORY_REFRESH_PROF`: two clock reads
+    // a fault otherwise (the port 6 line's wait reads 0 then).
+    let g = if guard_split::on() {
+        let began = std::time::Instant::now();
+        let g = guards_shard::read_one(block);
+        let waited = began.elapsed();
+        port6_count(P6_FAULT_WAIT_NS, waited.as_nanos() as u64);
+        guard_split::add(guard_split::S::FaultLockUs, waited.as_micros() as u64);
+        g
+    } else {
+        guards_shard::read_one(block)
+    };
+    if fault_first::on()
+        && let Some(answer) = fault_first::fault(&g, block, at)
+    {
+        return answer;
+    }
     // (#88) `VICTORY_FAULT_UNLOCKED`: beside a walk closing the block, without its claim.
     if guard4k::on()
         && fault_unlocked::on()

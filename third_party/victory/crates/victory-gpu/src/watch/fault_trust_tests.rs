@@ -2,7 +2,7 @@
 //! and no write is lost; a wrong bit costs one more fault, not a hang or an unhandled write.
 
 use super::super::super::{BLOCK, BUSY, KERNEL_PAGE, fault_trust, guard4k};
-use super::{Reset, View, racing_refreshes_lose_nothing_trust};
+use super::{HARNESS_FIRST, Reset, View, racing_refreshes_lose_nothing_trust};
 
 fn setup(trust: bool) {
     super::super::super::PORT_GUARD_IN_TEST.set(true);
@@ -167,4 +167,42 @@ fn contended_pages_are_told_the_same_with_and_without_trust() {
         told.push(rounds);
     }
     assert_eq!(told[0], told[1], "the same pages told");
+}
+
+/// (watchcut, #448) `VICTORY_FAULT_BIT_FIRST=1`: faults let go before the claim lose no write.
+#[test]
+fn racing_refreshes_lose_nothing_with_the_bit_before_the_claim() {
+    HARNESS_FIRST.store(true, std::sync::atomic::Ordering::Relaxed);
+    let missed: Vec<usize> = [(false, false), (true, false), (false, true)]
+        .iter()
+        .map(|&(walk_cuts, unlocked)| {
+            racing_refreshes_lose_nothing_trust(false, true, true, walk_cuts, unlocked, true)
+        })
+        .collect();
+    HARNESS_FIRST.store(false, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(missed, [0, 0, 0], "VICTORY_FAULT_BIT_FIRST=1 (walk cuts, FAULT_UNLOCKED)");
+}
+
+/// Before the claim, a repeat fault at the same address is not let go and is left for the
+/// claimed path, which asks Windows: a wrong bit costs one more fault, never a loop.
+#[test]
+fn a_repeat_fault_goes_to_the_claimed_path() {
+    let _reset = Reset;
+    setup(true);
+    let view = View::new(1);
+    view.refresh(0);
+    let block = view.at / BLOCK;
+    let bit = 1u64 << 5;
+    let at = view.at + 5 * KERNEL_PAGE + 64;
+    fault_trust::opened(block, bit);
+    assert!(fault_trust::let_go_first(block, bit, at), "noted writable: let go");
+    assert!(!fault_trust::let_go_first(block, bit, at), "the same address again at once: not let go");
+    let before = fault_trust::counts_for_test();
+    // The claimed path finds the repeat and asks Windows (the page is read-only here).
+    assert!(!fault_trust::page_writable(block, bit, at));
+    let after = fault_trust::counts_for_test();
+    assert_eq!(after[2], before[2] + 1, "asked Windows");
+    assert_eq!(after[3], before[3] + 1, "counted as faulted again");
+    assert!(!fault_trust::let_go_first(block, bit + bit, at + KERNEL_PAGE), "not noted writable");
+    fault_trust::closing(block, bit);
 }
