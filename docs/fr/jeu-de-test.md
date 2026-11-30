@@ -2,6 +2,8 @@
 
 # Jeu de test : SimpleTriangle
 
+> Historique. Écrit pour l'ancien prototype (`PrototypeScarlett/`, `runtime/`), retiré le 2026-11-30 (#513) ; ses commandes n'existent plus que dans l'historique git. Pour lancer GTA VI aujourd'hui, voir [lancer-gta6.md](lancer-gta6.md).
+
 Un jeu de test légal qui tourne déjà à 100 % sur PC, pour comparer le comportement natif et celui d'El1xr. Mesures du 21 novembre 2026.
 
 ## Pourquoi celui-ci

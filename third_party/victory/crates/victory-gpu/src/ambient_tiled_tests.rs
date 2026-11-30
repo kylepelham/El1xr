@@ -359,7 +359,7 @@ fn the_tiled_mean_and_gather_give_what_the_plain_ones_give() {
     };
     let mut device: Option<ID3D12Device> = None;
     // SAFETY: a plain creation.
-    if unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_err() {
+    if unsafe { crate::no_card::D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_err() {
         eprintln!("no WARP device: skipped");
         return;
     }

@@ -86,6 +86,7 @@
 mod bitcode;
 mod container;
 mod denorm;
+mod key_normal;
 pub mod glass_record;
 pub(crate) mod glass_splice;
 pub(crate) mod shadow_splice;
@@ -146,6 +147,8 @@ mod underwater;
 pub mod validator;
 #[cfg(all(test, windows))]
 mod quad_lod_tests;
+#[cfg(all(test, windows))]
+mod quad_perm_tests;
 #[cfg(all(test, windows))]
 mod shaderfix_tests;
 #[cfg(all(test, windows))]
@@ -328,14 +331,7 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.extend_from_slice(env!("VICTORY_SHADER_SOURCE_HASH").as_bytes());
     out.push(u8::from(cfg!(feature = "diagnostics")));
     out.push(u8::from(cfg!(debug_assertions)));
-    for name in env!("VICTORY_SHADER_SWITCHES").split(',').filter(|n| !n.is_empty()) {
-        out.extend_from_slice(name.as_bytes());
-        out.push(b'=');
-        if let Some(value) = std::env::var_os(name) {
-            out.extend_from_slice(value.as_encoded_bytes());
-        }
-        out.push(0);
-    }
+    key_normal::switches(&mut out, |name| std::env::var_os(name), key_normal::on());
     out.extend_from_slice(&lower::host_max_wave().to_le_bytes());
     out.extend_from_slice(&shader::view_heap_limit().to_le_bytes());
     // (heapcap) only when set: translations made without it keep their key
@@ -2358,7 +2354,8 @@ mod tests {
     /// Renderer port 5 (`VICTORY_PORT_CBV=1`): a table's constant buffer is
     /// read as raw bytes directly through its descriptor slot, at a constant
     /// and at a computed offset, and gives the dwords the constant buffer read
-    /// gives without the switch.
+    /// gives without the switch. With `VICTORY_RAW_LOAD_X4=1` too, the four dwords are one load
+    /// and the dwords the same.
     #[test]
     #[cfg(windows)]
     fn table_constant_buffers_read_as_raw_bytes_directly() {
@@ -2402,13 +2399,13 @@ mod tests {
             io: crate::native::StageIo::Cs(crate::native::ComputeIo { rsrc2: 5 << 1, threads: [1, 1, 1] }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
-        let lowered = |raw: bool| {
+        let lowered = |raw: bool, x4: bool| {
             super::shader::CONSTANTS_RAW_HERE.set(Some(raw));
             let p = crate::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
             let res = crate::resource::track(&p, &native.layout, native.stage, None).unwrap();
             let io = crate::io::raise(&p, &native).unwrap();
             let st = crate::structure::structure(&p).unwrap();
-            let l = super::lower::lower(&super::lower::Parts {
+            let parts = super::lower::Parts {
                 native: &native,
                 p: &p,
                 st: &st,
@@ -2418,18 +2415,20 @@ mod tests {
                 outputs: Vec::new(),
                 prims: Vec::new(),
                 mesh_stride: 0,
-            })
-            .unwrap();
+            };
+            let l = super::lower::raw_x4::with(x4, || super::lower::lower(&parts)).unwrap();
             super::shader::CONSTANTS_RAW_HERE.set(None);
             l
         };
-        let (before, after) = (lowered(false), lowered(true));
+        let (before, after, x4) = (lowered(false, false), lowered(true, false), lowered(true, true));
         assert_ne!(before.dxil, after.dxil, "the switch changes the translation");
+        assert_ne!(after.dxil, x4.dxil, "VICTORY_RAW_LOAD_X4 changes the translation");
+        assert_eq!(before.dxil, lowered(false, true).dxil, "no raw reads, nothing to change");
         let data: Vec<u32> = (0..16u32).map(|i| 0x0101_0101u32.wrapping_mul(i + 3) ^ 0x4000_0000).collect();
         let s0 = 8u32;
         let want: Vec<u32> = vec![data[4], data[5], data[6], data[7], data[(s0 / 4) as usize]];
         let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-        for (raw, l) in [(false, before), (true, after)] {
+        for (raw, l) in [(false, before), (true, after), (true, x4)] {
             let mut dxil = l.dxil;
             if let Ok(mut v) = super::validator::Validator::load(super::validator::Validator::default_path().as_deref()) {
                 v.validate(&mut dxil).unwrap();

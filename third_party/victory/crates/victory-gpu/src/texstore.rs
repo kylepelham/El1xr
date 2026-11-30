@@ -158,9 +158,14 @@ fn store() -> Option<&'static Store> {
     static STORE: OnceLock<Option<Store>> = OnceLock::new();
     STORE
         .get_or_init(|| {
-            let folder = PathBuf::from(
+            let mut folder = PathBuf::from(
                 std::env::var_os("VICTORY_TEXTURE_STORE").filter(|v| !v.is_empty() && v != "0")?,
             );
+            // BC7 textures unpacked from BCPack come out other bytes with
+            // VICTORY_BCPACK_BC7_FIX=1: levels kept either way stay apart.
+            if victory_formats::bcpack::bc7_fix_from_env() {
+                folder.push("bcpack_bc7_fix");
+            }
             std::fs::create_dir_all(&folder).ok()?;
             let index = load_index(&folder);
             STATS[0].store(index.len() as u64, Relaxed);

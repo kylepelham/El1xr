@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::{
-    Atom, Attr, Bin, Bool, EXEC, Fields, Inst, LDS_LOOSE, LaneExit, Lower, NULL, Operand, Program,
+    Atom, Bin, Bool, EXEC, Fields, Inst, LDS_LOOSE, LaneExit, Lower, NULL, Operand, Program,
     Reg, ResourceType, Resources, Role, RootType, Site, Source, Structured, V, Value, Why, pred,
 };
 
@@ -294,28 +294,11 @@ impl<'a> Lower<'a> {
         self.s.m.select(c, bad, zero, f)
     }
 
-    /// `count` dwords from raw buffer `h` starting at byte address `addr`.
+    /// `count` dwords from raw buffer `h` starting at byte address `addr`; four to a load with
+    /// `VICTORY_RAW_LOAD_X4=1` (`raw_x4.rs`).
     pub(super) fn raw_dwords(&mut self, h: V, addr: V, count: u32) -> Vec<V> {
-        let c = self.cur;
-        let mut out = Vec::with_capacity(count as usize);
-        for k in 0..count {
-            let off = self.s.m.i32(4 * k);
-            let a = self.s.m.bin(c, Bin::Add, addr, off);
-            let mask = self.s.m.i8(1);
-            let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
-            let r = self.s.op(
-                c,
-                "rawBufferLoad.f32",
-                Attr::ReadOnly,
-                self.s.t.res_ret,
-                139,
-                &[h, a, u, mask, al],
-            );
-            let x = self.s.m.extract(c, r, 0);
-            let x = self.as_int(x);
-            out.push(x);
-        }
-        out
+        let width = if super::raw_x4::on() { 4 } else { 1 };
+        self.raw_dwords_by(h, addr, count, width)
     }
 
     /// Renderer port 5 (`VICTORY_PORT_CBV=1`, [`super::super::shader::constants_raw`]):
