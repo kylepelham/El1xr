@@ -3963,9 +3963,12 @@ impl State {
             (usize, u32),
             Option<((u64, u64), u64, bool)>,
         > = crate::bind_hash::Map::default();
+        // `VICTORY_BAKE_SOURCES_WHOLE=1`: a bake draw's own textures (`pinned`) made whole.
+        let whole = crate::bake_whole::Pass::new();
         for (i, (index, write)) in due.into_iter().enumerate() {
             // The time since the last lap: the end of the slot before.
             laps.lap(Laps::REST);
+            whole.slot(i < pinned);
             let is_ready = prepare && i >= pinned && i - pinned < ready_count;
             // All ready-prepared textures sit at `0..ready_count`; once the
             // prepare budget is full there is nothing more to hand out.

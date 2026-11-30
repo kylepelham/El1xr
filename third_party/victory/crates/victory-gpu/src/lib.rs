@@ -125,6 +125,8 @@ mod table_miss;
 #[cfg(windows)]
 mod bake_watch;
 #[cfg(windows)]
+mod bake_whole;
+#[cfg(windows)]
 mod bake_why;
 #[cfg(windows)]
 mod bake_zero;
