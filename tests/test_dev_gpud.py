@@ -1795,9 +1795,9 @@ def test_fold_moves_live_restart_switches_to_sets_only_for_requests_with_numbers
     assert own_build["session"]["build"] == "mine", "its own build still needs its own launch"
     for req, why in ((_sreq({"VICTORY_R": "1", "VICTORY_S": "1"}), None),
                      (_sreq({"VICTORY_B": "1"}, measure_s=0), "numbers, PNG or --grep of its own"),
-                     (_sreq({"VICTORY_B": "1"}, seconds=90.0), "timeline"),
+                     (_sreq({"VICTORY_B": "1"}, seconds=90.0), None),
                      (_sreq({"VICTORY_B": "1"}, until="steady+20"), "timeline"),
-                     (_sreq({"VICTORY_B": "1"}, snaps_at=[60.0]), "timeline"),
+                     (_sreq({"VICTORY_B": "1"}, snaps_at=[60.0]), None),
                      (_sreq({"VICTORY_B": "1"}, at_boot=True), "at boot")):
         assert dev_fold.fold(req, KINDS) is None, req
         assert why is None or why in dev_fold.why_not(req)
@@ -2797,3 +2797,52 @@ def test_fps_freeze_suspends_builds_only_while_an_fps_request_measures_and_alway
     assert not dev_gpud.fps_measuring(types.SimpleNamespace(job=plain)), "only abab and pair"
     monkeypatch.delenv(dev_throttle.FREEZE_ENV, raising=False)
     assert not dev_throttle.freeze_for_fps()
+
+
+def test_a_timeline_request_folds_whole_when_the_build_can_restart_its_scripts():
+    import dev_fold
+    kinds = {**KINDS, "VICTORY_SERVE_PAD": "Live", "VICTORY_PAD_SCRIPT": "Restart", "VICTORY_MENU_V2_DRIVE": "Restart"}
+    req = _sreq({"VICTORY_B": "1", "VICTORY_PAD_SCRIPT": "A@20+1", "VICTORY_MENU_V2_DRIVE": "40:open;42:shot root"},
+                measure_s=0, seconds=60.0, snaps_at=[42.0, 50.0])
+    assert dev_fold.fold(req, KINDS) is None, "a build without VICTORY_SERVE_PAD: its own launch"
+    f = dev_fold.fold(req, kinds)
+    assert "session" not in f and f["set"] == {"VICTORY_B": "1", "VICTORY_SERVE_PAD": "1", "VICTORY_A": "1"}
+    assert f["timeline"] == {"pad": "A@20+1", "drive": "40:open;42:shot root", "seconds": 60.0,
+                             "snaps_at": [42.0, 50.0]}
+    for blocked in (_sreq({"VICTORY_R": "1", "VICTORY_PAD_SCRIPT": "A@1+1"}, seconds=30.0),
+                    _sreq({"VICTORY_PAD_SCRIPT": "A@1+1"}, seconds=30.0, save="default_checkpoint"),
+                    _sreq({"VICTORY_PAD_SCRIPT": "A@1+1"}, until="world+20")):
+        assert dev_fold.fold(blocked, kinds) is None, blocked
+    assert dev_fold.fold(_sreq({"VICTORY_PAD_SCRIPT": "A@1+1"}, seconds=30.0), kinds, train=False) is None
+    back = dev_fold.unfold(f)
+    assert back["session"]["restart"]["VICTORY_PAD_SCRIPT"] == "A@20+1" and "timeline" not in back
+    assert "VICTORY_SERVE_PAD" not in back["set"]
+    assert dev_gpud.estimate_s(f) > 50
+
+
+def test_a_folded_timeline_request_restarts_its_scripts_and_snaps_from_its_own_start(tmp_path):
+    root = tmp_path / "serve"
+    s = server(tmp_path, root)
+    game = Game(root)
+    r = dev_serve.make_request("j", None, {"VICTORY_SERVE_PAD": "1"}, 0.0, False, 0.0, 600.0, now=1000.0,
+                               settle="none")
+    r["timeline"] = {"pad": "A@20+1", "drive": "4:open;6:shot root", "seconds": 12.0, "snaps_at": [5.0]}
+    dev_serve.queue_request(root, r)
+    s.feed(window(), 30.0)
+    s.feed(game.answer(), 31.0)
+    assert s.job.phase == "timeline"
+    game.answer()
+    assert game.seen[-1] == [f"mark request {r['id']} timeline", "pad A@20+1", "drive 4:open;6:shot root"]
+    s.feed("", 35.0)
+    assert game.seen[-1][0] == f"mark request {r['id']} timeline", "nothing before 5 s"
+    s.feed("", 36.5)
+    game.answer()
+    assert game.seen[-1] == ["snap"]
+    s.feed(saved(png(tmp_path / "snaps" / "snap-0036s-f1.png")), 37.0)
+    s.feed("", 40.0)
+    assert s.job is not None, "its 12 s run from its start (31 s)"
+    s.feed("", 43.5)
+    assert s.job is None
+    res = result(root, r["id"])
+    assert res["ok"] and res["session_snaps"][0]["at_s"] == 5.0 and res["session_snaps"][0]["took_at_s"] == 5.5
+    assert Path(res["session_snaps"][0]["path"]).name == "session-5s.png"

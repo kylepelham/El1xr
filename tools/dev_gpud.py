@@ -75,6 +75,7 @@ import dev_hold
 import dev_serve
 import dev_session
 import dev_throttle
+import dev_timeline
 import dev_until
 
 PRIORITIES = ("fps", "visual", "diag")
@@ -612,6 +613,8 @@ class Bins:
 def estimate_s(req: dict) -> float:
     """Rough serving time of one request (for ETAs)."""
     t = LIVE_EST_S + 2.0 * dev_serve.snap_count(req) + float(req.get("measure_s") or 0)
+    if req.get("timeline"):
+        t += dev_timeline.total_s(req["timeline"])
     if (req.get("settle") or "") != "none" and (dev_serve.teleports(req.get("script")) or req.get("steady_s")):
         t += SETTLE_EST_S
     if req.get("abab"):
@@ -1000,6 +1003,8 @@ def classify_end(reset: bool, server_fatal: str | None, died: str | None) -> tup
 def worst_s(req: dict) -> float:
     """The longest a request can take once taken: each phase's own timeout (dev_serve.Server) plus its measure."""
     t = dev_serve.SEND_WAIT_S + float(req.get("measure_s") or 0) + 10.0
+    if req.get("timeline"):
+        t += dev_timeline.total_s(req["timeline"]) + dev_timeline.SNAP_WAIT_S * len(req["timeline"]["snaps_at"])
     if req.get("script"):
         t += dev_serve.trainer_wait_s(req["script"])
     if (req.get("settle") or "none") != "none" or float(req.get("steady_s") or 0) > 0:
