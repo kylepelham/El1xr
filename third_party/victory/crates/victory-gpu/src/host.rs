@@ -8407,6 +8407,7 @@ impl Host {
         over: Option<(&ID3D12Resource, u32)>,
     ) -> Option<bool> {
         crate::gpucost_pass::presented();
+        crate::draw::heap_pass_presented();
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         let Some(format) = swap_format(desc.Format) else {

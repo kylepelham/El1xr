@@ -211,6 +211,8 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_HEAP_NET_IN_PLACE", "Updates the heap pass's safety-net look in place, not from empty."),
     ("VICTORY_HEAP_NET_LEFT_OUT", "Heap pass safety net leaves slots of draws' tables out."),
     ("VICTORY_HEAP_NET_SPREAD", "Spreads the heap pass's every-256-frames look over many frames."),
+    ("VICTORY_HEAP_PASS_ASIDE", "Runs the heap-buffers pass at present on a thread of ours."),
+    ("VICTORY_HEAP_PASS_ASIDE_WAIT_US", "How long a heap bind waits for the aside heap pass."),
     ("VICTORY_HEAP_PASS_CAP", "Spreads big heap-buffers passes over frames (hitches about once a second)."),
     ("VICTORY_HEAP_PASS_CAP_INDEX", "Heap pass cap never delays index-picked slots."),
     ("VICTORY_HEAP_PASS_CAP_US", "Caps the heap-buffers pass by time: the rest waits a pass."),

@@ -297,6 +297,8 @@ mod heap_pass_split;
 mod heap_span_counts;
 /// (heappass, #481) `VICTORY_HEAP_PASS_CAP_US`: the heap-buffers pass capped by time.
 mod heap_pass_time;
+/// (heappass, #481) `VICTORY_HEAP_PASS_ASIDE`: the heap-buffers pass at present, on a thread of ours.
+mod heap_pass_aside;
 pub mod query;
 pub mod queue;
 /// (mandy 6e80eb8648) `VICTORY_ALIAS_LATER=1`: page-mapping copies mapped behind the title's call.
