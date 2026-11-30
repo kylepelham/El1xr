@@ -21,6 +21,7 @@ import json
 from pathlib import Path
 
 import dev_serve
+import dev_timeline
 import dev_warm
 
 NOT_LIVE = ("not Live", "Restart", "Retranslate", "restart", "retranslate")
@@ -55,8 +56,12 @@ def why_not(req: dict) -> str | None:
         return "asked at boot"
     if s.get("clean_exit"):
         return "asks a clean exit"
-    if s.get("until") or float(s.get("seconds") or 0) > 0 or s.get("snaps_at"):
-        return "a launch timeline (until, seconds or snaps-at)"
+    if s.get("until"):
+        return "a launch timeline (until)"
+    if req.get("folded") is not None:
+        return "folded already"
+    if timeline(req):
+        return None
     if not dev_serve.measures(req) and not dev_serve.snap_count(req) and not req.get("grep"):
         # A snap or --grep request is judged by its PNG or its own window's lines, which a Live switch set per request
         # gives the same; one with nothing of its own is judged by the whole launch's numbers.
@@ -66,11 +71,39 @@ def why_not(req: dict) -> str | None:
     return None
 
 
+def timeline(req: dict) -> bool:
+    s = req.get("session") or {}
+    return float(s.get("seconds") or 0) > 0 or bool(s.get("snaps_at"))
+
+
+def fold_timeline(req: dict, kinds: dict[str, str], base_save: str, train: bool) -> dict | None:
+    """A --seconds / --snaps-at request as a live request with its own timeline (tools/dev_timeline.py): only when
+    the build has VICTORY_SERVE_PAD (Live), it runs on train and the base save, and every restart switch is Live or
+    its pad script or menu drive. Otherwise None: it keeps its own launch."""
+    s = req["session"]
+    restart = dict(s.get("restart") or {})
+    scripts = {k: restart.pop(k) for k in (dev_timeline.PAD, dev_timeline.DRIVE) if k in restart}
+    if kinds.get(dev_timeline.SWITCH) != "Live" or not train or (s.get("save") or base_save) != base_save:
+        return None
+    if any(kinds.get(k) != "Live" for k in restart) or set(restart) & set(req.get("unset") or []):
+        return None
+    out = {k: v for k, v in req.items() if k != "session"}
+    out["set"] = {**restart, dev_timeline.SWITCH: "1", **(req.get("set") or {})}
+    out["folded"] = {**restart, **scripts}
+    out["folded_session"] = s
+    out["timeline"] = {"pad": scripts.get(dev_timeline.PAD), "drive": scripts.get(dev_timeline.DRIVE),
+                       "seconds": float(s.get("seconds") or 0), "snaps_at": list(s.get("snaps_at") or [])}
+    return out
+
+
 def fold(req: dict, kinds: dict[str, str], base_save: str = dev_serve.SERVE_SAVE, train: bool = True) -> dict | None:
     """The request with its Live restart switches moved to `set`, or None when nothing moves. With nothing left at
-    boot, on train and the base save, it is a live request (no `session`; `folded_session` keeps the old one)."""
+    boot, on train and the base save, it is a live request (no `session`; `folded_session` keeps the old one). A
+    timeline request folds whole or not at all (`fold_timeline`)."""
     if why_not(req) is not None:
         return None
+    if timeline(req):
+        return fold_timeline(req, kinds, base_save, train)
     s = dict(req["session"])
     restart = dict(s.get("restart") or {})
     live = {k: v for k, v in restart.items() if kinds.get(k) == "Live" and k not in (req.get("unset") or [])}
@@ -90,12 +123,13 @@ def fold(req: dict, kinds: dict[str, str], base_save: str = dev_serve.SERVE_SAVE
 
 def unfold(req: dict) -> dict:
     """A folded request as it was asked, kept at boot from now on (the game refused a folded switch)."""
-    out = {k: v for k, v in req.items() if k not in ("folded", "folded_session", "session")}
+    out = {k: v for k, v in req.items() if k not in ("folded", "folded_session", "session", "timeline")}
     s = dict(req.get("session") or req.get("folded_session") or {})
     s["restart"] = {**(s.get("restart") or {}), **(req.get("folded") or {})}
     s["at_boot"] = True
     out["session"] = s
-    out["set"] = {k: v for k, v in (req.get("set") or {}).items() if k not in (req.get("folded") or {})}
+    gone = set(req.get("folded") or {}) | ({dev_timeline.SWITCH} if req.get("timeline") else set())
+    out["set"] = {k: v for k, v in (req.get("set") or {}).items() if k not in gone}
     return out
 
 
