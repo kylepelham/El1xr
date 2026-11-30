@@ -258,6 +258,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_PARALLEL_REFRESH", "Runs a submission's texture checks in parallel on helper threads."),
     ("VICTORY_PARTIAL_WRITE_REREAD", "Partly mapped textures re-read at once when guards see a write."),
     ("VICTORY_PENDING_SHARED", "Read-only looks at pending shader writes share the lock across threads."),
+    ("VICTORY_PHOTO_SAVE", "Photo Studio photos (hold A) are saved to Pictures\\GTA VI."),
     ("VICTORY_PIPELINE_COMPILE_NO_WAIT", "Draws skip a pipeline being compiled instead of freezing the frame."),
     ("VICTORY_PIPELINE_COMPILE_NO_WAIT_BACKLOG", "Waits again for pipelines while many are queued (cold cache)."),
     ("VICTORY_PIPELINE_OOM_RETRY", "Pipelines refused for lack of memory are asked for again a few seconds later."),
