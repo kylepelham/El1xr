@@ -1022,8 +1022,18 @@ def test_a_base_session_busy_with_live_asks_still_hands_the_card_to_waiting_test
 
 
 def test_a_launch_refused_for_want_of_ram_is_tried_again_not_counted_as_a_crash(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(dev_gpud, "RAM_RETRY_S", 0.03)
+    import dev_throttle
+    monkeypatch.setattr(dev_gpud, "RAM_POLL_S", 0.001)
     monkeypatch.setattr(dev_gpud, "HEARTBEAT_S", 0.01)
+    monkeypatch.setattr(dev_throttle, "game_phys_gb", lambda: 8.0)
+    polls = []
+    marker = []
+
+    def phys():
+        polls.append(1)
+        marker.append(dev_throttle.gpud_wants_ram(tmp_path / "locks"))
+        return 3.1 if len(polls) % 3 else 9.0
+    monkeypatch.setattr(dev_throttle, "phys_free_gb", phys)
     devs, reqs = [], {}
 
     def script(n, mon, game):
@@ -1045,6 +1055,9 @@ def test_a_launch_refused_for_want_of_ram_is_tried_again_not_counted_as_a_crash(
     assert result(root, reqs["a"]["id"])["ok"], "four refusals, then served"
     assert "crashed" not in out and "served nothing" not in out
     assert out.count("not started (gpud refused: PC free RAM") == 4
+    assert len(polls) == 12 and out.count("free RAM after") == 4, "relaunched the poll RAM crossed 8 GB, not 30 s on"
+    w = next(m for m in marker if m)
+    assert w["need_gb"] == 8.0 and w["free_gb"] == 3.1 and w["queued"] == 1, "builds saw gpud waiting for RAM"
 
 
 def test_status_stays_fresh_while_a_launch_makes_room_and_boots(tmp_path):
@@ -2411,3 +2424,58 @@ def test_a_session_cut_before_its_script_ended_is_answered_failed(tmp_path):
     group.waiting["m-modux"] = {"result": {"id": "m-modux", "ok": True}, "req": {**req, "session": SESSION}}
     group.finish({"ended": "group served"}, at_s=38.0)
     assert result(root, "m-modux")["ok"]
+
+
+def test_builds_wait_while_gpud_waits_for_ram_to_launch_even_with_builds_free(tmp_path, monkeypatch):
+    import dev_throttle
+    locks = tmp_path / "locks"
+    assert dev_throttle.gpud_wants_ram(locks) is None
+    dev_throttle.want_ram(locks, 12.0, 4.2, 3)
+    assert dev_throttle.gpud_wants_ram(locks)["queued"] == 3
+    assert dev_throttle.gpud_wants_ram(locks, now=time.time() + 31) is None, "a stale marker is a gpud gone"
+    said, t = [], [0.0]
+    left = iter([{"need_gb": 12.0, "free_gb": 4.2, "queued": 3}] * 3 + [None])
+    waited = dev_throttle.wait_for_gpud_ram(locks, "build", said.append, sleep=lambda s: t.__setitem__(0, t[0] + s),
+                                            clock=lambda: t[0], wants=lambda: next(left))
+    assert waited == 6.0 and "the game goes first" in said[0] and "going on after waiting 6s" in said[-1]
+    said.clear()
+    waited = dev_throttle.wait_for_gpud_ram(locks, "build", said.append, sleep=lambda s: t.__setitem__(0, t[0] + s),
+                                            clock=lambda: t[0], max_s=10.0)
+    assert waited >= 10.0 and "over 10 s" in said[-1], "RAM held by something else: builds go on after max_s"
+    dev = load_dev()
+    monkeypatch.setattr(dev, "LOCKS_DIR", locks)
+    monkeypatch.setattr(dev, "builds_free", lambda: True)
+    monkeypatch.setattr(dev_throttle, "WANT_RAM_POLL_S", 0.01)
+    dev_throttle.want_ram(locks, 12.0, 4.2, 3)
+    took = []
+
+    def launch_soon():
+        time.sleep(0.2)
+        dev_throttle.clear_want_ram(locks)
+    import threading
+    th = threading.Thread(target=launch_soon)
+    th.start()
+    began = time.monotonic()
+    with dev.build_slot("build")():
+        took.append(time.monotonic() - began)
+    th.join()
+    assert took[0] >= 0.15, "the slot was taken only after gpud launched"
+
+
+def test_ask_measures_only_when_asked_and_no_measure_wins(tmp_path, monkeypatch, capsys):
+    dev = load_dev()
+    root = tmp_path / "serve"
+    monkeypatch.setattr(dev, "SERVE_DIR", root)
+
+    def asked(*argv):
+        assert dev.main(["ask", "--teleport=1,2,3", "--submit", *argv]) == 0
+        rid = capsys.readouterr().out.strip().splitlines()[-1]
+        q = root / "queue" / f"{rid}.json"
+        measure = json.loads(q.read_text())["measure_s"]
+        q.unlink()
+        return measure
+
+    assert asked() == 0.0, "a visual request has no measure phase unless it asks"
+    assert asked("--priority", "diag") == 0.0
+    assert asked("--measure", "20") == 20.0
+    assert asked("--measure", "20", "--no-measure", "--priority", "diag") == 0.0
