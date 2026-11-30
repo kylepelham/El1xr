@@ -3,6 +3,7 @@ steady wait, snap, measured window). The game never starts: the tests play its p
 request folder."""
 
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -58,6 +59,7 @@ def server(tmp_path, idle_s=300.0, ready=True):
     printed = []
     s = dev_serve.Server(tmp_path / "serve", idle_s, tmp_path / "snaps", {"log": "serve_1.log"}, out=printed.append)
     s.ready = ready
+    s.early_s = 0.0
     return s, printed
 
 
@@ -256,19 +258,19 @@ def test_requests_wait_for_free_roam_after_the_world(tmp_path):
     game = Game(root)
     req = ask(root, script="teleport=1,2,3")
     s.feed(window(), 30.0)
-    s.feed("", 35.0)
+    s.feed("", 31.5)
     assert not list((root / "inbox").glob("*.req")), "no check before world + ready_s"
-    s.feed("", 40.0)
+    s.feed("", 32.0)
     game.answer()
     assert game.seen[-1] == ["snap"]
-    s.feed(saved(png(tmp_path / "snaps" / "snap-1.png", letterbox=True)), 41.0)
-    assert not s.ready and s.job is None and "letterbox picture at 41s" in printed[-1]
+    s.feed(saved(png(tmp_path / "snaps" / "snap-1.png", letterbox=True)), 33.0)
+    assert not s.ready and s.job is None and "letterbox picture at 33s" in printed[-1]
     assert json.loads((root / "status.json").read_text())["state"] == "settling"
-    s.feed("", 50.0)
-    assert not list((root / "inbox").glob("*.req"))
-    s.feed("", 51.0)
+    s.feed("", 35.5)
+    assert not list((root / "inbox").glob("*.req")), "the next check READY_RETRY_S on"
+    s.feed("", 36.0)
     game.answer()
-    s.feed(saved(png(tmp_path / "snaps" / "snap-2.png")), 52.0)
+    s.feed(saved(png(tmp_path / "snaps" / "snap-2.png")), 37.0)
     assert s.ready and not s.cutscene and s.job.req["id"] == req["id"]
     assert [c["picture"] for c in s.ready_checks] == ["letterbox", "clear"]
 
@@ -304,7 +306,7 @@ def test_a_letterboxed_snap_after_free_roam_is_only_noted_the_idle_camera_does_i
     assert s.job.phase == "measure"
     s.feed("", 56.0)
     r = json.loads((root / "results" / f"{req['id']}.json").read_text())
-    assert r["ok"] and r["picture"] == "letterbox" and "idle camera" in r["notes"][0]
+    assert r["ok"] and r["picture"] == "letterbox" and "idle camera" in r["notes"][-1]
 
 
 def test_teleporting_runs_start_from_free_roam_unless_a_save_is_named(capsys):
@@ -429,10 +431,45 @@ def test_a_teleport_settles_on_streaming_and_a_measure_only_request_does_not_wai
     assert m["settle"] == "none"
 
 
+def test_a_snap_soon_after_a_teleport_is_noted_as_still_adapting(tmp_path):
+    s, _ = server(tmp_path)
+    root = tmp_path / "serve"
+    game = Game(root)
+    s.feed(window(), 30.0)
+    early = ask(root, script="teleport=1,2,3", snap=True, settle="none")
+    s.feed("", 31.0)
+    s.feed(game.answer(), 32.0)
+    s.feed("2026-11-29T13:00:00Z  INFO x: trainer script: teleport=1,2,3 ok at_s=1 (landed)\n", 33.0)
+    s.feed("", 34.0)
+    game.answer()
+    s.feed(saved(png(tmp_path / "snaps" / "snap-9.png")), 35.0)
+    r = json.loads((root / "results" / f"{early['id']}.json").read_text())
+    assert r["ok"] and r["snap_after_steps_s"] == 0.0 and "still adapting" in r["notes"][0]
+    assert "snap_after_steps_s=0.0" in dev_serve.result_fields(r)
+    late = ask(root, script="teleport=1,2,4", snap=True)
+    s.feed("", 36.0)
+    s.feed(game.answer(), 37.0)
+    s.feed("2026-11-29T13:00:00Z  INFO x: trainer script: teleport=1,2,4 ok at_s=6 (landed)\n", 38.0)
+    s.feed(DS.format(mbs=10.0), 43.0)
+    s.feed(DS.format(mbs=10.0), 46.0)
+    game.answer()
+    s.feed(saved(png(tmp_path / "snaps" / "snap-10.png")), 47.0)
+    r = json.loads((root / "results" / f"{late['id']}.json").read_text())
+    assert r["ok"] and r["snap_after_steps_s"] >= dev_serve.ADAPT_S and not r.get("notes")
+    still = ask(root, sets={"VICTORY_A": "1"}, snap=True)
+    s.feed("", 48.0)
+    s.feed(game.answer(), 49.0)
+    game.answer()
+    s.feed(saved(png(tmp_path / "snaps" / "snap-11.png")), 50.0)
+    r = json.loads((root / "results" / f"{still['id']}.json").read_text())
+    assert r["ok"] and "snap_after_steps_s" not in r, "no teleport: nothing to adapt to"
+
+
 def test_with_the_nudge_a_letterboxed_teleport_snap_is_a_cutscene(tmp_path):
     printed = []
     s = dev_serve.Server(tmp_path / "serve", 300, tmp_path / "snaps", {"log": "x", "nudge": True}, out=printed.append)
     s.ready = True
+    s.early_s = 0.0
     root = tmp_path / "serve"
     game = Game(root)
     s.feed(window(), 30.0)
@@ -514,6 +551,34 @@ def test_send_drops_a_line_with_a_control_character(tmp_path):
     seen = Game(tmp_path / "serve")
     seen.answer()
     assert seen.seen == [["mark request x begin"]] and "not sent" in printed[-1]
+
+
+def test_two_asks_in_the_same_millisecond_get_their_own_ids_and_answers(tmp_path):
+    root = tmp_path / "serve"
+    off = dev_serve.make_request("job", None, {"VICTORY_A": "0"}, 0, False, 0, 60, now=1000.0)
+    on = dev_serve.make_request("job", None, {"VICTORY_A": "1"}, 0, False, 0, 60, now=1000.0)
+    third = dev_serve.make_request("job", None, {"VICTORY_A": "2"}, 0, False, 0, 60, now=1000.0)
+    assert off["id"] == on["id"], "same millisecond, same job: the same stamp"
+    paths = [dev_serve.queue_request(root, r) for r in (off, on, third)]
+    assert [r["id"] for r in (off, on, third)] == [off["id"], off["id"] + "-2", off["id"] + "-3"]
+    assert [json.loads(p.read_text())["set"]["VICTORY_A"] for p in paths] == ["0", "1", "2"]
+    assert not list((root / "queue").glob("*.claim")), "claims go once written"
+    # An id already answered, or one another process holds a claim on, is not reused either.
+    os.replace(paths[0], paths[0].with_suffix(".taken"))
+    dev_serve.write_result(root, {"id": off["id"], "ok": True})
+    paths[0].with_suffix(".taken").unlink()
+    (root / "queue" / f"{off['id']}-4.claim").write_text("")
+    again = dev_serve.make_request("job", None, {"VICTORY_A": "3"}, 0, False, 0, 60, now=1000.0)
+    dev_serve.queue_request(root, again)
+    assert again["id"] == off["id"] + "-5"
+
+
+def test_a_second_abab_value_with_a_line_break_is_refused_up_front(tmp_path):
+    abab = {"name": "VICTORY_A", "values": ["0", "1\nexit"], "segments": 4, "segment_s": 10.0}
+    req = dev_serve.make_request("j", "teleport=1,2,3", {}, 0, False, 0, 60, abab=abab)
+    assert dev_serve.unsafe_values(req) == ["abab VICTORY_A=1\nexit"]
+    with pytest.raises(dev_serve.UnsafeRequest, match="abab VICTORY_A"):
+        dev_serve.queue_request(tmp_path / "serve", req)
 
 
 def test_queue_full_caps_per_job_and_total(tmp_path, monkeypatch):
