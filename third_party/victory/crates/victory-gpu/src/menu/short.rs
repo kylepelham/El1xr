@@ -439,6 +439,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_SHARED_CONVERSIONS", "A shader two threads miss at once is translated once and shared."),
     ("VICTORY_SHARED_POOL_SPLIT", "Windows of title memory get pool blocks of their own, so idle ones free them."),
     ("VICTORY_SHEEN_FILL", "Fills the probe atlas fabrics read with ambient light, as skin's fill does."),
+    ("VICTORY_SIGNAL_EARLY", "The relay tells the title as soon as the flights ahead of its signals have landed."),
     ("VICTORY_SIM_MAX_STEP_MS", "Longest step game time takes per frame; longer frames run slow."),
     ("VICTORY_SIM_TARGET_FPS", "The title's frame rate, with game time kept at real speed."),
     ("VICTORY_SKIN_BOUND", "Caps the light in skin's probe atlas at a multiple of the room's ambient light."),
