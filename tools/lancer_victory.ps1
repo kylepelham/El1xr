@@ -105,6 +105,14 @@
   Optional. Isolated data directory for saves and persistent local storage (VICTORY_DATA_DIR). Set before -Override so
   -Override @{ VICTORY_DATA_DIR = '...' } still wins.
 
+.PARAMETER VictoryExe
+  Optional. Runs this victory.exe (a release package, or a build made elsewhere) instead of building the copy of this
+  repository: no cargo, and no third_party/victory needed beside the script (the El1xr launcher app passes it).
+
+.PARAMETER PrintEnv
+  Optional. Prints every VICTORY_* variable the game would get, one NAME=value line each, sorted by name, then stops:
+  no build, no warm, no game. The El1xr launcher app and its tests read the launcher's choices this way.
+
 .PARAMETER TitleArgs
   Optional. Arguments forwarded to the title executable after `--` (e.g. -TitleArgs @('-skipToIIS')).
 
@@ -168,6 +176,8 @@ param(
     [ValidateSet('2', '3', '4', '5', '6', 'auto')][string]$FrameGenMult,
     [string]$StreamlineDir,
     [string]$DataDir,
+    [string]$VictoryExe,
+    [switch]$PrintEnv,
     [string[]]$TitleArgs = @(),
     [hashtable]$Override = @{}
 )
@@ -178,7 +188,7 @@ $repo = Split-Path -Parent $PSScriptRoot
 $victory = Join-Path $repo 'third_party\victory'
 $manifest = Join-Path $victory 'Cargo.toml'
 
-if (-not (Test-Path -LiteralPath $manifest)) {
+if (-not $VictoryExe -and -not (Test-Path -LiteralPath $manifest)) {
     throw "third_party/victory/Cargo.toml is missing: this copy of El1xr is incomplete."
 }
 
@@ -201,10 +211,31 @@ if ($useDiag) {
     $profileArgs = @('--release', '-p', 'victory')
     $exe = Join-Path $target 'release\victory.exe'
 }
+if ($VictoryExe) {
+    if (-not (Test-Path -LiteralPath $VictoryExe -PathType Leaf)) {
+        throw "-VictoryExe '$VictoryExe' does not exist."
+    }
+    $exe = $VictoryExe
+}
 
 # Always ask cargo unless -SkipBuild is passed: cargo does nothing when victory.exe is current, and rebuilds it after
 # a pull that changes third_party/victory (an old victory.exe would ignore the settings the new tree reads).
-Write-Host 'El1xr by Bone/Nevaa, running on VIctory (Marvisak and contributors).'
+# The version: the VERSION file of a release package (tools/package_release.py), else git describe of this checkout.
+$versionFile = Join-Path $repo 'VERSION'
+$el1xrVersion = if (Test-Path -LiteralPath $versionFile -PathType Leaf) { (Get-Content -LiteralPath $versionFile -TotalCount 1).Trim() } else { '' }
+if (-not $el1xrVersion -and (Get-Command git -ErrorAction SilentlyContinue)) {
+    $prevErrorAction = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $el1xrVersion = (& git -C $repo describe --tags --match 'v[0-9]*' --always --dirty 2>$null | Select-Object -First 1)
+    } catch {
+        $el1xrVersion = ''
+    } finally {
+        $ErrorActionPreference = $prevErrorAction
+    }
+}
+if (-not $el1xrVersion) { $el1xrVersion = 'dev' }
+Write-Host "El1xr $el1xrVersion by Bone/Nevaa, running on VIctory (Marvisak and contributors)."
 # Windows resets the GPU after 2 s without a response (TDR); some of the title's GPU work (shader warm-up, the BVH
 # builder, long compute chains) can run longer on the first frames, which ends the run with DXGI_ERROR_DEVICE_HUNG
 # (0x887A0006). 10 s is what the maintainers run with.
@@ -216,7 +247,9 @@ if ($null -eq $tdr -or $tdr -lt 10) {
         'administrator PowerShell, then reboot: ' +
         "Set-ItemProperty '$tdrKey' TdrDelay 10 -Type DWord; Set-ItemProperty '$tdrKey' TdrDdiDelay 10 -Type DWord")
 }
-if ($SkipBuild) {
+if ($VictoryExe -or $PrintEnv) {
+    # A given victory.exe is run as it is; -PrintEnv runs nothing.
+} elseif ($SkipBuild) {
     if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
         throw "-SkipBuild requested but '$exe' does not exist (build it first with dev.py build or cargo build)."
     }
@@ -598,6 +631,12 @@ if ($PSBoundParameters.ContainsKey('XgDll') -and $XgDll) {
     }
     $env:VICTORY_XG_DLL = (Resolve-Path -LiteralPath $XgDll).Path
     $env:VICTORY_XG_MODE = $XgMode
+}
+
+if ($PrintEnv) {
+    Get-ChildItem Env: | Where-Object { $_.Name -like 'VICTORY_*' } | Sort-Object Name |
+        ForEach-Object { Write-Output "$($_.Name)=$($_.Value)" }
+    exit 0
 }
 
 $warmArgs = @()

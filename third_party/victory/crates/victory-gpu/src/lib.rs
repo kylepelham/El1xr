@@ -127,6 +127,8 @@ mod table_miss;
 #[cfg(windows)]
 mod bake_watch;
 #[cfg(windows)]
+mod bake_whole;
+#[cfg(windows)]
 mod bake_why;
 #[cfg(windows)]
 mod bake_zero;
@@ -332,6 +334,8 @@ mod tile_args_watch;
 mod material_demand;
 #[cfg(windows)]
 mod char_keep;
+#[cfg(windows)]
+mod full_card_char;
 #[cfg(windows)]
 mod memory;
 #[cfg(windows)]
