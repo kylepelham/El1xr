@@ -36,6 +36,11 @@ fn late_wait_lists_reads_its_count_and_whether_it_was_given() {
     let base = crate::flight_settle::late_most();
     check_live("VICTORY_LATE_WAIT_LISTS", "7", crate::flight_settle::late_most, base, 7);
     check_live("VICTORY_LATE_WAIT_LISTS", "0", crate::flight_settle::late_most, base, 1);
+    // (in this test: the room changes what `late_most` gives the test above)
+    check_live("VICTORY_SETTLE_ROOM", "0", crate::flight_settle::settle_room, true, false);
+    if std::env::var_os("VICTORY_LATE_WAIT_LISTS").is_none() {
+        check_live("VICTORY_SETTLE_ROOM", "0", crate::flight_settle::late_most, base, base / 2);
+    }
     hot::force(None);
 }
 
@@ -52,5 +57,12 @@ fn without_the_master_switch_a_change_waits_for_the_next_start() {
     assert_eq!(crate::timeline::on(), before);
     set("VICTORY_FENCE_TIMELINE", "").unwrap();
     set("VICTORY_RUN_SPLIT", "").unwrap();
+    hot::force(None);
+}
+
+#[test]
+fn parallel_refresh_follows_a_change() {
+    hot::force(Some(true));
+    check_live("VICTORY_PARALLEL_REFRESH", "0", crate::tex_check::parallel_refresh, true, false);
     hot::force(None);
 }
