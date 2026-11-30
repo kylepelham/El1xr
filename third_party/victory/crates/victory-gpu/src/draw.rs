@@ -4470,7 +4470,7 @@ impl State {
             self.ray_pre_pass = pre;
         }
         let alpha_rays = self.ray_pre_pass == crate::pipeline::RayPrePass::Alpha;
-        self.glass_tlas = crate::rt_bind::dispatch(self.pipeline as This, alpha_rays, |slot| match self.compute.get(usize::from(slot)) { Some(&Root::Table(t)) => Some(t), _ => None });
+        self.glass_tlas = crate::rt_bind::dispatch(list, self.pipeline as This, alpha_rays, |slot| match self.compute.get(usize::from(slot)) { Some(&Root::Table(t)) => Some(t), _ => None });
         if crate::pipeline::skips_rt_skin(self.pipeline as This, self.ray_pre_pass) {
             once!(
                 "passes that only serve rays are left out (VICTORY_BVH_NO_HIT=1, builder off; VICTORY_RT_RESOLVE, VICTORY_ACTIVATE_RAYS, VICTORY_RT_TRACE =1 run them; VICTORY_SKIP_RT_SKIN=1 skips skinning; the alpha CS_RaytraceVBuffer runs unless VICTORY_SKIP_RT_VBUFFER=1)"
@@ -6209,7 +6209,7 @@ impl State {
             self.ray_pre_pass = pre;
         }
         let alpha_rays = self.ray_pre_pass == crate::pipeline::RayPrePass::Alpha;
-        self.glass_tlas = crate::rt_bind::dispatch(self.pipeline as This, alpha_rays, |slot| match self.compute.get(usize::from(slot)) { Some(&Root::Table(t)) => Some(t), _ => None });
+        self.glass_tlas = crate::rt_bind::dispatch(list, self.pipeline as This, alpha_rays, |slot| match self.compute.get(usize::from(slot)) { Some(&Root::Table(t)) => Some(t), _ => None });
         if crate::pipeline::skips_rt_skin(self.pipeline as This, self.ray_pre_pass) {
             once!(
                 "passes that only serve rays are left out (VICTORY_BVH_NO_HIT=1, builder off; VICTORY_RT_RESOLVE, VICTORY_ACTIVATE_RAYS =1 run them; VICTORY_SKIP_RT_SKIN=1 skips skinning; the alpha CS_RaytraceVBuffer runs unless VICTORY_SKIP_RT_VBUFFER=1)"

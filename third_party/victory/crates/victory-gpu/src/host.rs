@@ -2952,6 +2952,8 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
+    /// Objects held as one for the list (`HostList::keep_shared`).
+    shared: Vec<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
     /// Host pipelines already kept and named by [`HostList::bind_pipeline`].
     bound: crate::bind_hash::Set<usize>,
     /// Buffer ranges refreshed since the last title copy (host copy,
@@ -6521,6 +6523,12 @@ impl HostList {
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
             self.deferred().kept.push(object);
         }
+    }
+
+    /// Keeps `held` (many objects behind one handle, such as a top level's
+    /// bottom levels: `crate::native_rt`) alive until the list is reset.
+    pub(crate) fn keep_shared(&self, held: std::sync::Arc<dyn std::any::Any + Send + Sync>) {
+        self.deferred().shared.push(held);
     }
 
     /// Whether this is the first time since the reset that the list asks

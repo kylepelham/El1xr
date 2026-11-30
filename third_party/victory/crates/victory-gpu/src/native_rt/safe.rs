@@ -64,12 +64,19 @@ impl<T> Held<T> {
 
     /// Lets go of the buffers held long enough by `frame`.
     pub(super) fn sweep(&mut self, frame: u64) {
+        self.sweep_with(frame, |_, _| {});
+    }
+
+    /// [`Held::sweep`], telling `gone` of each buffer (and its bytes) let go.
+    pub(super) fn sweep_with(&mut self, frame: u64, mut gone: impl FnMut(&T, u64)) {
         while self
             .graveyard
             .front()
             .is_some_and(|g| frame.saturating_sub(g.0) >= HOLD_FRAMES)
         {
-            self.graveyard.pop_front();
+            if let Some((_, buffer, size)) = self.graveyard.pop_front() {
+                gone(&buffer, size);
+            }
         }
     }
 
@@ -210,6 +217,18 @@ mod tests {
         assert_eq!(h.counts(), (1, 50, 0, 0), "8 frames on: the first let go");
         h.sweep(100);
         assert_eq!(h.counts().0, 0);
+    }
+
+    #[test]
+    fn a_sweep_tells_each_buffer_it_lets_go() {
+        let mut h = Held::<u32>::default();
+        h.bury(10, 1, 100);
+        h.bury(12, 2, 50);
+        let mut gone = Vec::new();
+        h.sweep_with(18, |b, size| gone.push((*b, size)));
+        assert_eq!(gone, [(1, 100)]);
+        h.sweep_with(20, |b, size| gone.push((*b, size)));
+        assert_eq!(gone, [(1, 100), (2, 50)]);
     }
 
     #[test]

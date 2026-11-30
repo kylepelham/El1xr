@@ -261,7 +261,7 @@ extern "C" fn copy(this: *mut u8, list: *mut u8, dest: u64, source: u64, mode: u
             "bvh hook: copy"
         );
     }
-    victory_gpu::native_rt::copy(dest, source, mode);
+    victory_gpu::native_rt::copy(list.cast_const().cast(), dest, source, mode);
     victory_gpu::bvh_premap::builds(&[dest], &[dest, source]);
     summary();
     // SAFETY: (`this`, ID3D12GraphicsCommandList4*, u64, u64, COPY_MODE).

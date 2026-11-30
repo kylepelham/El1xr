@@ -25,7 +25,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
@@ -35,6 +35,7 @@ use crate::object::Object;
 
 mod batch;
 mod gpu_instances;
+mod hold;
 mod packed;
 mod refit;
 #[cfg(test)]
@@ -112,6 +113,43 @@ struct Structure {
     /// Its buffer is also a copy's ([`copy`]): a build into it makes a new
     /// one rather than change the copy (`VICTORY_NATIVE_BVH_SAFE`).
     shared: bool,
+    /// A top level's bottom-level buffers as built, held by the lists that
+    /// read it (`VICTORY_NATIVE_BVH_KEEP_REFS`, [`hold`]).
+    refs: Option<hold::Refs<ID3D12Resource>>,
+    /// Its buffer's building list is not submitted yet
+    /// (`VICTORY_NATIVE_BVH_PUBLISH_AT_SUBMIT`, [`hold`]).
+    pending: Option<hold::Pending<ID3D12Resource>>,
+}
+
+impl Structure {
+    /// What the list `owner` names of it, and its bottom levels ([`hold::shown`]).
+    fn shown(&self, owner: usize) -> Option<(hold::Shown<&ID3D12Resource>, Option<&hold::Refs<ID3D12Resource>>)> {
+        let own = hold::Shown {
+            buffer: &self.buffer,
+            built: self.built,
+            top_built: self.top_built,
+        };
+        hold::shown(own, self.refs.as_ref(), self.pending.as_ref(), owner)
+    }
+}
+
+/// A host list's identity for [`hold::Pending`].
+fn owner_of(host: &crate::host::HostList) -> usize {
+    std::ptr::from_ref(host) as usize
+}
+
+fn va_of(buffer: &ID3D12Resource) -> u64 {
+    // SAFETY: a live buffer.
+    unsafe { buffer.GetGPUVirtualAddress() }
+}
+
+/// A structure's kind for a `native bvh va:` line.
+fn kind_of(st: &Structure) -> &'static str {
+    match (st.size, st.top_built) {
+        (0, _) => "alias",
+        (_, true) => "top",
+        _ => "bottom",
+    }
 }
 
 /// Structures neither built nor named by a top level for this many frames
@@ -139,6 +177,8 @@ struct Store {
     held: safe::Held<ID3D12Resource>,
     /// On-card instance arrays at rest (`VICTORY_NATIVE_BVH_POOLED`).
     instance_pool: safe::Held<ID3D12Resource>,
+    /// Pending buffers by building list (`VICTORY_NATIVE_BVH_PUBLISH_AT_SUBMIT`).
+    unpublished: hold::Ledger,
 }
 
 static STORE: Mutex<Option<Store>> = Mutex::new(None);
@@ -266,13 +306,15 @@ fn copy_keeps_rays(mode: u32) -> bool {
 }
 
 /// The title copied the structure at `source` to `dest` (a clone or a
-/// compaction): top levels naming `dest` get the host structure of `source`.
-pub fn copy(dest: u64, source: u64, mode: u32) {
+/// compaction) in its list `list`: top levels naming `dest` get the host
+/// structure of `source`.
+pub fn copy(list: *const Object, dest: u64, source: u64, mode: u32) {
     if !on() || !copy_keeps_rays(mode) || dest == source {
         return;
     }
     let mut store = STORE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(store) = store.as_mut() else { return };
+    apply_published(store);
     let Some(src) = store.by_title.get_mut(&source) else {
         SKIPPED.fetch_add(1, Ordering::Relaxed);
         return;
@@ -295,9 +337,29 @@ pub fn copy(dest: u64, source: u64, mode: u32) {
         refits: src.refits,
         fast: src.fast,
         shared: safe,
+        refs: src.refs.clone(),
+        pending: src.pending.clone(),
     };
-    store.by_title.insert(dest, alias);
+    if let Some(p) = &alias.pending {
+        store.unpublished.note(p.owner, dest);
+    }
+    let old = store.by_title.insert(dest, alias);
     ALIASED.fetch_add(1, Ordering::Relaxed);
+    if let Some(old) = old {
+        let frame = crate::queue::presented();
+        if hold::copy_hold() {
+            // Lists recorded before may still read it: held like the other
+            // replacements, not let go at record time.
+            if let Some(host) = crate::list::host_list(list) {
+                host.keep(&old.buffer);
+            }
+            hold::say(hold::Event::Bury, kind_of(&old), dest, va_of(&old.buffer), old.size, frame);
+            sub_bytes(old.size);
+            store.held.bury(frame, old.buffer, old.size);
+        } else {
+            hold::say(hold::Event::Release, kind_of(&old), dest, va_of(&old.buffer), old.size, frame);
+        }
+    }
 }
 
 /// The instances read from title memory with each bottom level's title
@@ -399,7 +461,9 @@ pub fn build(list: *const Object, builds: &[Build]) {
             scratch: None,
             held: safe::Held::default(),
             instance_pool: safe::Held::default(),
+            unpublished: hold::Ledger::default(),
         });
+        apply_published(store);
         let safe = safe::on();
         // Once a frame: let go of structures the title stopped using.
         let frame = crate::queue::presented();
@@ -410,6 +474,8 @@ pub fn build(list: *const Object, builds: &[Build]) {
                 if !keep {
                     // The list may still read it: it holds it until done.
                     host.keep(&st.buffer);
+                    let event = if safe { hold::Event::Bury } else { hold::Event::Release };
+                    hold::say(event, kind_of(st), 0, va_of(&st.buffer), st.size, frame);
                     if safe {
                         store.held.bury(frame, st.buffer.clone(), st.size);
                     }
@@ -418,8 +484,10 @@ pub fn build(list: *const Object, builds: &[Build]) {
                 }
                 keep
             });
-            if safe {
-                store.held.sweep(frame);
+            if safe || hold::copy_hold() {
+                store.held.sweep_with(frame, |b, size| {
+                    hold::say(hold::Event::Release, "held", 0, va_of(b), size, frame);
+                });
             }
             store.instance_pool.sweep(frame);
         }
@@ -443,6 +511,8 @@ pub fn build(list: *const Object, builds: &[Build]) {
                     refits: 0,
                     fast: false,
                     shared: false,
+                    refs: None,
+                    pending: None,
                 }
             });
         }
@@ -457,9 +527,41 @@ pub fn build(list: *const Object, builds: &[Build]) {
         if safe && let Some(used) = store.scratch.take() {
             store.held.give_arena(frame, used.buffer, used.size);
         }
+        let owner = owner_of(host);
+        if hold::publish_at_submit() && store.unpublished.has(owner) {
+            // Named to other lists once this one is submitted.
+            host.defer_host_alone(move || publish(owner));
+        }
         state.replay(host);
     });
     summary();
+}
+
+/// Lists submitted since the store was last taken
+/// (`VICTORY_NATIVE_BVH_PUBLISH_AT_SUBMIT`): the submission only notes
+/// them, so it never waits for the store while a build holds it.
+static SUBMITTED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// The list `owner` is being submitted: the buffers it made are named to
+/// every list from the next time the store is taken, which is before that
+/// list can make new ones.
+fn publish(owner: usize) {
+    SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()).push(owner);
+}
+
+/// Names the buffers of the lists submitted since to every list.
+fn apply_published(store: &mut Store) {
+    if !hold::publish_at_submit() {
+        return;
+    }
+    let owners = std::mem::take(&mut *SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()));
+    for owner in owners {
+        for title in store.unpublished.take(owner) {
+            if let Some(st) = store.by_title.get_mut(&title) {
+                hold::publish(&mut st.pending, owner);
+            }
+        }
+    }
 }
 
 fn sub_bytes(size: u64) {
@@ -477,6 +579,7 @@ fn build_one(
     batch: Option<&mut batch::Batch>,
 ) {
     let frame = crate::queue::presented();
+    let owner = owner_of(host);
     let (title_flags, source_title, shape) = match b {
         Build::Bottom {
             dest,
@@ -534,6 +637,8 @@ fn build_one(
     }
     // The inputs, with host addresses.
     let mut names = Vec::new();
+    // A top level's bottom levels (`VICTORY_NATIVE_BVH_KEEP_REFS`).
+    let mut refs: Option<hold::Refs<ID3D12Resource>> = None;
     let mut geometry = Vec::new();
     let mut uploads: Vec<ID3D12Resource> = Vec::new();
     let (dest, inputs) = match b {
@@ -639,13 +744,22 @@ fn build_one(
             if read {
                 // On the card's path only to keep the named bottom levels
                 // and count those without ours.
+                let keep_refs = hold::keep_refs() && !on_card;
+                let mut cpu_refs = Vec::new();
+                let mut seen = std::collections::HashSet::new();
                 let missing = retarget_instances(&mut raw, |title| {
                     store.by_title.get_mut(&title).map_or(0, |s| {
                         s.used = frame;
-                        // SAFETY: a live buffer.
-                        unsafe { s.buffer.GetGPUVirtualAddress() }
+                        let Some((v, _)) = s.shown(owner) else { return 0 };
+                        if keep_refs && seen.insert(title) {
+                            cpu_refs.push(v.buffer.clone());
+                        }
+                        va_of(v.buffer)
                     })
                 });
+                if keep_refs {
+                    refs = Some(Arc::new(cpu_refs));
+                }
                 MISSING_BLAS.fetch_add(missing, Ordering::Relaxed);
                 if safe::on() {
                     SAFE_FLAGS.fetch_add(safe::standard_flags(&mut raw), Ordering::Relaxed);
@@ -653,12 +767,19 @@ fn build_one(
             }
             let size = (n * INSTANCE_SIZE).max(INSTANCE_SIZE) as u64;
             let va = if on_card {
-                let pairs = store
+                let shown: Vec<(u64, hold::Shown<&ID3D12Resource>)> = store
                     .by_title
                     .iter()
-                    .filter(|(_, s)| s.built && !s.top_built)
-                    // SAFETY: live buffers.
-                    .map(|(t, s)| (*t, unsafe { s.buffer.GetGPUVirtualAddress() }))
+                    .filter_map(|(t, s)| s.shown(owner).map(|(v, _)| (*t, v)))
+                    .collect();
+                if hold::keep_refs() {
+                    let entries = shown.iter().map(|(_, v)| (v.built, v.top_built, v.buffer));
+                    refs = Some(Arc::new(hold::bottom_refs(entries)));
+                }
+                let pairs = shown
+                    .iter()
+                    .filter(|(_, v)| v.built && !v.top_built)
+                    .map(|(t, v)| (*t, va_of(v.buffer)))
                     .collect();
                 if !read && safe::on() {
                     // The card reads the instances: any bottom level kept may
@@ -729,12 +850,11 @@ fn build_one(
     // A refit reads its source: its address before the destination may be
     // made again below, and the source held until the list is done.
     let source_va = if refit {
-        let Some(src) = store.by_title.get(&source_title) else {
+        let Some((src, _)) = store.by_title.get(&source_title).and_then(|s| s.shown(owner)) else {
             return;
         };
-        host.keep(&src.buffer);
-        // SAFETY: a live buffer.
-        unsafe { src.buffer.GetGPUVirtualAddress() }
+        host.keep(src.buffer);
+        va_of(src.buffer)
     } else {
         0
     };
@@ -752,6 +872,28 @@ fn build_one(
             return;
         };
         BYTES.fetch_add(result_size, Ordering::Relaxed);
+        let kind = if matches!(b, Build::Top { .. }) { "top" } else { "bottom" };
+        hold::say(hold::Event::Create, kind, dest, va_of(&buf), result_size, frame);
+        // Named to other lists once this one is submitted: until then the
+        // one before, or none.
+        let pending = hold::publish_at_submit().then(|| match store.by_title.get(&dest) {
+            Some(old) => {
+                let own = hold::Shown {
+                    buffer: &old.buffer,
+                    built: old.built,
+                    top_built: old.top_built,
+                };
+                hold::Pending::replacing(owner, own, old.refs.as_ref(), old.pending.as_ref())
+            }
+            None => hold::Pending {
+                owner,
+                prev: None,
+                prev_refs: None,
+            },
+        });
+        if pending.is_some() {
+            store.unpublished.note(owner, dest);
+        }
         let fresh = Structure {
             buffer: buf,
             size: result_size,
@@ -765,10 +907,14 @@ fn build_one(
             refits: 0,
             fast: false,
             shared: false,
+            refs: None,
+            pending,
         };
         if let Some(old) = store.by_title.insert(dest, fresh) {
             // The list may still read the old one: it holds it until done.
             host.keep(&old.buffer);
+            let event = if safe::on() { hold::Event::Bury } else { hold::Event::Release };
+            hold::say(event, kind_of(&old), dest, va_of(&old.buffer), old.size, frame);
             if safe::on() {
                 store.held.bury(frame, old.buffer, old.size);
             }
@@ -810,6 +956,7 @@ fn build_one(
         let Some(buf) = buffer(device, scratch_want, D3D12_RESOURCE_STATE_UNORDERED_ACCESS) else {
             return;
         };
+        hold::say(hold::Event::Create, "scratch", 0, va_of(&buf), scratch_want, frame);
         let fresh = Structure {
             buffer: buf,
             size: scratch_want,
@@ -823,11 +970,15 @@ fn build_one(
             refits: 0,
             fast: false,
             shared: false,
+            refs: None,
+            pending: None,
         };
         if let Some(old) = store.scratch.replace(fresh) {
             host.keep(&old.buffer);
             if safe::on() {
                 store.held.give_arena(frame, old.buffer, old.size);
+            } else {
+                hold::say(hold::Event::Release, "scratch", 0, va_of(&old.buffer), old.size, frame);
             }
         }
     }
@@ -860,9 +1011,14 @@ fn build_one(
     for upload in &uploads {
         host.keep(upload);
     }
+    if let Some(r) = &refs {
+        // The build reads the bottom levels' bounds.
+        host.keep_shared(r.clone());
+    }
     if let Some(st) = store.by_title.get_mut(&dest) {
         if matches!(b, Build::Top { .. }) {
             st.names = names;
+            st.refs = refs;
         }
         st.built = true;
         st.updatable = refit::host_flags(title_flags, refit) & refit::ALLOW_UPDATE != 0;
@@ -1040,23 +1196,30 @@ fn refit_planned(store: &Store, b: &Build, source_title: u64, shape: u64) -> boo
 }
 
 /// The host GPU address of the top level built for title address
-/// `address`, if one was built and is kept (`crate::rt_bind`). Asking keeps
-/// it from being let go.
-pub(crate) fn top_level(address: u64) -> Option<u64> {
+/// `address`, if one was built and is kept (`crate::rt_bind`), for a trace
+/// recorded in `list`. Asking keeps it from being let go; with
+/// `VICTORY_NATIVE_BVH_KEEP_REFS=1` `list` holds it and its bottom levels
+/// until the card has run it.
+pub(crate) fn top_level(address: u64, list: &crate::host::HostList) -> Option<u64> {
     if !on() {
         return None;
     }
     let mut store = STORE.lock().unwrap_or_else(|e| e.into_inner());
-    let by_title = &mut store.as_mut()?.by_title;
+    let store = store.as_mut()?;
+    apply_published(store);
+    let by_title = &mut store.by_title;
     let st = by_title.get_mut(&address)?;
-    if !st.top_built {
+    let (shown, refs) = st.shown(owner_of(list))?;
+    if !shown.top_built {
         return None;
+    }
+    let va = va_of(shown.buffer);
+    if hold::keep_refs() {
+        hold::hold_traced(shown.buffer, refs, |b| list.keep(b), |r| list.keep_shared(r));
     }
     let frame = crate::queue::presented();
     let first_today = st.used != frame;
     st.used = frame;
-    // SAFETY: a live buffer.
-    let va = unsafe { st.buffer.GetGPUVirtualAddress() };
     if first_today && safe::on() {
         // The bottom levels it names stay while it is traced ([`safe`]).
         let names = st.names.clone();
@@ -1117,10 +1280,13 @@ fn summary() {
         return;
     }
     *last = Some(now);
-    let (kept, held, pool) = STORE
+    let (kept, held, pool, unpublished) = STORE
         .lock()
         .ok()
-        .and_then(|s| s.as_ref().map(|s| (s.by_title.len(), s.held.counts(), s.instance_pool.counts())))
+        .and_then(|s| {
+            s.as_ref()
+                .map(|s| (s.by_title.len(), s.held.counts(), s.instance_pool.counts(), s.unpublished.lists()))
+        })
         .unwrap_or_default();
     tracing::info!(
         bottom = BUILT_BOTTOM.swap(0, Ordering::Relaxed),
@@ -1150,6 +1316,7 @@ fn summary() {
         mb_scratch = held.3 >> 20,
         pooled_arrays = pool.2,
         mb_pooled = pool.3 >> 20,
+        unpublished_lists = unpublished,
         "native bvh: host structures built in the last 5 s"
     );
 }
@@ -1266,7 +1433,7 @@ mod tests {
         assert!(!copy_keeps_rays(3));
         assert!(!copy_keeps_rays(4));
         // Off: nothing is recorded.
-        copy(0x2000, 0x1000, 1);
+        copy(std::ptr::null(), 0x2000, 0x1000, 1);
         assert_eq!(ALIASED.load(Ordering::Relaxed), 0);
     }
 

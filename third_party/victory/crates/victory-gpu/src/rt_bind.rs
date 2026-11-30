@@ -166,6 +166,7 @@ fn classify(address: Option<u64>, host: impl Fn(u64) -> Option<u64>) -> Found {
 /// per-wave variant: those matched, one is enough, and their bases); `None`
 /// otherwise, when the dispatch takes the title's own walk.
 pub(crate) fn dispatch(
+    list: &crate::host::HostList,
     this: This,
     alpha: bool,
     table: impl Fn(u8) -> Option<u64>,
@@ -180,7 +181,7 @@ pub(crate) fn dispatch(
     if let Walks::Shadow(b) = kind
         && b.any
     {
-        return auto(b, &views, view);
+        return auto(list, b, &views, view);
     }
     let mut matched = [0u64; 2];
     // (register, count row, the top levels it is matched for: 0 first, 1 second, 2 both).
@@ -194,7 +195,7 @@ pub(crate) fn dispatch(
     let mut titles = [None; 2];
     for &(register, row, to) in walks {
         let address = find_structure(&views, register, view);
-        let host = address.and_then(crate::native_rt::top_level);
+        let host = address.and_then(|at| crate::native_rt::top_level(at, list));
         let found = classify(address, |_| host);
         if let (Found::NoHost, Some(at)) = (found, address) {
             let mut missed = MISSED.lock().unwrap_or_else(|e| e.into_inner());
@@ -257,6 +258,7 @@ fn distinct_structures(
 /// candidates on the card, so any are safe; a walk that does not runs on the first host top
 /// level, so such a program is bound only with exactly one structure.
 fn auto(
+    list: &crate::host::HostList,
     b: victory_shader::emit::ShadowBinding,
     views: &[(u8, u32, u32)],
     view: impl Fn(u8, u32) -> Option<View>,
@@ -266,7 +268,7 @@ fn auto(
     let mut matched = [0u64; 2];
     for (k, &at) in found.iter().enumerate() {
         titles[k] = Some(at);
-        matched[k] = crate::native_rt::top_level(at).unwrap_or(0);
+        matched[k] = crate::native_rt::top_level(at, list).unwrap_or(0);
     }
     let row = match (found.len(), matched[0] != 0 || matched[1] != 0) {
         (0, _) => Found::NoView,
