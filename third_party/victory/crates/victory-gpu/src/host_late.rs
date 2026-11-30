@@ -671,6 +671,7 @@ pub(super) fn relay_hand_back(back: &[Declared]) {
             let (mut now, mut title) = (Vec::new(), Vec::new());
             let mut total = 0usize;
             for (shadow, pieces) in &groups[start..end] {
+                let _runs = crate::shadow::land_runs::Relay::open(shadow, pieces.iter().map(|&(_, at, n)| (at, n)));
                 for &(idx, at, n) in pieces {
                     let w = shadow.relay_merge(at, n, &mut now, &mut title);
                     total += w;
@@ -697,6 +698,7 @@ pub(super) fn relay_hand_back(back: &[Declared]) {
     let mut per_work = vec![0usize; work.len()];
     let mut total = 0usize;
     for (shadow, pieces) in &groups {
+        let _runs = crate::shadow::land_runs::Relay::open(shadow, pieces.iter().map(|&(_, at, n)| (at, n)));
         for &(idx, at, n) in pieces {
             let w = shadow.relay_merge(at, n, &mut now, &mut title);
             total += w;
