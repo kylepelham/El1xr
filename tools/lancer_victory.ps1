@@ -480,6 +480,13 @@ if (-not $NoTunedSettings) {
         VICTORY_PRIORITY_LIVE            = '1'         # base.env KEEP: thread priorities follow the switches while running
         VICTORY_SHADOW_FAST              = '1'         # base.env KEEP (ABAB in STATE 2026-11-30)
         VICTORY_KEEP_PER_LIST            = '1'         # base.env KEEP (ABAB in STATE 2026-11-30)
+        VICTORY_HOT_SWITCHES             = '1'         # hotswap #457: 30 restart switches follow the menu live; base.env since train 872618f9, every gpud request ran with it
+        VICTORY_HOT_SHADERS              = '1'         # hotswap #457: five translator switches live, pipelines swap at a draw; base.env since train 872618f9
+        VICTORY_DROP_SPLIT               = '1'         # dropdraws #489: log only, ray work left out on purpose counted apart from real drops; base.env since train 870a8986
+        VICTORY_CLOSE_DROP               = '1'         # heapcap #492: a host list that will not close is left out instead of ending the run (ABAB 181757674: fps same, picture clean)
+        VICTORY_ASK_OUTSIDE              = '1'         # watchcut #448: write-watch asking's kernel calls outside the journal lock (ABAB 145233779: fps same, p99 86 -> 75 ms)
+        VICTORY_HEAP_MADE_STRIPES        = '64'        # heappass #484: made records in 64 lock stripes, with PASS_THREADS (pairs 155632377, 185321425/185731237: 23.2 -> 28.1 fps, made-lock wait 7x lower)
+        VICTORY_HEAP_PASS_THREADS        = '4'         # heappass #484: heap-buffers pass views made on 4 threads; pays off only with MADE_STRIPES (ABAB 140144475 alone: neutral)
         VICTORY_REFUSAL_RELIEF           = '1'         # lowmem r26: on an out-of-memory refusal, pools free their empty blocks (no-op until memory runs out)
         VICTORY_UPLOAD_REFUSAL_SURVIVE   = '1'         # lowmem r28: a refused upload steps down and retries within 150 ms a frame (2 s cool-down) instead of ending the run; no-op in play (ABAB 190138500)
     }
