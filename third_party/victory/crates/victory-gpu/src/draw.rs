@@ -1047,6 +1047,9 @@ impl Drop for BindLap {
             BIND_NS[part].fetch_add(ns, Ordering::Relaxed);
             if part == 0 {
                 BIND_NS[4].fetch_add(1, Ordering::Relaxed);
+                if crate::indirect_prof::on() {
+                    crate::indirect_prof::bound(ns);
+                }
             }
             crate::hitch_bind::lap(part, ns);
         }
@@ -1056,6 +1059,9 @@ impl Drop for BindLap {
 /// With the frame line: [`BIND_NS`] per frame over `frames`, taken.
 pub(crate) fn bind_split_line(frames: f64) {
     crate::table_prof::line(frames);
+    crate::table_miss::line(frames);
+    crate::indirect_prof::line(frames);
+    crate::descriptor::host::null_copy::line(frames);
     crate::root_memo::stats::line(frames);
     crate::descriptor::host::mirror_known::line(frames);
     if !bind_split() {
@@ -2210,8 +2216,8 @@ impl State {
             crate::drop_why::set("exposure reset skipped (VICTORY_EXPOSURE_RESET_SKIP, a hack)");
             return false;
         }
-        // `VICTORY_SKIN_FILL=1`: skin's probe inputs before its first draw of a frame.
-        if crate::skin_fill::on() {
+        // `VICTORY_SKIN_FILL=1` / `VICTORY_SKIN_BOUND`: skin's probe inputs before its first draw of a frame.
+        if crate::skin_fill::wanted() {
             self.skin_fill(list, p);
         }
         if self.depth != 0 {
@@ -3093,6 +3099,8 @@ impl State {
             crate::descriptor::record_entry,
             dirty_slots.as_deref(),
         );
+        // `VICTORY_HEAP_PASS_CAP`: at most N due slots this pass, the rest the next.
+        let slots = crate::heap_pass_cap::cut(ranges, slots, |i| host.left_to_draws_now(i));
         // Whether the device was there before the pass: a view that removes
         // it is named below.
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -5261,6 +5269,10 @@ impl State {
             };
             let cbv_epoch = *cbv_epoch.get_or_insert_with(|| list.cbv_epoch());
             let here = (table, n, key.2);
+            let miss_seen = crate::table_miss::on().then(|| {
+                // SAFETY: `[table, table + n * 32)` lies inside `heap` (checked above).
+                unsafe { crate::table_miss::look(key, std::ptr::from_ref(list) as usize, table, n) }
+            });
             if let Some(&(first, epoch)) = self.fresh_tables.get(&key)
                 && epoch.is_none_or(|e| e == cbv_epoch)
             {
@@ -5404,6 +5416,10 @@ impl State {
                 crate::table_prof::done(crate::table_prof::P::Again, prof);
                 made.push((slot, first * 32));
                 continue;
+            }
+            if let Some(seen) = &miss_seen {
+                // SAFETY: as for `look`.
+                unsafe { crate::table_miss::made(seen, self.fresh_tables.contains_key(&key), table, n) };
             }
             let Some(first) = self.alloc_dynamic(std::ptr::from_ref(heap) as usize, host, n)
             else {

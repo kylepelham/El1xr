@@ -69,9 +69,10 @@ pub(crate) struct Shader {
     pub(crate) hdr: Option<u8>,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
-    /// A skin lighting pixel stage (`crate::skin_fill`), looked up on first asking.
+    /// A skin (2) or other material (1) lighting pixel stage, or neither (0)
+    /// (`crate::skin_fill`), looked up on first asking.
     #[cfg(windows)]
-    skin: OnceLock<bool>,
+    skin: OnceLock<u8>,
     /// What its dispatches become under `VICTORY_ZERO_OUT` (`crate::zero_out`), looked up on
     /// first asking.
     #[cfg(windows)]
@@ -106,7 +107,27 @@ impl Shader {
     /// Whether it is a skin lighting pixel stage (`crate::skin_fill`).
     #[cfg(windows)]
     pub(crate) fn skin(&self) -> bool {
-        *self.skin.get_or_init(|| self.stage == "pixel" && crate::skin_fill::skin_program(&self.container))
+        self.lighting() == 2
+    }
+
+    /// Whether it is a material lighting pixel stage, skin's or another's (`crate::skin_fill`,
+    /// `VICTORY_SHEEN_FILL`).
+    #[cfg(windows)]
+    pub(crate) fn material_lighting(&self) -> bool {
+        self.lighting() != 0
+    }
+
+    #[cfg(windows)]
+    fn lighting(&self) -> u8 {
+        *self.skin.get_or_init(|| {
+            if self.stage != "pixel" {
+                0
+            } else if crate::skin_fill::skin_program(&self.container) {
+                2
+            } else {
+                u8::from(crate::skin_fill::material_program(&self.container))
+            }
+        })
     }
 
     /// Whether `VICTORY_ZERO_OUT` names it (a compute program), and what its dispatches
@@ -496,6 +517,10 @@ impl Shader {
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
+        // (`VICTORY_PIPELINE_COMPILE_NO_WAIT`) A translation afresh is a compile.
+        #[cfg(windows)]
+        let _translating: Option<make::Translating> =
+            self.translated.get().is_none().then(|| make::translating(self as *const Self as usize)).flatten();
         let done = self.translated
             .get_or_init(|| {
                 let _hitch = crate::hitch::span(crate::hitch::Phase::ShaderTranslate);
@@ -1927,9 +1952,17 @@ mod library;
 #[cfg(windows)]
 mod library_beside;
 #[cfg(windows)]
+mod library_cap;
+#[cfg(windows)]
 pub(crate) mod samplers;
 #[cfg(windows)]
 mod make;
+/// The shader this thread asks for is translated afresh: a compile for
+/// the pipelines that wait for it (`make::translation_fresh`).
+#[cfg(windows)]
+pub(crate) fn translation_fresh() {
+    make::translation_fresh();
+}
 #[cfg(windows)]
 mod eager;
 #[cfg(windows)]

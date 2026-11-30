@@ -1258,10 +1258,15 @@ fn bcpack_tables() -> Result<&'static Tables, HRESULT> {
     }
 }
 
-/// The tables VIctory ships with.
+/// The tables VIctory ships with; `VICTORY_BCPACK_BC7_FIX=1` reads their
+/// BC7 dictionary with all 32 index slots in order.
 #[cfg(not(test))]
 fn load_bcpack_tables() -> Result<Tables, String> {
-    Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
+    let fix = bcpack::bc7_fix_from_env();
+    if fix {
+        tracing::info!("dstorage: BCPack BC7 dictionary read with all 32 index slots (VICTORY_BCPACK_BC7_FIX=1)");
+    }
+    Tables::builtin_with(fix).map_err(|e| format!("the built-in BCPack tables: {e}"))
 }
 
 /// Tests decode streams made against tables of their own, from this folder.
@@ -1277,7 +1282,7 @@ fn use_bcpack_tables(dir: std::path::PathBuf) {
 fn load_bcpack_tables() -> Result<Tables, String> {
     let dir = BCPACK_DIR.get().ok_or("no folder set for the test tables")?;
     let bytes = std::fs::read(dir.join("tables.bin")).map_err(|e| e.to_string())?;
-    Tables::parse(&bytes).map_err(|e| e.to_string())
+    Tables::parse_with(&bytes, bcpack::bc7_fix_from_env()).map_err(|e| e.to_string())
 }
 
 /// A compressed request's source: borrowed from memory, or read from the
@@ -1627,11 +1632,20 @@ fn filled(array: *const usize, n: usize) -> Vec<usize> {
         return pages;
     }
     let began = std::time::Instant::now();
-    // Tests run starved for CPU beside builds: give the filling thread longer there.
-    let most = std::time::Duration::from_millis(if cfg!(test) { 2000 } else { 100 });
-    while pages.contains(&0) && began.elapsed() < most {
+    let most = std::time::Duration::from_millis(100);
+    // Polls at least once, even when this thread was descheduled past the whole wait.
+    loop {
         std::thread::sleep(std::time::Duration::from_millis(2));
+        #[cfg(test)]
+        WHILE_WAITING.with(|title| {
+            if let Some(title) = title.borrow_mut().as_mut() {
+                title();
+            }
+        });
         pages = read();
+        if !pages.contains(&0) || began.elapsed() >= most {
+            break;
+        }
     }
     let late = LATE.fetch_add(1, Ordering::Relaxed) + 1;
     if late <= 8 || late.is_power_of_two() {
@@ -1648,6 +1662,13 @@ fn filled(array: *const usize, n: usize) -> Vec<usize> {
         last.get_or_insert_with(HashMap::new).insert(array as usize, pages.clone());
     }
     pages
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs on each poll while [`filled`] waits for a page number: a test's title, filling
+    /// its array only once the wait has begun.
+    static WHILE_WAITING: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Queues that submitted themselves, half full (diagnostics).
@@ -1827,15 +1848,25 @@ mod tests {
     #[test]
     fn a_page_array_filled_late_is_waited_for() {
         let array: &'static [std::sync::atomic::AtomicUsize] = Box::leak(Box::new([std::sync::atomic::AtomicUsize::new(7), std::sync::atomic::AtomicUsize::new(0)]));
-        let title = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-            array[1].store(8, Ordering::Release);
+        // The title fills the array once the request is waiting on it, from its first poll:
+        // the wait, not the scheduler, decides whether the page is seen.
+        let polls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counted = std::rc::Rc::clone(&polls);
+        WHILE_WAITING.with(|title| {
+            *title.borrow_mut() = Some(Box::new(move || {
+                counted.set(counted.get() + 1);
+                if counted.get() == 1 {
+                    array[1].store(8, Ordering::Release);
+                }
+            }))
         });
         assert_eq!(filled(array.as_ptr().cast(), 2), [7, 8]);
-        title.join().unwrap();
+        assert_eq!(polls.get(), 1, "the wait ends on the poll that sees the page");
         // One never filled is given up on.
         array[0].store(0, Ordering::Release);
         assert_eq!(filled(array.as_ptr().cast(), 2), [0, 8]);
+        assert!(polls.get() > 1, "the never-filled page was polled for");
+        WHILE_WAITING.with(|title| title.borrow_mut().take());
     }
 
     #[test]

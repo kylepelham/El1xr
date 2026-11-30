@@ -86,6 +86,7 @@
 mod bitcode;
 mod container;
 mod denorm;
+mod key_normal;
 pub mod glass_record;
 pub(crate) mod glass_splice;
 pub(crate) mod shadow_splice;
@@ -136,6 +137,7 @@ mod ray_query_warp_tests;
 mod rect;
 mod sampler;
 mod shader;
+mod shadow_blocked;
 mod shadow_raster;
 mod store_hold;
 mod sync_full;
@@ -192,6 +194,7 @@ pub use vbuffer_near::{native_vbuffer_near, native_vbuffer_near_level};
 pub use walk_splice::{native_shadow_auto, native_vbuffer, shadow_auto_binding};
 pub use shadow_patch::{ShadowBinding, shadow_binding};
 pub use miss_sky::miss_sky_key;
+pub use shadow_blocked::shadow_blocked_key;
 pub use shadow_raster::shadow_raster_key;
 pub use hit_only::with_rays_missed;
 pub use shader::{
@@ -328,14 +331,7 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.extend_from_slice(env!("VICTORY_SHADER_SOURCE_HASH").as_bytes());
     out.push(u8::from(cfg!(feature = "diagnostics")));
     out.push(u8::from(cfg!(debug_assertions)));
-    for name in env!("VICTORY_SHADER_SWITCHES").split(',').filter(|n| !n.is_empty()) {
-        out.extend_from_slice(name.as_bytes());
-        out.push(b'=');
-        if let Some(value) = std::env::var_os(name) {
-            out.extend_from_slice(value.as_encoded_bytes());
-        }
-        out.push(0);
-    }
+    key_normal::switches(&mut out, |name| std::env::var_os(name), key_normal::on());
     out.extend_from_slice(&lower::host_max_wave().to_le_bytes());
     out.extend_from_slice(&shader::view_heap_limit().to_le_bytes());
     // (heapcap) only when set: translations made without it keep their key
@@ -582,7 +578,9 @@ pub fn emit(
 ) -> Result<HostShader, ShaderError> {
     sync_full::with_container(c, || {
         shadow_raster::with_container(c, || {
-            miss_sky::with_container(c, || emit_listed(c, native, p, st, io, res))
+            shadow_blocked::with_container(c, || {
+                miss_sky::with_container(c, || emit_listed(c, native, p, st, io, res))
+            })
         })
     })
 }
