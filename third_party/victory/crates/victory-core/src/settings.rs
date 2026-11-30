@@ -622,9 +622,22 @@ impl Live {
             return self.bits.load(Ordering::Relaxed);
         }
         let bits = (self.parse)(live_value(self.name).as_deref());
+        self.keep(generation, bits);
+        bits
+    }
+
+    /// (auditfix #506) Keeps `bits`, parsed at `generation`, unless the cell already holds a
+    /// value of a later generation: a reader that parsed before a [`set`] and stores after
+    /// another reader stored the new value would otherwise leave the old value marked current,
+    /// and the change would not take. One keeper at a time, so `bits` and `seen` agree.
+    fn keep(&self, generation: u64, bits: u64) {
+        static KEEPING: Mutex<()> = Mutex::new(());
+        let _one = KEEPING.lock().unwrap_or_else(|e| e.into_inner());
+        if self.seen.load(Ordering::Relaxed) > generation {
+            return;
+        }
         self.bits.store(bits, Ordering::Relaxed);
         self.seen.store(generation, Ordering::Release);
-        bits
     }
 
     pub fn get_bool(&self) -> bool {
