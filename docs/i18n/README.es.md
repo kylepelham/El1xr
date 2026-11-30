@@ -136,7 +136,7 @@ tools\lancer_victory.ps1 -GameDir <carpeta del juego> -Precompile -Warm   # prim
 tools\lancer_victory.ps1 -GameDir <carpeta del juego>                     # después
 ```
 
-El primer arranque compila El1xr y traduce los shaders del juego antes de iniciar el juego. El [inicio rápido](../running-gta6.md#quick-start-el1xr-november-2026) (en inglés) recoge todos los pasos, incluido el archivo de paginación de 64 GB.
+El primer arranque compila El1xr y traduce los shaders del juego antes de iniciar el juego. Los [primeros pasos](../running-gta6.md#getting-started) (en inglés) recogen todos los pasos, incluido el ajuste del archivo de paginación.
 
 La guía completa (instalación, ajustes, solución de problemas) está en [docs/running-gta6.md](../running-gta6.md).
 
