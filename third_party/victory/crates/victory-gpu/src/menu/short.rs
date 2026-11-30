@@ -386,6 +386,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_TILE_ARGS_WATCH_RESOLVE", "Adds the skin scattering resolve draws to the tile args watch."),
     ("VICTORY_TITLE_BOOST", "Keeps the priority boost on when the title asks to turn it off."),
     ("VICTORY_TITLE_EXIT_CODE", "The process ends with the title's own exit code."),
+    ("VICTORY_TITLE_GETPROC", "GetProcAddress finds the title's own exports."),
     ("VICTORY_TITLE_HEAP_EXTRA_MB", "A larger title render target heap: room for DLAA at the whole 4K output."),
     ("VICTORY_TITLE_PATH", "Logs which title thread ends each frame and our time on it."),
     ("VICTORY_TITLE_TARGET_POOL_MB", "A larger pool for the title's render targets: native 4K needs 1536."),
