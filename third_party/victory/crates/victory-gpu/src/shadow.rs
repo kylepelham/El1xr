@@ -50,6 +50,8 @@ pub(crate) mod refresh_stamp;
 pub(crate) mod merge_due;
 #[path = "shadow_wide_wake.rs"]
 pub(crate) mod wide_wake;
+#[path = "shadow_wide_own.rs"]
+mod wide_own;
 #[path = "shadow_warm.rs"]
 pub(crate) mod warm;
 #[path = "shadow_run_lean.rs"]
@@ -3312,11 +3314,13 @@ fn wide(jobs: Vec<Job>) {
     #[cfg(test)]
     let scope = lazy::lazy_test_scope_now();
     let queued = jobs.len();
+    // `VICTORY_WIDE_OWN_JOBS=1`: this call's jobs, which it alone runs itself.
+    let own = wide_own::on().then(wide_own::Own::default);
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
         for job in jobs {
             let wait = wait.clone();
-            queue.push_back(Box::new(move || {
+            let job: Job = Box::new(move || {
                 {
                     #[cfg(test)]
                     let _scope = lazy::LazyTestScope::enter(scope);
@@ -3328,16 +3332,23 @@ fn wide(jobs: Vec<Job>) {
                     *done = true;
                     wait.cv.notify_all();
                 }
-            }));
+            });
+            queue.push_back(match &own {
+                Some(own) => own.add(job),
+                None => job,
+            });
         }
     }
     wide_wake::wake(&workers.more, queued, workers.threads);
     loop {
-        let job = workers
-            .jobs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pop_front();
+        let job = match &own {
+            Some(own) => own.take(),
+            None => workers
+                .jobs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop_front(),
+        };
         match job {
             Some(job) => job(),
             None => break,

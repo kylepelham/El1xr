@@ -71,6 +71,8 @@ fn parse(value: Option<&str>) -> Option<Duration> {
 thread_local! {
     /// A test's own switch and world, on its thread alone.
     static TEST_ON: Cell<Option<(Option<Duration>, bool)>> = const { Cell::new(None) };
+    /// A test's own `VICTORY_PIPELINE_TAKEN_CAP`, on its thread alone.
+    static TEST_TAKEN: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
 /// The switch's grace (live); `None`: off.
@@ -257,7 +259,26 @@ fn left(p: &Pending, grace: Grace, started: Instant) -> Option<Duration> {
         let since = crate::host::now_ms().saturating_sub(p.compile_at.load(Ordering::SeqCst));
         return Some(grace.compile.saturating_sub(Duration::from_millis(since)));
     }
+    if p.begun.get().is_some() && taken_capped() {
+        return Some(grace.queued.saturating_sub(started.elapsed()));
+    }
     queued(p).then(|| grace.queued.saturating_sub(started.elapsed()))
+}
+
+/// (hitchfree, speed audit round 5 #23) `VICTORY_PIPELINE_TAKEN_CAP=1`, Live, off unless set:
+/// a wait for a pipeline a worker has taken but not yet sent to a compile (it reads the
+/// library or the translations on disk) is cut to the in-world grace from the wait's start, as
+/// in the queue. Without it, [`left`] has no grace for that window and [`cut`] grants the whole
+/// rest: a dispatch waits up to its 200 ms budget, a draw 25 ms, when the build is slow before
+/// [`compile_begins`] (the 225-445 ms pipeline-wait hitches). Scene inputs and the head map
+/// have no grace (see [`grace_for`]) and wait as before.
+fn taken_capped() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_TAKEN.get() {
+        return on;
+    }
+    static ON: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_PIPELINE_TAKEN_CAP");
+    ON.get_bool()
 }
 
 /// `rest` of a wait for `p` that began at `started`, cut to what is left
@@ -350,6 +371,37 @@ mod tests {
         let p = Arc::new(Pending::new(Vec::new(), Some(Box::new(state))));
         assert!(p.screen);
         p
+    }
+
+    /// A dispatch whose pipeline a worker took but has not sent to a compile: the whole rest
+    /// without the cap, the in-world grace from the wait's start with it; still queued, as
+    /// before either way.
+    #[test]
+    fn a_taken_pipeline_waits_the_grace_with_the_cap() {
+        TEST_ON.set(Some((Some(ms(50)), true)));
+        let screen = screen_pass();
+        let grace = grace_for(&screen);
+        let started = Instant::now();
+        TEST_TAKEN.set(Some(true));
+        assert!(queued(&screen) || screen.begun.get().is_none());
+        let _ = screen.begun.set(Instant::now());
+        assert!(!queued(&screen) && !screen.compiling.load(Ordering::SeqCst));
+        let capped = cut(&screen, grace, ms(200), started);
+        assert!(capped <= ms(50) && capped > ms(0), "{capped:?}");
+        TEST_TAKEN.set(Some(false));
+        assert_eq!(cut(&screen, grace, ms(200), started), ms(200), "off: the whole rest");
+        TEST_TAKEN.set(Some(true));
+        let mut scene = Pending::new(Vec::new(), Some(Box::new(GraphicsState::default())));
+        scene.scene_input = true;
+        let _ = scene.begun.set(Instant::now());
+        assert_eq!(cut(&scene, grace_for(&scene), ms(200), started), ms(200), "a scene input");
+        TEST_TAKEN.set(None);
+        TEST_ON.set(None);
+    }
+
+    #[test]
+    fn the_taken_cap_is_live() {
+        victory_core::settings::check_live("VICTORY_PIPELINE_TAKEN_CAP", "1", taken_capped, false, true);
     }
 
     #[test]
