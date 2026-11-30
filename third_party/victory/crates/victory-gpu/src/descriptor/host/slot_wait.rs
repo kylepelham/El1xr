@@ -81,14 +81,19 @@ pub(super) struct Line<T> {
 
 impl<T: Copy> Line<T> {
     /// Queues `change` behind submission `after`. A change of the same slot
-    /// to the same thing already waiting stands for it (it waits for fewer
-    /// submissions): false then.
+    /// to the same thing already waiting stands for it: false then. It moves
+    /// to the end of the line, now waiting for the later of the two
+    /// submissions (second audit #8: kept where it was, it was done when the
+    /// earlier one finished, under the later one, and before a different
+    /// change of the slot queued in between).
     pub(super) fn push(&mut self, after: u64, at: T, change: Change) -> bool {
-        if self.waiting.iter().any(|&(_, _, c)| c == change) {
-            return false;
-        }
-        self.waiting.push_back((after, at, change));
-        true
+        let Some(n) = self.waiting.iter().position(|&(_, _, c)| c == change) else {
+            self.waiting.push_back((after, at, change));
+            return true;
+        };
+        let (was, at, _) = self.waiting.remove(n).expect("found above");
+        self.waiting.push_back((was.max(after), at, change));
+        false
     }
 
     /// Takes the changes whose submissions have all finished (`finished`).
@@ -274,11 +279,28 @@ mod tests {
         assert_eq!(line.len(), 0);
     }
 
+    /// (second audit #8) The same change queued again waits once, for the later submission
+    /// too: done when the earlier one finishes, the slot would change under the later one.
     #[test]
-    fn the_same_change_waits_once_and_others_keep_their_own_wait() {
+    fn the_same_change_waits_once_for_the_later_submission() {
         let mut line = Line::default();
         assert!(line.push(7, 0u32, show(3, 9)));
         assert!(!line.push(9, 1, show(3, 9)));
+        assert_eq!(line.len(), 1);
+        assert!(line.due(7).is_empty());
+        assert!(line.due(8).is_empty());
+        assert_eq!(line.due(9), vec![(0, show(3, 9))]);
+        // Queued again behind an earlier submission than it waits for: still the later one.
+        assert!(line.push(12, 2, show(3, 9)));
+        assert!(!line.push(10, 3, show(3, 9)));
+        assert!(line.due(11).is_empty());
+        assert_eq!(line.due(12), vec![(2, show(3, 9))]);
+    }
+
+    #[test]
+    fn others_keep_their_own_wait() {
+        let mut line = Line::default();
+        assert!(line.push(7, 0u32, show(3, 9)));
         assert!(line.push(9, 2, show(3, 10)));
         let remake = Change::Remake {
             host: 4,
@@ -288,5 +310,24 @@ mod tests {
         assert!(line.push(8, 3, remake));
         assert_eq!(line.due(8), vec![(0, show(3, 9)), (3, remake)]);
         assert_eq!(line.due(9), vec![(2, show(3, 10))]);
+    }
+
+    /// (second audit #8) B, then C, then B again of one slot: the slot ends on B, done after
+    /// C, whether the submissions finish one by one or together.
+    #[test]
+    fn a_change_queued_again_after_another_is_done_after_it() {
+        for together in [false, true] {
+            let mut line = Line::default();
+            assert!(line.push(7, 0u32, show(3, 9)));
+            assert!(line.push(8, 1, show(3, 10)));
+            assert!(!line.push(9, 2, show(3, 9)));
+            let mut done = Vec::new();
+            if !together {
+                done.extend(line.due(7));
+                done.extend(line.due(8));
+            }
+            done.extend(line.due(9));
+            assert_eq!(done, vec![(1, show(3, 10)), (0, show(3, 9))], "together: {together}");
+        }
     }
 }
