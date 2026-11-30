@@ -154,6 +154,7 @@ pub mod fence;
 mod fence_block;
 mod dispatch_guard;
 mod host_finished;
+mod host_list_gone;
 #[cfg(windows)]
 mod flight_settle;
 pub mod frame;

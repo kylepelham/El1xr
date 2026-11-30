@@ -173,14 +173,12 @@ static SLOTS_OF: Mutex<Option<Slots>> = Mutex::new(None);
 static OUT_TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// A list going ([`Slots::forget`], with `VICTORY_BUDGET_SLOT_REUSE=1`).
-impl Drop for crate::host::HostList {
-    fn drop(&mut self) {
-        if on()
-            && slot_reuse()
-            && let Some(mirror) = self.budget_made()
-        {
-            slots(|s| s.forget(mirror));
-        }
+pub(crate) fn list_gone(list: &crate::host::HostList) {
+    if on()
+        && slot_reuse()
+        && let Some(mirror) = list.budget_made()
+    {
+        slots(|s| s.forget(mirror));
     }
 }
 
@@ -213,7 +211,7 @@ fn buffer() -> Option<(&'static ID3D12Resource, u64)> {
 
 /// A committed default-heap buffer of `size` bytes (zeroed by D3D12) that
 /// shaders write, and its GPU address.
-pub(super) fn zeroed_buffer(device: &ID3D12Device, size: u64) -> Option<(ID3D12Resource, u64)> {
+pub(crate) fn zeroed_buffer(device: &ID3D12Device, size: u64) -> Option<(ID3D12Resource, u64)> {
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size,
