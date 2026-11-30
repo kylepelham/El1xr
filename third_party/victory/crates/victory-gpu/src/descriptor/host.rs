@@ -3289,15 +3289,11 @@ impl HostHeap {
         raws: &std::collections::HashSet<usize>,
         frame: u64,
     ) -> Vec<(u32, usize, bool)> {
-        self.kept
-            .iter()
-            .enumerate()
-            .filter_map(|(i, slot)| {
-                // (A lock to a slot: see `kept`.)
-                let raw = {
-                    let r = slot.lock().unwrap_or_else(|e| e.into_inner());
-                    windows::core::Interface::as_raw(r.as_ref()?) as usize
-                };
+        // (cpuhot; scout r24 #8) What the slots hold, from `kept_raw` (set
+        // under each slot's lock by every writer): no lock per slot.
+        self.kept_raw
+            .held()
+            .filter_map(|(i, raw)| {
                 raws.contains(&raw).then(|| {
                     let i = i as u32;
                     (
@@ -3317,17 +3313,13 @@ impl HostHeap {
         &self,
         raws: &std::collections::HashSet<usize>,
     ) -> u64 {
-        let mut matches = Vec::new();
-        for (i, slot) in self.kept.iter().enumerate() {
-            let hit = {
-                let r = slot.lock().unwrap_or_else(|e| e.into_inner());
-                r.as_ref()
-                    .is_some_and(|res| raws.contains(&(windows::core::Interface::as_raw(res) as usize)))
-            };
-            if hit {
-                matches.push(i as u32);
-            }
-        }
+        // (Each match is checked again under its slot's lock below.)
+        let matches: Vec<u32> = self
+            .kept_raw
+            .held()
+            .filter(|(_, raw)| raws.contains(raw))
+            .map(|(i, _)| i as u32)
+            .collect();
         if matches.is_empty() {
             return 0;
         }
@@ -3375,15 +3367,9 @@ impl HostHeap {
         raws: &std::collections::HashSet<usize>,
         frame: u64,
     ) -> Vec<(u32, usize, super::SlotClass)> {
-        self.kept
-            .iter()
-            .enumerate()
-            .filter_map(|(i, slot)| {
-                // (A lock to a slot: see `kept`.)
-                let raw = {
-                    let r = slot.lock().unwrap_or_else(|e| e.into_inner());
-                    windows::core::Interface::as_raw(r.as_ref()?) as usize
-                };
+        self.kept_raw
+            .held()
+            .filter_map(|(i, raw)| {
                 raws.contains(&raw).then(|| {
                     let i = i as u32;
                     let title = i < self.count && !self.sampler;
@@ -4804,13 +4790,9 @@ impl HostHeap {
     /// that is brought up to date for it).
     #[cfg(feature = "diagnostics")]
     pub(crate) fn shows(&self, index: u32, buffer: &ID3D12Resource) -> Option<bool> {
-        let kept = self
-            .kept
-            .get(index as usize)?
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let shown = kept.as_ref()?;
-        Some(windows::core::Interface::as_raw(shown) == windows::core::Interface::as_raw(buffer))
+        self.kept.get(index as usize)?;
+        let shown = self.kept_raw.raw(index as usize);
+        (shown != 0).then(|| shown == windows::core::Interface::as_raw(buffer) as usize)
     }
 
     /// (`VICTORY_BAKE_CHECK`) The view key host slot `index` was made from (0: null), and
@@ -8736,8 +8718,8 @@ mod dynamic_bits_tests {
             let mut made = heap.made.lock().unwrap();
             made[2] = 0x1234_5678;
             heap.made_too[2].store(0x1234_5678, std::sync::atomic::Ordering::Release);
-            *heap.kept[2].lock().unwrap() = Some(buffer.clone());
         }
+        heap.keep_ref(2, &buffer);
         assert!(crate::host::references(&buffer) > base_refs);
         let mut raws = std::collections::HashSet::new();
         raws.insert(windows::core::Interface::as_raw(&buffer) as usize);
