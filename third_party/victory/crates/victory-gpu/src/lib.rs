@@ -338,6 +338,8 @@ mod working_set_floor;
 mod shadow;
 #[cfg(windows)]
 mod copy_profile;
+#[cfg(windows)]
+mod copy_again;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod trace_va;
 #[cfg(windows)]

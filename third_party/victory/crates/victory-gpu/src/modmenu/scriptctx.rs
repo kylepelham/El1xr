@@ -108,14 +108,11 @@ pub fn borrow(read: Read, base: usize) -> Option<(u32, usize)> {
 
 static SLOT: OnceLock<Result<u32, String>> = OnceLock::new();
 
-/// Runs `f` with a live script thread as this thread's script context (or the one it has); `Err`
-/// without calling `f` when there is none to give it: the create natives fault half way without
-/// one and leave a half-built entity that crashes another thread later (part 20a/b).
-/// `base`: the mapped title image.
+/// This title thread's engine block (the image's TLS slot, checked once).
 ///
 /// # Safety
-/// On a title thread (its thread block is the image's TLS slot), from the game-thread hook.
-pub unsafe fn with<R>(base: usize, f: impl FnOnce() -> R) -> Result<R, String> {
+/// On a title thread.
+pub unsafe fn thread_block(base: usize) -> Result<usize, String> {
     let slot = SLOT.get_or_init(|| {
         let r = check(&live_read, base);
         match &r {
@@ -133,6 +130,19 @@ pub unsafe fn with<R>(base: usize, f: impl FnOnce() -> R) -> Result<R, String> {
     if block == 0 {
         return Err(format!("no thread block in slot {slot}"));
     }
+    Ok(block)
+}
+
+/// Runs `f` with a live script thread as this thread's script context (or the one it has); `Err`
+/// without calling `f` when there is none to give it: the create natives fault half way without
+/// one and leave a half-built entity that crashes another thread later (part 20a/b).
+/// `base`: the mapped title image.
+///
+/// # Safety
+/// On a title thread (its thread block is the image's TLS slot), from the game-thread hook.
+pub unsafe fn with<R>(base: usize, f: impl FnOnce() -> R) -> Result<R, String> {
+    // SAFETY: the caller's contract.
+    let block = unsafe { thread_block(base) }?;
     let at = (block + CONTEXT_AT) as *mut usize;
     // SAFETY: the block is this thread's own and holds the context pointer at CONTEXT_AT.
     let old = unsafe { at.read() };
