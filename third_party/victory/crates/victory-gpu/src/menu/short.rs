@@ -327,6 +327,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_RECORD_DUMP_FRAMES", "Frame or second window limiting when the record dump logs."),
     ("VICTORY_REFLECT_FALLBACK", "Lights glass and water from the title's probes instead of missed rays."),
     ("VICTORY_REFRESH_GAPS", "One watch asking over the gaps between pending shader writes."),
+    ("VICTORY_REFRESH_RUNS", "Refreshes only the ranges lists asked for, joined within this many KiB."),
     ("VICTORY_REFRESH_STAMP", "Skips refreshing a range already refreshed whole in the submission."),
     ("VICTORY_REFUSED_KEEP", "Leaves ranges the kernel refused unasked by the submission's asking for 64 frames."),
     ("VICTORY_REMAP_GPU_SPLIT", "Logs where the GPU-side time of game memory remaps goes."),
