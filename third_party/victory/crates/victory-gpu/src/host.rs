@@ -4608,6 +4608,7 @@ impl Host {
             crate::cores::keep_on_fast_cores();
         }
         crate::timeline::prep_begins(runs);
+        crate::heap_order::submitted(runs.iter().map(|l| std::ptr::from_ref(*l) as usize));
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]

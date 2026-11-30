@@ -166,11 +166,15 @@ pub(crate) fn log(frames: f64) {
     use std::sync::atomic::Ordering::Relaxed;
     crate::texture::blind_hash::log(frames);
     crate::texture::staged_ask::log(frames);
+    crate::texture::stage_first::log();
+    crate::texture::detile_retry::log();
     crate::descriptor::host::host_textures::log(frames);
     crate::descriptor::host::safe_show::log(frames);
     crate::pick_own::log(frames);
     crate::twin_close::log(frames);
     crate::mip_copy::log(frames);
+    crate::heap_order::log(frames);
+    crate::texback::log_lost();
     crate::descriptor::host::queue_marks::log(frames);
     let [batches, textures, sum_us, wall_us] =
         [0, 1, 2, 3].map(|i| WINDOW_STATS[i].swap(0, Relaxed));
