@@ -34,8 +34,10 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
-/// One title record (a T#/V#: 32 bytes).
-pub(crate) type Record = [u64; 4];
+/// What names a view in a title slot: the first 12 of its 32 bytes, `[VIEW_TAG, view index,
+/// generation]` as our `Create*View` writes them (`descriptor::record`). The other 20 bytes are
+/// whatever the slot held before and name nothing, so a ring copy is matched on these alone.
+pub(crate) type Record = [u32; 3];
 
 /// The switch: 0 off, 1 kept and counted, 2 read by shaders and binds.
 pub(crate) fn mode() -> u32 {
@@ -69,20 +71,28 @@ pub(crate) fn tell_translator() {
     victory_shader::emit::set_table_mirror(mode() == 2);
 }
 
-/// The hash of an all-zero record (never a low slot's entry).
+/// The hash of a record that names no view (never a low slot's entry).
 const ZERO: u64 = 2;
 const SHARDS: usize = 64;
 
 fn hash(r: &Record) -> u64 {
-    if *r == [0; 4] {
+    if r[0] != crate::descriptor::VIEW_TAG {
         return ZERO;
     }
     let mut h = 0x9E37_79B9_7F4A_7C15u64;
-    for &w in r {
-        h = (h ^ w).wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    for &w in &r[1..] {
+        h = (h ^ u64::from(w)).wrapping_mul(0xFF51_AFD7_ED55_8CCD);
         h ^= h >> 29;
     }
     h | 1
+}
+
+/// The low slots holding one record: the title often holds one view in several slots, and
+/// rewriting one of them must not lose the others.
+#[derive(Default)]
+struct Slots {
+    first: u32,
+    more: Vec<u32>,
 }
 
 /// What [`Core::note`] found of a written record.
@@ -101,8 +111,8 @@ pub(crate) struct Core {
     null: u32,
     /// Per title slot: the hash of the record last seen there (0: never seen).
     seen: Box<[AtomicU64]>,
-    /// Record hash -> a low slot holding it.
-    index: Box<[RwLock<HashMap<u64, u32>>]>,
+    /// Record hash -> the low slots holding it.
+    index: Box<[RwLock<HashMap<u64, Slots>>]>,
     /// The table as the shaders read it (CPU copy).
     shadow: Box<[AtomicU32]>,
     /// The table in upload memory (`None` in tests).
@@ -136,7 +146,7 @@ impl Core {
         }
     }
 
-    fn shard(&self, h: u64) -> &RwLock<HashMap<u64, u32>> {
+    fn shard(&self, h: u64) -> &RwLock<HashMap<u64, Slots>> {
         &self.index[(h >> 58) as usize % SHARDS]
     }
 
@@ -164,12 +174,43 @@ impl Core {
         if h == ZERO {
             return None;
         }
-        let low = *self
-            .shard(h)
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&h)?;
-        (read(low).as_ref() == Some(rec)).then_some(low)
+        let shard = self.shard(h).read().unwrap_or_else(|e| e.into_inner());
+        let slots = shard.get(&h)?;
+        std::iter::once(slots.first)
+            .chain(slots.more.iter().copied())
+            .find(|&low| read(low).as_ref() == Some(rec))
+    }
+
+    fn index_add(&self, h: u64, slot: u32) {
+        let mut shard = self.shard(h).write().unwrap_or_else(|e| e.into_inner());
+        match shard.entry(h) {
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(Slots { first: slot, more: Vec::new() });
+            }
+            std::collections::hash_map::Entry::Occupied(mut o) => {
+                let s = o.get_mut();
+                if s.first != slot && !s.more.contains(&slot) {
+                    s.more.push(slot);
+                }
+            }
+        }
+    }
+
+    fn index_remove(&self, h: u64, slot: u32) {
+        let mut shard = self.shard(h).write().unwrap_or_else(|e| e.into_inner());
+        let Some(s) = shard.get_mut(&h) else {
+            return;
+        };
+        if s.first == slot {
+            match s.more.pop() {
+                Some(next) => s.first = next,
+                None => {
+                    shard.remove(&h);
+                }
+            }
+        } else if let Some(at) = s.more.iter().position(|&m| m == slot) {
+            s.more.swap_remove(at);
+        }
     }
 
     /// Title slot `slot` now holds `rec` (heap-sync, a written page): the index (a low slot)
@@ -190,17 +231,10 @@ impl Core {
         }
         if slot < self.host_count {
             if prev != 0 && prev != ZERO {
-                let mut shard = self.shard(prev).write().unwrap_or_else(|e| e.into_inner());
-                if shard.get(&prev) == Some(&slot) {
-                    shard.remove(&prev);
-                }
+                self.index_remove(prev, slot);
             }
             if h != ZERO {
-                self.shard(h)
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .entry(h)
-                    .or_insert(slot);
+                self.index_add(h, slot);
             }
             return Note::Low;
         }
@@ -246,6 +280,9 @@ pub(crate) struct Mirror {
     core: Core,
     buffer: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     gpu: u64,
+    /// (`VICTORY_HEAP_MIRROR_POOL`) The first pooled host slot and the pool, taken on the first
+    /// orphan (`None` inside: off, or the host had no room).
+    pool: OnceLock<Option<(u32, crate::heap_mirror_pool::Pool)>>,
 }
 
 // SAFETY: the buffer is only kept by lists and read for its address.
@@ -305,6 +342,7 @@ fn mirror_of(
         core,
         buffer,
         gpu,
+        pool: OnceLock::new(),
     }));
     let counts = mirror.scan(start as usize, start as usize + title as usize * 32, mode() == 1);
     let _ = SLOTS[*made].set(mirror);
@@ -324,6 +362,41 @@ fn mirror_of(
 }
 
 impl Mirror {
+    /// (`VICTORY_HEAP_MIRROR_POOL`) The pooled host slot showing `view` (named by `token`),
+    /// made now if it was not pooled; `None` when off or every pool slot is in use.
+    fn pooled(
+        &self,
+        host: &crate::descriptor::host::HostHeap,
+        token: &Record,
+        view: &crate::descriptor::View,
+    ) -> Option<u32> {
+        use crate::heap_mirror_pool::{Got, Pool, slots};
+        let (first, pool) = self
+            .pool
+            .get_or_init(|| {
+                let n = slots();
+                let first = (n > 0).then(|| host.dynamic(n)).flatten()?;
+                tracing::info!(first, n, "heap mirror pool: host slots taken");
+                Some((first, Pool::new(n)))
+            })
+            .as_ref()?;
+        let got = pool.get(token, crate::frame::current().max(1));
+        POOL[match got {
+            Got::Hit(_) => 0,
+            Got::Made(_) => 1,
+            Got::Full => 2,
+        }]
+        .fetch_add(1, Relaxed);
+        match got {
+            Got::Hit(i) => Some(first + i),
+            Got::Made(i) => {
+                host.make_at(first + i, view);
+                Some(first + i)
+            }
+            Got::Full => None,
+        }
+    }
+
     /// A slot's record read in place, as `HostHeap::mirror` reads them (the heap's pages stay
     /// mapped while it lives).
     fn read(&self) -> impl Fn(u32) -> Option<Record> + '_ {
@@ -364,7 +437,7 @@ impl Mirror {
             }
             for (k, rec) in chunk.chunks_exact(32).enumerate() {
                 let rec: Record = std::array::from_fn(|i| {
-                    u64::from_le_bytes(rec[i * 8..i * 8 + 8].try_into().unwrap_or_default())
+                    u32::from_le_bytes(rec[i * 4..i * 4 + 4].try_into().unwrap_or_default())
                 });
                 let note = self.core.note(slot + k as u32, &rec, &read);
                 counts[note as usize] += 1;
@@ -422,9 +495,20 @@ pub(crate) fn root(
 pub(crate) enum Miss {
     NoMirror = 0,
     Shape = 1,
-    Unmatched = 2,
-    NotTexture = 3,
+    /// A read slot past the host count names no view (zero, or never written).
+    NotView = 2,
+    /// It names a live view no low slot holds any more (the title rewrote its home slot).
+    Orphan = 3,
+    /// It names a view that is gone.
+    Dead = 4,
+    /// The low twin's view could not be made (no host resource yet).
+    NotMade = 5,
+    /// The low twin's view is a buffer view.
+    NotTexture = 6,
 }
+
+/// Counters: bound, then one per [`Miss`], then ns.
+const BIND_COUNTERS: usize = 9;
 
 /// `=2`, at a bind: the user-data value of a table of `n` slots at title address `table` read in
 /// place through the mirror (`MIRROR_FLAG` set), its slots past the host count found by their
@@ -437,7 +521,7 @@ pub(crate) fn bind_table(
     table: u64,
     n: u32,
     entries: impl Iterator<Item = u32> + Clone,
-    mut ready: impl FnMut(u32, &crate::descriptor::View),
+    mut ready: impl FnMut(Option<u32>, &crate::descriptor::View),
 ) -> Result<u32, Miss> {
     let began = Instant::now();
     let out = bind_inner(heap, host, table, n, entries, &mut ready);
@@ -446,7 +530,7 @@ pub(crate) fn bind_table(
         Err(miss) => 1 + miss as usize,
     };
     BINDS[at].fetch_add(1, Relaxed);
-    BINDS[5].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+    BINDS[BIND_COUNTERS - 1].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
     out
 }
 
@@ -459,7 +543,7 @@ fn bind_inner(
     table: u64,
     n: u32,
     entries: impl Iterator<Item = u32> + Clone,
-    ready: &mut impl FnMut(u32, &crate::descriptor::View),
+    ready: &mut impl FnMut(Option<u32>, &crate::descriptor::View),
 ) -> Result<u32, Miss> {
     let m = of(host.id()).ok_or(Miss::NoMirror)?;
     let first = heap.index(table).ok_or(Miss::Shape)?;
@@ -475,23 +559,37 @@ fn bind_inner(
     }
     for dword in entries {
         let t = first + dword / 8;
-        let rec = read(t).ok_or(Miss::Unmatched)?;
-        let low = m.core.bind_slot(t, &rec, &read).ok_or(Miss::Unmatched)?;
+        let rec = read(t).ok_or(Miss::NotView)?;
+        let Some(low) = m.core.bind_slot(t, &rec, &read) else {
+            if rec[0] != crate::descriptor::VIEW_TAG {
+                return Err(Miss::NotView);
+            }
+            let view = crate::descriptor::view(heap.start + u64::from(t) * 32).ok_or(Miss::Dead)?;
+            if !crate::descriptor::host::is_texture_view(&view) {
+                return Err(Miss::NotTexture);
+            }
+            let at = m.pooled(host, &rec, &view).ok_or(Miss::Orphan)?;
+            m.core.set(t, at);
+            ready(None, &view);
+            continue;
+        };
         let view = host
             .mirror(low, heap.start + u64::from(low) * 32, true)
-            .ok_or(Miss::NotTexture)?;
+            .ok_or(Miss::NotMade)?;
         if !crate::descriptor::host::is_texture_view(&view) {
             return Err(Miss::NotTexture);
         }
-        ready(low, &view);
+        ready(Some(low), &view);
     }
     Ok((table - heap.start) as u32 | victory_shader::emit::MIRROR_FLAG)
 }
 
 /// Heap-sync: unchanged, low, matched, unmatched, zero records; ns.
 static SYNC: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
-/// Binds: mirrored, no mirror, shape, unmatched, not texture; ns.
-static BINDS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// Pool: hits, made, full.
+static POOL: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Binds: mirrored, one per [`Miss`]; ns.
+static BINDS: [AtomicU64; BIND_COUNTERS] = [const { AtomicU64::new(0) }; BIND_COUNTERS];
 
 /// The `heap mirror:` line, once a second (`frames` since the last).
 pub(crate) fn log(frames: f64) {
@@ -500,18 +598,21 @@ pub(crate) fn log(frames: f64) {
     }
     let sync = SYNC.each_ref().map(|c| c.swap(0, Relaxed) as f64 / frames);
     let binds = BINDS.each_ref().map(|c| c.swap(0, Relaxed));
-    let tried: u64 = binds[..5].iter().sum();
+    let tried: u64 = binds[..BIND_COUNTERS - 1].iter().sum();
+    let ns = binds[BIND_COUNTERS - 1];
     let us = if tried == 0 {
         0.0
     } else {
-        binds[5] as f64 / tried as f64 / 1e3
+        ns as f64 / tried as f64 / 1e3
     };
     let per = |v: u64| v as f64 / frames;
     tracing::info!(
         "heap mirror per frame (VICTORY_HEAP_MIRROR={}): sync records {:.0} unchanged, {:.0} low, \
          {:.0} matched, {:.0} unmatched, {:.0} zero past the host count ({:.2} ms); \
-         tables bound in place {:.0}, made afresh: no mirror {:.0}, shape {:.0}, unmatched {:.0}, not texture {:.0} \
-         ({:.1} us a try, {:.2} ms)",
+         tables bound in place {:.0}, made afresh: no mirror {:.0}, shape {:.0}, \
+         a read slot naming no view {:.0}, naming a view no low slot holds {:.0}, naming a gone view {:.0}, \
+         twin view not made {:.0}, buffer view {:.0} ({:.1} us a try, {:.2} ms); \
+         pool (VICTORY_HEAP_MIRROR_POOL={}) slots found {:.0}, made {:.0}, full {:.0}",
         mode(),
         sync[0],
         sync[1],
@@ -524,8 +625,15 @@ pub(crate) fn log(frames: f64) {
         per(binds[2]),
         per(binds[3]),
         per(binds[4]),
+        per(binds[5]),
+        per(binds[6]),
+        per(binds[7]),
         us,
-        per(binds[5]) / 1e6,
+        per(ns) / 1e6,
+        crate::heap_mirror_pool::slots(),
+        per(POOL[0].swap(0, Relaxed)),
+        per(POOL[1].swap(0, Relaxed)),
+        per(POOL[2].swap(0, Relaxed)),
     );
 }
 
