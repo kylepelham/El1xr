@@ -444,6 +444,7 @@ pub(super) const EXPERT: &[(&str, Apply)] = &[
     ("VICTORY_TRACE_VA_ORDER", Apply::Restart),
     ("VICTORY_TRAIL", Apply::Restart),
     ("VICTORY_TRAINER_CAMERA", Apply::Restart),
+    ("VICTORY_TRAINER_CAM_PIN", Apply::Live),
     ("VICTORY_TRAINER_PROBE", Apply::Restart),
     ("VICTORY_TRAINER_SCRIPT", Apply::Restart),
     ("VICTORY_TRAINER_SPOTS_FILE", Apply::Restart),
