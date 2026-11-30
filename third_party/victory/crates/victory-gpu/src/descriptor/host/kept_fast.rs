@@ -94,6 +94,41 @@ mod tests {
         assert!(heap.kept[2].lock().unwrap().is_some(), "kept again");
     }
 
+    /// (CPU audit round 6 #4) `release_many` empties exactly the slots it
+    /// gives back, and those slots are free again; a slot given back twice
+    /// or a range past the heap's end changes nothing more.
+    #[test]
+    fn release_many_empties_the_slots_it_gives_back() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let Some(heap) = crate::descriptor::host::HostHeap::new(false, 16) else {
+            return;
+        };
+        let Some((buffer, _)) = host.upload_buffer(4096) else {
+            return;
+        };
+        let first = heap.dynamic(8).unwrap();
+        let other = heap.dynamic(4).unwrap();
+        for k in 0..8 {
+            heap.keep_ref(first + k, &buffer);
+        }
+        heap.keep_ref(other, &buffer);
+        let free = heap.free.load(std::sync::atomic::Ordering::Relaxed);
+        heap.release_many(heap.id(), &[(first, 4), (first + 4, 4)]);
+        assert_eq!(heap.free.load(std::sync::atomic::Ordering::Relaxed), free + 8);
+        for k in 0..8 {
+            assert!(heap.kept[(first + k) as usize].lock().unwrap().is_none(), "slot {k}");
+            assert!(!heap.kept_raw.holds(first + k, &buffer));
+        }
+        assert!(heap.kept[other as usize].lock().unwrap().is_some(), "another table's slot keeps");
+        heap.release_many(heap.id(), &[(first, 8), (u32::MAX - 4, 4)]);
+        assert_eq!(heap.free.load(std::sync::atomic::Ordering::Relaxed), free + 8);
+        assert!(heap.kept[other as usize].lock().unwrap().is_some());
+        heap.release_many(heap.id(), &[(other, 4)]);
+        assert!(heap.kept[other as usize].lock().unwrap().is_none());
+    }
+
     #[test]
     fn the_switch_is_live() {
         victory_core::settings::check_live("VICTORY_KEEP_REF_FAST", "1", on, false, true);

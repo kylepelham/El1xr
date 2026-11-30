@@ -3975,7 +3975,29 @@ impl HostHeap {
         if ranges.is_empty() || id != self.id {
             return;
         }
+        // (cpuhot; CPU audit round 6 #4) What the slots kept is taken before
+        // `next` is locked, so allocators do not wait behind a slot lock per
+        // released slot. The same: the caller's slots stay taken (nobody else
+        // writes them) until `next` frees them below, and a slot already free
+        // keeps nothing.
         let mut retired: Vec<ID3D12Resource> = Vec::new();
+        for &(first, n) in ranges {
+            let Some(at) = first.checked_sub(self.count) else {
+                continue;
+            };
+            let end = (at as usize).saturating_add(n as usize).min(self.dynamic as usize);
+            for index in self.count as usize + at as usize..self.count as usize + end {
+                if let Some(slot) = self.kept.get(index)
+                    && let Some(old) = {
+                        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                        self.kept_raw.set(index, None);
+                        guard.take()
+                    }
+                {
+                    retired.push(old);
+                }
+            }
+        }
         let released_any = {
             let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
             let mut given = 0u32;
@@ -3984,20 +4006,7 @@ impl HostHeap {
                     continue;
                 };
                 if (at as usize) < guard.1.len {
-                    given += guard
-                        .1
-                        .clear_taken_with(at as usize, n as usize, |slot_idx| {
-                            let index = self.count as usize + slot_idx;
-                            if let Some(slot) = self.kept.get(index)
-                                && let Some(old) = {
-                                    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-                                    self.kept_raw.set(index, None);
-                                    guard.take()
-                                }
-                            {
-                                retired.push(old);
-                            }
-                        });
+                    given += guard.1.clear_taken_with(at as usize, n as usize, |_| {});
                 }
             }
             if given != 0 {

@@ -205,6 +205,41 @@ static TEXTURE_CATCHUP: victory_core::settings::Live =
     victory_core::settings::Live::new("VICTORY_TEXTURE_CATCHUP", |v| u64::from(v.is_none_or(|v| v != "0")));
 
 /// Live: each pass takes the budgets as they are when it begins.
+/// The frame whose early texture pass ran (`early_textures_plain`).
+static EARLY_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// `early_textures_plain` returns whatever `early_pass_config` holds: a
+/// compute draw always does, and a draw that is not a bake once the
+/// frame's early pass ran (`bake` needs `p.is_bake`).
+fn early_done_before_config(compute: bool, is_bake: bool, early_frame: u64, frame: u64) -> bool {
+    compute || (!is_bake && early_frame == frame)
+}
+
+#[cfg(test)]
+mod early_done_tests {
+    /// Whether `early_textures_plain` returned before its pass, as it
+    /// reads after `early_pass_config` (compute, nothing to do, or the frame's
+    /// pass ran and this is no bake draw with time left).
+    fn returned(compute: bool, is_bake: bool, bake_ms: u64, early_ms: u64, drain: bool, left: u64, done: bool) -> bool {
+        let bake = bake_ms > 0 && is_bake;
+        compute || (early_ms == 0 && bake_ms == 0 && !drain) || (done && !(bake && left > 0))
+    }
+
+    #[test]
+    fn returning_before_the_config_returns_only_where_it_returned_after() {
+        for bits in 0..1u32 << 7 {
+            let b = |i: u32| bits >> i & 1 == 1;
+            let (compute, is_bake, drain, done) = (b(0), b(1), b(2), b(3));
+            let (bake_ms, early_ms, left) = (u64::from(b(4)) * 250, u64::from(b(5)) * 40, u64::from(b(6)) * 9);
+            let frame = 7;
+            let early_frame = if done { frame } else { 6 };
+            if super::early_done_before_config(compute, is_bake, early_frame, frame) {
+                assert!(returned(compute, is_bake, bake_ms, early_ms, drain, left, done), "{bits:07b}");
+            }
+        }
+    }
+}
+
 fn early_pass_config() -> EarlyPassConfig {
     use victory_core::settings::live_var;
     static CFG: victory_core::settings::Derived<EarlyPassConfig> = victory_core::settings::Derived::new(|| {
@@ -448,6 +483,25 @@ pub(crate) static CLAMPS: [AtomicU64; 3] =
 /// (Neptune) Since they were last taken: tables made afresh that a draw found ready, found
 /// made but made ready again, and made (and the slots made for them).
 pub(crate) static TABLES: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+
+thread_local! {
+    /// (cpuhot) This thread's adds to [`TABLES`] and [`BIND_NS`], summed
+    /// here first (`local_counts`; audit round 5 #8, #9).
+    static TABLES_HERE: crate::local_counts::Local<9> = const { crate::local_counts::Local::new(&TABLES) };
+    static BIND_NS_HERE: crate::local_counts::Local<5> = const { crate::local_counts::Local::new(&BIND_NS) };
+}
+
+/// Adds `n` to [`TABLES`]`[i]` (through this thread's sums).
+fn count_table(i: usize, n: u64) {
+    TABLES_HERE.with(|t| t.add(i, n));
+}
+
+/// A list closes on this thread: its bind counts go to the shared ones.
+pub(crate) fn flush_bind_counts() {
+    crate::table_unready::flush();
+    TABLES_HERE.with(|t| t.flush());
+    BIND_NS_HERE.with(|t| t.flush());
+}
 
 /// (Neptune) Whether a list's tables made afresh are told apart by their contents alone
 /// (`VICTORY_TABLES_BY_CONTENT=0`: by their address too, as before).
@@ -1053,9 +1107,13 @@ impl Drop for BindLap {
     fn drop(&mut self) {
         if let Some((part, began)) = self.0 {
             let ns = began.elapsed().as_nanos() as u64;
-            BIND_NS[part].fetch_add(ns, Ordering::Relaxed);
+            BIND_NS_HERE.with(|b| {
+                b.add(part, ns);
+                if part == 0 {
+                    b.add(4, 1);
+                }
+            });
             if part == 0 {
-                BIND_NS[4].fetch_add(1, Ordering::Relaxed);
                 if crate::indirect_prof::on() {
                     crate::indirect_prof::bound(ns);
                 }
@@ -1074,6 +1132,7 @@ pub(crate) fn bind_split_line(frames: f64) {
     crate::descriptor::host::null_copy::line(frames);
     crate::root_memo::stats::line(frames);
     crate::descriptor::host::mirror_known::line(frames);
+    crate::table_unready::line(frames);
     if !bind_split() {
         return;
     }
@@ -2762,6 +2821,7 @@ impl State {
                     if srv && slot == victory_shader::emit::SLOT_STRIDES {
                         // Ours, not the title's: the shader picks buffers
                         // from the view heap by an index it computes.
+                        crate::table_unready::strides();
                         match self.heap_buffers(list) {
                             Some(gpu) => {
                                 self.bind_resource(list, compute, param, RootResource::Srv(gpu))
@@ -2952,6 +3012,7 @@ impl State {
         compute: bool,
         writes: bool,
     ) -> bool {
+        crate::table_unready::root_uav();
         const UNORDERED: i32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
         static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
         let limit = *LIMIT.get_or_init(|| {
@@ -3577,6 +3638,12 @@ impl State {
 
     fn early_textures_plain(&mut self, list: &HostList, p: &HostPipeline, compute: bool) {
         let _hitch = crate::hitch::span(crate::hitch::Phase::EarlyTextures);
+        // (cpuhot; speed audit round 5 #7) A compute draw, or a plain draw once
+        // the frame's early pass ran, returns below whatever the config says:
+        // return before `early_pass_config` (a `Derived`, one shared lock).
+        if early_done_before_config(compute, p.is_bake, EARLY_FRAME.load(Ordering::Relaxed), crate::frame::current()) {
+            return;
+        }
         let cfg = early_pass_config();
         let heap_passes = HEAP_BUFFER_PASSES_TOTAL.load(Ordering::Relaxed);
         let bake_ms = cfg.bake_ms.unwrap_or_else(|| {
@@ -3601,7 +3668,6 @@ impl State {
         }
         let bake = bake_ms > 0 && p.is_bake;
         static BAKE_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
-        static EARLY_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
         // The milliseconds this frame's bake draws have taken so far: a
         // frame has several, and together they get `bake_ms`.
         static BAKED_MS: AtomicU64 = AtomicU64::new(0);
@@ -5548,7 +5614,7 @@ impl State {
                 if tables_by_content() && self.seen_tables.insert(here) {
                     // Another table's host slots; this one's own title slots are noted as
                     // its making would have noted them.
-                    TABLES[4].fetch_add(1, Ordering::Relaxed);
+                    count_table(4, 1);
                     if let Some(title) = heap.index(table).filter(|first| first + n <= host.count())
                     {
                         for k in 0..n {
@@ -5587,7 +5653,7 @@ impl State {
                             && *changes == list_changes
                             && (tested == 0 || !ready_textures.contains(&tested)) =>
                     {
-                        TABLES[0].fetch_add(1, Ordering::Relaxed);
+                        count_table(0, 1);
                         crate::table_prof::done(crate::table_prof::P::Ready, prof);
                         made.push((slot, first * 32));
                         continue;
@@ -5597,17 +5663,21 @@ impl State {
                     Some((_, changes, _)) if *changes != list_changes => 7,
                     Some(_) => 8,
                 };
-                TABLES[1].fetch_add(1, Ordering::Relaxed);
-                TABLES[miss_stat].fetch_add(1, Ordering::Relaxed);
+                count_table(1, 1);
+                count_table(miss_stat, 1);
                 // Whether the table is one to remember: views that are only read, of
                 // textures without another texture's memory behind them.
                 let mut plain = true;
+                let mut why = None;
                 textures.clear();
+                // (cpuhot; speed audit round 5 #25) Gives the placed texture it
+                // found, so `readable_with` does not look it up again.
                 let mut note = |kind: ResourceType, view: &View| {
                     // (A sampler needs nothing made ready; only what shaders write is not
                     // remembered.)
                     if kind == ResourceType::Uav {
                         plain = false;
+                        why = crate::table_unready::first(why, crate::table_unready::Why::Uav);
                     }
                     let placed = crate::descriptor::host::placed_texture(view);
                     if let View::Shader(resource, _) = placed.as_ref().unwrap_or(view) {
@@ -5615,9 +5685,11 @@ impl State {
                         // bring over does nothing, and anything else moves the list's count.)
                         if crate::resource::alias_of(*resource as This).is_some() {
                             plain = false;
+                            why = crate::table_unready::first(why, crate::table_unready::Why::Alias);
                         }
                         textures.push(*resource);
                     }
+                    placed
                 };
                 let views = &mut self.table_views;
                 let looked = crate::table_prof::now();
@@ -5635,9 +5707,9 @@ impl State {
                     let view = views.get(handle);
                     crate::table_prof::part(crate::table_prof::P::Lookup, looked);
                     if let Some(view) = view {
-                        note(u.kind, &view);
+                        let placed = note(u.kind, &view);
                         let checked = crate::table_prof::now();
-                        readable(list, u.kind, &view);
+                        readable_with(list, u.kind, &view, Some(placed));
                         crate::table_prof::part(crate::table_prof::P::Readable, checked);
                     }
                 }
@@ -5652,9 +5724,9 @@ impl State {
                     if let Some(view) = view
                         && let Some(kind) = view_kind(&view)
                     {
-                        note(kind, &view);
+                        let placed = note(kind, &view);
                         let checked = crate::table_prof::now();
-                        readable(list, kind, &view);
+                        readable_with(list, kind, &view, Some(placed));
                         crate::table_prof::part(crate::table_prof::P::Readable, checked);
                     }
                 }
@@ -5680,6 +5752,7 @@ impl State {
                     }
                 } else {
                     self.ready_tables.remove(&key);
+                    crate::table_unready::left(why.unwrap_or(crate::table_unready::Why::Tested));
                 }
                 crate::table_prof::done(crate::table_prof::P::Again, prof);
                 made.push((slot, first * 32));
@@ -5699,8 +5772,8 @@ impl State {
             let mut scratch_epoch = None;
             let prof = crate::table_prof::now();
             self.seen_tables.insert(here);
-            TABLES[2].fetch_add(1, Ordering::Relaxed);
-            TABLES[3].fetch_add(u64::from(n), Ordering::Relaxed);
+            count_table(2, 1);
+            count_table(3, u64::from(n));
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             let title_first = heap.index(table).filter(|first| first + n <= host.count());
@@ -5718,6 +5791,11 @@ impl State {
             let mut null_run_len = 0u32;
             let _keep_scope = crate::descriptor::host::keep_per_list::Scope::new(list);
             let mut plain = ready_tables_on() && !group.has_uav;
+            let mut why = if !ready_tables_on() {
+                Some(crate::table_unready::Why::Off)
+            } else {
+                group.has_uav.then_some(crate::table_unready::Why::Uav)
+            };
             let mut deferred = false;
             let mut skipped_cbvs = 0u64;
             textures.clear();
@@ -5885,6 +5963,7 @@ impl State {
                         ) {
                             host.make_null_for(index, &view);
                             plain = false;
+                            why = crate::table_unready::first(why, crate::table_unready::Why::Deferred);
                             deferred = true;
                             continue;
                         }
@@ -5927,9 +6006,11 @@ impl State {
                                 .and_then(|_| view_kind(&view))
                         });
                         if let Some(kind) = kind {
+                            let mut known = None;
                             if plain && kind != ResourceType::Cbv {
                                 if kind == ResourceType::Uav {
                                     plain = false;
+                                    why = crate::table_unready::first(why, crate::table_unready::Why::Uav);
                                 } else {
                                     let placed = crate::descriptor::host::placed_texture(&view);
                                     if let View::Shader(resource, _) =
@@ -5937,20 +6018,23 @@ impl State {
                                     {
                                         if crate::resource::alias_of(*resource as This).is_some() {
                                             plain = false;
+                                            why = crate::table_unready::first(why, crate::table_unready::Why::Alias);
                                         }
                                         textures.push(*resource);
                                     }
+                                    known = Some(placed);
                                 }
                             }
                             crate::table_defer::serving(title_first.map(|t| t + k));
                             let checked = crate::table_prof::now();
-                            readable(list, kind, &view);
+                            readable_with(list, kind, &view, known);
                             crate::table_prof::part(crate::table_prof::P::Readable, checked);
                             crate::table_defer::serving(None);
                         } else {
                             // Another shader sharing this table may read this slot, so do not
                             // mark the table ready for all future shaders without readable().
                             plain = false;
+                            why = crate::table_unready::first(why, crate::table_unready::Why::Unnamed);
                         }
                         // The title's slot is a table's: out of the queue
                         // of textures picked by index if the draw read it
@@ -6022,9 +6106,11 @@ impl State {
                         .insert(key, (here, list.changes.load(Ordering::Relaxed), stored));
                 } else {
                     self.ready_tables.remove(&key);
+                    crate::table_unready::left(crate::table_unready::Why::Tested);
                 }
             } else {
                 self.ready_tables.remove(&key);
+                crate::table_unready::left(why.unwrap_or(crate::table_unready::Why::Off));
             }
             crate::table_prof::done(crate::table_prof::P::Made, prof);
             made.push((slot, first * 32));
@@ -7337,7 +7423,7 @@ fn ready_packed(list: &HostList, view: &View) -> u64 {
         _ => None,
     };
     let tabled = resource.is_some_and(crate::texture::is_staged);
-    readable(list, ResourceType::Srv, view);
+    readable_with(list, ResourceType::Srv, view, Some(placed));
     let Some(resource) = resource.filter(|_| !tabled) else {
         return 0;
     };
@@ -7350,6 +7436,13 @@ fn ready_packed(list: &HostList, view: &View) -> u64 {
 }
 
 fn readable(list: &HostList, kind: ResourceType, view: &View) {
+    readable_with(list, kind, view, None);
+}
+
+/// [`readable`]; `known`: what `placed_texture` gave for `view` when the
+/// caller asked it already in this bind (the same texture while nothing is
+/// taken out of the placed table, which only tests do).
+fn readable_with(list: &HostList, kind: ResourceType, view: &View, known: Option<Option<View>>) {
     const UNORDERED_ACCESS: u32 = 0x8;
     // (`VICTORY_LIST_READABLE_ONCE`) Made ready earlier in this list, nothing changed since.
     if kind == ResourceType::Srv
@@ -7366,7 +7459,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
         return;
     }
     let began = crate::ready_split::now();
-    let placed = crate::descriptor::host::placed_texture(view);
+    let placed = known.unwrap_or_else(|| crate::descriptor::host::placed_texture(view));
     let view = placed.as_ref().unwrap_or(view);
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.
