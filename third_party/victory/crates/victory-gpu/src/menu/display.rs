@@ -33,6 +33,7 @@ pub fn primary_display_size() -> Option<(u32, u32)> {
 const PLAIN: &[(&str, &str)] = &[
     ("VICTORY_UPSCALE_QUALITY", "With Stretch or DLSS: the share of the resolution rendered, then upscaled"),
     ("VICTORY_FRAME_GEN", "Adds generated frames between the rendered ones: AMD FSR or NVIDIA DLSS"),
+    ("VICTORY_FRAME_GEN_MULT", "Frames shown per rendered one with DLSS, 2x to 6x; never above the card's most"),
     ("VICTORY_DLSS_PRESET", "Which DLSS model: K is the newest, Default lets DLSS choose"),
     ("VICTORY_PRESENT_SMOOTH_READY", "Pacing follows when frames were ready; 2 from the first world frame"),
     ("VICTORY_LOAD_END", "World: the loading frame rate ends when the world first shows"),
@@ -43,6 +44,7 @@ const PLAIN: &[(&str, &str)] = &[
     ("VICTORY_DLSS_QUALITY", "The DLSS mode on its own; Quality above sets it for you"),
     ("VICTORY_FFX_SCALE", "FidelityFX render scale, 0.5 to 1.0; Quality above sets it for you"),
     ("VICTORY_UPSCALER", "The title's upscaler: its own, or FidelityFX (needed for DLSS)"),
+    ("VICTORY_SHARPEN", "Sharpens the picture after DLSS: 0 off, 0.3 mild, 1 the most"),
     ("VICTORY_DLSS_REACTIVE", "Gives DLSS the title's reactive mask, when the title has one"),
 ];
 

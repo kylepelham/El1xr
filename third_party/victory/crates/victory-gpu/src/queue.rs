@@ -1163,6 +1163,7 @@ extern "system" fn present(
     _parameters: *const u8,
 ) -> HRESULT {
     crate::hitch::title_presents();
+    crate::stall_test::at_present();
     // (Neptune) What the title names, read now: the first plane's first resource, and a
     // second plane's if it is another one.
     #[cfg(windows)]
