@@ -12,7 +12,8 @@
 //! `changes` count: host work deferred to submission, buffer copies, texture states, a reset),
 //! in case that barrier also stood in for those.
 //! `VICTORY_BUFFER_BARRIER_SKIP=count` keeps every barrier and counts what would be skipped.
-//! Line (both modes, at powers of two of skipped calls): `title buffer barriers`.
+//! Line (both modes, at powers of two of the calls with barriers on buffers): `title buffer
+//! barriers`, with how many were skipped and why the others were kept.
 
 use std::cell::Cell;
 use std::sync::OnceLock;
@@ -69,6 +70,7 @@ pub(super) fn quiet_since_global(list: usize, changes: u64) -> bool {
 static SKIPPED: AtomicU64 = AtomicU64::new(0);
 static CHANGED: AtomicU64 = AtomicU64::new(0);
 static WRITES: AtomicU64 = AtomicU64::new(0);
+static SEEN: AtomicU64 = AtomicU64::new(0);
 
 /// What [`decide`] found for a call with barriers on buffers.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -95,29 +97,25 @@ pub(super) fn decide(mut buffers: impl Iterator<Item = bool>, quiet: bool) -> Se
 
 /// Counts `seen`; whether the barrier is skipped.
 pub(super) fn note(seen: Seen) -> bool {
-    match seen {
-        Seen::Skip => {
-            let n = SKIPPED.fetch_add(1, Relaxed) + 1;
-            if n.is_power_of_two() && n >= 64 {
-                tracing::info!(
-                    mode = mode(),
-                    skipped = n,
-                    kept_list_changed = CHANGED.load(Relaxed),
-                    kept_writes = WRITES.load(Relaxed),
-                    "title buffer barriers: global waits for read-to-read buffer transitions skipped (VICTORY_BUFFER_BARRIER_SKIP; 2 counts only)"
-                );
-            }
-            mode() == 1
-        }
-        Seen::Changed => {
-            CHANGED.fetch_add(1, Relaxed);
-            false
-        }
-        Seen::Writes => {
-            WRITES.fetch_add(1, Relaxed);
-            false
-        }
+    let counter = match seen {
+        Seen::Skip => &SKIPPED,
+        Seen::Changed => &CHANGED,
+        Seen::Writes => &WRITES,
+    };
+    counter.fetch_add(1, Relaxed);
+    // At powers of two of all the calls seen, so the line comes when none is skipped too.
+    let seen_all = SEEN.fetch_add(1, Relaxed) + 1;
+    if seen_all.is_power_of_two() && seen_all >= 64 {
+        tracing::info!(
+            mode = mode(),
+            seen = seen_all,
+            skipped = SKIPPED.load(Relaxed),
+            kept_list_changed = CHANGED.load(Relaxed),
+            kept_writes = WRITES.load(Relaxed),
+            "title buffer barriers: global waits for read-to-read buffer transitions skipped (VICTORY_BUFFER_BARRIER_SKIP; 2 counts only)"
+        );
     }
+    seen == Seen::Skip && mode() == 1
 }
 
 #[cfg(test)]
