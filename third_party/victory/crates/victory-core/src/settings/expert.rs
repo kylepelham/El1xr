@@ -19,6 +19,7 @@ pub(super) const EXPERT: &[(&str, Apply)] = &[
     ("VICTORY_ASK_END_FAST", Apply::Live),
     ("VICTORY_ASK_OUTSIDE", Apply::Live),
     ("VICTORY_ASK_QUIET_GAP_MB", Apply::Restart),
+    ("VICTORY_ASK_SHARE", Apply::Live),
     ("VICTORY_ASK_SPANS_KEPT", Apply::Live),
     ("VICTORY_ASK_SPREAD", Apply::Restart),
     ("VICTORY_ASK_WIDE_MB", Apply::Restart),
