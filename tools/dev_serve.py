@@ -20,13 +20,15 @@ served in these phases, each read back from the game log:
 2. trainer: every step of the script reported (`trainer script: <step> ok|failed`, `trainer state:`, ...).
 3. settle, one of SETTLES: `streaming` (the default for a request that moves the player): DirectStorage
    reads (`dstorage: last 5 s ... mb_per_s=`) fell to at most max(STREAM_IDLE_MBS, half the peak since the
-   steps) for STREAM_QUIET_WINDOWS windows in a row, at least STREAM_MIN_S after the steps; `steady`
+   steps) for STREAM_QUIET_WINDOWS windows in a row, at least STREAM_MIN_S after the steps, or held level from
+   STREAM_FLAT_FROM_S on (`settle_how` quiet or flat); `steady`
    (the default with --steady S): S seconds of steady pacing windows in a row (`dev_until` steady); `none`
    (the default for a request that does not move the player). At most SETTLE_WAIT_S, then `settled=no` and
    `settle_timeout_s`. `same_spot`: the request's script only places the player (PLACE_STEPS) where the last
    request left them and its settle is the default `streaming`: 1 and 2 skip the script, 3 is skipped. After the
    settle, a request whose script places the player at a `teleport=x,y,z` reads where they are (`where`): put back
-   (the game can undo a teleport early in a launch), its script and settle run again (PLACE_RETRIES), then it fails.
+   (the game can undo a teleport early in a launch), its script and settle run again (PLACE_RETRIES), then it fails;
+   in a launch's first WHERE_POLL_UNTIL_S the position is also read every WHERE_POLL_S during the settle.
 4. snap: one PNG at the next present, copied to SERVE_DIR/results/<id>/.
 5. measure: the pacing windows logged over measure_s seconds: fps, p50/p99/max frame ms, frames over 100 ms.
    With `abab` (`ask --abab VICTORY_X=A,B`), 4 and 5 are segments instead: one Live switch flipped A, B, A, B, ...,
@@ -101,11 +103,24 @@ SETTLES = ("streaming", "steady", "none")
 PLACE_TOL_M = 10.0
 PLACE_RETRIES = 2
 WHERE_WAIT_S = 20.0
+# The 13 put-back teleports of 2026-11-30 18:00-21:00 were each found only after a whole settle (13-15 s) and settled
+# again. A teleport request this young in its launch reads where the player is every WHERE_POLL_S during its
+# settle, so a put-back one is sent again at once (the put-backs came 18-31 s after the world).
+WHERE_POLL_S = 3.0
+WHERE_POLL_UNTIL_S = 90.0
 WHERE_RE = re.compile(r"trainer where: .*?pos=(-?[0-9.]+),(-?[0-9.]+),(-?[0-9.]+)")
 STREAM_IDLE_MBS = 15.0
 STREAM_DROP = 0.5
 STREAM_QUIET_WINDOWS = 2
 STREAM_MIN_S = 5.0
+# Some spots stream 25-100 MB/s for good (no quiet window ever: 41 of 372 settles of 2026-11-29/30 waited the whole
+# SETTLE_WAIT_S). From STREAM_FLAT_FROM_S on, reads that held level at most STREAM_FLAT_MAX_MBS (the mean of the
+# later half of the last STREAM_FLAT_S after the peak within STREAM_FLAT of the earlier half's, or
+# STREAM_IDLE_MBS / 2) end it too; a heavier level (a drive) still waits.
+STREAM_FLAT_FROM_S = 25.0
+STREAM_FLAT_S = 10.0
+STREAM_FLAT = 0.15
+STREAM_FLAT_MAX_MBS = 120.0
 # The title adapts its exposure over a few seconds: a snap sooner than this after a teleport from a dark room
 # into daylight is washed out white (sunglare #490: 60% of pixels over 0.9 at 1 s, normal from 7 s).
 ADAPT_S = 6.0
@@ -633,13 +648,16 @@ class Trainer:
 @dataclass
 class Streaming:
     """Streaming has stopped once DirectStorage reads fell to at most max(STREAM_IDLE_MBS, STREAM_DROP x the peak
-    since `started`) for STREAM_QUIET_WINDOWS windows in a row, STREAM_MIN_S or more after `started`."""
+    since `started`) for STREAM_QUIET_WINDOWS windows in a row, STREAM_MIN_S or more after `started` (`how` quiet),
+    or held level after the peak (`flat`) from STREAM_FLAT_FROM_S on."""
 
     started: float
     peak: float = 0.0
     quiet: int = 0
     mbs: list[float] = field(default_factory=list)
     done_at: float | None = None
+    peak_i: int = 0
+    how: str | None = None
 
     def line(self, line: str, elapsed: float) -> None:
         m = DSTORAGE_RE.search(line)
@@ -647,10 +665,25 @@ class Streaming:
             return
         v = float(m.group(1))
         self.mbs.append(v)
-        self.peak = max(self.peak, v)
+        if v > self.peak:
+            self.peak, self.peak_i = v, len(self.mbs) - 1
         self.quiet = self.quiet + 1 if v <= max(STREAM_IDLE_MBS, STREAM_DROP * self.peak) else 0
-        if self.quiet >= STREAM_QUIET_WINDOWS and elapsed - self.started >= STREAM_MIN_S:
-            self.done_at = elapsed
+        if elapsed - self.started < STREAM_MIN_S:
+            return
+        if self.quiet >= STREAM_QUIET_WINDOWS:
+            self.done_at, self.how = elapsed, "quiet"
+        elif elapsed - self.started >= STREAM_FLAT_FROM_S and self.flat(elapsed):
+            self.done_at, self.how = elapsed, "flat"
+
+    def flat(self, elapsed: float) -> bool:
+        """The windows after the peak over the last STREAM_FLAT_S (DSTORAGE_RE lines come about every 5 s) held
+        level: the later half's mean within STREAM_FLAT of the earlier half's (or STREAM_IDLE_MBS / 2)."""
+        span = self.mbs[self.peak_i + 1:][-max(2, round(STREAM_FLAT_S / 5.0)):]
+        if len(span) < 2:
+            return False
+        half = len(span) // 2
+        a, b = sum(span[:half]) / half, sum(span[half:]) / (len(span) - half)
+        return b <= STREAM_FLAT_MAX_MBS and abs(b - a) <= max(STREAM_FLAT * a, STREAM_IDLE_MBS / 2)
 
 
 @dataclass
@@ -675,6 +708,7 @@ class Job:
     flip: dev_abab.Flip | None = None
     same_spot: bool = False
     where: tuple[float, float, float] | None = None
+    polled_at: float | None = None
 
 
 class Server:
@@ -840,7 +874,7 @@ class Server:
         m = SNAP_SAVED_RE.search(line)
         if m and job.phase == "snap":
             job.snaps.append(m.group(1).strip())
-        w = WHERE_RE.search(line) if job.phase == "place" else None
+        w = WHERE_RE.search(line) if job.phase in ("place", "settle") else None
         if w:
             job.where = (float(w.group(1)), float(w.group(2)), float(w.group(3)))
         if job.phase == "measure" and elapsed >= job.measure_from:
@@ -1021,6 +1055,8 @@ class Server:
                 self._finish(job.trainer.stalled(elapsed))
                 return
         if job.phase == "settle":
+            if self._poll_place(job, elapsed):
+                return
             done = (job.steady is None and job.streaming is None
                     or job.steady is not None and bool(job.steady.steady_at)
                     or job.streaming is not None and job.streaming.done_at is not None)
@@ -1032,6 +1068,8 @@ class Server:
                              f"{SETTLE_WAIT_S:.0f} s: going on")
                 if job.streaming is not None:
                     job.result["settle_mbs"] = job.streaming.mbs
+                    if job.streaming.how:
+                        job.result["settle_how"] = job.streaming.how
                 self._check_place(job, elapsed)
         if job.phase == "place":
             self._place_step(job, elapsed)
@@ -1116,11 +1154,39 @@ class Server:
         if off <= PLACE_TOL_M:
             self._settled(job, elapsed)
             return
+        self._undone(job, elapsed, pos, off, "after the settle")
+
+    def _poll_place(self, job: Job, elapsed: float) -> bool:
+        """During the settle of a teleport request early in its launch (WHERE_POLL_UNTIL_S): the position read every
+        WHERE_POLL_S; True when the player was found put back (sent again, or the request failed)."""
+        if not (self.place_check and job.trainer is not None and self.world_at is not None
+                and elapsed - self.world_at <= WHERE_POLL_UNTIL_S):
+            return False
+        target = teleport_target(job.req.get("script"))
+        if target is None:
+            return False
+        if job.where is not None:
+            where, job.where = job.where, None
+            off = ((where[0] - target[0]) ** 2 + (where[1] - target[1]) ** 2) ** 0.5
+            if off > PLACE_TOL_M:
+                self._undone(job, elapsed, [round(v, 2) for v in where], off, "during the settle")
+                return True
+        if job.polled_at is None or elapsed - job.polled_at >= WHERE_POLL_S:
+            self.seq += 1
+            job.seq = self.seq
+            job.polled_at = elapsed
+            self._send(["script where"])
+        return False
+
+    def _undone(self, job: Job, elapsed: float, pos: list[float], off: float, when: str) -> None:
+        """The player is `off` m from the teleport's spot: teleported and settled again, at most PLACE_RETRIES times,
+        then the request fails."""
+        req = job.req
         undone = job.result.setdefault("teleport_undone", [])
         undone.append({"at_s": round(elapsed, 1), "world_s": round(elapsed - (self.world_at or 0.0), 1), "pos": pos,
-                       "off_m": round(off, 1)})
+                       "off_m": round(off, 1), "when": when})
         again = len(undone) <= PLACE_RETRIES
-        self.out(f"DEV serve: request {req['id']}: teleport undone, the player is at {pos} after the settle, "
+        self.out(f"DEV serve: request {req['id']}: teleport undone, the player is at {pos} {when}, "
                  f"{off:.0f} m from the spot; " + ("sending it again" if again else "giving up"))
         if not again:
             self._finish(f"teleport undone {len(undone)} times: after each settle the player was back at {pos}, "
@@ -1129,6 +1195,7 @@ class Server:
         self.seq += 1
         job.seq = self.seq
         job.steady = job.streaming = None
+        job.polled_at = job.where = None
         self._send([f"script {req['script']}"])
         job.trainer = Trainer.of(req["script"])
         job.trainer.pushed = elapsed
