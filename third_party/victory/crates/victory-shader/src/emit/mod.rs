@@ -115,6 +115,7 @@ mod intersect_tests;
 mod glass_splice_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
+pub mod hot_abi;
 #[cfg(test)]
 pub mod host_tlas;
 mod idiom;

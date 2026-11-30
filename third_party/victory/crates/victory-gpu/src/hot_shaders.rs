@@ -72,7 +72,7 @@ pub(crate) fn start() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         let names = names();
-        if names.is_empty() {
+        if names.is_empty() && !crate::hot_code::on() {
             return;
         }
         for &name in names {
@@ -82,9 +82,10 @@ pub(crate) fn start() {
     });
 }
 
-/// A hot switch changed: the values translations take from now on.
-fn changed(_: &str) {
-    let now: Vec<(String, Option<String>)> = names()
+/// A hot switch changed (or the hot translator, `crate::hot_code`): the values translations take
+/// from now on.
+pub(crate) fn changed(_: &str) {
+    let mut now: Vec<(String, Option<String>)> = names()
         .iter()
         .map(|&n| (n.to_owned(), victory_core::settings::live_var(n)))
         .collect();
@@ -92,6 +93,9 @@ fn changed(_: &str) {
         .iter()
         .map(|&n| (n.to_owned(), std::env::var(n).ok()))
         .collect();
+    if let Some(id) = crate::hot_code::current_id() {
+        now.push((crate::hot_code::TRANSLATOR.to_owned(), Some(id)));
+    }
     let current = (now != launch).then(|| {
         let overlay = Overlay::new(now.clone());
         (key_of(&overlay), Arc::new(overlay))
