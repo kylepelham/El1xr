@@ -16,7 +16,7 @@
 //! sees the resource asked for returns exactly as a reader under the lock
 //! that saw it then would.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use victory_core::settings::Live;
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -26,12 +26,41 @@ pub(crate) fn on() -> bool {
     ON.get_bool()
 }
 
-/// The raw pointer of the resource each kept slot holds, 0 for none.
-pub(crate) struct Mirror(Vec<AtomicUsize>);
+/// The raw pointer of the resource each kept slot holds, 0 for none, and
+/// (scout r24 #8, trustno1 #4041) one bit per slot that holds something, so a
+/// scan of the heap (`slots_showing`, `slots_by_class`) skips empty runs of
+/// 64 slots and takes no slot lock.
+pub(crate) struct Mirror(Vec<AtomicUsize>, Vec<AtomicU64>);
 
 impl Mirror {
     pub(crate) fn new(len: usize) -> Self {
-        Self((0..len).map(|_| AtomicUsize::new(0)).collect())
+        Self(
+            (0..len).map(|_| AtomicUsize::new(0)).collect(),
+            (0..len.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+        )
+    }
+
+    /// What slot `index` holds (0: nothing), read without its lock.
+    pub(crate) fn raw(&self, index: usize) -> usize {
+        self.0.get(index).map_or(0, |m| m.load(Ordering::Acquire))
+    }
+
+    /// Every slot that holds something, with what it holds.
+    pub(crate) fn held(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.1.iter().enumerate().flat_map(move |(w, block)| {
+            let mut bits = block.load(Ordering::Acquire);
+            std::iter::from_fn(move || {
+                while bits != 0 {
+                    let index = w * 64 + bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let raw = self.raw(index);
+                    if raw != 0 {
+                        return Some((index, raw));
+                    }
+                }
+                None
+            })
+        })
     }
 
     /// Slot `index` holds `resource` (read without its lock).
@@ -46,6 +75,12 @@ impl Mirror {
         if let Some(m) = self.0.get(index) {
             let raw = resource.map_or(0, |r| windows::core::Interface::as_raw(r) as usize);
             m.store(raw, Ordering::Release);
+            let (block, bit) = (&self.1[index / 64], 1u64 << (index % 64));
+            if raw != 0 {
+                block.fetch_or(bit, Ordering::Release);
+            } else {
+                block.fetch_and(!bit, Ordering::Release);
+            }
         }
     }
 }
@@ -87,8 +122,10 @@ mod tests {
         heap.keep_ref(2, &buffer);
         heap.keep_ref(2, &buffer);
         assert!(heap.kept_raw.holds(2, &buffer));
+        assert_eq!(heap.kept_raw.held().collect::<Vec<_>>(), vec![(2, raw)], "the slots holding, by scan");
         assert_eq!(heap.evict_resources_sync(&[raw].into_iter().collect()), 1);
         assert!(!heap.kept_raw.holds(2, &buffer));
+        assert_eq!(heap.kept_raw.held().count(), 0);
         heap.keep_ref(2, &buffer);
         assert!(heap.kept_raw.holds(2, &buffer));
         assert!(heap.kept[2].lock().unwrap().is_some(), "kept again");
