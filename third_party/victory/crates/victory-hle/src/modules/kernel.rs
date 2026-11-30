@@ -435,6 +435,9 @@ const ERROR_MOD_NOT_FOUND: u32 = 126;
 /// Title `VirtualFree`: with `VICTORY_INPLACE_FREE_HOOK=1`, evicts any standing in-place D3D12
 /// heap covering the range first so Windows does not fail the free with error 87.
 pub extern "system" fn VirtualFree(address: *mut c_void, size: usize, free_type: u32) -> i32 {
+    if let Some(done) = super::xmem::low_private_free(address as usize, size, free_type) {
+        return done;
+    }
     host::virtual_free(address, size, free_type)
 }
 
