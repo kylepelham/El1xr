@@ -2611,6 +2611,7 @@ impl<'a> Lower<'a> {
             self.tail[b] = Some(self.cur);
             self.exchange_exit(b);
         }
+        self.exchange_phis();
         #[cfg(test)]
         let loop_counters = self.counters.len();
         self.fill_phis()?;

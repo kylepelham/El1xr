@@ -67,8 +67,8 @@ pub(super) fn on() -> bool {
 /// no light (foxhound, RTX 4070 SUPER capture: 35 of 49 dark, the block beside a lit boat) and
 /// the one dispatch takes about 8.5 ms of the card. In the plain list `_Tiled` lights them as
 /// any other water tile, without the lamps' glow in the water's volume; the lamp list stays
-/// empty, so its indirect dispatch has no groups. Port of louketa/foxhound `85b56b99`
-/// (`VICTORY_WATER_LOCAL_PLAIN`, readmet3xt-lab, GPL-3.0).
+/// empty, so its indirect dispatch has no groups. Port of readmet3xt-lab/foxhound `85b56b99`
+/// (`VICTORY_WATER_LOCAL_PLAIN`, GPL-3.0).
 pub(super) fn local_plain() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_WATER_LOCAL_PLAIN").is_ok_and(|v| v.trim() == "1"))
