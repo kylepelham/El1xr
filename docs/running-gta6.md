@@ -23,9 +23,57 @@ The launch goes through [VIctory](https://github.com/Marvisak/VIctory) (Marvisak
    .\tools\lancer_victory.ps1 -GameDir <game folder> -Precompile -Warm
    ```
 
-5. After that, start it with `.\tools\lancer_victory.ps1 -GameDir <game folder>`. In the game, F9 opens the settings menu, F8 opens the trainer (teleport, time, weather, vehicles; run its Set up tab once first) and F12 saves a screenshot.
+5. After that, start it with `.\tools\lancer_victory.ps1 -GameDir <game folder>`. In the game, F9 opens the settings menu, F8 opens the mod menu (see [the F8 menu](#the-f8-menu)) and F12 saves a screenshot.
 
 The game folder is your own copy of the Xbox Series 1.0.2.1 build (the folder that holds `game_scarlett_master.exe`); it is not provided and must stay outside the repository. Every setting the launcher turns on has been measured on one machine, an RTX 5090 with a Ryzen 9 9950X3D; other GPUs have not been measured with the current build. The rest of this page is the project's history and reference.
+
+## Playing on `el1xr` (30 November)
+
+### The F8 menu
+
+F8 on the keyboard, or LS + RS held together on a pad, opens and closes the menu. The game ignores your input while it is open. The launcher turns it on (`VICTORY_MOD_MENU`, `VICTORY_MENU_V2` and the `VICTORY_TRAINER_*` switches); no setup step is needed.
+
+| Key | Keyboard | Pad |
+| --- | --- | --- |
+| Move, change a value | Arrows | D-pad |
+| Select | Enter | A |
+| Back (closes at the top) | Esc or Backspace | B |
+| Jump ten rows | Page Up, Page Down | LB, RB |
+| Mark a vehicle as favourite | F | X |
+| Search vehicles | `/`, then type | |
+
+The footer names what Select does on the current row. Every action answers in orange at the bottom right.
+
+- **Player**: god mode, refill health, wanted level, clear wanted level, never wanted, fast run. With never wanted on, the police do not come after you and stars that appear are cleared.
+- **Vehicles**: search by name, favourites, the last ten spawned, then each class with the most popular models first. Spawn options: spawn inside (on by default), replace the previous spawn, engine on, and place on land, which puts a new vehicle on dry ground beside you or on the nearest road, wheels down. Get in vehicle and repair vehicle are here too.
+- **Weapons**: Carrying shows how many weapons you hold, "N of 9"; open it to put one in your hands (not from inside a vehicle). Then pick a type and a weapon: Select gives it and puts it in your hands. Refill ammo and infinite ammo are at the top.
+- **Teleport**: to the map marker (set one first), nearest road (the nearest dry road), places (named spots on the map), into the last vehicle, saved spots, and your position. Saved spots holds three slots: save where you stand, go back later; they are kept across launches.
+- **World**: time of day, freeze time, weather.
+- **Peds**: spawn a person next to you.
+- **Settings**: the controls, and the full trainer of earlier builds.
+
+The game lets you carry 9 items, and Unarmed and tools count. With 9 carried, picking a new weapon asks first: "Replace one" drops a weapon of the same kind (otherwise the last one the menu gave you) and gives the new one; "Keep what I carry" goes back. The game refuses weapons in some places, such as Jason's neighbourhood at the start; the menu then says "No room for the ... (full, or not allowed here)".
+
+Favourites, recent spawns and spawn options are kept in `%LOCALAPPDATA%\victory\trainer_menu.txt`.
+
+### Cards with 12-16 GB and PCs with 32 GB of RAM
+
+On these machines the crash seen so far is Windows running out of commit (RAM plus page file), not the card running out: the log shows `0x8007000E` lines, then the device is lost. In order:
+
+1. **Page file**: Win+R, `SystemPropertiesAdvanced`, Performance Settings, Advanced, Virtual memory, Change. Untick "Automatically manage", pick a drive with at least 60 GB free, Custom size: initial 49152 and maximum 49152 (48 GB), Set, OK, then restart Windows. With 32 GB of RAM that gives about 80 GB of commit; the crashed run peaked at 65-68 GB. A system-managed page file cannot grow when its drive is nearly full.
+2. **Restart Windows after a crash** (Start, Power, Restart, not a shutdown). A crashed `victory.exe` can stay behind holding its memory, and the driver may need a restart after a lost device. If the game still will not start, end any leftover `victory.exe` in Task Manager, Details.
+3. **Close other programs** before you play: browsers, launchers and overlays take from the same commit.
+
+When memory does run out, the launcher turns on `VICTORY_REFUSAL_RELIEF`, which does nothing until Windows refuses memory.
+
+- `VICTORY_REFUSAL_RELIEF`: on the first refusal, the memory pools give back their empty blocks at once, and for 10 seconds keep no spare blocks.
+- `VICTORY_UPLOAD_REFUSAL_SURVIVE`: a refused upload is cut into smaller pieces and retried instead of ending the run. It is off for now (a burst of refusals could stall the game for seconds); it comes back on once its retries share a time budget.
+
+Crashes after loading a save from the pause menu are being worked on. Until they are fixed, quit and restart the game instead of loading a save from the pause menu.
+
+### Photo mode
+
+Pause menu, Photo Studio, then hold A to take a photo. Saving the photo to `Pictures\GTA VI` needs `VICTORY_PHOTO_SAVE=1`. That switch is not on by default yet and is not in the `el1xr` build of 30 November; until it lands, the game reports that the photo was not taken. F12 still saves a screenshot to Pictures.
 
 ## Neptune base (25 November, evening)
 
