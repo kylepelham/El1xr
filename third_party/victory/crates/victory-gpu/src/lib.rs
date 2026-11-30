@@ -275,7 +275,6 @@ pub mod framegen;
 mod dlssg;
 mod dlssg_aside;
 mod fg_mv_dump;
-mod fg_shots;
 mod dlssg_status;
 #[cfg(windows)]
 mod streamline;

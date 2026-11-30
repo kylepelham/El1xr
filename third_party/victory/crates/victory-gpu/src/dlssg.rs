@@ -249,6 +249,26 @@ fn deform_recent(seen: u64, now: u64, frames: u64) -> bool {
     frames > 0 && seen != 0 && now < seen + frames
 }
 
+/// `VICTORY_FG_SHOW_GENERATED=1` (live, diagnostic, off by default):
+/// Streamline shows only the frames DLSS-G generates
+/// (`DLSSGFlags::eShowOnlyInterpolatedFrame`), so what generation does
+/// wrong (a damaged car's second outline) stays on screen instead of
+/// flashing every other frame. No snap or capture of ours can show a
+/// generated frame (they copy the title's plane before Streamline).
+fn show_generated_on() -> bool {
+    static ON: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_FG_SHOW_GENERATED");
+    ON.get_bool()
+}
+
+/// `flags` with `eShowOnlyInterpolatedFrame` set or cleared.
+fn show_generated_flags(flags: u32, on: bool) -> u32 {
+    if on {
+        flags | sl::DLSSG_FLAG_SHOW_ONLY_INTERPOLATED
+    } else {
+        flags & !sl::DLSSG_FLAG_SHOW_ONLY_INTERPOLATED
+    }
+}
+
 /// Whether the title's window has the keyboard focus (DLSS-G generates only then).
 fn focused(hwnd: isize) -> bool {
     // SAFETY: a plain query.
@@ -552,10 +572,7 @@ fn start_after_init(
             st_generating: 0,
             st_since: Instant::now(),
             last_fpp: 0,
-            hwnd: {
-                crate::fg_shots::start(hwnd.0 as isize);
-                hwnd.0 as isize
-            },
+            hwnd: hwnd.0 as isize,
             blur_resets: 0,
             deform_resets: 0,
             reset_next: true,
@@ -895,9 +912,11 @@ fn before_present_with(latest: Option<std::sync::Arc<FrameCamera>>) {
     let (on_mode, frames) = pick_frames(asked, s.max_generated, s.dynamic_ok);
     let mode = if want { on_mode } else { sl::DLSSG_MODE_OFF };
     let mut r = sl::OK;
-    if mode != s.options.mode || frames != s.options.num_frames_to_generate {
+    let flags = show_generated_flags(s.options.flags, show_generated_on());
+    if mode != s.options.mode || frames != s.options.num_frames_to_generate || flags != s.options.flags {
         s.options.mode = mode;
         s.options.num_frames_to_generate = frames;
+        s.options.flags = flags;
         // SAFETY: on the presenting thread, before its present.
         r = unsafe { (s.set_options)(&viewport(), &s.options) };
     }

@@ -320,6 +320,15 @@ fn a_deformation_resets_for_its_frame_and_the_frames_after() {
 }
 
 #[test]
+fn show_generated_sets_only_its_flag() {
+    let vram = sl::DLSSG_FLAG_REQUEST_VRAM_ESTIMATE;
+    assert_eq!(show_generated_flags(0, true), sl::DLSSG_FLAG_SHOW_ONLY_INTERPOLATED);
+    assert_eq!(show_generated_flags(vram | 1, false), vram);
+    assert_eq!(show_generated_flags(vram, true), vram | 1);
+    victory_core::settings::check_live("VICTORY_FG_SHOW_GENERATED", "1", show_generated_on, false, true);
+}
+
+#[test]
 fn deform_reset_is_live() {
     victory_core::settings::check_live("VICTORY_FG_DEFORM_RESET", "8", deform_reset_frames, 0, 8);
 }
