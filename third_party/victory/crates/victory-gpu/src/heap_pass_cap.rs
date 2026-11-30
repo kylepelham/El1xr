@@ -62,11 +62,55 @@ thread_local! {
     static TEST_INDEX: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// What capped passes left for later (`Picked::carry`): in (pass first left at, slot)
+/// order, the order the cap takes them in, with a bit per slot that is in it. (Round 6 #3:
+/// it was a vector re-sorted three times a capped pass, some 53,000 slots, 3-6 ms.)
+#[derive(Default)]
+pub(crate) struct Carry {
+    order: std::collections::VecDeque<(u64, u32)>,
+    held: Vec<u64>,
+}
+
+impl Carry {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.order.is_empty()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.order.len()
+    }
+
+    fn has(&self, slot: u32) -> bool {
+        self.held.get(slot as usize / 64).is_some_and(|w| w >> (slot % 64) & 1 != 0)
+    }
+
+    fn mark(&mut self, slot: u32, on: bool) {
+        let w = slot as usize / 64;
+        if w >= self.held.len() {
+            if !on {
+                return;
+            }
+            self.held.resize(w + 1, 0);
+        }
+        let bit = 1u64 << (slot % 64);
+        if on { self.held[w] |= bit } else { self.held[w] &= !bit }
+    }
+
+    /// (slot, pass first left at) of each, in slot order (tests).
+    #[cfg(test)]
+    pub(crate) fn by_slot(&self) -> Vec<(u32, u64)> {
+        let mut v: Vec<(u32, u64)> = self.order.iter().map(|&(at, s)| (s, at)).collect();
+        v.sort_unstable();
+        v
+    }
+}
+
 /// The slots this pass takes in, from `due` (sorted) and what earlier passes left
 /// (`picked.carry`), at most [`cap`] of them, those `left_to_draws` says are a table's last
 /// (with [`index_all`], every index-picked one whatever the cap). What is not taken stays in
 /// `picked.carry`, with the capped pass it was first left at. With no cap, everything left is
-/// taken at once.
+/// taken at once. A slot due that waits already keeps its older pass, so `due` joins the end
+/// of the carry's (pass, slot) order as it is: no sort but of what is taken.
 pub(crate) fn cut<C>(
     picked: &mut crate::heap_pass::Picked<C>,
     due: Vec<u32>,
@@ -78,10 +122,77 @@ pub(crate) fn cut<C>(
     }
     picked.cap_passes += 1;
     let now = picked.cap_passes;
+    let carry = &mut picked.carry;
+    let fresh: Vec<u32> = if carry.is_empty() { due } else { due.into_iter().filter(|&s| !carry.has(s)).collect() };
+    let count = carry.len() + fresh.len();
+    if cap == 0 || count as u64 <= cap {
+        let mut all: Vec<u32> = carry.order.drain(..).map(|(_, s)| s).chain(fresh).collect();
+        *carry = Carry::default();
+        all.sort_unstable();
+        return all;
+    }
+    // In (pass, slot) order: what waits longest first (then by slot), so no slot is left
+    // for good.
+    let mut index: Vec<(u64, u32)> = Vec::new();
+    let mut tabled: Vec<(u64, u32)> = Vec::new();
+    for (at, s) in carry.order.drain(..).chain(fresh.into_iter().map(|s| (now, s))) {
+        if left_to_draws(s) { tabled.push((at, s)) } else { index.push((at, s)) }
+    }
+    let cap = cap as usize;
+    let (taken, index_left, tabled_left): (Vec<(u64, u32)>, Vec<(u64, u32)>, Vec<(u64, u32)>) = if index.len() > cap {
+        if index_all() {
+            (index, Vec::new(), tabled)
+        } else {
+            let left = index.split_off(cap);
+            (index, left, tabled)
+        }
+    } else {
+        let room = (cap - index.len()).min(tabled.len());
+        let rest = tabled.split_off(room);
+        index.append(&mut tabled);
+        (index, Vec::new(), rest)
+    };
+    let oldest = |v: &[(u64, u32)]| v.iter().map(|e| now - e.0).max().unwrap_or(0);
+    note(Note {
+        taken: taken.len(),
+        left: tabled_left.len() + index_left.len(),
+        index_left: index_left.len(),
+        index_oldest: oldest(&index_left),
+        oldest: oldest(&tabled_left).max(oldest(&index_left)),
+    });
+    // The carry again, in (pass, slot) order: the two left runs merged.
+    let (mut a, mut b) = (index_left.into_iter().peekable(), tabled_left.into_iter().peekable());
+    while let (Some(&x), Some(&y)) = (a.peek(), b.peek()) {
+        carry.order.push_back(if x <= y { a.next() } else { b.next() }.expect("peeked"));
+    }
+    carry.order.extend(a.chain(b));
+    for n in 0..carry.order.len() {
+        let s = carry.order[n].1;
+        carry.mark(s, true);
+    }
+    // Taken and left are apart: what is taken leaves the carry.
+    for &(_, s) in &taken {
+        carry.mark(s, false);
+    }
+    // The pass takes its slots in index order, as uncapped.
+    let mut taken: Vec<u32> = taken.into_iter().map(|e| e.1).collect();
+    taken.sort_unstable();
+    taken
+}
+
+/// The cut as it was (`Vec` carry, sorted three times), for the test that the new one
+/// takes and leaves the same.
+#[cfg(test)]
+fn cut_before(carry_in: &mut Vec<(u32, u64)>, passes: &mut u64, due: Vec<u32>, left_to_draws: impl Fn(u32) -> bool) -> Vec<u32> {
+    let cap = cap();
+    if cap == 0 && carry_in.is_empty() {
+        return due;
+    }
+    *passes += 1;
+    let now = *passes;
     let mut all: Vec<(u32, u64)> = due.into_iter().map(|s| (s, now)).collect();
-    if !picked.carry.is_empty() {
-        all.append(&mut picked.carry);
-        // By slot, the oldest first; one of each slot, which keeps its oldest pass.
+    if !carry_in.is_empty() {
+        all.append(carry_in);
         all.sort_unstable();
         all.dedup_by_key(|e| e.0);
     }
@@ -92,7 +203,6 @@ pub(crate) fn cut<C>(
         all.into_iter().partition(|&(s, _)| !left_to_draws(s));
     let cap = cap as usize;
     let mut index_left = Vec::new();
-    // What waits longest is taken first (then by slot), so no slot is left for good.
     let by_age = |v: &mut Vec<(u32, u64)>| v.sort_unstable_by_key(|&(s, at)| (at, s));
     if taken.len() > cap {
         if !index_all() {
@@ -106,19 +216,10 @@ pub(crate) fn cut<C>(
         taken.append(&mut tabled);
         tabled = rest;
     }
-    let oldest = |v: &[(u32, u64)]| v.iter().map(|e| now - e.1).max().unwrap_or(0);
-    note(Note {
-        taken: taken.len(),
-        left: tabled.len() + index_left.len(),
-        index_left: index_left.len(),
-        index_oldest: oldest(&index_left),
-        oldest: oldest(&tabled).max(oldest(&index_left)),
-    });
     let mut carry = index_left;
     carry.append(&mut tabled);
     carry.sort_unstable();
-    picked.carry = carry;
-    // The pass takes its slots in index order, as uncapped.
+    *carry_in = carry;
     let mut taken: Vec<u32> = taken.into_iter().map(|e| e.0).collect();
     taken.sort_unstable();
     taken
@@ -287,7 +388,7 @@ mod tests {
         let none_tabled = |_: u32| false;
         assert_eq!(cut(&mut p, (0..25).collect(), none_tabled), (0..10).collect::<Vec<_>>());
         assert_eq!(p.carry.len(), 15, "index-picked slots carried");
-        assert!(p.carry.iter().all(|&(_, at)| at == 1));
+        assert!(p.carry.by_slot().iter().all(|&(_, at)| at == 1));
         let next = cut(&mut p, vec![5_000, 1], none_tabled);
         assert_eq!(next, (10..20).collect::<Vec<_>>(), "the oldest first, not the lowest slots");
         // A table slot of a high index is not left for good behind new low ones.
@@ -295,9 +396,9 @@ mod tests {
         let all_tabled = |_: u32| true;
         TEST_CAP.set(Some(1));
         assert_eq!(cut(&mut r, vec![900, 901], all_tabled), vec![900]);
-        assert!(r.carry.iter().any(|e| e.0 == 901));
+        assert!(r.carry.by_slot().iter().any(|e| e.0 == 901));
         let mut waited = 0;
-        while r.carry.iter().any(|e| e.0 == 901) {
+        while r.carry.by_slot().iter().any(|e| e.0 == 901) {
             cut(&mut r, vec![waited as u32 % 50, 50 + waited as u32 % 50], all_tabled);
             waited += 1;
             assert!(waited < 5, "slot 901 starved");
@@ -308,7 +409,7 @@ mod tests {
         let tabled = |s: u32| s >= 20;
         let all = cut(&mut q, (0..40).collect(), tabled);
         assert_eq!(all, (0..20).collect::<Vec<_>>(), "every index-picked slot, the cap all used");
-        assert_eq!(q.carry.iter().map(|e| e.0).collect::<Vec<_>>(), (20..40).collect::<Vec<_>>());
+        assert_eq!(q.carry.by_slot().iter().map(|e| e.0).collect::<Vec<_>>(), (20..40).collect::<Vec<_>>());
         TEST_INDEX.set(None);
         TEST_CAP.set(None);
     }
@@ -382,5 +483,48 @@ mod tests {
         }
         assert_eq!(compared, 6);
         TEST_CAP.set(None);
+    }
+
+    /// (round 6 #3) The ordered carry takes and leaves what the sorted one did, pass by pass:
+    /// random due slots (sorted, some waiting already), random table slots that change
+    /// between passes, caps from 1 to above the load, with and without `_INDEX`.
+    #[test]
+    fn the_ordered_carry_cuts_as_the_sorted_one() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for (cap, index) in [(1, false), (7, false), (64, false), (64, true), (300, false), (5000, false), (40, true)] {
+            TEST_CAP.set(Some(cap));
+            TEST_INDEX.set(Some(index));
+            let mut p: Picked<u32> = Picked::new(false);
+            let (mut carry, mut passes) = (Vec::new(), 0u64);
+            for n in 0..400u64 {
+                if n == 300 {
+                    TEST_CAP.set(Some(0));
+                }
+                let mut due: Vec<u32> = (0..next(200)).map(|_| next(3000) as u32).collect();
+                due.sort_unstable();
+                due.dedup();
+                let flip = next(1000);
+                let tabled = move |s: u32| (u64::from(s) * 7 + flip) % 5 < 3;
+                let before = cut_before(&mut carry, &mut passes, due.clone(), tabled);
+                let after = cut(&mut p, due, tabled);
+                assert_eq!(after, before, "cap {cap} index {index} pass {n}: taken");
+                let mut sorted = carry.clone();
+                sorted.sort_unstable();
+                assert_eq!(p.carry.by_slot(), sorted, "cap {cap} index {index} pass {n}: left");
+                assert_eq!(p.cap_passes, passes);
+                let held: std::collections::HashSet<u32> = carry.iter().map(|e| e.0).collect();
+                for s in 0..3100u32 {
+                    assert_eq!(p.carry.has(s), held.contains(&s), "pass {n} slot {s}");
+                }
+            }
+        }
+        TEST_CAP.set(None);
+        TEST_INDEX.set(None);
     }
 }

@@ -76,11 +76,6 @@ pub(super) fn pending<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
     timed(lock, PENDING)
 }
 
-/// The host heap's `made` records.
-pub(crate) fn made<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
-    timed(lock, MADE)
-}
-
 /// Where a title write of slot `index` goes: to the host heap when it is made (`once`), else
 /// queued in `pending` for the host heap's making to replay. With `fast`, a made host heap is
 /// found without `pending`. `between` runs after the first look (tests: the host heap made

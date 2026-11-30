@@ -312,6 +312,7 @@ pub(crate) fn sync_heaps() {
                 let leaving = std::time::Instant::now();
                 host.not_left_to_draws(slots, &mut asked, retries.is_some().then_some(&mut retry_at));
                 sync_parts::since(sync_parts::NOT_LEFT, leaving);
+                host::left_memo::line();
                 if let Some(retries) = &mut retries {
                     retries.after_read(page, retry_at);
                 }

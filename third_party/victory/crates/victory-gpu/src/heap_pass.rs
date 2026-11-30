@@ -59,6 +59,45 @@ pub(crate) fn net_spread() -> u64 {
     NET_SPREAD.get()
 }
 
+/// (heappass, #481; CPU audit r6 #8) `VICTORY_HEAP_NET_LEFT_OUT=1` (Live, off by default): a
+/// spread net's part leaves out the slots left to their draws (a table's lately,
+/// `HostHeap::left_to_draws`), which their draws mirror; they are kept as they are. Each net
+/// put some 131,000 slots, mostly those, into the cap's carry (`left_most` 62,111), which then
+/// drained for some 80 passes. Not identical: the net no longer looks at a table's slot.
+static NET_LEFT_OUT_ON: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_HEAP_NET_LEFT_OUT");
+
+#[cfg(test)]
+thread_local! {
+    static NET_LEFT_OUT_FORCED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn net_left_out() -> bool {
+    #[cfg(test)]
+    if let Some(on) = NET_LEFT_OUT_FORCED.with(std::cell::Cell::get) {
+        return on;
+    }
+    NET_LEFT_OUT_ON.get_bool()
+}
+
+/// Net slots left out since the last line.
+static NET_LEFT_OUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Every 10 s while slots are left out of nets.
+pub(crate) fn net_left_out_line() {
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    match *last {
+        Some(at) if now.duration_since(at) < std::time::Duration::from_secs(10) => return,
+        _ => *last = Some(now),
+    }
+    drop(last);
+    let n = NET_LEFT_OUT.swap(0, std::sync::atomic::Ordering::Relaxed);
+    if n > 0 {
+        tracing::info!("heap pass safety net (VICTORY_HEAP_NET_LEFT_OUT=1): {n} slots left to their draws not looked at in 10 s");
+    }
+}
+
 /// A slot's record in title memory: the tag and two words
 /// (`descriptor::record_at`).
 pub(crate) type Record = [u32; 3];
@@ -187,7 +226,7 @@ pub(crate) struct Picked<C> {
     net_left: Vec<u32>,
     /// Due slots a capped pass left for the next, with the pass of the cap they were first
     /// left at (`crate::heap_pass_cap`).
-    pub(crate) carry: Vec<(u32, u64)>,
+    pub(crate) carry: crate::heap_pass_cap::Carry,
     /// Capped passes so far (`crate::heap_pass_cap`).
     pub(crate) cap_passes: u64,
     net_next: usize,
@@ -195,6 +234,8 @@ pub(crate) struct Picked<C> {
     /// Parts of the net under way: done, and how many in all; whether the last plan took one.
     net_parts: (u32, u32),
     net_took: bool,
+    /// `VICTORY_HEAP_PASS_SPREAD`: written ranges pending ([`spread`]).
+    spread: spread::Spread,
 }
 
 impl<C: Clone> Picked<C> {
@@ -221,12 +262,13 @@ impl<C: Clone> Picked<C> {
             net_in_place: false,
             net_spread: 0,
             net_left: Vec::new(),
-            carry: Vec::new(),
+            carry: crate::heap_pass_cap::Carry::default(),
             cap_passes: 0,
             net_next: 0,
             net_from: 0,
             net_parts: (0, 0),
             net_took: false,
+            spread: spread::Spread::default(),
         }
     }
 
@@ -257,7 +299,7 @@ impl<C: Clone> Picked<C> {
     /// part's index range that held no buffer view at the net's start is let go, the others
     /// are looked at, over what is kept (as [`Picked::look_at_all`] in place does at once).
     /// A slot written meanwhile is looked at as changed; one gone, by the scan of records.
-    fn net_take(&mut self, due: &mut Vec<u32>) {
+    fn net_take(&mut self, due: &mut Vec<u32>, to_draws: &dyn Fn(u32) -> bool) {
         self.net_took = false;
         if self.net_parts.1 == 0 {
             return;
@@ -272,7 +314,14 @@ impl<C: Clone> Picked<C> {
         let mut stale: Vec<u32> = self.slots.range(from..).map(|(&s, _)| s).take_while(in_part).collect();
         stale.extend(self.orphans.range(from..).map(|(&s, _)| s).take_while(in_part));
         stale.retain(|s| part.binary_search(s).is_err());
-        due.extend_from_slice(part);
+        if net_left_out() {
+            // The part's slots left to their draws are not looked at: kept as they are.
+            let before = due.len();
+            due.extend(part.iter().copied().filter(|&s| !to_draws(s)));
+            NET_LEFT_OUT.fetch_add((part.len() - (due.len() - before)) as u64, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            due.extend_from_slice(part);
+        }
         for slot in stale {
             self.forget(slot);
         }
@@ -371,13 +420,28 @@ impl<C: Clone> Picked<C> {
     /// Like [`Picked::plan`], but when `dirty_slots` is `Some(ranges)` only
     /// kept slots and orphans inside those half-open `[lo, hi)` slot ranges
     /// are scanned for past-the-API record changes.
+    #[cfg(test)]
     pub(crate) fn plan_in_ranges(
+        &mut self,
+        changed: Vec<u32>,
+        all: impl FnOnce() -> Vec<u32>,
+        record: impl FnMut(u32) -> Option<Record>,
+        entry: impl Fn(Record) -> Option<u32>,
+        dirty_slots: Option<&[(u32, u32)]>,
+    ) -> Vec<u32> {
+        self.plan_net_left(changed, all, record, entry, dirty_slots, &|_| false)
+    }
+
+    /// [`Picked::plan_in_ranges`], with `left`: whether a slot is left to its draws, which a
+    /// spread net's part then does not take (with `VICTORY_HEAP_NET_LEFT_OUT=1`, [`net_left_out`]).
+    pub(crate) fn plan_net_left(
         &mut self,
         changed: Vec<u32>,
         all: impl FnOnce() -> Vec<u32>,
         mut record: impl FnMut(u32) -> Option<Record>,
         entry: impl Fn(Record) -> Option<u32>,
         dirty_slots: Option<&[(u32, u32)]>,
+        left: &dyn Fn(u32) -> bool,
     ) -> Vec<u32> {
         let pass = self.passes;
         self.passes += 1;
@@ -426,7 +490,7 @@ impl<C: Clone> Picked<C> {
             self.net_start(all);
         }
         let mut due = changed;
-        self.net_take(&mut due);
+        self.net_take(&mut due, left);
         if self.rescan_slices > 1
             && pass > 0
             && let Some(all) = all
@@ -449,7 +513,10 @@ impl<C: Clone> Picked<C> {
             }
         }
         let scan = self.scan_every == 1 || pass.is_multiple_of(self.scan_every);
-        if scan {
+        // `VICTORY_HEAP_PASS_SPREAD`: the written ranges scanned a share a pass (`spread`).
+        let spread_mode = spread::mode();
+        let spread = self.spread_scan(pass, spread_mode, dirty_slots, &mut record, &mut due);
+        if scan && spread.is_none() {
             match dirty_slots {
                 Some(ranges) => {
                     for &(lo, hi) in ranges {
@@ -472,9 +539,8 @@ impl<C: Clone> Picked<C> {
                 }
             }
         }
-        if pass.is_multiple_of(ORPHANS_EVERY) {
-            due.extend(self.orphans.keys().copied());
-        } else if scan {
+        if self.spread_orphans(pass, spread_mode, &mut due) {
+        } else if scan && spread.is_none() {
             match dirty_slots {
                 Some(ranges) => {
                     for &(lo, hi) in ranges {
@@ -679,6 +745,9 @@ impl<C: Clone> Picked<C> {
 /// (feedcard, #88) `VICTORY_HEAP_KEEP_BATCH`: a pass's keeps applied after its makes.
 #[path = "heap_pass_batch.rs"]
 pub(crate) mod batch;
+/// (heappass, #481) `VICTORY_HEAP_PASS_SPREAD`: the every-16th-pass work spread over the passes.
+#[path = "heap_pass_spread.rs"]
+pub(crate) mod spread;
 
 #[cfg(test)]
 mod tests {
@@ -1121,6 +1190,36 @@ mod tests {
         assert!(!p.slots.contains_key(&900), "the slot that held no view at the start was let go");
         assert!(net(&mut p, &heap).is_empty(), "the net is done");
         assert_eq!(p.net_part(), None);
+    }
+
+    /// (`VICTORY_HEAP_NET_LEFT_OUT`) With the switch, a spread net's parts leave out the slots
+    /// left to their draws, and keep what they knew of them; without it, as before.
+    #[test]
+    fn a_spread_net_leaves_slots_left_to_draws_out_with_the_switch() {
+        for on in [false, true] {
+            NET_LEFT_OUT_FORCED.with(|c| c.set(Some(on)));
+            let heap = heap(1000);
+            let mut p = Picked::new(false);
+            p.set_net_spread(128);
+            assert_eq!(pass(&mut p, &heap, vec![], vec![]).len(), 1000);
+            for _ in 1..FULL_EVERY {
+                assert!(pass(&mut p, &heap, vec![], vec![]).is_empty());
+            }
+            let left = |s: u32| s % 3 == 0;
+            let mut seen = Vec::new();
+            while seen.is_empty() || p.net_part().is_some() {
+                p.note_forgotten(Some(&[]));
+                let due = p.plan_net_left(vec![], || (0..1000).collect(), |s| heap.record(s), entry, None, &left);
+                if p.net_part().is_none() {
+                    break;
+                }
+                seen.extend(due);
+            }
+            let want: Vec<u32> = (0..1000).filter(|&s| !on || !left(s)).collect();
+            assert_eq!(seen, want, "on: {on}");
+            assert_eq!(p.views(), 1000, "on: {on}: every slot still kept");
+        }
+        NET_LEFT_OUT_FORCED.with(|c| c.set(None));
     }
 
     /// A spread net ends where the net in place would: same slots, orphans and spans once

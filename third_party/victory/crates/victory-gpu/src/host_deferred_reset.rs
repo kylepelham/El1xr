@@ -28,6 +28,9 @@ impl Deferred {
             refreshed,
             cbv_snapshots,
             refresh_spans,
+            gathered,
+            share_seen,
+            share_after,
             refresh_map,
             rebar_refreshes,
             gpu_writes,
@@ -54,6 +57,9 @@ impl Deferred {
         refreshed.clear();
         cbv_snapshots.clear();
         refresh_spans.clear();
+        *gathered = None;
+        *share_seen = 0;
+        *share_after = 0;
         refresh_map.clear();
         rebar_refreshes.clear();
         gpu_writes.clear();

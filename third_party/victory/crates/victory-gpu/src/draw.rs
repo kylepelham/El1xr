@@ -3261,7 +3261,8 @@ impl State {
         let record = |index: u32| heap.handle(index).map(crate::descriptor::record_at);
         // Always take dirty pages (including on pass 0) so `buffer_written`
         // records its baseline stamps before pass 0 reads every slot.
-        let dirty_slots: Option<Vec<(u32, u32)>> = if ranges.will_scan() {
+        // `VICTORY_HEAP_PASS_SPREAD`: every pass (`heap_pass::spread`).
+        let dirty_slots: Option<Vec<(u32, u32)>> = if ranges.will_scan() || crate::heap_pass::spread::mode() > 0 {
             heap.dirty_buffer_pages()
         } else {
             None
@@ -3293,15 +3294,19 @@ impl State {
             }
             Some(slot_ranges)
         });
-        let slots = ranges.plan_in_ranges(
+        // `VICTORY_HEAP_NET_LEFT_OUT`: a spread net's part leaves slots left to draws out.
+        let slots = ranges.plan_net_left(
             changed,
             || pass_tabled::all(tabled_on, host.buffer_slots(), &tabled),
             record,
             crate::descriptor::record_entry,
             dirty_slots.as_deref(),
+            &|i| host.left_to_draws_now(i),
         );
         // `VICTORY_HEAP_PASS_CAP`: at most N due slots this pass, the rest the next.
+        let cut_began = std::time::Instant::now();
         let slots = crate::heap_pass_cap::cut(ranges, slots, |i| host.left_to_draws_now(i));
+        let cut_us = cut_began.elapsed().as_micros() as u64;
         // Whether the device was there before the pass: a view that removes
         // it is named below.
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -3310,6 +3315,7 @@ impl State {
         HEAP_PASS_PARTS[1].fetch_add(slots.len() as u64, Ordering::Relaxed);
         let mut times = crate::heap_pass_split::Times {
             plan: started.elapsed().as_micros() as u64,
+            cut: cut_us,
             ..Default::default()
         };
         let all = ranges.last_all();
@@ -3538,11 +3544,16 @@ impl State {
                 shadow.refresh(list, from, to - from);
             });
         }
+        let spread_pending = ranges.spread_pending();
         drop(kept);
         times.spans = spanning.elapsed().as_micros() as u64;
         crate::heap_pass_split::line(slots.len(), all, net, threads, counts, copies, times);
         pass_tabled::line();
         crate::heap_span_counts::line();
+        crate::heap_pass::net_left_out_line();
+        if crate::heap_pass::spread::mode() > 0 {
+            crate::heap_pass::spread::line(spread_pending);
+        }
         if threaded {
             pass_threads::line(made_threads);
         }
