@@ -445,6 +445,8 @@ if (-not $NoTunedSettings) {
         VICTORY_READ_BACK_POOL           = '1'         # batch 10 KEEP: committed creations on title threads 172 -> 0 per window
         VICTORY_MERGE_SUBMISSIONS        = '1'         # batch 10 KEEP: batch_flush -1.2..-1.7 ms in four OFF/ON pairs, no visual change
         VICTORY_ALIAS_DIRECT             = '1'         # batch 10 KEEP (picked at boot): alias copies 1.45-1.61 -> 0.50-0.61 ms card time
+        VICTORY_CARD_SKIP_COMPARE        = '1'         # cardbatch r2 live ABAB: card check 2.28 -> 1.84 ms, ours 7.16 -> 6.85 ms, PNGs clean
+        VICTORY_RESIDENT_LINE_SKIP       = '1'         # hitchfree r3: no 30 s whole-address-space walk (0.9-1.7 s each; hitches 3.2x denser inside walks); diag line only
         VICTORY_MENU                     = '1'         # in-game settings menu: F9 (or View+Menu held 1 s); inert while closed
         VICTORY_MENU_PLAYER              = '1'         # F9 opens the player menu (Display/Performance/Game); the full menu is under Advanced
     }

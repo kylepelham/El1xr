@@ -445,6 +445,30 @@ def test_gpud_lets_waiting_card_tests_run_then_takes_the_card_back(tmp_path, mon
     assert held == ["take", "let go", "take", "let go"] and len(launches) == 2
     assert "card tests done" in out
 
+def test_card_tests_get_the_card_at_most_once_a_gap_while_requests_wait(monkeypatch, tmp_path):
+    dev = load_dev()
+    monkeypatch.setattr(dev, "SERVE_DIR", tmp_path / "serve")
+    monkeypatch.setattr(dev, "LOCKS_DIR", tmp_path / "locks")
+    import dev_throttle
+    monkeypatch.setattr(dev_throttle, "card_waiting",
+                        lambda locks, **kw: [4242])
+    now = [1000.0]
+    monkeypatch.setattr(dev_gpud.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(dev_gpud, "_last_yield", [None])
+    queue = tmp_path / "serve" / "queue"
+    queue.mkdir(parents=True)
+    (queue / "20261130T000000000-x.json").write_text("{}")
+    assert dev_gpud.tests_waiting(dev) == [4242], "the first hand-over is at once"
+    dev_gpud._last_yield[0] = now[0]
+    now[0] += dev_gpud.YIELD_GAP_S - 1
+    assert dev_gpud.tests_waiting(dev) == [], "within the gap, while requests wait"
+    now[0] += 2
+    assert dev_gpud.tests_waiting(dev) == [4242], "after the gap"
+    dev_gpud._last_yield[0] = now[0]
+    (queue / "20261130T000000000-x.json").unlink()
+    assert dev_gpud.tests_waiting(dev) == [4242], "nothing queued: at once"
+
+
 def test_direct_game_runs_are_refused_while_gpud_owns_the_card(monkeypatch, capsys):
     dev = load_dev()
     monkeypatch.setenv("ANYXBOXX_GPUD_CHECK", "1")
@@ -659,6 +683,8 @@ def test_worst_case_and_fit():
                                     + 3 * dev_serve.SNAP_WAIT_S)
     assert dev_gpud.fits(live, 100, 100 + dev_gpud.worst_s(live) + dev_gpud.EXIT_MARGIN_S)
     assert not dev_gpud.fits(live, 101, 100 + dev_gpud.worst_s(live) + dev_gpud.EXIT_MARGIN_S)
+    drive = {"script": "teleport=1,2,3@30;teleport=4,5,6@900", "settle": "none", "measure_s": 0, "snaps": 1}
+    assert dev_gpud.worst_s(drive) == dev_serve.SEND_WAIT_S + 10 + dev_serve.TRAINER_WAIT_S + 900 + dev_serve.SNAP_WAIT_S
     cap = dev_gpud.group_cap(30, [live, tp], 900)
     assert cap == 30 + 900 + 2 * dev_gpud.BOOT_EST_S + dev_gpud.EXIT_MARGIN_S + dev_gpud.worst_s(live) + dev_gpud.worst_s(tp)
 
