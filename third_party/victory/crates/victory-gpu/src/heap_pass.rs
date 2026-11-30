@@ -420,6 +420,7 @@ impl<C: Clone> Picked<C> {
     /// Like [`Picked::plan`], but when `dirty_slots` is `Some(ranges)` only
     /// kept slots and orphans inside those half-open `[lo, hi)` slot ranges
     /// are scanned for past-the-API record changes.
+    #[cfg(test)]
     pub(crate) fn plan_in_ranges(
         &mut self,
         changed: Vec<u32>,
