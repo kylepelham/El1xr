@@ -420,10 +420,12 @@ class Server:
         self.elapsed = 0.0
         # (gpud) Hooks: which queued requests this session may take, in order (`pick(paths) -> paths`); why the
         # session should end now that no request is in hand (`should_end(elapsed) -> str | None`); and a request
-        # whose answer waits for the end of its launch (`defer(result, req) -> bool`: True when it took it).
+        # whose answer waits for the end of its launch (`defer(result, req) -> bool`: True when it took it); and a
+        # failed request put back in the queue instead of answered (`requeue(result, req) -> bool`: True when it did).
         self.pick = None
         self.should_end = None
         self.defer = None
+        self.requeue = None
         for old in self.d["inbox"].glob("*"):
             old.unlink()
         self.status("boot")
@@ -717,7 +719,9 @@ class Server:
             self.seq += 1
             job.seq = self.seq
             self._send([f"set {k}=" for k in job.req["set"]])
-        if self.defer is None or not self.defer(job.result, job.req):
+        if error is not None and self.requeue is not None and self.requeue(job.result, job.req):
+            error = f"{error}; queued again"
+        elif self.defer is None or not self.defer(job.result, job.req):
             write_result(self.root, job.result)
             (self.d["queue"] / f"{job.req['id']}.taken").unlink(missing_ok=True)
         self.out(f"DEV serve: request {job.req['id']} {'ok' if error is None else 'FAILED'} in "

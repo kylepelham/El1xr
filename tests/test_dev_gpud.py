@@ -5,6 +5,7 @@ import json
 import os
 import sys
 import time
+import types
 from pathlib import Path
 
 import pytest
@@ -20,10 +21,14 @@ from test_dev_serve import Game, png, saved  # noqa: E402
 from test_dev_train import load_dev  # noqa: E402
 
 
+# The setting names the tests' live requests use, as a real exe holds its settings table's names.
+NAMES = b"VICTORY_AVICTORY_BVICTORY_CVICTORY_KEEP"
+
+
 def worktree(path: Path, exe: bytes = b"exe1", launcher: bytes = b"ps1", age_s: float = 3600) -> Path:
     exe_path = dev_gpud.exe_of(path)
     exe_path.parent.mkdir(parents=True, exist_ok=True)
-    exe_path.write_bytes(exe)
+    exe_path.write_bytes(exe + NAMES)
     exe_path.with_suffix(".pdb").write_bytes(b"pdb")
     (path / "tools").mkdir(parents=True, exist_ok=True)
     (path / "tools" / "lancer_victory.ps1").write_bytes(launcher)
@@ -109,7 +114,7 @@ def test_a_snapshot_copies_exe_pdb_and_launcher_once_per_build_and_prunes_old_on
     bins = dev_gpud.Bins(tmp_path / "bin", train)
     first = bins.for_build(train)
     assert first.name.startswith("train-") and (first / "ready").is_file()
-    assert (first / "target" / "release" / "victory.exe").read_bytes() == b"exe1"
+    assert (first / "target" / "release" / "victory.exe").read_bytes() == b"exe1" + NAMES
     assert (first / "target" / "release" / "victory.pdb").is_file()
     assert (first / "tools" / "lancer_victory.ps1").read_bytes() == b"ps1"
     assert bins.for_build(train) == first and bins.pending() is None
@@ -119,7 +124,7 @@ def test_a_snapshot_copies_exe_pdb_and_launcher_once_per_build_and_prunes_old_on
     worktree(train, exe=b"exe2")
     assert bins.pending() is not None
     second = bins.for_build(train)
-    assert second != first and (second / "target" / "release" / "victory.exe").read_bytes() == b"exe2"
+    assert second != first and (second / "target" / "release" / "victory.exe").read_bytes() == b"exe2" + NAMES
     assert first.is_dir(), "the old copy stays until pruned"
     for i in range(5):
         worktree(train, exe=f"exe{i + 3}".encode())
@@ -469,6 +474,55 @@ def test_card_tests_get_the_card_at_most_once_a_gap_while_requests_wait(monkeypa
     assert dev_gpud.tests_waiting(dev) == [4242], "nothing queued: at once"
 
 
+
+def card_clock(monkeypatch, timeline):
+    """time for _let_tests_run/_drain_card_tests: each sleep is 2 s; `timeline(t) -> (waiting, running)`."""
+    tick = [0.0]
+    monkeypatch.setattr(dev_gpud.time, "monotonic", lambda: tick[0])
+    monkeypatch.setattr(dev_gpud.time, "sleep", lambda s: tick.__setitem__(0, tick[0] + s))
+    monkeypatch.setattr(dev_gpud, "_card_pids", lambda dev: timeline(tick[0]))
+    monkeypatch.setattr(dev_gpud, "_last_yield", [None])
+    return tick
+
+
+def test_a_hand_over_ends_once_its_cohort_has_started_while_requests_wait(monkeypatch, tmp_path):
+    root = tmp_path / "serve"
+    submit_at(root, 1.0, script="teleport=1,2,3")
+    # 1 and 2 wait at the hand-over, 3 joins at 10 s; 1 starts at 4 s, 2 and 3 at 30 s; 4 asks at 25 s and
+    # keeps asking (a stream of gates), 1-3 run until 200 s.
+
+    def timeline(t):
+        waiting = [p for p, start in ((1, 4), (2, 30), (3, 30)) if t < start and (p != 3 or t >= 10)]
+        waiting += [4] if t >= 25 else []
+        running = [p for p, start in ((1, 4), (2, 30), (3, 30)) if start <= t < 200]
+        return waiting, running
+
+    tick = card_clock(monkeypatch, timeline)
+    lines = []
+    dev = types.SimpleNamespace()
+    dev_gpud._let_tests_run(dev, root, {}, 1, lines.append)
+    assert tick[0] == 30.0, "back as soon as 1-3 have started, not when 4 stops asking"
+    assert "card tests [1, 2, 3] started" in lines[-1]
+    assert dev_gpud._last_yield[0] == 30.0
+    dev_gpud._drain_card_tests(dev, root, {}, 1, lines.append)
+    assert tick[0] == 200.0, "the started ones finish before the next launch"
+    assert "ended after 170 s" in lines[-1]
+
+
+def test_with_nothing_queued_a_hand_over_lasts_until_the_card_is_quiet(monkeypatch, tmp_path):
+    root = tmp_path / "serve"
+    (root / "queue").mkdir(parents=True)
+
+    def timeline(t):
+        return ([1] if t < 4 else []) + ([4] if 25 <= t < 40 else []), ([1] if 4 <= t < 60 else [])
+
+    tick = card_clock(monkeypatch, timeline)
+    lines = []
+    dev_gpud._let_tests_run(types.SimpleNamespace(), root, {}, 1, lines.append)
+    assert tick[0] == 66.0 and "card tests done" in lines[-1]
+    dev_gpud._drain_card_tests(types.SimpleNamespace(), root, {}, 1, lines.append)
+    assert tick[0] == 66.0, "nothing running: no wait"
+
 def test_direct_game_runs_are_refused_while_gpud_owns_the_card(monkeypatch, capsys):
     dev = load_dev()
     monkeypatch.setenv("ANYXBOXX_GPUD_CHECK", "1")
@@ -742,3 +796,153 @@ def test_a_live_request_too_long_for_any_base_launch_is_refused_not_left_waiting
     long = submit_at(root, 1.0, sets={"VICTORY_A": "1"}, settle="none", measure=4000)
     ok = submit_at(root, 2.0, sets={"VICTORY_A": "1"}, settle="none", measure=20)
     assert [r["id"] for _, r in dev_gpud.too_long(root, 3600 + 300)] == [long["id"]] and ok
+
+
+def test_a_live_request_for_a_setting_the_build_lacks_waits_for_a_train_build_that_knows_it(
+        tmp_path, monkeypatch, capsys):
+    reqs = {}
+
+    def script(n, mon, game):
+        root = mon.server.root
+        train = tmp_path / "train"
+        if n == 1:
+            reqs["new"] = submit_at(root, time.time() - 50, sets={"VICTORY_NEW": "1"}, settle="none")
+            reqs["a"] = submit_at(root, time.time(), sets={"VICTORY_A": "1"}, settle="none")
+            t = serve_some(mon, game)
+            assert result(root, reqs["a"]["id"])["ok"], "the known one is served at once"
+            held = json.loads((root / "queue" / f"{reqs['new']['id']}.json").read_text())
+            assert held["deferred"]["unknown"] == ["VICTORY_NEW"] and held["queued_at"] == reqs["new"]["queued_at"]
+            assert not (root / "results" / f"{reqs['new']['id']}.json").exists()
+            status = "\n".join(dev_gpud.status_lines(root, train))
+            assert "deferred (waiting for a train build that knows their settings): 1" in status
+            assert f"{reqs['new']['id']} j unknown VICTORY_NEW" in status
+            assert dev_gpud.etas(root, None, train) == [], "not counted as queued work"
+            mon.feed("", t + 5)
+            assert mon.ended is None, "idle base session, no newer build: it carries on"
+            worktree(train, exe=b"exe2VICTORY_NEW")
+            mon.feed("", t + 40)
+            assert "knows the settings of deferred request(s)" in mon.ended["why"]
+            return {"boot_s": 28.0}
+        (root / "stop").write_text("stop")
+        serve_some(mon, game)
+        return {"boot_s": 27.0}
+
+    rc, root, launches = daemon(tmp_path, monkeypatch, script)
+    out = capsys.readouterr().out
+    assert rc == 0 and len(launches) == 2, out
+    r = result(root, reqs["new"]["id"])
+    assert r["ok"] and "deferred" not in r, "served on the new train build"
+    assert "does not know VICTORY_NEW" in out and "queued again" in out
+
+
+def test_a_refusal_for_an_unknown_setting_defers_the_request_off_that_build(tmp_path, monkeypatch, capsys):
+    reqs = {}
+
+    def script(n, mon, game):
+        root = mon.server.root
+        # The exe holds VICTORY_ZZ, so the name check passes VICTORY_Z; the game refuses it.
+        exe = Path(mon.server.facts["session"]["bin"]) / "target" / "release" / "victory.exe"
+        exe.write_bytes(exe.read_bytes() + b"VICTORY_ZZ")
+        reqs["z"] = submit_at(root, time.time(), sets={"VICTORY_Z": "1"}, settle="none")
+        game = Game(root, refuse=("set VICTORY_Z",), why="line 1: no setting is called VICTORY_Z")
+        (root / "stop").write_text("stop")
+        serve_some(mon, game)
+        return {"boot_s": 28.0}
+
+    rc, root, launches = daemon(tmp_path, monkeypatch, script)
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    path = root / "queue" / f"{reqs['z']['id']}.json"
+    held = json.loads(path.read_text())
+    bin_name = held["deferred"]["bin"]
+    assert held["deferred"]["refused_in"] == [bin_name] and held["deferred"]["unknown"] == ["VICTORY_Z"]
+    assert not (root / "results" / f"{reqs['z']['id']}.json").exists() and not path.with_suffix(".taken").exists()
+    assert "refused VICTORY_Z (unknown)" in out
+    known = dev_gpud.Known()
+    exe = root / "bin" / bin_name / "target" / "release" / "victory.exe"
+    assert dev_gpud.release_deferred(root, exe, bin_name, known) == ([], []), "not again on the build that refused"
+    assert dev_gpud.release_deferred(root, exe, "train-newer", known) == ([reqs["z"]["id"]], [])
+    assert "deferred" not in json.loads(path.read_text())
+    dev_gpud.defer(root, path, json.loads(path.read_text()), ["VICTORY_Z"], "train-x")
+    assert dev_gpud.release_deferred(root, tmp_path / "none.exe", "train-y", known,
+                                     now=time.time() + dev_gpud.DEFER_MAX_S + 1) == ([], [reqs["z"]["id"]])
+    assert "no train build knew VICTORY_Z" in result(root, reqs["z"]["id"])["error"] and not path.exists()
+
+
+def test_a_refusal_for_a_known_setting_or_a_mix_still_fails():
+    called = "set VICTORY_Z=1: line 1: no setting is called VICTORY_Z"
+    assert dev_gpud.only_unknown({"refused": [called]}) == ["VICTORY_Z"]
+    assert dev_gpud.only_unknown({"refused": [called, "set VICTORY_A=1: VICTORY_A is Restart, not Live"]}) == []
+    assert dev_gpud.only_unknown({}) == []
+
+
+def test_a_group_whose_launches_serve_nothing_twice_is_failed_not_relaunched(tmp_path, monkeypatch, capsys):
+    reqs = {}
+
+    def script(n, mon, game):
+        root = mon.server.root
+        if n == 1:
+            reqs["a"] = submit_at(root, time.time(), session=SESSION, settle="none")
+            reqs["b"] = submit_at(root, time.time(), session=SESSION, measure=5)
+            serve_some(mon, game)
+            return {"boot_s": 28.0}
+        if n in (2, 3):
+            return {}  # the world never comes: the cap ends the launch with nothing served
+        (root / "stop").write_text("stop")
+        serve_some(mon, game, n=2)
+        return {"boot_s": 26.0}
+
+    rc, root, launches = daemon(tmp_path, monkeypatch, script)
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert [x["restart"] for x in launches] == [None, "1", "1", None], "two empty launches, then the base"
+    for k in "ab":
+        r = result(root, reqs[k]["id"])
+        assert not r["ok"] and "served no request in 2 launches in a row" in r["error"]
+        assert "gpud_2.log" in r["error"] and "gpud_3.log" in r["error"]
+    assert "served nothing (cap)" in out and "1x in a row" in out and "2x in a row" in out
+
+
+def test_a_worktree_exe_older_than_its_last_commit_is_refused(tmp_path):
+    exe = dev_gpud.exe_of(tmp_path)
+    assert "does not exist" in dev_gpud.stale_build(tmp_path, 0.0)
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"MZ")
+    os.utime(exe, (1000.0, 1000.0))
+    assert dev_gpud.stale_build(tmp_path, 999.0) is None
+    assert "older than" in dev_gpud.stale_build(tmp_path, 1001.0)
+
+
+def test_a_base_session_busy_with_live_asks_still_hands_the_card_to_waiting_tests(tmp_path, monkeypatch, capsys):
+    gate = {"waiting": False, "handed": 0}
+    monkeypatch.setattr(dev_gpud, "tests_waiting", lambda dev: [4242] if gate["waiting"] else [])
+
+    def let_run(*a):
+        gate["handed"] += 1
+        gate["waiting"] = False
+
+    monkeypatch.setattr(dev_gpud, "_let_tests_run", let_run)
+    monkeypatch.setattr(dev_gpud, "_drain_card_tests", lambda *a: None)
+    ids = []
+
+    def script(n, mon, game):
+        root = mon.server.root
+        if n == 1:
+            ids.extend(submit_at(root, time.time() + i, sets={"VICTORY_A": "1"}, settle="none")["id"] for i in range(200))
+            mon.feed(window(), 30.0)
+            t = 30.0
+            while not mon.ended and t < 400:
+                t += 1
+                gate["waiting"] = t >= 100
+                mon.feed(game.answer(), t)
+            assert mon.ended and "card tests waiting" in mon.ended["why"], mon.ended
+            assert t >= 30 + dev_gpud.TESTS_MIN_UP_S and t < 30 + dev_gpud.TESTS_MIN_UP_S + 30, t
+            assert mon.server.served, "it served live asks first"
+            return {"boot_s": 28.0}
+        (root / "stop").write_text("stop")
+        serve_some(mon, game, n=1)
+        return {"boot_s": 27.0}
+
+    rc, root, launches = daemon(tmp_path, monkeypatch, script)
+    assert rc == 0 and len(launches) == 2 and gate["handed"] == 1, capsys.readouterr().out
+    assert len(list((root / "queue").glob("*.json"))) > 40, "asks were still queued when it handed over"

@@ -60,7 +60,7 @@ fn hardware() -> Option<ID3D12Device> {
         let name = String::from_utf16_lossy(&desc.Description);
         println!("adapter: {}", name.trim_end_matches('\0'));
         let mut device: Option<ID3D12Device> = None;
-        D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
+        crate::no_card::D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
         device
     }
 }
