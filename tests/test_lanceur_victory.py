@@ -189,7 +189,6 @@ REGLAGES = {
     "VICTORY_TRAINER_PLACE": "1",
     "VICTORY_MENU_V2": "1",
     "VICTORY_REFUSAL_RELIEF": "1",
-    "VICTORY_UPLOAD_REFUSAL_SURVIVE": "1",
     "VICTORY_ASYNC_SUBMIT": "1",
 }
 # -Quality, par-dessus la table (lu dans le bloc `if ($Quality)` du lanceur).
