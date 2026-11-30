@@ -312,4 +312,54 @@ mod tests {
         assert_eq!(pick(Some(9), 9, keep, &subs(&[(7, 9)]), 9), (ALL & !(1 << 7), None));
         assert_eq!(pick(Some(8), 8, None, &subs(&[(2, 8), (7, 8)]), 0).0, 0);
     }
+
+    /// `cargo test -p victory-gpu --release --lib watch::heap_4k::tests::take_cost -- --ignored
+    /// --nocapture`: one take of a 32 MiB write-watched heap with 500 64 KiB pages written
+    /// before and 4 written since the last take: the asking (`writes`) against the walk.
+    #[test]
+    #[ignore = "CPU microbenchmark"]
+    fn take_cost() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        const PAGES: usize = 512;
+        // SAFETY: a fresh write-watched allocation, written below only.
+        let at = unsafe {
+            VirtualAlloc(std::ptr::null(), PAGES * PAGE, MEM_RESERVE | MEM_COMMIT | 0x200000, PAGE_READWRITE)
+        } as usize;
+        assert!(at != 0);
+        let write = |page: usize| unsafe { ((at + page * PAGE) as *mut u8).write_volatile(1) };
+        for page in 0..500 {
+            write(page);
+        }
+        let tracked = track(at, PAGES * PAGE, true).expect("tracked");
+        tracked.take(at, at + PAGES * PAGE);
+        let rounds = 2000;
+        let (mut t_ask, mut t_take, mut t_4k) = (0f64, 0f64, 0f64);
+        for r in 0..rounds {
+            for k in 0..4 {
+                write((r * 7 + k * 101) % PAGES);
+            }
+            let t = std::time::Instant::now();
+            std::hint::black_box(writes(at, at + PAGES * PAGE, true));
+            t_ask += t.elapsed().as_secs_f64();
+            for k in 0..4 {
+                write((r * 7 + k * 101 + 3) % PAGES);
+            }
+            let t = std::time::Instant::now();
+            std::hint::black_box(tracked.take(at, at + PAGES * PAGE));
+            t_take += t.elapsed().as_secs_f64();
+            for k in 0..4 {
+                write((r * 7 + k * 101 + 5) % PAGES);
+            }
+            let t = std::time::Instant::now();
+            std::hint::black_box(tracked.take_4k_pages(at, at + PAGES * PAGE));
+            t_4k += t.elapsed().as_secs_f64();
+        }
+        let us = |t: f64| t / rounds as f64 * 1e6;
+        eprintln!(
+            "take of a 32 MiB heap: writes() alone {:.1} us, take {:.1} us, take_4k_pages {:.1} us",
+            us(t_ask),
+            us(t_take),
+            us(t_4k)
+        );
+    }
 }
