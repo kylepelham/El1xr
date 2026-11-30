@@ -327,7 +327,7 @@ pub(crate) fn log() {
     static PROFILE: std::sync::Once = std::sync::Once::new();
     PROFILE.call_once(|| {
         if let Some(why) = victory_core::settings::get("VICTORY_LOW_MEMORY_PROFILE").filter(|w| !w.is_empty()) {
-            tracing::info!("low-memory profile on: {why} (pool slack, idle evict, staging hold, library cap; VICTORY_LOW_MEMORY=0 turns it off)");
+            tracing::info!("low-memory profile on: {why} (library cap 512 MB, pool slack under 8 GB free commit, refusal relief; VICTORY_LOW_MEMORY=0 turns it off)");
         }
     });
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};

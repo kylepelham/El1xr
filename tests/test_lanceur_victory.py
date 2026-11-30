@@ -905,9 +905,7 @@ def test_a_run_leaves_the_calling_powershell_environment_as_it_found_it(tmp_path
 
 
 PROFIL_MEMOIRE_BASSE = {
-    "VICTORY_LIBRARY_CAP_MB": "512", "VICTORY_POOL_SLACK_MB": "65536", "VICTORY_STAGING_HOLD_MS": "2000",
-    "VICTORY_IDLE_EVICT_S": "5", "VICTORY_IDLE_EVICT_MB": "0", "VICTORY_TEXTURE_STAGE_MB": "192",
-    "VICTORY_LIST_POOL_MB": "256", "VICTORY_CARD_WINDOW_UPLOAD_MB": "256", "VICTORY_REFUSAL_RELIEF": "1",
+    "VICTORY_LIBRARY_CAP_MB": "512", "VICTORY_POOL_SLACK_MB": "8192", "VICTORY_REFUSAL_RELIEF": "1",
 }
 ECHO_MEMOIRE = (*PROFIL_MEMOIRE_BASSE, "VICTORY_LOW_MEMORY_PROFILE")
 
@@ -927,7 +925,7 @@ def test_low_memory_profile_turns_on_under_96_gb_of_commit(tmp_path, faux_outil)
     fini, _, _, _ = _lancer(tmp_path, faux_outil, echo=ECHO_MEMOIRE,
                             memoire={"EL1XR_TEST_RAM_MB": "65536", "EL1XR_TEST_COMMIT_MB": "81920"})
     valeurs = _valeurs(fini.stdout)
-    assert valeurs["VICTORY_POOL_SLACK_MB"] == "65536"
+    assert valeurs["VICTORY_POOL_SLACK_MB"] == "8192"
     assert valeurs["VICTORY_LOW_MEMORY_PROFILE"].startswith("commit limit 81920 MB")
 
 
@@ -935,26 +933,25 @@ def test_low_memory_profile_stays_off_on_a_big_pc_and_can_be_forced(tmp_path, fa
     fini, _, _, _ = _lancer(tmp_path / "grand", faux_outil, echo=ECHO_MEMOIRE)
     valeurs = _valeurs(fini.stdout)
     assert valeurs["VICTORY_POOL_SLACK_MB"] == "unset" and valeurs["VICTORY_LOW_MEMORY_PROFILE"] == "unset"
-    assert valeurs["VICTORY_TEXTURE_STAGE_MB"] == "512"
     assert "Low-memory profile" not in fini.stdout
 
     fini, _, _, _ = _lancer(tmp_path / "force", faux_outil, echo=ECHO_MEMOIRE,
                             memoire={"VICTORY_LOW_MEMORY": "1", "EL1XR_TEST_RAM_MB": "131072"})
     valeurs = _valeurs(fini.stdout)
-    assert valeurs["VICTORY_IDLE_EVICT_S"] == "5"
+    assert valeurs["VICTORY_LIBRARY_CAP_MB"] == "512"
     assert valeurs["VICTORY_LOW_MEMORY_PROFILE"] == "forced on (VICTORY_LOW_MEMORY=1)"
 
     fini, _, _, _ = _lancer(tmp_path / "eteint", faux_outil, echo=ECHO_MEMOIRE,
                             memoire={"VICTORY_LOW_MEMORY": "0", "EL1XR_TEST_RAM_MB": "16384"})
-    assert _valeurs(fini.stdout)["VICTORY_IDLE_EVICT_S"] == "unset"
+    assert _valeurs(fini.stdout)["VICTORY_POOL_SLACK_MB"] == "unset"
 
 
 def test_override_wins_over_the_low_memory_profile(tmp_path, faux_outil):
-    fini, _, _, _ = _lancer(tmp_path, faux_outil, echo=("VICTORY_IDLE_EVICT_S", "VICTORY_LIBRARY_CAP_MB"),
-                            commande="-Override @{ VICTORY_IDLE_EVICT_S = '0' }",
+    fini, _, _, _ = _lancer(tmp_path, faux_outil, echo=("VICTORY_POOL_SLACK_MB", "VICTORY_LIBRARY_CAP_MB"),
+                            commande="-Override @{ VICTORY_POOL_SLACK_MB = '0' }",
                             memoire={"EL1XR_TEST_RAM_MB": "31744", "EL1XR_TEST_COMMIT_MB": "62690"})
     valeurs = _valeurs(fini.stdout)
-    assert valeurs == {"VICTORY_IDLE_EVICT_S": "0", "VICTORY_LIBRARY_CAP_MB": "512"}
+    assert valeurs == {"VICTORY_POOL_SLACK_MB": "0", "VICTORY_LIBRARY_CAP_MB": "512"}
 
 
 def test_launcher_keeps_crlf_line_endings():

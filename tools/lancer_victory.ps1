@@ -509,15 +509,10 @@ $lowMemoryWhy = if ($env:VICTORY_LOW_MEMORY -eq '1') {
     ''
 }
 if ($lowMemoryWhy) {
+    # Kept to what measured safe (r29 5090 pair: the wider set cost fps and saved nothing; idle evict let nothing go).
     $lowMemory = [ordered]@{
-        VICTORY_LIBRARY_CAP_MB        = '512'       # pipeline library file and its save buffer stay small (Joe: 698 MB)
-        VICTORY_POOL_SLACK_MB         = '65536'     # every pool keeps 1 empty 64 MB block instead of 4-16, trimmed every 5 s
-        VICTORY_STAGING_HOLD_MS       = '2000'      # kept staging buffers go after 2 s out of use (never a null slot)
-        VICTORY_IDLE_EVICT_S          = '5'         # host textures idle 5 s go (Joe: filled idle but held 2.5 GB); made again on a read
-        VICTORY_IDLE_EVICT_MB         = '0'         # ... always, not only under 6 GB free commit
-        VICTORY_TEXTURE_STAGE_MB      = '192'       # texture staging pool (as -Quality)
-        VICTORY_LIST_POOL_MB          = '256'       # list scratch pool (as -Quality)
-        VICTORY_CARD_WINDOW_UPLOAD_MB = '256'       # window upload slabs kept (512 by default)
+        VICTORY_LIBRARY_CAP_MB        = '512'       # pipeline library file and its save buffer stay small (Joe: 698 MB + a 727 MB save)
+        VICTORY_POOL_SLACK_MB         = '8192'      # under 8 GB free commit every pool keeps 1 empty 64 MB block (Joe: 12 kept, 768 MB)
         VICTORY_REFUSAL_RELIEF        = '1'         # pools give empty blocks back on a refusal
     }
     foreach ($name in $lowMemory.Keys) {
