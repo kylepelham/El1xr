@@ -2103,3 +2103,25 @@ def test_recover_keeps_the_answer_of_a_group_request_already_served(tmp_path):
     assert s["ok"] and s["measure"]["fps"] == 31 and "no launch numbers" in s["notes"][-1]
     h = json.loads((root / "results" / f"{hand['id']}.json").read_text())
     assert not h["ok"] and "gpud stopped while serving it" in h["error"]
+
+
+def test_gpud_measure_max_s_caps_a_long_measure_and_says_so(tmp_path):
+    root = tmp_path / "serve"
+    s = server(tmp_path, root)
+    s.measure_max_s = 30.0
+    game = Game(root)
+    r = submit(root, sets={"VICTORY_A": "1"}, measure=90)
+    s.feed(window(), 30.0)
+    s.feed(game.answer(), 31.0)
+    for t in range(36, 70, 5):
+        s.feed(pace(), float(t))
+    res = result(root, r["id"])
+    assert res["ok"] and res["measure_capped"] == {"asked_s": 90.0, "measured_s": 30.0}
+    assert res["phases_s"]["measure"] <= 35
+    short = submit(root, sets={"VICTORY_A": "1"}, measure=20)
+    game.answer()
+    s.feed(window(), 80.0)
+    s.feed(game.answer(), 81.0)
+    for t in range(86, 110, 5):
+        s.feed(pace(), float(t))
+    assert "measure_capped" not in result(root, short["id"])

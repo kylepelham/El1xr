@@ -1258,6 +1258,7 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
                  "base_env": base_env}
         server = dev_serve.Server(root, float("inf"), snap_dir, facts, out=out, ready_s=args.ready_s)
         server.same_spot = not args.no_same_spot
+        server.measure_max_s = float(getattr(args, "measure_max_s", 0) or 0)
         server.hold = never_wanted_hold(overrides, out)
         if server.hold is None:
             facts["never_wanted_off"] = "VICTORY_TRAINER_DIRECT is not 1 in this launch (base.env)"
