@@ -166,6 +166,7 @@ fn weapons_list_by_group_and_say_why_they_cannot_give() {
     );
     let rows = labels(&menu, &m);
     assert_eq!(rows[0], "Carrying");
+    assert_ne!(menu.selected, 0, "the cursor skips the readout");
     assert!(
         rows.contains(&"Pistols".to_string()) && rows.contains(&"Rifles".to_string()),
         "{rows:?}"

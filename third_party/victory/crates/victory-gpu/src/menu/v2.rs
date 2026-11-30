@@ -645,7 +645,19 @@ impl Nav {
             }
             _ => return false,
         }
+        self.fix_cursor(menu, model);
         true
+    }
+
+    /// Keeps the cursor on a row that can be selected (a page may open on a readout).
+    fn fix_cursor(&self, menu: &mut Menu, model: &dyn MenuModel) {
+        if !menu.open || menu.advanced {
+            return;
+        }
+        let lines = self.lines(model);
+        if lines.get(menu.selected).is_none_or(|l| !l.selectable()) {
+            menu.selected = lines.iter().position(Line::selectable).unwrap_or(0);
+        }
     }
 }
 
