@@ -632,6 +632,7 @@ class Monitor:
         self.server = server
         self.group = group
         self.fed = threading.Event()
+        self.fed_lock = threading.Lock()
 
     @property
     def ended(self) -> dict | None:
@@ -641,7 +642,9 @@ class Monitor:
         return self.server.summary()
 
     def feed(self, text: str, elapsed: float) -> str | None:
-        self.fed.set()
+        if not self.fed.is_set():
+            with self.fed_lock:
+                self.fed.set()
         if self.group is not None and self.group.until is not None:
             self.group.until.feed(text, elapsed)
         return self.server.feed(text, elapsed)
@@ -656,8 +659,9 @@ def heartbeat(monitor: Monitor, every_s: float = HEARTBEAT_S):
 
     def beat() -> None:
         while not stop.is_set() and not monitor.fed.is_set():
-            with contextlib.suppress(OSError):
-                monitor.server.status("starting")
+            with monitor.fed_lock, contextlib.suppress(OSError):
+                if not monitor.fed.is_set():
+                    monitor.server.status("starting")
             stop.wait(every_s)
 
     t = threading.Thread(target=beat, daemon=True)
