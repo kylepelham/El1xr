@@ -22,7 +22,9 @@ served in these phases, each read back from the game log:
    reads (`dstorage: last 5 s ... mb_per_s=`) fell to at most max(STREAM_IDLE_MBS, half the peak since the
    steps) for STREAM_QUIET_WINDOWS windows in a row, at least STREAM_MIN_S after the steps; `steady`
    (the default with --steady S): S seconds of steady pacing windows in a row (`dev_until` steady); `none`
-   (the default for a request that does not move the player). At most SETTLE_WAIT_S, then `settled=no`.
+   (the default for a request that does not move the player). At most SETTLE_WAIT_S, then `settled=no` and
+   `settle_timeout_s`. `same_spot`: the request's script only places the player (PLACE_STEPS) where the last
+   request left them and its settle is the default `streaming`: 1 and 2 skip the script, 3 is skipped.
 4. snap: one PNG at the next present, copied to SERVE_DIR/results/<id>/.
 5. measure: the pacing windows logged over measure_s seconds: fps, p50/p99/max frame ms, frames over 100 ms.
    With `abab` (`ask --abab VICTORY_X=A,B`), 4 and 5 are segments instead: one Live switch flipped A, B, A, B, ...,
@@ -70,7 +72,13 @@ ALIVE_S = 15.0
 SNAP_WAIT_S = 30.0
 SEND_WAIT_S = 20.0
 TRAINER_WAIT_S = 120.0
-SETTLE_WAIT_S = 120.0
+# 22 of 409 requests (2026-11-30) waited the old 120 s cap: a streaming settle that has not ended in 45 s goes on
+# (`settled=no`, `settle_timeout_s` in the result) rather than hold the card.
+SETTLE_WAIT_S = 45.0
+# Trainer steps that leave the player where a teleport put them (`placement`): a request whose script is only
+# these, the same as the one the last request left the player at, is served there without the script or a settle.
+PLACE_STEPS = ("teleport", "tp", "spot", "time", "weather", "heading", "freeze", "pause", "where", "state", "god",
+               "invincible", "wanted", "health")
 SETTLES = ("streaming", "steady", "none")
 STREAM_IDLE_MBS = 15.0
 STREAM_DROP = 0.5
@@ -104,6 +112,15 @@ SNAP_SAVED_RE = re.compile(r"snap saved path=(.+?\.png)")
 def teleports(script: str | None) -> bool:
     """Whether a trainer script moves the player (teleport= or spot=)."""
     return any(t.strip().lower().startswith(("teleport=", "spot=")) for t in (script or "").split(";"))
+
+
+def placement(script: str | None) -> str | None:
+    """A script that moves the player and does nothing else (PLACE_STEPS only), its steps without their `@` times,
+    as `same spot` compares it; None for any other script."""
+    steps = [p.partition("@")[0].strip() for p in (script or "").split(";") if p.strip()]
+    if not teleports(script) or any(s.split("=", 1)[0].strip().lower() not in PLACE_STEPS for s in steps):
+        return None
+    return ";".join(steps)
 
 
 def picture(path: Path) -> str | None:
@@ -239,7 +256,8 @@ def make_request(job: str, script: str | None, sets: dict[str, str], steady_s: f
     stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime(now)) + f"{int(now * 1000) % 1000:03d}"
     rid = f"{stamp}-{re.sub(r'[^A-Za-z0-9_-]', '_', job)[:24]}"
     req = {"id": rid, "job": job, "priority": priority, "script": script or "", "set": dict(sets),
-           "unset": list(unset), "settle": settle_mode(script, steady_s, settle), "steady_s": steady_s, "snap": snap,
+           "unset": list(unset), "settle": settle_mode(script, steady_s, settle), "settle_given": bool(settle),
+           "steady_s": steady_s, "snap": snap,
            "snaps": snaps, "measure_s": measure_s, "grep": grep or "", "timeout_s": timeout_s, "queued_at": now}
     if session:
         req["session"] = session
@@ -402,6 +420,7 @@ class Job:
     measure_from: float = 0.0
     marks: dict[str, float] = field(default_factory=dict)
     flip: dev_abab.Flip | None = None
+    same_spot: bool = False
 
 
 class Server:
@@ -444,6 +463,10 @@ class Server:
         self.should_end = None
         self.defer = None
         self.requeue = None
+        # Where the last request left the player (`placement` of its script) while nothing since moved them; a
+        # request placing them there again skips its script and settle when `same_spot` (gpud --no-same-spot).
+        self.spot: str | None = None
+        self.same_spot = True
         for old in self.d["inbox"].glob("*"):
             old.unlink()
         self.status("boot")
@@ -613,7 +636,12 @@ class Server:
             lines = [f"mark request {req['id']} begin"]
             lines += [f"set {k}={v}" for k, v in req.get("set", {}).items()]
             lines += [f"set {k}=" for k in req.get("unset", [])]
-            if req.get("script"):
+            place = placement(req.get("script"))
+            if (self.same_spot and place is not None and place == self.spot and req.get("settle") == "streaming"
+                    and not req.get("settle_given")):
+                self.job.same_spot = True
+                self.job.result["same_spot"] = place
+            elif req.get("script"):
                 lines.append(f"script {req['script']}")
                 self.job.trainer = Trainer.of(req["script"])
             self._send(lines)
@@ -657,6 +685,8 @@ class Server:
                     if job.trainer.failed:
                         job.result["trainer_failed"] = job.trainer.failed
                 mode = req.get("settle") or ("steady" if float(req.get("steady_s", 0)) > 0 else "none")
+                if job.same_spot:
+                    mode = "same_spot"
                 job.result["settle"] = mode
                 if mode == "steady":
                     job.steady = dev_until.Until([dev_until.Cond("steady", float(req["steady_s"]))])
@@ -672,6 +702,10 @@ class Server:
                     or job.streaming is not None and job.streaming.done_at is not None)
             if done or took() > SETTLE_WAIT_S:
                 job.result["settled"] = done
+                if not done:
+                    job.result["settle_timeout_s"] = SETTLE_WAIT_S
+                    self.out(f"DEV serve: request {req['id']} settle ({job.result['settle']}) not done in "
+                             f"{SETTLE_WAIT_S:.0f} s: going on")
                 if job.streaming is not None:
                     job.result["settle_mbs"] = job.streaming.mbs
                 if req.get("abab"):
@@ -824,6 +858,9 @@ class Server:
         self._next(job, "done", self.elapsed)
         job.result.update(ok=error is None, error=error, served_s=round(self.elapsed - job.started, 1),
                           at_s=round(self.elapsed, 1), log=self.facts.get("log"))
+        if job.req.get("script"):
+            ok = error is None and not job.result.get("trainer_failed")
+            self.spot = placement(job.req["script"]) if ok else None
         if job.req.get("grep"):
             dest = self.d["results"] / job.req["id"]
             dest.mkdir(parents=True, exist_ok=True)
@@ -875,6 +912,8 @@ def result_fields(r: dict) -> str:
         parts.append(f"settle={r['settle']}")
     if "settled" in r:
         parts.append(f"settled={'yes' if r['settled'] else 'no'}")
+    if "settle_timeout_s" in r:
+        parts.append(f"settle_timeout_s={r['settle_timeout_s']:g}")
     for k in ("fps", "p50_ms", "p99_ms", "max_ms", "over100", "windows"):
         if k in m:
             parts.append(f"{k}={m[k]}")

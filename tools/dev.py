@@ -2433,6 +2433,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_gpud.add_argument("--group-cap-s", type=float, default=900.0, help="A group session's cap beyond its seconds.")
     p_gpud.add_argument("--lock-wait-s", type=float, default=4 * 3600.0, help="Wait this long for the gpu file lock.")
     p_gpud.add_argument("--ready-s", type=float, default=dev_serve.READY_S, help="As serve --ready-s.")
+    p_gpud.add_argument("--no-same-spot", action="store_true",
+                        help="Teleport and settle every request, even one placing the player where the last left them.")
     add_bench_args(p_gpud)
     p_gpud.set_defaults(func=cmd_gpud, save=dev_serve.SERVE_SAVE)
 

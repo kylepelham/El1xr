@@ -172,16 +172,17 @@ def sides(segs: list[dict]) -> dict:
 
 def table(ab: dict) -> list[str]:
     """The per-segment table and the per-side lines, as `ask` prints them and abab.txt holds them."""
-    rows = [f"abab {ab['name']}: A={ab['values'][0]!r} B={ab['values'][1]!r}, {len(ab['segments'])}/"
-            f"{ab['segments_asked']} segments of {ab['segment_s']:g} s (first {ab['drop_s']:g} s of each not measured)",
-            f"{'seg':>3} {'side':4} {'at_s':>7} {'fps':>6} {'p50':>6} {'p99':>6} {'max':>6} {'>100':>4} "
-            f"{'win':>3} {'grep':>5} picture"]
+    head = (f"abab {ab['name']}: A={ab['values'][0]!r} B={ab['values'][1]!r}, {len(ab['segments'])}/"
+            f"{ab['segments_asked']} segments of {ab['segment_s']:g} s (first {ab['drop_s']:g} s of each not measured)")
+    cols = (f"{'seg':>3} {'side':4} {'at_s':>7} {'fps':>6} {'p50':>6} {'p99':>6} {'max':>6} {'>100':>4} "
+            f"{'win':>3} {'grep':>5} picture")
+    rows = [head, cols]
     for s in ab["segments"]:
         m = s["measure"]
         num = (f"{m['fps']:6.1f} {m['p50_ms']:6.1f} {m['p99_ms']:6.1f} {m['max_ms']:6.1f} {m['over100']:4d}"
                if m.get("windows") else f"{'-':>6} {'-':>6} {'-':>6} {'-':>6} {'-':>4}")
-        rows.append(f"{s['segment']:3d} {s['side']:4} {s['at_s']:7.1f} {num} {m.get('windows', 0):3d} {s['grep']:5d} "
-                    f"{s['picture'] or '-'}")
+        win = m.get("windows", 0)
+        rows.append(f"{s['segment']:3d} {s['side']:4} {s['at_s']:7.1f} {num} {win:3d} {s['grep']:5d} {s['picture'] or '-'}")
     for side in SIDES:
         x = ab["sides"][side]
         if x.get("measured"):

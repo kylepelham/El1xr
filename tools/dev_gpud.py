@@ -954,6 +954,7 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
         facts = {**base_facts, "session": session, "launch": launches, "log": str(log_path),
                  "base_env": base_env}
         server = dev_serve.Server(root, float("inf"), snap_dir, facts, out=out, ready_s=args.ready_s)
+        server.same_spot = not args.no_same_spot
         if key[1] != dev_serve.SERVE_SAVE:
             server.ready = True
         checked = {"at": -1e9}

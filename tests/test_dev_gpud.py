@@ -1054,3 +1054,84 @@ def test_ask_abab_queues_one_request_and_refuses_restart_switches_and_old_server
     assert "predates --abab" in capsys.readouterr().out
     monkeypatch.setattr(dev.dev_serve, "server_alive", lambda root: {"pid": 7, "daemon": "gpud", "features": ["abab"]})
     assert dev.main(["ask", "--abab", "VICTORY_A=0,1", "--submit"]) == 0
+
+
+# Settle: the 45 s cap and the same spot ---------------------------------------------------------------------------
+
+
+def test_placement_takes_scripts_that_only_place_the_player():
+    assert dev_serve.placement("teleport=1,2,3@2;time=12:00;weather=clear") == "teleport=1,2,3;time=12:00;weather=clear"
+    assert dev_serve.placement("spot=airport") == "spot=airport"
+    assert dev_serve.placement("time=12:00") is None, "no teleport: nothing to skip"
+    assert dev_serve.placement("teleport=1,2,3;vehicle=adder") is None, "a car moves on"
+    assert dev_serve.placement(None) is None
+    assert dev_serve.SETTLE_WAIT_S == 45.0
+
+
+QUIET = [(7.0, DS.format(mbs=90.0)), (12.0, DS.format(mbs=10.0)), (17.0, DS.format(mbs=9.0))]
+
+
+def test_a_request_at_the_spot_the_last_one_left_skips_its_teleport_and_settle(tmp_path):
+    root = tmp_path / "serve"
+    s = server(tmp_path, root)
+    game = Game(root)
+    submit(root, script="teleport=1,2,3;time=12:00", measure=5)
+    s.feed(window(), 30.0)
+    s.feed(game.answer(), 31.0)
+    s.feed(TRAINER_OK, 32.0)
+    s.feed(TRAINER_OK.replace("teleport=1,2,3", "time=12:00"), 32.0)
+    for dt, line in QUIET:
+        s.feed(line, 30.0 + dt)
+    assert s.job.phase == "measure"
+    s.feed(pace(), 50.0)
+    s.feed(pace(), 55.0)
+    assert s.job is None and s.spot == "teleport=1,2,3;time=12:00"
+    game.answer()
+    r2 = submit(root, script="teleport=1,2,3@1;time=12:00", sets={"VICTORY_A": "1"}, measure=5)
+    s.feed(window(), 60.0)
+    s.feed(game.answer(), 61.0)
+    assert game.seen[-1] == [f"mark request {r2['id']} begin", "set VICTORY_A=1"], "no script line: no teleport"
+    assert s.job.phase == "measure", "no trainer wait, no settle"
+    s.feed(pace(), 67.0)
+    s.feed(pace(), 72.0)
+    res2 = result(root, r2["id"])
+    assert res2["ok"] and res2["settle"] == "same_spot" and res2["settled"] and res2["same_spot"]
+    assert "trainer" not in res2 and "settle=same_spot" in dev_serve.result_fields(res2)
+    assert s.spot == "teleport=1,2,3;time=12:00"
+    game.answer()
+    submit(root, script="teleport=1,2,3;time=12:00", settle="streaming", measure=5)
+    s.feed(window(), 90.0)
+    s.feed(game.answer(), 91.0)
+    assert game.seen[-1][-1] == "script teleport=1,2,3;time=12:00", "an explicit --settle teleports and settles"
+    assert "same_spot" not in s.job.result
+
+
+def test_a_moving_request_forgets_the_spot_and_a_slow_settle_is_recorded(tmp_path):
+    root = tmp_path / "serve"
+    s = server(tmp_path, root)
+    game = Game(root)
+    r1 = submit(root, script="teleport=1,2,3", snap=False)
+    s.feed(window(), 30.0)
+    s.feed(game.answer(), 31.0)
+    s.feed(TRAINER_OK, 32.0)
+    s.feed(DS.format(mbs=500.0), 37.0)
+    s.feed(DS.format(mbs=400.0), 32.0 + dev_serve.SETTLE_WAIT_S - 1)
+    assert s.job is not None and s.job.phase == "settle"
+    s.feed(DS.format(mbs=400.0), 32.0 + dev_serve.SETTLE_WAIT_S + 1)
+    res = result(root, r1["id"])
+    assert res["settled"] is False and res["settle_timeout_s"] == 45.0
+    assert "settle_timeout_s=45" in dev_serve.result_fields(res)
+    assert s.spot == "teleport=1,2,3", "a settle timeout still leaves the player there"
+    game.answer()
+    submit(root, script="teleport=1,2,3;vehicle=adder", snap=False, settle="none")
+    s.feed(window(), 100.0)
+    s.feed(game.answer(), 101.0)
+    s.feed(TRAINER_OK, 102.0)
+    s.feed("2026-11-29T13:00:00Z  INFO x: trainer script: vehicle=adder ok at_s=1\n", 103.0)
+    assert s.job is None and s.spot is None, "a car: the player may have moved"
+    game.answer()
+    s.spot, s.same_spot = "teleport=1,2,3", False
+    submit(root, script="teleport=1,2,3", snap=False)
+    s.feed(window(), 130.0)
+    s.feed(game.answer(), 131.0)
+    assert game.seen[-1][-1] == "script teleport=1,2,3", "gpud --no-same-spot"
