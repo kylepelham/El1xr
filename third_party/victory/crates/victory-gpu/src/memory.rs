@@ -590,6 +590,28 @@ pub(crate) fn premap(addresses: &[u64]) {
     }
 }
 
+/// (`VICTORY_BVH_GEOMETRY`, `crate::bvh_issue66`) The pages of `ranges`
+/// (address, bytes) get their copies now, brought up to date by the next
+/// draw that reads title memory by address.
+pub(crate) fn premap_ranges(ranges: &[(u64, u64)]) {
+    let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        *guard = Memory::new();
+    }
+    let Some(m) = guard.as_mut() else {
+        return;
+    };
+    let before = m.copies.len();
+    for &(at, len) in ranges.iter().filter(|r| r.0 != 0 && r.1 != 0) {
+        for page in at / PAGE..=at.saturating_add(len - 1) / PAGE {
+            m.map(page * PAGE);
+        }
+    }
+    if m.copies.len() > before {
+        m.premapped = m.premapped.min(before);
+    }
+}
+
 /// (`VICTORY_BVH_DECLARE_OUTPUTS`, `crate::bvh_declare`) The builder hook
 /// names every range of a build (`named`) and which of them it writes
 /// (`outputs`: destination, scratch); copies already numbered around an

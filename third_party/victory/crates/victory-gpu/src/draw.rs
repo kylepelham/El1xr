@@ -2137,6 +2137,9 @@ impl State {
             h => crate::descriptor::heap(h as This).host(),
         }?;
         let (addresses, constants) = root_gather::gather(self.roots_ref(compute));
+        if compute {
+            crate::bvh_issue66::before_ready(self.pipeline as This, list, addresses.as_slice(), constants.as_slice());
+        }
         crate::memory::ready(list, heap, addresses.as_slice(), constants.as_slice(), writes)
     }
 
@@ -4540,6 +4543,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
         note_defrag(p, Some(u64::from(x) * u64::from(y) * u64::from(z)));
+        crate::bvh_issue66::barrier(self.pipeline as This, list);
         match group_base(p) {
             // (`VICTORY_SHADOW_TRACE_IDLE`) Bound and declared, run with no groups.
             _ if crate::pipeline::shadow_idle(self.pipeline as This) => crate::shadow_idle::idled(),

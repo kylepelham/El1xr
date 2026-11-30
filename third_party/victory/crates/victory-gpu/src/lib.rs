@@ -330,6 +330,8 @@ mod memory;
 #[cfg(windows)]
 pub mod bvh_premap;
 #[cfg(windows)]
+mod bvh_issue66;
+#[cfg(windows)]
 mod bvh_declare;
 #[cfg(windows)]
 mod bvh_refresh_once;
