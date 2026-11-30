@@ -59,6 +59,24 @@ pub(crate) fn next_run() -> Option<(Vec<(usize, usize)>, crate::host::staged_sta
     Some((crate::host::ask::spans_for(&hosts), crate::host::staged_stale::snapshot(&hosts)))
 }
 
+/// (`VICTORY_ASK_SHARE_PROBE`) Each submission the queue being run holds, in order: its lists
+/// in the order they run (looked at under the line's lock; nothing is taken or moved).
+#[cfg(windows)]
+pub(crate) fn queued_runs(mut each: impl FnMut(&[&crate::host::HostList])) {
+    let q = RUNNING.load(Ordering::Acquire);
+    if q == 0 {
+        return;
+    }
+    // SAFETY: the queue being run (`RUNNING`), as `next_run` uses it.
+    let held = lock(unsafe { &(*(q as *const Queue)).held });
+    for h in held.iter() {
+        if let Held::Run(lists, order) = h {
+            let hosts: Vec<&crate::host::HostList> = order.iter().map(|&i| lists[i].host()).collect();
+            each(&hosts);
+        }
+    }
+}
+
 /// (`VICTORY_GATHER_AT_CLOSE`) The run's write-watch asking ranges, gathered now.
 #[cfg(windows)]
 fn gather_at_close(taken: &[crate::list::Detached]) {

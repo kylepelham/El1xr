@@ -100,7 +100,8 @@ struct State<W> {
     handed: u64,
     /// Jobs the thread is finished with (sent, or failed and signalled).
     done: u64,
-    /// Threads currently waiting in `wait_idle`.
+    /// Threads currently waiting in `wait_idle` (and `wait_done`, with
+    /// `VICTORY_SEND_WAIT_COUNTED`).
     waiters: usize,
 }
 
@@ -112,6 +113,14 @@ const WAITS: usize = 2;
 const WAIT_NS: usize = 3;
 const DISORDER: usize = 4;
 const FAILED: usize = 5;
+
+/// (submitpipe, #480; second audit #7) `VICTORY_SEND_WAIT_COUNTED=1` (Live, off by default):
+/// a wait for a ticket ([`Sender::wait_done`], the Present under `VICTORY_PRESENT_BESIDE`)
+/// counts as a waiter as [`Sender::wait_until`] does. Without it, tile mappings handed over
+/// while a Present waits may join the queued Tiles job it waits for, so the Present also waits
+/// for mappings handed over after it.
+static WAIT_COUNTED: victory_core::settings::Live =
+    victory_core::settings::Live::flag("VICTORY_SEND_WAIT_COUNTED");
 
 /// A queue of jobs and the one thread that runs them.
 pub(super) struct Sender<W> {
@@ -212,9 +221,14 @@ impl<W: Work> Sender<W> {
             return;
         }
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        // (`VICTORY_SEND_WAIT_COUNTED`) Counted, so tile mappings handed over meanwhile do not
+        // join a Tiles job this wait waits for (`hand_over_tiles`).
+        let counted = state.done < ticket && WAIT_COUNTED.get_bool();
+        state.waiters += usize::from(counted);
         while state.done < ticket {
             state = self.idle.wait(state).unwrap_or_else(|e| e.into_inner());
         }
+        state.waiters -= usize::from(counted);
     }
 
     fn worker(&'static self) {

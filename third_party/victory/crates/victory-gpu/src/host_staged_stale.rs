@@ -82,7 +82,9 @@ pub(crate) fn ask(runs: &[&HostList], ranges: &[(usize, usize)]) {
         Default::default()
     };
     TOUCHED.with(|t| *t.borrow_mut() = set);
+    let t = std::time::Instant::now();
     crate::staged_prep::ask(ranges);
+    super::ask_share::at_ask(runs, ranges, t.elapsed().as_micros() as u64);
 }
 
 /// Under the queue's lock: what the check needs of the next submission's lists.

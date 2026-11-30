@@ -107,6 +107,7 @@ pub(super) fn line(frames: f64) {
     super::ask::runs_line(frames);
     crate::refresh_skip::line(frames);
     crate::shadow::partial_clean::line(frames);
+    crate::host::ask_share::line(frames);
     let [asked, runs, covered, hull] =
         [0, 1, 2, 3].map(|i| COUNTS[i].swap(0, Relaxed) as f64 / frames);
     if let Some(g) = gap() {
