@@ -262,3 +262,22 @@ def test_other_title_crashes_are_not_taken_for_the_watchdog():
         assert dev_greps.hang_lines(line) == []
     sibling = "VIctory: unhandled exception 0xc0000005 at victory-image-b99f876b74d4a77f.dll+0x2215035 (write 0x0: nothing mapped there)"
     assert dev_greps.title_watchdog(sibling).startswith("title watchdog: the write to 0x0 at victory-image+0x2215035")
+
+
+def test_a_record_cut_short_counts_as_not_run_and_a_save_never_leaves_half_a_file(tmp_path, monkeypatch, capsys):
+    train_dir = tmp_path / "train_b"
+    train_dir.mkdir()
+    dev_train.save_result(train_dir, 1, record(1, "on"))
+    (train_dir / "02_off.json").write_text('{"step": 2, "set": "of', encoding="utf-8")
+    assert sorted(dev_train.load_results(train_dir)) == [1]
+    assert "02_off.json does not parse" in capsys.readouterr().err
+
+    def full_disk(self, *a, **k):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(Path, "write_text", full_disk)
+    with pytest.raises(OSError):
+        dev_train.save_result(train_dir, 1, record(1, "on"))
+    monkeypatch.undo()
+    assert dev_train.load_results(train_dir)[1]["set"] == "on", "the old record survives a failed save"
+    assert not list(train_dir.glob("*.tmp"))

@@ -67,6 +67,10 @@ pub mod device;
 #[cfg(windows)]
 mod alloc_backoff;
 #[cfg(windows)]
+mod refusal_relief;
+#[cfg(windows)]
+mod upload_survive;
+#[cfg(windows)]
 mod stack_commit;
 #[cfg(windows)]
 mod buffer_ahead;
@@ -245,6 +249,8 @@ mod rt_bind;
 mod rt_diag;
 #[cfg(windows)]
 mod rt_hit_only;
+#[cfg(windows)]
+mod rt_frost;
 pub mod object;
 pub mod pipeline;
 #[cfg(windows)]
@@ -423,6 +429,16 @@ mod default_back;
 #[cfg(windows)]
 mod machine_load;
 mod stall_test;
+#[cfg(windows)]
+mod ws_trim;
+#[cfg(windows)]
+mod cache_files;
+#[cfg(windows)]
+mod driver_quiet;
+#[cfg(windows)]
+mod residency_priority;
+#[cfg(windows)]
+mod held_wake;
 
 #[cfg(windows)]
 pub fn place_process() {

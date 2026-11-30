@@ -74,3 +74,55 @@ def test_each_command_seeds_the_profiles_it_builds():
     assert dev_seed.profiles_for("build", a) == ["release"]
     a.both = True
     assert dev_seed.profiles_for("build", a) == ["release", "diag"]
+
+
+def test_a_seed_waits_while_train_builds_into_its_target_and_never_copies_mid_build(tmp_path):
+    import os
+    import threading
+    import time
+
+    import dev_throttle
+
+    wt = tmp_path / "job"
+    src = target(tmp_path / "train", "debug", {"deps/a": b"a", ".cargo-lock": b"", ".cargo-build-lock": b""})
+    fd = os.open(str(src / "debug" / ".cargo-lock"), os.O_RDWR)
+    assert dev_throttle._try_lock(fd), "cargo's build holds it"
+    released = threading.Event()
+
+    def build_ends():
+        time.sleep(0.4)
+        dev_throttle._unlock(fd)
+        os.close(fd)
+        released.set()
+
+    threading.Thread(target=build_ends).start()
+    calls, lines = [], []
+
+    def copy(a, b):
+        calls.append(released.is_set())
+        return fake_copy([])(a, b)
+
+    locks = lambda d, out: dev_seed.cargo_locks(d, out=out, poll_s=0.05)  # noqa: E731
+    assert dev_seed.seed(wt, ["debug"], lambda _p: 500.0, out=lines.append, copy=copy, locks=locks) == ["debug"]
+    assert calls == [True], "copied only after the build let go"
+    assert any("is being built" in line for line in lines)
+
+
+def test_a_target_locked_too_long_is_not_copied(tmp_path):
+    import os
+
+    import dev_throttle
+
+    wt = tmp_path / "job"
+    src = target(tmp_path / "train", "debug", {"deps/a": b"a", ".cargo-lock": b""})
+    fd = os.open(str(src / "debug" / ".cargo-lock"), os.O_RDWR)
+    assert dev_throttle._try_lock(fd)
+    try:
+        locks = lambda d, out: dev_seed.cargo_locks(d, timeout_s=0.2, out=out, poll_s=0.05)  # noqa: E731
+        calls, lines = [], []
+        assert dev_seed.seed(wt, ["debug"], lambda _p: 500.0, out=lines.append, copy=fake_copy(calls),
+                             locks=locks) == []
+        assert calls == [] and "stayed locked by a build" in lines[-1]
+    finally:
+        dev_throttle._unlock(fd)
+        os.close(fd)
