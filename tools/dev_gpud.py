@@ -36,7 +36,8 @@ crash fails them and any later request for the same build snapshot and set until
 
 Fairness. Live requests are served only in the base session, so a stream of session requests could starve them: a
 boundary picks the base session when the first queued request is live, when a live request has waited LIVE_MAX_WAIT_S,
-or after MAX_GROUPS_IN_ROW group launches in a row while one waits (`choose`).
+or after MAX_GROUPS_IN_ROW group launches in a row while one waits (`choose`). A session request the coordinator
+bumped beats these rules: the base session takes no more live requests and the next launch is its group.
 
 Caps. A launch has a time cap (a group: its seconds + --group-cap-s + its requests' worst cases + boots; the base:
 --recycle-s + 300). A request is taken only when its worst case (`worst_s`: every phase's own timeout plus its
@@ -192,8 +193,17 @@ def load_queue(root: Path) -> list[tuple[Path, dict]]:
 
 
 def pick_live(root: Path, paths: list[Path]) -> list[Path]:
-    """What the base session may take: live requests, in serving order."""
-    return [p for p, r in load_queue(root) if not is_session(r) and p in paths]
+    """What the base session may take: live requests, in serving order; nothing while a bumped session request is
+    first, so the session ends (`base_end`) instead of serving the whole live backlog ahead of it."""
+    q = load_queue(root)
+    if bumped_session_first(q):
+        return []
+    return [p for p, r in q if not is_session(r) and p in paths]
+
+
+def bumped_session_first(q: list[tuple[Path, dict]]) -> bool:
+    """The coordinator bumped a session request to the front: it beats the live fairness rules (`choose`)."""
+    return bool(q) and is_session(q[0][1]) and bool(q[0][1].get("bumped"))
 
 
 def pick_group(root: Path, key: tuple, train: Path = DEFAULT_TRAIN) -> list[Path]:
@@ -812,6 +822,8 @@ def choose(root: Path, train: Path, ledger: Ledger, now: float | None = None) ->
     group = next_group(root, train)
     if group is None:
         return None
+    if bumped_session_first(load_queue(root)):
+        return group
     wait = oldest_live_wait(root, now)
     if wait is not None and (not session_first(root) or wait >= LIVE_MAX_WAIT_S
                              or ledger.groups_in_row >= MAX_GROUPS_IN_ROW):
