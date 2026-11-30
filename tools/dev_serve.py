@@ -73,6 +73,15 @@ ALIVE_S = 15.0
 SNAP_WAIT_S = 30.0
 SEND_WAIT_S = 20.0
 TRAINER_WAIT_S = 120.0
+# The game runs a script's steps in order, each once its `@N` (counted from the push) has come and the one before it
+# has finished. A step not reported STEP_STALL_S after that (no trainer step line at all meanwhile) never will be: the
+# runner is stuck, and every later step and request behind it with it. On 2026-11-30, 8 of 20 requests with a
+# trainer phase over 0.5 s waited out TRAINER_WAIT_S + their last `@N` (158-290 s; 61% of all trainer time) for steps
+# that never came. The longest step that does end, a vehicle (360 game ticks), takes 12-18 s; a finder (logged
+# `finder ... started`) may take FINDER_STALL_S.
+STEP_STALL_S = 60.0
+FINDER_STALL_S = 315.0
+STEP_LINE_RE = re.compile(r"trainer script: (?:(.+?) (ok|failed) at_s=|finder (\S+) (started|done|failed))")
 # 22 of 409 requests (2026-11-30) waited the old 120 s cap: a streaming settle that has not ended in 45 s goes on
 # (`settled=no`, `settle_timeout_s` in the result) rather than hold the card.
 SETTLE_WAIT_S = 45.0
@@ -471,14 +480,40 @@ class Trainer:
     lines: list[str] = field(default_factory=list)
     failed: list[str] = field(default_factory=list)
     wait_s: float = TRAINER_WAIT_S
+    # Each step's `@N` (None for `@launch+N`: no stall check while it is next), the push's time and the last time
+    # the runner showed it moves (any step reported, a finder started or ended).
+    at_s: list[float | None] = field(default_factory=list)
+    pushed: float | None = None
+    moved: float | None = None
+    finding: bool = False
 
     @classmethod
     def of(cls, script: str) -> Trainer:
-        return cls([s.text for s in dev_until.trainer_steps(script)], wait_s=trainer_wait_s(script))
+        steps = dev_until.trainer_steps(script)
+        return cls([s.text for s in steps], wait_s=trainer_wait_s(script),
+                   at_s=[s.world_s if s.launch_s is None else None for s in steps])
 
-    def line(self, line: str) -> None:
+    def stalled(self, elapsed: float) -> str | None:
+        """Why the next step will not be reported (STEP_STALL_S past its time with the runner still), or None."""
+        if not self.steps or self.pushed is None or not self.at_s or self.at_s[0] is None:
+            return None
+        since = max(self.pushed + self.at_s[0], self.moved if self.moved is not None else self.pushed)
+        limit = FINDER_STALL_S if self.finding else STEP_STALL_S
+        if elapsed - since < limit:
+            return None
+        return (f"trainer step {self.steps[0]!r} not reported {elapsed - since:.0f} s after its time "
+                f"(@{self.at_s[0]:g}) with no step line meanwhile: the script runner is stuck; not reported: "
+                f"{self.steps}")
+
+    def line(self, line: str, elapsed: float | None = None) -> None:
         if not self.steps:
             return
+        if elapsed is not None:
+            m = STEP_LINE_RE.search(line)
+            if m:
+                self.moved = elapsed
+                if m.group(4):
+                    self.finding = m.group(4) == "started"
         step = self.steps[0]
         if step == "state":
             hit = "trainer state:" in line
@@ -492,6 +527,10 @@ class Trainer:
         if hit:
             self.lines.append(line[line.find("trainer "):][:300])
             self.steps.pop(0)
+            if self.at_s:
+                self.at_s.pop(0)
+            if elapsed is not None:
+                self.moved = elapsed
 
     @property
     def done(self) -> bool:
@@ -689,7 +728,7 @@ class Server:
         if job.grep_re is not None and job.grep_re.search(line):
             job.grep.append((job.flip.grep_hit() if flipping else "") + line)
         if job.trainer is not None:
-            job.trainer.line(line)
+            job.trainer.line(line, elapsed)
         if job.steady is not None:
             job.steady.feed(line + "\n", elapsed)
         if job.streaming is not None:
@@ -822,6 +861,8 @@ class Server:
                     self._finish("refused: " + "; ".join(job.result["refused"]))
                     return
                 self._next(job, "trainer", elapsed)
+                if job.trainer is not None:
+                    job.trainer.pushed = elapsed
             elif took() > SEND_WAIT_S:
                 self._finish(f"the game did not answer the request in {SEND_WAIT_S:.0f} s (VICTORY_SERVE_DIR?)")
                 return
@@ -842,6 +883,9 @@ class Server:
                 self._next(job, "settle", elapsed)
             elif took() > job.trainer.wait_s:
                 self._finish(f"trainer steps not reported after {job.trainer.wait_s:.0f} s: {job.trainer.steps}")
+                return
+            elif job.trainer.stalled(elapsed):
+                self._finish(job.trainer.stalled(elapsed))
                 return
         if job.phase == "settle":
             done = (job.steady is None and job.streaming is None
