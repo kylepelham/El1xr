@@ -29,6 +29,7 @@ pub(crate) mod lazy;
 #[path = "shadow_build.rs"]
 mod build;
 mod builder_windows;
+pub(crate) mod window_census;
 mod placement;
 #[path = "shadow_pending.rs"]
 mod pending;
@@ -54,6 +55,12 @@ pub(crate) mod wide_wake;
 pub(crate) mod warm;
 #[path = "shadow_run_lean.rs"]
 pub(crate) mod run_lean;
+/// (faultcut, #435) `VICTORY_LOOKUP_SPAN=1`: big parent buffers found past 64 buffers inside them.
+#[path = "shadow_lookup_span.rs"]
+mod lookup_span;
+/// (faultcut, #435) `VICTORY_REFRESH_GAPS=1`: one asking over the gaps between pending shader writes.
+#[path = "shadow_refresh_gaps.rs"]
+pub(crate) mod refresh_gaps;
 pub use lazy::LazyAccessHold;
 pub(crate) use lazy::{
     LAZY_ARMED_COUNT, LAZY_EAGER, LAZY_RESYNC, LazyRemapGuard, has_lazy_mapped_view_pages,
@@ -6352,6 +6359,11 @@ impl Shadow {
             // (in the world most submissions have such ranges; copying the
             // gaps whole cost ~1 s per frame).
             busy.sort_unstable();
+            if refresh_gaps::on()
+                && let Some(bytes) = self.update_gaps(&refresh_gaps::gaps(from, to, &busy), &busy)
+            {
+                return bytes;
+            }
             let (mut at, mut bytes) = (from, 0);
             for &(a, e) in &busy {
                 if a > at {
@@ -6840,6 +6852,7 @@ impl Shadow {
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
+        crate::copy_again::note(self.id, from, to);
         // (Neptune) A transient window has no CPU side: the whole pages go into a chunk of
         // pooled upload memory, to be sent as they are (no byte compare, no snapshot).
         if self.transient() {
@@ -7603,6 +7616,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
     let mut map = buffers();
+    lookup_span::registered(resource, start, len);
     map.insert(
         (start, resource),
         Entry {
@@ -7618,6 +7632,7 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
 pub(crate) fn unregister(resource: usize, start: u64) {
     let removed = {
         let mut map = buffers();
+        lookup_span::unregistered(resource, start);
         let removed = map.remove(&(start, resource)).and_then(|e| e.shadow);
         bump_view_epoch();
         removed
@@ -7635,12 +7650,9 @@ pub(crate) fn unregister(resource: usize, start: u64) {
 /// its copy (diagnostics: which buffer a dropped program's root view names).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
-    buffers()
-        .range(..=(address, usize::MAX))
-        .rev()
-        .take(64)
-        .find(|(_, e)| e.end > address)
-        .map(|(k, e)| (k.0, e.end - k.0))
+    let map = buffers();
+    let key = lookup_span::holding(&map, address, address.saturating_add(1))?;
+    map.get(&key).map(|e| (key.0, e.end - key.0))
 }
 
 /// Title memory `[at, at + len)` is about to show something else or be
@@ -7672,6 +7684,15 @@ pub(crate) fn in_place_take(at: u64, len: u64) -> Vec<Arc<Shadow>> {
         let before = gone.len();
         for (_, entry) in map.range_mut(..(end, 0)).rev().take(256) {
             if entry.end > at && entry.shadow.as_ref().is_some_and(|s| s.place.is_some()) {
+                gone.extend(entry.shadow.take());
+            }
+        }
+        // `VICTORY_LOOKUP_SPAN=1`: big buffers found further back than these 256.
+        for key in lookup_span::overlapping(at, end) {
+            if let Some(entry) = map.get_mut(&key)
+                && entry.end > at
+                && entry.shadow.as_ref().is_some_and(|s| s.place.is_some())
+            {
                 gone.extend(entry.shadow.take());
             }
         }
@@ -7725,12 +7746,7 @@ pub(crate) fn find_existing(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
     {
         let map = BUFFERS.read();
-        if let Some((_, entry)) = map
-            .range(..=(address, usize::MAX))
-            .rev()
-            .take(64)
-            .find(|(_, e)| e.end >= end)
-        {
+        if let Some(entry) = lookup_span::holding(&map, address, end).and_then(|k| map.get(&k)) {
             return entry.shadow.clone();
         }
     }
@@ -7776,13 +7792,8 @@ fn lookup_tables(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // (Neptune) The buffer's copy is there already, the usual case: found beside the
         // other readers.
         let map = BUFFERS.read();
-        match map
-            .range(..=(address, usize::MAX))
-            .rev()
-            .take(64)
-            .find(|(_, e)| e.end >= end)
-        {
-            Some((_, entry)) => {
+        match lookup_span::holding(&map, address, end).and_then(|k| map.get(&k)) {
+            Some(entry) => {
                 if let Some(shadow) = &entry.shadow {
                     return Some(shadow.clone());
                 }
@@ -7794,12 +7805,7 @@ fn lookup_tables(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         }
     }
     let mut map = buffers();
-    let key = map
-        .range(..=(address, usize::MAX))
-        .rev()
-        .take(64)
-        .find(|(_, e)| e.end >= end)
-        .map(|(k, _)| *k);
+    let key = lookup_span::holding(&map, address, end);
     let Some(key) = key else {
         drop(map);
         return loose(address, end, len <= 1, any);
@@ -8319,14 +8325,17 @@ fn loose_copy(start: u64, len: u64, ask: Option<u64>) -> Option<Arc<Shadow>> {
         None
     };
     let rebar_made = rebar.is_some();
-    let transient = if window_upload() && rebar.is_none() {
+    // (El1xr) A window the structure builder writes is made as without window
+    // upload (`builder_windows::keeps_cpu_side`).
+    let upload = window_upload() && !(rebar.is_none() && builder_windows::keeps_cpu_side(start, len));
+    let transient = if upload && rebar.is_none() {
         window_card_for(start, len)
     } else {
         None
     };
     // (El1xr) Without `window_upload` the card side is asked for after the
     // CPU side is made: such a window may still get one, so it is not tried.
-    let card = rebar_made || transient.is_some() || (!window_upload() && cards() && window_card_most() > 0);
+    let card = rebar_made || transient.is_some() || (!upload && cards() && window_card_most() > 0);
     if let Some(placed) = crate::inplace::place_window(start, len, ask, card) {
         return Some(Arc::new(Shadow::placed(placed, start, len, true)));
     }
@@ -8354,7 +8363,7 @@ fn loose_copy(start: u64, len: u64, ask: Option<u64>) -> Option<Arc<Shadow>> {
         };
         (on_card, std::ptr::null_mut(), Some(card))
     } else {
-        let (buffer, data) = host()?.shared_buffer(len)?;
+        let (buffer, data) = crate::texpool::shared_as_window(|| host()?.shared_buffer(len))?;
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
         // With room for windows on the card (`window_card_most`): shaders get a
         // buffer there, and the one just made is the CPU's side.
@@ -8404,6 +8413,9 @@ fn loose_copy(start: u64, len: u64, ask: Option<u64>) -> Option<Arc<Shadow>> {
         TRANSIENT[0].fetch_add(1, Ordering::Relaxed);
     }
     let shadow = Arc::new(shadow);
+    if shadow.card.is_some() {
+        window_census::made(&shadow, WINDOW_CARD_BYTES.load(Ordering::Relaxed) > window_card_base());
+    }
     if let Some(card) = &shadow.card {
         let weak = Arc::downgrade(&shadow);
         let _ = card.me.set(weak.clone());
@@ -8510,7 +8522,7 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
             spare
         }
         None => {
-            let made = host()?.shared_buffer(width)?;
+            let made = crate::texpool::shared_as_window(|| host()?.shared_buffer(width))?;
             EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
             made
         }

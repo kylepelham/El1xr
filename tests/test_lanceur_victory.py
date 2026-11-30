@@ -139,6 +139,45 @@ REGLAGES = {
     "VICTORY_SCC_SIGNED_ADD": "1",
     "VICTORY_WAVE_PROVENANCE": "1",
     "VICTORY_WATER_VBUFFER_MISS": "1",
+    "VICTORY_SAMPLE_MASK_X": "1",
+    "VICTORY_COPY_DEST_KEEP": "1",
+    "VICTORY_FILTER_3D": "1",
+    "VICTORY_AMBIENT_ALPHA": "1",
+    "VICTORY_CLAMP_NO_GLOBAL_UAV": "1",
+    "VICTORY_INDIRECT_WIDE": "1",
+    "VICTORY_BCPACK_BC7_FIX": "1",
+    "VICTORY_PRESENT_SMOOTH_READY": "2",
+    "VICTORY_FAULT_TRUST": "1",
+    "VICTORY_DS_MARK": "1",
+    "VICTORY_REFRESH_GAPS": "1",
+    "VICTORY_TABLE_VIEW_CACHE": "1",
+    "VICTORY_TABLE_VIEW_CACHE_BUFFERS": "1",
+    "VICTORY_TABLE_VIEW_MEMO": "1",
+    "VICTORY_TABLE_VIEW_MEMO_KEEP": "1",
+    "VICTORY_PRELUDE_SEND": "1",
+    "VICTORY_REAP_IDLE": "1",
+    "VICTORY_SYNC_SHADOW": "1",
+    "VICTORY_TEXTURE_HASH_BACKOFF": "16",
+    "VICTORY_STAGING_ZERO_SKIP": "1",
+    "VICTORY_ASK_GAP_COST": "1",
+    "VICTORY_READ_BACK_POOL": "1",
+    "VICTORY_MERGE_SUBMISSIONS": "1",
+    "VICTORY_ALIAS_DIRECT": "1",
+    "VICTORY_CARD_SKIP_COMPARE": "1",
+    "VICTORY_RESIDENT_LINE_SKIP": "1",
+    "VICTORY_SIM_MAX_STEP_MS": "100",
+    "VICTORY_TRAINER_TELEPORT": "1",
+    "VICTORY_TRAINER_VMCALL": "1",
+    "VICTORY_HELPERS_ANY_CORE": "1",
+    "VICTORY_MEMO_TEXTURE_GEN": "1",
+    "VICTORY_MEMO_WIDE": "1",
+    "VICTORY_SIM_FREE_STEP": "1",
+    "VICTORY_SHADER_KEY_NORMAL": "1",
+    "VICTORY_PIPELINE_COMPILE_NO_WAIT": "1",
+    "VICTORY_PIPELINE_COMPILE_NO_WAIT_BACKLOG": "200",
+    "VICTORY_VIEW_CACHE_FAST": "1",
+    "VICTORY_WATCHDOG_S": "300",
+    "VICTORY_RAMLINE_BESIDE": "1",
     "VICTORY_MENU": "1",
     "VICTORY_MENU_PLAYER": "1",
     "VICTORY_ASYNC_SUBMIT": "1",
@@ -676,6 +715,27 @@ def test_frame_gen_switch_adds_what_dlss_g_needs(tmp_path, faux_outil):
     )
     assert fini.returncode == CODE_SORTIE_VICTORY, fini.stderr
     assert _valeurs(fini.stdout)["VICTORY_DLSSG_EVERY_FRAME"] == "0"
+
+
+def test_frame_gen_mult_implies_frame_gen(tmp_path, faux_outil):
+    noms = ("VICTORY_FRAME_GEN", "VICTORY_FRAME_GEN_MULT", "VICTORY_CAMERA_CAPTURE", "VICTORY_STREAMLINE_DIR")
+    sl = tmp_path / "sl"
+    sl.mkdir()
+    fini, _, _, _ = _lancer(tmp_path / "fg", faux_outil, echo=noms, commande=f"-FrameGenMult 4 -StreamlineDir '{sl}'")
+    assert fini.returncode == CODE_SORTIE_VICTORY, fini.stderr
+    valeurs = _valeurs(fini.stdout)
+    assert valeurs["VICTORY_FRAME_GEN"] == "dlss" and valeurs["VICTORY_FRAME_GEN_MULT"] == "4"
+    assert valeurs["VICTORY_CAMERA_CAPTURE"] == "1" and valeurs["VICTORY_STREAMLINE_DIR"] == str(sl)
+
+    fini, _, _, _ = _lancer(
+        tmp_path / "override", faux_outil, echo=noms,
+        commande=f"-FrameGenMult auto -StreamlineDir '{sl}' -Override @{{ VICTORY_FRAME_GEN_MULT = '2' }}",
+    )
+    assert fini.returncode == CODE_SORTIE_VICTORY, fini.stderr
+    assert _valeurs(fini.stdout)["VICTORY_FRAME_GEN_MULT"] == "2"
+
+    fini, _, _, _ = _lancer(tmp_path / "bad", faux_outil, echo=noms, commande="-FrameGenMult 8")
+    assert fini.returncode != CODE_SORTIE_VICTORY
 
 
 def test_skip_intro_data_dir_and_title_args(tmp_path, faux_outil):

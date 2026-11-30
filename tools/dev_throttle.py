@@ -933,6 +933,9 @@ def wait_for_game_room(
 
 
 CARD_TESTS_DIR = "card_tests"
+# (gpud) A test run waiting for the gpu lock leaves `card_waiting/<pid>`: gpud, which holds the lock for its whole
+# life, ends its game at the next session boundary and lets the tests run (`card_waiting`).
+CARD_WAITING_DIR = "card_waiting"
 
 
 def card_marker(locks_dir: Path, pid: int) -> Path:
@@ -953,6 +956,7 @@ def card_tests(
     poll_s = COMMIT_POLL_S if poll_s is None else poll_s
     marker = card_marker(locks_dir, os.getpid() if pid is None else pid)
     marker.parent.mkdir(parents=True, exist_ok=True)
+    waiting = locks_dir / CARD_WAITING_DIR / marker.name
     t0 = time.monotonic()
     said = None
     while True:
@@ -961,12 +965,17 @@ def card_tests(
             break
         with contextlib.suppress(OSError):
             marker.unlink()
+        with contextlib.suppress(OSError):
+            waiting.parent.mkdir(parents=True, exist_ok=True)
+            waiting.write_text(name + "\n", encoding="utf-8")
         now = time.monotonic()
         if said is None or now - said >= 60:
             out(f"DEV {name}: waiting for the gpu lock: a game run holds the card and tests make devices "
                 f"on it ({now - t0:.0f}s)")
             said = now
         sleep(poll_s)
+    with contextlib.suppress(OSError):
+        waiting.unlink()
     waited = time.monotonic() - t0
     if said is not None:
         out(f"DEV {name}: the gpu lock is free after {waited:.0f}s; tests start")
@@ -975,6 +984,32 @@ def card_tests(
     finally:
         with contextlib.suppress(OSError):
             marker.unlink()
+
+
+def card_waiting(locks_dir: Path, pid_alive: Callable[[int], bool] | None = None, sub: str = CARD_WAITING_DIR) -> list[int]:
+    """The pids of live test runs waiting for the gpu lock (`sub=CARD_TESTS_DIR`: running); stale markers go."""
+    if pid_alive is None:
+        try:
+            import psutil
+            pid_alive = psutil.pid_exists
+        except ImportError:
+            pid_alive = lambda pid: True  # noqa: E731
+    out = []
+    try:
+        markers = sorted((locks_dir / sub).iterdir())
+    except OSError:
+        return out
+    for m in markers:
+        try:
+            pid = int(m.name)
+        except ValueError:
+            continue
+        if pid_alive(pid):
+            out.append(pid)
+        else:
+            with contextlib.suppress(OSError):
+                m.unlink()
+    return out
 
 
 def clear_card_tests(
