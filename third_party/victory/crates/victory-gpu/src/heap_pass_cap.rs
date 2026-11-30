@@ -25,6 +25,9 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 /// Lines logged at most.
 const LINES_MOST: u64 = 600;
 
+/// `VICTORY_HEAP_CAP_LINEAR`: the sorted cut in linear time.
+mod linear;
+
 #[cfg(test)]
 thread_local! {
     static TEST_CAP: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
@@ -147,6 +150,10 @@ pub(crate) fn cut<C>(
     let ordered = ordered();
     picked.carry.into_form(ordered);
     if !ordered {
+        // `VICTORY_HEAP_CAP_LINEAR`: the same cut without its sorts.
+        if linear::on() {
+            return linear::cut(&mut picked.carry.sorted, &mut picked.cap_passes, due, left_to_draws, cap, index_all_now);
+        }
         return cut_sorted(&mut picked.carry.sorted, &mut picked.cap_passes, due, left_to_draws);
     }
     let began = std::time::Instant::now();
@@ -257,6 +264,18 @@ fn cut_sorted(
 ) -> Vec<u32> {
     // `VICTORY_HEAP_PASS_CAP_US`: the time budget bounds every slot (`heap_pass_time`).
     let (cap, index_all_now) = crate::heap_pass_time::limits(cap(), index_all(), crate::heap_pass_time::budget());
+    cut_sorted_with(carry_in, passes, due, left_to_draws, cap, index_all_now)
+}
+
+/// [`cut_sorted`] with its cap and index rule given.
+fn cut_sorted_with(
+    carry_in: &mut Vec<(u32, u64)>,
+    passes: &mut u64,
+    due: Vec<u32>,
+    left_to_draws: impl Fn(u32) -> bool,
+    cap: u64,
+    index_all_now: bool,
+) -> Vec<u32> {
     if cap == 0 && carry_in.is_empty() {
         return due;
     }
