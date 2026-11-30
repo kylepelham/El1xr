@@ -31,9 +31,10 @@ def pace(fps=30.0, p50=33.0, p99=50.0, mx=80.0, over=0):
 class Game:
     """Plays the game's side: answers every .req in the inbox as victory-gpu `serve.rs` would."""
 
-    def __init__(self, root, refuse=()):
+    def __init__(self, root, refuse=(), why="VICTORY_X is Restart, not Live"):
         self.inbox = root / "inbox"
         self.refuse = refuse
+        self.why = why
         self.seen = []
 
     def answer(self):
@@ -45,7 +46,7 @@ class Game:
             out = []
             for x in lines:
                 bad = any(x.startswith(r) for r in self.refuse)
-                out.append(f"serve: request {seq} {x} " + ("failed (VICTORY_X is Restart, not Live)" if bad else "ok"))
+                out.append(f"serve: request {seq} {x} " + (f"failed ({self.why})" if bad else "ok"))
             out.append(f"serve: request {seq} done")
             (self.inbox / f"{seq}.out").write_text("\n".join(out) + "\n", encoding="utf-8")
             req.unlink()
