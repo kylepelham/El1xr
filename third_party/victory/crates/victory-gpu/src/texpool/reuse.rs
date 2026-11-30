@@ -143,9 +143,12 @@ impl Zeroer {
             }
             self.list.Close()?;
             self.queue.ExecuteCommandLists(&[Some(self.list.cast()?)]);
-            self.queue.Signal(&self.fence, self.sent + 1)?;
+            // (El1xr #425, audit r3) The list was sent: its value is counted even when the
+            // signal fails (device lost), so the allocator is never reset under it.
+            let signalled = self.queue.Signal(&self.fence, self.sent + 1);
+            self.sent += 1;
+            signalled?;
         }
-        self.sent += 1;
         Ok(self.sent)
     }
 }
