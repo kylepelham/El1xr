@@ -458,6 +458,7 @@ if (-not $NoTunedSettings) {
         VICTORY_PIPELINE_COMPILE_NO_WAIT = '1'
         VICTORY_PIPELINE_COMPILE_NO_WAIT_BACKLOG = '200'
         VICTORY_VIEW_CACHE_FAST          = '1'
+        VICTORY_WATCHDOG_S               = '300'
         VICTORY_MENU                     = '1'         # in-game settings menu: F9 (or View+Menu held 1 s); inert while closed
         VICTORY_MENU_PLAYER              = '1'         # F9 opens the player menu (Display/Performance/Game); the full menu is under Advanced
     }
