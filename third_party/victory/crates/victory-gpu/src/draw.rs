@@ -4672,6 +4672,7 @@ impl State {
             self.clear_left_out_miss(list, p);
             return;
         }
+        self.dispatch_views(p);
         if self.zero_out(list, p) {
             return;
         }
@@ -6493,6 +6494,9 @@ impl State {
             self.clear_left_out_miss(list, p);
             return true;
         }
+        if kind == DISPATCH {
+            self.dispatch_views(p);
+        }
         if kind == DISPATCH && self.zero_out(list, p) {
             crate::flicker_catch::path(self.pipeline, crate::flicker_catch::Path::Zeroed);
             return true;
@@ -7176,6 +7180,7 @@ mod skin_views;
 mod skin_watch;
 mod tile_args_watch;
 mod zero_views;
+mod dispatch_views;
 mod hdr_views;
 pub(crate) mod miss_clear;
 
