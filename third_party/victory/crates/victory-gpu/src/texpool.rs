@@ -40,6 +40,7 @@ mod maker;
 mod pool_classes;
 mod pool_trim;
 mod shared_split;
+mod staging_thread;
 pub(crate) use shared_split::as_window as shared_as_window;
 mod reuse;
 pub(crate) use pool_trim::{Frag, Trimmed};
@@ -1094,6 +1095,9 @@ pub(crate) fn staging(
         STATS[5].fetch_add(1, Ordering::Relaxed);
         Some(Upload(buffer, data))
     })?;
+    if staging_thread::on() {
+        staging_thread::after_take();
+    }
     STATS[4].fetch_add(1, Ordering::Relaxed);
     let owned = StagingPiece(piece);
     // SAFETY: the piece lies in the block's mapping.
