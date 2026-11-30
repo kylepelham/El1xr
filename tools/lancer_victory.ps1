@@ -516,6 +516,8 @@ if (-not $NoTunedSettings) {
         VICTORY_KEEP_PER_LIST            = '1'         # base.env KEEP (ABAB in STATE 2026-11-30)
         VICTORY_HOT_SWITCHES             = '1'         # hotswap #457: 30 restart switches follow the menu live; base.env since train 872618f9, every gpud request ran with it
         VICTORY_HOT_SHADERS              = '1'         # hotswap #457: five translator switches live, pipelines swap at a draw; base.env since train 872618f9
+        VICTORY_PC_CONTROLS              = '1'         # pcinput #438: keyboard and mouse play (walk, drive, enter/exit), proven in game 2026-11-30
+        VICTORY_PC_MENU_GUARD            = '1'         # pcinput #438: keys held as a menu closes do not reach the game
         VICTORY_DROP_SPLIT               = '1'         # dropdraws #489: log only, ray work left out on purpose counted apart from real drops; base.env since train 870a8986
         VICTORY_CLOSE_DROP               = '1'         # heapcap #492: a host list that will not close is left out instead of ending the run (ABAB 181757674: fps same, picture clean)
         VICTORY_ASK_OUTSIDE              = '1'         # watchcut #448: write-watch asking's kernel calls outside the journal lock (ABAB 145233779: fps same, p99 86 -> 75 ms)
@@ -528,6 +530,46 @@ if (-not $NoTunedSettings) {
     foreach ($name in $tuned.Keys) {
         Set-Item -Path "Env:$name" -Value $tuned[$name]
     }
+}
+# (lowmem #463) Low-memory profile: on a PC with under 48 GB of RAM or a commit limit (RAM + page file) under 96 GB,
+# the pools and caches that hold the PC's commit are kept small, so the run does not end when commit runs out (Joe's
+# 31 GB PC: 32 GB private, commit spent 2-3 min in). VICTORY_LOW_MEMORY = '1' forces it on, '0' off; unset: detected.
+# Before the settings file and -Override, so both still win over each of its values.
+$lowMemoryRamMb = 0
+$lowMemoryCommitMb = 0
+if ($env:VICTORY_LOW_MEMORY -ne '0' -and $env:VICTORY_LOW_MEMORY -ne '1') {
+    $os = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue
+    if ($os) {
+        $lowMemoryRamMb = [math]::Floor($os.TotalVisibleMemorySize / 1024)
+        $lowMemoryCommitMb = [math]::Floor($os.TotalVirtualMemorySize / 1024)
+    }
+    if ($env:EL1XR_TEST_RAM_MB) { $lowMemoryRamMb = [int64]$env:EL1XR_TEST_RAM_MB }
+    if ($env:EL1XR_TEST_COMMIT_MB) { $lowMemoryCommitMb = [int64]$env:EL1XR_TEST_COMMIT_MB }
+}
+$lowMemoryWhy = if ($env:VICTORY_LOW_MEMORY -eq '1') {
+    'forced on (VICTORY_LOW_MEMORY=1)'
+} elseif ($env:VICTORY_LOW_MEMORY -eq '0') {
+    ''
+} elseif ($lowMemoryRamMb -gt 0 -and $lowMemoryRamMb -lt 49152) {
+    "RAM $lowMemoryRamMb MB is under 48 GB (commit limit $lowMemoryCommitMb MB)"
+} elseif ($lowMemoryCommitMb -gt 0 -and $lowMemoryCommitMb -lt 98304) {
+    "commit limit $lowMemoryCommitMb MB (RAM + page file) is under 96 GB (RAM $lowMemoryRamMb MB)"
+} else {
+    ''
+}
+if ($lowMemoryWhy) {
+    # Kept to what measured safe (r29 5090 pair: the wider set cost fps and saved nothing; idle evict let nothing go).
+    $lowMemory = [ordered]@{
+        VICTORY_LIBRARY_CAP_MB        = '1024'      # pipeline library and its save buffer bounded; above Joe's 698 MB so starts stay warm
+        VICTORY_POOL_SLACK_MB         = '8192'      # under 8 GB free commit every pool keeps 1 empty 64 MB block (Joe: 12 kept, 768 MB)
+        VICTORY_REFUSAL_RELIEF        = '1'         # pools give empty blocks back on a refusal
+        VICTORY_WINDOW_OVERFLOW_FLOOR_MB = '4096'   # under 4 GB free commit window copies wait for the upload pool, no 1 MB slabs (loads)
+    }
+    foreach ($name in $lowMemory.Keys) {
+        Set-Item -Path "Env:$name" -Value $lowMemory[$name]
+    }
+    $env:VICTORY_LOW_MEMORY_PROFILE = $lowMemoryWhy
+    Write-Host "Low-memory profile on: $lowMemoryWhy. VICTORY_LOW_MEMORY=0 turns it off."
 }
 if ($Quality) {
     # Picture first: windows and buffers are read fresh each frame instead of kept as card copies (0 = no windows),
