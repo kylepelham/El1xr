@@ -183,6 +183,12 @@ REGLAGES = {
     "VICTORY_SWEEP_ASYNC": "1",
     "VICTORY_MENU": "1",
     "VICTORY_MENU_PLAYER": "1",
+    "VICTORY_TRAINER_DIRECT": "1",
+    "VICTORY_TRAINER_EXTRAS": "1",
+    "VICTORY_TRAINER_NEVER_FLAG": "1",
+    "VICTORY_TRAINER_PLACE": "1",
+    "VICTORY_MENU_V2": "1",
+    "VICTORY_REFUSAL_RELIEF": "1",
     "VICTORY_ASYNC_SUBMIT": "1",
 }
 # -Quality, par-dessus la table (lu dans le bloc `if ($Quality)` du lanceur).

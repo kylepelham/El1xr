@@ -239,6 +239,33 @@ pub const COPY: &[(&str, &str, &str)] = &[
         "Teleport",
         "Whether teleport is set up. Find teleport on Set up does it.",
     ),
+    ("MOD_DIRECT_GOD", "God mode", "Keeps you from being hurt."),
+    ("MOD_DIRECT_HEAL", "Refill health", "Fills your health."),
+    (
+        "MOD_DIRECT_WANTED",
+        "Wanted level",
+        "Sets how many stars the police give you.",
+    ),
+    ("MOD_DIRECT_WEAPON", "Weapon", "The weapon Give weapon gives."),
+    ("MOD_DIRECT_GIVE", "Give weapon", "Gives you the weapon picked above."),
+    ("MOD_DIRECT_AMMO", "Refill ammo", "Fills the ammo of the weapon in your hand."),
+    (
+        "MOD_DIRECT_INFINITE",
+        "Infinite ammo",
+        "Your weapons never run out or reload while this is on.",
+    ),
+    ("MOD_DIRECT_FAST", "Fast run", "You run faster while this is on."),
+    (
+        "MOD_DIRECT_REPAIR",
+        "Repair vehicle",
+        "Fixes the vehicle you are in, else the last one spawned.",
+    ),
+    ("MOD_DIRECT_WEATHER", "Next weather", "Moves the weather on to the next kind."),
+    (
+        "MOD_DIRECT_NEVER",
+        "Never wanted",
+        "The police never come after you while this is on.",
+    ),
     (
         "MOD_TP_JUMP",
         "Last jump",
