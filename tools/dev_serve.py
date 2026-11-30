@@ -112,6 +112,9 @@ WHERE_RE = re.compile(r"trainer where: .*?pos=(-?[0-9.]+),(-?[0-9.]+),(-?[0-9.]+
 STREAM_IDLE_MBS = 15.0
 STREAM_DROP = 0.5
 STREAM_QUIET_WINDOWS = 2
+# With VICTORY_DSTORAGE_LINE_S=1 (a line a second) the quiet run must also cover this long; 5 s lines cover it in one.
+STREAM_QUIET_S = 4.0
+STREAM_PEAK_S = 5.0
 STREAM_MIN_S = 5.0
 # Some spots stream 25-100 MB/s for good (no quiet window ever: 41 of 372 settles of 2026-11-29/30 waited the whole
 # SETTLE_WAIT_S). From STREAM_FLAT_FROM_S on, reads that held level at most STREAM_FLAT_MAX_MBS (the mean of the
@@ -125,6 +128,7 @@ STREAM_FLAT_MAX_MBS = 120.0
 # into daylight is washed out white (sunglare #490: 60% of pixels over 0.9 at 1 s, normal from 7 s).
 ADAPT_S = 6.0
 DSTORAGE_RE = re.compile(r"dstorage: last [0-9.]+ s.*?mb_per_s=([0-9.]+)")
+DSTORAGE_SECS_RE = re.compile(r"dstorage: last ([0-9.]+) s")
 NUDGE_EVERY_S = 10.0
 NUDGE_FROM_S = 20.0
 NUDGE_HOLD_S = 0.05
@@ -648,13 +652,17 @@ class Trainer:
 @dataclass
 class Streaming:
     """Streaming has stopped once DirectStorage reads fell to at most max(STREAM_IDLE_MBS, STREAM_DROP x the peak
-    since `started`) for STREAM_QUIET_WINDOWS windows in a row, STREAM_MIN_S or more after `started` (`how` quiet),
-    or held level after the peak (`flat`) from STREAM_FLAT_FROM_S on."""
+    since `started`) for STREAM_QUIET_WINDOWS windows and STREAM_QUIET_S in a row, STREAM_MIN_S or more after
+    `started` (`how` quiet), or held level after the peak (`flat`) from STREAM_FLAT_FROM_S on. The peak is what the
+    last STREAM_PEAK_S of windows read per second and a shorter window's quiet bar is cut in proportion, so a line
+    every second (VICTORY_DSTORAGE_LINE_S=1) is judged as the 5 s lines are, only sooner."""
 
     started: float
     peak: float = 0.0
     quiet: int = 0
+    quiet_s: float = 0.0
     mbs: list[float] = field(default_factory=list)
+    secs: list[float] = field(default_factory=list)
     done_at: float | None = None
     peak_i: int = 0
     how: str | None = None
@@ -664,25 +672,48 @@ class Streaming:
         if not m or self.done_at is not None:
             return
         v = float(m.group(1))
+        w = DSTORAGE_SECS_RE.search(line)
         self.mbs.append(v)
-        if v > self.peak:
-            self.peak, self.peak_i = v, len(self.mbs) - 1
-        self.quiet = self.quiet + 1 if v <= max(STREAM_IDLE_MBS, STREAM_DROP * self.peak) else 0
+        self.secs.append(float(w.group(1)) if w else STREAM_PEAK_S)
+        level = self.level()
+        if level > self.peak:
+            self.peak, self.peak_i = level, len(self.mbs) - 1
+        # A 5 s line averages the tail of a burst with what follows; a shorter one must fall further.
+        quiet = v <= max(STREAM_IDLE_MBS, STREAM_DROP * self.peak * min(1.0, self.secs[-1] / STREAM_PEAK_S))
+        self.quiet = self.quiet + 1 if quiet else 0
+        self.quiet_s = self.quiet_s + self.secs[-1] if quiet else 0.0
         if elapsed - self.started < STREAM_MIN_S:
             return
-        if self.quiet >= STREAM_QUIET_WINDOWS:
+        if self.quiet >= STREAM_QUIET_WINDOWS and self.quiet_s >= STREAM_QUIET_S:
             self.done_at, self.how = elapsed, "quiet"
-        elif elapsed - self.started >= STREAM_FLAT_FROM_S and self.flat(elapsed):
+        elif elapsed - self.started >= STREAM_FLAT_FROM_S and self.flat():
             self.done_at, self.how = elapsed, "flat"
 
-    def flat(self, elapsed: float) -> bool:
-        """The windows after the peak over the last STREAM_FLAT_S (DSTORAGE_RE lines come about every 5 s) held
-        level: the later half's mean within STREAM_FLAT of the earlier half's (or STREAM_IDLE_MBS / 2)."""
-        span = self.mbs[self.peak_i + 1:][-max(2, round(STREAM_FLAT_S / 5.0)):]
-        if len(span) < 2:
+    def span(self, seconds: float, after: int = -1) -> list[int]:
+        """The newest windows (indices after `after`) that together cover `seconds`, or all of them."""
+        out: list[int] = []
+        covered = 0.0
+        for i in range(len(self.mbs) - 1, after, -1):
+            out.append(i)
+            covered += self.secs[i]
+            if covered >= seconds - 0.01:
+                break
+        return out[::-1]
+
+    def level(self) -> float:
+        """What the newest STREAM_PEAK_S of windows read, per second of STREAM_PEAK_S (a 5 s line's figure)."""
+        idx = self.span(STREAM_PEAK_S)
+        return sum(self.mbs[i] * self.secs[i] for i in idx) / max(sum(self.secs[i] for i in idx), STREAM_PEAK_S)
+
+    def flat(self) -> bool:
+        """The windows after the peak over the last STREAM_FLAT_S held level: the later half's mean within
+        STREAM_FLAT of the earlier half's (or STREAM_IDLE_MBS / 2), at most STREAM_FLAT_MAX_MBS."""
+        idx = self.span(STREAM_FLAT_S, self.peak_i)
+        if len(idx) < 2 or sum(self.secs[i] for i in idx) < STREAM_FLAT_S - 0.01:
             return False
-        half = len(span) // 2
-        a, b = sum(span[:half]) / half, sum(span[half:]) / (len(span) - half)
+        half = len(idx) // 2
+        a = sum(self.mbs[i] for i in idx[:half]) / half
+        b = sum(self.mbs[i] for i in idx[half:]) / (len(idx) - half)
         return b <= STREAM_FLAT_MAX_MBS and abs(b - a) <= max(STREAM_FLAT * a, STREAM_IDLE_MBS / 2)
 
 
