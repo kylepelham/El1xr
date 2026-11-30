@@ -2302,3 +2302,112 @@ def test_ask_pair_queues_the_launches_and_pair_result_judges_them(tmp_path, monk
     monkeypatch.setattr(dev.dev_serve, "server_alive", lambda root: {"pid": 7, "daemon": "gpud", "features": ["abab"]})
     assert dev.main(["ask", "--pair", "VICTORY_S=0,1", "--measure", "30", "--submit", "--save", "x"]) == 1
     assert "predates --pair" in capsys.readouterr().out
+
+
+# The game's real `snap saved` line: ANSI colour codes around `path=` (2026-11-30: none was matched).
+def ansi_saved(path):
+    return (f"\x1b[2m2026-11-30T21:24:17.184166Z\x1b[0m \x1b[32m INFO\x1b[0m \x1b[2mvictory_gpu::snap\x1b[0m"
+            f"\x1b[2m:\x1b[0m snap saved \x1b[3mpath\x1b[0m\x1b[2m=\x1b[0m{path} \x1b[3mframe\x1b[0m\x1b[2m=\x1b[0m5003\n")
+
+
+def test_scheduled_snaps_match_the_games_coloured_line_even_split_across_reads(tmp_path):
+    import dev_session
+    game_dir = tmp_path / "gpud_snaps"
+    shot = png(game_dir / "snap-0062s-f5003.png")
+    server = types.SimpleNamespace(ready=True, job=None, exiting_at=None, ended=None, fatal=None, seq=0,
+                                   sent=[], said=[])
+    server._send = server.sent.append
+    server.out = server.said.append
+    s = dev_session.Schedule([62.0, 64.0])
+    s.feed(PAD_START, 10.0, server)
+    s.feed("", 71.0, server)
+    assert server.sent == [], "pad clock 61 s"
+    server.job = object()
+    s.feed("", 72.0, server)
+    assert server.sent == [], "a request in hand: never inside one"
+    server.job = None
+    s.feed("", 100.0, server)
+    assert server.sent == [["snap"]] and s.asked == (62.0, 100.0)
+    line = ansi_saved(shot)
+    s.feed(line[:90], 100.5, server)
+    s.feed(line[90:], 101.0, server)
+    assert s.taken[62.0]["path"] == str(shot), "the coloured line, split over two reads, is matched"
+    assert s.taken[62.0]["late_s"] == 28.0, "sent 28 s after its time (a request was in hand): it says so"
+    assert s.asked == (64.0, 101.0), "the next goes at once, not 30 s later"
+    s.feed(ansi_saved(png(game_dir / "snap-0064s-f5010.png")), 102.0, server)
+    assert not s.pending and s.taken[64.0]["path"].endswith("snap-0064s-f5010.png")
+    got = s.answer({"session": {"snaps_at": [62.0, 64.0]}}, tmp_path / "results" / "r")
+    assert [Path(g["path"]).name for g in got] == ["session-62s.png", "session-64s.png"]
+    assert all(Path(g["path"]).is_file() for g in got)
+
+
+def test_a_session_with_timed_snaps_gets_the_launchs_snaps_copied_before_the_next_launch_empties_them(tmp_path):
+    import dev_session
+    root = tmp_path / "serve"
+    game_dir = tmp_path / "dev" / "gpud_snaps"
+    shots = [png(game_dir / f"snap-00{s}s-f{s}0.png") for s in (20, 30, 40)]
+    log = tmp_path / "gpud_3.log"
+    log.write_text("".join(ansi_saved(p) for p in shots) + ansi_saved(game_dir / "gone.png"), encoding="utf-8")
+    req = {"id": "t-job", "session": {**SESSION, "restart": {"VICTORY_SNAP_EVERY_S": "10"}}}
+    assert dev_session.timed_every(req) == 10.0
+    assert dev_session.timed_every({"session": {"restart": {"VICTORY_SNAP_EVERY_S": "86400"}}}) == 0.0
+    group = dev_gpud.Group(root, ("b", "s", ()))
+    group.waiting["t-job"] = {"result": {"id": "t-job", "ok": True}, "req": req}
+    group.finish({"log": str(log), "ended": "group served"}, at_s=50.0)
+    r = result(root, "t-job")
+    t = r["session_timed_snaps"]
+    assert r["ok"] and t["count"] == 3 and t["every_s"] == 10.0 and t["first"][0] == "snap-0020s-f200.png"
+    assert sorted(p.name for p in (root / "results" / "t-job" / "timed").iterdir()) == [p.name for p in shots]
+    for p in shots:
+        p.unlink()
+    assert (root / "results" / "t-job" / "timed" / shots[0].name).is_file(), "the copies outlive the game's folder"
+
+
+def test_a_stop_lets_the_served_requests_session_script_end_and_fails_one_it_cuts(tmp_path, monkeypatch, capsys):
+    """modux, 2026-11-30: a stop at 38 s cut a --seconds 240 session (its VICTORY_MENU_V2_DRIVE ran to 218 s) and
+    the request was answered ok."""
+    monkeypatch.setattr(dev_gpud, "STOP_GRACE_S", 100.0)
+    sess = {**SESSION, "seconds": 120.0}
+    reqs, seen = {}, {}
+
+    def script(n, mon, game):
+        root = mon.server.root
+        if n == 1:
+            reqs["a"] = submit_at(root, time.time(), session=sess, settle="none")
+            serve_some(mon, game, n=1)
+            return {"boot_s": 28.0}
+        if n == 2:
+            serve_some(mon, game, n=3)
+            assert (root / "results" / reqs["a"]["id"] / "partial.json").exists()
+            reqs["late"] = submit_at(root, time.time(), session=sess, settle="none")
+            (root / "stop").write_text("stop")
+            mon.feed("", 38.0)
+            seen["at_38"] = mon.ended
+            seen["taken"] = mon.server.job
+            mon.feed("", 121.0)
+            seen["at_121"] = mon.ended
+            return {"boot_s": 28.0}
+        return {"boot_s": 28.0}
+
+    rc, root, launches = daemon(tmp_path, monkeypatch, script)
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert seen["at_38"] is None and seen["taken"] is None, "the stop takes no new request and cuts nothing yet"
+    assert "letting" in out and seen["at_121"]["why"] == "stop requested"
+    assert result(root, reqs["a"]["id"])["ok"], "its 120 s ran out before the launch ended"
+    assert not (root / "results" / f"{reqs['late']['id']}.json").exists(), "the later one waits in the queue"
+
+
+def test_a_session_cut_before_its_script_ended_is_answered_failed(tmp_path):
+    root = tmp_path / "serve"
+    req = {"id": "m-modux", "session": {**SESSION, "seconds": 240.0, "snaps_at": [200.0]}}
+    group = dev_gpud.Group(root, ("b", "s", ()))
+    group.waiting["m-modux"] = {"result": {"id": "m-modux", "ok": True}, "req": req}
+    assert group.owed(38.0) == ["m-modux"]
+    group.finish({"ended": "stop requested; 1 request(s) cut after 300 s"}, at_s=38.0)
+    r = result(root, "m-modux")
+    assert not r["ok"] and "before its script ended: its --seconds 240 not reached" in r["error"]
+    assert "1 of its --snaps-at not taken (200 s)" in r["error"]
+    group.waiting["m-modux"] = {"result": {"id": "m-modux", "ok": True}, "req": {**req, "session": SESSION}}
+    group.finish({"ended": "group served"}, at_s=38.0)
+    assert result(root, "m-modux")["ok"]

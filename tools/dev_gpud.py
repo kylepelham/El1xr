@@ -95,6 +95,8 @@ MAX_GROUPS_IN_ROW = 3
 # `gpud --group-hold-s 0` turns it off.
 GROUP_MIN = 3
 GROUP_HOLD_S = 600.0
+# How long a stop waits for a group launch's served requests to reach their --seconds, --snaps-at and --until.
+STOP_GRACE_S = 300.0
 BASE_CRASHES_MAX = 3
 EXIT_MARGIN_S = 60.0
 EMPTY_MAX = 2
@@ -782,13 +784,36 @@ class Group:
             return False
         return elapsed >= self.seconds
 
-    def finish(self, session: dict, error: str | None = None, culprit: str | None = None) -> list[str]:
+    def unfinished(self, req: dict, elapsed: float) -> str | None:
+        """What of a served request's session script the launch has not reached by `elapsed`, or None."""
+        s = req.get("session") or {}
+        left = []
+        if elapsed < float(s.get("seconds") or 0):
+            left.append(f"its --seconds {float(s['seconds']):g} not reached (the session was at {elapsed:.0f} s)")
+        missing = [t for t in dev_session.times_of(req) if t not in self.schedule.taken]
+        if missing:
+            left.append(f"{len(missing)} of its --snaps-at not taken ({', '.join(f'{t:g}' for t in missing[:5])} s)")
+        if s.get("until") and self.until is not None and self.until.ended is None:
+            left.append(f"its --until {s['until']} not reached")
+        return "; ".join(left) or None
+
+    def owed(self, elapsed: float) -> list[str]:
+        """The served requests whose session script has not ended yet."""
+        return [rid for rid, w in self.waiting.items() if self.unfinished(w["req"], elapsed)]
+
+    def finish(self, session: dict, error: str | None = None, culprit: str | None = None,
+               at_s: float | None = None) -> list[str]:
         """Answers each served request of the group with the launch's numbers; the ids. With `error` (the game
         died), `culprit` is the request in hand then: it keeps `error`, the others say they died with it.
-        Each also gets its --grep over the whole launch log (`session_grep`) and its --snaps-at PNGs (`dev_session`)."""
-        greps = dev_session.session_grep(Path(session["log"]), {
-            rid: w["req"].get("grep") for rid, w in self.waiting.items()}, self.root / "results") if session.get(
-            "log") else {}
+        Each also gets its --grep over the whole launch log (`session_grep`), its --snaps-at PNGs (`dev_session`) and,
+        when its restart set VICTORY_SNAP_EVERY_S, the launch's timed snaps. With `at_s` (where the launch ended), a
+        request whose --seconds, --snaps-at or --until the launch did not reach fails (a stop cut it: modux,
+        2026-11-30, answered ok after its 240 s session was cut at 38 s)."""
+        log = Path(session["log"]) if session.get("log") else None
+        greps = dev_session.session_grep(log, {
+            rid: w["req"].get("grep") for rid, w in self.waiting.items()}, self.root / "results") if log else {}
+        timed = dev_session.saved_snaps(log) if log and any(
+            dev_session.timed_every(w["req"]) for w in self.waiting.values()) else []
         for rid, w in self.waiting.items():
             r = dict(w["result"])
             r["session"] = session
@@ -796,6 +821,12 @@ class Group:
                 r["session_grep"] = greps[rid]
             if dev_session.times_of(w["req"]):
                 r["session_snaps"] = self.schedule.answer(w["req"], self.root / "results" / rid)
+            if dev_session.timed_every(w["req"]):
+                r["session_timed_snaps"] = dev_session.timed_snaps(w["req"], timed, self.root / "results" / rid / "timed")
+            cut = self.unfinished(w["req"], at_s) if at_s is not None and not error else None
+            if cut:
+                r.update(ok=False, error=f"{r.get('error') or ''}{'; ' if r.get('error') else ''}the session ended "
+                                         f"({session.get('ended') or 'no reason'}) before its script ended: {cut}")
             if error and culprit == rid:
                 r.update(ok=False, error=f"{r.get('error') or ''}{'; ' if r.get('error') else ''}{error}")
             elif error:
@@ -1360,14 +1391,32 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
 
             def pick_in_group(paths, key=key, fit=fit, group=group) -> list[Path]:
                 fold_now()
-                return [] if group.schedule.asked else [
+                return [] if group.schedule.asked or (root / "stop").exists() else [
                     p for p in pick_group(root, key, train) if fit(dev_serve.read_json(p) or {})]
+
+            stop_seen: dict = {}
+
+            def group_end(el, group=group, fit=fit, stop_seen=stop_seen) -> str | None:
+                """A stop takes no new request but lets the served ones' --seconds, --snaps-at and --until run out
+                (at most STOP_GRACE_S): a stop is not a reason to answer a cut script ok."""
+                if not (root / "stop").exists():
+                    return "group served" if group.done(el, fit) else None
+                owed = group.owed(el)
+                if not owed:
+                    return "stop requested"
+                stop_seen.setdefault("at", el)
+                if el - stop_seen["at"] >= STOP_GRACE_S:
+                    return f"stop requested; {len(owed)} request(s) cut after {STOP_GRACE_S:.0f} s"
+                if not stop_seen.get("said"):
+                    stop_seen["said"] = True
+                    out(f"DEV gpud: stop asked; letting {', '.join(owed)} finish their session script "
+                        f"(at most {STOP_GRACE_S:.0f} s)")
+                return None
 
             server.pick = pick_in_group
             server.defer = group.defer
             server.requeue = unfold
-            server.should_end = lambda el, group=group, fit=fit: (
-                "stop requested" if (root / "stop").exists() else "group served" if group.done(el, fit) else None)
+            server.should_end = group_end
         else:
             cap = args.recycle_s + 300
 
@@ -1442,7 +1491,8 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
         culprit_req = dict(server.job.req) if server.job is not None else None
         server.abandon(why or "the session ended while serving it")
         if group is not None:
-            group.finish(session_numbers(stats, log_path, key, bin_dir, server.ended), why, culprit)
+            group.finish(session_numbers(stats, log_path, key, bin_dir, server.ended), why, culprit,
+                         at_s=float((server.ended or {}).get("at_s") or server.elapsed))
         out(f"DEV gpud: launch {launches} ended: boot_s={float(stats.get('boot_s') or 0):.1f} "
             f"served={len(server.served)} ({(server.ended or {}).get('why') or why or 'cap'})")
         if kind_end == "gpu":
