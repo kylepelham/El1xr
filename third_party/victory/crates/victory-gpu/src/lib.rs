@@ -25,6 +25,7 @@ mod no_card;
 mod card_skip_compare;
 mod card_sync_upload;
 #[cfg_attr(not(windows), allow(dead_code))]
+mod close_drop;
 mod cold_skip;
 pub mod console;
 #[cfg(windows)]
@@ -141,6 +142,8 @@ mod consumer_gate;
 mod hang_watch;
 #[cfg(windows)]
 mod raw_watch;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod drop_split;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod drop_why;
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -390,6 +393,10 @@ mod title_waits;
 mod title_path;
 #[cfg(windows)]
 mod merge_runs;
+#[cfg(all(test, windows))]
+mod hot_switches_tests;
+#[cfg(windows)]
+mod hot_shaders;
 #[cfg(windows)]
 mod windowup;
 #[cfg(windows)]

@@ -23,19 +23,19 @@
 //! the whole host submission has run, later than before, never earlier; nothing it waits for
 //! is among them (a wait passed is met already).
 
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// `VICTORY_MERGE_SUBMISSIONS=1`.
 pub(crate) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var_os("VICTORY_MERGE_SUBMISSIONS").is_some_and(|v| v == "1");
-        if on {
-            tracing::info!("consecutive submissions of a queue go to the card as one (VICTORY_MERGE_SUBMISSIONS=1)");
-        }
-        on
-    })
+    static ON: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_MERGE_SUBMISSIONS");
+    let on = ON.get_bool();
+    if on {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!("consecutive submissions of a queue go to the card as one (VICTORY_MERGE_SUBMISSIONS=1)")
+        });
+    }
+    on
 }
 
 /// The most lists a gathering holds.
