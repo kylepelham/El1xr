@@ -791,7 +791,9 @@ fn readers_racing_a_change_all_end_on_it() {
                 })
             })
             .collect();
-        store().changed.insert("VICTORY_TEST_LIVE_RACE".into(), round.to_string());
+        // Live changes reach only table switches through `set`, so the race is driven
+        // through the environment (as train does).
+        unsafe { std::env::set_var("VICTORY_TEST_LIVE_RACE", round.to_string()) };
         GENERATION.fetch_add(1, Ordering::SeqCst);
         std::thread::sleep(std::time::Duration::from_millis(1));
         stop.store(true, Ordering::Relaxed);
@@ -800,5 +802,5 @@ fn readers_racing_a_change_all_end_on_it() {
         }
         assert_eq!(CELL.get(), round, "round {round}");
     }
-    store().changed.remove("VICTORY_TEST_LIVE_RACE");
+    unsafe { std::env::remove_var("VICTORY_TEST_LIVE_RACE") };
 }
