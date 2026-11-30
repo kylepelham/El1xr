@@ -110,6 +110,24 @@ const FAILED: usize = 5;
 static WAIT_COUNTED: victory_core::settings::Live =
     victory_core::settings::Live::flag("VICTORY_SEND_WAIT_COUNTED");
 
+/// (submitpipe, #480; speed audit round 5 #15) `VICTORY_PRESENT_TICKET=1` (Live, off by
+/// default): the inline Present (no `VICTORY_PRESENT_BESIDE`) waits for the jobs handed over
+/// before it ([`wait_present`]), not until the queue is empty however much is handed over
+/// during the wait (the next submission's sends, card recordings, relay fetches). Everything
+/// handed over before the Present still goes to the queue ahead of it.
+static PRESENT_TICKET: victory_core::settings::Live =
+    victory_core::settings::Live::flag("VICTORY_PRESENT_TICKET");
+
+/// (submitpipe, #480; speed audit round 5 #5, its safe part) `VICTORY_FETCH_TICKET=1` (Live, off
+/// by default): the relay's fetch of pieces, under `QUEUE_ORDER`, waits for the jobs handed
+/// over before it ([`wait_fetch`]), not for those handed over during the wait. The sends
+/// `QUEUE_ORDER` counts are handed over under that lock (`Host::card_before` holds it until
+/// its lists are handed over), so all of them were handed over before the fetch took it: the
+/// fetch still runs behind sends 1..N and, now always, ahead of every later job. The fetch
+/// holds `QUEUE_ORDER` for less time, which `card_before` waits on.
+static FETCH_TICKET: victory_core::settings::Live =
+    victory_core::settings::Live::flag("VICTORY_FETCH_TICKET");
+
 /// A queue of jobs and the one thread that runs them.
 pub(super) struct Sender<W> {
     state: Mutex<State<W>>,
@@ -172,6 +190,11 @@ impl<W: Work> Sender<W> {
     /// is outstanding or on the sending thread itself.
     pub(super) fn wait_idle(&self) {
         self.wait_until(crate::tiles::batch_send::on());
+    }
+
+    /// [`Sender::wait_idle`], or, with `ticket` on, the jobs handed over before the call only.
+    pub(super) fn wait_before(&self, ticket: &victory_core::settings::Live) {
+        self.wait_until(ticket.get_bool() || crate::tiles::batch_send::on());
     }
 
     /// Waits for the jobs handed over before the call (`handed_before`, as
@@ -520,6 +543,16 @@ pub(super) fn record_here(card: &mut Option<Pending>) {
 /// anything else of ours goes to the host queue.
 pub(crate) fn wait_idle() {
     SEND.wait_idle();
+}
+
+/// [`wait_idle`] for the inline Present (`VICTORY_PRESENT_TICKET`).
+pub(crate) fn wait_present() {
+    SEND.wait_before(&PRESENT_TICKET);
+}
+
+/// [`wait_idle`] for the relay's fetch under `QUEUE_ORDER` (`VICTORY_FETCH_TICKET`).
+pub(crate) fn wait_fetch() {
+    SEND.wait_before(&FETCH_TICKET);
 }
 
 /// (`VICTORY_PRESENT_BESIDE`) The jobs handed over so far, for [`wait_ticket`].
