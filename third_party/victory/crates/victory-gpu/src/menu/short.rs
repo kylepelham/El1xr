@@ -312,6 +312,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_RESIDENT_LINE_SKIP", "Skips the 30 s address-space walk behind the resident line (periodic hitches)."),
     ("VICTORY_RESULT_RING", "Returns card compare result space as soon as it is read."),
     ("VICTORY_ROOT_VIEW_MEMO", "Reuses a root view a list already bound and refreshed."),
+    ("VICTORY_RT_REFLECT_BOUND", "With RT on, keeps the reflection bounds; removes white frost indoors."),
     ("VICTORY_RUN_SPLIT", "Logs a timing breakdown of submission steps; costs some CPU."),
     ("VICTORY_SAMPLE_MASK_X", "Honors OMSetSampleMaskX 2x2 quad dithering for foliage/LOD fades."),
     ("VICTORY_SCATTER_RUNS", "Unmaps runs of addresses at once and skips unchanged pages."),

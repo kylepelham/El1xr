@@ -254,6 +254,8 @@ mod rt_bind;
 mod rt_diag;
 #[cfg(windows)]
 mod rt_hit_only;
+#[cfg(windows)]
+mod rt_frost;
 pub mod object;
 pub mod pipeline;
 #[cfg(windows)]
