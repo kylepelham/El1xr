@@ -15,8 +15,8 @@
 //!   ground the probe finds from [`PROBE_Z`] down; if none within [`GROUND_TICKS`], back where
 //!   they started.
 //!
-//! Into last vehicle seats the player in the driver's seat of the title's last vehicle; if they do
-//! not end up in it, they are set down beside it.
+//! Into last vehicle seats the player in the driver's seat of the title's last vehicle (else the
+//! last one the trainer spawned); if they do not end up in it, they are set down beside it.
 //!
 //! Each start and landing is logged (`mod menu: jump ...`); [`said`] is the short line the
 //! Teleport tab shows.
@@ -351,11 +351,12 @@ pub fn plan(want: Want, call: &mut Native) -> Result<Jump, String> {
         }
         Want::Vehicle => {
             let ped = player(call).ok_or("No player")?;
-            let [lo, hi, ..] = call(NATIVE_LAST_VEHICLE, &[]).ok_or("No last vehicle")?;
-            if lo | hi == 0 {
-                return Err("No last vehicle".into());
-            }
-            let veh = [lo, hi];
+            let [lo, hi, ..] = call(NATIVE_LAST_VEHICLE, &[]).unwrap_or_default();
+            let veh = if lo | hi != 0 {
+                [lo, hi]
+            } else {
+                super::cheat::last_vehicle().ok_or("No last vehicle")?
+            };
             let at = coords(call, veh).ok_or("No last vehicle")?;
             call(
                 NATIVE_SEAT,

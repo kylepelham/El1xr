@@ -233,6 +233,8 @@ enum Want {
     Weapons(Vec<(&'static str, u32)>),
     God(bool),
     Wanted(u64),
+    /// The highest wanted level the police may reach (0 keeps them away).
+    MaxWanted(u64),
     Heal,
 }
 
@@ -295,6 +297,15 @@ pub fn wanted(level: u64) {
 
 pub fn heal() {
     want(Want::Heal);
+}
+
+pub fn max_wanted(level: u64) {
+    want(Want::MaxWanted(level.min(6)));
+}
+
+/// Whether the image check passed (`None` before the first game tick ran it).
+pub fn ready() -> Option<bool> {
+    lock(&STATE).checked.as_ref().map(Result::is_ok)
 }
 
 /// What the last request did, for the rows.
@@ -700,6 +711,11 @@ pub fn tick() {
                     });
                     s.note = format!("Wanted level {level}");
                     log.push(format!("wanted {level}: {:?}", r.map(|_| ())));
+                }
+                Want::MaxWanted(level) => {
+                    let r = native(base, SET_MAX_WANTED_LEVEL, &[level]);
+                    s.note = format!("Most wanted {level}");
+                    log.push(format!("max wanted {level}: {:?}", r.map(|_| ())));
                 }
                 Want::Heal => {
                     let r = call(base + CHEAT_HEAL, &[]);

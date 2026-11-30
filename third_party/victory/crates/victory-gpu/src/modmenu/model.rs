@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 
 use super::queue::{Call, Outcome, Queue, Script};
 use super::{
-    clock, finder, jump, names, ped, pedspawn, rawcall, spawn, spot, stats, teleport, vehicle, weather,
+    clock, direct, finder, jump, names, ped, pedspawn, rawcall, spawn, spot, stats, teleport,
+    vehicle, weather,
 };
 use crate::menu::model::{Applied, Apply, Info, Kind, MenuModel, SetError};
 
@@ -420,6 +421,62 @@ pub const OPTIONS: &[Opt] = &[
             args: &[],
             script: Some(stats::max_health_script),
             show: show_int,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_DIRECT_GOD",
+            "Player",
+            "God mode, direct (unverified)",
+            "Keeps the player from being hurt (the game's invincible flag; no Find step).",
+            Kind::Choice(&["on", "off"]),
+        ),
+        effect: Effect::Own {
+            get: direct::god_get,
+            set: direct::god_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_DIRECT_HEAL",
+            "Player",
+            "Refill health, direct (unverified)",
+            "Fills the player's health through the game's heal cheat (no Find step).",
+            Kind::Choice(&["refill"]),
+        ),
+        effect: Effect::Own {
+            get: direct::heal_get,
+            set: direct::heal_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_DIRECT_WANTED",
+            "Player",
+            "Wanted level, direct (unverified)",
+            "Sets the wanted level and the most the police may reach, 0 to 5 (no Find step).",
+            Kind::Choice(&["0", "1", "2", "3", "4", "5"]),
+        ),
+        effect: Effect::Own {
+            get: direct::wanted_get,
+            set: direct::wanted_set,
+        },
+        verified: false,
+    },
+    Opt {
+        info: info(
+            "MOD_DIRECT_NEVER",
+            "Player",
+            "Never wanted, direct (unverified)",
+            "Holds the most wanted level at 0, so the police never come; off lets them again.",
+            Kind::Choice(&["on", "off"]),
+        ),
+        effect: Effect::Own {
+            get: direct::never_get,
+            set: direct::never_set,
         },
         verified: false,
     },
@@ -1546,7 +1603,7 @@ mod tests {
             "no ped, no read"
         );
         assert!(
-            working_status().starts_with("7 of 58 confirmed"),
+            working_status().starts_with("7 of 62 confirmed"),
             "{}",
             working_status()
         );
