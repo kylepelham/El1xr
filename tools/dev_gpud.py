@@ -56,15 +56,19 @@ the launches' logs, as after two crashes, until it is rebuilt or the set changes
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
 import re
 import shutil
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
+import dev_abab
+import dev_gpudstat
 import dev_serve
 import dev_until
 
@@ -81,6 +85,10 @@ MAX_GROUPS_IN_ROW = 3
 BASE_CRASHES_MAX = 3
 EXIT_MARGIN_S = 60.0
 EMPTY_MAX = 2
+# A launch refused for want of free RAM (dev.RoomRefused) is tried again after this long.
+RAM_RETRY_S = 30.0
+# status.json is rewritten this often while a launch makes room and boots (`heartbeat`); well under ALIVE_S.
+HEARTBEAT_S = 5.0
 DEFER_MAX_S = 6 * 3600.0
 UNKNOWN_RE = re.compile(r"no setting is called (VICTORY_\w+)")
 # Game deaths that mean the card itself is in trouble (dev.py DEATH_LINES tokens): gpud stops on these.
@@ -207,13 +215,16 @@ def session_first(root: Path) -> bool:
 
 
 def bad_requests(root: Path, train: Path = DEFAULT_TRAIN) -> list[tuple[Path, dict, str]]:
-    """Queued session requests whose build cannot be used: answered as failed rather than left to block."""
+    """Queued session requests whose build cannot be used, or whose --until does not parse: answered as failed
+    rather than left to block (or to crash `Group.of`)."""
     out = []
     for p, r in load_queue(root):
         if is_session(r):
             try:
                 group_key(r, train)
-            except GpudError as exc:
+                if r["session"].get("until"):
+                    dev_until.parse_spec(r["session"]["until"])
+            except (GpudError, dev_until.UntilError) as exc:
                 out.append((p, r, str(exc)))
     return out
 
@@ -429,6 +440,8 @@ def estimate_s(req: dict) -> float:
     t = LIVE_EST_S + 2.0 * dev_serve.snap_count(req) + float(req.get("measure_s") or 0)
     if (req.get("settle") or "") != "none" and (dev_serve.teleports(req.get("script")) or req.get("steady_s")):
         t += SETTLE_EST_S
+    if req.get("abab"):
+        t += dev_abab.estimate_s(req["abab"])
     s = req.get("session") or {}
     return t + float(s.get("seconds") or 0)
 
@@ -473,6 +486,7 @@ def status_lines(root: Path, train: Path = DEFAULT_TRAIN, last: int = 5) -> list
     ]
     if st.get("train_pending"):
         lines.append(f"train build {st['train_pending']} waiting: taken at the next session boundary")
+    lines += dev_gpudstat.throughput_lines(root, st if alive else {}, [r for _, r in load_queue(root)])
     cur = None
     if sess.get("key"):
         cur = tuple(sess["key"][:2]) + (tuple(tuple(x) for x in sess["key"][2]),)
@@ -497,9 +511,11 @@ def status_lines(root: Path, train: Path = DEFAULT_TRAIN, last: int = 5) -> list
 
 def write_status(root: Path, state: str, facts: dict) -> None:
     import contextlib
+    now = time.time()
+    since = dev_serve.note_state(root, state, facts.get("launch"), None, now)
     with contextlib.suppress(PermissionError):
         dev_serve.write_whole(root / "status.json", json.dumps({
-            "pid": os.getpid(), "state": state, "updated": time.time(), **facts}, indent=1))
+            "pid": os.getpid(), "state": state, "updated": now, "state_since": since, **facts}, indent=1))
 
 
 def bump(root: Path, rid: str, priority: str | None = None) -> bool:
@@ -549,9 +565,18 @@ class Group:
 
     @classmethod
     def of(cls, root: Path, key: tuple, train: Path = DEFAULT_TRAIN) -> Group:
-        reqs = [r for _, r in load_queue(root) if is_session(r) and group_key(r, train) == key]
-        specs = [c for r in reqs for c in dev_until.parse_spec(r["session"]["until"])] if any(
-            r["session"].get("until") for r in reqs) else []
+        """The group of `key`'s queued requests. A request whose build went or whose --until does not parse (it
+        changed since `bad_requests` looked) is left out here, not allowed to stop the daemon."""
+        reqs, specs = [], []
+        for _, r in load_queue(root):
+            try:
+                if not is_session(r) or group_key(r, train) != key:
+                    continue
+                if r["session"].get("until"):
+                    specs += dev_until.parse_spec(r["session"]["until"])
+            except (GpudError, dev_until.UntilError):
+                continue
+            reqs.append(r)
         merged: dict[str, dev_until.Cond] = {}
         for c in specs:
             if c.event not in merged or c.after_s > merged[c.event].after_s:
@@ -606,6 +631,8 @@ class Monitor:
     def __init__(self, server: dev_serve.Server, group: Group | None):
         self.server = server
         self.group = group
+        self.fed = threading.Event()
+        self.fed_lock = threading.Lock()
 
     @property
     def ended(self) -> dict | None:
@@ -615,9 +642,35 @@ class Monitor:
         return self.server.summary()
 
     def feed(self, text: str, elapsed: float) -> str | None:
+        if not self.fed.is_set():
+            with self.fed_lock:
+                self.fed.set()
         if self.group is not None and self.group.until is not None:
             self.group.until.feed(text, elapsed)
         return self.server.feed(text, elapsed)
+
+
+@contextlib.contextmanager
+def heartbeat(monitor: Monitor, every_s: float = HEARTBEAT_S):
+    """Keeps status.json fresh ("starting") from a thread until the launch's first log text reaches the monitor:
+    making room (up to minutes) and the boot to "mapped at" feed nothing, and a status older than ALIVE_S reads as
+    no gpud (a blocking ask withdrew its request; bench/capture could start a second game)."""
+    stop = threading.Event()
+
+    def beat() -> None:
+        while not stop.is_set() and not monitor.fed.is_set():
+            with monitor.fed_lock, contextlib.suppress(OSError):
+                if not monitor.fed.is_set():
+                    monitor.server.status("starting")
+            stop.wait(every_s)
+
+    t = threading.Thread(target=beat, daemon=True)
+    t.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        t.join(timeout=5)
 
 
 def session_numbers(stats: dict, log: Path, key: tuple, bin_dir: Path, ended: dict | None) -> dict:
@@ -653,6 +706,8 @@ def worst_s(req: dict) -> float:
         t += dev_serve.trainer_wait_s(req["script"])
     if (req.get("settle") or "none") != "none" or float(req.get("steady_s") or 0) > 0:
         t += dev_serve.SETTLE_WAIT_S
+    if req.get("abab"):
+        t += dev_abab.worst_s(req["abab"], dev_serve.SNAP_WAIT_S, dev_serve.SEND_WAIT_S)
     return t + dev_serve.SNAP_WAIT_S * dev_serve.snap_count(req)
 
 
@@ -759,7 +814,8 @@ def run_daemon(dev, args) -> int:
     snap_dir = dev.DEV_DIR / "gpud_snaps"
     launches, rc, reason = 0, 0, ""
     bin_dir: Path | None = None
-    base_facts = {"daemon": "gpud", "worktree": str(dev.REPO_ROOT), "train": str(train), "nudge": True}
+    base_facts = {"daemon": "gpud", "worktree": str(dev.REPO_ROOT), "train": str(train), "nudge": True,
+                  "features": list(dev_serve.FEATURES)}
 
     def stopped(why: str, code: int, launches: int = 0) -> tuple[int, str]:
         write_status(root, "stopped", {**base_facts, "stopped": why, "launch": launches})
@@ -769,7 +825,7 @@ def run_daemon(dev, args) -> int:
         out(f"DEV gpud: waiting for the gpu file lock ({dev.LOCKS_DIR / 'gpu.lock'})")
         write_status(root, "waiting for the gpu lock", {**base_facts, "launch": launches})
         yield_tests = False
-        with dev.acquire_gpu_lock("gpud", timeout_s=args.lock_wait_s):
+        with dev.acquire_gpu_lock("gpud", timeout_s=args.lock_wait_s, clear_tests=False):
             dev.GPU_LOCK_HELD = True
             try:
                 _drain_card_tests(dev, root, base_facts, launches, out)
@@ -865,6 +921,9 @@ def _drain_card_tests(dev, root: Path, base_facts: dict, launches: int, out) -> 
         running = _card_pids(dev)[1]
     out(f"DEV gpud: card tests {'ended' if not running else 'still running'} after {clock() - began:.0f} s; "
         "launching")
+    if running and not dev.builds_free():
+        import dev_throttle
+        dev_throttle.clear_card_tests(dev.LOCKS_DIR, "gpud", out=out)
 
 
 def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_facts, stopped, ledger=None):
@@ -905,6 +964,8 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
         write_status(root, "switching", {**base_facts, "launch": launches, "session": {"kind": kind}})
         try:
             bin_dir = bins.for_build(Path(key[0]))
+            # Each build adds a snapshot (exe + pdb): keep the newest KEEP_BINS at every boundary, not only at exit.
+            prune(bins.root, {bin_dir} | ({bins.current_train} if bins.current_train else set()))
             base_env = read_base_env(root / "base.env")
         except (GpudError, OSError) as exc:
             if kind == "group":
@@ -948,6 +1009,7 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
         facts = {**base_facts, "session": session, "launch": launches, "log": str(log_path),
                  "base_env": base_env}
         server = dev_serve.Server(root, float("inf"), snap_dir, facts, out=out, ready_s=args.ready_s)
+        server.same_spot = not args.no_same_spot
         if key[1] != dev_serve.SERVE_SAVE:
             server.ready = True
         checked = {"at": -1e9}
@@ -1037,8 +1099,12 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
             f"restart {dict(key[2]) or 'none'}; log {log_path}")
         old_target = os.environ.get("CARGO_TARGET_DIR")
         os.environ["CARGO_TARGET_DIR"] = str(bin_dir / "target")
+        short_of_ram = None
         try:
-            stats, before, after, _ = dev.run_bench(run, overrides, log_path, snap_dir, "gpud")
+            with heartbeat(run.monitor):
+                stats, before, after, _ = dev.run_bench(run, overrides, log_path, snap_dir, "gpud")
+        except dev.RoomRefused as exc:
+            short_of_ram = str(exc)
         except (FileNotFoundError, ValueError) as exc:
             stats, before, after = {"died_why": f"setup: {exc}"}, None, None
         finally:
@@ -1046,6 +1112,13 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
                 os.environ.pop("CARGO_TARGET_DIR", None)
             else:
                 os.environ["CARGO_TARGET_DIR"] = old_target
+        if short_of_ram is not None:
+            # Not a crash: nothing started. No crash or empty-launch count; the same pick is tried again.
+            out(f"DEV gpud: launch {launches} not started ({short_of_ram}); trying again in {RAM_RETRY_S:.0f} s")
+            for _ in range(int(RAM_RETRY_S / HEARTBEAT_S)):
+                write_status(root, "waiting for free RAM", {**base_facts, "launch": launches, "why": short_of_ram})
+                time.sleep(HEARTBEAT_S)
+            continue
         reset = before is not None and after is not None and after > before
         fatal = (server.ended or {}).get("how") == "fatal"
         kind_end, why = classify_end(reset, server.fatal if fatal else None, stats.get("died_why"))

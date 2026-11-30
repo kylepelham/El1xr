@@ -15,19 +15,15 @@
 //! through `retire`, after every submission started so far has finished on the card.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Condvar, Mutex};
 use std::time::Instant;
 
-/// `VICTORY_SWEEP_ASIDE=1`.
+/// `VICTORY_SWEEP_ASIDE=1`. Live (hitchfree): read at each sweep made while flights are in
+/// the air; a sweep asked for before the switch went off still runs, under the submission lock.
+static ON: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_SWEEP_ASIDE");
+
 pub(super) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var_os("VICTORY_SWEEP_ASIDE").is_some_and(|v| v == "1");
-        if on {
-            tracing::info!("the once-a-second sweep runs on a thread of its own, with flights in the air (VICTORY_SWEEP_ASIDE=1)");
-        }
-        on
-    })
+    ON.get_bool()
 }
 
 /// Since the last line: microseconds and times of the settle made for the sweep, of the
@@ -118,6 +114,11 @@ pub(super) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_switch_is_live() {
+        victory_core::settings::check_live("VICTORY_SWEEP_ASIDE", "1", on, false, true);
+    }
 
     #[test]
     fn asks_before_a_sweep_starts_count_as_one() {
