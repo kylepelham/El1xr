@@ -37,6 +37,7 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 mod buffers;
 mod fence_rest;
 mod maker;
+pub(crate) mod trim_later;
 mod pool_classes;
 mod pool_trim;
 mod shared_split;
@@ -951,7 +952,10 @@ pub(crate) fn trim_slack(keep: usize) -> [u64; 5] {
     let mut n = [0u64; 5];
     let freed = lock(&TEXTURES).slack_trim(at, finished, keep);
     n[0] = freed.len() as u64;
-    let_go(Which::Texture, freed);
+    // (`VICTORY_TRIM_ON_BLOCK_THREAD`) Released on the block thread.
+    if let Some(freed) = trim_later::route(freed) {
+        let_go(Which::Texture, freed);
+    }
     let freed = lock(&STAGING).slack_trim(at, finished, keep);
     n[1] = freed.len() as u64;
     let_go(Which::Staging, freed);
@@ -973,7 +977,9 @@ pub(crate) fn heap_pool_trim(idle_ms: u64, reserve: [usize; 5], drain: bool) -> 
         p.idle_trim(at, finished, spares, idle_ms, reserve[0], drain)
     };
     done[0] = d;
-    let_go(Which::Texture, freed);
+    if let Some(freed) = trim_later::route(freed) {
+        let_go(Which::Texture, freed);
+    }
     let (freed, d) = {
         let mut p = lock(&STAGING);
         let spares = p.spares();

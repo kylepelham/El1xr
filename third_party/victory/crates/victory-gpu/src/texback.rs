@@ -36,6 +36,8 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::object::This;
 
+mod tile_back;
+
 /// Whether the copy-back is on (`VICTORY_OCEAN_READBACK=1`).
 fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -428,6 +430,7 @@ static LOST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// The line for [`LOST`], when any were dropped since the last.
 pub(crate) fn log_lost() {
+    tile_back::log();
     let [map, short] = LOST.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     if map + short > 0 {
         tracing::warn!(map, short, "texture read-backs dropped (a failed Map, or texels past the bytes read back)");
@@ -581,11 +584,27 @@ pub(crate) fn land(back: &Back) {
             LOST[0].fetch_add(1, Ordering::Relaxed);
             return;
         }
-        let bytes = std::slice::from_raw_parts(mapped.cast::<u8>().cast_const(), back.buffer_bytes)
-            .to_vec();
+        let bytes = std::slice::from_raw_parts(mapped.cast::<u8>().cast_const(), back.buffer_bytes);
+        // (#425, CPU audit r6 #7) Written here: tiled straight from the mapping.
+        let Some(writer) = asynchronous().then(writer).flatten() else {
+            let subs = tile_back::Subs {
+                footprints: &back.footprints,
+                rows: &back.rows,
+                mips: back.mips,
+                layout: &back.layout,
+            };
+            thread_local! {
+                static TILED: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+            }
+            TILED.with_borrow_mut(|tiled| write_into(&back.ticket, &subs, bytes, tiled));
+            buffer.resource.Unmap(0, None);
+            return;
+        };
+        let bytes = bytes.to_vec();
         buffer.resource.Unmap(0, None);
-        bytes
+        (writer, bytes)
     };
+    let (writer, data) = data;
     let landing = Landing {
         footprints: back.footprints.clone(),
         rows: back.rows.clone(),
@@ -594,51 +613,48 @@ pub(crate) fn land(back: &Back) {
         ticket: Arc::clone(&back.ticket),
         data,
     };
-    match asynchronous().then(writer).flatten() {
-        Some(writer) => writer.send(landing),
-        None => write(&landing),
-    }
+    writer.send(landing);
 }
 
 /// Tiles a read-back's linear texels into its title memory allocation.
 fn write(back: &Landing) {
-    if stale_ticket(&back.ticket) {
+    let subs = tile_back::Subs {
+        footprints: &back.footprints,
+        rows: &back.rows,
+        mips: back.mips,
+        layout: &back.layout,
+    };
+    write_into(&back.ticket, &subs, &back.data, &mut Vec::new());
+}
+
+/// Tiles `data` (`subs`' linear texels) into `ticket`'s allocation, through `tiled`.
+fn write_into(ticket: &Ticket, subs: &tile_back::Subs, data: &[u8], tiled: &mut Vec<u8>) {
+    if stale_ticket(ticket) {
         return;
     }
-    let (at, end) = (back.ticket.at, back.ticket.end);
+    let (at, end) = (ticket.at, ticket.end);
     let size = end - at;
-    let mut tiled = vec![0u8; size];
     // Bytes of title memory the subresources do not cover stay as they are.
-    crate::host::copy_mapped(tiled.as_mut_ptr(), at as *const u8, size, false);
-    let mut tiled_ok = true;
-    for (i, (footprint, &rows)) in back.footprints.iter().zip(&back.rows).enumerate() {
-        let (mip, slice) = (i as u32 % back.mips, i as u32 / back.mips);
-        let f = footprint.Footprint;
-        let pitch = f.RowPitch as usize;
-        let len = pitch * rows as usize * f.Depth as usize;
-        let off = footprint.Offset as usize;
-        let Some(linear) = back.data.get(off..off.saturating_add(len)) else {
+    let pre_read = |tiled: &mut [u8]| crate::host::copy_mapped(tiled.as_mut_ptr(), at as *const u8, size, false);
+    match tile_back::tile(subs, data, size, tiled, pre_read) {
+        Ok(()) => {}
+        Err(tile_back::Fail::Short) => {
             LOST[1].fetch_add(1, Ordering::Relaxed);
-            tiled_ok = false;
-            break;
-        };
-        if let Err(e) =
-            back.layout
-                .tile(&mut tiled, mip, slice, linear, pitch, pitch * rows as usize)
-        {
+            return;
+        }
+        Err(tile_back::Fail::Tile(e, mip, slice)) => {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| {
                 tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled")
             });
-            tiled_ok = false;
-            break;
+            return;
         }
     }
     // Looked at again just before the write: a change of the allocation
     // while the texels were tiled still keeps them out. (A remap between
     // this and the copy leaves an unmapped destination alone,
     // `crate::host::copy_mapped`.)
-    if tiled_ok && !stale_ticket(&back.ticket) {
+    if !stale_ticket(ticket) {
         crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
         LANDED.fetch_add(1, Ordering::Relaxed);
     }
