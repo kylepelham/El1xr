@@ -18,7 +18,6 @@ pub const NAME: &str = "VICTORY_HOT_SWITCHES";
 /// The switches made live by [`NAME`], sorted.
 pub const HOT: &[&str] = &[
     "VICTORY_ALIAS_AFTER_UPLOAD",
-    "VICTORY_ALIAS_DIRECT",
     "VICTORY_ALIAS_PINS",
     "VICTORY_AMBIENT_DEPTH_CHECK",
     "VICTORY_BARRIER_DEDUP",
