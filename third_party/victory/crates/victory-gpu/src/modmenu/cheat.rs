@@ -1028,6 +1028,24 @@ pub fn tick() {
                         Ok(v) => {
                             s.vehicle = Some(v);
                             super::rawcall::note(None, Some(v));
+                            let placed = if super::place::on() {
+                                match player_ref(base) {
+                                    Ok(p) => {
+                                        let mut call = |hash: u64, a: &[u64]| {
+                                            let e = super::native_entry(hash)?;
+                                            // A scanned handler, on the title thread (the block's contract).
+                                            super::natives::invoke(e, a).ok()
+                                        };
+                                        super::place::place(&mut call, p, v)
+                                    }
+                                    Err(e) => format!("placement: {e}"),
+                                }
+                            } else {
+                                String::new()
+                            };
+                            if !placed.is_empty() {
+                                log.push(format!("vehicle {label}: {placed}"));
+                            }
                             let seated = if seat { put_in(base, v) } else { String::new() };
                             s.note = format!(
                                 "Spawned {label}{}",
@@ -1282,7 +1300,9 @@ pub fn tick() {
                     let _ = clear_or_set_wanted(base, p, 0, true);
                     if super::wanted::on() {
                         match super::wanted::apply(base, true) {
-                            Ok(d) if d.is_empty() => {}
+                            // r33: the game clears the ignore-crimes flag again within a hold
+                            // period, so its rewrite alone is not news; a cleared level is.
+                            Ok(d) if !d.contains("level") && !d.contains("cap") => {}
                             r => log.push(format!("never wanted hold: {r:?}")),
                         }
                     }
