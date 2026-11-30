@@ -1242,7 +1242,17 @@ fn window_card_base() -> u64 {
         };
         // (`VICTORY_CARD_SIDE=1`: never under the placement's total.)
         let switch = std::env::var("VICTORY_CARD_WINDOWS_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
-        placement::windows_most(switch, if switch.is_none() { unset() << 20 } else { 0 }, placement::set())
+        let total = placement::windows_most(switch, if switch.is_none() { unset() << 20 } else { 0 }, placement::set());
+        let cap = std::env::var("VICTORY_CARD_WINDOWS_CAP_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        let most = placement::windows_capped(total, switch, cap);
+        if most != total {
+            tracing::info!(
+                "windows on the card up to {} MB instead of the card's {} MB (VICTORY_CARD_WINDOWS_CAP_MB)",
+                most >> 20,
+                total >> 20
+            );
+        }
+        most
     })
 }
 
