@@ -3772,6 +3772,12 @@ impl HostHeap {
         changed.drain().collect()
     }
 
+    /// How many title slots' buffer views were written, or went, since
+    /// [`HostHeap::buffer_changes`] last took them (left for the next pass).
+    pub(crate) fn buffer_changes_waiting(&self) -> usize {
+        self.changed.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
     /// [`HostHeap::note_buffer_into`] without a batch, for tests.
     #[cfg(test)]
     fn note_buffer(
@@ -6811,7 +6817,9 @@ mod tests {
             changed.extend([1, 2, 3]);
             changed.capacity()
         };
+        assert_eq!(heap.buffer_changes_waiting(), 3);
         let mut first = heap.buffer_changes();
+        assert_eq!(heap.buffer_changes_waiting(), 0);
         first.sort_unstable();
         assert_eq!(first, vec![1, 2, 3]);
         assert!(heap.buffer_changes().is_empty());
