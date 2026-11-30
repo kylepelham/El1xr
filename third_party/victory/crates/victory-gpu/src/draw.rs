@@ -4048,6 +4048,14 @@ impl State {
                 && crate::resource::buffer_bytes(*object as This).is_none()
                 && !crate::resource::title_fills(*object as This)
             {
+                // (`VICTORY_PICKED_OWN_SHOW`) Made from its copy, the copy made if small.
+                if crate::pick_own::on()
+                    && let Some(handle) = heap.handle(index)
+                    && !host.texture_slot_made_from(index, handle)
+                    && crate::pick_own::copy_for(object as This, room)
+                {
+                    let _ = host.mirror(index, handle, true);
+                }
                 host.texture_slot_done(index, write, None);
                 continue;
             }

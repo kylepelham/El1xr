@@ -83,6 +83,8 @@ mod ambient_reflect;
 mod ambient_sky;
 #[cfg(windows)]
 mod reflect_fallback;
+#[cfg(windows)]
+mod pick_own;
 mod query_guard;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod bake_ahead;

@@ -99,6 +99,20 @@ pub(crate) struct ResourceDesc {
 }
 
 impl ResourceDesc {
+    /// (#425, `crate::pick_own`) The bytes of its top level times its layers or depth: a bound
+    /// of the size the whole texture takes, within twice that with its mips; `None` for a
+    /// format of no known element size.
+    pub(crate) fn top_bytes(&self) -> Option<u64> {
+        let (element, block) = element(self.format)?;
+        Some(
+            self.width.div_ceil(block)
+                * u64::from(self.height).div_ceil(block)
+                * element
+                * u64::from(self.depth_or_array_size.max(1))
+                * u64::from(self.sample_count.max(1)),
+        )
+    }
+
     /// (Neptune) The mip levels the description asks for (0: a full chain).
     pub(crate) fn mip_levels(&self) -> u32 {
         u32::from(self.mip_levels)

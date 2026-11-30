@@ -311,6 +311,9 @@ impl Lower<'_> {
                 .map(|v| {
                     if hold.is_some() || (keep_int && self.s.m.is_integer_bits(v)) {
                         v
+                    } else if nan_scrub() && crate::emit::keep_inf::here() {
+                        // (`VICTORY_WATER_KEEP_INF`) NaN 0, an infinity kept.
+                        self.scrub_nan_only(v)
                     } else if nan_scrub() {
                         self.scrub_nan(v)
                     } else {
