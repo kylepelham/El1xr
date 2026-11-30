@@ -4537,6 +4537,7 @@ impl State {
         }
         if self.sky_miss_left_out(p) {
             once!("reflections' miss program left out (VICTORY_RAYMISS_LEAVE_OUT)");
+            self.clear_left_out_miss(list, p);
             return;
         }
         if self.zero_out(list, p) {
@@ -6300,6 +6301,7 @@ impl State {
         }
         if kind == DISPATCH && self.sky_miss_left_out(p) {
             once!("reflections' miss program left out (VICTORY_RAYMISS_LEAVE_OUT)");
+            self.clear_left_out_miss(list, p);
             return true;
         }
         if kind == DISPATCH && self.zero_out(list, p) {
@@ -6986,6 +6988,7 @@ mod skin_watch;
 mod tile_args_watch;
 mod zero_views;
 mod hdr_views;
+pub(crate) mod miss_clear;
 
 /// The host command signature for one argument of `kind` with records
 /// `stride` bytes apart (no root arguments, so no root signature), made
