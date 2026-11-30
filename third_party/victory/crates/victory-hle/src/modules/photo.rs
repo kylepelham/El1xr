@@ -471,6 +471,14 @@ mod tests {
         let pictures = pictures().expect("a Pictures folder");
         assert!(pictures.is_absolute());
         assert_eq!(folder().unwrap(), pictures.join("GTA VI"));
+        // A console screenshot goes there as `yyyy-mm-dd_hh-mm-ss.png` (or `-N` when taken).
+        let shot = screenshot_path().unwrap();
+        assert_eq!(shot.parent(), Some(folder().unwrap().as_path()));
+        let name = shot.file_name().unwrap().to_str().unwrap();
+        let stem = name.strip_suffix(".png").unwrap();
+        let stamp = stem.split('-').take(5).collect::<Vec<_>>().join("-");
+        assert_eq!(stamp.len(), "2026-11-30_09-05-07".len(), "{name}");
+        assert!(stamp.bytes().all(|b| b.is_ascii_digit() || b == b'-' || b == b'_'), "{name}");
     }
 
     /// The switch is live and off by default; checked in the same test as the call, since both
