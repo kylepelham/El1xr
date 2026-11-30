@@ -116,7 +116,22 @@ pub(super) fn finish(what: S, started: Option<Instant>) {
     }
 }
 
+/// Records an exclusive guard lock wait () after acquisition.
+#[inline]
+pub(super) fn record_excl_wait(who: Who, asked: Instant) {
+    let e = &EXCL[who as usize];
+    e[0].fetch_add(1, Relaxed);
+    e[1].fetch_add(asked.elapsed().as_micros() as u64, Relaxed);
+}
+
+/// Records an exclusive guard lock hold duration () on drop.
+#[inline]
+pub(super) fn record_excl_hold(who: Who, held: Instant) {
+    EXCL[who as usize][2].fetch_add(held.elapsed().as_micros() as u64, Relaxed);
+}
+
 /// The guards' lock held alone, timed by who took it.
+#[allow(dead_code)]
 pub(super) struct Excl {
     g: std::sync::RwLockWriteGuard<'static, super::Guards>,
     held: Option<(Instant, Who)>,
@@ -137,6 +152,7 @@ impl Drop for Excl {
     }
 }
 
+#[allow(dead_code)]
 pub(super) fn exclusive(lock: &'static std::sync::RwLock<super::Guards>, who: Who) -> Excl {
     let asked = start();
     let g = lock.write().unwrap_or_else(|e| e.into_inner());
@@ -150,6 +166,7 @@ pub(super) fn exclusive(lock: &'static std::sync::RwLock<super::Guards>, who: Wh
 }
 
 /// The guards' lock shared, on the guard path: the wait counted.
+#[allow(dead_code)]
 pub(super) fn shared(
     lock: &'static std::sync::RwLock<super::Guards>,
 ) -> std::sync::RwLockReadGuard<'static, super::Guards> {

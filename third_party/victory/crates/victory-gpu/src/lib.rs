@@ -21,6 +21,7 @@ mod capture;
 mod barrier_skip;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod card_share;
+mod no_card;
 mod card_skip_compare;
 mod card_sync_upload;
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -36,6 +37,9 @@ mod commit_rest;
 mod idle_rings;
 #[cfg(windows)]
 mod vram_cap;
+mod wait_mask;
+#[cfg(windows)]
+mod heap_pass_cap;
 #[cfg(windows)]
 mod targets_settle;
 #[cfg(windows)]
@@ -62,6 +66,10 @@ pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
 mod alloc_backoff;
+#[cfg(windows)]
+mod refusal_relief;
+#[cfg(windows)]
+mod upload_survive;
 #[cfg(windows)]
 mod stack_commit;
 #[cfg(windows)]
@@ -112,6 +120,9 @@ mod brlock;
 #[cfg(windows)]
 mod table_cbv_fast;
 mod table_prof;
+mod indirect_prof;
+#[cfg(windows)]
+mod table_miss;
 #[cfg(windows)]
 mod bake_watch;
 #[cfg(windows)]
@@ -197,6 +208,8 @@ mod screenshot;
 #[cfg(windows)]
 mod snap;
 #[cfg(windows)]
+pub mod serve;
+#[cfg(windows)]
 mod scratch_spare;
 #[cfg(windows)]
 mod indirect;
@@ -247,6 +260,10 @@ pub mod query;
 pub mod queue;
 /// (mandy 6e80eb8648) `VICTORY_ALIAS_LATER=1`: page-mapping copies mapped behind the title's call.
 pub mod alias_later;
+/// (trustno1 #3850) `VICTORY_MAP_ONCE=1`: a page-mapping copy's ranges mapped under locks taken once.
+pub mod map_once;
+/// (speed audit round 5 #21) `VICTORY_MAP_MERGE=1`: a page-mapping copy's pool ranges that follow on mapped as one.
+mod map_merge;
 pub mod resource;
 pub mod root;
 #[cfg(windows)]
@@ -258,11 +275,14 @@ mod table_null;
 #[cfg(windows)]
 mod readable_once;
 #[cfg(windows)]
+mod reap_idle;
+#[cfg(windows)]
 mod dlss;
 #[cfg(windows)]
 pub mod framegen;
 #[cfg(windows)]
 mod dlssg;
+mod dlssg_status;
 #[cfg(windows)]
 mod streamline;
 #[cfg(windows)]
@@ -294,6 +314,7 @@ mod wave_more;
 mod zero_out;
 mod zero_fill;
 mod shadow_idle;
+mod shadow_under;
 #[cfg(windows)]
 mod face_watch;
 mod exposure_reset_skip;
@@ -317,6 +338,8 @@ pub mod bvh_premap;
 #[cfg(windows)]
 mod bvh_declare;
 #[cfg(windows)]
+mod bvh_refresh_once;
+#[cfg(windows)]
 mod skin_fill;
 #[cfg(windows)]
 mod ramline;
@@ -328,12 +351,16 @@ mod working_set_floor;
 mod shadow;
 #[cfg(windows)]
 mod copy_profile;
+#[cfg(windows)]
+mod copy_again;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod trace_va;
 #[cfg(windows)]
 mod refresh_prof;
 #[cfg(windows)]
 mod stale_batch;
+#[cfg(windows)]
+mod host_sweep_async;
 #[cfg(windows)]
 mod sweep_every;
 #[cfg(windows)]
@@ -403,6 +430,17 @@ mod wc_skip;
 mod default_back;
 #[cfg(windows)]
 mod machine_load;
+mod stall_test;
+#[cfg(windows)]
+mod ws_trim;
+#[cfg(windows)]
+mod cache_files;
+#[cfg(windows)]
+mod driver_quiet;
+#[cfg(windows)]
+mod residency_priority;
+#[cfg(windows)]
+mod held_wake;
 
 #[cfg(windows)]
 pub fn place_process() {
@@ -439,6 +477,6 @@ pub use watch::remap_split::line as remap_split_line;
 pub use watch::{
     Remapping, notify_view_writes, title_memory_reading, title_memory_reading_longest_wait_us, title_memory_reading_range, title_memory_readers_waiting, title_memory_remapped,
     title_pages_committed,
-    title_memory_remapping, title_memory_remapping_range, title_memory_remapping_try, title_memory_written, writing as kernel_will_write,
+    title_memory_remapping, title_memory_remapping_range, title_memory_remapping_ranges, title_memory_remapping_try, title_memory_written, writing as kernel_will_write,
     writing_hold as kernel_will_write_hold, written_through_view,
 };
