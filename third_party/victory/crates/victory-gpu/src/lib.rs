@@ -260,6 +260,12 @@ pub mod root;
 mod sharpen;
 #[cfg(windows)]
 mod stretch;
+/// (upscale60) `VICTORY_UPSCALE_MIP_BIAS`: a texture LOD bias for the render scale.
+#[cfg(windows)]
+mod upscale_bias;
+/// (upscale60) `VICTORY_DLSS_EARLY=1`: NGX started on its own thread, not at the first upscale.
+#[cfg(windows)]
+mod dlss_early;
 #[cfg(windows)]
 mod table_defer;
 #[cfg(windows)]

@@ -73,6 +73,7 @@ impl Fields {
                 self.max_lod
             },
         };
+        let desc = crate::upscale_bias::adjust(desc, aniso && self.mip != 0 && !compares);
         if clamp_on() { clamped(desc) } else { desc }
     }
 }

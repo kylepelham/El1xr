@@ -271,6 +271,13 @@ fn init(device: &ID3D12Device) -> Option<Dlss> {
     })
 }
 
+/// Starts NGX now if not tried yet (`VICTORY_DLSS_EARLY`): whether DLSS is
+/// available.
+pub(crate) fn start(device: &ID3D12Device) -> bool {
+    let mut guard = DLSS.lock().unwrap_or_else(|e| e.into_inner());
+    guard.get_or_insert_with(|| init(device)).is_some()
+}
+
 /// Records DLSS over `inputs` into `list`; false if it could not (the caller
 /// stretches instead). The list's descriptor heaps and root state are the
 /// SDK's afterwards: the caller replays the title's.
@@ -279,7 +286,9 @@ pub(crate) fn record(
     list: &ID3D12GraphicsCommandList,
     inputs: &Inputs<'_>,
 ) -> bool {
-    let mut guard = DLSS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut guard) = crate::dlss_early::lock(&DLSS) else {
+        return false;
+    };
     let dlss = match guard.get_or_insert_with(|| init(device)) {
         Some(d) => d,
         None => return false,
