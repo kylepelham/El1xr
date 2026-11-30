@@ -243,6 +243,9 @@ $env:VICTORY_DISCORD = '0'
 # our copy (texback.rs); without it they read memory nothing wrote and boats sit on the sea bed. Linear layouts only
 # (VICTORY_TEXTURE_BACK_MODES left unset): the height maps are linear, XOR modes turned the water to foam.
 $env:VICTORY_OCEAN_READBACK = '1'
+# The six one-wave scene kernels' wave-wide form (emit/mod.rs is_scene_kernel) was the code default from
+# 05769baa until the second audit (#5) made it opt-in; every run, tuned or not, keeps it as it was.
+$env:VICTORY_SCENE_KERNEL_WIDE = '1'
 if (-not $NoTunedSettings) {
     # Neptune (VIctory Edit.) 2026-11-25c, play.ps1, Series X path. Its VICTORY_WAVE_OWN_LDS_GROUPS is left out: no code
     # of this tree reads it (Neptune's shader translator, from soldsawn/victory-nvidia-8gb, dropped that wave rule).
@@ -282,7 +285,6 @@ if (-not $NoTunedSettings) {
         VICTORY_BVH_NO_HIT               = '1'         # ray tests return clean miss when BVH builder is off: fixes oily skin, lit corners, and GPU cost
         VICTORY_HDR_STANDIN              = '10'        # R16G16B16A16_FLOAT stand-in for R9G9B9E5 (matches victory-fork)
         VICTORY_WAVE_PAIRS               = '0'         # avoid 16x16 blocky tile artifacts from unsynced paired-lane LDS on Volta+
-        VICTORY_SCENE_KERNEL_WIDE        = '1'         # one-wave scene kernels wave-wide (was the code default since 05769baa; opt-in since the second audit #5)
         VICTORY_WAVE_LDS_LOOSE           = '0'         # avoid loose intra-region LDS ordering in wave64 compute shaders
         VICTORY_WINDOW_KB                = '1024'
         VICTORY_CARD_BUFFERS_MB          = '1536'
