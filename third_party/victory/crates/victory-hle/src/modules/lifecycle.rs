@@ -267,10 +267,12 @@ extern "system" fn window_proc(
     }
 }
 
+/// Set once the title is being ended ([`end_title`], [`end_title_now`]).
+static ENDING: AtomicBool = AtomicBool::new(false);
+
 /// Suspends the title as the console does when it ends it, runs `then`
 /// (once), then ends the process. Returns at once; later calls do nothing.
 pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
-    static ENDING: AtomicBool = AtomicBool::new(false);
     if ENDING.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -301,6 +303,30 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
         std::thread::sleep(SUSPEND_DEADLINE);
         late("title did not finish suspending in time");
     });
+}
+
+/// (bootfast) A trainer or serve `exit` (gpud ending a launch): with
+/// `VICTORY_EXIT_FAST=1` (live) the title is not suspended first. Every
+/// such exit in gpud's logs waited the whole [`SUSPEND_DEADLINE`] ("did not
+/// finish suspending in time"), a second per launch the process then ends
+/// with the routines still running all the same.
+pub(crate) fn end_title_now(why: &'static str) {
+    if !exit_fast() {
+        end_title(why, Box::new(|| {}));
+        return;
+    }
+    if ENDING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    tracing::info!("{why}: ending the title without suspending it (VICTORY_EXIT_FAST)");
+    victory_gpu::log_defrag_counters();
+    std::thread::spawn(end);
+}
+
+fn exit_fast() -> bool {
+    static FAST: victory_core::settings::Live =
+        victory_core::settings::Live::flag("VICTORY_EXIT_FAST");
+    FAST.get_bool()
 }
 
 /// Set in the environment of a relaunched `victory`: an inherited handle
@@ -388,6 +414,12 @@ mod tests {
     use super::*;
 
     extern "system" fn noop(_: u8, _: *mut c_void) {}
+
+    /// (bootfast) Off unless set, and live: gpud sets it between launches.
+    #[test]
+    fn exit_fast_is_off_unless_set_and_live() {
+        victory_core::settings::check_live("VICTORY_EXIT_FAST", "1", exit_fast, false, true);
+    }
 
     #[test]
     fn registrations_come_and_go() {
