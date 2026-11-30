@@ -308,6 +308,12 @@ fn sweep() {
     crate::reap_idle::timed(crate::texture::let_go_idle, crate::resource::let_go_idle);
 }
 
+/// Entry point for the off-submit `victory-sweep-async` background thread
+/// (`VICTORY_SWEEP_ASYNC=1`), running `sweep()` without holding `host.submitted`.
+pub(crate) fn sweep_for_async() {
+    sweep();
+}
+
 /// Drops `object` once every submission running now has finished: at once
 /// if none is (on the reaper thread when [`reaper_on`]).
 pub(crate) fn retire<T: 'static>(object: T) {
@@ -918,10 +924,10 @@ fn create() -> windows::core::Result<Host> {
         // address and instruction) instead of a GPU fault and driver reset.
         if on_warp() {
             let adapter = warp_adapter()?;
-            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+            crate::no_card::D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
             tracing::info!("host device on the software adapter (WARP)");
         } else {
-            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+            crate::no_card::D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
         }
         let device = device.ok_or_else(windows::core::Error::empty)?;
         // `VICTORY_D3D12_BACKGROUND=0`: the runtime's background work (the
@@ -3657,7 +3663,7 @@ impl Host {
             crate::test_d3d12_debug::enable();
             let adapter = warp_adapter().ok()?;
             let mut device: Option<ID3D12Device> = None;
-            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
+            crate::no_card::D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
             let device = device?;
             let messages = crate::test_d3d12_debug::messages(&device);
             let queue: ID3D12CommandQueue = device
@@ -4662,7 +4668,15 @@ impl Host {
         // sweep waits for a submission that finds none in the air: there is
         // one at every present).
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if !behind {
+        if crate::host_sweep_async::on() {
+            let now = now_ms();
+            let last = SWEPT.load(Ordering::Relaxed);
+            let interval = crate::sweep_every::every_ms().clamp(1500, 5000);
+            if now > last + interval {
+                SWEPT.store(now, Ordering::Relaxed);
+                crate::host_sweep_async::trigger();
+            }
+        } else if !behind {
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + crate::sweep_every::every_ms() {
@@ -6882,8 +6896,9 @@ fn push_refresh_step(
         Some((from, to)) => (from.min(address), to.max(end)),
         None => (address, end),
     });
+    let gap = refresh_runs::gap();
     match steps.last_mut() {
-        Some(ShadowStep::Refresh(from, to)) => {
+        Some(ShadowStep::Refresh(from, to)) if refresh_runs::joins(gap, *from, *to, address, end) => {
             (*from, *to) = ((*from).min(address), (*to).max(end))
         }
         _ => steps.push(ShadowStep::Refresh(address, end)),
@@ -6954,7 +6969,13 @@ impl<C: Clone> CopyOps<C> {
     fn take(&mut self) -> Vec<ShadowBatch<C>> {
         self.index.clear();
         self.last_ahead = (0, usize::MAX);
-        std::mem::take(&mut self.copies)
+        let mut copies = std::mem::take(&mut self.copies);
+        if let Some(gap) = refresh_runs::gap() {
+            for c in &mut copies {
+                refresh_runs::normalize(&mut c.steps, gap);
+            }
+        }
+        copies
     }
 }
 
@@ -8383,6 +8404,7 @@ impl Meter {
         crate::gpucost::log(frames, ms);
         crate::submit_chunk::line(frames);
         crate::copy_profile::line(frames);
+        crate::copy_again::line(frames);
         crate::watch::reservation_line(frames);
         crate::alias_later::line(frames);
         crate::list::sample_mask_line(frames);
@@ -8518,7 +8540,7 @@ impl Meter {
         });
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
-            crate::ramline::log();
+            crate::ramline::log_beside();
             tracing::info!(
                 "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made); \
                  {} writes of a view of another texture (it kept showing the old texture until then, VICTORY_KEEP_OTHER_VIEWS=0: null at once)",
@@ -9601,6 +9623,8 @@ mod step_reads;
 mod run_split;
 #[path = "host_scoped_flush.rs"]
 mod scoped_flush;
+#[path = "host_refresh_runs.rs"]
+mod refresh_runs;
 #[path = "host_keep_ahead.rs"]
 mod keep_ahead;
 #[path = "host_prelude_send.rs"]

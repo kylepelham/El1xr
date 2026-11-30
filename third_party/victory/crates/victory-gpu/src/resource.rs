@@ -1377,6 +1377,7 @@ pub(crate) mod find_facts;
 #[cfg(windows)]
 pub(crate) mod idle_sweep;
 pub(crate) mod host_side_fast;
+pub(crate) mod view_gen;
 pub(crate) mod console_formats;
 #[cfg(test)]
 mod format_table_tests;
@@ -1735,7 +1736,7 @@ pub(crate) fn test_let_go_host_copy(this: This) {
         crate::texture::unstage(this);
         let gone = made.take();
         r.host.made_gen.store(host_side_fast::next_gen(), std::sync::atomic::Ordering::Release);
-        bump_view_epoch();
+        view_gen::let_go(this as usize);
         gone
     };
     if gone.is_some() {
@@ -1984,6 +1985,24 @@ fn hosted_gen(this: This) -> Option<(Made, u64)> {
     drop(held);
     // Changed in between: used once, not cached (generation 0 never matches).
     Some((made, if same { generation } else { 0 }))
+}
+
+/// (tablereuse, `VICTORY_VIEW_CACHE_FAST`) Title texture `this`'s host copy lent to `f` (made now
+/// if not there, as [`host_copy`]) from this thread's generation-checked cache
+/// ([`host_side_fast`]), whatever `VICTORY_HOST_SIDE_FAST` says.
+#[cfg(windows)]
+pub(crate) fn with_host_copy_cached<R>(
+    this: This,
+    f: impl FnOnce(&std::sync::Arc<HostTexture>) -> R,
+) -> Option<R> {
+    if this.is_null() {
+        return None;
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER {
+        return None;
+    }
+    host_side_fast::with(this as usize, &r.host, |copy, _| f(copy), || hosted_gen(this))
 }
 
 /// Title texture `this`'s host copy and twin lent to `f` (made now if not there), as
@@ -2768,13 +2787,12 @@ pub(crate) fn let_go_idle() {
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
-    let all = textures();
-    for &at in all.iter() {
-        // SAFETY: a texture leaves the table before it is freed, under the
-        // lock held here (`Drop for Resource`).
+    let mut try_evict = |at: usize, to_retire: &mut Vec<std::sync::Arc<HostTexture>>| {
+        // SAFETY: caller holds `textures()`, and a texture leaves the table
+        // before it is freed (`Drop for Resource`).
         let r = unsafe { &*(at as *const Resource) };
         if !fills(&r.desc) || crate::texture::host_wrote(at) {
-            continue;
+            return;
         }
         let gone = {
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
@@ -2795,7 +2813,7 @@ pub(crate) fn let_go_idle() {
                 crate::texture::unstage(at as This);
                 let gone = made.take();
                 r.host.made_gen.store(host_side_fast::next_gen(), std::sync::atomic::Ordering::Release);
-                bump_view_epoch();
+                view_gen::let_go(at);
                 gone
             } else {
                 None
@@ -2822,11 +2840,49 @@ pub(crate) fn let_go_idle() {
             if first.is_none() {
                 first = Some(at);
             }
-            crate::host::retire(host);
+            to_retire.push(host);
         }
+    };
+    if crate::host_sweep_async::on() {
+        const SCAN_CHUNK: usize = 2048;
+        let mut cursor = 0usize;
+        let mut to_retire = Vec::new();
+        loop {
+            let last_key = {
+                let all = textures();
+                let mut last = None;
+                for &at in all.range(cursor..).take(SCAN_CHUNK) {
+                    last = Some(at);
+                    try_evict(at, &mut to_retire);
+                }
+                last
+            };
+            for host in to_retire.drain(..) {
+                crate::host::retire(host);
+            }
+            match crate::host_sweep_async::next_chunk_cursor(last_key) {
+                Some(next) => {
+                    cursor = next;
+                    std::thread::yield_now();
+                }
+                None => break,
+            }
+        }
+        let all = textures();
+        slot_evict(&all, video, idle_ms, IDLE_FRAMES);
+        drop(all);
+    } else {
+        let mut to_retire = Vec::new();
+        let all = textures();
+        for &at in all.iter() {
+            try_evict(at, &mut to_retire);
+            for host in to_retire.drain(..) {
+                crate::host::retire(host);
+            }
+        }
+        slot_evict(&all, video, idle_ms, IDLE_FRAMES);
+        drop(all);
     }
-    slot_evict(&all, video, idle_ms, IDLE_FRAMES);
-    drop(all);
     // (El1xr) VICTORY_IDLE_EVICT_S: copies only table slots show, on a thread of its own.
     crate::idle_evict::start();
     if floor {
@@ -2971,7 +3027,7 @@ fn slot_evict_with(all: &std::collections::BTreeSet<usize>, need: u64, idle_ms: 
                     .store(crate::host::moment().max(1), Relaxed);
                 let gone = made.take();
                 r.host.made_gen.store(host_side_fast::next_gen(), std::sync::atomic::Ordering::Release);
-                bump_view_epoch();
+                view_gen::let_go(at);
                 gone
             } else {
                 None

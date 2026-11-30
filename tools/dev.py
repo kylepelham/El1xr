@@ -23,6 +23,7 @@ from datetime import UTC, datetime, timezone
 from pathlib import Path
 from typing import Iterator, NamedTuple
 
+import dev_abab
 import dev_autovis
 import dev_driver
 import dev_early
@@ -41,6 +42,7 @@ import dev_stats
 import dev_throttle
 import dev_train
 import dev_gpud
+import dev_seed
 import dev_serve
 import dev_trainer
 import dev_until
@@ -159,7 +161,10 @@ def gpud_owns_card() -> dict | None:
 
 
 @contextlib.contextmanager
-def acquire_gpu_lock(tag: str, timeout_s: float = 4 * 3600.0) -> Iterator[None]:
+def acquire_gpu_lock(tag: str, timeout_s: float = 4 * 3600.0, clear_tests: bool = True) -> Iterator[None]:
+    """The gpu lock. Test runs on the card are stopped on taking it (`clear_card_tests`) unless `clear_tests` is
+    False: gpud taking the card back after a hand-over lets the runs it handed the card to finish
+    (`dev_gpud._drain_card_tests`) and stops only those still running after DRAIN_MAX_S."""
     if GPU_LOCK_HELD:
         yield
         return
@@ -172,7 +177,7 @@ def acquire_gpu_lock(tag: str, timeout_s: float = 4 * 3600.0) -> Iterator[None]:
         raise SystemExit(3)
     ensure_coord_dirs()
     with dev_throttle.hold_first_free([LOCKS_DIR / GPU_LOCK.name], tag, timeout_s):
-        if not builds_free():
+        if clear_tests and not builds_free():
             dev_throttle.clear_card_tests(LOCKS_DIR, tag, out=lambda line: print(line, flush=True))
         yield
 
@@ -193,6 +198,9 @@ def throttled(name: str, whole: bool = True):
                 )
                 return 1
             ensure_coord_dirs()
+            if name in ("build", "test", "gate") and dev_seed.enabled():
+                dev_seed.seed(REPO_ROOT, dev_seed.profiles_for(name, args), dev_throttle.disk_free_gb,
+                              out=lambda line: print(line, flush=True))
             dev_throttle.resume_stale_builds(LOCKS_DIR, out=lambda line: print(line, flush=True))
             dev_throttle.below_normal_priority()
             dev_throttle.take_preempted(LOCKS_DIR)  # an earlier process's with this pid
@@ -223,6 +231,38 @@ def card_tests(name: str):
     return lambda: dev_throttle.card_tests(
         LOCKS_DIR, LOCKS_DIR / GPU_LOCK.name, name, out=lambda line: print(line, flush=True)
     )
+
+
+NO_CARD_ENV = "ANYXBOXX_TEST_NO_CARD"
+
+
+@contextlib.contextmanager
+def no_card(name: str) -> Iterator[float]:
+    """Test runs that leave the card alone: with NO_CARD_ENV=1 victory-gpu and victory-shader refuse every hardware
+    D3D12 device (`no_card.rs`, `Host::new`), so the tests that need one skip and WARP ones run. Yields 0 s waited."""
+    print(f"DEV {name}: the card is held by a game run (gpud): hardware card tests skip ({NO_CARD_ENV}=1) and run in "
+          "train's gate; `--card` waits for the card instead", flush=True)
+    old = os.environ.get(NO_CARD_ENV)
+    os.environ[NO_CARD_ENV] = "1"
+    try:
+        yield 0.0
+    finally:
+        if old is None:
+            os.environ.pop(NO_CARD_ENV, None)
+        else:
+            os.environ[NO_CARD_ENV] = old
+
+
+def gate_card_guard(name: str, wait: bool, used: list[str]):
+    """A gate's card guard: while a game run holds the gpu lock, tests skip the card (`no_card`) unless `wait`; else
+    `card_tests`. `used` gets "skipped" or "hardware"."""
+    def guard():
+        if not wait and dev_throttle.held_by_other(LOCKS_DIR / GPU_LOCK.name):
+            used.append("skipped")
+            return no_card(name)
+        used.append("hardware")
+        return card_tests(name)()
+    return guard
 
 
 def wait_for_game_room(name: str) -> float:
@@ -808,7 +848,7 @@ def cmd_test(args: argparse.Namespace) -> int:
     ok, _build, fields = dev_gate.gate(
         VICTORY_DIR, REPO_ROOT, COORD_DIR, DEV_DIR / "test.log", args.crate, build_slot("test"),
         lambda: wait_for_game_room("test"),
-        card_tests("test"),
+        gate_card_guard("test", getattr(args, "card", False), []),
     )
     print(_dev_line("test", ok, fields))
     return 0 if ok else 1
@@ -823,11 +863,17 @@ def cmd_gate(args: argparse.Namespace) -> int:
     fields: dict[str, str] = {}
     ok = True
     for _ in range(runs):
+        times: dict[str, float] = {}
+        card: list[str] = []
         ok, build, fields = dev_gate.gate(
             VICTORY_DIR, REPO_ROOT, COORD_DIR, DEV_DIR / "gate.log", None, build_slot("gate"),
             lambda: wait_for_game_room("gate"),
-            card_tests("gate"),
+            gate_card_guard("gate", getattr(args, "card", False), card), times,
         )
+        for line in dev_gate.timing_lines(times, card[-1] if card else "none"):
+            print(line, flush=True)
+        if card and card[-1] == "skipped":
+            fields["card"] = "skipped"
         ok = ok and not build.warnings
         walls.append(fields["wall_s"])
         if not ok:
@@ -1201,7 +1247,12 @@ def _ask_session(args: argparse.Namespace) -> dict | None:
     if not (args.build or args.save or args.restart or args.until or args.seconds):
         return None
     if args.build and args.build != "train":
-        dev_gpud.build_dir(args.build)
+        build = dev_gpud.build_dir(args.build)
+        head = subprocess.run(["git", "-C", str(build), "log", "-1", "--format=%ct"], capture_output=True,
+                              text=True).stdout.strip()
+        why = dev_gpud.stale_build(build, float(head) if head.isdigit() else 0.0)
+        if why:
+            raise dev_gpud.GpudError(f"--build {args.build}: {why}")
     return {"build": args.build or "train", "save": args.save or dev_serve.SERVE_SAVE,
             "restart": parse_overrides(args.restart), "until": args.until or "", "seconds": float(args.seconds or 0)}
 
@@ -1213,6 +1264,8 @@ def _print_answer(result: dict, rid: str, total: float | None) -> int:
         print(f"  snap {path}")
     for line in (result.get("grep") or {}).get("first") or []:
         print(f"  grep {line[:200]}")
+    for line in (result.get("abab") or {}).get("table") or []:
+        print(f"  {line}")
     if result.get("error"):
         print(f"  error: {result['error']}")
     out = SERVE_DIR / "results" / f"{rid}.json"
@@ -1249,9 +1302,13 @@ def cmd_ask(args: argparse.Namespace) -> int:
             script = dev_trainer.join_scripts(dev_trainer.spot_script(args.spot, text, at=0.0), script)
         sets = parse_overrides(args.set)
         snap = args.snap or (not args.no_snap and not args.snaps)
+        abab = None
+        if args.abab:
+            abab = dev_abab.parse_spec(args.abab, args.segments, args.segment_s)
+            dev_abab.check_live(abab["name"], [dev_warm.apply_kinds(REPO_ROOT), dev_warm.apply_kinds(Path(args.train))])
         req = dev_serve.make_request(JOB or "main", script, sets, args.steady, snap, args.measure, args.timeout,
                                      settle=args.settle, priority=args.priority, unset=args.unset, snaps=args.snaps,
-                                     grep=args.grep, session=_ask_session(args))
+                                     grep=args.grep, session=_ask_session(args), abab=abab)
     except (ValueError, OSError) as exc:
         print(f"error: {exc}")
         print("DEV ask FAIL reason=request")
@@ -1262,12 +1319,27 @@ def cmd_ask(args: argparse.Namespace) -> int:
               f"{dev_serve.ALIVE_S:.0f} s): `--submit` queues it for later, or use bench/capture")
         print("DEV ask FAIL reason=no_server")
         return 1
+    if req.get("abab") and alive is not None and "abab" not in (alive.get("features") or []):
+        print(f"error: the running gpud (pid {alive.get('pid')}) predates --abab: it would serve this as one plain "
+              "request. Ask the coordinator to deploy it, or judge with 4 requests (--set A, B, A, B).")
+        print("DEV ask FAIL reason=no_abab")
+        return 1
     if req.get("session") and (alive or {}).get("daemon") != "gpud" and not args.submit:
         print("error: a session request (--build/--save/--restart/--until/--seconds) needs gpud, not `dev.py serve`")
         print("DEV ask FAIL reason=no_gpud")
         return 1
+    full = dev_serve.queue_full(SERVE_DIR, req["job"])
+    if full:
+        print(f"error: {full}")
+        print("DEV ask FAIL reason=queue_full")
+        return 1
     began = time.monotonic()
-    dev_serve.queue_request(SERVE_DIR, req)
+    try:
+        dev_serve.queue_request(SERVE_DIR, req)
+    except dev_serve.UnsafeRequest as exc:
+        print(f"error: {exc}")
+        print("DEV ask FAIL reason=unsafe_value")
+        return 1
     if args.submit:
         note = "" if alive else " (no gpud alive now: it waits in the queue)"
         print(f"DEV ask SUBMITTED id={req['id']}{note}")
@@ -1387,6 +1459,10 @@ def _quiet(args: argparse.Namespace, what: str) -> Iterator[None]:
             print(f"DEV {what}: quiet: holding {len(held)} of {dev_throttle.build_slots()} build slots, "
                   f"{paused} build/tool processes suspended for the run", flush=True)
             yield
+        return
+    if bug_phase():
+        print(f"DEV {what}: bug phase: builds and tests left running beside the game", flush=True)
+        yield
         return
     # Worktree test programs are suspended for loud runs too: about 29 victory_shader tests beside a
     # launch failed its D3D12 device (0x8007000E). Builds go on at idle priority.
@@ -2287,10 +2363,16 @@ def build_parser() -> argparse.ArgumentParser:
         "test", help="Build, then run every workspace test binary, cargo xtask policy and pytest at once."
     )
     p_test.add_argument("--crate", help="Limit cargo tests to a single workspace crate (-p).")
+    p_test.add_argument("--card", action="store_true",
+                        help="Wait for the gpu lock and run the hardware card tests; by default, while a game run "
+                             "holds the card, they skip.")
     p_test.set_defaults(func=cmd_test)
 
     p_gate = sub.add_parser("gate", help="Merge gate: `test` over the whole workspace, failing on any warning.")
     p_gate.add_argument("--runs", type=int, default=1, help="Run it this many times in a row (default: 1).")
+    p_gate.add_argument("--card", action="store_true",
+                        help="Wait for the gpu lock and run the hardware card tests (train's gate); by default, while "
+                             "a game run holds the card, they skip and the gate does not wait.")
     p_gate.set_defaults(func=cmd_gate)
 
     p_policy = sub.add_parser("policy", help="Run cargo xtask policy.")
@@ -2389,6 +2471,15 @@ def build_parser() -> argparse.ArgumentParser:
                        help="Session request: a restart-only or shader-key switch for its launch.")
     p_ask.add_argument("--until", metavar="EVENT[+S]", help="Session request: keep the launch until world/steady(+S).")
     p_ask.add_argument("--seconds", type=float, default=0.0, help="Session request: keep the launch at least S s.")
+    p_ask.add_argument("--abab", metavar="VICTORY_X=A,B",
+                       help="One-request ABAB of a Live switch: one teleport and settle, then --segments segments of "
+                            "--segment-s s, the switch A, B, A, B, ...; each segment measured and snapped "
+                            "(tools/dev_abab.py). A|B when a value holds commas.")
+    p_ask.add_argument("--segments", type=int, default=dev_abab.SEGMENTS, help="With --abab: how many segments (4).")
+    p_ask.add_argument("--segment-s", type=float, default=dev_abab.SEGMENT_S,
+                       help="With --abab: each segment's seconds (20; the first 5 s after a change are not measured).")
+    p_ask.add_argument("--train", default=str(dev_gpud.DEFAULT_TRAIN),
+                       help="With --abab: the train worktree whose settings table also tells Live switches.")
     p_ask.set_defaults(func=cmd_ask)
 
     p_gpud = sub.add_parser("gpud", help="The one GPU owner: serves `dev.py ask` requests (tools/dev_gpud.py).")
@@ -2403,6 +2494,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_gpud.add_argument("--group-cap-s", type=float, default=900.0, help="A group session's cap beyond its seconds.")
     p_gpud.add_argument("--lock-wait-s", type=float, default=4 * 3600.0, help="Wait this long for the gpu file lock.")
     p_gpud.add_argument("--ready-s", type=float, default=dev_serve.READY_S, help="As serve --ready-s.")
+    p_gpud.add_argument("--no-same-spot", action="store_true",
+                        help="Teleport and settle every request, even one placing the player where the last left them.")
     add_bench_args(p_gpud)
     p_gpud.set_defaults(func=cmd_gpud, save=dev_serve.SERVE_SAVE)
 

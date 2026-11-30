@@ -21,6 +21,7 @@ mod capture;
 mod barrier_skip;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod card_share;
+mod no_card;
 mod card_skip_compare;
 mod card_sync_upload;
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -36,6 +37,9 @@ mod commit_rest;
 mod idle_rings;
 #[cfg(windows)]
 mod vram_cap;
+mod wait_mask;
+#[cfg(windows)]
+mod heap_pass_cap;
 #[cfg(windows)]
 mod targets_settle;
 #[cfg(windows)]
@@ -112,6 +116,9 @@ mod brlock;
 #[cfg(windows)]
 mod table_cbv_fast;
 mod table_prof;
+mod indirect_prof;
+#[cfg(windows)]
+mod table_miss;
 #[cfg(windows)]
 mod bake_watch;
 #[cfg(windows)]
@@ -301,6 +308,7 @@ mod wave_more;
 mod zero_out;
 mod zero_fill;
 mod shadow_idle;
+mod shadow_under;
 #[cfg(windows)]
 mod face_watch;
 mod exposure_reset_skip;
@@ -337,12 +345,16 @@ mod working_set_floor;
 mod shadow;
 #[cfg(windows)]
 mod copy_profile;
+#[cfg(windows)]
+mod copy_again;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod trace_va;
 #[cfg(windows)]
 mod refresh_prof;
 #[cfg(windows)]
 mod stale_batch;
+#[cfg(windows)]
+mod host_sweep_async;
 #[cfg(windows)]
 mod sweep_every;
 #[cfg(windows)]
