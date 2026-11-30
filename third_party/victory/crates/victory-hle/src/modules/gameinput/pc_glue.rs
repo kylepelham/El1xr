@@ -1,29 +1,55 @@
 //! (El1xr, #428) The PC controls' glue ([`super::pc_controls`]): the bindings file, the context
-//! tracker, mouse look and the proof script, turned into the stand-in pad each poll.
+//! tracker, mouse look and the proof script, turned into the stand-in pad each poll. The switch,
+//! the mouse speed and invert, and the proof script are live settings.
 
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{LazyLock, Mutex};
 
+use victory_core::settings::Live;
+use victory_gpu::modmenu::pc_context;
+
 use super::pc_controls::{
-    Config, Context, DEFAULT_TEXT, Look, SCRIPT_VAR, Script, Scripted, Tracker, VAR, VK_LMB,
-    VK_MMB, VK_RMB, VK_X1, VK_X2,
+    Config, Context, DEFAULT_TEXT, Look, MouseCarry, Script, Scripted, Tracker, VK_LMB, VK_MMB,
+    VK_RMB, VK_X1, VK_X2,
 };
 use super::{KeyState, Mouse, PadState};
 
-/// `VICTORY_PC_CONTROLS=1`.
+/// `VICTORY_PC_CONTROLS=1` (live): a change is logged once.
 pub(super) fn on() -> bool {
-    static ON: LazyLock<bool> = LazyLock::new(|| {
-        let on = super::env_truthy(std::env::var(VAR).ok().as_deref());
+    static ON: Live = Live::flag("VICTORY_PC_CONTROLS");
+    static WAS: AtomicBool = AtomicBool::new(false);
+    let on = ON.get_bool();
+    if WAS.swap(on, Relaxed) != on {
         if on {
             tracing::info!(
                 "PC controls on (VICTORY_PC_CONTROLS=1): bindings per context, linear mouse look (click or F2 / ~ takes the mouse)"
             );
+        } else {
+            tracing::info!("PC controls off (VICTORY_PC_CONTROLS)");
         }
-        on
-    });
-    *ON
+    }
+    on
 }
 
-/// `%LOCALAPPDATA%\victory\controls.txt`, written with the defaults when missing.
+/// `VICTORY_PC_MOUSE_SENS` (live): the mouse look speed, times the bindings' degrees per count;
+/// 1 when unset or not a number in 0.1..10.
+fn sens() -> f32 {
+    static SENS: Live = Live::new("VICTORY_PC_MOUSE_SENS", |v| {
+        let s = v
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|s| (0.1..=10.0).contains(s))
+            .unwrap_or(1.0);
+        s.to_bits()
+    });
+    SENS.get_f64() as f32
+}
+
+/// `VICTORY_PC_INVERT_Y=1` (live): mouse up looks down (on top of the bindings' `invert_y`).
+fn invert() -> bool {
+    static INVERT: Live = Live::flag("VICTORY_PC_INVERT_Y");
+    INVERT.get_bool()
+}
+
 fn config() -> Config {
     let Some(dir) = std::env::var_os("LOCALAPPDATA") else {
         return Config::default();
@@ -51,29 +77,61 @@ fn config() -> Config {
     config
 }
 
+/// The proof script now in effect: its text, its spans, the world second it counts from (the
+/// first world frame after it was set) and the snaps taken.
+#[derive(Default)]
+struct Scripting {
+    text: String,
+    script: Script,
+    base: Option<f64>,
+    snapped: u64,
+}
+
+impl Scripting {
+    /// What runs now: the live `VICTORY_PC_SCRIPT` (parsed again when it changes), timed from the
+    /// world frame it was first seen at; `None` before the world.
+    fn now(&mut self) -> Option<f64> {
+        let text = victory_core::settings::live_var("VICTORY_PC_SCRIPT").unwrap_or_default();
+        if text != self.text {
+            let (script, bad) = Script::parse(&text);
+            for entry in bad {
+                tracing::warn!(entry, "PC script: an entry that does not parse is left out");
+            }
+            if !script.0.is_empty() {
+                tracing::info!(
+                    spans = script.0.len(),
+                    "PC script: VICTORY_PC_SCRIPT holds keys and mouse moves (diag), from now"
+                );
+            }
+            *self = Scripting {
+                text,
+                script,
+                ..Scripting::default()
+            };
+        }
+        if self.script.0.is_empty() {
+            return None;
+        }
+        let world = pc_context::world_secs()?;
+        Some(world - *self.base.get_or_insert(world))
+    }
+}
+
 struct Pc {
     config: Config,
     tracker: Tracker,
     look: Look,
-    script: Script,
+    scripting: Scripting,
+    scripted_mouse: MouseCarry,
 }
 
 static PC: LazyLock<Mutex<Pc>> = LazyLock::new(|| {
-    let (script, bad) = Script::parse(&std::env::var(SCRIPT_VAR).unwrap_or_default());
-    for entry in bad {
-        tracing::warn!(entry, "PC script: an entry that does not parse is left out");
-    }
-    if !script.0.is_empty() {
-        tracing::info!(
-            spans = script.0.len(),
-            "PC script: VICTORY_PC_SCRIPT holds keys and mouse moves (diag)"
-        );
-    }
     Mutex::new(Pc {
         config: config(),
         tracker: Tracker::default(),
         look: Look::default(),
-        script,
+        scripting: Scripting::default(),
+        scripted_mouse: MouseCarry::default(),
     })
 });
 
@@ -97,7 +155,8 @@ pub(super) fn pad(
         config,
         tracker,
         look,
-        script,
+        scripting,
+        scripted_mouse,
     } = &mut *pc;
     let mut held: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
     for (down, vk) in [
@@ -113,34 +172,53 @@ pub(super) fn pad(
     }
     let (mut dx, mut dy) = counts;
     let (mut rx, mut ry) = (None, None);
-    if let Some(world) = victory_gpu::modmenu::pc_context::world_secs() {
-        for s in script.at(world) {
+    let mut mouse_per_s = None;
+    if let Some(t) = scripting.now() {
+        let mut snap = false;
+        for (i, s) in scripting.script.at(t) {
             match *s {
                 Scripted::Key(vk) => {
                     held.push(vk);
                     keys.push(key(vk));
                 }
                 Scripted::KeyboardOnly(vk) => keys.push(key(vk)),
-                Scripted::Mouse(x, y) => (dx, dy) = (dx + x, dy + y),
+                Scripted::Mouse(x, y) => mouse_per_s = Some((x, y)),
                 Scripted::RightX(v) => rx = Some(v),
                 Scripted::RightY(v) => ry = Some(v),
+                Scripted::Snap if i < 64 && scripting.snapped & 1 << i == 0 => {
+                    scripting.snapped |= 1 << i;
+                    snap = true;
+                }
+                Scripted::Snap => {}
             }
         }
+        if snap {
+            let asked = pc_context::snap();
+            tracing::info!(script_s = t, asked = ?asked, "PC script: snap");
+        }
     }
-    let pos = victory_gpu::modmenu::pc_context::player_pos();
-    if let Some(line) = tracker.update(config, now, &held, pos) {
+    let (sx, sy) = scripted_mouse.counts(now, mouse_per_s);
+    (dx, dy) = (dx + sx, dy + sy);
+    let pos = pc_context::player_pos();
+    let seated = pc_context::seated();
+    if let Some(line) = tracker.update(config, now, &held, pos, seated) {
         tracing::info!(pos = ?pos, "PC controls: {line}");
     }
     let mut pad = super::pc_controls::pad(config, tracker.context, &held);
-    let (lx, ly) = look.stick(&config.look, now, dx, dy);
+    let mut look_settings = config.look.clone();
+    look_settings.deg_per_count *= sens();
+    look_settings.invert_y ^= invert();
+    let (lx, ly) = look.stick(&look_settings, now, dx, dy);
     pad.right_x = rx.unwrap_or((pad.right_x + lx).clamp(-1.0, 1.0));
     pad.right_y = ry.unwrap_or((pad.right_y + ly).clamp(-1.0, 1.0));
-    victory_gpu::modmenu::pc_context::note_sent(
+    pc_context::note_sent(
         pad.right_x,
         pad.right_y,
         tracker.context == Context::Vehicle,
         dx,
         dy,
+        pad.buttons,
+        [pad.left_x, pad.left_y, pad.left_trigger, pad.right_trigger],
     );
     pad
 }

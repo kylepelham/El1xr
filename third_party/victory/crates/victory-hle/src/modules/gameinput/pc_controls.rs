@@ -30,9 +30,6 @@ use super::{
     RIGHT_STICK, UP, VIEW, X, Y,
 };
 
-pub const VAR: &str = "VICTORY_PC_CONTROLS";
-pub const SCRIPT_VAR: &str = "VICTORY_PC_SCRIPT";
-
 /// Virtual keys of the mouse buttons, as the bindings name them.
 pub const VK_LMB: u8 = 0x01;
 pub const VK_RMB: u8 = 0x02;
@@ -50,6 +47,13 @@ pub enum Context {
 }
 
 impl Context {
+    fn other(self) -> Context {
+        match self {
+            Context::Foot => Context::Vehicle,
+            Context::Vehicle => Context::Foot,
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Context::Foot => "foot",
@@ -159,7 +163,7 @@ pub struct Bind {
 
 /// A stick response, measured: stick deflection (0 to 1) to camera turn rate (degrees per
 /// second), rising. The rate is 0 up to the first point (the dead zone).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Curve(pub Vec<(f32, f32)>);
 
 impl Curve {
@@ -224,6 +228,18 @@ pub struct Config {
     pub context_key: u8,
 }
 
+/// The title's measured right-stick response, stick to degrees per second
+/// (runs pcinput_r2 to r4: dead zone about 0.29, then about quadratic; past 0.9 the turn speeds
+/// up the longer the stick is held, so the curves stop at 0.9).
+///
+/// The held-stick sweeps (runs pcinput_r2, r3) gave 0.35:0.46 ... 0.9:47.5 (yaw) and 0.35:0.36 ...
+/// 0.9:38 (pitch); mouse sweeps through those curves (run pcinput_r11, 25 to 450 counts a second,
+/// both axes) turned at 0.73 of the asked rate, steadily (R^2 0.98), so the rates here are the
+/// sweeps' times 0.73: the camera turns at the rate asked. The last point sends a faster mouse to
+/// full deflection, where the title's own turn speeds up.
+pub const YAW_CURVE: &str = "0.29:0 0.35:0.34 0.45:2.4 0.6:9.0 0.7:15.7 0.8:24.2 0.9:34.7 1.0:90";
+pub const PITCH_CURVE: &str = "0.3:0 0.35:0.26 0.45:1.37 0.6:5.7 0.7:11.2 0.8:19.7 0.9:27.7 1.0:60";
+
 /// The defaults, as written to `controls.txt`.
 pub const DEFAULT_TEXT: &str = "\
 # El1xr PC controls (VICTORY_PC_CONTROLS=1). Lines: <context> <key> = <pad output>[ <pad output>...]
@@ -281,17 +297,16 @@ vehicle K = RY-
 vehicle J = RX-
 vehicle L = RX+
 # Settings: name = value.
-set deg_per_count = 0.08
+set deg_per_count = 0.03
 set invert_y = 0
 set walk = 0.45
 set enter_s = 2.5
 set context_key = Home
 set look_window_s = 0.05
-# The title's stick response (stick:degrees per second, rising; the first point is the dead zone).
-# Yaw measured on foot (run pcinput_r2): dead zone 0.29, then 64.4 * ((s - 0.29) / 0.71)^2 deg/s;
-# full deflection ramps up over time (acceleration), so the curve stops at 0.9. Pitch: assumed.
-set yaw_curve = 0.29:0 0.35:0.46 0.45:3.3 0.6:12.3 0.7:21.5 0.8:33.2 0.9:47.5
-set pitch_curve = 0.29:0 0.35:0.46 0.45:3.3 0.6:12.3 0.7:21.5 0.8:33.2 0.9:47.5
+# The title's stick response, measured in game and built in; set these only to override it
+# (stick:degrees per second, rising; the first point is the dead zone).
+# set yaw_curve = 0.29:0 0.5:5 0.9:50
+# set pitch_curve = 0.3:0 0.5:3 0.9:40
 ";
 
 impl Default for Config {
@@ -307,10 +322,10 @@ impl Config {
         let mut c = Config {
             binds: Vec::new(),
             look: LookSettings {
-                deg_per_count: 0.08,
+                deg_per_count: 0.03,
                 invert_y: false,
-                yaw: Curve(vec![(0.24, 0.0), (1.0, 200.0)]),
-                pitch: Curve(vec![(0.24, 0.0), (1.0, 120.0)]),
+                yaw: Curve::parse(YAW_CURVE).unwrap_or_default(),
+                pitch: Curve::parse(PITCH_CURVE).unwrap_or_default(),
                 window_s: 0.05,
             },
             walk: 0.45,
@@ -451,6 +466,8 @@ pub struct Tracker {
     /// Entering a vehicle since (seconds) from (the player's position then).
     entering: Option<(f64, Option<[f32; 3]>)>,
     held: Vec<u8>,
+    /// What the game last said: the player is seated in a vehicle.
+    seated: Option<bool>,
 }
 
 impl Default for Tracker {
@@ -459,6 +476,7 @@ impl Default for Tracker {
             context: Context::Foot,
             entering: None,
             held: Vec::new(),
+            seated: None,
         }
     }
 }
@@ -468,14 +486,20 @@ fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
 }
 
 impl Tracker {
-    /// Takes one poll: the keys held at `now` (seconds), the player's position if known. Returns
-    /// a line when the context changed or entering started or ended, for the log.
+    /// Takes one poll: the keys held at `now` (seconds), the player's position if known, and
+    /// whether the game says the player is seated in a vehicle (`None`: not known). Returns a
+    /// line when the context changed or entering started or ended, for the log.
+    ///
+    /// With the game's word the context follows it (a change of it); the context key still flips
+    /// the context by hand until the game's word next changes. Without it, the enter key, the
+    /// player's own move and a timer decide.
     pub fn update(
         &mut self,
         config: &Config,
         now: f64,
         held: &[u8],
         pos: Option<[f32; 3]>,
+        seated: Option<bool>,
     ) -> Option<String> {
         let pressed: Vec<u8> = held
             .iter()
@@ -483,12 +507,34 @@ impl Tracker {
             .filter(|k| !self.held.contains(k))
             .collect();
         self.held = held.to_vec();
+        if let Some(seated) = seated {
+            self.entering = None;
+            let changed = self.seated != Some(seated);
+            self.seated = Some(seated);
+            if pressed.contains(&config.context_key) {
+                self.context = self.context.other();
+                return Some(format!("context {} (context key)", self.context.name()));
+            }
+            let want = if seated {
+                Context::Vehicle
+            } else {
+                Context::Foot
+            };
+            if changed && self.context != want {
+                self.context = want;
+                let why = if seated {
+                    "seated in a vehicle"
+                } else {
+                    "out of the vehicle"
+                };
+                return Some(format!("context {} (the game: {why})", want.name()));
+            }
+            return None;
+        }
+        self.seated = None;
         if pressed.contains(&config.context_key) {
             self.entering = None;
-            self.context = match self.context {
-                Context::Foot => Context::Vehicle,
-                Context::Vehicle => Context::Foot,
-            };
+            self.context = self.context.other();
             return Some(format!("context {} (context key)", self.context.name()));
         }
         if pressed.iter().any(|&k| config.enters(self.context, k)) {
@@ -531,8 +577,10 @@ impl Tracker {
     }
 }
 
-/// Mouse look: counts to a turn rate, averaged over the settings' window, then the stick value
-/// the title turns at that rate with.
+/// Mouse look: counts to a turn rate, averaged over at least the settings' window, then the
+/// stick value the title turns at that rate with. The rate is the counts since the newest poll
+/// at least a window old, over the time since it: exact for any poll rate (the title polls at
+/// its frame rate, often fewer than one poll a window).
 #[derive(Clone, Debug, Default)]
 pub struct Look {
     /// (seconds, dx, dy) of recent polls.
@@ -543,27 +591,56 @@ impl Look {
     /// Takes the counts moved since the last poll at `now`; the right stick (up positive).
     pub fn stick(&mut self, s: &LookSettings, now: f64, dx: i32, dy: i32) -> (f32, f32) {
         self.recent.push_back((now, dx, dy));
-        while self
-            .recent
-            .front()
-            .is_some_and(|&(t, ..)| now - t > f64::from(s.window_s))
-        {
+        let window = f64::from(s.window_s);
+        // Keep one poll at least a window old: the reference the counts after it are timed from.
+        while self.recent.get(1).is_some_and(|&(t, ..)| now - t >= window) {
             self.recent.pop_front();
         }
+        let (since, skip) = match self.recent.front() {
+            Some(&(t, ..)) if now - t >= window => (now - t, 1),
+            _ => (window, 0),
+        };
         let (sx, sy) = self
             .recent
             .iter()
+            .skip(skip)
             .fold((0i64, 0i64), |(x, y), &(_, dx, dy)| {
                 (x + i64::from(dx), y + i64::from(dy))
             });
-        let per_s = |counts: i64| counts as f32 * s.deg_per_count / s.window_s;
+        let per_s = |counts: i64| (counts as f64 * f64::from(s.deg_per_count) / since) as f32;
         let axis = |rate: f32, curve: &Curve| curve.stick_for(rate).copysign(rate);
         let y_sign = if s.invert_y { 1.0 } else { -1.0 };
         (axis(per_s(sx), &s.yaw), axis(per_s(sy) * y_sign, &s.pitch))
     }
 }
 
-/// One scripted input: a key held, a mouse move per poll, a raw stick value, or a key given only
+/// Scripted mouse counts per second turned into whole counts per poll, the remainder carried.
+#[derive(Clone, Debug, Default)]
+pub struct MouseCarry {
+    last: Option<f64>,
+    carry: [f64; 2],
+}
+
+impl MouseCarry {
+    /// The counts for the poll at `now` (seconds) at `per_s` counts per second, if any.
+    pub fn counts(&mut self, now: f64, per_s: Option<(i32, i32)>) -> (i32, i32) {
+        let dt = self.last.map_or(0.0, |t| (now - t).max(0.0));
+        self.last = Some(now);
+        let Some((x, y)) = per_s else {
+            self.carry = [0.0; 2];
+            return (0, 0);
+        };
+        let mut take = |i: usize, rate: i32| {
+            self.carry[i] += f64::from(rate) * dt;
+            let whole = self.carry[i].trunc();
+            self.carry[i] -= whole;
+            whole as i32
+        };
+        (take(0, x), take(1, y))
+    }
+}
+
+/// One scripted input: a key held, a mouse move (counts per second), a raw stick value, or a key given only
 /// to the keyboard device.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Scripted {
@@ -572,10 +649,12 @@ pub enum Scripted {
     RightX(f32),
     RightY(f32),
     KeyboardOnly(u8),
+    /// A picture of the next frame (once, as the span starts).
+    Snap,
 }
 
 /// `VICTORY_PC_SCRIPT`: `<input>@<start_s>+<hold_s>` entries (`;` or `,` between), seconds after
-/// the world's first frame. Inputs: a key name ([`key`]), `mouse=<dx>x<dy>` (counts per poll),
+/// the world's first frame. Inputs: a key name ([`key`]), `mouse=<dx>x<dy>` (counts per second),
 /// `rx=<v>` / `ry=<v>` (the right stick held there, for measuring the title's response), and
 /// `kb:<key>` (the key on the keyboard device only, not the stand-in pad).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -600,7 +679,7 @@ impl Script {
 
     fn entry(entry: &str) -> Option<(Scripted, f64, f64)> {
         let (input, when) = entry.split_once('@')?;
-        let (start, hold) = when.split_once('+')?;
+        let (start, hold) = when.split_once('+').unwrap_or((when, "0.3"));
         let (start, hold): (f64, f64) = (start.trim().parse().ok()?, hold.trim().parse().ok()?);
         let input = input.trim();
         let lower = input.to_ascii_lowercase();
@@ -613,6 +692,8 @@ impl Script {
             Scripted::RightY(v.trim().parse().ok()?)
         } else if let Some(k) = lower.strip_prefix("kb:") {
             Scripted::KeyboardOnly(key(k)?)
+        } else if lower == "snap" {
+            Scripted::Snap
         } else {
             Scripted::Key(key(input)?)
         };
@@ -620,11 +701,12 @@ impl Script {
     }
 
     /// What runs at `world_s`.
-    pub fn at(&self, world_s: f64) -> impl Iterator<Item = &Scripted> {
+    pub fn at(&self, world_s: f64) -> impl Iterator<Item = (usize, &Scripted)> {
         self.0
             .iter()
-            .filter(move |(_, a, b)| (*a..*b).contains(&world_s))
-            .map(|(s, ..)| s)
+            .enumerate()
+            .filter(move |(_, (_, a, b))| (*a..*b).contains(&world_s))
+            .map(|(i, (s, ..))| (i, s))
     }
 }
 
@@ -642,9 +724,11 @@ mod tests {
         assert!(bad.is_empty(), "{bad:?}");
         assert_eq!(c, Config::default());
         assert_eq!(c.context_key, 0x24);
-        assert_eq!(c.look.yaw.0.len(), 7);
-        // The measured stick for 12.3 deg/s (run pcinput_r2: 0.6 turned 11.9).
-        assert!((c.look.yaw.stick_for(12.3) - 0.6).abs() < 1e-4);
+        assert_eq!((c.look.yaw.0.len(), c.look.pitch.0.len()), (8, 8));
+        // 0.6 turned 12.3 deg/s held (pcinput_r2), 0.73 of that through the mouse (pcinput_r11).
+        assert!((c.look.yaw.stick_for(9.0) - 0.6).abs() < 1e-4);
+        assert!((c.look.pitch.stick_for(5.7) - 0.6).abs() < 1e-4);
+        assert_eq!(c.look.deg_per_count, 0.03);
     }
 
     #[test]
@@ -706,16 +790,16 @@ mod tests {
         let mut t = Tracker::default();
         let at = Some([0.0, 0.0, 0.0]);
         assert_eq!(
-            t.update(&c, 0.0, &f, at).as_deref(),
+            t.update(&c, 0.0, &f, at, None).as_deref(),
             Some("entering a vehicle")
         );
-        assert_eq!(t.update(&c, 0.5, &[], Some([0.3, 0.0, 0.0])), None);
+        assert_eq!(t.update(&c, 0.5, &[], Some([0.3, 0.0, 0.0]), None), None);
         assert_eq!(t.context, Context::Foot);
-        let line = t.update(&c, 1.0, &[], Some([0.9, 0.0, 0.0])).unwrap();
+        let line = t.update(&c, 1.0, &[], Some([0.9, 0.0, 0.0]), None).unwrap();
         assert!(line.starts_with("context vehicle"), "{line}");
         assert_eq!(t.context, Context::Vehicle);
         // F again leaves.
-        t.update(&c, 5.0, &f, at);
+        t.update(&c, 5.0, &f, at, None);
         assert_eq!(t.context, Context::Foot);
     }
 
@@ -723,15 +807,47 @@ mod tests {
     fn nothing_to_enter_or_a_movement_key_keeps_the_player_on_foot() {
         let c = Config::default();
         let mut t = Tracker::default();
-        t.update(&c, 0.0, &held(&["F"]), Some([0.0; 3]));
-        assert_eq!(t.update(&c, 4.0, &[], Some([0.1, 0.0, 0.0])), None);
-        let line = t.update(&c, 5.1, &[], Some([0.1, 0.0, 0.0])).unwrap();
+        t.update(&c, 0.0, &held(&["F"]), Some([0.0; 3]), None);
+        assert_eq!(t.update(&c, 4.0, &[], Some([0.1, 0.0, 0.0]), None), None);
+        let line = t.update(&c, 5.1, &[], Some([0.1, 0.0, 0.0]), None).unwrap();
         assert!(line.starts_with("context foot"), "{line}");
-        t.update(&c, 6.0, &held(&["F"]), Some([0.0; 3]));
+        t.update(&c, 6.0, &held(&["F"]), Some([0.0; 3]), None);
         let line = t
-            .update(&c, 6.1, &held(&["W"]), Some([5.0, 0.0, 0.0]))
+            .update(&c, 6.1, &held(&["W"]), Some([5.0, 0.0, 0.0]), None)
             .unwrap();
         assert!(line.contains("cancelled"), "{line}");
+        assert_eq!(t.context, Context::Foot);
+    }
+
+    #[test]
+    fn the_games_word_decides_the_context() {
+        let c = Config::default();
+        let mut t = Tracker::default();
+        // Climbing out of water with F: the player moves, but the game says not seated.
+        t.update(&c, 0.0, &held(&["F"]), Some([0.0; 3]), Some(false));
+        assert_eq!(
+            t.update(&c, 1.0, &[], Some([0.0, 0.0, 2.0]), Some(false)),
+            None
+        );
+        assert_eq!(t.context, Context::Foot);
+        let line = t.update(&c, 4.0, &[], None, Some(true)).unwrap();
+        assert_eq!(line, "context vehicle (the game: seated in a vehicle)");
+        // The context key overrides until the game's word changes.
+        t.update(&c, 5.0, &held(&["Home"]), None, Some(true));
+        assert_eq!(t.context, Context::Foot);
+        assert_eq!(t.update(&c, 6.0, &[], None, Some(true)), None);
+        assert_eq!(t.context, Context::Foot);
+        let line = t.update(&c, 7.0, &[], None, Some(false));
+        assert_eq!(line, None, "already on foot");
+        t.update(&c, 8.0, &[], None, Some(true));
+        assert_eq!(t.context, Context::Vehicle);
+        t.update(&c, 9.0, &held(&["F"]), None, Some(true));
+        assert_eq!(
+            t.context,
+            Context::Vehicle,
+            "F alone does not leave: the game says when"
+        );
+        t.update(&c, 11.0, &[], None, Some(false));
         assert_eq!(t.context, Context::Foot);
     }
 
@@ -739,14 +855,14 @@ mod tests {
     fn with_no_position_a_timer_decides_and_the_context_key_flips() {
         let c = Config::default();
         let mut t = Tracker::default();
-        t.update(&c, 0.0, &held(&["F"]), None);
-        assert_eq!(t.update(&c, 2.0, &[], None), None);
-        assert!(t.update(&c, 2.6, &[], None).is_some());
+        t.update(&c, 0.0, &held(&["F"]), None, None);
+        assert_eq!(t.update(&c, 2.0, &[], None, None), None);
+        assert!(t.update(&c, 2.6, &[], None, None).is_some());
         assert_eq!(t.context, Context::Vehicle);
-        t.update(&c, 3.0, &held(&["Home"]), None);
+        t.update(&c, 3.0, &held(&["Home"]), None, None);
         assert_eq!(t.context, Context::Foot);
         // Held, not pressed again: no second flip.
-        assert_eq!(t.update(&c, 3.1, &held(&["Home"]), None), None);
+        assert_eq!(t.update(&c, 3.1, &held(&["Home"]), None, None), None);
     }
 
     #[test]
@@ -779,8 +895,8 @@ mod tests {
             for i in 0..10 {
                 x = look.stick(&s, f64::from(i) * 0.008, counts, 0).0;
             }
-            // Window 0.05 s holds 7 polls of 8 ms: counts * 7 * 0.1 / 0.05 degrees per second.
-            let want = counts as f32 * 7.0 * 0.1 / 0.05;
+            // Polls 8 ms apart: counts * 0.1 / 0.008 degrees per second.
+            let want = counts as f32 * 0.1 / 0.008;
             assert!(
                 (rate_of(x) - want).abs() < 0.01,
                 "{counts}: {} vs {want}",
@@ -794,17 +910,62 @@ mod tests {
     }
 
     #[test]
-    fn a_script_holds_keys_mouse_and_sticks_after_world_entry() {
-        let (s, bad) =
-            Script::parse("Space@10+0.5; mouse=4x0@12+1, rx=0.35@20+2;kb:W@30+3;Bad@1+1;W@x+1");
-        assert_eq!(bad.len(), 2);
-        assert_eq!(s.at(10.2).collect::<Vec<_>>(), [&Scripted::Key(0x20)]);
-        assert_eq!(s.at(12.5).collect::<Vec<_>>(), [&Scripted::Mouse(4, 0)]);
-        assert_eq!(s.at(21.0).collect::<Vec<_>>(), [&Scripted::RightX(0.35)]);
-        assert_eq!(
-            s.at(31.0).collect::<Vec<_>>(),
-            [&Scripted::KeyboardOnly(b'W')]
+    fn mouse_look_rate_holds_when_polls_are_further_apart_than_the_window() {
+        let s = LookSettings {
+            deg_per_count: 0.1,
+            invert_y: false,
+            yaw: Curve(vec![(0.2, 0.0), (1.0, 200.0)]),
+            pitch: Curve(vec![(0.2, 0.0), (1.0, 100.0)]),
+            window_s: 0.05,
+        };
+        let rate_of = |stick: f32| ((stick.abs() - 0.2) / 0.8).max(0.0) * 200.0;
+        for dt in [0.033, 0.066, 0.1] {
+            let mut look = Look::default();
+            let mut x = 0.0;
+            for i in 0..12 {
+                x = look.stick(&s, f64::from(i) * dt, 4, 0).0;
+            }
+            let want = 4.0 * 0.1 / dt as f32;
+            assert!(
+                (rate_of(x) - want).abs() < 0.05,
+                "{dt}: {} vs {want}",
+                rate_of(x)
+            );
+        }
+    }
+
+    #[test]
+    fn scripted_mouse_counts_per_second_carry_between_polls() {
+        let mut m = MouseCarry::default();
+        let mut total = (0, 0);
+        for i in 0..=100 {
+            let (x, y) = m.counts(f64::from(i) * 0.009, Some((250, -40)));
+            total = (total.0 + x, total.1 + y);
+        }
+        // 0.9 s at 250 and -40 counts per second.
+        assert!(
+            (total.0 - 225).abs() <= 1 && (total.1 + 36).abs() <= 1,
+            "{total:?}"
         );
-        assert_eq!(s.at(15.0).count(), 0);
+        assert_eq!(m.counts(1.0, None), (0, 0));
+    }
+
+    #[test]
+    fn a_script_holds_keys_mouse_and_sticks_after_world_entry() {
+        let (s, bad) = Script::parse(
+            "Space@10+0.5; mouse=4x0@12+1, rx=0.35@20+2;kb:W@30+3;Bad@1+1;W@x+1;snap@40;F@50",
+        );
+        assert_eq!(bad.len(), 2);
+        let at = |t: f64| s.at(t).map(|(_, x)| x.clone()).collect::<Vec<_>>();
+        assert_eq!(at(10.2), [Scripted::Key(0x20)]);
+        assert_eq!(at(12.5), [Scripted::Mouse(4, 0)]);
+        assert_eq!(at(21.0), [Scripted::RightX(0.35)]);
+        assert_eq!(at(31.0), [Scripted::KeyboardOnly(b'W')]);
+        assert_eq!(at(15.0), []);
+        // No hold: 0.3 s.
+        assert_eq!(s.at(40.1).map(|(i, _)| i).collect::<Vec<_>>(), [4]);
+        assert_eq!(at(40.1), [Scripted::Snap]);
+        assert_eq!(at(50.29), [Scripted::Key(b'F')]);
+        assert_eq!(at(50.31), []);
     }
 }
