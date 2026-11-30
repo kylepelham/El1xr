@@ -165,6 +165,10 @@ fn build(wave_wide: bool, wave_pairs: bool, wave_pairs_vt: bool, strict: bool) -
     if victory_shader::emit::f16_fma_once() {
         h.update(b"VICTORY_F16_FMA_ONCE=1");
     }
+    if victory_shader::emit::lds_bounds_exempt() {
+        h.update(b"VICTORY_LDS_BOUNDS_EXEMPT=");
+        h.update(victory_shader::emit::lds_bounds_exempt_key().as_bytes());
+    }
     if victory_shader::emit::interp_f16_opsel() {
         h.update(b"VICTORY_INTERP_F16_OPSEL=1");
     }

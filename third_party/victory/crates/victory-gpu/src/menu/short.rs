@@ -203,6 +203,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_KEEP_AWAKE", "The PC and display stay awake while the game runs."),
     ("VICTORY_KEEP_PER_LIST", "Fresh tables' resources are held once per list, not by each slot."),
     ("VICTORY_LAND_BEFORE_REMAP", "Flights writing texture pages land before the title remaps them."),
+    ("VICTORY_LDS_BOUNDS_EXEMPT", "Face rig programs keep their shared memory past its header (cutscene faces)."),
     ("VICTORY_LDS_PRIVATE", "Wave64 compute with per-lane LDS runs in waves of 32, no barriers."),
     ("VICTORY_LDS_PRIVATE_WHY", "Logs why each wave64 LDS program is not proven lane-private."),
     ("VICTORY_LDS_SUBWORD_CAS", "Uses atomic CAS loops for byte/16-bit LDS writes instead of two-step and/or."),
