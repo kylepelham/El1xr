@@ -2,7 +2,7 @@
 //! game when `VICTORY_FREEZE_GUARD=1` or `VICTORY_FREEZE_GUARD_KEY` is set. A separate process: a
 //! frozen game cannot save itself.
 //!
-//! - Freeze ([`decide`]): no frame and no shader or pipeline work for `VICTORY_FREEZE_GUARD_S`
+//! - Freeze ([`decide`]): no frame for `VICTORY_FREEZE_GUARD_S`
 //!   (30) in the world. It saves the evidence ([`evidence`]), says so in its console and in a box
 //!   over the game: Yes ends the game and starts it again (the launcher does, seeing
 //!   [`files::RELAUNCH`]), No ends it, Cancel waits on. `VICTORY_FREEZE_GUARD_RESTART_S=<s>`
@@ -224,21 +224,20 @@ impl Guard {
             if at < self.snooze_until {
                 return;
             }
-            let why = format!(
-                "no frame and no shader or pipeline work for {quiet:.0} s ({})",
-                if world {
-                    "in the world"
-                } else {
-                    "before the world's first frame"
-                }
-            );
+            let why = if world {
+                format!("no frame for {quiet:.0} s in the world")
+            } else {
+                format!(
+                    "no frame and no shader or pipeline work for {quiet:.0} s before the world's first frame"
+                )
+            };
             say!("freeze guard: FROZEN: {why}; saving the evidence...");
             let folder = self.evidence("freeze", &why, pid, beat);
             let after = self.restart_s.map_or_else(String::new, |s| {
                 format!("\n\nWith no answer it starts again by itself in {s:.0} s.")
             });
             let text = format!(
-                "The game has shown no new frame for {quiet:.0} s and is doing no work: it looks frozen.\n\n\
+                "The game has shown no new frame for {quiet:.0} s: it looks frozen.\n\n\
                  Evidence for the El1xr team:\n{folder}\n\n\
                  Yes: end it and start it again\nNo: end it\nCancel: keep waiting{after}"
             );
