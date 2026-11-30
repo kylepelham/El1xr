@@ -1924,6 +1924,8 @@ static FUNCTIONS: Table<24> = {
 pub(crate) mod host;
 pub(crate) mod native_retry;
 #[cfg(windows)]
+mod oom_retry;
+#[cfg(windows)]
 pub(crate) mod pieces;
 mod early;
 #[cfg(windows)]
