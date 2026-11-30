@@ -8,6 +8,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_ALIAS_CAST", "Lighting textures read in another format share one texture: no alias copy."),
     ("VICTORY_ALIAS_DIRECT", "Copies between aliased texture formats directly, not through a buffer."),
     ("VICTORY_ALIAS_PINS", "Keeps alias copy sources alive, fixing random or specked surfaces."),
+    ("VICTORY_ALIAS_REFIT", "Remakes alias copy layouts when the view's textures changed."),
     ("VICTORY_ALIAS_RUNS", "Maps a run of alias pages with one view instead of one per page."),
     ("VICTORY_ALIAS_SKIP", "Skips alias copies whose source and target are unchanged since last copy."),
     ("VICTORY_ALIAS_STALE_SKIP", "Fills light views from a newer writer when their target sits idle."),
