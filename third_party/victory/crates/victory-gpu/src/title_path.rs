@@ -369,6 +369,25 @@ pub(crate) fn line(frames: f64, frame_ms: f64) {
         frame_ms,
         workers.join("; "),
     );
+    // Taken here: their own line (watch.rs) prints only off the launcher's VICTORY_WATCH_RESERVATION=1.
+    let a = crate::fence::asked_taken();
+    let w = crate::frame::waits_taken();
+    tracing::info!(
+        "title path waits per frame (VICTORY_TITLE_PATH=1): fence events {:.2} asked for a value already reached, {:.2} for one not yet reached, \
+         set {:.1} ms after asked (summed); frame waits on a tick {:.2} origin ({:.1} ms slept) and {:.2} other ({:.1} ms), timed out {:.2} origin \
+         ({:.1} ms) and {:.2} other ({:.1} ms)",
+        a[0] as f64 / frames,
+        a[1] as f64 / frames,
+        ms(a[2]),
+        w[0] as f64 / frames,
+        ms(w[4]),
+        w[1] as f64 / frames,
+        ms(w[5]),
+        w[2] as f64 / frames,
+        ms(w[6]),
+        w[3] as f64 / frames,
+        ms(w[7]),
+    );
 }
 
 #[cfg(test)]
