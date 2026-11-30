@@ -491,6 +491,7 @@ if (-not $NoTunedSettings) {
         VICTORY_TRAINER_VMCALL           = '1'         # modmenu r28/r29: F8 Spawn ped / Spawn vehicle run on a script thread (proven 27a/27c)
         VICTORY_HELPERS_ANY_CORE         = '1'         # submitpipe: refresh helpers on any core (ABAB flush wait -1.3/-1.8 ms, fps 17.5 -> 22.4)
         VICTORY_MEMO_TEXTURE_GEN         = '1'         # tablereuse r2: a texture let-go stales only its memo entries (ABAB -6..-23% us/bind)
+        VICTORY_PHOTO_SAVE               = '1'         # photomode #502: Photo Studio (hold A) saves to Pictures\GTA VI (pair OFF 162120066 'screenshot not taken' / ON 162120077 two 3840x2160 PNGs, no HUD)
         VICTORY_MEMO_WIDE                = '1'         # tablereuse r3: 64k-slot per-thread view memo (wraps -90%, misses -2..-5 pts)
         VICTORY_SIM_FREE_STEP            = '1'
         VICTORY_SHADER_KEY_NORMAL        = '1'
@@ -510,6 +511,17 @@ if (-not $NoTunedSettings) {
         VICTORY_TRAINER_PLACE            = '1'         # modmenu r34/r35: spawned vehicles on dry land or the nearest road, wheels down
         VICTORY_MENU_V2                  = '1'         # modux r4-r7: F8 menu v2 (categories, search, favourites, weapons with the 9-slot limit)
         VICTORY_RT_REFLECT_BOUND         = '1'         # rtfrost: with RT on, keeps the reflection bounds (ABAB 195050759: white frost on floors gone)
+        VICTORY_PRIORITY_LIVE            = '1'         # base.env KEEP: thread priorities follow the switches while running
+        VICTORY_SHADOW_FAST              = '1'         # base.env KEEP (ABAB in STATE 2026-11-30)
+        VICTORY_KEEP_PER_LIST            = '1'         # base.env KEEP (ABAB in STATE 2026-11-30)
+        VICTORY_HOT_SWITCHES             = '1'         # hotswap #457: 30 restart switches follow the menu live; base.env since train 872618f9, every gpud request ran with it
+        VICTORY_HOT_SHADERS              = '1'         # hotswap #457: five translator switches live, pipelines swap at a draw; base.env since train 872618f9
+        VICTORY_DROP_SPLIT               = '1'         # dropdraws #489: log only, ray work left out on purpose counted apart from real drops; base.env since train 870a8986
+        VICTORY_CLOSE_DROP               = '1'         # heapcap #492: a host list that will not close is left out instead of ending the run (ABAB 181757674: fps same, picture clean)
+        VICTORY_ASK_OUTSIDE              = '1'         # watchcut #448: write-watch asking's kernel calls outside the journal lock (ABAB 145233779: fps same, p99 86 -> 75 ms)
+        VICTORY_HEAP_MADE_STRIPES        = '64'        # heappass #484: made records in 64 lock stripes, with PASS_THREADS (pairs 155632377, 185321425/185731237: 23.2 -> 28.1 fps, made-lock wait 7x lower)
+        VICTORY_HEAP_PASS_THREADS        = '4'         # heappass #484: heap-buffers pass views made on 4 threads; pays off only with MADE_STRIPES (ABAB 140144475 alone: neutral)
+        VICTORY_REAL_OCCLUSION_STRICT    = '1'         # auditfix r6: overlapping occlusion queries no longer cut short (320-394 per segment -> 0), visible objects no longer culled; fps same
         VICTORY_REFUSAL_RELIEF           = '1'         # lowmem r26: on an out-of-memory refusal, pools free their empty blocks (no-op until memory runs out)
         VICTORY_UPLOAD_REFUSAL_SURVIVE   = '1'         # lowmem r28: a refused upload steps down and retries within 150 ms a frame (2 s cool-down) instead of ending the run; no-op in play (ABAB 190138500)
     }

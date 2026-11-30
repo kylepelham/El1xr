@@ -27,7 +27,7 @@ pub fn on() -> bool {
         return true;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_F16_ROUND_MODE").is_some_and(|v| v == "1"))
+    crate::hot::flag("VICTORY_F16_ROUND_MODE", &ON, |v| v == Some("1"))
 }
 
 /// The 16/64-bit rounding field (MODE bits 2-3): 0 nearest even, 1 up, 2 down, 3 toward zero;

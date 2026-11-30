@@ -4,6 +4,9 @@
 //! The overlay is a window of its own, so the worker draws the same panel ([`crate::overlay::render`])
 //! onto the picture, from the stats current at capture time.
 //! (El1xr) A `VICTORY_MENU_SELFTEST` picture ([`crate::menu_shot`]) rides the same readback.
+//! (El1xr, photomode #502) So does a title's console screenshot ([`request_photo`], asked by the
+//! HLE's `XAppCaptureTakeScreenshot` with `VICTORY_PHOTO_SAVE=1`): the presented frame, without
+//! the overlay panel, written as a PNG to the path the HLE chose.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -11,6 +14,8 @@ use std::sync::{Mutex, PoisonError};
 use windows::Win32::Graphics::Direct3D12::*;
 
 static WANTED: AtomicBool = AtomicBool::new(false);
+/// Where the next present's frame goes for a title screenshot ([`request_photo`]).
+static PHOTO: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
 /// What the last [`take`] found asked, for the [`read_back`] that follows it.
 static TAKEN: Mutex<Option<Asks>> = Mutex::new(None);
 
@@ -18,19 +23,27 @@ static TAKEN: Mutex<Option<Asks>> = Mutex::new(None);
 struct Asks {
     f12: bool,
     menu: Option<crate::menu_shot::Ask>,
+    photo: Option<std::path::PathBuf>,
 }
 
 pub(crate) fn request() {
     WANTED.store(true, Ordering::Relaxed);
 }
 
+/// Saves the next presented frame as a PNG at `path` (its folder made if missing), for a title's
+/// console screenshot. A second ask before that present replaces the first.
+pub fn request_photo(path: std::path::PathBuf) {
+    *PHOTO.lock().unwrap_or_else(PoisonError::into_inner) = Some(path);
+}
+
 /// Whether a screenshot (F12 or a menu selftest picture) was asked for (and clears the ask).
 pub(crate) fn take() -> bool {
     let f12 = WANTED.swap(false, Ordering::Relaxed);
     let menu = crate::menu_shot::take();
-    let asked = f12 || menu.is_some();
+    let photo = PHOTO.lock().unwrap_or_else(PoisonError::into_inner).take();
+    let asked = f12 || menu.is_some() || photo.is_some();
     if asked {
-        *TAKEN.lock().unwrap_or_else(PoisonError::into_inner) = Some(Asks { f12, menu });
+        *TAKEN.lock().unwrap_or_else(PoisonError::into_inner) = Some(Asks { f12, menu, photo });
     }
     asked
 }
@@ -39,11 +52,19 @@ pub(crate) struct Shot {
     buffer: ID3D12Resource,
     footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     asks: Asks,
+    /// When [`read_back`] began: the present thread's share runs to the end of [`finish`].
+    started: std::time::Instant,
 }
+
+/// The readback buffer, mapped and converted on the writer thread.
+struct Readback(ID3D12Resource);
+// SAFETY: D3D12 resources are free-threaded; the copy into it has finished when it is sent.
+unsafe impl Send for Readback {}
 
 /// Records a copy of `texture` (in the copy-source state) into a readback buffer, for what the
 /// last [`take`] found asked.
 pub(crate) fn read_back(device: &ID3D12Device, list: &ID3D12GraphicsCommandList, texture: &ID3D12Resource) -> Option<Shot> {
+    let started = std::time::Instant::now();
     let asks = TAKEN.lock().unwrap_or_else(PoisonError::into_inner).take().unwrap_or_default();
     let copied = copy_out(device, list, texture);
     if copied.is_none()
@@ -51,7 +72,12 @@ pub(crate) fn read_back(device: &ID3D12Device, list: &ID3D12GraphicsCommandList,
     {
         tracing::warn!("menu selftest: {} not written: the presented texture could not be read back", ask.name);
     }
-    copied.map(|(buffer, footprint)| Shot { buffer, footprint, asks })
+    if copied.is_none()
+        && let Some(path) = &asks.photo
+    {
+        tracing::warn!(path = %path.display(), "photo save: not written: the presented texture could not be read back");
+    }
+    copied.map(|(buffer, footprint)| Shot { buffer, footprint, asks, started })
 }
 
 fn copy_out(
@@ -96,33 +122,36 @@ fn copy_out(
     }
 }
 
-/// Converts the finished readback to RGB and saves it on a thread of its own (the present thread
-/// only pays for the copy out of the mapping).
+/// Hands the finished readback to a thread of its own, which maps it, converts it to RGB and
+/// saves it: the present thread pays only for the readback buffer, the copy and the wait for it
+/// (logged as `present_ms` for a title photo).
 pub(crate) fn finish(shot: Shot) {
-    let f = shot.footprint.Footprint;
-    let (w, h, pitch) = (f.Width as usize, f.Height as usize, f.RowPitch as usize);
-    let mut data = std::ptr::null_mut();
-    // SAFETY: the copy finished (`Host::execute` waits); the mapping spans the footprint's rows.
-    let rgb = unsafe {
-        if shot.buffer.Map(0, None, Some(&mut data)).is_err() {
-            return;
-        }
-        let rows = std::slice::from_raw_parts(data.cast::<u8>(), pitch * h);
-        let rgb = to_rgb(f.Format.0 as u32, w, h, pitch, rows);
-        shot.buffer.Unmap(0, None);
-        rgb
-    };
-    let Asks { f12, menu } = shot.asks;
-    let Some(rgb) = rgb else {
-        tracing::warn!(format = f.Format.0, "screenshot not saved: format not handled");
-        if let Some(ask) = menu {
-            tracing::warn!(format = f.Format.0, "menu selftest: {} not written: presented format not handled", ask.name);
-        }
-        return;
-    };
-    let stats = f12.then(crate::overlay::snapshot).flatten();
+    let Shot { buffer, footprint, asks, started } = shot;
+    let stats = asks.f12.then(crate::overlay::snapshot).flatten();
+    let buffer = Readback(buffer);
+    let present_ms = started.elapsed().as_secs_f64() * 1e3;
+    if asks.photo.is_some() {
+        tracing::info!(present_ms = format!("{present_ms:.1}"), "photo save: present thread's share (readback buffer, copy, wait)");
+    }
     let _ = std::thread::Builder::new().name("victory-screenshot".into()).spawn(move || {
+        let started = std::time::Instant::now();
+        let Some((w, h, rgb)) = convert(&buffer.0, footprint, &asks) else {
+            return;
+        };
+        let Asks { f12, menu, photo } = asks;
         let mut rgb = rgb;
+        if let Some(path) = photo {
+            match write_photo(&path, &encode_png(w as u32, h as u32, &rgb)) {
+                Ok(()) => tracing::info!(
+                    path = %path.display(),
+                    w,
+                    h,
+                    writer_ms = format!("{:.1}", started.elapsed().as_secs_f64() * 1e3),
+                    "photo save: console screenshot written (presented frame)"
+                ),
+                Err(e) => tracing::warn!(path = %path.display(), error = %e, "photo save: console screenshot not written"),
+            }
+        }
         if let Some(ask) = menu {
             crate::menu_shot::write(ask, w, h, if f12 { rgb.clone() } else { std::mem::take(&mut rgb) });
         }
@@ -139,6 +168,41 @@ pub(crate) fn finish(shot: Shot) {
             Err(e) => tracing::warn!(error = %e, "screenshot not saved"),
         }
     });
+}
+
+/// The readback as RGB (width, height, pixels); `None`, with a warning per ask, when it cannot
+/// be mapped or its format is not handled.
+fn convert(buffer: &ID3D12Resource, footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT, asks: &Asks) -> Option<(usize, usize, Vec<u8>)> {
+    let f = footprint.Footprint;
+    let (w, h, pitch) = (f.Width as usize, f.Height as usize, f.RowPitch as usize);
+    let mut data = std::ptr::null_mut();
+    // SAFETY: the copy finished (`Host::execute` waits); the mapping spans the footprint's rows.
+    let rgb = unsafe {
+        if buffer.Map(0, None, Some(&mut data)).is_err() {
+            return None;
+        }
+        let rows = std::slice::from_raw_parts(data.cast::<u8>(), pitch * h);
+        let rgb = to_rgb(f.Format.0 as u32, w, h, pitch, rows);
+        buffer.Unmap(0, None);
+        rgb
+    };
+    if rgb.is_none() {
+        tracing::warn!(format = f.Format.0, "screenshot not saved: format not handled");
+        if let Some(ask) = &asks.menu {
+            tracing::warn!(format = f.Format.0, "menu selftest: {} not written: presented format not handled", ask.name);
+        }
+        if let Some(path) = &asks.photo {
+            tracing::warn!(format = f.Format.0, path = %path.display(), "photo save: not written: presented format not handled");
+        }
+    }
+    Some((w, h, rgb?))
+}
+
+fn write_photo(path: &std::path::Path, png: &[u8]) -> std::io::Result<()> {
+    if let Some(folder) = path.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    std::fs::write(path, png)
 }
 
 fn save(png: &[u8]) -> std::io::Result<std::path::PathBuf> {
@@ -278,5 +342,73 @@ mod tests {
         let px: Vec<u8> = [0x3c00u16, 0x4000, 0xbc00, 0x3c00].iter().flat_map(|v| v.to_le_bytes()).collect();
         assert_eq!(to_rgb(10, 1, 1, 8, &px).unwrap(), [255, 255, 0]);
         assert!(to_rgb(2, 1, 1, 16, &[0; 16]).is_none());
+    }
+
+    /// (photomode #502) A title's console screenshot: asked with [`request_photo`], taken at the
+    /// next present, and written from the readback as a PNG at the asked path, its folder made.
+    /// The presented texture's copy into the buffer is the card's; here the buffer is filled by
+    /// hand.
+    #[test]
+    fn a_console_screenshot_lands_as_a_png_at_the_asked_path() {
+        let Some(host) = crate::host::host() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("GTA VI").join("2026-11-30_16-00-00.png");
+        request_photo(path.clone());
+        assert!(take(), "the ask is seen at the present");
+        let asks = TAKEN.lock().unwrap().take().unwrap();
+        assert_eq!(asks.photo.as_deref(), Some(path.as_path()));
+        assert!(!take(), "one ask, one picture");
+        const PITCH: u32 = 256;
+        let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: 0,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(87),
+                Width: 3,
+                Height: 2,
+                Depth: 1,
+                RowPitch: PITCH,
+            },
+        };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: u64::from(PITCH) * 2,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: a readback buffer of the device, filled through its mapping.
+        let buffer = unsafe {
+            host.device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut buffer)
+                .unwrap();
+            let buffer = buffer.unwrap();
+            let mut data = std::ptr::null_mut();
+            buffer.Map(0, None, Some(&mut data)).unwrap();
+            let rows = std::slice::from_raw_parts_mut(data.cast::<u8>(), PITCH as usize * 2);
+            for (i, px) in rows.chunks_exact_mut(4).enumerate() {
+                px.copy_from_slice(&[i as u8, (2 * i) as u8, (3 * i) as u8, 255]);
+            }
+            buffer.Unmap(0, None);
+            buffer
+        };
+        finish(Shot { buffer, footprint, asks, started: std::time::Instant::now() });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let png = loop {
+            if let Ok(png) = std::fs::read(&path)
+                && png.ends_with(b"IEND\xae\x42\x60\x82")
+            {
+                break png;
+            }
+            assert!(std::time::Instant::now() < deadline, "no picture at {}", path.display());
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        // B8G8R8A8 rows of pitch 256: pixel x of row y is texel y * 64 + x, written as RGB.
+        let rgb: Vec<u8> = [0u32, 1, 2, 64, 65, 66].iter().flat_map(|&i| [(3 * i) as u8, (2 * i) as u8, i as u8]).collect();
+        assert_eq!(png, encode_png(3, 2, &rgb));
     }
 }

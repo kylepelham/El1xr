@@ -17,7 +17,7 @@
 //!    readable format of [`crate::resource::view_format`] (depth/stencil plane format for depth
 //!    textures; linear twin for sRGB UAVs) before `fits()` instead of being rejected as null.
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -26,16 +26,17 @@ use crate::object::This;
 
 /// `VICTORY_TYPELESS_VIEW_DESC=1`.
 pub(crate) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var_os("VICTORY_TYPELESS_VIEW_DESC").is_some_and(|v| v == "1");
-        if on {
+    static ON: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_TYPELESS_VIEW_DESC");
+    let on = ON.get_bool();
+    if on {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
             tracing::info!(
                 "VICTORY_TYPELESS_VIEW_DESC: completing typeless RTV/DSV dimensions and Format=0 views"
-            );
-        }
-        on
-    })
+            )
+        });
+    }
+    on
 }
 
 /// Unique `(kind, dim, own, host, resolved, slices, samples)` logged once.
