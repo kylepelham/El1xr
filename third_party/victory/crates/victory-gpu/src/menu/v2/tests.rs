@@ -291,3 +291,14 @@ fn search_puts_word_starts_first_and_hints_follow_the_page() {
     assert!(!keys.iter().any(|(_, w)| *w == "tabs"));
     assert!(hints(Device::Pad, "F8", false).iter().any(|(c, w)| c == "B" && *w == "back"));
 }
+
+#[test]
+fn a_walk_finds_rows_by_label() {
+    let mut d = super::super::Driver::new(Box::new(Fake::new(true)));
+    d.menu = open();
+    let line = d.drive(super::super::v2_drive::Do::Go("Telep".into()));
+    assert_eq!(d.menu.selected, 3, "{line}");
+    let line = d.drive(super::super::v2_drive::Do::Go("Nothing".into()));
+    assert!(line.contains("no such row") && line.contains("Player, Vehicles"), "{line}");
+    assert_eq!(d.menu.selected, 3, "a miss leaves the cursor");
+}

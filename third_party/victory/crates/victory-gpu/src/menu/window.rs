@@ -254,6 +254,11 @@ impl Ctx {
         if let Some(drive) = self.drive.as_mut() {
             let t = drive.tick(now);
             keys.extend(t.keys);
+            if let Some(d) = drive.take() {
+                let line = self.driver.drive(d);
+                tracing::info!("menu v2 drive: {line}");
+                self.dirty = true;
+            }
             for out in t.out {
                 match out {
                     Out::Log(line) => tracing::info!("{line}"),

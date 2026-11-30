@@ -3,7 +3,9 @@
 //! at each time (seconds since the trainer window was made) one step: `open` (the hotkey),
 //! `up`, `down`, `left`, `right`, `enter`, `back`, `fav`, `search`, `page`, `type <text>` (one
 //! letter a poll), `shot <name>` (the next presented frame with the menu over it, into
-//! `VICTORY_SNAP_DIR/<name>.png`). A key is held for one poll and let go for the next. With no
+//! `VICTORY_SNAP_DIR/<name>.png`), `top` (opens the menu at its first page whatever state it is
+//! in), `go <row label>` (puts the cursor on the first row whose label starts with it, so a walk
+//! does not depend on how many rows lie between). A key is held for one poll and let go for the next. With no
 //! plan nothing here runs; it has no OS calls.
 
 use std::collections::VecDeque;
@@ -16,6 +18,15 @@ pub enum Step {
     Key(Key),
     Type(String),
     Shot(String),
+    Top,
+    Go(String),
+}
+
+/// What the window does for a step the keys cannot say.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Do {
+    Top,
+    Go(String),
 }
 
 pub const VAR: &str = "VICTORY_MENU_V2_DRIVE";
@@ -46,6 +57,8 @@ pub fn parse(text: &str) -> Option<Vec<(u64, Step)>> {
                 "page" => Step::Key(Key::NextTab),
                 "type" if !arg.is_empty() => Step::Type(arg.to_string()),
                 "shot" if !arg.is_empty() => Step::Shot(format!("{}.png", arg.trim())),
+                "top" => Step::Top,
+                "go" if !arg.is_empty() => Step::Go(arg.trim().to_string()),
                 _ => return None,
             };
             Some(((secs * 1000.0) as u64, step))
@@ -60,6 +73,8 @@ pub struct Drive {
     plan: VecDeque<(u64, Step)>,
     keys: VecDeque<Key>,
     held: bool,
+    /// A step for the window, taken by [`Drive::take`].
+    pending: Option<Do>,
 }
 
 impl Drive {
@@ -68,7 +83,12 @@ impl Drive {
             plan: plan.into(),
             keys: VecDeque::new(),
             held: false,
+            pending: None,
         }
+    }
+
+    pub fn take(&mut self) -> Option<Do> {
+        self.pending.take()
     }
 
     /// One poll at `now` (ms since the window was made).
@@ -87,6 +107,8 @@ impl Drive {
                 match step {
                     Step::Key(k) => self.keys.push_back(k),
                     Step::Type(s) => self.keys.extend(s.chars().map(Key::Char)),
+                    Step::Top => self.pending = Some(Do::Top),
+                    Step::Go(label) => self.pending = Some(Do::Go(label)),
                     Step::Shot(name) => {
                         t.out.push(Out::Log(format!(
                             "menu v2 drive: shot {name} at {:.1}s",
@@ -129,5 +151,11 @@ mod tests {
         d.tick(43_030);
         assert_eq!(d.tick(43_060).keys, [Key::Char('b')]);
         assert!(parse("nothing").is_none());
+        let mut d = Drive::new(parse("1:top;2:go Pistols").unwrap());
+        d.tick(1000);
+        assert_eq!(d.take(), Some(Do::Top));
+        d.tick(2000);
+        assert_eq!(d.take(), Some(Do::Go("Pistols".into())));
+        assert_eq!(d.take(), None);
     }
 }

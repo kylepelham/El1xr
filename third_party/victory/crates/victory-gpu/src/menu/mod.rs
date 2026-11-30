@@ -312,6 +312,35 @@ impl Driver {
         changed && self.menu.open
     }
 
+    /// A scripted walk's step ([`v2_drive`]): opens the menu at its top page, or puts the cursor
+    /// on a row by its label. The line for the log.
+    pub fn drive(&mut self, d: v2_drive::Do) -> String {
+        match d {
+            v2_drive::Do::Top => {
+                self.menu.open = true;
+                self.menu.advanced = false;
+                self.menu.set_v2(false);
+                self.sync_v2();
+                format!("top: open, {}", self.menu.crumb().unwrap_or_default())
+            }
+            v2_drive::Do::Go(label) => {
+                let lines = self.menu.compact_lines(&*self.model);
+                let want = label.to_ascii_lowercase();
+                match lines.iter().position(|l| l.label.to_ascii_lowercase().starts_with(&want)) {
+                    Some(i) => {
+                        self.menu.selected = i;
+                        format!("go {label}: row {i} on {}", self.menu.crumb().unwrap_or_default())
+                    }
+                    None => format!(
+                        "go {label}: no such row on {} ({})",
+                        self.menu.crumb().unwrap_or_default(),
+                        lines.iter().map(|l| l.label.as_str()).collect::<Vec<_>>().join(", ")
+                    ),
+                }
+            }
+        }
+    }
+
     /// Follows `VICTORY_MENU_V2` on the trainer; whether an open menu changed.
     fn sync_v2(&mut self) -> bool {
         let on = self.model.quick() && v2::enabled();
