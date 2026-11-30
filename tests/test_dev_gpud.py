@@ -22,6 +22,12 @@ from test_dev_serve import Game, pace, png, saved  # noqa: E402
 from test_dev_train import load_dev  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def no_commit_floor(monkeypatch):
+    """The commit-free watchdog reads this PC's real commit: off unless a test turns it on."""
+    monkeypatch.setenv("ANYXBOXX_COMMIT_FLOOR_GB", "0")
+
+
 # The setting names the tests' live requests use, as a real exe holds its settings table's names.
 NAMES = b"VICTORY_AVICTORY_BVICTORY_CVICTORY_KEEP"
 
@@ -1373,3 +1379,29 @@ def test_gpud_status_carries_the_throughput_lines_and_write_status_notes_its_sta
     assert json.loads((root / "status.json").read_text())["state_since"] == pytest.approx(hist[0]["t1"], abs=0.1)
     text = "\n".join(dev_gpud.status_lines(root, worktree(tmp_path / "train")))
     assert "throughput (last" in text and "waste: refused 0" in text and "queued per job: none" in text
+
+
+def test_a_session_under_the_commit_floor_is_ended_and_its_request_failed_by_name(tmp_path, monkeypatch):
+    from test_dev_serve import server as serve_server
+    monkeypatch.setenv("ANYXBOXX_COMMIT_FLOOR_GB", "2.5")
+    s, printed = serve_server(tmp_path)
+    root = tmp_path / "serve"
+    free = [8.0]
+    mon = dev_gpud.Monitor(s, None, commit_free=lambda: free[0])
+    req = submit_at(root, time.time(), sets={"VICTORY_A": "1"}, measure=60, settle="none")
+    assert mon.feed(window(), 30.0) is None and s.job is not None
+    free[0] = 1.5
+    assert mon.feed("", 31.0) is None, "a dip starts the clock"
+    free[0] = 9.0
+    assert mon.feed("", 35.0) is None and mon.low_since is None, "it came back: the clock resets"
+    free[0] = 1.5
+    for t in (36.0, 40.0, 45.0):
+        assert mon.feed("", t) is None
+    assert mon.feed("", 46.0) == "until"
+    assert "under the 2.5 GB floor for 10 s" in s.ended["why"]
+    r = result(root, req["id"])
+    assert not r["ok"] and "the session was ended: free commit 1.5 GB" in r["error"]
+    monkeypatch.setenv("ANYXBOXX_COMMIT_FLOOR_GB", "0")
+    s2, _ = serve_server(tmp_path / "off")
+    mon2 = dev_gpud.Monitor(s2, None, commit_free=lambda: 0.1)
+    assert all(mon2.feed("", t) is None for t in (30.0, 60.0, 90.0)), "0 turns the watchdog off"

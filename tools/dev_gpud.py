@@ -89,6 +89,17 @@ EMPTY_MAX = 2
 RAM_RETRY_S = 30.0
 # status.json is rewritten this often while a launch makes room and boots (`heartbeat`); well under ALIVE_S.
 HEARTBEAT_S = 5.0
+# A session whose machine stays under this much free commit for COMMIT_FLOOR_S is ended before Windows runs out
+# (one ran at 1.5 GB free, 2026-11-30); `ANYXBOXX_COMMIT_FLOOR_GB` sets it, 0 turns the watchdog off.
+COMMIT_FLOOR_GB = 2.5
+COMMIT_FLOOR_S = 10.0
+
+
+def commit_floor_gb() -> float:
+    try:
+        return float(os.environ.get("ANYXBOXX_COMMIT_FLOOR_GB", COMMIT_FLOOR_GB))
+    except ValueError:
+        return COMMIT_FLOOR_GB
 DEFER_MAX_S = 6 * 3600.0
 UNKNOWN_RE = re.compile(r"no setting is called (VICTORY_\w+)")
 # Game deaths that mean the card itself is in trouble (dev.py DEATH_LINES tokens): gpud stops on these.
@@ -628,11 +639,16 @@ class Monitor:
 
     poll_s = dev_serve.Server.poll_s
 
-    def __init__(self, server: dev_serve.Server, group: Group | None):
+    def __init__(self, server: dev_serve.Server, group: Group | None, commit_free=None):
         self.server = server
         self.group = group
         self.fed = threading.Event()
         self.fed_lock = threading.Lock()
+        self.low_since: float | None = None
+        if commit_free is None:
+            import dev_throttle
+            commit_free = dev_throttle.commit_free_gb
+        self.commit_free = commit_free
 
     @property
     def ended(self) -> dict | None:
@@ -647,7 +663,26 @@ class Monitor:
                 self.fed.set()
         if self.group is not None and self.group.until is not None:
             self.group.until.feed(text, elapsed)
-        return self.server.feed(text, elapsed)
+        why = self.server.feed(text, elapsed)
+        return why or self._commit_floor(elapsed)
+
+    def _commit_floor(self, elapsed: float) -> str | None:
+        """Ends the session (the request in hand failed, named) once free commit has stayed under the floor for
+        COMMIT_FLOOR_S: the game, builds and tests would otherwise hit "out of memory" together."""
+        floor = commit_floor_gb()
+        free = self.commit_free() if floor > 0 else None
+        if free is None or free >= floor:
+            self.low_since = None
+            return None
+        if self.low_since is None:
+            self.low_since = elapsed
+        if elapsed - self.low_since < COMMIT_FLOOR_S or self.server.ended is not None:
+            return None
+        why = f"free commit {free:.1f} GB, under the {floor:g} GB floor for {elapsed - self.low_since:.0f} s"
+        self.server.out(f"DEV gpud: ending the session: {why}")
+        self.server.abandon(f"the session was ended: {why}")
+        self.server.ended = {"how": "until", "why": why, "at_s": round(elapsed, 1)}
+        return "until"
 
 
 @contextlib.contextmanager

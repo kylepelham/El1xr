@@ -367,7 +367,9 @@ class _AsideProc(_SuspendProc):
     def cpu_affinity(self, cpus):
         self.cpus = list(cpus)
 
-    def nice(self, value):
+    def nice(self, value=None):
+        if value is None:
+            return self.prio
         self.prio = value
 
 
@@ -380,6 +382,7 @@ class _AsidePsutil(_SuspendPsutil):
 
 def test_loud_runs_move_builds_and_tests_to_the_second_ccd_then_give_cpus_back():
     rustc = _AsideProc(401, "rustc.exe")
+    rustc.prio = "below_normal"
     test_exe = _AsideProc(402, "victory_gpu-2.exe", r"E:\Gta6\AnyXboxX-wt\feedcard\third_party\victory\target\debug\deps\victory_gpu-2.exe")
     game = _AsideProc(403, "victory.exe", r"E:\Gta6\AnyXboxX-wt\train\third_party\victory\target\release\victory.exe")
     ps = _AsidePsutil([rustc, test_exe, game], children_of_me=[game])
@@ -390,6 +393,7 @@ def test_loud_runs_move_builds_and_tests_to_the_second_ccd_then_give_cpus_back()
         assert game.cpus == list(range(32)) and game.prio == "normal"
         assert test_exe.state == "running"
     assert rustc.cpus == test_exe.cpus == list(range(32))
+    assert (rustc.prio, test_exe.prio) == ("below_normal", "normal"), "each gets its own priority class back"
 
 
 def test_quiet_never_suspends_a_process_this_run_started_even_between_scans():

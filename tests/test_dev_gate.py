@@ -226,3 +226,42 @@ def test_the_log_counts_a_shards_tests_instead_of_listing_them(tmp_path):
     log = tmp_path / "gate.log"
     dev_gate.write_log(log, dev_gate.Build(True, 1.0), [step])
     assert "s.exe --test-threads=1 --exact <2 tests>" in log.read_text()
+
+
+# A one-thread shard whose test `c_crash` dies with an access violation: every time, or (with a flag file named in
+# argv[1]) only the first time.
+CRASH_SHARD = """
+import os, sys
+flag = sys.argv[1]
+names = sys.argv[sys.argv.index("--exact") + 1:]
+for n in names:
+    print(f"test {n} ... ", end="", flush=True)
+    if n == "c_crash" and (flag == "always" or not os.path.exists(flag)):
+        if flag != "always":
+            open(flag, "w").close()
+        os._exit(-1073741819)  # 0xC0000005
+    print("ok", flush=True)
+print(f"test result: ok. {len(names)} passed; 0 failed; 0 ignored")
+"""
+
+
+def test_a_test_that_crashes_its_shard_once_is_run_again_and_the_rest_still_runs(tmp_path):
+    names = ["a_one", "c_crash", "d_four", "e_five"]
+    step = dev_gate.Step("victory_shader#5", [sys.executable, "-c", CRASH_SHARD, str(tmp_path / "crashed"),
+                                              "--test-threads=1", "--exact", *names], tmp_path, "cargo")
+    dev_gate.run_step(step)
+    assert step.ok and (step.passed, step.failed) == (4, 0), step.output
+    assert "(test c_crash crashed the shard: exit 0xC0000005 (access violation); it and the 2 tests after it" in \
+        step.output
+    assert "WARN: crashed once and passed when run again: c_crash" in step.output
+    assert step.output.count("test a_one ...") == 1
+
+
+def test_a_test_that_crashes_its_shard_twice_fails_by_name_and_the_rest_still_runs(tmp_path):
+    names = ["a_one", "c_crash", "d_four"]
+    step = dev_gate.Step("victory_shader#5", [sys.executable, "-c", CRASH_SHARD, "always",
+                                              "--test-threads=1", "--exact", *names], tmp_path, "cargo")
+    dev_gate.run_step(step)
+    assert not step.ok and (step.passed, step.failed) == (2, 1), step.output
+    assert "(test c_crash crashed the shard again: exit 0xC0000005 (access violation); failed; 1 of the" in step.output
+    assert step.output.count("test d_four ... ok") == 1
