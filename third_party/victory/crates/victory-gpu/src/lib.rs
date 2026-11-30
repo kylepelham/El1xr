@@ -367,6 +367,7 @@ mod scratch_landing;
 #[cfg(windows)]
 mod submit_chunk;
 mod submit_gap;
+mod send_coalesce;
 #[cfg(windows)]
 mod timeline;
 /// (critpath #88) The title's thread placement calls; `VICTORY_OWN_CPUS`, `VICTORY_TITLE_BOOST`.
