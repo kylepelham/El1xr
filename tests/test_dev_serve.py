@@ -543,3 +543,16 @@ def test_a_second_abab_value_with_a_line_break_is_refused_up_front(tmp_path):
     assert dev_serve.unsafe_values(req) == ["abab VICTORY_A=1\nexit"]
     with pytest.raises(dev_serve.UnsafeRequest, match="abab VICTORY_A"):
         dev_serve.queue_request(tmp_path / "serve", req)
+
+
+def test_queue_full_caps_per_job_and_total(tmp_path, monkeypatch):
+    root = tmp_path / "serve"
+    (root / "queue").mkdir(parents=True)
+    for rid in ("20261130T100000000-cpuhot", "20261130T100000001-cpuhot-2"):
+        (root / "queue" / f"{rid}.json").write_text("{}")
+    assert "cpuhot already has 2 queued" in dev_serve.queue_full(root, "cpuhot")
+    assert dev_serve.queue_full(root, "lowmem") is None
+    monkeypatch.setattr(dev_serve, "QUEUE_TOTAL", 3)
+    (root / "queue" / "20261130T100000002-heapcap.json").write_text("{}")
+    assert "the queue holds 3 requests" in dev_serve.queue_full(root, "lowmem")
+    assert dev_serve.queue_full(root, "coord") is None

@@ -1337,6 +1337,11 @@ def cmd_ask(args: argparse.Namespace) -> int:
         print("error: a session request (--build/--save/--restart/--until/--seconds) needs gpud, not `dev.py serve`")
         print("DEV ask FAIL reason=no_gpud")
         return 1
+    full = dev_serve.queue_full(SERVE_DIR, req["job"])
+    if full:
+        print(f"error: {full}")
+        print("DEV ask FAIL reason=queue_full")
+        return 1
     began = time.monotonic()
     try:
         dev_serve.queue_request(SERVE_DIR, req)
