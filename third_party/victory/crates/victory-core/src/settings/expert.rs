@@ -46,6 +46,7 @@ pub(super) const EXPERT: &[(&str, Apply)] = &[
     ("VICTORY_BVH_PREMAP", Apply::Restart),
     ("VICTORY_BVH_QUARANTINE", Apply::Restart),
     ("VICTORY_CACHE_CORES", Apply::Restart),
+    ("VICTORY_CACHE_FILES_S", Apply::Restart),
     ("VICTORY_CAMERA_CAPTURE", Apply::Restart),
     ("VICTORY_CAMERA_DIAG", Apply::Restart),
     ("VICTORY_CAMERA_HUDLESS", Apply::Restart),
