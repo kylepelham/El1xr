@@ -63,10 +63,7 @@ impl State {
         };
         let at = std::ptr::from_ref(heap) as usize;
         let view = handle.and_then(crate::descriptor::view);
-        let here = (
-            std::ptr::from_ref(list) as usize,
-            list.changes.load(Relaxed),
-        );
+        let here = (std::ptr::from_ref(list) as usize, valid_while(list));
         if let Some(View::Constant(address, size)) = view {
             let key = (at, address, size);
             if let Some(&(index, l, changes)) = self.table_cbv_slots.get(&key)
@@ -104,6 +101,37 @@ impl State {
     }
 }
 
+/// (`VICTORY_TABLE_CBV_APART_KEEP=1`, live; off by default) A slot made for a
+/// table's constant buffer serves the list's later draws until the list next
+/// writes title memory (`HostList::cbv_epoch`, as the list's own constant
+/// snapshots `HostList::constant_scratch` and `VICTORY_TABLE_CBV_FAST`'s
+/// cache are kept), not only until anything changes in the list
+/// (`HostList::changes`, which every copy and state change moves). Not while
+/// a card copy of the list may have written constants (those are found per
+/// draw, `card_constants::snapshot`).
+pub(crate) fn keep_on() -> bool {
+    static ON: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_TABLE_CBV_APART_KEEP");
+    ON.get_bool()
+}
+
+/// What a kept slot stays good for: by epoch (top bit set) or by changes.
+fn valid_while(list: &HostList) -> u64 {
+    if keep_on() && !list.card_constants.any() {
+        validity(true, list.reset_gen(), list.cbv_epoch())
+    } else {
+        validity(false, 0, list.changes.load(Relaxed))
+    }
+}
+
+fn validity(by_epoch: bool, reset_gen: u64, n: u64) -> u64 {
+    const TOP: u64 = 1 << 63;
+    if by_epoch {
+        TOP | (reset_gen.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ n) & !TOP
+    } else {
+        n & !TOP
+    }
+}
+
 pub(crate) fn log(frames: f64) {
     if !victory_shader::emit::table_cbvs_apart() || frames <= 0.0 {
         return;
@@ -115,4 +143,26 @@ pub(crate) fn log(frames: f64) {
          {} pipelines' user data in a root constant buffer for room (since the start)",
         crate::pipeline::fit_user_data::USER_DATA_BY_VIEW.load(Relaxed)
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The two kinds of validity never stand for each other, and a reset or
+    /// a new epoch ends one kept by epoch.
+    #[test]
+    fn validity_by_epoch_and_by_changes_differ() {
+        assert_ne!(validity(true, 0, 5), validity(false, 0, 5));
+        assert_ne!(validity(true, 1, 5), validity(true, 2, 5));
+        assert_ne!(validity(true, 1, 5), validity(true, 1, 6));
+        assert_eq!(validity(true, 1, 5), validity(true, 1, 5));
+        assert!(validity(false, 0, u64::MAX) >> 63 == 0);
+        assert!(validity(true, 0, 0) >> 63 == 1);
+    }
+
+    #[test]
+    fn the_switch_is_live() {
+        victory_core::settings::check_live("VICTORY_TABLE_CBV_APART_KEEP", "1", keep_on, false, true);
+    }
 }
