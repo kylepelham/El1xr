@@ -245,6 +245,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_PARALLEL_REFRESH", "Runs a submission's texture checks in parallel on helper threads."),
     ("VICTORY_PARTIAL_WRITE_REREAD", "Partly mapped textures re-read at once when guards see a write."),
     ("VICTORY_PENDING_SHARED", "Read-only looks at pending shader writes share the lock across threads."),
+    ("VICTORY_PICKED_OWN_SHOW", "Shows host-owned textures picked by index (terrain page table: black shore)."),
     ("VICTORY_PIPELINE_PIECES", "Builds graphics pipelines the game assembles from separate pieces."),
     ("VICTORY_PIPELINE_PIECES_DIAG", "Logs calls that build pipelines from pieces, without building them."),
     ("VICTORY_PIPELINE_SIBLINGS", "Makes other variants of compute programs a run used ahead, at load."),
