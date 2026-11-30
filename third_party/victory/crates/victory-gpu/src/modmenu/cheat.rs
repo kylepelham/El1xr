@@ -61,7 +61,30 @@ pub const LOAD_TIME: Duration = Duration::from_secs(3);
 pub const SPAWN_WAIT: Duration = Duration::from_secs(10);
 
 /// The first bytes of each function called, as in 1.0.2.1.
-pub const PROLOGUES: [(usize, &[u8]); 14] = [
+pub const REFILL_AMMO: usize = 0x4a8_ca20;
+pub const INFINITE_AMMO_ALL: usize = 0x4a9_0bd0;
+pub const INFINITE_CLIP: usize = 0x4a9_0c30;
+pub const IS_PED_ARMED: usize = 0x4a8_9230;
+/// IS_PED_ARMED's flags: any gun, melee or thrown.
+pub const ARMED_ANY: u64 = 7;
+
+pub const PROLOGUES: [(usize, &[u8]); 18] = [
+    (
+        REFILL_AMMO,
+        &[0x56, 0x48, 0x83, 0xec, 0x30, 0x83, 0x79, 0x10, 0x00],
+    ),
+    (
+        INFINITE_AMMO_ALL,
+        &[0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x83, 0x79, 0x10, 0x00],
+    ),
+    (
+        INFINITE_CLIP,
+        &[0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x83, 0x79, 0x10, 0x00],
+    ),
+    (
+        IS_PED_ARMED,
+        &[0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x83, 0x79, 0x10, 0x00],
+    ),
     (
         SET_PED_INTO_VEHICLE,
         &[0x56, 0x48, 0x83, 0xec, 0x40, 0x83, 0x79, 0x10, 0x00],
@@ -231,6 +254,8 @@ enum Want {
     Vehicle { key: u64, label: String, seat: bool },
     Seat,
     Weapons(Vec<(&'static str, u32)>),
+    Refill,
+    Infinite(bool),
     God(bool),
     Wanted(u64),
     /// The highest wanted level the police may reach (0 keeps them away).
@@ -244,6 +269,8 @@ struct State {
     wants: Vec<Want>,
     note: String,
     vehicle: Option<[u64; 2]>,
+    /// The outcome of the last request, for the trainer script's check (taken).
+    result: Option<Result<String, String>>,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
@@ -252,7 +279,21 @@ static STATE: Mutex<State> = Mutex::new(State {
     wants: Vec::new(),
     note: String::new(),
     vehicle: None,
+    result: None,
 });
+
+fn done(s: &mut State, ok: bool, line: &str) {
+    s.result = Some(if ok {
+        Ok(line.to_string())
+    } else {
+        Err(line.to_string())
+    });
+}
+
+/// The outcome of the last request since it was made, once (the trainer script's check).
+pub fn take_result() -> Option<Result<String, String>> {
+    lock(&STATE).result.take()
+}
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -260,6 +301,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 fn want(w: Want) {
     let mut s = lock(&STATE);
+    s.result = None;
     s.note = match &w {
         Want::Vehicle { label, .. } => format!("Loading {label}"),
         Want::Weapons(list) if list.is_empty() => "No such weapon".into(),
@@ -283,8 +325,26 @@ pub fn seat() {
     want(Want::Seat);
 }
 
+/// A weapon word or hash ([`weapons`]); `ammo` refills the weapon in hand, `infinite` /
+/// `infinite off` turns infinite ammo (all weapons, no reloads) on or off.
 pub fn give(v: &str) {
-    want(Want::Weapons(weapons(v)));
+    let t = v.trim().to_ascii_lowercase();
+    want(match t.as_str() {
+        "ammo" | "refill" => Want::Refill,
+        "infinite" | "infinite on" | "infinite ammo" => Want::Infinite(true),
+        "infinite off" | "finite" => Want::Infinite(false),
+        _ => Want::Weapons(weapons(v)),
+    });
+}
+
+/// Refills the weapon in hand.
+pub fn refill_ammo() {
+    want(Want::Refill);
+}
+
+/// Infinite ammo for every weapon, with no reloads.
+pub fn infinite_ammo(on: bool) {
+    want(Want::Infinite(on));
 }
 
 pub fn god(on: bool) {
@@ -361,6 +421,22 @@ unsafe fn vehicle_ref(base: usize, handle: u32) -> Result<[u64; 2], String> {
         return Err(format!("no reference for entity {entity:#x}"));
     }
     Ok(r)
+}
+
+/// Whether the player is armed, and the refill of the weapon in hand.
+///
+/// # Safety
+/// The checked image; on a title thread.
+unsafe fn armed_and_refill(base: usize) -> (Result<bool, String>, Result<bool, String>) {
+    // SAFETY: the caller's contract.
+    let p = unsafe { player_ref(base) };
+    let armed = p.clone().and_then(|p| unsafe {
+        native(base, IS_PED_ARMED, &[p[0], p[1], ARMED_ANY]).map(|r| r[0] & 0xff != 0)
+    });
+    let refilled = p.and_then(|p| unsafe {
+        native(base, REFILL_AMMO, &[p[0], p[1]]).map(|r| r[0] & 0xff != 0)
+    });
+    (armed, refilled)
 }
 
 /// # Safety
@@ -635,9 +711,13 @@ pub fn tick() {
                             format!("vehicle {label}: made, handle {h:#x}, {e}")
                         }
                     };
+                    let ok = !seat || line.contains("in the driver's seat");
+                    done(&mut s, ok, &line);
                     log.push(line);
                 } else if since.elapsed() > SPAWN_WAIT {
                     s.note = format!("{label} did not appear");
+                    let l = format!("{label} did not appear");
+                    done(&mut s, false, &l);
                     log.push(format!(
                         "vehicle {label}: no handle after {} s",
                         SPAWN_WAIT.as_secs()
@@ -654,6 +734,7 @@ pub fn tick() {
                 Want::Vehicle { key, label, seat } => {
                     if !matches!(s.phase, Phase::Idle) {
                         s.note = "Still spawning the last one".into();
+                        done(&mut s, false, "still spawning the last one");
                         continue;
                     }
                     let r = native(base, REQUEST_MODEL, &[key]);
@@ -678,6 +759,10 @@ pub fn tick() {
                         (_, Some(v)) => put_in(base, v),
                         (_, None) => "no vehicle spawned yet".into(),
                     };
+                    if !line.starts_with("seat once") {
+                        let ok = line.starts_with("in the driver");
+                        done(&mut s, ok, &line);
+                    }
                     s.note = line.clone();
                     log.push(format!("seat: {line}"));
                 }
@@ -692,17 +777,42 @@ pub fn tick() {
                             "weapon {name} {h:#010x} (in give table: {listed}): {r}"
                         ));
                     }
+                    let (armed, refilled) = armed_and_refill(base);
+                    log.push(format!(
+                        "weapons: armed {armed:?}, ammo refilled {refilled:?}"
+                    ));
                     s.note = match list.len() {
                         0 => "No such weapon".into(),
                         n => format!("Gave {given} of {n}"),
                     };
+                    let l = format!("weapons given {given} of {}; armed {armed:?}", list.len());
+                    done(&mut s, given > 0 && armed == Ok(true), &l);
+                }
+                Want::Refill => {
+                    let (armed, refilled) = armed_and_refill(base);
+                    s.note = "Ammo refilled".into();
+                    let l = format!("armed {armed:?}, refilled {refilled:?}");
+                    done(&mut s, refilled.is_ok(), &l);
+                    log.push(format!("ammo: armed {armed:?}, refilled {refilled:?}"));
+                }
+                Want::Infinite(on) => {
+                    let r = player_ref(base).and_then(|p| {
+                        native(base, INFINITE_AMMO_ALL, &[p[0], p[1], u64::from(on)])?;
+                        native(base, INFINITE_CLIP, &[p[0], p[1], u64::from(on)])
+                    });
+                    s.note = format!("Infinite ammo {}", if on { "on" } else { "off" });
+                    let l = format!("infinite ammo {on}: {:?}", r.as_ref().map(|_| ()));
+                    done(&mut s, r.is_ok(), &l);
+                    log.push(l);
                 }
                 Want::God(on) => {
                     let r = player_ref(base).and_then(|p| {
                         native(base, SET_ENTITY_INVINCIBLE, &[p[0], p[1], u64::from(on)])
                     });
                     s.note = format!("God mode {}", if on { "on" } else { "off" });
-                    log.push(format!("god mode {on}: {:?}", r.map(|_| ())));
+                    let l = format!("god mode {on}: {:?}", r.as_ref().map(|_| ()));
+                    done(&mut s, r.is_ok(), &l);
+                    log.push(l);
                 }
                 Want::Wanted(level) => {
                     let r = player_ref(base).and_then(|p| {
@@ -710,7 +820,9 @@ pub fn tick() {
                         native(base, SET_PLAYER_WANTED_LEVEL, &[p[0], p[1], level])
                     });
                     s.note = format!("Wanted level {level}");
-                    log.push(format!("wanted {level}: {:?}", r.map(|_| ())));
+                    let l = format!("wanted {level}: {:?}", r.as_ref().map(|_| ()));
+                    done(&mut s, r.is_ok(), &l);
+                    log.push(l);
                 }
                 Want::MaxWanted(level) => {
                     let r = native(base, SET_MAX_WANTED_LEVEL, &[level]);
@@ -720,7 +832,9 @@ pub fn tick() {
                 Want::Heal => {
                     let r = call(base + CHEAT_HEAL, &[]);
                     s.note = "Healed".into();
-                    log.push(format!("heal: {:?}", r.map(|_| ())));
+                    let l = format!("heal: {:?}", r.as_ref().map(|_| ()));
+                    done(&mut s, r.is_ok(), &l);
+                    log.push(l);
                 }
             }
         }
