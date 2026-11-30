@@ -288,6 +288,13 @@ def make_request(job: str, script: str | None, sets: dict[str, str], steady_s: f
             raise AskError(str(exc)) from exc
         if any(c.event == "trainer" for c in conds):
             raise AskError("--until trainer is not for a session (its steps are live steps): use world or steady")
+    if session and session.get("snaps_at"):
+        times = session["snaps_at"]
+        if (not isinstance(times, list) or len(times) > 60
+                or not all(isinstance(t, (int, float)) and t >= 0 for t in times)):
+            raise AskError(f"--snaps-at {times!r}: 1 to 60 times, each 0 or more seconds")
+        if float(session.get("seconds") or 0) < max(times):
+            raise AskError(f"--snaps-at {max(times):g} s is past --seconds {session.get('seconds')}")
     if not (script or sets or unset or snap or snaps or measure_s > 0 or steady_s > 0 or grep or session or abab):
         raise AskError("the request asks nothing: give --teleport/--spot/--script, --set/--unset, --steady, --snap, "
                        "--measure, --grep or a session (--build/--save/--restart/--until/--seconds)")

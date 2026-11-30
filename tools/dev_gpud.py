@@ -72,6 +72,7 @@ import dev_abab
 import dev_gpudstat
 import dev_hold
 import dev_serve
+import dev_session
 import dev_until
 
 PRIORITIES = ("fps", "visual", "diag")
@@ -592,6 +593,7 @@ class Group:
 
     def __post_init__(self) -> None:
         self.waiting: dict[str, dict] = {}
+        self.schedule = dev_session.Schedule()
 
     @classmethod
     def of(cls, root: Path, key: tuple, train: Path = DEFAULT_TRAIN) -> Group:
@@ -611,8 +613,12 @@ class Group:
         for c in specs:
             if c.event not in merged or c.after_s > merged[c.event].after_s:
                 merged[c.event] = c
-        return cls(root, key, train, dev_until.Until(list(merged.values())) if merged else None,
-                   max((float(r["session"].get("seconds") or 0) for r in reqs), default=0.0))
+        times = [t for r in reqs for t in dev_session.times_of(r)]
+        g = cls(root, key, train, dev_until.Until(list(merged.values())) if merged else None,
+                max([float(r["session"].get("seconds") or 0) for r in reqs] + [dev_session.least_seconds(times)],
+                    default=0.0))
+        g.schedule = dev_session.Schedule(times)
+        return g
 
     def defer(self, result: dict, req: dict) -> bool:
         if not is_session(req):
@@ -621,6 +627,7 @@ class Group:
         d.mkdir(parents=True, exist_ok=True)
         dev_serve.write_whole(d / "partial.json", json.dumps(result, indent=1))
         self.waiting[req["id"]] = {"result": result, "req": req}
+        self.schedule.add(dev_session.times_of(req))
         return True
 
     def done(self, elapsed: float, fits=None) -> bool:
@@ -628,7 +635,7 @@ class Group:
         left = pick_group(self.root, self.key, self.train)
         if fits is not None:
             left = [p for p in left if fits(dev_serve.read_json(p) or {})]
-        if left:
+        if left or self.schedule.pending:
             return False
         if self.until is not None and self.until.ended is None:
             return False
@@ -636,10 +643,18 @@ class Group:
 
     def finish(self, session: dict, error: str | None = None, culprit: str | None = None) -> list[str]:
         """Answers each served request of the group with the launch's numbers; the ids. With `error` (the game
-        died), `culprit` is the request in hand then: it keeps `error`, the others say they died with it."""
+        died), `culprit` is the request in hand then: it keeps `error`, the others say they died with it.
+        Each also gets its --grep over the whole launch log (`session_grep`) and its --snaps-at PNGs (`dev_session`)."""
+        greps = dev_session.session_grep(Path(session["log"]), {
+            rid: w["req"].get("grep") for rid, w in self.waiting.items()}, self.root / "results") if session.get(
+            "log") else {}
         for rid, w in self.waiting.items():
             r = dict(w["result"])
             r["session"] = session
+            if rid in greps:
+                r["session_grep"] = greps[rid]
+            if dev_session.times_of(w["req"]):
+                r["session_snaps"] = self.schedule.answer(w["req"], self.root / "results" / rid)
             if error:
                 mine = error if culprit in (None, rid) else (
                     f"game died in group with {culprit} ({error}); this request was served before it: resubmit")
@@ -683,6 +698,8 @@ class Monitor:
         if self.group is not None and self.group.until is not None:
             self.group.until.feed(text, elapsed)
         why = self.server.feed(text, elapsed)
+        if self.group is not None:
+            self.group.schedule.feed(text, elapsed, self.server)
         return why or self._commit_floor(elapsed)
 
     def _commit_floor(self, elapsed: float) -> str | None:
@@ -1111,7 +1128,7 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
             def fit(req: dict, server=server, cap=cap) -> bool:
                 return fits(req, server.elapsed, cap)
 
-            server.pick = lambda paths, key=key, fit=fit: [
+            server.pick = lambda paths, key=key, fit=fit, group=group: [] if group.schedule.asked else [
                 p for p in pick_group(root, key, train) if fit(dev_serve.read_json(p) or {})]
             server.defer = group.defer
             server.should_end = lambda el, group=group, fit=fit: (
