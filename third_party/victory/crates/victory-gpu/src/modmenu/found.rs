@@ -2,7 +2,8 @@
 //! launches use it without searching: `tp=<hash>:<slots>;health=<hash>:<slots>:<float>;
 //! armour=<hash>:<slots>:<float>:<getter>;wanted=<hash>:<slots>:<float>:<getter>;
 //! weather=<hash>;vehicle=<create>:<slots>:<model>:<request>:<loaded>;pause=<hash>;god=<hash>:<on>;
-//! heading=<setter>:<slots>:<float>:<getter>;weapon=<give>:<getter>;seat=<hash>;faults=<hash>,...`
+//! heading=<setter>:<slots>:<float>:<getter>;weapon=<give>:<getter>;seat=<hash>;ped=<create>:<model>;
+//! faults=<hash>,...`
 //! (`faults`: natives that faulted under the guard in an earlier run, never called again)
 //! (hashes in hex, float and on 0 or 1, absent parts not found). Read at start ([`apply`]); written
 //! by Find all and the trainer script ([`save`]).
@@ -12,7 +13,7 @@
 //! (`VICTORY_SETTINGS_FILE=none`) and a fresh save data folder each: the file outlives both, so a
 //! bench run finds what an earlier run found. At start the setting wins, else the file.
 
-use super::{clock, god, ped, stats, teleport, vehicle, weather};
+use super::{clock, god, ped, pedspawn, stats, teleport, vehicle, weather};
 
 pub const SETTING: &str = "VICTORY_MOD_MENU_FOUND";
 
@@ -53,7 +54,7 @@ pub fn format() -> String {
     if let Some((h, _)) = weather::found() {
         parts.push(format!("weather={h:x}"));
     }
-    if let Some(v) = vehicle::found() {
+    if let Some(v) = vehicle::found().filter(|v| !super::pins::pinned_vehicle(v)) {
         parts.push(format!(
             "vehicle={:x}:{}:{:x}:{:x}:{:x}",
             v.create, v.slots, v.model, v.request, v.loaded
@@ -73,6 +74,9 @@ pub fn format() -> String {
     }
     if let Some(h) = ped::seat_found() {
         parts.push(format!("seat={h:x}"));
+    }
+    if let Some(p) = pedspawn::found() {
+        parts.push(format!("ped={:x}:{:x}", p.create, p.model));
     }
     let faults = super::faulted_list();
     if !faults.is_empty() {
@@ -128,6 +132,10 @@ pub fn apply(v: &str) -> Vec<String> {
                 Some(())
             })(),
             ("seat", [h]) => hex(h).map(ped::set_seat_found),
+            ("ped", [c, m]) => (|| {
+                pedspawn::set_found(pedspawn::found_of(hex(c)?, u32::try_from(hex(m)?).ok()?)?);
+                Some(())
+            })(),
             ("faults", [list]) => list
                 .split(',')
                 .map(hex)
