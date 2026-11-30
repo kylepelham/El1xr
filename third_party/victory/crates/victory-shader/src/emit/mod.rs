@@ -145,6 +145,7 @@ mod program_loop;
 mod store_hold;
 mod keep_inf;
 mod sync_full;
+mod face_lds;
 mod threading;
 mod tree_cull;
 mod underwater;
@@ -231,6 +232,7 @@ pub use lower::halves::{HalfViewsOff, half_views_off};
 pub use lower::f16_round::on as f16_round_mode;
 pub use lower::fma16::on as f16_fma_once;
 pub use lower::interp16::on as interp_f16_opsel;
+pub use face_lds::{key as lds_bounds_exempt_key, on as lds_bounds_exempt};
 pub use bitcode::opt::arms::on as select_arms;
 pub use div_zero::on as div_inf_zero;
 pub use denorm::mode as fp32_denorm;
@@ -509,11 +511,13 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
 
 fn translate_held(container: &[u8]) -> Result<HostShader, ShaderError> {
     store_hold::with_container(container, || {
-        keep_inf::with_container(container, || match translate_retried(container) {
-            Err(ShaderError::Unsupported { what, .. }) if what == lower::CONSTANT_MASK => {
-                structure::without_live_quads(|| translate_retried(container))
-            }
-            other => other,
+        keep_inf::with_container(container, || {
+            face_lds::with_container(container, || match translate_retried(container) {
+                Err(ShaderError::Unsupported { what, .. }) if what == lower::CONSTANT_MASK => {
+                    structure::without_live_quads(|| translate_retried(container))
+                }
+                other => other,
+            })
         })
     })
 }

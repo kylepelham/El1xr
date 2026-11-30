@@ -1213,7 +1213,8 @@ impl<'a> Lower<'a> {
             // threads in a row; the caller has checked that the console's waves are full
             let waves = cs.threads.iter().product::<u32>().div_ceil(64);
             s.threads = Some([32 * waves, 1, 1]);
-            lds_dwords = cs.lds_bytes() / 4;
+            // (`VICTORY_LDS_BOUNDS_EXEMPT`: a face program's grows.)
+            lds_dwords = super::face_lds::dwords(cs.lds_bytes() / 4);
             s.lds_dwords = lds_dwords;
             if waves > 1 {
                 // `wave_base`'s counter: a dword past the program's LDS, or the program's
@@ -1226,7 +1227,8 @@ impl<'a> Lower<'a> {
             s.wave_size = Some(32);
         } else if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
-            lds_dwords = cs.lds_bytes() / 4;
+            // (`VICTORY_LDS_BOUNDS_EXEMPT`: a face program's grows.)
+            lds_dwords = super::face_lds::dwords(cs.lds_bytes() / 4);
             s.lds_dwords = lds_dwords;
             // Code reading other lanes needs the console's wave size and
             // lane order; so do lane masks read as numbers, and LDS shared
