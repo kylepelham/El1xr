@@ -22,7 +22,10 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT;
 
-use super::{HostHeap, View, host, null_buffer_view, null_like, null_uav_desc, null_view};
+use super::{
+    HostHeap, View, host, made_null_buffer_view as null_buffer_view, made_null_like as null_like, null_uav_desc,
+    made_null_view as null_view,
+};
 
 static ON: victory_core::settings::Live =
     victory_core::settings::Live::flag("VICTORY_TABLE_FAST_ALLOC");
@@ -204,6 +207,17 @@ impl NullDescriptors {
 pub(crate) fn nulls() -> Option<&'static NullDescriptors> {
     static NULLS: OnceLock<Option<NullDescriptors>> = OnceLock::new();
     NULLS.get_or_init(NullDescriptors::new).as_ref()
+}
+
+/// (tablereuse, `VICTORY_NULL_COPY`) The pre-made null shader view slot of: the plain 2D null
+/// (None), a raw buffer null (`Some(1)`), or a texture null of title dimension `d` in 2..=10.
+pub(super) fn null_srv_slot(dimension: Option<u32>) -> Option<u32> {
+    match dimension {
+        None => Some(SLOT_TEX2D_BASE),
+        Some(1) => Some(SLOT_BUFFER_SRV),
+        Some(d @ 2..=10) => Some(SLOT_TEX_SRV_DIM_BASE + (d - 2)),
+        Some(_) => None,
+    }
 }
 
 /// Copies a single pre-made null descriptor `slot_idx` into `dst`.
