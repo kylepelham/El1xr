@@ -24,7 +24,9 @@ served in these phases, each read back from the game log:
    (the default with --steady S): S seconds of steady pacing windows in a row (`dev_until` steady); `none`
    (the default for a request that does not move the player). At most SETTLE_WAIT_S, then `settled=no` and
    `settle_timeout_s`. `same_spot`: the request's script only places the player (PLACE_STEPS) where the last
-   request left them and its settle is the default `streaming`: 1 and 2 skip the script, 3 is skipped.
+   request left them and its settle is the default `streaming`: 1 and 2 skip the script, 3 is skipped. After the
+   settle, a request whose script places the player at a `teleport=x,y,z` reads where they are (`where`): put back
+   (the game can undo a teleport early in a launch), its script and settle run again (PLACE_RETRIES), then it fails.
 4. snap: one PNG at the next present, copied to SERVE_DIR/results/<id>/.
 5. measure: the pacing windows logged over measure_s seconds: fps, p50/p99/max frame ms, frames over 100 ms.
    With `abab` (`ask --abab VICTORY_X=A,B`), 4 and 5 are segments instead: one Live switch flipped A, B, A, B, ...,
@@ -62,6 +64,7 @@ from pathlib import Path
 import dev_abab
 import dev_early
 import dev_until
+import dev_window
 
 try:
     import numpy as np
@@ -73,6 +76,15 @@ ALIVE_S = 15.0
 SNAP_WAIT_S = 30.0
 SEND_WAIT_S = 20.0
 TRAINER_WAIT_S = 120.0
+# The game runs a script's steps in order, each once its `@N` (counted from the push) has come and the one before it
+# has finished. A step not reported STEP_STALL_S after that (no trainer step line at all meanwhile) never will be: the
+# runner is stuck, and every later step and request behind it with it. On 2026-11-30, 8 of 20 requests with a
+# trainer phase over 0.5 s waited out TRAINER_WAIT_S + their last `@N` (158-290 s; 61% of all trainer time) for steps
+# that never came. The longest step that does end, a vehicle (360 game ticks), takes 12-18 s; a finder (logged
+# `finder ... started`) may take FINDER_STALL_S.
+STEP_STALL_S = 60.0
+FINDER_STALL_S = 315.0
+STEP_LINE_RE = re.compile(r"trainer script: (?:(.+?) (ok|failed) at_s=|finder (\S+) (started|done|failed))")
 # 22 of 409 requests (2026-11-30) waited the old 120 s cap: a streaming settle that has not ended in 45 s goes on
 # (`settled=no`, `settle_timeout_s` in the result) rather than hold the card.
 SETTLE_WAIT_S = 45.0
@@ -81,6 +93,15 @@ SETTLE_WAIT_S = 45.0
 PLACE_STEPS = ("teleport", "tp", "spot", "time", "weather", "heading", "freeze", "pause", "where", "state", "god",
                "invincible", "wanted", "health")
 SETTLES = ("streaming", "steady", "none")
+# Early in a launch the game can put the player back where the save left them seconds after a teleport that
+# reported `landed ... 0.00 m off` (2026-11-30: 6 of 9 first dock teleports sent 5-8 s after the world, and 2 of 4
+# sent 14-15 s after it, snapped the house). After its settle, a request whose script places the player at a
+# `teleport=x,y,z` reads where they are (`where`); farther than PLACE_TOL_M from the spot, its script is sent and
+# settled again, up to PLACE_RETRIES times, then the request fails. No `trainer where:` in WHERE_WAIT_S: not checked.
+PLACE_TOL_M = 10.0
+PLACE_RETRIES = 2
+WHERE_WAIT_S = 20.0
+WHERE_RE = re.compile(r"trainer where: .*?pos=(-?[0-9.]+),(-?[0-9.]+),(-?[0-9.]+)")
 STREAM_IDLE_MBS = 15.0
 STREAM_DROP = 0.5
 STREAM_QUIET_WINDOWS = 2
@@ -107,8 +128,19 @@ READY_WAIT_S = 300.0
 BAR_SHARE = 0.04
 BAR_BLACK = 8
 BAR_FILLED = 0.98
+# picture=dark: the top third this bright (a lit sky) and this share of the lower two thirds' 16-pixel blocks dark
+# and flat. Over 821 PNGs of 2026-11-29/30, 9 met it: 7 were broken renders (black or untextured world), 2 a low
+# sun over dark water and a lens glare.
+DARK_BLOCK = 16
+DARK_LEVEL = 50
+DARK_FLAT = 1.5
+DARK_SKY = 150
+DARK_SHARE = 0.3
+# --abab: a side whose PNGs' dark share is this much above the other side's is called dark too (the OFF arm is the
+# reference: a switch that blacks out the world shows against it even under a dim sky).
+DARK_JUMP = 0.2
 # What this server's request protocol does beyond the first one; `ask` checks it before it queues such a request.
-FEATURES = ("abab",)
+FEATURES = ("abab", "pair")
 
 HISTORY = "history.jsonl"
 HISTORY_MAX_BYTES = 4 << 20
@@ -119,7 +151,11 @@ PACING_FULL_RE = re.compile(
     r"frame pacing: (\d+) frames in ([0-9.]+) s \(([0-9.]+) fps\), frame time p50 ([0-9.]+) ms "
     r"p95 ([0-9.]+) ms p99 ([0-9.]+) ms max ([0-9.]+) ms.*?, (\d+) over 100 ms, .*?; ([0-9.]+) draws/frame"
 )
+# The host's stats line (about once a second): draws dropped without a host pipeline, per frame.
+DROPPED_RE = re.compile(r"draws/frame, dropped ([0-9.]+) without a host pipeline")
 OUT_RE = re.compile(r"serve: request (\S+) (.*) (ok|failed)(?: \((.*)\))?$")
+# A line the game did not run: an earlier one failed and VICTORY_SERVE_STOP_ON_REFUSAL=1 ended the request there.
+SKIPPED_RE = re.compile(r"serve: request (\S+) (.*) skipped \((.*)\)$")
 SNAP_SAVED_RE = re.compile(r"snap saved path=(.+?\.png)")
 
 
@@ -169,8 +205,39 @@ def placement(script: str | None) -> str | None:
     return ";".join(steps)
 
 
-def picture(path: Path) -> str | None:
-    """"letterbox" (a cutscene's black bars top and bottom), "black" (a fade, a loading screen), "clear", or None
+def teleport_target(script: str | None) -> tuple[float, float, float] | None:
+    """Where a placing script (`placement`) leaves the player: its last `teleport=x,y,z`; None when that is not
+    known (no such step, a `spot=` or `tp=` after it, or coordinates that are not three numbers)."""
+    target = None
+    for step in (placement(script) or "").split(";"):
+        name, _, value = step.partition("=")
+        name = name.strip().lower()
+        if name == "teleport":
+            try:
+                x, y, z = (float(v) for v in value.split(","))
+            except ValueError:
+                return None
+            target = (x, y, z)
+        elif name in ("spot", "tp"):
+            target = None
+    return target
+
+
+def flat_dark(a) -> float:
+    """The share of DARK_BLOCK-pixel blocks of the lower two thirds of a grey frame `a` that are dark and flat
+    (mean under DARK_LEVEL, spread under DARK_FLAT): untextured black geometry. Real shadow, grass and night keep
+    some texture at this size; the planes VICTORY_XMEM_OWN_SEARCH=1 drew (heapcap r10) are smooth."""
+    low = a[a.shape[0] // 3:].astype(np.float32)
+    b = DARK_BLOCK
+    h, w = (low.shape[0] // b) * b, (low.shape[1] // b) * b
+    if not h or not w:
+        return 0.0
+    blocks = low[:h, :w].reshape(h // b, b, w // b, b).swapaxes(1, 2).reshape(h // b, w // b, b * b)
+    return float(((blocks.mean(-1) < DARK_LEVEL) & (blocks.std(-1) < DARK_FLAT)).mean())
+
+
+def picture_facts(path: Path) -> dict | None:
+    """`picture` and the numbers behind it (`dark_share`: `flat_dark`; `sky`: the top third's mean), or None
     when it cannot be read."""
     if np is None:
         return None
@@ -182,12 +249,22 @@ def picture(path: Path) -> str | None:
     if a.size == 0:
         return None
     if a.mean() < 3:
-        return "black"
+        return {"picture": "black"}
     band = max(1, int(a.shape[0] * BAR_SHARE))
     top, bottom = a[:band], a[-band:]
     if (top <= BAR_BLACK).mean() >= BAR_FILLED and (bottom <= BAR_BLACK).mean() >= BAR_FILLED:
-        return "letterbox"
-    return "clear"
+        return {"picture": "letterbox"}
+    sky = float(a[: a.shape[0] // 3].mean())
+    dark = flat_dark(a)
+    kind = "dark" if sky >= DARK_SKY and dark >= DARK_SHARE else "clear"
+    return {"picture": kind, "dark_share": round(dark, 3), "sky": round(sky)}
+
+
+def picture(path: Path) -> str | None:
+    """"letterbox" (a cutscene's black bars top and bottom), "black" (a fade, a loading screen), "dark" (a lit sky
+    over flat black geometry: the world drawn without its surfaces), "clear", or None when it cannot be read."""
+    facts = picture_facts(path)
+    return facts["picture"] if facts else None
 
 
 class AskError(ValueError):
@@ -458,10 +535,27 @@ def measure(windows: list[tuple]) -> dict:
         "fps": round(frames / secs, 1) if secs else 0.0,
         "p50_ms": round(statistics.median(w[3] for w in windows), 1),
         "p99_ms": round(max(w[5] for w in windows), 1),
+        "p99_med_ms": round(statistics.median(w[5] for w in windows), 1),
         "max_ms": round(max(w[6] for w in windows), 1),
         "over100": sum(int(w[7]) for w in windows),
         "draws": round(statistics.median(w[8] for w in windows)),
     }
+
+
+def applied_sets(job) -> list[str]:
+    """The request's `set` names to put back after it: those the game answered ok. Without its answer (it never came)
+    all of them; a refused or skipped one never changed (and putting back a refused one would only fail again, which
+    with VICTORY_SERVE_STOP_ON_REFUSAL=1 would skip the put-backs after it)."""
+    names = list(job.req.get("set") or {})
+    game = job.result.get("game")
+    if not names or not game:
+        return names
+    ok = set()
+    for line in game:
+        m = OUT_RE.search(line)
+        if m and m.group(3) == "ok" and m.group(2).startswith("set "):
+            ok.add(m.group(2)[4:].split("=", 1)[0].strip())
+    return [k for k in names if k in ok]
 
 
 def trainer_wait_s(script: str) -> float:
@@ -479,14 +573,40 @@ class Trainer:
     lines: list[str] = field(default_factory=list)
     failed: list[str] = field(default_factory=list)
     wait_s: float = TRAINER_WAIT_S
+    # Each step's `@N` (None for `@launch+N`: no stall check while it is next), the push's time and the last time
+    # the runner showed it moves (any step reported, a finder started or ended).
+    at_s: list[float | None] = field(default_factory=list)
+    pushed: float | None = None
+    moved: float | None = None
+    finding: bool = False
 
     @classmethod
     def of(cls, script: str) -> Trainer:
-        return cls([s.text for s in dev_until.trainer_steps(script)], wait_s=trainer_wait_s(script))
+        steps = dev_until.trainer_steps(script)
+        return cls([s.text for s in steps], wait_s=trainer_wait_s(script),
+                   at_s=[s.world_s if s.launch_s is None else None for s in steps])
 
-    def line(self, line: str) -> None:
+    def stalled(self, elapsed: float) -> str | None:
+        """Why the next step will not be reported (STEP_STALL_S past its time with the runner still), or None."""
+        if not self.steps or self.pushed is None or not self.at_s or self.at_s[0] is None:
+            return None
+        since = max(self.pushed + self.at_s[0], self.moved if self.moved is not None else self.pushed)
+        limit = FINDER_STALL_S if self.finding else STEP_STALL_S
+        if elapsed - since < limit:
+            return None
+        return (f"trainer step {self.steps[0]!r} not reported {elapsed - since:.0f} s after its time "
+                f"(@{self.at_s[0]:g}) with no step line meanwhile: the script runner is stuck; not reported: "
+                f"{self.steps}")
+
+    def line(self, line: str, elapsed: float | None = None) -> None:
         if not self.steps:
             return
+        if elapsed is not None:
+            m = STEP_LINE_RE.search(line)
+            if m:
+                self.moved = elapsed
+                if m.group(4):
+                    self.finding = m.group(4) == "started"
         step = self.steps[0]
         if step == "state":
             hit = "trainer state:" in line
@@ -500,6 +620,10 @@ class Trainer:
         if hit:
             self.lines.append(line[line.find("trainer "):][:300])
             self.steps.pop(0)
+            if self.at_s:
+                self.at_s.pop(0)
+            if elapsed is not None:
+                self.moved = elapsed
 
     @property
     def done(self) -> bool:
@@ -550,6 +674,7 @@ class Job:
     marks: dict[str, float] = field(default_factory=dict)
     flip: dev_abab.Flip | None = None
     same_spot: bool = False
+    where: tuple[float, float, float] | None = None
 
 
 class Server:
@@ -595,11 +720,14 @@ class Server:
         # The never wanted hold (`dev_hold.Hold`, gpud sets it): changed only between requests.
         self.hold = None
         self.holding = False
+        self.measure_max_s = 0.0
         self.early_s = EARLY_S
         # Where the last request left the player (`placement` of its script) while nothing since moved them; a
         # request placing them there again skips its script and settle when `same_spot` (gpud --no-same-spot).
         self.spot: str | None = None
         self.same_spot = True
+        # After its settle, a teleport request checks the player is still at its spot (PLACE_TOL_M).
+        self.place_check = True
         for old in self.d["inbox"].glob("*"):
             old.unlink()
         self.status("boot")
@@ -702,7 +830,7 @@ class Server:
         if job.grep_re is not None and job.grep_re.search(line):
             job.grep.append((job.flip.grep_hit() if flipping else "") + line)
         if job.trainer is not None:
-            job.trainer.line(line)
+            job.trainer.line(line, elapsed)
         if job.steady is not None:
             job.steady.feed(line + "\n", elapsed)
         if job.streaming is not None:
@@ -710,6 +838,9 @@ class Server:
         m = SNAP_SAVED_RE.search(line)
         if m and job.phase == "snap":
             job.snaps.append(m.group(1).strip())
+        w = WHERE_RE.search(line) if job.phase == "place" else None
+        if w:
+            job.where = (float(w.group(1)), float(w.group(2)), float(w.group(3)))
         if job.phase == "measure" and elapsed >= job.measure_from:
             w = PACING_FULL_RE.search(line)
             if w:
@@ -720,6 +851,12 @@ class Server:
                 job.flip.window(tuple(float(x) for x in w.groups()), elapsed)
             if m and job.flip.state == "snap":
                 job.flip.current.snaps.append(m.group(1).strip())
+            d = DROPPED_RE.search(line)
+            if d:
+                job.flip.dropped(float(d.group(1)), elapsed)
+            load = dev_window.LOAD_RE.search(line)
+            if load:
+                job.flip.load(float(load.group(1)), elapsed)
 
     def _ready_step(self, elapsed: float) -> None:
         """Free roam yet? A snap every READY_RETRY_S from world + ready_s until one is clear."""
@@ -744,7 +881,7 @@ class Server:
             self.ready_next = elapsed + READY_RETRY_S
             return
         self.ready = True
-        why = "no letterbox" if seen == "clear" else "picture not checked"
+        why = "no letterbox" if seen in ("clear", "dark") else "picture not checked"
         self.out(f"DEV serve: free roam at {elapsed:.0f}s ({why}); taking requests from {self.d['queue']}")
 
     def _take(self, elapsed: float) -> None:
@@ -773,6 +910,15 @@ class Server:
                 req.get("queued_at", self.clock())), 1)}
             if req.get("folded"):
                 self.job.result["folded"] = req["folded"]
+            if self.world_at is not None:
+                # How long the game had been in its world when this request began (audit round 7: not recorded).
+                self.job.result["launch_age_s"] = round(elapsed - self.world_at, 1)
+            asked = float(req.get("measure_s") or 0)
+            if self.measure_max_s > 0 and asked > self.measure_max_s:
+                # gpud --measure-max-s: 53 ABABs of 2026-11-30 had the same same-side spread with 20 s segments as
+                # with 30 s (15.5% and 17.4%); a longer single window adds card time, not a better verdict.
+                req["measure_s"] = self.measure_max_s
+                self.job.result["measure_capped"] = {"asked_s": asked, "measured_s": self.measure_max_s}
             self.out(f"DEV serve: request {req['id']} taken ({len(queued(self.root))} more queued)")
             bad = unsafe_values(req)
             if bad:
@@ -814,7 +960,8 @@ class Server:
         write_whole(self.d["inbox"] / f"{seq:04d}.req", "\n".join(lines) + "\n")
 
     def _next(self, job: Job, phase: str, elapsed: float) -> None:
-        job.result.setdefault("phases_s", {})[job.phase] = round(elapsed - job.phase_at, 1)
+        phases = job.result.setdefault("phases_s", {})
+        phases[job.phase] = round(phases.get(job.phase, 0.0) + elapsed - job.phase_at, 1)
         job.phase, job.phase_at = phase, elapsed
 
     def _step(self, elapsed: float) -> None:
@@ -828,6 +975,10 @@ class Server:
             out = self.d["inbox"] / f"{job.seq:04d}.out"
             if out.exists():
                 for line in out.read_text(encoding="utf-8").splitlines():
+                    if SKIPPED_RE.search(line):
+                        job.result.setdefault("game", []).append(line)
+                        job.result.setdefault("skipped", []).append(SKIPPED_RE.search(line).group(2))
+                        continue
                     m = OUT_RE.search(line)
                     if m:
                         job.result.setdefault("game", []).append(line)
@@ -837,6 +988,8 @@ class Server:
                     self._finish("refused: " + "; ".join(job.result["refused"]))
                     return
                 self._next(job, "trainer", elapsed)
+                if job.trainer is not None:
+                    job.trainer.pushed = elapsed
             elif took() > SEND_WAIT_S:
                 self._finish(f"the game did not answer the request in {SEND_WAIT_S:.0f} s (VICTORY_SERVE_DIR?)")
                 return
@@ -862,6 +1015,9 @@ class Server:
             elif took() > job.trainer.wait_s:
                 self._finish(f"trainer steps not reported after {job.trainer.wait_s:.0f} s: {job.trainer.steps}")
                 return
+            elif job.trainer.stalled(elapsed):
+                self._finish(job.trainer.stalled(elapsed))
+                return
         if job.phase == "settle":
             done = (job.steady is None and job.streaming is None
                     or job.steady is not None and bool(job.steady.steady_at)
@@ -874,11 +1030,11 @@ class Server:
                              f"{SETTLE_WAIT_S:.0f} s: going on")
                 if job.streaming is not None:
                     job.result["settle_mbs"] = job.streaming.mbs
-                if req.get("abab"):
-                    job.flip = dev_abab.Flip(req["abab"])
-                    self._abab_segment(job, elapsed)
-                else:
-                    self._snap_or_measure(job, elapsed)
+                self._check_place(job, elapsed)
+        if job.phase == "place":
+            self._place_step(job, elapsed)
+            if self.job is None:
+                return
         if job.phase == "snap":
             if len(job.snaps) < snap_count(req) and len(job.snaps) >= job.snaps_asked:
                 job.snaps_asked += 1
@@ -893,7 +1049,14 @@ class Server:
                     if src.exists():
                         shutil.copy2(src, dest / src.name)
                         job.result["snaps"].append(str(dest / src.name))
-                        job.result["picture"] = picture(src)
+                        facts = picture_facts(src) or {"picture": None}
+                        job.result["picture"] = facts["picture"]
+                        if "dark_share" in facts:
+                            job.result["dark_share"] = facts["dark_share"]
+                if job.result.get("picture") == "dark":
+                    job.result.setdefault("notes", []).append(
+                        f"picture=dark: a lit sky over flat black geometry ({job.result['dark_share']:.0%} of the lower "
+                        "frame dark and untextured): the world may be drawn without its surfaces; look at the PNG")
                 if job.result.get("picture") == "letterbox":
                     if self.facts.get("nudge") and teleports(req.get("script")):
                         self._finish("the snap is letterboxed with the idle camera kept off: a cutscene plays, "
@@ -913,6 +1076,61 @@ class Server:
             self._finish(None)
         if job.phase == "abab":
             self._abab_step(job, elapsed)
+
+    def _check_place(self, job: Job, elapsed: float) -> None:
+        """After the settle: a request that teleported asks where the player is (phase `place`); the rest go on."""
+        if self.place_check and job.trainer is not None and teleport_target(job.req.get("script")) is not None:
+            self.seq += 1
+            job.seq = self.seq
+            job.where = None
+            self._send(["script where"])
+            self._next(job, "place", elapsed)
+            return
+        self._settled(job, elapsed)
+
+    def _settled(self, job: Job, elapsed: float) -> None:
+        if job.req.get("abab"):
+            # Served without a settle, the first segment runs slow (audit round 7: -12%): a warm-up first.
+            job.flip = dev_abab.Flip({**job.req["abab"], "warmup": job.result.get("settle") == "none"})
+            self._abab_segment(job, elapsed)
+        else:
+            self._snap_or_measure(job, elapsed)
+
+    def _place_step(self, job: Job, elapsed: float) -> None:
+        """The player still at the teleport's spot goes on; one put back is teleported and settled again, at most
+        PLACE_RETRIES times, then the request fails."""
+        req = job.req
+        if job.where is None:
+            if elapsed - job.phase_at <= WHERE_WAIT_S:
+                return
+            job.result.setdefault("notes", []).append(
+                f"where the player is after the settle was not reported in {WHERE_WAIT_S:.0f} s: not checked")
+            self._settled(job, elapsed)
+            return
+        target = teleport_target(req["script"])
+        pos = [round(v, 2) for v in job.where]
+        off = ((job.where[0] - target[0]) ** 2 + (job.where[1] - target[1]) ** 2) ** 0.5
+        job.result["where_after_settle"] = pos
+        if off <= PLACE_TOL_M:
+            self._settled(job, elapsed)
+            return
+        undone = job.result.setdefault("teleport_undone", [])
+        undone.append({"at_s": round(elapsed, 1), "world_s": round(elapsed - (self.world_at or 0.0), 1), "pos": pos,
+                       "off_m": round(off, 1)})
+        again = len(undone) <= PLACE_RETRIES
+        self.out(f"DEV serve: request {req['id']}: teleport undone, the player is at {pos} after the settle, "
+                 f"{off:.0f} m from the spot; " + ("sending it again" if again else "giving up"))
+        if not again:
+            self._finish(f"teleport undone {len(undone)} times: after each settle the player was back at {pos}, "
+                         f"{off:.0f} m from the spot (the game put them back where the save left them)")
+            return
+        self.seq += 1
+        job.seq = self.seq
+        job.steady = job.streaming = None
+        self._send([f"script {req['script']}"])
+        job.trainer = Trainer.of(req["script"])
+        job.trainer.pushed = elapsed
+        self._next(job, "trainer", elapsed)
 
     def _abab_segment(self, job: Job, elapsed: float) -> None:
         """Starts the next --abab segment: its mark line and, after the first (whose value went out with the
@@ -979,19 +1197,26 @@ class Server:
                 to = dest / f"seg{seg.index + 1}{seg.side}-{src.name}"
                 shutil.copy2(src, to)
                 kept.append(str(to))
-                seg.picture = picture(src)
+                facts = picture_facts(src) or {"picture": None}
+                seg.picture = facts["picture"]
+                seg.dark_share = facts.get("dark_share")
         if not kept:
             job.result.setdefault("notes", []).append(f"segment {seg.index + 1}: no snap written in {SNAP_WAIT_S:.0f} s")
         seg.snaps = kept
 
     def _abab_done(self, job: Job) -> None:
         """The segments so far into the result (`abab`, `snaps`, `picture`) and results/<id>/abab.txt."""
+        dark_side = dev_abab.dark_side(job.flip, DARK_JUMP)
         ab = job.flip.result()
         job.result["abab"] = ab
         job.result["snaps"] = [p for s in ab["segments"] for p in s["snaps"]]
         pics = [s["picture"] for s in ab["segments"] if s["picture"]]
         if pics:
-            job.result["picture"] = "letterbox" if "letterbox" in pics else pics[-1]
+            job.result["picture"] = next((k for k in ("letterbox", "dark") if k in pics), pics[-1])
+        if dark_side:
+            job.result.setdefault("notes", []).append(
+                f"side {dark_side} ({ab['name']}={ab['values'][dev_abab.SIDES.index(dark_side)]}) is picture=dark: its "
+                f"PNGs' flat black share is {DARK_JUMP:.0%}+ above the other side's: look at the PNGs")
         if "letterbox" in pics:
             job.result.setdefault("notes", []).append("a segment's snap is letterboxed (a cutscene?): look at the PNGs")
         dest = self.d["results"] / job.req["id"]
@@ -1037,10 +1262,11 @@ class Server:
             write_whole(dest / "grep.txt", "".join(line + "\n" for line in job.grep))
             job.result["grep"] = {"regex": job.req["grep"], "lines": len(job.grep), "file": str(dest / "grep.txt"),
                                   "first": job.grep[:20]}
-        if job.req.get("set") and self.fatal is None:
+        undo = applied_sets(job)
+        if undo and self.fatal is None:
             self.seq += 1
             job.seq = self.seq
-            self._send([f"set {k}=" for k in job.req["set"]])
+            self._send([f"set {k}=" for k in undo])
         requeued = error is not None and self.requeue is not None and self.requeue(job.result, job.req)
         note_request(self.root, job.result, bool(requeued), self.clock())
         if requeued:

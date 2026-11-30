@@ -60,6 +60,7 @@ def server(tmp_path, idle_s=300.0, ready=True):
     s = dev_serve.Server(tmp_path / "serve", idle_s, tmp_path / "snaps", {"log": "serve_1.log"}, out=printed.append)
     s.ready = ready
     s.early_s = 0.0
+    s.place_check = False
     return s, printed
 
 
@@ -135,8 +136,9 @@ def test_a_request_is_served_phase_by_phase_and_its_switches_undone(tmp_path):
     assert result["ok"] and result["settled"] and result["settle"] == "steady" and result["trainer"][0].startswith("trainer script: teleport=1,2,3 ok")
     assert result["snaps"] == [str(root / "results" / req["id"] / png.name)]
     assert result["measure"] == {"windows": 2, "secs": 10.0, "frames": 250, "fps": 25.0, "p50_ms": 33.0,
-                                 "p99_ms": 60.0, "max_ms": 140.0, "over100": 2, "draws": 1500}
+                                 "p99_ms": 60.0, "p99_med_ms": 55.0, "max_ms": 140.0, "over100": 2, "draws": 1500}
     assert result["phases_s"] == {"send": 1.0, "trainer": 2.0, "settle": 15.0, "snap": 2.0, "measure": 20.0}
+    assert result["launch_age_s"] >= 0, "how long the game had been in its world when the request began"
     assert game.answer() == "" or game.seen[-1] == ["set VICTORY_A="], "the switch goes back after the request"
     assert game.seen[-1] == ["set VICTORY_A="]
     assert any("request" in p and " ok in 40s" in p for p in printed), printed
@@ -470,6 +472,7 @@ def test_with_the_nudge_a_letterboxed_teleport_snap_is_a_cutscene(tmp_path):
     s = dev_serve.Server(tmp_path / "serve", 300, tmp_path / "snaps", {"log": "x", "nudge": True}, out=printed.append)
     s.ready = True
     s.early_s = 0.0
+    s.place_check = False
     root = tmp_path / "serve"
     game = Game(root)
     s.feed(window(), 30.0)
@@ -592,3 +595,195 @@ def test_queue_full_caps_per_job_and_total(tmp_path, monkeypatch):
     (root / "queue" / "20261130T100000002-heapcap.json").write_text("{}")
     assert "the queue holds 3 requests" in dev_serve.queue_full(root, "lowmem")
     assert dev_serve.queue_full(root, "coord") is None
+
+
+
+
+
+def step_line(text):
+    return f"2026-11-29T13:00:00Z  INFO victory_gpu::modmenu::script: trainer script: {text} at_s=1 (x)\n"
+
+
+def stuck_request(tmp_path, script):
+    s, printed = server(tmp_path)
+    root = tmp_path / "serve"
+    game = Game(root)
+    req = ask(root, script=script, settle="none")
+    s.feed(window(), 30.0)
+    s.feed(game.answer(), 31.0)
+    assert s.job.phase == "trainer" and s.job.trainer.pushed == 31.0
+    return s, root, req
+
+
+def test_a_stuck_trainer_step_fails_the_request_a_minute_after_its_time_not_at_the_whole_scripts_cap(tmp_path):
+    """2026-11-30: 8 requests waited TRAINER_WAIT_S + their last @N (158-290 s) for steps the game never reported.
+    The same script: before, it failed at 31 + 120 + 40 = 191 s; now 60 s after the stuck step's time (@20)."""
+    script = "teleport=1,2,3;vehicle=x@20;state@40"
+    s, root, req = stuck_request(tmp_path, script)
+    assert s.job.trainer.wait_s == 160.0, "the old cap: 120 + the last @N"
+    s.feed(step_line("teleport=1,2,3 ok"), 33.0)
+    s.feed("", 110.0)
+    assert s.job is not None, "under STEP_STALL_S past @20"
+    s.feed("", 112.0)
+    assert s.job is None
+    r = json.loads((root / "results" / f"{req['id']}.json").read_text())
+    assert not r["ok"] and "'vehicle=x' not reported 61 s after its time (@20)" in r["error"]
+    assert r["phases_s"]["trainer"] == 81.0, "was 160 s"
+
+
+def test_any_step_line_or_a_running_finder_keeps_a_slow_runner_alive(tmp_path):
+    s, root, req = stuck_request(tmp_path, "vehicle=x@5;state@400")
+    # Steps left over from an earlier request run first: each line shows the runner moving.
+    for t in (60.0, 110.0, 160.0):
+        s.feed(step_line("teleport=9,9,9 ok"), t)
+    s.feed("2026-11-29T13:00:00Z  INFO x: trainer state: at_s=9 pos=1,2,3\n", 200.0)
+    assert s.job.trainer.moved == 160.0, "an every-state line is not a step of this runner moving"
+    assert s.job is not None and s.job.trainer.steps == ["vehicle=x", "state"]
+    s.feed("2026-11-29T13:00:00Z  INFO x: trainer script: finder heading started at_s=170.0 (for vehicle=x)\n", 215.0)
+    s.feed("", 500.0)
+    assert s.job is not None, "a finder may take FINDER_STALL_S"
+    s.feed("2026-11-29T13:00:00Z  INFO x: trainer script: finder heading done at_s=470.0 in 300.0 s (ok)\n", 520.0)
+    s.feed(step_line("vehicle=x ok"), 521.0)
+    s.feed("2026-11-29T13:00:00Z  INFO x: trainer state: at_s=480 pos=1,2,3\n", 522.0)
+    s.feed("", 523.0)
+    r = json.loads((root / "results" / f"{req['id']}.json").read_text())
+    assert r["ok"], r
+
+
+def test_a_launch_timed_step_has_no_stall_check():
+    t = dev_serve.Trainer.of("state@launch+90")
+    t.pushed = 10.0
+    assert t.at_s == [None] and t.stalled(10_000.0) is None
+    t = dev_serve.Trainer.of("state@3")
+    t.pushed = 10.0
+    assert t.stalled(72.9) is None and "not reported" in t.stalled(73.1)
+
+
+TP_OK = "2026-11-29T13:00:00Z  INFO x: trainer script: teleport=-2381.6,-5517.2,2.4 ok at_s=6 (landed -2381.60,-5517.20,2.40, 0.00 m off)\n"
+HOUSE = "2026-11-29T13:00:00Z  INFO x: trainer where: at_s=30.0 pos=-2350.13,-5529.22,7.00\n"
+DOCK = "2026-11-29T13:00:00Z  INFO x: trainer where: at_s=60.0 pos=-2381.60,-5517.20,2.40\n"
+
+
+def teleport_and_settle(s, game, t):
+    """The request's teleport lands (as the game reports it) and streaming settles; returns the time after."""
+    s.feed(TP_OK, t)
+    s.feed(DS.format(mbs=90.0), t + 5.0)
+    s.feed(DS.format(mbs=10.0), t + 10.0)
+    s.feed(DS.format(mbs=9.0), t + 15.0)
+    return t + 15.0
+
+
+def test_teleport_target_is_the_last_teleport_of_a_placing_script():
+    assert dev_serve.teleport_target("teleport=-2381.6,-5517.2,2.4") == (-2381.6, -5517.2, 2.4)
+    assert dev_serve.teleport_target("time=12:00@0;teleport=1,2,3@1") == (1.0, 2.0, 3.0)
+    assert dev_serve.teleport_target("teleport=1,2,3;spot=2") is None
+    assert dev_serve.teleport_target("teleport=1,2,3;vehicle=x") is None, "not a placing script"
+    assert dev_serve.teleport_target("spot=1") is None and dev_serve.teleport_target(None) is None
+
+
+def test_a_teleport_the_game_undid_is_sent_again_before_the_snap(tmp_path):
+    # 2026-11-30 (cpuhot 184709444): teleport sent 5.5 s after the world, reported landed 0.00 m off, every PNG
+    # showed the house the save starts in.
+    s, printed = server(tmp_path)
+    s.place_check = True
+    root = tmp_path / "serve"
+    game = Game(root)
+    req = ask(root, script="teleport=-2381.6,-5517.2,2.4", snap=True)
+    s.feed(window(), 30.0)
+    s.feed(game.answer(), 31.0)
+    t = teleport_and_settle(s, game, 32.0)
+    assert s.job.phase == "place", "after the settle the position is read, not snapped yet"
+    game.answer()
+    assert game.seen[-1] == ["script where"]
+    s.feed(HOUSE, t + 1.0)
+    assert s.job.phase == "trainer" and s.job.result["teleport_undone"][0]["off_m"] == 33.7
+    game.answer()
+    assert game.seen[-1] == ["script teleport=-2381.6,-5517.2,2.4"]
+    assert any("teleport undone" in p and "sending it again" in p for p in printed), printed
+    t = teleport_and_settle(s, game, t + 2.0)
+    assert s.job.phase == "place"
+    game.answer()
+    s.feed(DOCK, t + 1.0)
+    assert s.job.phase == "snap"
+    game.answer()
+    assert game.seen[-1] == ["snap"]
+    s.feed(saved(png(tmp_path / "snaps" / "snap-1.png")), t + 2.0)
+    r = json.loads((root / "results" / f"{req['id']}.json").read_text())
+    assert r["ok"] and r["where_after_settle"] == [-2381.6, -5517.2, 2.4] and len(r["teleport_undone"]) == 1
+    assert r["teleport_undone"][0]["pos"] == [-2350.13, -5529.22, 7.0]
+    assert r["phases_s"]["settle"] == 30.0, "both settles counted"
+
+
+def test_a_teleport_undone_every_time_fails_the_request(tmp_path):
+    s, _ = server(tmp_path)
+    s.place_check = True
+    root = tmp_path / "serve"
+    game = Game(root)
+    req = ask(root, script="teleport=-2381.6,-5517.2,2.4", snap=True)
+    s.feed(window(), 30.0)
+    s.feed(game.answer(), 31.0)
+    t = 32.0
+    for _ in range(dev_serve.PLACE_RETRIES + 1):
+        t = teleport_and_settle(s, game, t)
+        game.answer()
+        s.feed(HOUSE, t + 1.0)
+        game.answer()
+        t += 2.0
+    assert s.job is None
+    r = json.loads((root / "results" / f"{req['id']}.json").read_text())
+    assert not r["ok"] and "teleport undone 3 times" in r["error"] and not r.get("snaps")
+
+
+def test_a_position_never_reported_is_noted_and_the_request_goes_on(tmp_path):
+    s, _ = server(tmp_path)
+    s.place_check = True
+    root = tmp_path / "serve"
+    game = Game(root)
+    ask(root, script="teleport=1,2,3", snap=True)
+    s.feed(window(), 30.0)
+    s.feed(game.answer(), 31.0)
+    s.feed("2026-11-29T13:00:00Z  INFO x: trainer script: teleport=1,2,3 ok at_s=1 (landed)\n", 32.0)
+    s.feed(DS.format(mbs=9.0) + DS.format(mbs=9.0), 40.0)
+    assert s.job.phase == "place"
+    s.feed("", 40.0 + dev_serve.WHERE_WAIT_S + 0.5)
+    assert s.job.phase == "snap" and "not checked" in s.job.result["notes"][0]
+
+
+def test_a_request_without_a_known_spot_is_not_checked(tmp_path):
+    s, _ = server(tmp_path)
+    s.place_check = True
+    root = tmp_path / "serve"
+    game = Game(root)
+    ask(root, script="spot=1", snap=True)
+    s.feed(window(), 30.0)
+    s.feed(game.answer(), 31.0)
+    s.feed("2026-11-29T13:00:00Z  INFO x: trainer script: spot=1 ok at_s=1 (landed)\n", 32.0)
+    s.feed(DS.format(mbs=9.0) + DS.format(mbs=9.0), 40.0)
+    assert s.job.phase == "snap"
+
+
+def test_a_request_stopped_at_its_refusal_is_answered_refused_and_only_its_applied_sets_go_back(tmp_path):
+    """VICTORY_SERVE_STOP_ON_REFUSAL=1 (serve.rs): the game answers the lines after a failed one `skipped`; the
+    request fails as refused, lists them, and puts back only the sets the game answered ok."""
+    s, printed = server(tmp_path)
+    root = tmp_path / "serve"
+    req = ask(root, script="teleport=1,2,3", sets={"VICTORY_A": "1", "VICTORY_B": "1", "VICTORY_C": "1"})
+    s.feed(window(), 30.0)
+    inbox = root / "inbox"
+    first = sorted(inbox.glob("*.req"))[0]
+    seq = first.stem
+    lines = [f"serve: request {seq} mark request {req['id']} begin ok",
+             f"serve: request {seq} set VICTORY_A=1 ok (Live)",
+             f"serve: request {seq} set VICTORY_B=1 failed (VICTORY_B is Restart, not Live)",
+             f"serve: request {seq} set VICTORY_C=1 skipped (after set VICTORY_B=1 failed)",
+             f"serve: request {seq} script teleport=1,2,3 skipped (after set VICTORY_B=1 failed)",
+             f"serve: request {seq} done"]
+    (inbox / f"{seq}.out").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    first.unlink()
+    s.feed("", 31.0)
+    assert s.job is None
+    r = json.loads((root / "results" / f"{req['id']}.json").read_text())
+    assert not r["ok"] and r["error"].startswith("refused: set VICTORY_B=1: VICTORY_B is Restart")
+    assert r["skipped"] == ["set VICTORY_C=1", "script teleport=1,2,3"]
+    undo = [p.read_text(encoding="utf-8").split() for p in inbox.glob("*.req")]
+    assert undo == [["set", "VICTORY_A="]], "B was refused and C skipped: neither changed"

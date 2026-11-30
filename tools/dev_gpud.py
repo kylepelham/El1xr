@@ -74,6 +74,7 @@ import dev_gpudstat
 import dev_hold
 import dev_serve
 import dev_session
+import dev_throttle
 import dev_until
 
 PRIORITIES = ("fps", "visual", "diag")
@@ -85,12 +86,25 @@ BOOT_EST_S = 45.0
 LIVE_EST_S = 8.0
 SETTLE_EST_S = 20.0
 LIVE_MAX_WAIT_S = 600.0
+# Aging: a request queued this long goes ahead of every priority and skips the group hold (`urgent`), so with an
+# hour of queue (24 at most, `ask`) nothing waits much past an hour.
+AGE_S = 2400.0
 MAX_GROUPS_IN_ROW = 3
+# Batching on a timeout (Kyle, 2026-11-30 18:10): a group launch (~45-50 s of boot, settle and exit) waits until its
+# group holds GROUP_MIN requests, or every job in it is at its queue cap (it can add no more), or its oldest has waited
+# GROUP_HOLD_S; a bumped request skips the wait. Live requests and ready groups are served meanwhile.
+# `gpud --group-hold-s 0` turns it off.
+GROUP_MIN = 3
+GROUP_HOLD_S = 600.0
+# How long a stop waits for a group launch's served requests to reach their --seconds, --snaps-at and --until.
+STOP_GRACE_S = 300.0
 BASE_CRASHES_MAX = 3
 EXIT_MARGIN_S = 60.0
 EMPTY_MAX = 2
-# A launch refused for want of free RAM (dev.RoomRefused) is tried again after this long.
-RAM_RETRY_S = 30.0
+# A launch refused for want of free RAM (dev.RoomRefused) is tried again the moment free RAM is back over the launch
+# floor (polled every RAM_POLL_S; it was a fixed 30 s wait), or after RAM_RETRY_S to pick again.
+RAM_RETRY_S = 300.0
+RAM_POLL_S = 2.0
 # status.json is rewritten this often while a launch makes room and boots (`heartbeat`); well under ALIVE_S.
 HEARTBEAT_S = 5.0
 # A session whose machine stays under this much free commit for COMMIT_FLOOR_S is ended before Windows runs out
@@ -183,32 +197,43 @@ def is_session(req: dict) -> bool:
 
 
 def group_key(req: dict, train: Path = DEFAULT_TRAIN) -> tuple | None:
-    """(build dir, save, restart switches) of a session request; None for a live one."""
+    """(build dir, save, restart switches) of a session request; None for a live one. A `--pair` launch
+    (tools/dev_pair.py) adds its pair and launch: it never shares a launch."""
     s = req.get("session")
     if not s:
         return None
     build = str(build_dir(s.get("build"), train)).lower().replace("\\", "/")
-    return (build, s.get("save") or dev_serve.SERVE_SAVE, tuple(sorted((s.get("restart") or {}).items())))
+    key = (build, s.get("save") or dev_serve.SERVE_SAVE, tuple(sorted((s.get("restart") or {}).items())))
+    p = req.get("pair")
+    return key + (f"pair {p['id']} {p['launch']}",) if p else key
 
 
 def base_key(train: Path = DEFAULT_TRAIN, save: str = dev_serve.SERVE_SAVE) -> tuple:
     return (str(train.resolve() if train.exists() else train).lower().replace("\\", "/"), save, ())
 
 
-def rank(req: dict) -> tuple:
-    """Bumped first, then fps, visual, diag; FIFO within."""
-    level = BUMPED if req.get("bumped") else RANK.get(req.get("priority") or "visual", RANK["visual"])
+def urgent(req: dict, now: float | None = None) -> bool:
+    """Bumped by the coordinator, or aged: queued AGE_S or longer (19:45: requests waited 4 h while later fps ones
+    went first). Either goes ahead of every priority and skips the group hold."""
+    now = time.time() if now is None else now
+    return bool(req.get("bumped")) or now - float(req.get("queued_at", now)) >= AGE_S
+
+
+def rank(req: dict, now: float | None = None) -> tuple:
+    """Bumped or aged (`urgent`) first, then fps, visual, diag; FIFO within."""
+    level = BUMPED if urgent(req, now) else RANK.get(req.get("priority") or "visual", RANK["visual"])
     return (level, float(req.get("queued_at", 0)), str(req.get("id", "")))
 
 
-def load_queue(root: Path) -> list[tuple[Path, dict]]:
+def load_queue(root: Path, now: float | None = None) -> list[tuple[Path, dict]]:
     """The queued (not taken) requests, in serving order; deferred ones (`deferred`) are left out."""
+    now = time.time() if now is None else now
     out = []
     for path in dev_serve.queued(root):
         req = dev_serve.read_json(path)
         if req is not None and not req.get("deferred"):
             out.append((path, req))
-    return sorted(out, key=lambda pr: rank(pr[1]))
+    return sorted(out, key=lambda pr: rank(pr[1], now))
 
 
 def pick_live(root: Path, paths: list[Path]) -> list[Path]:
@@ -220,9 +245,9 @@ def pick_live(root: Path, paths: list[Path]) -> list[Path]:
     return [p for p, r in q if not is_session(r) and p in paths]
 
 
-def bumped_session_first(q: list[tuple[Path, dict]]) -> bool:
-    """The coordinator bumped a session request to the front: it beats the live fairness rules (`choose`)."""
-    return bool(q) and is_session(q[0][1]) and bool(q[0][1].get("bumped"))
+def bumped_session_first(q: list[tuple[Path, dict]], now: float | None = None) -> bool:
+    """A bumped or aged (`urgent`) session request is first: it beats the live fairness rules (`choose`)."""
+    return bool(q) and is_session(q[0][1]) and urgent(q[0][1], now)
 
 
 def pick_group(root: Path, key: tuple, train: Path = DEFAULT_TRAIN) -> list[Path]:
@@ -248,6 +273,67 @@ def next_group(root: Path, train: Path = DEFAULT_TRAIN) -> tuple | None:
     return None
 
 
+def hold_of(root: Path, reqs: list[dict], now: float, hold_s: float) -> dict | None:
+    """Why a group of queued session requests `reqs` waits for more before its launch (`GROUP_MIN`), or None when it
+    may launch now: a bumped request, a --pair launch (none joins it), GROUP_MIN requests, every job in it at its
+    queue cap, or its oldest has waited `hold_s`."""
+    if hold_s <= 0 or any(urgent(r, now) or r.get("pair") for r in reqs) or len(reqs) >= GROUP_MIN:
+        return None
+    oldest = max(now - float(r.get("queued_at", now)) for r in reqs)
+    if oldest >= hold_s:
+        return None
+    jobs = sorted({str(r.get("job") or "?") for r in reqs})
+    if all(dev_serve.queue_full(root, j) for j in jobs):
+        return None
+    return {"requests": len(reqs), "jobs": jobs, "oldest_s": round(oldest), "left_s": round(hold_s - oldest)}
+
+
+def held_groups(root: Path, train: Path = DEFAULT_TRAIN, now: float | None = None,
+                hold_s: float | None = None) -> dict[tuple, dict]:
+    """The session groups held back (`hold_of`), by group key."""
+    now = time.time() if now is None else now
+    hold_s = GROUP_HOLD_S if hold_s is None else hold_s
+    groups: dict[tuple, list[dict]] = {}
+    q = load_queue(root, now)
+    for _, r in q:
+        if not is_session(r):
+            continue
+        try:
+            groups.setdefault(group_key(r, train), []).append(r)
+        except GpudError:
+            continue
+    held = {k: h for k, reqs in groups.items() if (h := hold_of(root, reqs, now, hold_s)) is not None}
+    if held and all(is_session(r) and _key_or_none(r, train) in held for _, r in q):
+        # Nothing else to serve: holding would leave the card idle (3.6 of 60 min, 20:00-21:00), so the first group
+        # in serving order goes now.
+        held.pop(_key_or_none(q[0][1], train), None)
+    return held
+
+
+def _key_or_none(req: dict, train: Path) -> tuple | None:
+    try:
+        return group_key(req, train)
+    except GpudError:
+        return None
+
+
+def serving(root: Path, train: Path = DEFAULT_TRAIN, now: float | None = None,
+            hold_s: float | None = None) -> list[tuple[Path, dict]]:
+    """The queue in serving order without the requests of held groups (`held_groups`)."""
+    held = held_groups(root, train, now, hold_s)
+    if not held:
+        return load_queue(root, now)
+    out = []
+    for p, r in load_queue(root, now):
+        try:
+            if is_session(r) and group_key(r, train) in held:
+                continue
+        except GpudError:
+            pass
+        out.append((p, r))
+    return out
+
+
 def session_first(root: Path) -> bool:
     """Whether the first queued request (in serving order) is a session request: the base session gives way."""
     q = load_queue(root)
@@ -271,6 +357,45 @@ def bad_requests(root: Path, train: Path = DEFAULT_TRAIN) -> list[tuple[Path, di
 
 def fail_request(root: Path, req: dict, why: str, extra: dict | None = None) -> None:
     dev_serve.write_result(root, {"id": req["id"], "job": req.get("job"), "ok": False, "error": why, **(extra or {})})
+
+
+def park_gpu_end(root: Path, why: str, log_path: Path, key: tuple | None, culprit: dict | None,
+                 train: Path = DEFAULT_TRAIN) -> list[str]:
+    """A launch ended in a driver reset, hang or device removed (gpud stops): its request is never launched again
+    (2026-11-30 19:27: gpud restarted, took the same rtsafe request first and removed the device again). The request
+    in hand (`culprit`) and, for a group launch (`key`), every queued request with the same session key (build, save,
+    restart set) are answered as failed with `why` and the log, and moved to SERVE_DIR/parked (a job resubmits to try
+    again). Live requests of a base session are left queued: only the one in hand is the suspect. The ids parked."""
+    parked = root / "parked"
+    parked.mkdir(parents=True, exist_ok=True)
+    msg = (f"device removed or driver reset ({why}) in this request's launch; log {log_path}; parked in "
+           f"{parked}, not launched again: resubmit to retry")
+    done = []
+
+    def park(req: dict, src: Path | None) -> None:
+        old = dev_serve.read_json(root / "results" / f"{req['id']}.json") or {}
+        fail_request(root, req, msg, {k: v for k, v in old.items() if k not in ("id", "job", "ok", "error")}
+                     | {"parked": str(parked / f"{req['id']}.json"), "gpu_end": why, "log": str(log_path)})
+        dev_serve.write_whole(parked / f"{req['id']}.json", json.dumps({**req, "parked_why": msg}, indent=1))
+        if src is not None:
+            src.unlink(missing_ok=True)
+        (root / "queue" / f"{req['id']}.taken").unlink(missing_ok=True)
+        done.append(req["id"])
+
+    if culprit is not None:
+        park(culprit, None)
+    if key is not None:
+        for p in sorted([*(root / "queue").glob("*.json"), *(root / "queue").glob("*.taken")]):
+            r = dev_serve.read_json(p)
+            if not r or r.get("id") in done or not is_session(r):
+                continue
+            try:
+                same = group_key(r, train) == key
+            except GpudError:
+                continue
+            if same:
+                park(r, p)
+    return done
 
 
 # Settings a build does not know yet ----------------------------------------------------------------------------------
@@ -527,13 +652,19 @@ def status_lines(root: Path, train: Path = DEFAULT_TRAIN, last: int = 5) -> list
     if st.get("train_pending"):
         lines.append(f"train build {st['train_pending']} waiting: taken at the next session boundary")
     lines += dev_gpudstat.throughput_lines(root, st if alive else {}, [r for _, r in load_queue(root)])
+    lines += dev_gpudstat.six_hour_lines(root, st if alive else {})
     cur = None
     if sess.get("key"):
-        cur = tuple(sess["key"][:2]) + (tuple(tuple(x) for x in sess["key"][2]),)
+        cur = tuple(sess["key"][:2]) + (tuple(tuple(x) for x in sess["key"][2]),) + tuple(sess["key"][3:])
     q = etas(root, cur, train)
-    lines.append(f"queue: {len(q)}")
+    oldest = max((e["waited_s"] for e in q), default=0)
+    lines.append(f"queue: {len(q)}, oldest waited {oldest / 60:.0f} min (aged past {AGE_S / 60:.0f} min: served first)")
     for e in q:
         lines.append(f"  {e['id']} {e['kind']} {e['priority']} waited {e['waited_s']}s eta ~{e['eta_s']}s")
+    for k, h in held_groups(root, train).items():
+        lines.append(f"  held group {Path(k[0]).name} {k[1]} restart={dict(k[2])}: {h['requests']} request(s) of "
+                     f"{', '.join(h['jobs'])}, oldest waited {h['oldest_s']}s, launches by {GROUP_MIN} requests or "
+                     f"in {h['left_s']}s")
     held = deferred(root)
     if held:
         lines.append(f"deferred (waiting for a train build that knows their settings): {len(held)}")
@@ -574,13 +705,20 @@ def bump(root: Path, rid: str, priority: str | None = None) -> bool:
 
 
 def recover(root: Path) -> list[str]:
-    """Answers the requests a stopped daemon left in hand (`queue/*.taken`) as failed, keeping any live part
-    (`results/<id>/partial.json`); their ids."""
+    """Answers the requests a stopped daemon left in hand (`queue/*.taken`); their ids. One a group launch had
+    already served (its whole live answer in `results/<id>/partial.json`, waiting for the launch's numbers) keeps
+    that answer, ok or not, with a note (19:51: glassfix served ok, then marked failed when gpud stopped mid-group);
+    only the one actually in hand is failed, keeping any live part."""
     out = []
     for taken in sorted((root / "queue").glob("*.taken")):
         req = dev_serve.read_json(taken) or {"id": taken.stem}
         partial = dev_serve.read_json(root / "results" / req["id"] / "partial.json") or {}
-        if not (root / "results" / f"{req['id']}.json").exists():
+        if (root / "results" / f"{req['id']}.json").exists():
+            pass
+        elif "ok" in partial:
+            notes = [*partial.get("notes", []), "gpud stopped before its launch ended: no launch numbers (session)"]
+            dev_serve.write_result(root, {**partial, "notes": notes})
+        else:
             fail_request(root, req, "gpud stopped while serving it (resubmit it)", {"partial": partial} if partial else None)
         taken.unlink(missing_ok=True)
         out.append(req["id"])
@@ -650,13 +788,38 @@ class Group:
             return False
         return elapsed >= self.seconds
 
-    def finish(self, session: dict, error: str | None = None, culprit: str | None = None) -> list[str]:
+    def unfinished(self, req: dict, elapsed: float) -> str | None:
+        """What of a served request's session script the launch has not reached by `elapsed`, or None."""
+        s = req.get("session") or {}
+        left = []
+        if elapsed < float(s.get("seconds") or 0):
+            left.append(f"its --seconds {float(s['seconds']):g} not reached (the session was at {elapsed:.0f} s)")
+        missing = [t for t in dev_session.times_of(req) if t not in self.schedule.taken]
+        if missing:
+            left.append(f"{len(missing)} of its --snaps-at not taken ({', '.join(f'{t:g}' for t in missing[:5])} s)")
+        if s.get("until") and self.until is not None and self.until.ended is None:
+            left.append(f"its --until {s['until']} not reached")
+        return "; ".join(left) or None
+
+    def owed(self, elapsed: float) -> list[str]:
+        """The served requests whose session script has not ended yet."""
+        return [rid for rid, w in self.waiting.items() if self.unfinished(w["req"], elapsed)]
+
+    def finish(self, session: dict, error: str | None = None, culprit: str | None = None,
+               at_s: float | None = None) -> list[str]:
         """Answers each served request of the group with the launch's numbers; the ids. With `error` (the game
         died), `culprit` is the request in hand then: it keeps `error`, the others say they died with it.
-        Each also gets its --grep over the whole launch log (`session_grep`) and its --snaps-at PNGs (`dev_session`)."""
-        greps = dev_session.session_grep(Path(session["log"]), {
-            rid: w["req"].get("grep") for rid, w in self.waiting.items()}, self.root / "results") if session.get(
-            "log") else {}
+        Each also gets its --grep over the whole launch log (`session_grep`), its --snaps-at PNGs (`dev_session`) and,
+        when its restart set VICTORY_SNAP_EVERY_S, the launch's timed snaps. With `at_s` (where the launch ended), a
+        request whose --seconds, --snaps-at or --until the launch did not reach fails (a stop cut it: modux,
+        2026-11-30, answered ok after its 240 s session was cut at 38 s)."""
+        log = Path(session["log"]) if session.get("log") else None
+        # A folded request's switches were set only in its own window: a whole-launch grep would mix the arms.
+        greps = dev_session.session_grep(log, {
+            rid: w["req"].get("grep") for rid, w in self.waiting.items() if not w["req"].get("folded")},
+            self.root / "results") if log else {}
+        timed = dev_session.saved_snaps(log) if log and any(
+            dev_session.timed_every(w["req"]) for w in self.waiting.values()) else []
         for rid, w in self.waiting.items():
             r = dict(w["result"])
             r["session"] = session
@@ -664,12 +827,20 @@ class Group:
                 r["session_grep"] = greps[rid]
             if dev_session.times_of(w["req"]):
                 r["session_snaps"] = self.schedule.answer(w["req"], self.root / "results" / rid)
-            if error:
-                mine = error if culprit in (None, rid) else (
-                    f"game died in group with {culprit} ({error}); this request was served before it: resubmit")
-                if culprit is None:
-                    mine = f"game died in this group's launch ({error}); resubmit"
-                r.update(ok=False, error=f"{r.get('error') or ''}{'; ' if r.get('error') else ''}{mine}")
+            if dev_session.timed_every(w["req"]):
+                r["session_timed_snaps"] = dev_session.timed_snaps(w["req"], timed, self.root / "results" / rid / "timed")
+            cut = self.unfinished(w["req"], at_s) if at_s is not None and not error else None
+            if cut:
+                r.update(ok=False, error=f"{r.get('error') or ''}{'; ' if r.get('error') else ''}the session ended "
+                                         f"({session.get('ended') or 'no reason'}) before its script ended: {cut}")
+            if error and culprit == rid:
+                r.update(ok=False, error=f"{r.get('error') or ''}{'; ' if r.get('error') else ''}{error}")
+            elif error:
+                # Served whole before the game died: its own answer stands (19:51); the launch's numbers may not.
+                r.setdefault("notes", []).append(
+                    f"the game died later in this launch ({error}"
+                    + (f", with {culprit} in hand" if culprit else "") + "): the session numbers cover a launch "
+                    "that did not end normally")
             dev_serve.write_result(self.root, r)
             (self.root / "queue" / f"{rid}.taken").unlink(missing_ok=True)
         ids = list(self.waiting)
@@ -814,6 +985,22 @@ class Ledger:
     def __post_init__(self) -> None:
         self.crashes = {} if self.crashes is None else self.crashes
         self.empty = {} if self.empty is None else self.empty
+        # Deaths before the world, per restart set whatever the build snapshot (a new train build between two would
+        # otherwise buy a third launch): [(why, log)].
+        self.boot_deaths: dict = {}
+
+    def died_at_boot(self, key: tuple, why: str, log: str) -> int:
+        self.boot_deaths.setdefault(key, []).append((why, log))
+        return len(self.boot_deaths[key])
+
+    def boot_dead(self, key: tuple) -> str | None:
+        """Why this restart set is not launched again: it died before the world in two launches; else None."""
+        deaths = self.boot_deaths.get(key, [])
+        if len(deaths) < 2:
+            return None
+        return (f"the game died before the world in {len(deaths)} launches with restart {dict(key[2]) or 'none'} ("
+                + "; ".join(f"{why}, log {log}" for why, log in deaths[-2:])
+                + "): not launched again until the restart set changes or gpud restarts")
 
     def launched(self, key: tuple, bin_name: str, served: int, log: str) -> int:
         """Counts a group launch; how many in a row of this snapshot and set served nothing."""
@@ -850,30 +1037,112 @@ def oldest_live_wait(root: Path, now: float | None = None) -> float | None:
     return max(waits) if waits else None
 
 
-def choose(root: Path, train: Path, ledger: Ledger, now: float | None = None) -> tuple | None:
+def choose(root: Path, train: Path, ledger: Ledger, now: float | None = None,
+           hold_s: float | None = None) -> tuple | None:
     """The next launch at a session boundary: a group key, or None for the base session. Serving order decides,
-    except that a waiting live request is never left longer than LIVE_MAX_WAIT_S or MAX_GROUPS_IN_ROW group
-    launches."""
-    group = next_group(root, train)
+    held groups (`held_groups`) left out, except that a waiting live request is never left longer than
+    LIVE_MAX_WAIT_S or MAX_GROUPS_IN_ROW group launches."""
+    q = serving(root, train, now, hold_s)
+    group = None
+    for _, r in q:
+        if is_session(r):
+            try:
+                group = group_key(r, train)
+                break
+            except GpudError:
+                continue
     if group is None:
         return None
-    if bumped_session_first(load_queue(root)):
+    if bumped_session_first(q, now):
         return group
     wait = oldest_live_wait(root, now)
-    if wait is not None and (not session_first(root) or wait >= LIVE_MAX_WAIT_S
+    if wait is not None and (not is_session(q[0][1]) or wait >= LIVE_MAX_WAIT_S
                              or ledger.groups_in_row >= MAX_GROUPS_IN_ROW):
         return None
     return group
 
 
-def base_yields(root: Path, train: Path, ledger: Ledger, now: float | None = None) -> bool:
+def base_yields(root: Path, train: Path, ledger: Ledger, now: float | None = None,
+                hold_s: float | None = None) -> bool:
     """Whether the base session ends for a session request: as `choose` would decide now. A base session started
     for a live request that waited too long serves the overdue live requests first (2026-11-30 17:18: it ended
     at once, was chosen again, and booted 10+ times without serving anything)."""
-    return session_first(root) and choose(root, train, ledger, now) is not None
+    q = serving(root, train, now, hold_s)
+    return bool(q) and is_session(q[0][1]) and choose(root, train, ledger, now, hold_s) is not None
 
 
 # The daemon ------------------------------------------------------------------------------------------------------------
+
+def wait_for_ram(root: Path, locks_dir: Path, facts: dict, phys=None, need=None, sleep=time.sleep,
+                 clock=time.monotonic, max_s: float | None = None) -> float:
+    """After a launch refused for free RAM: polls every RAM_POLL_S until free RAM is over the launch floor, a stop,
+    or RAM_RETRY_S; meanwhile the `want_ram` marker stays fresh, so new builds, tests and gates wait (it goes stale
+    WANT_RAM_FRESH_S after the launch, covering its boot). The seconds waited."""
+    phys = phys or dev_throttle.phys_free_gb
+    need = need or dev_throttle.game_phys_gb
+    max_s = RAM_RETRY_S if max_s is None else max_s
+    t0 = clock()
+    said = -1e9
+    while True:
+        free, floor = phys(), need()
+        if free is None or floor <= 0 or free >= floor or (root / "stop").exists() or clock() - t0 >= max_s:
+            return clock() - t0
+        dev_throttle.want_ram(locks_dir, floor, free, len(load_queue(root)))
+        if clock() - said >= HEARTBEAT_S:
+            said = clock()
+            write_status(root, "waiting for free RAM", {**facts, "free_gb": round(free, 1), "need_gb": floor})
+        sleep(RAM_POLL_S)
+
+
+# How long a new gpud waits for one asked to stop (the `stop` file) to go before refusing to start.
+START_WAIT_S = 60.0
+
+
+def pid_running(pid) -> bool:
+    """Whether process `pid` still runs; True when that cannot be told (a pid of another user's process)."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return True
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED: it exists
+        try:
+            code = ctypes.c_ulong()
+            return not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)) or code.value == 259  # STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def start_blocker(root: Path, out=print, wait_s: float = START_WAIT_S, clock=time.monotonic, sleep=time.sleep,
+                  running=pid_running) -> dict | None:
+    """The status of a server or gpud a new gpud must not start beside, else None. A status that says stopped, or
+    whose pid has exited, blocks nothing (2026-11-30: a start seconds after a stop was refused while the old gpud's
+    status was still fresh); one asked to stop (the `stop` file) is waited for up to `wait_s`."""
+    began = clock()
+    said = False
+    while True:
+        st = dev_serve.server_alive(root)
+        if st is None or st.get("state") == "stopped" or not running(st.get("pid")):
+            return None
+        if not (root / "stop").exists() or clock() - began >= wait_s:
+            return st
+        if not said:
+            out(f"DEV gpud: waiting up to {wait_s:.0f} s for the stopping gpud (pid {st.get('pid')}) to exit")
+            said = True
+        sleep(1.0)
 
 
 def run_daemon(dev, args) -> int:
@@ -883,9 +1152,9 @@ def run_daemon(dev, args) -> int:
     d = dev_serve.dirs(root)
     train = Path(args.train)
     out = getattr(args, "out", None) or (lambda line: print(line, flush=True))
-    st = dev_serve.read_json(root / "status.json") or {}
-    if dev_serve.server_alive(root) is not None:
-        out(f"error: a server or gpud is alive already (pid {st.get('pid')}): `dev.py gpud --status`")
+    st = start_blocker(root, out)
+    if st is not None:
+        out(f"error: a server or gpud is alive already (pid {st.get('pid')}, {st.get('state')}): `dev.py gpud --status`")
         out("DEV gpud FAIL reason=running")
         return 1
     try:
@@ -1063,7 +1332,7 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
                 out(f"DEV gpud: deferred request {rid} queued again: {nxt[1]} knows its settings")
             for rid in failed:
                 out(f"DEV gpud: deferred request {rid} failed: no train build knew its settings in time")
-        key = choose(root, train, ledger)
+        key = choose(root, train, ledger, hold_s=args.group_hold_s)
         kind = "group" if key is not None else "base"
         if key is None:
             key = base_key(train, args.save)
@@ -1081,6 +1350,16 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
                 continue
             rc, reason = stopped(f"base session cannot start: {exc}", 1, launches)
             break
+        if kind == "group" and ledger.boot_dead(key):
+            why_dead = ledger.boot_dead(key)
+            ids = []
+            for p in pick_group(root, key, train):
+                r = dev_serve.read_json(p) or {"id": p.stem}
+                fail_request(root, r, why_dead)
+                p.unlink(missing_ok=True)
+                ids.append(r["id"])
+            out(f"DEV gpud: failed {', '.join(ids) or 'no request'}: {why_dead}")
+            continue
         if kind == "group" and ledger.dead(key, bin_dir.name):
             for p in pick_group(root, key, train):
                 fail_request(root, dev_serve.read_json(p) or {"id": p.stem},
@@ -1111,11 +1390,12 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
         launches += 1
         log_path = dev.DEV_DIR / f"gpud_{launches}.log"
         session = {"kind": kind, "label": bin_dir.name, "bin": str(bin_dir), "save": key[1],
-                   "restart": dict(key[2]), "key": [key[0], key[1], [list(x) for x in key[2]]]}
+                   "restart": dict(key[2]), "key": [key[0], key[1], [list(x) for x in key[2]], *key[3:]]}
         facts = {**base_facts, "session": session, "launch": launches, "log": str(log_path),
                  "base_env": base_env}
         server = dev_serve.Server(root, float("inf"), snap_dir, facts, out=out, ready_s=args.ready_s)
         server.same_spot = not args.no_same_spot
+        server.measure_max_s = float(getattr(args, "measure_max_s", 0) or 0)
         server.hold = never_wanted_hold(overrides, out)
         if server.hold is None:
             facts["never_wanted_off"] = "VICTORY_TRAINER_DIRECT is not 1 in this launch (base.env)"
@@ -1136,7 +1416,7 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
             if (root / "stop").exists():
                 return "stop requested"
             fold_now()
-            if base_yields(root, train, ledger):
+            if base_yields(root, train, ledger, hold_s=args.group_hold_s):
                 return "a session request is next"
             if tests_turn(elapsed):
                 return f"card tests waiting (pids {facts['tests_waiting']})"
@@ -1153,6 +1433,12 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
                 return f"train build {facts['train_pending']} waiting, idle {idle:.0f} s"
             if elapsed >= args.recycle_s:
                 return f"recycled after {args.recycle_s:.0f} s"
+            if elapsed - checked.get("held", -1e9) >= dev_gpudstat.HELD_SAMPLE_S:
+                # Idle with only held groups queued: the 6 h status counts it as `held`, not idle.
+                checked["held"] = elapsed
+                if held_groups(root, train, hold_s=args.group_hold_s):
+                    dev_serve._history(root, {"kind": "held", "t": round(time.time(), 1),
+                                              "s": dev_gpudstat.HELD_SAMPLE_S})
             return None
 
         if group is not None:
@@ -1164,14 +1450,32 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
 
             def pick_in_group(paths, key=key, fit=fit, group=group) -> list[Path]:
                 fold_now()
-                return [] if group.schedule.asked else [
+                return [] if group.schedule.asked or (root / "stop").exists() else [
                     p for p in pick_group(root, key, train) if fit(dev_serve.read_json(p) or {})]
+
+            stop_seen: dict = {}
+
+            def group_end(el, group=group, fit=fit, stop_seen=stop_seen) -> str | None:
+                """A stop takes no new request but lets the served ones' --seconds, --snaps-at and --until run out
+                (at most STOP_GRACE_S): a stop is not a reason to answer a cut script ok."""
+                if not (root / "stop").exists():
+                    return "group served" if group.done(el, fit) else None
+                owed = group.owed(el)
+                if not owed:
+                    return "stop requested"
+                stop_seen.setdefault("at", el)
+                if el - stop_seen["at"] >= STOP_GRACE_S:
+                    return f"stop requested; {len(owed)} request(s) cut after {STOP_GRACE_S:.0f} s"
+                if not stop_seen.get("said"):
+                    stop_seen["said"] = True
+                    out(f"DEV gpud: stop asked; letting {', '.join(owed)} finish their session script "
+                        f"(at most {STOP_GRACE_S:.0f} s)")
+                return None
 
             server.pick = pick_in_group
             server.defer = group.defer
             server.requeue = unfold
-            server.should_end = lambda el, group=group, fit=fit: (
-                "stop requested" if (root / "stop").exists() else "group served" if group.done(el, fit) else None)
+            server.should_end = group_end
         else:
             cap = args.recycle_s + 300
 
@@ -1232,29 +1536,40 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
                 os.environ["CARGO_TARGET_DIR"] = old_target
         if short_of_ram is not None:
             # Not a crash: nothing started. No crash or empty-launch count; the same pick is tried again.
-            out(f"DEV gpud: launch {launches} not started ({short_of_ram}); trying again in {RAM_RETRY_S:.0f} s")
-            for _ in range(int(RAM_RETRY_S / HEARTBEAT_S)):
-                write_status(root, "waiting for free RAM", {**base_facts, "launch": launches, "why": short_of_ram})
-                time.sleep(HEARTBEAT_S)
+            out(f"DEV gpud: launch {launches} not started ({short_of_ram}); trying again once RAM is free "
+                f"(new builds, tests and gates wait meanwhile)")
+            waited = wait_for_ram(root, dev.LOCKS_DIR, {**base_facts, "launch": launches, "why": short_of_ram})
+            out(f"DEV gpud: free RAM after {waited:.0f} s; launching")
             continue
+        dev_throttle.clear_want_ram(dev.LOCKS_DIR)
         reset = before is not None and after is not None and after > before
         fatal = (server.ended or {}).get("how") == "fatal"
         kind_end, why = classify_end(reset, server.fatal if fatal else None, stats.get("died_why"))
         if reset:
             why = f"driver reset (resets {before} -> {after})"
         culprit = server.job.req["id"] if server.job is not None else None
+        culprit_req = dict(server.job.req) if server.job is not None else None
         server.abandon(why or "the session ended while serving it")
         if group is not None:
-            group.finish(session_numbers(stats, log_path, key, bin_dir, server.ended), why, culprit)
+            group.finish(session_numbers(stats, log_path, key, bin_dir, server.ended), why, culprit,
+                         at_s=float((server.ended or {}).get("at_s") or server.elapsed))
         out(f"DEV gpud: launch {launches} ended: boot_s={float(stats.get('boot_s') or 0):.1f} "
             f"served={len(server.served)} ({(server.ended or {}).get('why') or why or 'cap'})")
         if kind_end == "gpu":
-            rc, reason = stopped(f"{why}: stop game runs and tell the coordinator; log {log_path}", 1, launches)
+            parked = park_gpu_end(root, why, log_path, key if kind != "base" else None, culprit_req, train)
+            if parked:
+                out(f"DEV gpud: parked {', '.join(parked)} ({why}): answered as failed, not launched again")
+            rc, reason = stopped(f"{why}: stop game runs and tell the coordinator; log {log_path}"
+                                 + (f"; parked {', '.join(parked)}" if parked else ""), 1, launches)
             if reset:
                 out(f"WARNING: the GPU driver reset during a gpud launch ({before} -> {after}).")
             break
         if kind_end == "crash":
             n = ledger.crashed(key, bin_dir.name)
+            if kind == "group" and server.world_at is None:
+                b = ledger.died_at_boot(key, why, str(log_path))
+                out(f"DEV gpud: launch {launches} died before the world ({why}): "
+                    + ("its group gets one more launch" if b < 2 else "its group is failed, not launched again"))
             out(f"DEV gpud: launch {launches} crashed ({why}; request in hand {culprit or 'none'}); "
                 f"{bin_dir.name} with restart {dict(key[2]) or 'none'} crashed {n}x: carrying on")
             if kind == "base":

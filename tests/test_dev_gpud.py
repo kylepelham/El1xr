@@ -15,7 +15,9 @@ TOOLS = Path(__file__).resolve().parents[1] / "tools"
 if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 
+import dev_abab  # noqa: E402
 import dev_gpud  # noqa: E402
+import dev_pair  # noqa: E402
 import dev_serve  # noqa: E402
 from test_dev_early import window  # noqa: E402
 from test_dev_serve import Game, pace, png, saved  # noqa: E402
@@ -30,6 +32,13 @@ def no_commit_floor(monkeypatch):
 
 # The setting names the tests' live requests use, as a real exe holds its settings table's names.
 NAMES = b"VICTORY_AVICTORY_BVICTORY_CVICTORY_KEEP"
+
+
+@pytest.fixture(autouse=True)
+def _no_group_hold(monkeypatch):
+    """Group launches at once unless a test holds them (`GROUP_HOLD_S`)."""
+    monkeypatch.setattr(dev_gpud, "GROUP_HOLD_S", 0.0)
+    monkeypatch.setattr(dev_gpud, "AGE_S", float("inf"))  # test requests are queued at t=1000: not aged unless a test says
 
 
 def worktree(path: Path, exe: bytes = b"exe1", launcher: bytes = b"ps1", age_s: float = 3600) -> Path:
@@ -171,6 +180,7 @@ def server(tmp_path, root):
     s = dev_serve.Server(root, float("inf"), tmp_path / "snaps", {"log": "x"}, out=lambda line: None)
     s.ready = True
     s.early_s = 0.0
+    s.place_check = False
     return s
 
 
@@ -687,7 +697,7 @@ def test_a_crash_in_a_group_fails_that_group_once_retries_the_rest_once_and_gpud
     assert result(root, reqs["live"]["id"])["ok"]
     a, b, c, d = (result(root, reqs[k]["id"]) for k in "abcd")
     assert "unhandled_exception_0xc0000005" in b["error"] and "group with" not in b["error"]
-    assert not a["ok"] and f"game died in group with {reqs['b']['id']}" in a["error"]
+    assert a["ok"] and any(f"with {reqs['b']['id']} in hand" in n for n in a["notes"]), "served whole: it stands"
     assert not c["ok"] and "unhandled_exception" in c["error"]
     assert not d["ok"] and "crashed in two launches" in d["error"], "not launched a third time"
     st = json.loads((root / "status.json").read_text())
@@ -1012,8 +1022,18 @@ def test_a_base_session_busy_with_live_asks_still_hands_the_card_to_waiting_test
 
 
 def test_a_launch_refused_for_want_of_ram_is_tried_again_not_counted_as_a_crash(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(dev_gpud, "RAM_RETRY_S", 0.03)
+    import dev_throttle
+    monkeypatch.setattr(dev_gpud, "RAM_POLL_S", 0.001)
     monkeypatch.setattr(dev_gpud, "HEARTBEAT_S", 0.01)
+    monkeypatch.setattr(dev_throttle, "game_phys_gb", lambda: 8.0)
+    polls = []
+    marker = []
+
+    def phys():
+        polls.append(1)
+        marker.append(dev_throttle.gpud_wants_ram(tmp_path / "locks"))
+        return 3.1 if len(polls) % 3 else 9.0
+    monkeypatch.setattr(dev_throttle, "phys_free_gb", phys)
     devs, reqs = [], {}
 
     def script(n, mon, game):
@@ -1035,6 +1055,9 @@ def test_a_launch_refused_for_want_of_ram_is_tried_again_not_counted_as_a_crash(
     assert result(root, reqs["a"]["id"])["ok"], "four refusals, then served"
     assert "crashed" not in out and "served nothing" not in out
     assert out.count("not started (gpud refused: PC free RAM") == 4
+    assert len(polls) == 12 and out.count("free RAM after") == 4, "relaunched the poll RAM crossed 8 GB, not 30 s on"
+    w = next(m for m in marker if m)
+    assert w["need_gb"] == 8.0 and w["free_gb"] == 3.1 and w["queued"] == 1, "builds saw gpud waiting for RAM"
 
 
 def test_status_stays_fresh_while_a_launch_makes_room_and_boots(tmp_path):
@@ -1059,8 +1082,9 @@ def test_status_stays_fresh_while_a_launch_makes_room_and_boots(tmp_path):
         until(lambda st: st["updated"] > first["updated"], "rewritten while nothing is fed")
         mon.feed("mapped at 0x0\n", 1.0)
         until(lambda st: st["state"] == "boot", "the server's own status from the first text")
-        boot = until(lambda st: True, "")
-    assert dev_serve.read_json(status)["state"] == "boot" and boot["state"] == "boot", "no 'starting' after it"
+    # The heartbeat has stopped: every later read (each retried while a write renames over it, `until`) says boot.
+    for _ in range(5):
+        assert until(lambda st: True, "status.json readable")["state"] == "boot", "no 'starting' after it"
 
 
 def test_gpud_taking_the_card_back_lets_handed_over_tests_finish_and_stops_only_hangers(tmp_path, monkeypatch):
@@ -1144,7 +1168,7 @@ DS = "2026-11-29T13:00:00Z  INFO victory_hle::modules::dstorage: dstorage: last 
 def test_abab_specs_live_switches_only_and_its_worst_case():
     import dev_abab
     spec = dev_abab.parse_spec("VICTORY_A=0,1")
-    assert spec == {"name": "VICTORY_A", "values": ["0", "1"], "segments": 4, "segment_s": 20.0, "drop_s": 5.0}
+    assert spec == {"name": "VICTORY_A", "values": ["0", "1"], "segments": 8, "segment_s": 15.0, "drop_s": 5.0}
     assert dev_abab.parse_spec("VICTORY_PIN=1,2,3|4,5,6", 6, 30)["values"] == ["1,2,3", "4,5,6"]
     assert dev_abab.parse_spec("VICTORY_A=,1")["values"] == ["", "1"], "an empty A is the launch's own value"
     for text, seg, seg_s, why in (("VICTORY_A=1", 4, 20, "two different"), ("VICTORY_A=1,1", 4, 20, "two different"),
@@ -1163,8 +1187,8 @@ def test_abab_specs_live_switches_only_and_its_worst_case():
         dev_abab.check_live("VICTORY_S", [kinds])
     req = {"measure_s": 0, "settle": "none", "snap": True, "abab": spec}
     assert dev_gpud.worst_s(req) == (dev_serve.SEND_WAIT_S + 10 + dev_serve.SNAP_WAIT_S
-                                     + 4 * (20 + dev_serve.SNAP_WAIT_S))
-    assert dev_gpud.estimate_s(req) > 4 * 20
+                                     + 9 * (20 + dev_serve.SNAP_WAIT_S)), "8 segments and a warm-up"
+    assert dev_gpud.estimate_s(req) > 8 * 15
     with pytest.raises(dev_serve.AskError, match="leave out --measure"):
         dev_serve.make_request("j", None, {}, 0, True, 20, 600, abab=spec)
     with pytest.raises(dev_serve.AskError, match="--set, --unset or --restart"):
@@ -1214,8 +1238,9 @@ def test_an_abab_request_settles_once_then_flips_the_switch_each_segment(tmp_pat
     assert [(x["side"], x["value"], x["measure"]["windows"], x["grep"]) for x in ab["segments"]] == [
         ("A", "0", 2, 1), ("B", "1", 2, 1), ("A", "0", 2, 1), ("B", "1", 2, 1)], "the drop leaves out the 99 fps window"
     assert ab["sides"]["A"]["fps"] == 30.0 and ab["sides"]["B"]["fps"] == 40.0
-    assert ab["sides"]["B-A"] == {"fps": 10.0, "p50_ms": 0.0, "p99_ms": 10.0, "over100": 2, "grep": 0,
-                                  "fps_within_spread": False}
+    assert ab["sides"]["B-A"] == {"fps": 10.0, "fps_pct": 33.3, "p50_ms": 0.0, "p99_ms": 10.0, "over100": 2,
+                                  "over100_per_min": 6.0, "grep": 0, "fps_within_spread": False}
+    assert ab["verdict"]["verdict"] == "KEEP" and ab["verdict"]["n"] == 2 and not ab["warmup"]
     assert len(res["snaps"]) == 4 and all(Path(p).is_file() for p in res["snaps"])
     assert Path(res["snaps"][1]).name.startswith("seg2B-") and res["picture"] == "clear"
     table = (root / "results" / r["id"] / "abab.txt").read_text()
@@ -1223,7 +1248,77 @@ def test_an_abab_request_settles_once_then_flips_the_switch_each_segment(tmp_pat
     grep = (root / "results" / r["id"] / "grep.txt").read_text().splitlines()
     assert grep[0].startswith("[segment 1 A VICTORY_A=0] ") and grep[1].startswith("[segment 2 B VICTORY_A=1] ")
     line = dev_serve.result_fields(res)
-    assert "abab=VICTORY_A segments=4 A_fps=30.0 B_fps=40.0 dfps=+10.0 dp99=+10.0" in line
+    assert "abab=VICTORY_A segments=4 verdict=KEEP paired=+28.8%[+28.8,+28.8] A_fps=30.0 B_fps=40.0 dfps=+10.0" in line
+    assert "verdict: KEEP paired +28.8%" in table
+
+
+def _seg(side, fps, dropped=None, noisy=False, picture="clear", secs=10.0):
+    return {"side": side, "value": "0" if side != "B" else "1", "measure": {"windows": 2, "secs": secs, "fps": fps,
+            "p50_ms": 30.0, "p99_ms": 50.0, "p99_med_ms": 40.0, "max_ms": 60.0, "over100": 0},
+            "dropped": dropped, "noisy": noisy, "picture": picture, "grep": 0}
+
+
+def test_abab_verdict_is_the_paired_test_with_a_95_interval():
+    segs = [_seg(s, f) for s, f in zip("ABABABAB", (30, 33, 30.5, 33.2, 29.8, 32.6, 30.1, 33.4))]
+    v = dev_abab.verdict(segs, dev_abab.sides(segs))
+    assert v["verdict"] == "KEEP" and v["n"] == 4 and 8 < v["mean_pct"] < 11
+    lo, hi = v["ci95_pct"]
+    assert 0 < lo < v["mean_pct"] < hi, "the interval holds the mean and clears zero"
+    # A 1% change in 8 segments is not a KEEP: under the 5.5% live floor.
+    small = [_seg(s, f) for s, f in zip("ABABABAB", (30, 30.3, 30.1, 30.4, 29.9, 30.2, 30, 30.3))]
+    assert dev_abab.verdict(small, dev_abab.sides(small))["verdict"] == "INCONCLUSIVE"
+    slower = [_seg(s, f) for s, f in zip("ABABABAB", (33, 30, 33.5, 30.2, 32.8, 29.9, 33.1, 30))]
+    assert dev_abab.verdict(slower, dev_abab.sides(slower))["verdict"] == "DROP"
+    # Wide same-side spread: the mean clears the floor but not twice its standard error.
+    wild = [_seg(s, f) for s, f in zip("ABABABAB", (30, 40, 30, 28, 30, 39, 30, 29))]
+    assert dev_abab.verdict(wild, dev_abab.sides(wild))["verdict"] == "INCONCLUSIVE"
+
+
+def test_abab_verdict_invalid_without_two_brackets_and_noisy_segments_left_out():
+    unmeasured = [_seg("A", 30), {**_seg("B", 0), "measure": {"windows": 0}}, _seg("A", 30), _seg("B", 36)]
+    v = dev_abab.verdict(unmeasured, dev_abab.sides(unmeasured))
+    assert v["verdict"] == "INVALID" and "1 B segment" in v["why"][0]
+    segs = [_seg(s, f, noisy=(i == 3)) for i, (s, f) in enumerate(zip("ABABAB", (30, 33, 30, 20, 30, 33)))]
+    v = dev_abab.verdict(segs, dev_abab.sides(segs))
+    assert v["n"] == 2 and v["mean_pct"] > 9, "the noisy B (20 fps) is not judged"
+    assert any("1 segment(s) left out" in w for w in v["why"])
+    # The warm-up is neither side nor bracket.
+    warm = [_seg("W", 10)] + [_seg(s, f) for s, f in zip("ABAB", (30, 33, 30, 33))]
+    assert dev_abab.sides(warm)["A"]["segments"] == 2 and dev_abab.paired(warm)["n"] == 2
+
+
+def test_abab_keep_refused_when_b_drops_more_draws_or_looks_dark():
+    segs = [_seg(s, f, dropped=(0.0 if s == "A" else 12.0)) for s, f in zip("ABABABAB", (30, 33) * 4)]
+    sides = dev_abab.sides(segs)
+    assert sides["B-A"]["dropped"] == 12.0
+    v = dev_abab.verdict(segs, sides)
+    assert v["verdict"] == "INCONCLUSIVE" and "drops more draws" in v["why"][-1]
+    same = [_seg(s, f, dropped=0.2) for s, f in zip("ABABABAB", (30, 33) * 4)]
+    assert dev_abab.verdict(same, dev_abab.sides(same))["verdict"] == "KEEP"
+    dark = [_seg(s, f, picture=("dark" if s == "B" else "clear")) for s, f in zip("ABABABAB", (30, 33) * 4)]
+    assert dev_abab.verdict(dark, dev_abab.sides(dark))["verdict"] == "INCONCLUSIVE"
+
+
+def test_abab_flip_records_warmup_drops_and_load_per_segment():
+    spec = {**dev_abab.parse_spec("VICTORY_A=0,1", 2, 10), "warmup": True}
+    f = dev_abab.Flip(spec)
+    seg = f.start(0.0, 1)
+    assert seg.side == "W" and seg.value == "0" and f.more
+    f.dropped(9.0, 6.0)
+    f.state = "snap"
+    seg = f.start(12.0, 2)
+    assert seg.side == "A" and seg.value == "0"
+    f.dropped(0.0, 13.0)
+    f.dropped(1.0, 18.0)
+    f.load(2.5, 19.0)
+    seg = f.start(24.0, 3)
+    assert seg.side == "B" and seg.value == "1" and not f.more
+    res = f.result()
+    assert res["warmup"] and [s["side"] for s in res["segments"]] == ["W", "A", "B"]
+    assert res["segments"][1]["dropped"] == 1.0, "only lines inside the measured part (not 13 s, 1 s after the change)"
+    assert res["segments"][1]["noisy"] and res["segments"][1]["others_cores"] == 2.5
+    assert res["verdict"]["verdict"] == "INVALID"
+    assert any(r.endswith("warm-up") for r in res["table"]) and any(r.endswith("noisy") for r in res["table"])
 
 
 def test_an_abab_change_the_game_refuses_fails_the_request_with_the_segments_so_far(tmp_path):
@@ -1255,7 +1350,7 @@ def test_ask_abab_queues_one_request_and_refuses_restart_switches_and_old_server
     assert dev.main(["ask", "--abab", "VICTORY_A=0,1", "--teleport=1,2,3", "--segment-s", "15", "--submit"]) == 0
     rid = capsys.readouterr().out.strip().splitlines()[-1]
     q = json.loads((tmp_path / "serve" / "queue" / f"{rid}.json").read_text())
-    assert q["abab"] == {"name": "VICTORY_A", "values": ["0", "1"], "segments": 4, "segment_s": 15.0, "drop_s": 5.0}
+    assert q["abab"] == {"name": "VICTORY_A", "values": ["0", "1"], "segments": 8, "segment_s": 15.0, "drop_s": 5.0}
     assert q["set"] == {"VICTORY_A": "0"} and q["snap"] and q["settle"] == "streaming"
     for argv, why in ((["--abab", "VICTORY_R=0,1"], "Apply::Restart"),
                       (["--abab", "VICTORY_S=0,1"], "shader/pipeline"),
@@ -1362,7 +1457,7 @@ def test_the_serve_loop_writes_its_states_and_requests_to_the_history(tmp_path):
     now = [5000.0]
     s = dev_serve.Server(root, float("inf"), tmp_path / "snaps", {"log": "x", "launch": 3}, out=lambda line: None,
                          clock=lambda: now[0])
-    s.ready = True
+    s.ready, s.place_check = True, False
     game = Game(root)
     r = submit(root, script="teleport=1,2,3", snap=False)
     now[0] = 5010.0
@@ -1692,13 +1787,19 @@ def test_fold_moves_live_restart_switches_to_sets_only_for_requests_with_numbers
     own_build = dev_fold.fold(_sreq({"VICTORY_B": "0"}, build="mine"), KINDS, train=False)
     assert own_build["session"]["build"] == "mine", "its own build still needs its own launch"
     for req, why in ((_sreq({"VICTORY_R": "1", "VICTORY_S": "1"}), None),
-                     (_sreq({"VICTORY_B": "1"}, measure_s=0), "numbers of its own"),
+                     (_sreq({"VICTORY_B": "1"}, measure_s=0), "numbers, PNG or --grep of its own"),
                      (_sreq({"VICTORY_B": "1"}, seconds=90.0), "timeline"),
                      (_sreq({"VICTORY_B": "1"}, until="steady+20"), "timeline"),
                      (_sreq({"VICTORY_B": "1"}, snaps_at=[60.0]), "timeline"),
                      (_sreq({"VICTORY_B": "1"}, at_boot=True), "at boot")):
         assert dev_fold.fold(req, KINDS) is None, req
         assert why is None or why in dev_fold.why_not(req)
+    snap = {**_sreq({"VICTORY_B": "1"}, measure_s=0), "snap": True}
+    assert dev_fold.fold(snap, KINDS)["folded"] == {"VICTORY_B": "1"}, "judged by its own PNG"
+    assert dev_fold.fold({**snap, "grep": "x"}, KINDS)["folded"] == {"VICTORY_B": "1"}, "--grep: its own window"
+    grep_only = {**_sreq({"VICTORY_B": "1", "VICTORY_R": "1"}, measure_s=0), "grep": "my counter"}
+    g = dev_fold.fold(grep_only, KINDS)
+    assert g["set"]["VICTORY_B"] == "1" and g["session"]["restart"] == {"VICTORY_R": "1"}, "SPEED: grep folds too"
     abab = _sreq({"VICTORY_B": "1"}, measure_s=0)
     abab["abab"] = {"name": "VICTORY_C"}
     assert dev_fold.fold(abab, KINDS)["folded"] == {"VICTORY_B": "1"}
@@ -1800,3 +1901,684 @@ def test_a_folded_switch_the_game_refuses_goes_back_at_boot(tmp_path, monkeypatc
     r = result(root, reqs["a"]["id"])
     assert r["ok"], r
     assert r["log"].endswith("gpud_2.log") and r["session"]["restart"] == {"VICTORY_B": "1"}
+
+
+# Group hold: batching on a timeout ---------------------------------------------------------------------------------
+
+
+def _session_req(root, job, at, restart=None, **kw):
+    return submit_at(root, at, job=job, settle="none", measure=2,
+                     session={**SESSION, "restart": restart or {"VICTORY_R": "1"}}, **kw)
+
+
+def test_a_group_waits_for_three_requests_or_its_timeout_while_live_requests_are_served(tmp_path, monkeypatch):
+    monkeypatch.setattr(dev_gpud, "GROUP_HOLD_S", 600.0)
+    root = tmp_path / "serve"
+    train = worktree(tmp_path / "train")
+    ledger = dev_gpud.Ledger()
+    t0 = 100000.0
+    a = _session_req(root, "ja", t0)
+    live = submit_at(root, t0 + 1, job="jl", sets={"VICTORY_A": "1"}, measure=2)
+    key = dev_gpud.group_key(a, train)
+    held = dev_gpud.held_groups(root, train, t0 + 60)
+    assert held[key] == {"requests": 1, "jobs": ["ja"], "oldest_s": 60, "left_s": 540}
+    assert dev_gpud.choose(root, train, ledger, now=t0 + 60) is None, "the base session serves the live one meanwhile"
+    assert not dev_gpud.base_yields(root, train, ledger, now=t0 + 60)
+    assert [r["id"] for _, r in dev_gpud.serving(root, train, t0 + 60)] == [live["id"]]
+    _session_req(root, "jb", t0 + 120)
+    assert dev_gpud.choose(root, train, ledger, now=t0 + 130) is None, "two of two jobs with room: still held"
+    _session_req(root, "jc", t0 + 140)
+    assert dev_gpud.choose(root, train, ledger, now=t0 + 150) == key, "three: it launches"
+    assert dev_gpud.held_groups(root, train, t0 + 150) == {}
+    assert dev_gpud.choose(root, train, ledger, now=t0 + 150, hold_s=0) == key
+
+
+def test_a_held_group_launches_after_its_timeout_when_its_jobs_are_full_or_bumped(tmp_path, monkeypatch):
+    monkeypatch.setattr(dev_gpud, "GROUP_HOLD_S", 600.0)
+    root = tmp_path / "serve"
+    train = worktree(tmp_path / "train")
+    ledger = dev_gpud.Ledger()
+    t0 = time.time()
+    a = _session_req(root, "ja", t0)
+    submit_at(root, t0 + 5, job="jl", sets={"VICTORY_A": "1"}, measure=2)  # other work: the hold applies
+    key = dev_gpud.group_key(a, train)
+    assert dev_gpud.choose(root, train, ledger, now=t0 + 599) is None
+    assert dev_gpud.choose(root, train, ledger, now=t0 + 600) == key, "the oldest waited GROUP_HOLD_S"
+    other = _session_req(root, "jb", t0 + 1, restart={"VICTORY_R": "2"})
+    okey = dev_gpud.group_key(other, train)
+    assert okey in dev_gpud.held_groups(root, train, t0 + 10)
+    _session_req(root, "jb", t0 + 2, restart={"VICTORY_R": "2"})
+    assert okey not in dev_gpud.held_groups(root, train, t0 + 10), "jb has 2 queued: it can add no more"
+    third = _session_req(root, "jc", t0 + 3, restart={"VICTORY_R": "3"})
+    tkey = dev_gpud.group_key(third, train)
+    assert tkey in dev_gpud.held_groups(root, train, t0 + 10)
+    assert dev_gpud.bump(root, third["id"])
+    assert tkey not in dev_gpud.held_groups(root, train, t0 + 10), "a bumped request skips the hold"
+    assert dev_gpud.choose(root, train, ledger, now=t0 + 10) == tkey
+
+
+def test_gpud_status_names_a_held_group(tmp_path, monkeypatch):
+    monkeypatch.setattr(dev_gpud, "GROUP_HOLD_S", 600.0)
+    root = tmp_path / "serve"
+    train = worktree(tmp_path / "train")
+    _session_req(root, "ja", time.time() - 30)
+    submit_at(root, time.time(), job="jl", sets={"VICTORY_A": "1"}, measure=2)
+    text = "\n".join(dev_gpud.status_lines(root, train))
+    assert "held group" in text and "1 request(s) of ja" in text and "launches by 3 requests or in 5" in text
+
+
+def test_gpud_holds_a_lone_group_request_while_live_work_is_served_then_launches_it_rather_than_idle(
+        tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(dev_gpud, "GROUP_HOLD_S", 600.0)
+    reqs = []
+
+    def script(n, mon, game):
+        root = mon.server.root
+        if n == 1:
+            reqs.append(_session_req(root, "ja", time.time()))
+            reqs.append(submit_at(root, time.time(), job="jl", sets={"VICTORY_A": "1"}, measure=2))
+            serve_some(mon, game, n=12)
+            assert mon.ended and mon.ended["why"] == "a session request is next", "no live work left: not idle"
+            return {"boot_s": 20.0}
+        if n == 2:
+            serve_some(mon, game, n=40)
+            return {"boot_s": 20.0}
+        (root / "stop").write_text("stop")
+        serve_some(mon, game, n=1)
+        return {"boot_s": 20.0}
+
+    rc, root, launches = daemon(tmp_path, monkeypatch, script)
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert [x["restart"] for x in launches][:2] == [None, "1"]
+    live, lone = result(root, reqs[1]["id"]), result(root, reqs[0]["id"])
+    assert live["ok"] and live["log"].endswith("gpud_1.log"), "served while the group was held"
+    assert lone["ok"] and lone["log"].endswith("gpud_2.log"), "then the held group, well before its 10 min"
+
+
+# A launch that removed the device: its requests are parked, never launched again -------------------------------------
+
+
+def test_a_group_launch_that_removes_the_device_parks_its_session_key_and_a_restart_does_not_launch_it(
+        tmp_path, monkeypatch, capsys):
+    import contextlib
+    dev = load_dev()
+    root = tmp_path / "serve"
+    monkeypatch.setattr(dev, "SERVE_DIR", root)
+    monkeypatch.setattr(dev, "DEV_DIR", tmp_path / "dev")
+    monkeypatch.setattr(dev, "LOCKS_DIR", tmp_path / "locks")
+    monkeypatch.setattr(dev, "acquire_gpu_lock", lambda tag, timeout_s=0.0, clear_tests=True: contextlib.nullcontext())
+    train = worktree(tmp_path / "train")
+    bad = {**SESSION, "restart": {"VICTORY_R": "0"}}
+    a = submit(root, measure=5, session=bad)
+    b = submit(root, measure=5, session=bad)
+    other = submit(root, measure=5, session={**SESSION, "restart": {"VICTORY_R": "2"}})
+    launches = []
+
+    def fake_bench(args, overrides, log_path, snap_dir, what):
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text("x", encoding="utf-8")
+        launches.append(overrides.get("VICTORY_R"))
+        if len(launches) == 1:
+            return {"boot_s": 0.0, "died_why": "device_removed"}, 87, 88, 0
+        (root / "stop").write_text("stop")
+        mon = args.monitor
+        mon.server.ready = True
+        mon.feed(window(), 30.0)
+        return {"boot_s": 20.0}, 88, 88, 0
+
+    monkeypatch.setattr(dev, "run_bench", fake_bench)
+    assert dev.main(["gpud", "--train", str(train)]) == 1
+    out = capsys.readouterr().out
+    assert launches == ["0"], "it died at boot of the VICTORY_R=0 group"
+    for r in (a, b):
+        res = json.loads((root / "results" / f"{r['id']}.json").read_text())
+        assert not res["ok"] and "device removed or driver reset" in res["error"] and "gpud_1.log" in res["error"]
+        assert "not launched again" in res["error"] and res["gpu_end"].startswith("driver reset (resets 87 -> 88)")
+        assert (root / "parked" / f"{r['id']}.json").exists()
+        assert not (root / "queue" / f"{r['id']}.json").exists() and not (root / "queue" / f"{r['id']}.taken").exists()
+    assert (root / "queue" / f"{other['id']}.json").exists(), "another session key stays"
+    st = json.loads((root / "status.json").read_text())
+    assert "parked" in st["stopped"] and a["id"] in st["stopped"]
+    assert f"parked {a['id']}, {b['id']}" in out or f"parked {b['id']}, {a['id']}" in out
+    (root / "status.json").unlink()  # the stopped daemon's pid is this test's own, still alive
+    rc = dev.main(["gpud", "--train", str(train)])
+    assert rc == 0, capsys.readouterr().out[-1500:]
+    assert launches[1:] and "0" not in launches[1:], "the restart never launches the parked set again"
+
+
+def test_park_gpu_end_parks_the_request_in_hand_of_a_base_session_only(tmp_path):
+    root = tmp_path / "serve"
+    train = worktree(tmp_path / "train")
+    dev_serve.dirs(root)
+    hand = submit(root, sets={"VICTORY_A": "1"}, measure=5)
+    (root / "queue" / f"{hand['id']}.json").rename(root / "queue" / f"{hand['id']}.taken")
+    dev_serve.write_result(root, {"id": hand["id"], "ok": False, "error": "game died: device_removed", "game": ["x"]})
+    waiting = submit(root, sets={"VICTORY_A": "2"}, measure=5)
+    ids = dev_gpud.park_gpu_end(root, "game died: device_removed", tmp_path / "gpud_3.log", None, hand, train)
+    assert ids == [hand["id"]]
+    res = json.loads((root / "results" / f"{hand['id']}.json").read_text())
+    assert not res["ok"] and res["game"] == ["x"] and "gpud_3.log" in res["error"]
+    assert json.loads((root / "parked" / f"{hand['id']}.json").read_text())["id"] == hand["id"]
+    assert not (root / "queue" / f"{hand['id']}.taken").exists()
+    assert (root / "queue" / f"{waiting['id']}.json").exists()
+
+
+# picture=dark: a lit sky over flat black geometry (heapcap r10, VICTORY_XMEM_OWN_SEARCH=1) ------------------------
+
+
+def _frame(path, lower="flat", sky=210):
+    import numpy as np
+    from PIL import Image
+    rng = np.random.default_rng(7)
+    h, w = 270, 480
+    a = np.full((h, w, 3), sky, np.uint8)
+    a[: h // 3] = np.clip(sky + rng.normal(0, 6, (h // 3, w, 1)), 0, 255).astype(np.uint8)
+    if lower == "flat":
+        a[h // 3:] = (18, 22, 34)
+    elif lower == "textured":
+        a[h // 3:] = np.clip(30 + rng.normal(0, 12, (h - h // 3, w, 1)), 0, 255).astype(np.uint8)
+    else:
+        a[h // 3:] = np.clip(120 + rng.normal(0, 25, (h - h // 3, w, 1)), 0, 255).astype(np.uint8)
+    Image.fromarray(a).save(path)
+    return path
+
+
+def test_a_lit_sky_over_flat_black_geometry_is_picture_dark_and_textured_shadow_is_not(tmp_path):
+    flat = dev_serve.picture_facts(_frame(tmp_path / "flat.png"))
+    assert flat["picture"] == "dark" and flat["dark_share"] == 1.0 and flat["sky"] >= 200
+    assert dev_serve.picture(_frame(tmp_path / "shadow.png", "textured")) == "clear", "real shadow keeps texture"
+    assert dev_serve.picture(_frame(tmp_path / "dusk.png", "flat", sky=60)) == "clear", "a dark sky: night, a room"
+    assert dev_serve.picture(_frame(tmp_path / "day.png", "lit")) == "clear"
+
+
+HEAPCAP = Path("E:/Gta6/AnyXboxX-coord/serve/results")
+BROKEN = HEAPCAP / "20261130T183409796-heapcap" / "snap-0076s-f7086.png"
+GOOD = HEAPCAP / "20261130T190535196-heapcap" / "snap-0041s-f4000.png"
+
+
+@pytest.mark.skipif(not (BROKEN.is_file() and GOOD.is_file()), reason="heapcap r10's PNGs are on the game PC only")
+def test_the_real_black_world_png_is_dark_and_a_good_one_is_clear():
+    broken = dev_serve.picture_facts(BROKEN)
+    assert broken["picture"] == "dark" and broken["dark_share"] > 0.35, broken
+    good = dev_serve.picture_facts(GOOD)
+    assert good["picture"] == "clear" and good["dark_share"] < 0.1, good
+
+
+def test_an_abab_side_far_darker_than_the_other_is_called_dark():
+    import dev_abab
+    flip = dev_abab.Flip(dev_abab.parse_spec("VICTORY_A=0,1"))
+    for i, share in enumerate((0.05, 0.4, 0.06, 0.42)):
+        seg = flip.start(10.0 * i, i)
+        seg.picture, seg.dark_share = "clear", share
+    assert dev_abab.dark_side(flip, dev_serve.DARK_JUMP) == "B"
+    assert [s.picture for s in flip.segments] == ["clear", "dark", "clear", "dark"]
+    assert [s["dark_share"] for s in flip.result()["segments"]] == [0.05, 0.4, 0.06, 0.42]
+    same = dev_abab.Flip(dev_abab.parse_spec("VICTORY_A=0,1"))
+    for i, share in enumerate((0.3, 0.35, 0.3, 0.33)):
+        seg = same.start(10.0 * i, i)
+        seg.picture, seg.dark_share = "clear", share
+    assert dev_abab.dark_side(same, dev_serve.DARK_JUMP) is None
+
+
+def test_a_dark_snap_is_noted_in_the_result(tmp_path):
+    root = tmp_path / "serve"
+    s = server(tmp_path, root)
+    game = Game(root)
+    r = submit(root, sets={"VICTORY_A": "1"}, snap=True)
+    s.feed(window(), 30.0)
+    s.feed(game.answer(), 31.0)
+    s.feed("", 32.0)
+    game.answer()
+    (tmp_path / "snaps").mkdir(exist_ok=True)
+    s.feed(saved(_frame(tmp_path / "snaps" / "snap-1.png")), 33.0)
+    res = result(root, r["id"])
+    assert res["picture"] == "dark" and res["dark_share"] == 1.0
+    assert any("picture=dark" in n for n in res["notes"])
+
+
+# Aging: nothing waits much past an hour ------------------------------------------------------------------------
+
+
+def test_an_aged_request_goes_ahead_of_newer_fps_requests_and_skips_the_hold(tmp_path, monkeypatch):
+    monkeypatch.setattr(dev_gpud, "AGE_S", 2400.0)
+    monkeypatch.setattr(dev_gpud, "GROUP_HOLD_S", 600.0)
+    root = tmp_path / "serve"
+    train = worktree(tmp_path / "train")
+    ledger = dev_gpud.Ledger()
+    t0 = 200000.0
+    old = _session_req(root, "glassfix", t0, priority="diag")
+    for i in range(3):
+        submit_at(root, t0 + 600 + i, job=f"j{i}", sets={"VICTORY_A": "1"}, measure=2, priority="fps")
+    key = dev_gpud.group_key(old, train)
+    assert dev_gpud.choose(root, train, ledger, now=t0 + 700) is None, "fps live requests first while young"
+    assert key in dev_gpud.held_groups(root, train, t0 + 500)
+    at = t0 + dev_gpud.AGE_S
+    assert dev_gpud.load_queue(root, at)[0][1]["id"] == old["id"], "aged: first in serving order"
+    assert dev_gpud.held_groups(root, train, at) == {}
+    assert dev_gpud.choose(root, train, ledger, now=at) == key, "it beats the live rules, as a bump does"
+    assert dev_gpud.base_yields(root, train, ledger, now=at)
+    live = _queue_live_only(tmp_path / "live")
+    assert [r["id"] for _, r in dev_gpud.load_queue(live, 300000.0)][0].endswith("old"), "aged live first too"
+
+
+def _queue_live_only(root):
+    dev_serve.dirs(root)
+    for i, (at, prio) in enumerate(((300000.0 - 2500, "diag"), (300000.0 - 10, "fps"))):
+        req = dev_serve.make_request("old" if i == 0 else "new", None, {"VICTORY_A": "1"}, 0.0, False, 2.0, 600.0,
+                                     now=at, priority=prio)
+        dev_serve.queue_request(root, req)
+    return root
+
+
+def test_gpud_status_shows_the_oldest_wait(tmp_path):
+    root = tmp_path / "serve"
+    train = worktree(tmp_path / "train")
+    submit_at(root, time.time() - 1500, sets={"VICTORY_A": "1"}, measure=2)
+    text = "\n".join(dev_gpud.status_lines(root, train))
+    assert "queue: 1, oldest waited 25 min (aged past" in text
+
+
+def test_recover_keeps_the_answer_of_a_group_request_already_served(tmp_path):
+    root = tmp_path / "serve"
+    dev_serve.dirs(root)
+    served, hand = submit(root, measure=5), submit(root, measure=5)
+    for r in (served, hand):
+        os.replace(root / "queue" / f"{r['id']}.json", root / "queue" / f"{r['id']}.taken")
+    (root / "results" / served["id"]).mkdir()
+    (root / "results" / served["id"] / "partial.json").write_text(json.dumps(
+        {"id": served["id"], "ok": True, "error": None, "measure": {"fps": 31}}), encoding="utf-8")
+    assert sorted(dev_gpud.recover(root)) == sorted([served["id"], hand["id"]])
+    s = json.loads((root / "results" / f"{served['id']}.json").read_text())
+    assert s["ok"] and s["measure"]["fps"] == 31 and "no launch numbers" in s["notes"][-1]
+    h = json.loads((root / "results" / f"{hand['id']}.json").read_text())
+    assert not h["ok"] and "gpud stopped while serving it" in h["error"]
+
+
+def test_gpud_measure_max_s_caps_a_long_measure_and_says_so(tmp_path):
+    root = tmp_path / "serve"
+    s = server(tmp_path, root)
+    s.measure_max_s = 30.0
+    game = Game(root)
+    r = submit(root, sets={"VICTORY_A": "1"}, measure=90)
+    s.feed(window(), 30.0)
+    s.feed(game.answer(), 31.0)
+    for t in range(36, 70, 5):
+        s.feed(pace(), float(t))
+    res = result(root, r["id"])
+    assert res["ok"] and res["measure_capped"] == {"asked_s": 90.0, "measured_s": 30.0}
+    assert res["phases_s"]["measure"] <= 35
+    short = submit(root, sets={"VICTORY_A": "1"}, measure=20)
+    game.answer()
+    s.feed(window(), 80.0)
+    s.feed(game.answer(), 81.0)
+    for t in range(86, 110, 5):
+        s.feed(pace(), float(t))
+    assert "measure_capped" not in result(root, short["id"])
+
+
+def test_a_new_gpud_starts_beside_a_stopped_or_exited_one_and_waits_for_a_stopping_one(tmp_path):
+    root = tmp_path / "serve"
+    root.mkdir()
+
+    def status(state, pid=4242):
+        (root / "status.json").write_text(json.dumps({"pid": pid, "state": state, "updated": time.time()}))
+
+    status("stopped")
+    assert dev_gpud.start_blocker(root, running=lambda pid: True) is None, "status says stopped"
+    status("serving")
+    assert dev_gpud.start_blocker(root, running=lambda pid: False) is None, "its pid has exited"
+    assert dev_gpud.start_blocker(root, running=lambda pid: True)["pid"] == 4242, "a live gpud blocks"
+    (root / "stop").write_text("")
+    t = [0.0]
+    alive = {"n": 3}
+
+    def running(pid):
+        alive["n"] -= 1
+        return alive["n"] > 0
+
+    said = []
+    assert dev_gpud.start_blocker(root, said.append, clock=lambda: t[0],
+                                  sleep=lambda s: t.__setitem__(0, t[0] + s), running=running) is None
+    assert t[0] == 2.0 and "waiting up to 60 s" in said[0], "a stopping gpud is waited for"
+    assert dev_gpud.start_blocker(root, said.append, wait_s=5, clock=lambda: t[0],
+                                  sleep=lambda s: t.__setitem__(0, t[0] + s), running=lambda pid: True)["pid"] == 4242
+    assert not dev_gpud.pid_running(2 ** 30) and dev_gpud.pid_running(os.getpid())
+
+
+# `ask --pair` (tools/dev_pair.py) ------------------------------------------------------------------------------------
+
+
+def test_a_pair_is_a_warm_up_and_abba_launches_that_never_share_a_launch(tmp_path):
+    root = tmp_path / "serve"
+    train = worktree(tmp_path / "train")
+    spec = dev_pair.parse_spec("VICTORY_S=0,1", 4)
+    assert dev_pair.order(4) == ["W", "A", "B", "B", "A"] and dev_pair.order(2) == ["W", "A", "B"]
+    for text, n, why in (("VICTORY_S=0,1", 3, "even"), ("VICTORY_S=0,1", 10, "even"), ("VICTORY_S=1", 4, "two")):
+        with pytest.raises(dev_pair.PairError, match=why):
+            dev_pair.parse_spec(text, n)
+    sess = {"build": "train", "save": "house_spawn", "restart": {"VICTORY_R": "1"}, "until": "", "seconds": 0.0}
+    base = dev_serve.make_request("j", "teleport=1,2,3", {}, 0.0, True, 30.0, 600.0, now=5000.0, session=sess)
+    with pytest.raises(dev_pair.PairError, match="--measure"):
+        dev_pair.requests({**base, "measure_s": 0}, spec)
+    reqs = dev_pair.requests(base, spec)
+    assert [(r["pair"]["arm"], r["session"]["restart"]["VICTORY_S"]) for r in reqs] == [
+        ("W", "1"), ("A", "0"), ("B", "1"), ("B", "1"), ("A", "0")]
+    assert all(r["session"]["restart"]["VICTORY_R"] == "1" for r in reqs) and reqs[2]["id"] == base["id"] + "-p2"
+    for r in reqs:
+        dev_serve.queue_request(root, r)
+    plain = submit(root, session={**sess, "restart": {"VICTORY_R": "1", "VICTORY_S": "0"}}, measure=5)
+    keys = [dev_gpud.group_key(r, train) for r in reqs]
+    assert len(set(keys)) == 5 and dev_gpud.group_key(plain, train) not in keys
+    assert dev_gpud.pick_group(root, keys[1], train) == [root / "queue" / f"{reqs[1]['id']}.json"], \
+        "the A launch takes neither the other A launch nor a plain request of the same value"
+    assert dev_gpud.hold_of(root, [reqs[1]], time.time(), 600.0) is None, "a pair launch is never held for joiners"
+    assert [r["id"] for _, r in dev_gpud.load_queue(root) if r.get("pair")] == [r["id"] for r in reqs], "in order"
+    assert "j already has 2 queued" in dev_serve.queue_full(root, "j"), "the pair counts once, the plain one once"
+
+
+def _answer(fps, age=600.0):
+    return {"ok": True, "measure": {"windows": 6, "fps": fps}, "launch_age_s": age}
+
+
+def test_a_pair_is_judged_b_against_the_a_launches_around_it(tmp_path):
+    manifest = {"id": "p", "name": "VICTORY_S", "values": ["0", "1"],
+                "launches": [{"id": f"r{i}", "arm": a} for i, a in enumerate(dev_pair.order(4))]}
+    results = {"r0": _answer(20.0), "r1": _answer(30.0), "r2": _answer(33.0), "r3": _answer(33.6), "r4": _answer(30.4)}
+    j = dev_pair.judge(manifest, results)
+    v = j["verdict"]
+    assert v["verdict"] == "KEEP" and v["n"] == 2 and 9 < v["mean_pct"] < 11 and not j["pending"]
+    assert v["ci95_pct"][0] < v["mean_pct"] < v["ci95_pct"][1]
+    assert "verdict: KEEP" in dev_pair.lines(j)[-1] and "launch_age_s=600.0" in dev_pair.lines(j)[1]
+    pending = dev_pair.judge(manifest, {**results, "r3": None})
+    assert pending["verdict"]["verdict"] == "INVALID" and pending["pending"] == ["r3"]
+    failed = dev_pair.judge(manifest, {**results, "r2": {"ok": False}})
+    assert failed["verdict"]["verdict"] == "INVALID", "one B launch left: not judged"
+
+
+def test_ask_pair_queues_the_launches_and_pair_result_judges_them(tmp_path, monkeypatch, capsys):
+    dev = load_dev()
+    root = tmp_path / "serve"
+    monkeypatch.setattr(dev, "SERVE_DIR", root)
+    assert dev.main(["ask", "--pair", "VICTORY_S=0,1", "--measure", "30", "--teleport=1,2,3", "--submit"]) == 0
+    pid = capsys.readouterr().out.strip().splitlines()[-1]
+    queued = sorted(p.stem for p in (root / "queue").glob("*.json"))
+    assert queued == sorted([pid] + [f"{pid}-p{i}" for i in range(1, 5)])
+    manifest = dev_pair.read_manifest(root, pid)
+    assert [x["arm"] for x in manifest["launches"]] == ["W", "A", "B", "B", "A"]
+    assert dev.main(["ask", "--pair-result", pid]) == 2
+    assert "PENDING" in capsys.readouterr().out
+    for x, fps in zip(manifest["launches"], (20.0, 30.0, 33.0, 33.6, 30.4)):
+        dev_serve.write_result(root, {"id": x["id"], **_answer(fps)})
+    assert dev.main(["ask", "--pair-result", pid]) == 0
+    out = capsys.readouterr().out
+    assert f"DEV ask PASS pair={pid} VICTORY_S verdict=KEEP paired=+" in out
+    assert dev.main(["ask", "--pair", "VICTORY_S=0,1", "--submit"]) == 1
+    assert "--measure" in capsys.readouterr().out
+    monkeypatch.setattr(dev.dev_serve, "server_alive", lambda root: {"pid": 7, "daemon": "gpud", "features": ["abab"]})
+    assert dev.main(["ask", "--pair", "VICTORY_S=0,1", "--measure", "30", "--submit", "--save", "x"]) == 1
+    assert "predates --pair" in capsys.readouterr().out
+
+
+# The game's real `snap saved` line: ANSI colour codes around `path=` (2026-11-30: none was matched).
+def ansi_saved(path):
+    return (f"\x1b[2m2026-11-30T21:24:17.184166Z\x1b[0m \x1b[32m INFO\x1b[0m \x1b[2mvictory_gpu::snap\x1b[0m"
+            f"\x1b[2m:\x1b[0m snap saved \x1b[3mpath\x1b[0m\x1b[2m=\x1b[0m{path} \x1b[3mframe\x1b[0m\x1b[2m=\x1b[0m5003\n")
+
+
+def test_scheduled_snaps_match_the_games_coloured_line_even_split_across_reads(tmp_path):
+    import dev_session
+    game_dir = tmp_path / "gpud_snaps"
+    shot = png(game_dir / "snap-0062s-f5003.png")
+    server = types.SimpleNamespace(ready=True, job=None, exiting_at=None, ended=None, fatal=None, seq=0,
+                                   sent=[], said=[])
+    server._send = server.sent.append
+    server.out = server.said.append
+    s = dev_session.Schedule([62.0, 64.0])
+    s.feed(PAD_START, 10.0, server)
+    s.feed("", 71.0, server)
+    assert server.sent == [], "pad clock 61 s"
+    server.job = object()
+    s.feed("", 72.0, server)
+    assert server.sent == [], "a request in hand: never inside one"
+    server.job = None
+    s.feed("", 100.0, server)
+    assert server.sent == [["snap"]] and s.asked == (62.0, 100.0)
+    line = ansi_saved(shot)
+    s.feed(line[:90], 100.5, server)
+    s.feed(line[90:], 101.0, server)
+    assert s.taken[62.0]["path"] == str(shot), "the coloured line, split over two reads, is matched"
+    assert s.taken[62.0]["late_s"] == 28.0, "sent 28 s after its time (a request was in hand): it says so"
+    assert s.asked == (64.0, 101.0), "the next goes at once, not 30 s later"
+    s.feed(ansi_saved(png(game_dir / "snap-0064s-f5010.png")), 102.0, server)
+    assert not s.pending and s.taken[64.0]["path"].endswith("snap-0064s-f5010.png")
+    got = s.answer({"session": {"snaps_at": [62.0, 64.0]}}, tmp_path / "results" / "r")
+    assert [Path(g["path"]).name for g in got] == ["session-62s.png", "session-64s.png"]
+    assert all(Path(g["path"]).is_file() for g in got)
+
+
+def test_a_session_with_timed_snaps_gets_the_launchs_snaps_copied_before_the_next_launch_empties_them(tmp_path):
+    import dev_session
+    root = tmp_path / "serve"
+    game_dir = tmp_path / "dev" / "gpud_snaps"
+    shots = [png(game_dir / f"snap-00{s}s-f{s}0.png") for s in (20, 30, 40)]
+    log = tmp_path / "gpud_3.log"
+    log.write_text("".join(ansi_saved(p) for p in shots) + ansi_saved(game_dir / "gone.png"), encoding="utf-8")
+    req = {"id": "t-job", "session": {**SESSION, "restart": {"VICTORY_SNAP_EVERY_S": "10"}}}
+    assert dev_session.timed_every(req) == 10.0
+    assert dev_session.timed_every({"session": {"restart": {"VICTORY_SNAP_EVERY_S": "86400"}}}) == 0.0
+    group = dev_gpud.Group(root, ("b", "s", ()))
+    group.waiting["t-job"] = {"result": {"id": "t-job", "ok": True}, "req": req}
+    group.finish({"log": str(log), "ended": "group served"}, at_s=50.0)
+    r = result(root, "t-job")
+    t = r["session_timed_snaps"]
+    assert r["ok"] and t["count"] == 3 and t["every_s"] == 10.0 and t["first"][0] == "snap-0020s-f200.png"
+    assert sorted(p.name for p in (root / "results" / "t-job" / "timed").iterdir()) == [p.name for p in shots]
+    for p in shots:
+        p.unlink()
+    assert (root / "results" / "t-job" / "timed" / shots[0].name).is_file(), "the copies outlive the game's folder"
+
+
+def test_a_stop_lets_the_served_requests_session_script_end_and_fails_one_it_cuts(tmp_path, monkeypatch, capsys):
+    """modux, 2026-11-30: a stop at 38 s cut a --seconds 240 session (its VICTORY_MENU_V2_DRIVE ran to 218 s) and
+    the request was answered ok."""
+    monkeypatch.setattr(dev_gpud, "STOP_GRACE_S", 100.0)
+    sess = {**SESSION, "seconds": 120.0}
+    reqs, seen = {}, {}
+
+    def script(n, mon, game):
+        root = mon.server.root
+        if n == 1:
+            reqs["a"] = submit_at(root, time.time(), session=sess, settle="none")
+            serve_some(mon, game, n=1)
+            return {"boot_s": 28.0}
+        if n == 2:
+            serve_some(mon, game, n=3)
+            assert (root / "results" / reqs["a"]["id"] / "partial.json").exists()
+            reqs["late"] = submit_at(root, time.time(), session=sess, settle="none")
+            (root / "stop").write_text("stop")
+            mon.feed("", 38.0)
+            seen["at_38"] = mon.ended
+            seen["taken"] = mon.server.job
+            mon.feed("", 121.0)
+            seen["at_121"] = mon.ended
+            return {"boot_s": 28.0}
+        return {"boot_s": 28.0}
+
+    rc, root, launches = daemon(tmp_path, monkeypatch, script)
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert seen["at_38"] is None and seen["taken"] is None, "the stop takes no new request and cuts nothing yet"
+    assert "letting" in out and seen["at_121"]["why"] == "stop requested"
+    assert result(root, reqs["a"]["id"])["ok"], "its 120 s ran out before the launch ended"
+    assert not (root / "results" / f"{reqs['late']['id']}.json").exists(), "the later one waits in the queue"
+
+
+def test_a_session_cut_before_its_script_ended_is_answered_failed(tmp_path):
+    root = tmp_path / "serve"
+    req = {"id": "m-modux", "session": {**SESSION, "seconds": 240.0, "snaps_at": [200.0]}}
+    group = dev_gpud.Group(root, ("b", "s", ()))
+    group.waiting["m-modux"] = {"result": {"id": "m-modux", "ok": True}, "req": req}
+    assert group.owed(38.0) == ["m-modux"]
+    group.finish({"ended": "stop requested; 1 request(s) cut after 300 s"}, at_s=38.0)
+    r = result(root, "m-modux")
+    assert not r["ok"] and "before its script ended: its --seconds 240 not reached" in r["error"]
+    assert "1 of its --snaps-at not taken (200 s)" in r["error"]
+    group.waiting["m-modux"] = {"result": {"id": "m-modux", "ok": True}, "req": {**req, "session": SESSION}}
+    group.finish({"ended": "group served"}, at_s=38.0)
+    assert result(root, "m-modux")["ok"]
+
+
+def test_builds_wait_while_gpud_waits_for_ram_to_launch_even_with_builds_free(tmp_path, monkeypatch):
+    import dev_throttle
+    locks = tmp_path / "locks"
+    assert dev_throttle.gpud_wants_ram(locks) is None
+    dev_throttle.want_ram(locks, 12.0, 4.2, 3)
+    assert dev_throttle.gpud_wants_ram(locks)["queued"] == 3
+    assert dev_throttle.gpud_wants_ram(locks, now=time.time() + 31) is None, "a stale marker is a gpud gone"
+    said, t = [], [0.0]
+    left = iter([{"need_gb": 12.0, "free_gb": 4.2, "queued": 3}] * 3 + [None])
+    waited = dev_throttle.wait_for_gpud_ram(locks, "build", said.append, sleep=lambda s: t.__setitem__(0, t[0] + s),
+                                            clock=lambda: t[0], wants=lambda: next(left))
+    assert waited == 6.0 and "the game goes first" in said[0] and "going on after waiting 6s" in said[-1]
+    said.clear()
+    waited = dev_throttle.wait_for_gpud_ram(locks, "build", said.append, sleep=lambda s: t.__setitem__(0, t[0] + s),
+                                            clock=lambda: t[0], max_s=10.0)
+    assert waited >= 10.0 and "over 10 s" in said[-1], "RAM held by something else: builds go on after max_s"
+    dev = load_dev()
+    monkeypatch.setattr(dev, "LOCKS_DIR", locks)
+    monkeypatch.setattr(dev, "builds_free", lambda: True)
+    monkeypatch.setattr(dev_throttle, "WANT_RAM_POLL_S", 0.01)
+    dev_throttle.want_ram(locks, 12.0, 4.2, 3)
+    took = []
+
+    def launch_soon():
+        time.sleep(0.2)
+        dev_throttle.clear_want_ram(locks)
+    import threading
+    th = threading.Thread(target=launch_soon)
+    th.start()
+    began = time.monotonic()
+    with dev.build_slot("build")():
+        took.append(time.monotonic() - began)
+    th.join()
+    assert took[0] >= 0.15, "the slot was taken only after gpud launched"
+
+
+def test_ask_measures_only_when_asked_and_no_measure_wins(tmp_path, monkeypatch, capsys):
+    dev = load_dev()
+    root = tmp_path / "serve"
+    monkeypatch.setattr(dev, "SERVE_DIR", root)
+
+    def asked(*argv):
+        assert dev.main(["ask", "--teleport=1,2,3", "--submit", *argv]) == 0
+        rid = capsys.readouterr().out.strip().splitlines()[-1]
+        q = root / "queue" / f"{rid}.json"
+        measure = json.loads(q.read_text())["measure_s"]
+        q.unlink()
+        return measure
+
+    assert asked() == 0.0, "a visual request has no measure phase unless it asks"
+    assert asked("--priority", "diag") == 0.0
+    assert asked("--measure", "20") == 20.0
+    assert asked("--measure", "20", "--no-measure", "--priority", "diag") == 0.0
+
+
+def test_a_group_whose_game_dies_before_the_world_gets_one_retry_then_a_clear_failure(tmp_path, monkeypatch, capsys):
+    """lowmem, 2026-11-30 (gpud_6.log): a launch died exit_1 at 2.5 s, before the world."""
+    reqs = {}
+
+    def script(n, mon, game):
+        root = mon.server.root
+        if n == 1:
+            reqs["a"] = submit_at(root, time.time(), session=SESSION, settle="none")
+            serve_some(mon, game)
+            return {"boot_s": 28.0}
+        if n in (2, 3):
+            mon.feed("booting\n", 2.5)
+            return {"boot_s": 0.0, "died_s": 2.5, "died_why": "exit_1"}
+        (root / "stop").write_text("stop")
+        serve_some(mon, game, n=1)
+        return {"boot_s": 26.0}
+
+    rc, root, launches = daemon(tmp_path, monkeypatch, script)
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert [x["restart"] for x in launches] == [None, "1", "1", None], "one retry, then not launched again"
+    a = result(root, reqs["a"]["id"])
+    assert not a["ok"] and "died before the world in 2 launches with restart {'VICTORY_R': '1'}" in a["error"]
+    assert "exit_1" in a["error"] and "gpud_2.log" in a["error"] and "gpud_3.log" in a["error"]
+    assert "its group gets one more launch" in out and "its group is failed, not launched again" in out
+    ledger = dev_gpud.Ledger()
+    key = ("b", "s", (("VICTORY_R", "1"),))
+    ledger.died_at_boot(key, "exit_1", "l1")
+    assert ledger.boot_dead(key) is None
+    ledger.died_at_boot(key, "exit_1", "l2")
+    assert "l1" in ledger.boot_dead(key) and not ledger.dead(key, "other-snapshot"), "whatever the build snapshot"
+
+
+def test_the_six_hour_status_splits_the_wall_and_counts_served_per_hour(tmp_path):
+    import dev_gpudstat
+    root = tmp_path / "serve"
+    root.mkdir()
+    now = 100000.0
+    h = 3600.0
+    ev = [
+        {"kind": "state", "state": "boot", "t0": now - 7 * h, "t1": now - 6 * h + 60, "launch": 1},
+        {"kind": "state", "state": "settling", "t0": now - 6 * h + 60, "t1": now - 6 * h + 120, "launch": 1},
+        {"kind": "state", "state": "serving", "t0": now - 6 * h + 120, "t1": now - 3 * h, "launch": 1},
+        {"kind": "state", "state": "idle", "t0": now - 3 * h, "t1": now - 3 * h + 600, "launch": 1},
+        {"kind": "state", "state": "exiting", "t0": now - 3 * h + 600, "t1": now - 3 * h + 630, "launch": 1},
+        {"kind": "state", "state": "waiting for free RAM", "t0": now - 3 * h + 630, "t1": now - 2 * h, "launch": 2},
+        {"kind": "held", "t": now - 3 * h + 100, "s": 10.0},
+        {"kind": "held", "t": now - 3 * h + 110, "s": 10.0},
+        {"kind": "held", "t": now - 7 * h, "s": 10.0},
+    ] + [{"kind": "request", "t": now - 6 * h + 200 + i * 900, "served_s": 30.0} for i in range(4)] + [
+        {"kind": "request", "t": now - 100, "served_s": 60.0},
+        {"kind": "request", "t": now - 50, "requeued": True, "served_s": 5.0}]
+    (root / "history.jsonl").write_text("".join(json.dumps(e) + "\n" for e in ev))
+    status = {"state": "holding never wanted", "state_since": now - 2 * h, "launch": 3, "served": 0}
+    s = dev_gpudstat.six_hours(dev_gpudstat.read_history(root, now - 6 * h), status, now)
+    w = s["wall"]
+    assert w["boot"] == 60 and w["serving"] == 3 * h - 120 and w["exit"] == 30 and w["ram_refused"] == h - 630
+    assert w["held"] == 20 and w["idle"] == 580, "held samples come out of idle"
+    assert w["settle"] == 60 + 2 * h, "settling and the never wanted hold"
+    assert s["per_h"] == [4, 0, 0, 0, 0, 1] and s["served"] == 5 and s["game_s"] == 180
+    lines = dev_gpudstat.six_hour_lines(root, status, now=now)
+    assert lines[0].startswith("last 6 h wall min (of 360.0): serving 178.0 boot 1.0 settle 121.0 exit 0.5 idle 9.7 "
+                               "held 0.3 ram_refused 49.5")
+    assert lines[1] == "last 6 h served per hour, oldest first: 4 0 0 0 0 1 (5 served, 3.0 min inside requests)"
+
+
+def test_grep_requests_differing_in_a_live_switch_share_one_launch_each_with_its_own_value(tmp_path, monkeypatch,
+                                                                                            capsys):
+    """SPEED (2026-11-30 22:10): --grep requests folded too; R stays at boot, B goes per request."""
+    reqs, seen = {}, []
+
+    def script(n, mon, game):
+        root = mon.server.root
+        if n == 1:
+            _table(tmp_path / "train")
+            for name, v in (("off", "0"), ("on", "1")):
+                reqs[name] = submit_at(root, time.time(), settle="none", snap=False, grep="my counter",
+                                       session={**SESSION, "restart": {"VICTORY_R": "1", "VICTORY_B": v}})
+            serve_some(mon, game, n=2)
+            return {"boot_s": 20.0}
+        if n == 2:
+            Path(mon.server.facts["log"]).write_text(window() + "my counter 7\n", encoding="utf-8")
+            serve_some(mon, game, n=10)
+            seen.extend(game.seen)
+            return {"boot_s": 20.0}
+        (root / "stop").write_text("stop")
+        serve_some(mon, game, n=1)
+        return {"boot_s": 20.0}
+
+    rc, root, launches = daemon(tmp_path, monkeypatch, script)
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert [x["restart"] for x in launches][:3] == [None, "1", None], "one launch for both arms"
+    off, on = (result(root, reqs[k]["id"]) for k in ("off", "on"))
+    assert off["ok"] and on["ok"] and off["folded"] == {"VICTORY_B": "0"} and on["folded"] == {"VICTORY_B": "1"}
+    assert off["log"] == on["log"] and off["session"]["restart"] == {"VICTORY_R": "1"}
+    assert "session_grep" not in off, "a whole-launch grep would mix the arms"
+    assert any("set VICTORY_B=0" in x for x in seen) and any("set VICTORY_B=1" in x for x in seen)

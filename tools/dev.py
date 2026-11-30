@@ -34,6 +34,7 @@ import dev_longrun
 import dev_look
 import dev_mlrun
 import dev_multilive
+import dev_pair
 import dev_profile
 import dev_png
 import dev_prewarm
@@ -275,13 +276,19 @@ def wait_for_game_room(name: str) -> float:
 
 @contextlib.contextmanager
 def _slot_with_room(name: str) -> Iterator[None]:
-    """One build slot, taken only while no game run is short of commit or RAM (rechecked once it is held:
-    a writer queued for a slot may get it while a game run starts)."""
+    """One build slot, taken only while no game run is short of commit or RAM and gpud is not waiting for free RAM
+    to launch (even with `builds_free`: the game wins RAM); rechecked once it is held: a writer queued for a slot may
+    get it while a game run starts."""
     tag = f"{JOB or 'main'}:{name}"
+    out = lambda line: print(line, flush=True)  # noqa: E731
+    began = time.monotonic()
     while True:
         wait_for_game_room(name)
+        left = max(0.0, dev_throttle.WANT_RAM_MAX_S - (time.monotonic() - began))
+        dev_throttle.wait_for_gpud_ram(LOCKS_DIR, name, out=out, max_s=left)
         with dev_throttle.build_slot(LOCKS_DIR, tag):
-            if builds_free() or dev_throttle.room_short(LOCKS_DIR / GPU_LOCK.name) is None:
+            room = builds_free() or dev_throttle.room_short(LOCKS_DIR / GPU_LOCK.name) is None
+            if room and (left <= 0 or dev_throttle.gpud_wants_ram(LOCKS_DIR) is None):
                 yield
                 return
         time.sleep(dev_throttle.COMMIT_POLL_S)
@@ -1246,7 +1253,7 @@ def cmd_gpud(args: argparse.Namespace) -> int:
 
 def _ask_session(args: argparse.Namespace) -> dict | None:
     times = dev_session.parse_times(args.snaps_at)
-    if not (args.build or args.save or args.restart or args.until or args.seconds or times):
+    if not (args.build or args.save or args.restart or args.until or args.seconds or times or args.pair):
         return None
     if args.build and args.build != "train":
         build = dev_gpud.build_dir(args.build)
@@ -1259,6 +1266,54 @@ def _ask_session(args: argparse.Namespace) -> dict | None:
             "restart": parse_overrides(args.restart), "until": args.until or "",
             "seconds": max(float(args.seconds or 0), dev_session.least_seconds(times)), **(
                 {"snaps_at": times} if times else {}), **({"at_boot": True} if getattr(args, "at_boot", False) else {})}
+
+
+def _pair_answer(pair_id: str) -> int:
+    """`ask --pair-result ID`: the pair's launches so far and its verdict (exit 2 while any is pending)."""
+    manifest = dev_pair.read_manifest(SERVE_DIR, pair_id)
+    if manifest is None:
+        print(f"DEV ask FAIL reason=no_pair id={pair_id} ({SERVE_DIR / 'pairs'} has no such pair)")
+        return 1
+    results = {x["id"]: dev_serve.read_json(SERVE_DIR / "results" / f"{x['id']}.json") for x in manifest["launches"]}
+    j = dev_pair.judge(manifest, results)
+    for line in dev_pair.lines(j):
+        print(f"  {line}")
+    v = j["verdict"]
+    ci = f" paired={v['mean_pct']:+.1f}%[{v['ci95_pct'][0]:+.1f},{v['ci95_pct'][1]:+.1f}]" if "ci95_pct" in v else ""
+    if j["pending"]:
+        print(f"DEV ask PENDING pair={pair_id} pending={len(j['pending'])}/{len(j['launches'])}")
+        return 2
+    print(f"DEV ask PASS pair={pair_id} {j['name']} verdict={v['verdict']}{ci}")
+    return 0
+
+
+def _ask_pair(args: argparse.Namespace, req: dict, alive: dict | None) -> int:
+    """`ask --pair`: queue the pair's launches (tools/dev_pair.py), then wait for them unless --submit."""
+    try:
+        reqs = dev_pair.requests(req, dev_pair.parse_spec(args.pair, args.launches))
+    except dev_pair.PairError as exc:
+        print(f"error: {exc}")
+        print("DEV ask FAIL reason=request")
+        return 1
+    if alive is not None and "pair" not in (alive.get("features") or []):
+        print(f"error: the running gpud (pid {alive.get('pid')}) predates --pair: it would merge the launches of one "
+              "arm. Ask the coordinator to deploy it.")
+        print("DEV ask FAIL reason=no_pair")
+        return 1
+    dev_pair.write_manifest(SERVE_DIR, reqs)
+    for r in reqs:
+        dev_serve.queue_request(SERVE_DIR, r)
+    pair_id = reqs[0]["id"]
+    if args.submit:
+        print(f"DEV ask SUBMITTED pair={pair_id} launches={len(reqs)} (collect with --pair-result {pair_id})")
+        print(pair_id)
+        return 0
+    for r in reqs:
+        print(f"DEV ask: queued {r['id']} ({r['pair']['arm']})", flush=True)
+        if dev_serve.wait_result(SERVE_DIR, r["id"], args.timeout, out=lambda line: print(line, flush=True)) is None:
+            print(f"DEV ask FAIL reason=no_answer id={r['id']}")
+            return 1
+    return _pair_answer(pair_id)
 
 
 def _print_answer(result: dict, rid: str, total: float | None) -> int:
@@ -1286,6 +1341,8 @@ def _print_answer(result: dict, rid: str, total: float | None) -> int:
 def cmd_ask(args: argparse.Namespace) -> int:
     """`dev.py ask`: queue one request for gpud (or `dev.py serve`) and wait for its answer; `--submit` returns at
     once with its id, `--wait ID` and `--result ID` collect it."""
+    if args.pair_result:
+        return _pair_answer(args.pair_result)
     if args.result:
         result = dev_serve.read_json(SERVE_DIR / "results" / f"{args.result}.json")
         if result is None:
@@ -1315,7 +1372,8 @@ def cmd_ask(args: argparse.Namespace) -> int:
         if args.abab:
             abab = dev_abab.parse_spec(args.abab, args.segments, args.segment_s)
             dev_abab.check_live(abab["name"], [dev_warm.apply_kinds(REPO_ROOT), dev_warm.apply_kinds(Path(args.train))])
-        req = dev_serve.make_request(JOB or "main", script, sets, args.steady, snap, args.measure, args.timeout,
+        req = dev_serve.make_request(JOB or "main", script, sets, args.steady, snap,
+                                     0.0 if args.no_measure else args.measure, args.timeout,
                                      settle=args.settle, priority=args.priority, unset=args.unset, snaps=args.snaps,
                                      grep=args.grep, session=_ask_session(args), abab=abab)
     except (ValueError, OSError) as exc:
@@ -1344,6 +1402,8 @@ def cmd_ask(args: argparse.Namespace) -> int:
         return 1
     began = time.monotonic()
     try:
+        if args.pair:
+            return _ask_pair(args, req, alive)
         dev_serve.queue_request(SERVE_DIR, req)
     except dev_serve.UnsafeRequest as exc:
         print(f"error: {exc}")
@@ -1721,9 +1781,9 @@ def write_verdict(
 def train_verdict(plan: dev_train.Plan, done: dict[int, dict[str, object]], train_dir: Path) -> int:
     text, rows, sources = write_verdict(plan, done, train_dir)
     print(text, end="")
-    counts = {v: sum(1 for r in rows if r["verdict"] == v) for v in ("KEEP", "DROP", "INCONCLUSIVE")}
+    counts = {v: sum(1 for r in rows if r["verdict"] == v) for v in ("KEEP", "DROP", "INCONCLUSIVE", "INVALID")}
     print(f"DEV train-verdict PASS rows={len(rows)} keep={counts['KEEP']} drop={counts['DROP']} "
-          f"inconclusive={counts['INCONCLUSIVE']} floors={'repeats' if sources else 'defaults'} "
+          f"inconclusive={counts['INCONCLUSIVE']} invalid={counts['INVALID']} floors={'repeats' if sources else 'defaults'} "
           f"verdict={train_dir / 'verdict.md'} (suggestions)")
     return 0
 
@@ -2469,7 +2529,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_ask.add_argument("--snap", action="store_true", help="One PNG once steady (the default; --no-snap for none).")
     p_ask.add_argument("--no-snap", action="store_true", help="No PNG: every request answers with one as proof unless this is given.")
-    p_ask.add_argument("--measure", type=float, default=0.0, metavar="S", help="Measure S s of pacing windows.")
+    p_ask.add_argument("--measure", type=float, default=0.0, metavar="S",
+                       help="Measure S s of pacing windows (none unless given: a visual or diag question needs none).")
+    p_ask.add_argument("--no-measure", action="store_true",
+                       help="No measure phase, even with --measure (for wrappers that add one; SPEED.md 4).")
     p_ask.add_argument("--timeout", type=float, default=900.0, help="Give up after this long (queue wait included).")
     p_ask.add_argument("--submit", action="store_true", help="Queue it and print its id at once (no waiting).")
     p_ask.add_argument("--wait", metavar="ID", help="Wait for a submitted request's answer (--timeout).")
@@ -2496,11 +2559,18 @@ def build_parser() -> argparse.ArgumentParser:
                        help="One-request ABAB of a Live switch: one teleport and settle, then --segments segments of "
                             "--segment-s s, the switch A, B, A, B, ...; each segment measured and snapped "
                             "(tools/dev_abab.py). A|B when a value holds commas.")
-    p_ask.add_argument("--segments", type=int, default=dev_abab.SEGMENTS, help="With --abab: how many segments (4).")
+    p_ask.add_argument("--segments", type=int, default=dev_abab.SEGMENTS, help="With --abab: how many segments (8, plus a warm-up when not settled).")
     p_ask.add_argument("--segment-s", type=float, default=dev_abab.SEGMENT_S,
-                       help="With --abab: each segment's seconds (20; the first 5 s after a change are not measured).")
+                       help="With --abab: each segment's seconds (15; the first 5 s after a change are not measured).")
     p_ask.add_argument("--train", default=str(dev_gpud.DEFAULT_TRAIN),
                        help="With --abab: the train worktree whose settings table also tells Live switches.")
+    p_ask.add_argument("--pair", metavar="VICTORY_X=A,B",
+                       help="OFF/ON of a restart-only or shader-key switch over launches of its own: a warm-up launch "
+                            "with B, then --launches launches in ABBA order, each measured (--measure); judged by "
+                            "--pair-result (tools/dev_pair.py).")
+    p_ask.add_argument("--launches", type=int, default=dev_pair.LAUNCHES,
+                       help="With --pair: judged launches, even, 2 to 8 (4: A B B A), after the warm-up.")
+    p_ask.add_argument("--pair-result", metavar="ID", help="A --pair's launches so far and its verdict (exit 2: pending).")
     p_ask.set_defaults(func=cmd_ask)
 
     p_gpud = sub.add_parser("gpud", help="The one GPU owner: serves `dev.py ask` requests (tools/dev_gpud.py).")
@@ -2515,8 +2585,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_gpud.add_argument("--group-cap-s", type=float, default=900.0, help="A group session's cap beyond its seconds.")
     p_gpud.add_argument("--lock-wait-s", type=float, default=4 * 3600.0, help="Wait this long for the gpu file lock.")
     p_gpud.add_argument("--ready-s", type=float, default=dev_serve.READY_S, help="As serve --ready-s.")
+    p_gpud.add_argument("--group-hold-s", type=float, default=dev_gpud.GROUP_HOLD_S,
+                        help=f"Hold a group launch until it has {dev_gpud.GROUP_MIN} requests, its jobs can add no more, "
+                             "or its oldest has waited this long (0: launch at once).")
     p_gpud.add_argument("--no-fold", action="store_true",
                         help="Launch every session request's restart set as asked (no Live switch set per request).")
+    p_gpud.add_argument("--measure-max-s", type=float, default=0.0,
+                        help="Measure a request at most this long (0: as asked); its answer says measure_capped.")
     p_gpud.add_argument("--no-same-spot", action="store_true",
                         help="Teleport and settle every request, even one placing the player where the last left them.")
     add_bench_args(p_gpud)
@@ -2590,7 +2665,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     mode.add_argument(
         "--verdict", action="store_true",
-        help="KEEP/DROP/INCONCLUSIVE per set (and live arm) against the baseline, with noise floors from same-set repeats.",
+        help="KEEP/DROP/INCONCLUSIVE/INVALID per set (and live arm) against the baseline, with noise floors from same-set repeats.",
     )
     mode.add_argument(
         "--all", action="store_true",
