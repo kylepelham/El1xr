@@ -112,6 +112,9 @@ mod brlock;
 #[cfg(windows)]
 mod table_cbv_fast;
 mod table_prof;
+mod indirect_prof;
+#[cfg(windows)]
+mod table_miss;
 #[cfg(windows)]
 mod bake_watch;
 #[cfg(windows)]
