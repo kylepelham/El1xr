@@ -750,7 +750,9 @@ fn default_on_var_os_bool_switches_declare_default_one_in_table() {
         let compact: String = text.split_whitespace().collect();
         for entry in table::TABLE.iter().filter(|i| i.kind == Kind::Bool) {
             let needle = format!("var_os(\"{}\").is_none_or(|v|v!=\"0\")", entry.name);
-            if compact.contains(&needle) && entry.default != "1" {
+            // (auditfix #506) `init` puts the safe value of these into the environment.
+            let safe = safe_defaults::SAFE.iter().any(|(n, v)| *n == entry.name && *v == entry.default);
+            if compact.contains(&needle) && entry.default != "1" && !safe {
                 bad.push((entry.name, entry.default, file.display().to_string()));
             }
         }
