@@ -53,6 +53,8 @@ pub(crate) mod buffer_ranges;
 /// (faultcut, #435) `VICTORY_SYNC_SHADOW=1`: heap-sync compares records against their last bytes.
 pub(crate) mod copied_shadow;
 pub(crate) mod view_cache;
+pub(crate) mod view_cache_fast;
+pub(crate) mod null_copy;
 /// (watchcut, #448) `VICTORY_HEAP_SYNC_4K=1`: slots looked at and not compared whose record may be new.
 pub(crate) mod sync_4k_prints;
 pub(crate) mod fast_alloc;
@@ -3557,6 +3559,12 @@ impl HostHeap {
     /// draw bound lately is left too, and `retry_at` is made the first
     /// frame in which one so left is left no longer, if that is before the
     /// frame it holds: the caller reads the page again then.
+    /// (`VICTORY_HEAP_PASS_CAP`, `crate::heap_pass_cap`) Whether slot `index` is left to its
+    /// draws now ([`HostHeap::left_to_draws`]): its draws mirror it when they bind its table.
+    pub(crate) fn left_to_draws_now(&self, index: u32) -> bool {
+        self.left_to_draws(index, crate::frame::current())
+    }
+
     pub(crate) fn not_left_to_draws(
         &self,
         slots: std::ops::Range<u64>,
@@ -6590,6 +6598,14 @@ fn null_uav_desc(dimension: Option<u32>) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
 /// A buffer view that reads zeros (raw, as translated shaders mostly read
 /// buffers).
 fn null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    if null_copy::copied(at, null_copy::Shape::Buffer) {
+        return;
+    }
+    made_null_buffer_view(at);
+}
+
+/// [`null_buffer_view`] made by the device.
+fn made_null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
     let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT_R32_TYPELESS,
@@ -6617,6 +6633,14 @@ fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     if !TEXTURES.contains(&words[1]) {
         return null_view(at);
     }
+    if null_copy::copied(at, null_copy::Shape::Dimension(words[1])) {
+        return;
+    }
+    made_null_like(words, at);
+}
+
+/// [`null_like`] made by the device (`words[1]` a texture dimension).
+fn made_null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
     // One mip, one slice or cube, plane 0: fields a null view still checks.
     let mut w = [0u32; 10];
@@ -6642,6 +6666,14 @@ fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 /// view; null buffer views there did not stop the world's low-address
 /// page faults (2026-11-24, run w10), so they are not the cause.
 fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    if null_copy::copied(at, null_copy::Shape::Plain) {
+        return;
+    }
+    made_null_view(at);
+}
+
+/// [`null_view`] made by the device.
+fn made_null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
     let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT_R8G8B8A8_UNORM,
