@@ -1226,6 +1226,22 @@ def test_an_abab_request_settles_once_then_flips_the_switch_each_segment(tmp_pat
     assert "abab=VICTORY_A segments=4 A_fps=30.0 B_fps=40.0 dfps=+10.0 dp99=+10.0" in line
 
 
+def test_an_abab_window_with_a_long_frame_logged_late_goes_to_the_segment_it_began_in():
+    import dev_abab
+    f = dev_abab.Flip(dev_abab.parse_spec("VICTORY_A=0,1"))
+    first = f.start(10.0, 1)
+    assert f.window((150, 5.0, 30.0, 33.0, 40.0, 50.0, 60.0, 0, 5000), 20.0) is None
+    f.state = "snap"
+    stall = (40, 6.9, 5.8, 33.0, 40.0, 50.0, 5845.0, 1, 5000)
+    assert f.window(stall, 31.0) is first, "logged 1 s after its segment's end: still the segment's"
+    second = f.start(32.0, 2)
+    assert f.window((150, 5.0, 30.0, 33.0, 40.0, 50.0, 60.0, 0, 5000), 34.0) is None, "short frames: dropped as before"
+    assert f.window((10, 7.0, 1.4, 33.0, 40.0, 900.0, 1450.0, 1, 5000), 35.0) is first, "began in the first segment"
+    assert f.window((10, 2.0, 5.0, 33.0, 40.0, 900.0, 1450.0, 1, 5000), 35.0) is second
+    assert [len(first.windows), first.late, len(second.windows), second.late] == [3, 2, 1, 1]
+    assert f.result()["segments"][0]["late_windows"] == 2
+
+
 def test_an_abab_change_the_game_refuses_fails_the_request_with_the_segments_so_far(tmp_path):
     root = tmp_path / "serve"
     s = server(tmp_path, root)

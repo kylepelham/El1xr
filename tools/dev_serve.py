@@ -717,7 +717,9 @@ class Server:
         if flipping:
             w = PACING_FULL_RE.search(line)
             if w:
-                job.flip.window(tuple(float(x) for x in w.groups()), elapsed)
+                late = job.flip.window(tuple(float(x) for x in w.groups()), elapsed)
+                if late is not None and late.measure:
+                    late.measure = measure(late.windows)
             if m and job.flip.state == "snap":
                 job.flip.current.snaps.append(m.group(1).strip())
 

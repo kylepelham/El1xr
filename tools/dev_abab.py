@@ -24,6 +24,10 @@ SEGMENT_S = 20.0
 # A pacing window covers the 5 s before its line: one logged this long after a change holds only frames after it.
 DROP_S = 5.0
 MIN_SEGMENT_S = DROP_S + 5.0
+# (pacing #427) A window holding a frame this long is counted even when its line comes after its segment's end or in
+# the next segment's dropped seconds: a stalled present logs its window that much late (hitchfree's 5.8 s frame was
+# left out of its table). It goes to the segment it began in.
+LONG_FRAME_MS = 1000.0
 MAX_SEGMENTS = 16
 SIDES = "AB"
 
@@ -94,6 +98,7 @@ class Segment:
     snap_asked: float | None = None
     measure: dict = field(default_factory=dict)
     picture: str | None = None
+    late: int = 0
 
     @property
     def side(self) -> str:
@@ -123,10 +128,22 @@ class Flip:
         self.state = "run"
         return seg
 
-    def window(self, w: tuple, elapsed: float) -> None:
+    def window(self, w: tuple, elapsed: float) -> Segment | None:
+        """Counts a pacing window (`dev_serve.PACING_FULL_RE`'s groups: frames, secs, ..., max ms at 6) logged at
+        `elapsed`. Returns the segment it went to late (LONG_FRAME_MS), whose measure is then out of date."""
         seg = self.current
         if self.state == "run" and seg.began + seg.drop_s <= elapsed <= seg.ends:
             seg.windows.append(w)
+            return None
+        if w[6] < LONG_FRAME_MS:
+            return None
+        start = elapsed - w[1]
+        for s in reversed(self.segments):
+            if s.began <= start < s.ends:
+                s.windows.append(w)
+                s.late += 1
+                return s
+        return None
 
     def grep_hit(self) -> str:
         """Counts a --grep line for the running segment; the prefix its grep.txt line gets."""
@@ -136,7 +153,8 @@ class Flip:
 
     def result(self) -> dict:
         segs = [{"segment": s.index + 1, "side": s.side, "value": s.value, "at_s": round(s.began, 1),
-                 "measure": s.measure, "grep": s.grep, "snaps": s.snaps, "picture": s.picture} for s in self.segments]
+                 "measure": s.measure, "grep": s.grep, "snaps": s.snaps, "picture": s.picture, "late_windows": s.late}
+                for s in self.segments]
         out = {**{k: self.spec[k] for k in ("name", "values", "segment_s", "drop_s")},
                "segments_asked": self.spec["segments"], "segments": segs, "sides": sides(segs)}
         out["table"] = table(out)
