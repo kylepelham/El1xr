@@ -686,7 +686,7 @@ def test_mute_switch_sets_victory_mute_and_allows_override(tmp_path, faux_outil)
 def test_fps60_preset_lowers_the_render_scale_under_dlss_and_allows_override(tmp_path, faux_outil):
     texte = _lanceur()
     assert "[switch]$Fps60" in texte
-    noms = ("VICTORY_UPSCALE", "VICTORY_UPSCALE_QUALITY", "VICTORY_DLSS_PRESET", "VICTORY_SHARPEN")
+    noms = ("VICTORY_UPSCALE", "VICTORY_UPSCALE_QUALITY", "VICTORY_DLSS_PRESET", "VICTORY_SHARPEN", "VICTORY_SIM_TARGET_FPS")
     assert all(n not in _table(texte) for n in noms)
 
     fini, _, _, _ = _lancer(tmp_path / "default", faux_outil, echo=noms)
@@ -696,7 +696,7 @@ def test_fps60_preset_lowers_the_render_scale_under_dlss_and_allows_override(tmp
     fini, _, _, _ = _lancer(tmp_path / "fps60", faux_outil, options=("-Fps60",), echo=noms)
     assert fini.returncode == CODE_SORTIE_VICTORY, fini.stderr
     valeurs = _valeurs(fini.stdout)
-    assert [valeurs[n] for n in noms] == ["dlss", "performance", "k", "0.3"]
+    assert [valeurs[n] for n in noms] == ["dlss", "performance", "k", "0.3", "60"]
 
     fini, _, _, _ = _lancer(
         tmp_path / "override", faux_outil, echo=noms,

@@ -143,8 +143,10 @@
   Optional. The card-time preset for 60 fps (job upscale60): the title's 3D scene drawn at half the output's width and
   height and NVIDIA DLSS restoring the picture (VICTORY_UPSCALE=dlss, VICTORY_UPSCALE_QUALITY=performance: 1920x1080
   at 4K output instead of the title's 2560x1440), DLSS model K (VICTORY_DLSS_PRESET=k) and NIS sharpening after DLSS
-  (VICTORY_SHARPEN=0.3). Card time only: the CPU side still limits the frame rate. Set after the settings file and
-  before -Override, so -Override @{ VICTORY_UPSCALE_QUALITY = 'ultra_performance' } goes lower and still wins.
+  (VICTORY_SHARPEN=0.3), and the title's own 30 fps cap lifted to 60 with game time kept at real speed
+  (VICTORY_SIM_TARGET_FPS=60, physdetach; without it nothing passes 30). The CPU side still limits the frame rate.
+  Set after the settings file and before -Override, so -Override @{ VICTORY_UPSCALE_QUALITY = 'ultra_performance' }
+  goes lower and still wins.
 
 .PARAMETER StreamlineDir
   Optional. Folder with the Streamline DLLs (sl.interposer.dll); default: a vendor\streamline\bin\x64 folder next to
@@ -552,6 +554,7 @@ if ($Fps60) {
     $env:VICTORY_UPSCALE_QUALITY = 'performance'
     $env:VICTORY_DLSS_PRESET = 'k'
     $env:VICTORY_SHARPEN = '0.3'
+    $env:VICTORY_SIM_TARGET_FPS = '60'
 }
 if ($FrameGenMult) {
     $FrameGen = $true
