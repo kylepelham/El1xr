@@ -308,6 +308,12 @@ fn sweep() {
     crate::reap_idle::timed(crate::texture::let_go_idle, crate::resource::let_go_idle);
 }
 
+/// Entry point for the off-submit `victory-sweep-async` background thread
+/// (`VICTORY_SWEEP_ASYNC=1`), running `sweep()` without holding `host.submitted`.
+pub(crate) fn sweep_for_async() {
+    sweep();
+}
+
 /// Drops `object` once every submission running now has finished: at once
 /// if none is (on the reaper thread when [`reaper_on`]).
 pub(crate) fn retire<T: 'static>(object: T) {
@@ -918,10 +924,10 @@ fn create() -> windows::core::Result<Host> {
         // address and instruction) instead of a GPU fault and driver reset.
         if on_warp() {
             let adapter = warp_adapter()?;
-            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+            crate::no_card::D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
             tracing::info!("host device on the software adapter (WARP)");
         } else {
-            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+            crate::no_card::D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
         }
         let device = device.ok_or_else(windows::core::Error::empty)?;
         // `VICTORY_D3D12_BACKGROUND=0`: the runtime's background work (the
@@ -3657,7 +3663,7 @@ impl Host {
             crate::test_d3d12_debug::enable();
             let adapter = warp_adapter().ok()?;
             let mut device: Option<ID3D12Device> = None;
-            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
+            crate::no_card::D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
             let device = device?;
             let messages = crate::test_d3d12_debug::messages(&device);
             let queue: ID3D12CommandQueue = device
@@ -4662,7 +4668,15 @@ impl Host {
         // sweep waits for a submission that finds none in the air: there is
         // one at every present).
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if !behind {
+        if crate::host_sweep_async::on() {
+            let now = now_ms();
+            let last = SWEPT.load(Ordering::Relaxed);
+            let interval = crate::sweep_every::every_ms().clamp(1500, 5000);
+            if now > last + interval {
+                SWEPT.store(now, Ordering::Relaxed);
+                crate::host_sweep_async::trigger();
+            }
+        } else if !behind {
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + crate::sweep_every::every_ms() {
