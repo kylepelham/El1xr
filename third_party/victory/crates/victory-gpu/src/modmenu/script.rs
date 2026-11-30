@@ -93,6 +93,8 @@ pub enum Action {
     Models,
     /// `types`: the built-in Task type table ([`super::rawcall`]).
     Types,
+    /// `extra=<word>`: repair, never wanted, fast run, next weather ([`super::cheat::extra`]).
+    Extra(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -140,7 +142,9 @@ const STAGE_WHAT: [&str; 9] = [
 /// heading, weapon, seat): one of the stats setters corrupted the game in part AF box 6. The script
 /// runs them only with [`PROBE_VAR`]`=1`; what they find is cached, so one probing launch serves the
 /// later ones, and a crash leaves its candidate in the trying marker (`found::take_trying`).
-pub const PROBING: [usize; 5] = [1, 5, 6, 7, 8];
+/// Stage 3 (vehicle) calls unknown create natives: one faulted and the game died after it
+/// (heapcap run 20261130T040554493).
+pub const PROBING: [usize; 6] = [1, 3, 5, 6, 7, 8];
 pub const PROBE_VAR: &str = "VICTORY_TRAINER_PROBE";
 
 /// A finder gets this long before the script gives up on it and goes on.
@@ -327,6 +331,7 @@ fn action(name: &str, value: Option<&str>) -> Result<Action, String> {
         }
         "dump" => none(Action::Dump)?,
         "models" => none(Action::Models)?,
+        "extra" => Action::Extra(need()?.to_string()),
         "types" => none(Action::Types)?,
         "state" => none(Action::State)?,
         "exit" | "quit" => none(Action::Exit)?,
@@ -400,6 +405,7 @@ pub fn rows(action: &Action) -> Result<Vec<(&'static str, String)>, String> {
         Action::Call(v) => vec![("MOD_RAW_CALL", v.clone())],
         Action::Dump => vec![("MOD_RAW_CALL", "dump".into())],
         Action::Models => vec![("MOD_RAW_CALL", "models".into())],
+        Action::Extra(_) => Vec::new(),
         Action::Types => vec![("MOD_RAW_CALL", "types".into())],
         Action::Invincible(b) => vec![("MOD_GOD_MODE", onoff(*b))],
         Action::Wanted(n) => vec![("MOD_WANTED_LEVEL", n.to_string())],
@@ -420,8 +426,29 @@ pub fn rows(action: &Action) -> Result<Vec<(&'static str, String)>, String> {
     })
 }
 
+/// Actions [`super::cheat`] runs when `VICTORY_TRAINER_DIRECT=1`: no finder stage needed, and
+/// checked by its own outcome.
+fn direct(action: &Action) -> bool {
+    super::cheat::enabled()
+        && matches!(
+            action,
+            Action::Vehicle(_)
+                | Action::Extra(_)
+                | Action::Weapon(_)
+                | Action::Invincible(_)
+                | Action::Wanted(_)
+                | Action::HealthFull
+        )
+}
+
 /// The finder stages ([`finder::STAGES`]) an action needs.
 pub fn needs(action: &Action) -> &'static [usize] {
+    if direct(action)
+        || matches!(action, Action::Extra(_))
+        || (matches!(action, Action::Vehicle(_)) && super::vmcall::installed())
+    {
+        return &[];
+    }
     match action {
         Action::Teleport { heading: None, .. } => &[0],
         Action::Teleport { .. } => &[0, 6],
@@ -449,6 +476,7 @@ fn soft(action: &Action, stage: usize) -> bool {
 fn settle(action: &Action) -> u32 {
     match action {
         Action::Vehicle(_) => vehicle::LOAD_TICKS * 6,
+        Action::Ped(false) if super::vmcall::installed() => vehicle::LOAD_TICKS * 2,
         Action::Ped(true) => {
             super::pedspawn::WAIT + 4 * (super::pedspawn::TRY + super::pedspawn::LOADED_TRY) as u32 + 20
         }
@@ -917,6 +945,9 @@ impl Runner {
                 if matches!(step.action, Action::Vehicle(_)) {
                     world.spawn_line();
                 }
+                if let Action::Extra(v) = &step.action {
+                    super::cheat::extra(v);
+                }
                 self.job = Some(Job {
                     step: self.next,
                     settle: settle(&step.action),
@@ -1106,6 +1137,15 @@ pub fn near_deg(a: f32, b: f32) -> bool {
 
 /// Reads back what an action set: what it reads, or why it failed.
 fn check(action: &Action, call: &mut Native, world: &mut dyn World) -> Result<String, String> {
+    if direct(action) {
+        return super::cheat::take_result().unwrap_or_else(|| Err("no direct result in time".into()));
+    }
+    if matches!(action, Action::Extra(_)) {
+        return super::cheat::take_result().unwrap_or_else(|| Err("no result in time".into()));
+    }
+    if matches!(action, Action::Ped(false) | Action::Vehicle(_)) && super::vmcall::installed() {
+        return super::spawn::take_result().unwrap_or_else(|| Err("no spawn result in time".into()));
+    }
     match action {
         Action::Teleport { heading, .. } => {
             let (aim, now) = world.landed().ok_or(
@@ -1275,6 +1315,7 @@ fn check(action: &Action, call: &mut Native, world: &mut dyn World) -> Result<St
             Some(Err(e)) => Err(e),
             None => Err("no spot written in time".into()),
         },
+        Action::Extra(_) => super::cheat::take_result().unwrap_or_else(|| Err("no result in time".into())),
         Action::State | Action::Exit | Action::Placeholder(_) | Action::Camera(_) => {
             Err("nothing to check".into())
         }
