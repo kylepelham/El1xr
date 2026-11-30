@@ -137,6 +137,21 @@ static SKIPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 static RUNS: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// (auditfix #506) `list` is gone: its stamps go with it (their query heap and readback
+/// buffer were kept for good, and a later list at the same address took them over).
+pub(crate) fn forget(list: &ID3D12GraphicsCommandList) {
+    let mut lists = LISTS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(l) = lists.as_mut() {
+        l.remove(&key(list));
+    }
+}
+
+/// The lists [`LISTS`] holds stamps for.
+#[cfg(test)]
+pub(crate) fn held() -> usize {
+    LISTS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, HashMap::len)
+}
+
 fn key(list: &ID3D12GraphicsCommandList) -> usize {
     list.as_raw() as usize
 }
@@ -660,5 +675,34 @@ mod tests {
         assert_eq!(parse_top(Some("x")), 0);
         assert_eq!(parse_top(Some(" 40 ")), 40);
         assert_eq!(parse_top(Some("9999")), 500);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// (auditfix #506) A list that goes takes its stamps with it.
+    #[test]
+    fn a_gone_list_takes_its_stamps() {
+        let Some(device) = crate::inplace::tests::warp() else {
+            return;
+        };
+        // SAFETY: plain creation on WARP.
+        let (list, heap): (ID3D12GraphicsCommandList, ID3D12QueryHeap) = unsafe {
+            let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+            let mut heap: Option<ID3D12QueryHeap> = None;
+            device
+                .CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0 }, &mut heap)
+                .unwrap();
+            (list, heap.unwrap())
+        };
+        let back = crate::indirect::card_budget::zeroed_buffer(&device, 256).unwrap().0;
+        let stamps = Stamps { heap, back, labels: Vec::new(), calls: Vec::new(), closed: false, id: 0 };
+        LISTS.lock().unwrap().get_or_insert_with(HashMap::new).insert(key(&list), stamps);
+        let before = held();
+        forget(&list);
+        assert_eq!(held(), before - 1);
     }
 }

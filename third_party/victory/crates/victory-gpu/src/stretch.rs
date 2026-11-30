@@ -191,11 +191,32 @@ fn make_stretch(device: &ID3D12Device) -> windows::core::Result<Stretch> {
 
 /// A typeless colour format as the typed one shaders read and write.
 pub(crate) fn typed(format: DXGI_FORMAT) -> DXGI_FORMAT {
+    typed_as(format, every_typeless())
+}
+
+/// (auditfix #506) `VICTORY_STRETCH_TYPELESS=1` (Live; off: as before): every typeless
+/// colour format has a typed view, not only 1/9/23/27; off, the views of the others are
+/// refused and the stretch writes nothing.
+fn every_typeless() -> bool {
+    static ON: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_STRETCH_TYPELESS");
+    ON.get_bool()
+}
+
+fn typed_as(format: DXGI_FORMAT, every: bool) -> DXGI_FORMAT {
     DXGI_FORMAT(match format.0 {
         1 => 2,
         9 => 10,
         23 => 24,
         27 => 28,
+        // R32G32, R16G16, R32, R8G8, R16, R8, B8G8R8A8, B8G8R8X8.
+        15 if every => 16,
+        33 if every => 34,
+        39 if every => 41,
+        48 if every => 49,
+        53 if every => 54,
+        60 if every => 61,
+        90 if every => 87,
+        92 if every => 88,
         f => f,
     })
 }
@@ -322,6 +343,11 @@ mod tests {
 
     #[test]
     fn typed_maps_typeless_colour_formats() {
+        for (typeless, typed) in [(15, 16), (33, 34), (39, 41), (48, 49), (53, 54), (60, 61), (90, 87), (92, 88)] {
+            assert_eq!(typed_as(DXGI_FORMAT(typeless), true).0, typed, "{typeless}");
+            assert_eq!(typed_as(DXGI_FORMAT(typeless), false).0, typeless, "off: as before");
+        }
+        victory_core::settings::check_live("VICTORY_STRETCH_TYPELESS", "1", every_typeless, false, true);
         assert_eq!(typed(DXGI_FORMAT(1)).0, 2);
         assert_eq!(typed(DXGI_FORMAT(9)).0, 10);
         assert_eq!(typed(DXGI_FORMAT(23)).0, 24);

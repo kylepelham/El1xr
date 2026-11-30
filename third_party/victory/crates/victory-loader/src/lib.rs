@@ -23,6 +23,7 @@
 
 #[cfg(windows)]
 mod alloc_fail;
+mod code_patch;
 #[cfg(windows)]
 mod console_insn;
 mod crash;

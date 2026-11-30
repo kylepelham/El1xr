@@ -184,6 +184,9 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
         module
     };
     let Some(m) = registry().iter().find(|m| handle(m) == module) else {
+        if !module.is_null() && runtime::image_path(module as usize).is_some() {
+            return title_image_proc(module as usize, name);
+        }
         return host_override(module, name).unwrap_or_else(|| host::get_proc_address(module, name));
     };
     // Values below 0x10000 are ordinals; we export by name only.
@@ -203,6 +206,29 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
             tracing::warn!(module = m.name, %name, "GetProcAddress: not implemented");
             std::ptr::null_mut()
         }
+    }
+}
+
+/// (auditfix #506) `GetProcAddress` on a title image: the host's answer, or with
+/// `VICTORY_TITLE_GETPROC=1` the image's own export when the host has none.
+fn title_image_proc(base: usize, name: *const u8) -> *mut c_void {
+    use super::title_exports::{Wanted, find, missed, on};
+    let host = host::get_proc_address(base as *mut c_void, name);
+    if !host.is_null() {
+        return host;
+    }
+    let wanted = if (name as usize) < 0x1_0000 {
+        Wanted::Ordinal(name as u16)
+    } else {
+        // SAFETY: not an ordinal, so the title passes a NUL-terminated name.
+        Wanted::Name(unsafe { CStr::from_ptr(name.cast()) }.to_bytes())
+    };
+    // SAFETY: `base` is a title image the loader mapped.
+    let own = unsafe { find(base, wanted) };
+    missed(base, wanted, own.is_some());
+    match own {
+        Some(at) if on() => at as *mut c_void,
+        _ => std::ptr::null_mut(),
     }
 }
 

@@ -186,19 +186,14 @@ fn write_in_order(
 /// `at..at + bytes.len()` is the title's mapped code and no thread runs it yet.
 #[cfg(windows)]
 unsafe fn restore(at: usize, bytes: &[u8]) {
-    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let mut old = 0;
     // SAFETY: the caller's promise.
-    unsafe {
-        if VirtualProtect(at as *const _, bytes.len(), PAGE_EXECUTE_READWRITE, &mut old) == 0 {
-            tracing::error!(at = %format_args!("{at:#x}"), "target pool: a site could not be put back");
-            return;
-        }
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len());
-        VirtualProtect(at as *const _, bytes.len(), old, &mut old);
-        FlushInstructionCache(GetCurrentProcess(), at as *const _, bytes.len());
+    let written = unsafe {
+        crate::code_patch::with_writable(at, bytes.len(), || {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len());
+        })
+    };
+    if !written {
+        tracing::error!(at = %format_args!("{at:#x}"), "target pool: a site could not be put back");
     }
 }
 

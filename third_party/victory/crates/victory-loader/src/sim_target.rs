@@ -130,9 +130,6 @@ pub unsafe fn write(
     script: &Site,
     rate: Option<u32>,
 ) -> Vec<Done> {
-    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let all = sites.iter().map(|s| (s, false)).chain([(script, true)]);
     all.map(|(site, is_script)| {
         if site
@@ -152,23 +149,22 @@ pub unsafe fn write(
         if is_script && at % 8 != 0 {
             return Done::Failed("not 8-aligned");
         }
-        let mut old = 0;
         // SAFETY: the site's bytes, made writable for this and put back.
-        unsafe {
-            if VirtualProtect(at as *const _, 8, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
-                return Done::Failed("Windows would not make it writable");
-            }
-            if is_script {
-                // One aligned store: a thread running it sees the old code
-                // or the new, never half of each.
-                let mut word = (at as *const u64).read_volatile().to_le_bytes();
-                word[..6].copy_from_slice(&new);
-                (at as *mut u64).write_volatile(u64::from_le_bytes(word));
-            } else {
-                store_live(at as *mut u8, &there[..new.len()], &new);
-            }
-            VirtualProtect(at as *const _, 8, old, &mut old);
-            FlushInstructionCache(GetCurrentProcess(), at as *const _, 8);
+        let written = unsafe {
+            crate::code_patch::with_writable(at, 8, || {
+                if is_script {
+                    // One aligned store: a thread running it sees the old code
+                    // or the new, never half of each.
+                    let mut word = (at as *const u64).read_volatile().to_le_bytes();
+                    word[..6].copy_from_slice(&new);
+                    (at as *mut u64).write_volatile(u64::from_le_bytes(word));
+                } else {
+                    store_live(at as *mut u8, &there[..new.len()], &new);
+                }
+            })
+        };
+        if !written {
+            return Done::Failed("Windows would not make it writable");
         }
         Done::Done
     })
