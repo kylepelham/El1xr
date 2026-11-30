@@ -63,6 +63,7 @@ pub mod queue;
 pub mod script;
 pub mod spot;
 pub mod stats;
+pub mod survey;
 pub mod teleport;
 pub mod vehicle;
 pub mod vmcall;
@@ -332,6 +333,7 @@ pub fn game_tick() {
     pedspawn::tick(&mut native);
     spawn::tick(&mut native);
     cheat::tick();
+    survey::tick(&mut native);
     if rawcall::allowed() {
         rawcall::tick(&mut native);
     }
