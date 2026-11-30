@@ -157,10 +157,20 @@ fn side_by_side<I: Sync, R: Send>(items: &[I], work: impl Fn(&I) -> Option<R> + 
             .collect();
         handles
             .into_iter()
-            .flat_map(|h| h.join().unwrap_or_default())
+            .flat_map(|h| {
+                h.join().unwrap_or_else(|_| {
+                    // (auditfix #506) Said, not swallowed: the warm is incomplete.
+                    WORKERS_PANICKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    tracing::error!("a heap warm worker panicked: its piece of the heaps is not warmed (VICTORY_HEAP_WARM)");
+                    Vec::new()
+                })
+            })
             .collect()
     })
 }
+
+/// Heap warm workers that panicked.
+static WORKERS_PANICKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn pass(heap: usize) {
     let began = std::time::Instant::now();
@@ -208,6 +218,21 @@ fn pass(heap: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (auditfix #506) A worker that panics is counted and said; the other pieces come back.
+    #[test]
+    fn a_panicking_worker_is_counted() {
+        let before = WORKERS_PANICKED.load(std::sync::atomic::Ordering::Relaxed);
+        let items: Vec<u32> = (0..64).collect();
+        let out = side_by_side(&items, |&i| {
+            if i == 0 {
+                panic!("a warm that fails");
+            }
+            Some(i)
+        });
+        assert!(WORKERS_PANICKED.load(std::sync::atomic::Ordering::Relaxed) > before);
+        assert!(out.contains(&63) && !out.contains(&0));
+    }
 
     #[test]
     fn a_pass_is_due_once_a_second() {
