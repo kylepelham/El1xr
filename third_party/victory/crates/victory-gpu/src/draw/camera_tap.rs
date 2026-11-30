@@ -51,6 +51,9 @@ pub(super) enum Role {
     /// `CS_DeformControlPoints*`: a vehicle's damage moving its control
     /// points, for `VICTORY_FG_DEFORM_RESET` and the window line.
     Deform,
+    /// The Series X interface composite (pixel `a78d088fa55aa495`, by hash:
+    /// its container carries no name), for `crate::fg_hudless_order`.
+    Composite,
 }
 
 /// What a shader of this program name is to the camera.
@@ -93,7 +96,12 @@ fn info(stage: &Stage) -> Arc<Info> {
         .entry(key)
         .or_insert_with(|| {
             let name = stage.shader.camera_name();
-            Arc::new(Info { role: role_of(&name), tag: crate::camera_diag::tag(&name), name })
+            let role = if stage.shader.hash == crate::fg_hudless_order::COMPOSITE_PS {
+                Role::Composite
+            } else {
+                role_of(&name)
+            };
+            Arc::new(Info { role, tag: crate::camera_diag::tag(&name), name })
         })
         .clone()
 }
@@ -149,6 +157,7 @@ impl State {
                 Role::UiDraw => self.camera_ui_draw(list, compute),
                 Role::ScreenBlur => crate::dlssg::note_screen_blur(),
                 Role::Deform => crate::dlssg::note_deform(),
+                Role::Composite => self.camera_composite(list, compute),
                 r => {
                     self.camera_velocity(stage, compute);
                     self.camera_targets(list, stage, compute, r);
@@ -243,7 +252,24 @@ impl State {
         // DLSS-G without an upscale hook: the velocity pass is behind us.
         crate::dlssg::tag_from_camera(list, crate::camera_tag::Point::Ui);
         let current = self.targets.first().map_or(0, |&t| t as u64);
-        if crate::camera_copy::hudless_on() && current != 0 && !compute {
+        if current != 0 && !compute {
+            crate::fg_hudless_order::note_point(crate::camera::frame());
+        }
+        if crate::camera_copy::hudless_on() && current != 0 && !compute && !crate::fg_hudless_order::at_composite() {
+            crate::camera_copy::copy_hudless(list, current);
+        }
+    }
+
+    /// The Series X interface composite: noted against our copy point, and
+    /// with `VICTORY_FG_HUDLESS_AT_COMPOSITE=1` the HUD-less copy is taken here.
+    fn camera_composite(&self, list: &HostList, compute: bool) {
+        let Some(current) = self.targets.first().map(|&t| t as u64).filter(|_| !compute) else {
+            return;
+        };
+        let frame = crate::camera::frame();
+        let (scene_frame, scene) = *SCENE_OUT.lock().unwrap_or_else(|e| e.into_inner());
+        crate::fg_hudless_order::note_composite(frame, scene_frame == frame && scene == current);
+        if crate::camera_copy::hudless_on() && crate::fg_hudless_order::at_composite() {
             crate::camera_copy::copy_hudless(list, current);
         }
     }
@@ -283,7 +309,8 @@ impl State {
         UI_FRAME.store(frame, Ordering::Relaxed);
         crate::camera::note_ui(crate::camera::Ui { texture: 0, target: current });
         crate::dlssg::tag_from_camera(list, crate::camera_tag::Point::Ui);
-        if crate::camera_copy::hudless_on() {
+        crate::fg_hudless_order::note_point(frame);
+        if crate::camera_copy::hudless_on() && !crate::fg_hudless_order::at_composite() {
             crate::camera_copy::copy_hudless(list, current);
         }
     }
