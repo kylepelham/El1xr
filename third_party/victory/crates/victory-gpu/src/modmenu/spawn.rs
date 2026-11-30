@@ -37,8 +37,9 @@ pub const PED_STEPS: [f32; 4] = [3.0, 4.0, 2.5, 6.0];
 /// Ground counts as land when it is this far below or above the player's feet at most (water:
 /// the probe meets the sea floor further down).
 pub const LAND_BELOW: f32 = 2.5;
-pub const LAND_ABOVE: f32 = 3.0;
-pub const PROBE_ABOVE: f32 = 10.0;
+pub const LAND_ABOVE: f32 = 1.5;
+/// The probe starts this far over the feet: indoors it meets the floor, not the roof.
+pub const PROBE_ABOVE: f32 = 1.5;
 pub const CAR_LIFT: f32 = 0.6;
 pub const PED_LIFT: f32 = 0.2;
 
@@ -85,6 +86,12 @@ enum Want {
 
 static WANT: Mutex<Option<Want>> = Mutex::new(None);
 static LAST: Mutex<String> = Mutex::new(String::new());
+/// The outcome of the last spawn, for the trainer script's check (taken).
+static RESULT: Mutex<Option<Result<String, String>>> = Mutex::new(None);
+
+pub fn take_result() -> Option<Result<String, String>> {
+    lock(&RESULT).take()
+}
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -199,6 +206,7 @@ pub fn ped_set(v: &str) {
     if !on() {
         return pedspawn::spawn_set(v);
     }
+    *lock(&RESULT) = None;
     if names::PED.picked(names::peds()).is_none() {
         names::PED.set(names::peds(), DEFAULT_PED);
     }
@@ -332,6 +340,7 @@ pub fn tick(call: &mut Native) {
         );
         if let Some(p) = at {
             *lock(&LAST) = format!("Spawned at {:.0} {:.0} {:.0}", p[0], p[1], p[2]);
+            *lock(&RESULT) = Some(Ok(format!("spawned at {}", show(p))));
         }
     }
     super::rawcall::note(None, made);
@@ -397,6 +406,7 @@ pub fn tick(call: &mut Native) {
     tracing::info!("mod menu: {line}");
     if line.contains("not queued") {
         *lock(&LAST) = "Busy: try again in a moment".into();
+        *lock(&RESULT) = Some(Err(line.clone()));
     }
 }
 

@@ -186,8 +186,9 @@ fn le(read: Read, at: usize, n: usize) -> Option<u64> {
     (b.len() == n).then(|| b.iter().rev().fold(0u64, |v, &x| v << 8 | u64::from(x)))
 }
 
+/// A Live switch: read on every use, so a live request can turn it on.
 pub fn enabled() -> bool {
-    std::env::var(VAR).is_ok_and(|v| v.trim() == "1")
+    victory_core::settings::live_var("VICTORY_TRAINER_DIRECT").is_some_and(|v| v.trim() == "1")
 }
 
 /// Whether the image is the one the addresses are for: the cheat table points at the pinned
@@ -271,6 +272,8 @@ struct State {
     vehicle: Option<[u64; 2]>,
     /// The outcome of the last request, for the trainer script's check (taken).
     result: Option<Result<String, String>>,
+    /// The give table was written to the log and [`GIVE_TABLE_FILE`].
+    dumped: bool,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
@@ -280,6 +283,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     note: String::new(),
     vehicle: None,
     result: None,
+    dumped: false,
 });
 
 fn done(s: &mut State, ok: bool, line: &str) {
@@ -468,6 +472,85 @@ extern "C" fn put_id_back(_: usize, _: usize, _: usize) -> u64 {
         unsafe { (at as *mut u32).write(id) };
     }
     0
+}
+
+/// The weapon names of scripthook-vi nativedb `weapons.tsv` (CC BY 4.0), `_DESC` rows left out:
+/// what the give table's items are named by.
+const WEAPON_NAMES: &str = include_str!("names/weapons.txt");
+pub const GIVE_TABLE_FILE: &str = "trainer_give_table.txt";
+
+pub fn joaat(s: &str) -> u32 {
+    let mut h = 0u32;
+    for b in s.bytes() {
+        h = h.wrapping_add(u32::from(b.to_ascii_lowercase()));
+        h = h.wrapping_add(h << 10);
+        h ^= h >> 6;
+    }
+    h = h.wrapping_add(h << 3);
+    h ^= h >> 11;
+    h.wrapping_add(h << 15)
+}
+
+/// Item names a weapon (`PISTOL_SERVICE`) may have in the give table, most likely first.
+pub fn candidates(stem: &str) -> Vec<String> {
+    let mut v = vec![
+        format!("weapon_{}", stem.to_ascii_lowercase()),
+        format!("WEAPONSPEC_{stem}_DEFAULT"),
+        format!("WEAPONPRESET_{stem}_STANDARD"),
+        stem.to_string(),
+    ];
+    let mid = format!("_{stem}_");
+    v.extend(
+        WEAPON_NAMES
+            .lines()
+            .filter(|n| n.contains(&mid))
+            .map(str::to_string),
+    );
+    v
+}
+
+/// The give table's item for a weapon, by the first of its [`candidates`] in the table.
+pub fn item_for(stem: &str, table: &[u32]) -> Option<(String, u32)> {
+    candidates(stem)
+        .into_iter()
+        .map(|n| (joaat(&n), n))
+        .find(|(h, _)| table.contains(h))
+        .map(|(h, n)| (n, h))
+}
+
+/// Every name the give table's items may have: the weapon names and `weapon_<kind>` for each
+/// kind a `WEAPONSPEC_<KIND>_DEFAULT` names.
+fn known_names() -> Vec<String> {
+    let mut v: Vec<String> = WEAPON_NAMES.lines().map(str::to_string).collect();
+    v.extend(
+        WEAPON_NAMES
+            .lines()
+            .filter_map(|n| n.strip_prefix("WEAPONSPEC_")?.strip_suffix("_DEFAULT"))
+            .map(|k| format!("weapon_{}", k.to_ascii_lowercase())),
+    );
+    v
+}
+
+/// Writes the give table, named where a name is known, to [`GIVE_TABLE_FILE`]; a line for the log.
+fn dump_give_table(table: &[u32]) -> String {
+    let names: std::collections::HashMap<u32, String> =
+        known_names().into_iter().map(|n| (joaat(&n), n)).collect();
+    let text: String = table
+        .iter()
+        .map(|h| format!("{h:08x} {}\n", names.get(h).map_or("", String::as_str)))
+        .collect();
+    let named: Vec<&str> = table
+        .iter()
+        .filter_map(|h| names.get(h).map(String::as_str))
+        .collect();
+    let file = super::rawcall::cache_file().map(|p| p.with_file_name(GIVE_TABLE_FILE));
+    let wrote = file.as_ref().map(|f| std::fs::write(f, &text).is_ok());
+    format!(
+        "give table: {} items, {} named (written {wrote:?} to {file:?}); named: {}",
+        table.len(),
+        named.len(),
+        named.join(",")
+    )
 }
 
 /// The hashes of the title's give table.
@@ -768,14 +851,27 @@ pub fn tick() {
                 }
                 Want::Weapons(list) => {
                     let table = give_table(&live_read, base);
+                    if !s.dumped && !table.is_empty() {
+                        s.dumped = true;
+                        log.push(dump_give_table(&table));
+                    }
                     let mut given = 0;
                     for (name, h) in &list {
-                        let listed = table.contains(h);
-                        let r = give_one(base, *h);
+                        let item = if name.is_empty() {
+                            Some((format!("{h:#010x}"), *h))
+                        } else {
+                            item_for(name, &table)
+                        };
+                        let Some((item, ih)) = item else {
+                            log.push(format!(
+                                "weapon {name}: no item for it in the give table ({} items)",
+                                table.len()
+                            ));
+                            continue;
+                        };
+                        let r = give_one(base, ih);
                         given += usize::from(r.starts_with("given"));
-                        log.push(format!(
-                            "weapon {name} {h:#010x} (in give table: {listed}): {r}"
-                        ));
+                        log.push(format!("weapon {name}: item {item} {ih:#010x}: {r}"));
                     }
                     let (armed, refilled) = armed_and_refill(base);
                     log.push(format!(
@@ -849,6 +945,24 @@ pub fn tick() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_give_table_item_is_the_first_candidate_in_it() {
+        assert_eq!(joaat("WEAPONPRESET_PISTOL_SERVICE_STANDARD"), 0x6ad6_a697);
+        let spec = joaat("WEAPONSPEC_PISTOL_CIVILIAN_DEFAULT");
+        let table = [1, spec, joaat("weapon_pistol_civilian")];
+        assert_eq!(
+            item_for("PISTOL_CIVILIAN", &table).unwrap().0,
+            "weapon_pistol_civilian"
+        );
+        assert_eq!(
+            item_for("PISTOL_CIVILIAN", &[spec]).unwrap(),
+            ("WEAPONSPEC_PISTOL_CIVILIAN_DEFAULT".into(), spec)
+        );
+        assert_eq!(item_for("PISTOL_CIVILIAN", &[1, 2]), None);
+        assert!(known_names().iter().any(|n| n == "weapon_melee_bat"));
+        assert!(!WEAPON_NAMES.lines().any(|n| n.ends_with("_DESC")));
+    }
 
     #[test]
     fn weapons_by_word_hash_or_all() {
