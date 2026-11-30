@@ -13,6 +13,63 @@ use super::{HostList, Step, step_index};
 use std::cell::RefCell;
 use victory_core::settings::Live;
 
+/// (submitpipe, #480) `VICTORY_ASK_RUNS=1` (Live, off by default; acts only with
+/// `VICTORY_REFRESH_RUNS` on, with its gap): the asking takes, per host copy, the runs its
+/// refreshes name, joined within that gap, instead of the span from the lowest to the highest.
+/// Two lists reading a few bytes at both ends of the 174 MB world heap had the write watch and
+/// the journal asked about all of it (trustno1 PR #3650, happyrain01: 31.7 GB named and 9.55 GB
+/// checked a frame for some 66 MB written). Every refresh `VICTORY_REFRESH_RUNS` makes lies
+/// inside one run asked (both join the same ranges within the same gap), so it finds the asking
+/// standing; a range outside any run asks the kernel itself (`crate::watch::writes`), so a
+/// narrower asking is never wrong, only slower where it misses.
+static RUNS: Live = Live::flag("VICTORY_ASK_RUNS");
+
+/// The gap the asking's runs are joined within, when [`RUNS`] acts.
+fn runs_gap() -> Option<usize> {
+    if RUNS.get_bool() { super::refresh_runs::gap() } else { None }
+}
+
+/// Ranges asked, the bytes they cover, and the bytes the spans would have covered, since the
+/// last line ([`runs_line`]).
+static ASKED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// `items` (copy, from, to) as runs per copy, joined where they overlap or lie within `gap`; the
+/// bytes the per-copy spans would have covered beside them.
+fn runs_of(items: &mut Vec<(usize, usize, usize)>, gap: usize) -> (Vec<(usize, usize)>, usize) {
+    items.retain(|i| i.1 < i.2);
+    items.sort_unstable();
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    let (mut hull, mut key, mut first, mut last) = (0, usize::MAX, 0, 0);
+    let mut open = false;
+    for &(k, from, to) in items.iter() {
+        if k != key {
+            hull += last - first;
+            (key, first, last, open) = (k, from, to, false);
+        }
+        last = last.max(to);
+        match out.last_mut() {
+            Some(run) if open && from <= run.1.saturating_add(gap) => run.1 = run.1.max(to),
+            _ => out.push((from, to)),
+        }
+        open = true;
+    }
+    hull += last - first;
+    (out, hull)
+}
+
+/// With the refresh runs' line.
+pub(super) fn runs_line(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let [n, bytes, hull] = [0, 1, 2].map(|i| ASKED[i].swap(0, Relaxed) as f64 / frames);
+    if RUNS.get_bool() {
+        tracing::info!(
+            "asking runs per frame (VICTORY_ASK_RUNS=1): {n:.0} runs over {:.1} MB asked, where the spans would have been {:.1} MB",
+            bytes / 1e6,
+            hull / 1e6
+        );
+    }
+}
+
 /// Whether the spans are merged in the kept map ([`ranges`]).
 fn kept() -> bool {
     static ON: Live = Live::flag("VICTORY_ASK_SPANS_KEPT");
@@ -25,6 +82,29 @@ pub(super) fn ranges(runs: &[&HostList]) -> Vec<(usize, usize)> {
     use crate::watch::ask_split::{self as split, add, add_us};
     crate::watch::look_skip::submission(runs.iter().map(|&list| std::ptr::from_ref(list) as usize));
     let started = std::time::Instant::now();
+    if let Some(gap) = runs_gap() {
+        let mut items: Vec<(usize, usize, usize)> = Vec::new();
+        for list in runs {
+            for step in &list.deferred().copies {
+                if let Step::Refresh(shadow, address, len) = step
+                    && !shadow.unwatched()
+                {
+                    items.push((std::sync::Arc::as_ptr(shadow) as usize, *address, *address + *len));
+                }
+            }
+        }
+        let spans = items.len() as u64;
+        let (out, hull) = runs_of(&mut items, gap);
+        use std::sync::atomic::Ordering::Relaxed;
+        ASKED[0].fetch_add(out.len() as u64, Relaxed);
+        ASKED[1].fetch_add(out.iter().map(|r| (r.1 - r.0) as u64).sum(), Relaxed);
+        ASKED[2].fetch_add(hull as u64, Relaxed);
+        add(split::SUBMISSIONS, 1);
+        add(split::SPANS, spans);
+        add(split::RANGES, out.len() as u64);
+        add_us(split::GATHER_US, started);
+        return out;
+    }
     let mut spans = 0u64;
     let each = |visit: &mut dyn FnMut(usize, usize, usize)| {
         if step_index() {
@@ -204,6 +284,35 @@ mod tests {
             eprintln!(
                 "{lists} lists x {per_list} spans over {copies} copies, best of 2000: map {hashed:.1} us, kept map {kept:.1} us"
             );
+        }
+    }
+
+    #[test]
+    fn runs_join_within_the_gap_per_copy_and_hold_every_range() {
+        let mut items = vec![(8, 100, 200), (16, 5, 6), (8, 1000, 1100), (8, 205, 300), (16, 1, 2), (8, 50, 60)];
+        let (out, hull) = runs_of(&mut items, 10);
+        assert_eq!(out, vec![(50, 60), (100, 300), (1000, 1100), (1, 6)]);
+        assert_eq!(hull, (1100 - 50) + (6 - 1));
+        // Over random items: every range lies inside one run of its copy's.
+        let mut seed = 0x480u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as usize
+        };
+        for _ in 0..300 {
+            let gap = next() % 100;
+            let items: Vec<(usize, usize, usize)> = (0..next() % 60)
+                .map(|_| {
+                    let a = next() % 5000;
+                    (next() % 3, a, a + 1 + next() % 200)
+                })
+                .collect();
+            let (out, _) = runs_of(&mut items.clone(), gap);
+            for &(_, a, b) in &items {
+                assert!(out.iter().any(|r| r.0 <= a && b <= r.1), "({a}, {b}) inside a run");
+            }
         }
     }
 

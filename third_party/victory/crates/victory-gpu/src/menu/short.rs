@@ -33,6 +33,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_ASK_QUIET", "Checks quiet memory blocks for writes once a frame, busy ones every time."),
     ("VICTORY_ASK_QUIET_EVERY", "Most submissions a quiet range may go unchecked when skipping is on."),
     ("VICTORY_ASK_QUIET_SKIP", "Answers clean write-watch ranges from the journal, skipping the kernel."),
+    ("VICTORY_ASK_RUNS", "Asks the write watch about the refreshed runs only, not their whole span."),
     ("VICTORY_BAKE_BY_NAME", "Finds every face and skin bake program by name, not a fixed hash list."),
     ("VICTORY_BAKE_CHECK", "Logs what each face and skin bake reads and whether its output is black."),
     ("VICTORY_BAKE_FRESH", "Checks and re-uploads every texture a face or skin bake reads first."),
