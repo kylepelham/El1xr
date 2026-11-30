@@ -17,6 +17,12 @@ use crate::{io, ir, resource, structure};
 /// Per thread: the ray from the record (v1-v12), the marker's result in
 /// v13-v16, the selector added to v13, stored at 16 bytes a thread.
 fn program(ttmp: u32) -> Vec<u32> {
+    program_with(ttmp, None)
+}
+
+/// [`program`]; with `then`, a second marker on `then` and the same ray
+/// writes v17-v20, and those are stored instead.
+fn program_with(ttmp: u32, then: Option<u32>) -> Vec<u32> {
     let mut w = vec![
         0xBE85_0380, // s_mov_b32 s5, 0
         0xF408_0202,
@@ -35,11 +41,17 @@ fn program(ttmp: u32) -> Vec<u32> {
     // image_bvh64_intersect_ray v[13:16], [v1 .. v12], ttmp[k:k+3]
     let first = 0x0000_0D01 | (ttmp >> 2) << 16;
     w.extend([0xF19C_9F07, first, 0x0504_0302, 0x0908_0706, 0x000C_0B0A]);
+    if let Some(t) = then {
+        // image_bvh64_intersect_ray v[17:20], [v1 .. v12], ttmp[t:t+3]
+        let second = 0x0000_1101 | (t >> 2) << 16;
+        w.extend([0xF19C_9F07, second, 0x0504_0302, 0x0908_0706, 0x000C_0B0A]);
+    }
+    let stored = if then.is_some() { 0x8003_1115 } else { 0x8003_0D15 };
     w.extend([
         0x4A1A_1A00 | u32::from(SELECTOR), // v_add_nc_u32 v13, ttmp15, v13
         0x342A_0084,                       // v_lshlrev_b32 v21, 4, v0
         0xE078_1000,
-        0x8003_0D15, // buffer_store_dwordx4 v[13:16], v21, s[12:15], 0 offen
+        stored, // buffer_store_dwordx4 v[13:16] (or v[17:20]), v21, s[12:15], 0 offen
         0xBF81_0000, // s_endpgm
     ]);
     w
@@ -97,7 +109,12 @@ fn features(container: &[u8]) -> u64 {
 /// Lowers the program with the marker on `ttmp`; validated when the
 /// validator is there.
 fn lowered(ttmp: u32) -> (lower::Lowered, resource::Resources) {
-    let native = native(&program(ttmp));
+    lowered_words(&program(ttmp))
+}
+
+/// [`lowered`] for any program.
+fn lowered_words(words: &[u32]) -> (lower::Lowered, resource::Resources) {
+    let native = native(words);
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     let st = structure::structure(&p).expect("structure");
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
@@ -232,8 +249,23 @@ fn traced(
     scene: Option<super::host_tlas::Scene>,
     selector: u32,
 ) -> Vec<[u32; 4]> {
+    traced_with(host, lowered(ttmp), ttmp, scene, selector)
+}
+
+/// [`traced`] for `words` with [`scene`] and selector 0; `ttmp` names the
+/// top level bound.
+fn traced_words(host: &super::host::Host, words: &[u32], ttmp: u32) -> Vec<[u32; 4]> {
+    traced_with(host, lowered_words(words), ttmp, Some(scene()), 0)
+}
+
+fn traced_with(
+    host: &super::host::Host,
+    (out, res): (lower::Lowered, resource::Resources),
+    ttmp: u32,
+    scene: Option<super::host_tlas::Scene>,
+    selector: u32,
+) -> Vec<[u32; 4]> {
     use super::host::{Dispatch, Root, Stride, View};
-    let (out, res) = lowered(ttmp);
     let shader = super::HostShader {
         stage: HwStage::Cs,
         dxil: out.dxil,
@@ -339,4 +371,43 @@ fn a_marker_traces_the_host_top_level_on_the_card() {
     let got = traced(&host, 108, Some(scene()), 1);
     assert_eq!(got[0][0], 2);
     assert_eq!(got[4][0], 1);
+}
+
+/// `VICTORY_NATIVE_RAY_SHARE`: a hit marker then the indices marker on the
+/// same ray and top level make one ray query (the second reads the first's
+/// kept indices); on another top level, or with the switch off, each traces.
+/// Both forms validate.
+#[test]
+fn an_indices_marker_after_its_hit_marker_shares_the_query() {
+    let shared = |first: u32, then: u32, on: bool| {
+        lower::with_ray_share(on, || {
+            let before = lower::shared_so_far();
+            let (out, _) = lowered_words(&program_with(first, Some(then)));
+            assert!(!out.dxil.is_empty());
+            lower::shared_so_far() - before
+        })
+    };
+    assert_eq!(shared(108, 112, true), 1, "far hit then far indices");
+    assert_eq!(shared(116, 120, true), 1, "near hit then near indices");
+    assert_eq!(shared(108, 120, true), 0, "far hit, near indices: two top levels");
+    assert_eq!(shared(112, 108, true), 0, "indices first");
+    assert_eq!(shared(108, 112, false), 0, "switch off");
+}
+
+/// The shared indices on the card are what a lone indices marker gives.
+#[test]
+fn shared_indices_trace_as_their_own_query_on_the_card() {
+    let Ok(host) = super::host::Host::new(false) else {
+        eprintln!("no SM 6.6 hardware device; skipped");
+        return;
+    };
+    if !super::host_tlas::supported(&host.device) {
+        eprintln!("no ray tracing tier 1.1 on the device; skipped");
+        return;
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let got = lower::with_ray_share(true, || traced_words(&host, &program_with(108, Some(112)), 108));
+    for ray in 0..rays().len() {
+        assert_eq!(got[ray], expected(ray).1, "ray {ray}");
+    }
 }
