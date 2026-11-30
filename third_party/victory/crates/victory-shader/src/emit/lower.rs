@@ -43,6 +43,8 @@ pub(super) use glass_query::{shared_so_far, with_ray_share};
 /// DPP16 and DPP8 operand lowering, a child module so it shares the emitter's state.
 #[path = "dpp.rs"]
 mod dpp;
+#[path = "quad_perm.rs"]
+pub(super) mod quad_perm;
 
 /// Descriptors whose dwords the code reads as numbers (`descriptor_data`), a child module so it
 /// shares the emitter's state.
@@ -5334,8 +5336,9 @@ impl<'a> Lower<'a> {
     /// `quad_pick` for a data value, guarded in divergent pixel blocks when
     /// `VICTORY_QUAD_GUARD=1` (trustno1 c4cc5453 + #1860): an inactive source
     /// lane returns this lane's own `x` (0 derivative) instead of leftover garbage.
-    pub(super) fn quad_pick_value(&mut self, x: V, src: V) -> V {
-        let r = self.quad_pick(x, src);
+    /// `perm`: the constant quad pattern `src` follows, if there is one (`VICTORY_QUAD_PERM_FAST`).
+    pub(super) fn quad_pick_value(&mut self, x: V, src: V, perm: Option<u8>) -> V {
+        let r = self.quad_pick_by(x, src, perm);
         if !super::quad_helpers::guard_on()
             || !self.s.pixel
             || all_lane_blocks(self.x.st).is_some_and(|all| all[self.cur_ir])
@@ -5355,13 +5358,20 @@ impl<'a> Lower<'a> {
     /// Whether `src` is active under EXEC for `ds_swizzle_b32` (`VICTORY_SWIZZLE_EXEC=1`,
     /// trustno1 #845). Pixel quad ops with no straight-line `guard` return `None` so
     /// WQM helper lanes stay active.
-    fn swizzle_src_active(&mut self, src: V, guard: Option<V>, mesh_quad: bool, by_quad: bool) -> Option<V> {
+    fn swizzle_src_active(
+        &mut self,
+        src: V,
+        guard: Option<V>,
+        mesh_quad: bool,
+        by_quad: bool,
+        perm: Option<u8>,
+    ) -> Option<V> {
         let c = self.cur;
         if self.s.pixel && by_quad {
             let g = guard?;
             let (one, zero) = (self.s.m.i32(1), self.s.m.i32(0));
             let active_i32 = self.s.m.select(c, g, one, zero);
-            let picked = self.quad_pick(active_i32, src);
+            let picked = self.quad_pick_by(active_i32, src, perm);
             return Some(self.s.m.cmp(c, pred::NE, picked, zero));
         }
         let bit = guard.unwrap_or_else(|| self.s.m.bool(true));
@@ -5513,13 +5523,14 @@ impl<'a> Lower<'a> {
                 self.s.m.bin(c, Bin::Xor, t, xor)
             };
             let by_quad = mesh_quad || self.helpers_read(quad);
+            let perm = (offset & 0x8000 != 0).then_some((offset & 0xFF) as u8);
             let src_ok = if super::quad_helpers::swizzle_exec_on() {
-                self.swizzle_src_active(src, guard, mesh_quad, by_quad)
+                self.swizzle_src_active(src, guard, mesh_quad, by_quad, perm)
             } else {
                 None
             };
             let mut r = if by_quad {
-                self.quad_pick_value(x, src)
+                self.quad_pick_value(x, src, perm)
             } else {
                 let safe_src = match src_ok {
                     Some(ok) => self.s.m.select(c, ok, src, lane),
@@ -6430,25 +6441,7 @@ impl<'a> Lower<'a> {
             let is_buffer = self.s.m.cmp(self.cur, pred::NE, stride, zero);
             let at = self.begin_guarded(Some(is_buffer));
             let h = self.handle(site, src, false, (11, 0))?;
-            let mut raw = Vec::new();
-            for k in 0..count {
-                let b = self.cur;
-                let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(b, Bin::Add, addr, off);
-                let mask = self.s.m.i8(1);
-                let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
-                let r = self.s.op(
-                    b,
-                    "rawBufferLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    139,
-                    &[h, a, u, mask, al],
-                );
-                let x = self.s.m.extract(b, r, 0);
-                let x = self.as_int(x);
-                raw.push((x, zero));
-            }
+            let raw: Vec<_> = self.raw_dwords(h, addr, count).into_iter().map(|x| (x, zero)).collect();
             let raw = self.end_guarded(at, &raw);
             let other = self.s.m.cmp(self.cur, pred::EQ, stride, zero);
             let at = self.begin_guarded(Some(other));
@@ -6503,21 +6496,7 @@ impl<'a> Lower<'a> {
                 return Ok(());
             }
             let h = self.handle(site, src, false, (11, 0))?;
-            for k in 0..count {
-                let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(c, Bin::Add, addr, off);
-                let mask = self.s.m.i8(1);
-                let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
-                let r = self.s.op(
-                    c,
-                    "rawBufferLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    139,
-                    &[h, a, u, mask, al],
-                );
-                let x = self.s.m.extract(c, r, 0);
-                let x = self.as_int(x);
+            for (k, x) in self.raw_dwords(h, addr, count).into_iter().enumerate() {
                 self.write(inst, Reg::S(code + k as u8), x, None);
             }
             return Ok(());

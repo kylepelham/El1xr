@@ -153,6 +153,8 @@ pub mod validator;
 #[cfg(all(test, windows))]
 mod quad_lod_tests;
 #[cfg(all(test, windows))]
+mod quad_perm_tests;
+#[cfg(all(test, windows))]
 mod shaderfix_tests;
 #[cfg(all(test, windows))]
 mod valu_tests;
@@ -2406,7 +2408,8 @@ mod tests {
     /// Renderer port 5 (`VICTORY_PORT_CBV=1`): a table's constant buffer is
     /// read as raw bytes directly through its descriptor slot, at a constant
     /// and at a computed offset, and gives the dwords the constant buffer read
-    /// gives without the switch.
+    /// gives without the switch. With `VICTORY_CONST_WIDE_LOADS=1` too, the four dwords are one
+    /// load and the dwords the same.
     #[test]
     #[cfg(windows)]
     fn table_constant_buffers_read_as_raw_bytes_directly() {
@@ -2457,7 +2460,7 @@ mod tests {
             let res = crate::resource::track(&p, &native.layout, native.stage, None).unwrap();
             let io = crate::io::raise(&p, &native).unwrap();
             let st = crate::structure::structure(&p).unwrap();
-            let l = super::lower::lower(&super::lower::Parts {
+            let parts = super::lower::Parts {
                 native: &native,
                 p: &p,
                 st: &st,
@@ -2467,8 +2470,8 @@ mod tests {
                 outputs: Vec::new(),
                 prims: Vec::new(),
                 mesh_stride: 0,
-            })
-            .unwrap();
+            };
+            let l = super::lower::lower(&parts).unwrap();
             super::shader::CONSTANTS_RAW_HERE.set(None);
             super::shader::CONSTANTS_WIDE_HERE.set(None);
             l

@@ -265,6 +265,12 @@ impl Lower<'_> {
                 self.write(inst, Reg::V(reg), x, guard);
                 return Ok(());
             }
+            if raw.is_some() && crate::emit::shader::constants_wide() {
+                for (k, x) in self.raw_dwords(h, byte, count).into_iter().enumerate() {
+                    self.write(inst, Reg::V(reg + k as u8), x, guard);
+                }
+                return Ok(());
+            }
             for k in 0..count {
                 let four = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(c, Bin::Add, byte, four);
