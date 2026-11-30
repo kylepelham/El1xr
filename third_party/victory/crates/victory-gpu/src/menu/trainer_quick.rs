@@ -55,6 +55,8 @@ pub struct Entry {
     pub when: Option<fn(&dyn MenuModel) -> bool>,
     /// The footer's line when the row is not obvious.
     pub help: Option<&'static str>,
+    /// While `needs` are not set up, the row shows this instead of hiding (what to run first).
+    pub setup: Option<&'static str>,
 }
 
 const fn entry(
@@ -72,6 +74,7 @@ const fn entry(
         needs,
         when: None,
         help: None,
+        setup: None,
     }
 }
 
@@ -235,6 +238,25 @@ spot_fns!(1: spot_1 saved_1, 2: spot_2 saved_2, 3: spot_3 saved_3);
 
 const TP: &[&str] = &["MOD_TP_NATIVE"];
 
+/// The picked place's name as the tab shows it.
+fn place_value(model: &dyn MenuModel) -> String {
+    let name = model.get("MOD_TP_PLACE").unwrap_or_default();
+    crate::modmenu::places::find(&name).map_or(name, |p| p.label.to_string())
+}
+
+/// The next place with coordinates, `dir` steps from the picked one (no wrap).
+fn place_next(model: &dyn MenuModel, dir: i32) -> Option<(String, String)> {
+    let all: Vec<_> = crate::modmenu::places::with_coords().collect();
+    let now = model.get("MOD_TP_PLACE").unwrap_or_default();
+    let at = all.iter().position(|p| p.name == now).unwrap_or(0) as i32;
+    let next = all.get(usize::try_from(at + dir).ok()?)?;
+    Some((next.name.to_string(), format!("Place: {}", next.label)))
+}
+
+fn last_jump(model: &dyn MenuModel) -> String {
+    model.get("MOD_TP_JUMP").unwrap_or_default()
+}
+
 /// Every row, in order per tab. Rows whose trainer rows are not set up stay hidden.
 pub const ENTRIES: &[Entry] = &[
     Entry {
@@ -300,17 +322,20 @@ pub const ENTRIES: &[Entry] = &[
             &["MOD_WANTED_CLEAR"],
         )
     },
-    entry(
-        PLAYER,
-        "Give all weapons",
-        none,
-        Do::Press {
-            set: "MOD_WEAPON_GIVE",
-            value: "all",
-            toast: "Weapons given",
-        },
-        &["MOD_WEAPON_GIVE"],
-    ),
+    Entry {
+        setup: Some("Needs Find weapon (Advanced)"),
+        ..entry(
+            PLAYER,
+            "Give all weapons",
+            none,
+            Do::Press {
+                set: "MOD_WEAPON_GIVE",
+                value: "all",
+                toast: "Weapons given",
+            },
+            &["MOD_WEAPON_GIVE"],
+        )
+    },
     Entry {
         help: Some("Missions may set their own time; Freeze time keeps it."),
         ..entry(
@@ -341,7 +366,72 @@ pub const ENTRIES: &[Entry] = &[
         },
         &["MOD_WEATHER"],
     ),
+    Entry {
+        help: Some("Puts a person a few metres from you."),
+        setup: Some("Needs Find ped (Advanced)"),
+        ..entry(
+            WORLD,
+            "Spawn ped",
+            none,
+            Do::Press {
+                set: "MOD_PED_SPAWN",
+                value: "spawn",
+                toast: "Ped spawned",
+            },
+            &["MOD_PED_SPAWN"],
+        )
+    },
     entry(TELEPORT, "Position", position_value, Do::Show, &[]),
+    entry(TELEPORT, "Last jump", last_jump, Do::Show, &["MOD_TP_JUMP"]),
+    Entry {
+        help: Some("Set a marker on the map first; you land on the ground there."),
+        ..entry(
+            TELEPORT,
+            "To map marker",
+            none,
+            Do::Press {
+                set: "MOD_TP_WAYPOINT",
+                value: "go",
+                toast: "Going to the map marker",
+            },
+            &["MOD_TP_WAYPOINT", "MOD_TP_NATIVE"],
+        )
+    },
+    entry(
+        TELEPORT,
+        "Place",
+        place_value,
+        Do::Step {
+            set: "MOD_TP_PLACE",
+            next: place_next,
+        },
+        &["MOD_TP_PLACE", "MOD_TP_NATIVE"],
+    ),
+    entry(
+        TELEPORT,
+        "Go to place",
+        place_value,
+        Do::Press {
+            set: "MOD_TP_PLACE_GO",
+            value: "go",
+            toast: "Going there",
+        },
+        &["MOD_TP_PLACE_GO", "MOD_TP_NATIVE"],
+    ),
+    Entry {
+        help: Some("Puts you in the last vehicle you used, or beside it."),
+        ..entry(
+            TELEPORT,
+            "Into last vehicle",
+            none,
+            Do::Press {
+                set: "MOD_TP_VEHICLE",
+                value: "go",
+                toast: "Going to your last vehicle",
+            },
+            &["MOD_TP_VEHICLE", "MOD_TP_NATIVE"],
+        )
+    },
     entry(
         TELEPORT,
         "Save spot 1",
@@ -429,6 +519,7 @@ pub const ENTRIES: &[Entry] = &[
     ),
     Entry {
         help: Some("Puts the vehicle a few metres in front of you."),
+        setup: Some("Needs Find vehicle (Advanced)"),
         ..entry(
             VEHICLES,
             "Spawn vehicle",
@@ -443,6 +534,7 @@ pub const ENTRIES: &[Entry] = &[
     },
     Entry {
         help: Some("Puts you in the last vehicle spawned."),
+        setup: Some("Needs Find seat (Advanced)"),
         ..entry(
             VEHICLES,
             "Get in vehicle",
@@ -492,9 +584,14 @@ fn seat_ready() -> bool {
     SEAT_READY.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Whether `e` shows now.
+/// Whether `e`'s trainer rows are set up.
+pub fn set_up(model: &dyn MenuModel, e: &Entry) -> bool {
+    e.needs.iter().all(|n| ready(model, n))
+}
+
+/// Whether `e` shows now: set up, or saying what to set up first.
 pub fn shows(model: &dyn MenuModel, e: &Entry) -> bool {
-    e.needs.iter().all(|n| ready(model, n)) && e.when.is_none_or(|w| w(model))
+    (e.setup.is_some() || set_up(model, e)) && e.when.is_none_or(|w| w(model))
 }
 
 /// The rows of tab `tab` that show now.
@@ -515,6 +612,16 @@ pub fn tabs(model: &dyn MenuModel) -> Vec<Tab> {
 
 /// `e` as a compact line.
 pub fn line(model: &dyn MenuModel, e: &Entry) -> Line {
+    if let Some(setup) = e.setup.filter(|_| !set_up(model, e)) {
+        return Line {
+            label: e.label.to_string(),
+            value: setup.to_string(),
+            control: Control::Info,
+            left: false,
+            right: false,
+            restart: false,
+        };
+    }
     let value = (e.value)(model);
     let (control, left, right) = match e.act {
         Do::Step { next, .. } => (
@@ -546,6 +653,9 @@ pub fn lines(model: &dyn MenuModel, tab: Tab) -> Vec<Line> {
 
 /// Does `e` once in direction `dir` (Enter is right; a toggle flips); the toast to show.
 fn run(model: &mut dyn MenuModel, e: &Entry, dir: i32, enter: bool) -> Option<String> {
+    if !set_up(model, e) {
+        return None;
+    }
     let failed = || "That did not work right now".to_string();
     match e.act {
         Do::Step { set, next } => {
@@ -762,7 +872,8 @@ pub(crate) mod tests {
     }
 
     /// No player row shows a handle, a pointer, "(unverified)", "not found" or a cut-off value,
-    /// set up or not; a row that is not set up is hidden.
+    /// set up or not; a row that is not set up is hidden, or says what to run first (spawns,
+    /// weapons, seat) and does nothing.
     #[test]
     fn player_rows_hold_no_debug_text() {
         for found in [true, false] {
@@ -782,17 +893,29 @@ pub(crate) mod tests {
             } else {
                 assert_eq!(
                     tabs,
-                    [
-                        Tab::Trainer(WORLD),
-                        Tab::Trainer(TELEPORT),
-                        Tab::Trainer(ADVANCED)
-                    ],
-                    "nothing set up: no Player or Vehicles tab"
+                    (0..5).map(Tab::Trainer).collect::<Vec<_>>(),
+                    "nothing set up: Player and Vehicles say what to set up"
                 );
+                let player: Vec<&str> = rows(&m, PLAYER).iter().map(|e| e.label).collect();
+                assert_eq!(player, ["Give all weapons"]);
+                let vehicles: Vec<(&str, String)> =
+                    rows(&m, VEHICLES).iter().map(|e| (e.label, line(&m, e).value)).collect();
+                assert_eq!(
+                    vehicles,
+                    [
+                        ("Spawn vehicle", "Needs Find vehicle (Advanced)".to_string()),
+                        ("Get in vehicle", "Needs Find seat (Advanced)".to_string())
+                    ]
+                );
+                let mut m2 = Fake::new(false);
+                let spawn = rows(&m, VEHICLES)[0];
+                assert_eq!(line(&m, spawn).control, Control::Info);
+                assert_eq!(run(&mut m2, spawn, 1, true), None, "not set up: does nothing");
+                assert!(m2.sets.is_empty());
                 let world: Vec<&str> = rows(&m, WORLD).iter().map(|e| e.label).collect();
                 assert_eq!(
                     world,
-                    ["Time", "Freeze time"],
+                    ["Time", "Freeze time", "Spawn ped"],
                     "no Weather row before its setter is found"
                 );
                 let tp: Vec<&str> = rows(&m, TELEPORT).iter().map(|e| e.label).collect();
@@ -802,6 +925,57 @@ pub(crate) mod tests {
                 );
             }
         }
+    }
+
+    /// With the jump rows set up the Teleport tab offers the map marker, the places (stepping
+    /// through those with coordinates, no wrap) and the last vehicle, and each press asks once.
+    #[test]
+    fn teleport_tab_offers_marker_places_and_vehicle() {
+        let mut m = Fake::new(true);
+        for (k, v) in [
+            ("MOD_TP_JUMP", "At Diner"),
+            ("MOD_TP_WAYPOINT", "go"),
+            ("MOD_TP_PLACE", "house"),
+            ("MOD_TP_PLACE_GO", "House"),
+            ("MOD_TP_VEHICLE", "go"),
+        ] {
+            m.values.insert(k, v.to_string());
+        }
+        let tp: Vec<(String, String)> = lines(&m, Tab::Trainer(TELEPORT))
+            .into_iter()
+            .map(|l| (l.label, l.value))
+            .collect();
+        assert_eq!(
+            tp[..6],
+            [
+                ("Position".into(), "-2350.7, -5527.5, 7.0".into()),
+                ("Last jump".into(), "At Diner".into()),
+                ("To map marker".into(), String::new()),
+                ("Place".into(), "House".into()),
+                ("Go to place".into(), "House".into()),
+                ("Into last vehicle".into(), String::new()),
+            ]
+        );
+        for e in rows(&m, TELEPORT) {
+            let l = line(&m, e);
+            assert_eq!(debug_word(&l.value), None, "{}", l.value);
+        }
+        let place = ENTRIES.iter().find(|e| e.label == "Place").unwrap();
+        assert!(!line(&m, place).left, "the first place");
+        assert_eq!(run(&mut m, place, 1, false).as_deref(), Some("Place: Canal dock"));
+        assert_eq!(m.sets.last().unwrap(), &("MOD_TP_PLACE".into(), "dock".into()));
+        let marker = ENTRIES.iter().find(|e| e.label == "To map marker").unwrap();
+        assert_eq!(run(&mut m, marker, 1, false), None, "arrows do not fire");
+        assert_eq!(
+            run(&mut m, marker, 1, true).as_deref(),
+            Some("Going to the map marker")
+        );
+        assert_eq!(m.sets.last().unwrap(), &("MOD_TP_WAYPOINT".into(), "go".into()));
+        m.values.insert("MOD_TP_WAYPOINT", "not found: switch off".into());
+        assert!(
+            !lines(&m, Tab::Trainer(TELEPORT)).iter().any(|l| l.label == "To map marker"),
+            "hidden while the switch is off"
+        );
     }
 
     /// Readouts sit in their controls: the Time row shows the game time and steps the hour, the

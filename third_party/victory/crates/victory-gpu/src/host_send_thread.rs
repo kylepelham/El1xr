@@ -278,6 +278,8 @@ pub(super) struct Job {
     apart: Option<ID3D12CommandList>,
     fence: u64,
     signalled: bool,
+    /// The preparing thread's idle-split marks (`VICTORY_FENCE_TIMELINE`).
+    timeline: Option<crate::timeline::Handed>,
 }
 
 /// A job's steps in order: `record` (the card's lists), then `send` (lists,
@@ -321,6 +323,7 @@ impl Work for Job {
                     host.queue.Signal(&host.fence, fence)
                 };
                 signalled.set(true);
+                crate::timeline::adopt(self.timeline.take());
                 host.card_sent();
                 sent.map_err(|e| format!("a submission sent ahead could not be followed by a signal ({e})"))
             },
@@ -351,13 +354,16 @@ impl Work for Job {
 enum SendItem {
     Submit(Job),
     Tiles(Vec<crate::tiles::batch_send::Op>),
+    /// (`VICTORY_PRELUDE_SEND=1`) A prelude to record, handed over ahead of
+    /// the submission whose lists include it.
+    Prelude(super::prelude_send::Record),
 }
 
 impl Work for SendItem {
     fn fence(&self) -> Option<u64> {
         match self {
             SendItem::Submit(job) => job.fence(),
-            SendItem::Tiles(_) => None,
+            SendItem::Tiles(_) | SendItem::Prelude(_) => None,
         }
     }
 
@@ -372,6 +378,7 @@ impl Work for SendItem {
                 crate::tiles::batch_send::run_batch(ops);
                 Ok(())
             }
+            SendItem::Prelude(record) => record.run(),
         }
     }
 
@@ -429,6 +436,17 @@ impl Sender<SendItem> {
 
 static SEND: Sender<SendItem> = Sender::new("victory-send");
 
+/// (`VICTORY_PRELUDE_SEND=1`) Hands `record` to the thread, which records it
+/// before anything handed over after it; recorded here if the thread could
+/// not be made. `Err` with the run's failure when that recording failed.
+pub(super) fn record_prelude(record: super::prelude_send::Record) -> Result<(), String> {
+    super::prelude_send::handed(record.list());
+    match SEND.hand_over(SendItem::Prelude(record)) {
+        Ok(()) => Ok(()),
+        Err(mut item) => item.run(),
+    }
+}
+
 /// With the switch, for the host every run has: `note` (what is noted as
 /// submitted at `fence`), then `lists` and `apart` handed to the thread,
 /// which sends them and signals `fence`; true. False with nothing done
@@ -455,6 +473,7 @@ pub(super) fn send_ahead(
         apart: apart.take(),
         fence,
         signalled: false,
+        timeline: crate::timeline::hand(),
     };
     let carded = job.card.is_some();
     match SEND.hand_over(SendItem::Submit(job)) {
