@@ -40,6 +40,16 @@ fn byte(code: &[u8], at: usize, i: usize) -> u8 {
     (code[at + 2 + i] ^ KEY_A[i]).wrapping_mul(MUL)
 }
 
+/// Every native-call instruction in `code` for handler offset `native`, wrapper or not.
+pub fn sites(code: &[u8], native: u32) -> Vec<usize> {
+    if code.len() < NATIVE_LEN + 2 {
+        return Vec::new();
+    }
+    (0..code.len() - NATIVE_LEN)
+        .filter(|&at| code[at..at + 2] == NATIVE_OPCODE && decode_operand(code, at) == native)
+        .collect()
+}
+
 /// Every wrapper in `code` that calls the native with handler offset `native`.
 pub fn find(code: &[u8], native: u32) -> Vec<Found> {
     let mut out = Vec::new();
@@ -112,6 +122,7 @@ mod tests {
         assert_eq!(pick(&f, 13), Ok(f[0]));
         assert!(pick(&f, 9).is_err());
         assert!(find(&code, 0x4a8_7f20).is_empty());
+        assert_eq!(sites(&code, PED_NATIVE), vec![0x100 + NATIVE_OPERAND]);
     }
 
     #[test]

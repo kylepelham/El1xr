@@ -508,6 +508,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_TITLE_WAITS", "Logs title-thread write faults and which die title and our threads ran."),
     ("VICTORY_TRAINER_DIRECT", "Trainer cars, weapons and god mode via the game's cheats."),
     ("VICTORY_TRAINER_EXTRAS", "Trainer repair, never wanted, fast run, next weather."),
+    ("VICTORY_TRAINER_NEVER_FLAG", "Never wanted also sets the ignore-crimes flag, held."),
     ("VICTORY_TRAINER_PED", "Lets Find ped try unconfirmed natives; may hang the game."),
     ("VICTORY_TRAINER_PINS", "The trainer uses natives confirmed for this game build at start."),
     ("VICTORY_TRAINER_RAW", "Lets the trainer script call natives as written (testing)."),
