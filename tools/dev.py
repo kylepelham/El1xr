@@ -41,6 +41,7 @@ import dev_stats
 import dev_throttle
 import dev_train
 import dev_gpud
+import dev_seed
 import dev_serve
 import dev_trainer
 import dev_until
@@ -193,6 +194,9 @@ def throttled(name: str, whole: bool = True):
                 )
                 return 1
             ensure_coord_dirs()
+            if name in ("build", "test", "gate") and dev_seed.enabled():
+                dev_seed.seed(REPO_ROOT, dev_seed.profiles_for(name, args), dev_throttle.disk_free_gb,
+                              out=lambda line: print(line, flush=True))
             dev_throttle.resume_stale_builds(LOCKS_DIR, out=lambda line: print(line, flush=True))
             dev_throttle.below_normal_priority()
             dev_throttle.take_preempted(LOCKS_DIR)  # an earlier process's with this pid
@@ -223,6 +227,38 @@ def card_tests(name: str):
     return lambda: dev_throttle.card_tests(
         LOCKS_DIR, LOCKS_DIR / GPU_LOCK.name, name, out=lambda line: print(line, flush=True)
     )
+
+
+NO_CARD_ENV = "ANYXBOXX_TEST_NO_CARD"
+
+
+@contextlib.contextmanager
+def no_card(name: str) -> Iterator[float]:
+    """Test runs that leave the card alone: with NO_CARD_ENV=1 victory-gpu and victory-shader refuse every hardware
+    D3D12 device (`no_card.rs`, `Host::new`), so the tests that need one skip and WARP ones run. Yields 0 s waited."""
+    print(f"DEV {name}: the card is held by a game run (gpud): hardware card tests skip ({NO_CARD_ENV}=1) and run in "
+          "train's gate; `--card` waits for the card instead", flush=True)
+    old = os.environ.get(NO_CARD_ENV)
+    os.environ[NO_CARD_ENV] = "1"
+    try:
+        yield 0.0
+    finally:
+        if old is None:
+            os.environ.pop(NO_CARD_ENV, None)
+        else:
+            os.environ[NO_CARD_ENV] = old
+
+
+def gate_card_guard(name: str, wait: bool, used: list[str]):
+    """A gate's card guard: while a game run holds the gpu lock, tests skip the card (`no_card`) unless `wait`; else
+    `card_tests`. `used` gets "skipped" or "hardware"."""
+    def guard():
+        if not wait and dev_throttle.held_by_other(LOCKS_DIR / GPU_LOCK.name):
+            used.append("skipped")
+            return no_card(name)
+        used.append("hardware")
+        return card_tests(name)()
+    return guard
 
 
 def wait_for_game_room(name: str) -> float:
@@ -808,7 +844,7 @@ def cmd_test(args: argparse.Namespace) -> int:
     ok, _build, fields = dev_gate.gate(
         VICTORY_DIR, REPO_ROOT, COORD_DIR, DEV_DIR / "test.log", args.crate, build_slot("test"),
         lambda: wait_for_game_room("test"),
-        card_tests("test"),
+        gate_card_guard("test", getattr(args, "card", False), []),
     )
     print(_dev_line("test", ok, fields))
     return 0 if ok else 1
@@ -823,11 +859,17 @@ def cmd_gate(args: argparse.Namespace) -> int:
     fields: dict[str, str] = {}
     ok = True
     for _ in range(runs):
+        times: dict[str, float] = {}
+        card: list[str] = []
         ok, build, fields = dev_gate.gate(
             VICTORY_DIR, REPO_ROOT, COORD_DIR, DEV_DIR / "gate.log", None, build_slot("gate"),
             lambda: wait_for_game_room("gate"),
-            card_tests("gate"),
+            gate_card_guard("gate", getattr(args, "card", False), card), times,
         )
+        for line in dev_gate.timing_lines(times, card[-1] if card else "none"):
+            print(line, flush=True)
+        if card and card[-1] == "skipped":
+            fields["card"] = "skipped"
         ok = ok and not build.warnings
         walls.append(fields["wall_s"])
         if not ok:
@@ -1201,7 +1243,12 @@ def _ask_session(args: argparse.Namespace) -> dict | None:
     if not (args.build or args.save or args.restart or args.until or args.seconds):
         return None
     if args.build and args.build != "train":
-        dev_gpud.build_dir(args.build)
+        build = dev_gpud.build_dir(args.build)
+        head = subprocess.run(["git", "-C", str(build), "log", "-1", "--format=%ct"], capture_output=True,
+                              text=True).stdout.strip()
+        why = dev_gpud.stale_build(build, float(head) if head.isdigit() else 0.0)
+        if why:
+            raise dev_gpud.GpudError(f"--build {args.build}: {why}")
     return {"build": args.build or "train", "save": args.save or dev_serve.SERVE_SAVE,
             "restart": parse_overrides(args.restart), "until": args.until or "", "seconds": float(args.seconds or 0)}
 
@@ -2291,10 +2338,16 @@ def build_parser() -> argparse.ArgumentParser:
         "test", help="Build, then run every workspace test binary, cargo xtask policy and pytest at once."
     )
     p_test.add_argument("--crate", help="Limit cargo tests to a single workspace crate (-p).")
+    p_test.add_argument("--card", action="store_true",
+                        help="Wait for the gpu lock and run the hardware card tests; by default, while a game run "
+                             "holds the card, they skip.")
     p_test.set_defaults(func=cmd_test)
 
     p_gate = sub.add_parser("gate", help="Merge gate: `test` over the whole workspace, failing on any warning.")
     p_gate.add_argument("--runs", type=int, default=1, help="Run it this many times in a row (default: 1).")
+    p_gate.add_argument("--card", action="store_true",
+                        help="Wait for the gpu lock and run the hardware card tests (train's gate); by default, while "
+                             "a game run holds the card, they skip and the gate does not wait.")
     p_gate.set_defaults(func=cmd_gate)
 
     p_policy = sub.add_parser("policy", help="Run cargo xtask policy.")
