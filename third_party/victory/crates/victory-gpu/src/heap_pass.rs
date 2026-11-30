@@ -187,7 +187,7 @@ pub(crate) struct Picked<C> {
     net_left: Vec<u32>,
     /// Due slots a capped pass left for the next, with the pass of the cap they were first
     /// left at (`crate::heap_pass_cap`).
-    pub(crate) carry: Vec<(u32, u64)>,
+    pub(crate) carry: crate::heap_pass_cap::Carry,
     /// Capped passes so far (`crate::heap_pass_cap`).
     pub(crate) cap_passes: u64,
     net_next: usize,
@@ -223,7 +223,7 @@ impl<C: Clone> Picked<C> {
             net_in_place: false,
             net_spread: 0,
             net_left: Vec::new(),
-            carry: Vec::new(),
+            carry: crate::heap_pass_cap::Carry::default(),
             cap_passes: 0,
             net_next: 0,
             net_from: 0,
