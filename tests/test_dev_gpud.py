@@ -2845,3 +2845,53 @@ def test_a_folded_timeline_request_restarts_its_scripts_and_snaps_from_its_own_s
     res = result(root, r["id"])
     assert res["ok"] and res["session_snaps"][0]["at_s"] == 5.0 and res["session_snaps"][0]["took_at_s"] == 5.5
     assert Path(res["session_snaps"][0]["path"]).name == "session-5s.png"
+
+
+def test_the_world_is_up_at_the_games_first_world_frame_line_not_the_first_pacing_window(tmp_path):
+    import dev_until
+    line = ("2026-11-30T23:26:23.311435Z  INFO victory_gpu::load_rate: shaders from the cache and translated before "
+            "the world's first frame cached=15629 translated=0\n")
+    from test_dev_serve import server as serve_server
+    s, printed = serve_server(tmp_path, ready=False)
+    s.feed("loading\n", 20.0)
+    assert s.world_at is None
+    s.feed("\x1b[2m" + line, 21.5)
+    assert s.world_at == 21.5 and "world up at 22s" in printed[-1]
+    u = dev_until.Until([dev_until.Cond("world", 10.0)])
+    u.feed(line, 21.5)
+    assert u.world_at == 21.5
+
+
+def test_reload_tools_ends_gpud_at_a_launch_boundary_and_starts_it_again_keeping_the_queue(tmp_path, monkeypatch,
+                                                                                           capsys):
+    reqs = {}
+    monkeypatch.setenv(dev_gpud.RELOADED_ENV, "1")  # this process is "a child": no real restart in a test
+
+    def script(n, mon, game):
+        root = mon.server.root
+        if n == 1:
+            reqs["a"] = submit_at(root, time.time(), session=SESSION, settle="none")
+            serve_some(mon, game)
+            return {"boot_s": 28.0}
+        if n == 2:
+            (root / dev_gpud.RELOAD).write_text("reload")
+            serve_some(mon, game)
+            reqs["b"] = submit_at(root, time.time(), session=SESSION, settle="none")
+            return {"boot_s": 28.0}
+        raise AssertionError("no launch after the reload")
+
+    rc, root, launches = daemon(tmp_path, monkeypatch, script)
+    out = capsys.readouterr().out
+    assert rc == dev_gpud.RELOAD_RC and len(launches) == 2, out
+    assert result(root, reqs["a"]["id"])["ok"], "the launch in hand finished"
+    assert (root / "queue" / f"{reqs['b']['id']}.json").exists(), "the queue stays"
+    assert json.loads((root / "status.json").read_text())["state"] == "stopped", "a new gpud may start at once"
+    assert not (root / dev_gpud.RELOAD).exists()
+    calls = []
+    rcs = iter([dev_gpud.RELOAD_RC, 0])
+    got = dev_gpud.run_reloading(lambda: dev_gpud.RELOAD_RC, ["dev.py", "gpud"], out=lambda s: None,
+                                 call=lambda cmd, env: (calls.append(env[dev_gpud.RELOADED_ENV]), next(rcs))[1], env={})
+    assert got == 0 and calls == ["1", "1"], "started again until one ends otherwise"
+    assert dev_gpud.run_reloading(lambda: dev_gpud.RELOAD_RC, [], call=None,
+                                  env={dev_gpud.RELOADED_ENV: "1"}) == dev_gpud.RELOAD_RC, "a child hands it back"
+    assert dev_gpud.run_reloading(lambda: 0, [], env={}) == 0

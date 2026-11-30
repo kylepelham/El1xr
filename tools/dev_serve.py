@@ -734,7 +734,7 @@ class Server:
             self.hold.line(line)
         if self.world_at is None:
             m = dev_early.PACING_RE.search(line)
-            if m and float(m.group(6)) >= dev_until.dev_stats.WORLD_DRAWS_MIN:
+            if m and float(m.group(6)) >= dev_until.dev_stats.WORLD_DRAWS_MIN or dev_until.WORLD_LINE in line:
                 self.world_at = elapsed
                 self.out(f"DEV serve: world up at {elapsed:.0f}s; checking for free roam from {elapsed + self.ready_s:.0f}s")
         m = SNAP_SAVED_RE.search(line)

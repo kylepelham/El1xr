@@ -1175,6 +1175,33 @@ def wait_for_ram(root: Path, locks_dir: Path, facts: dict, phys=None, need=None,
         sleep(RAM_POLL_S)
 
 
+# `dev.py gpud --reload-tools` writes this file in the serve dir: gpud ends at the next launch boundary with
+# RELOAD_RC, and `dev.py gpud` starts its newest Python again with the same arguments (`run_reloading`): a tools-only
+# deploy cuts no session and loses no queued request.
+RELOAD = "reload"
+# A base session with nothing in hand this long ends for a tools reload, or for a newer train build that deferred
+# requests wait for.
+SWAP_SOON_S = 5.0
+RELOAD_RC = 75
+RELOADED_ENV = "ANYXBOXX_GPUD_RELOADED"
+
+
+def run_reloading(run, argv: list[str], out=print, call=None, env=None) -> int:
+    """`run()` (the daemon); while it ends with RELOAD_RC, the same command again as a child process with the tools
+    as they are on disk now. A reloaded child hands RELOAD_RC back to the first process, which starts the next."""
+    import subprocess
+    import sys
+    env = dict(os.environ if env is None else env)
+    rc = run()
+    if rc != RELOAD_RC or env.get(RELOADED_ENV):
+        return rc
+    call = call or (lambda cmd, env: subprocess.call(cmd, env=env))
+    while rc == RELOAD_RC:
+        out("DEV gpud: starting again with the tools on disk")
+        rc = call([sys.executable, *argv], {**env, RELOADED_ENV: "1"})
+    return rc
+
+
 # How long a new gpud waits for one asked to stop (the `stop` file) to go before refusing to start.
 START_WAIT_S = 60.0
 
@@ -1248,6 +1275,7 @@ def run_daemon(dev, args) -> int:
     for rid in recover(root):
         out(f"DEV gpud: request {rid} was in hand when gpud last stopped: answered as failed")
     (root / "stop").unlink(missing_ok=True)
+    (root / RELOAD).unlink(missing_ok=True)
     bins = Bins(root / "bin", train)
     ledger = Ledger()
     snap_dir = dev.DEV_DIR / "gpud_snaps"
@@ -1395,6 +1423,11 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
         if (root / "stop").exists():
             rc, reason = stopped("stopped by `dev.py gpud --stop`", 0, launches)
             break
+        if (root / RELOAD).exists():
+            (root / RELOAD).unlink(missing_ok=True)
+            out("DEV gpud: reloading its tools at this launch boundary (`dev.py gpud --reload-tools`); the queue stays")
+            rc, reason = stopped("reloading tools", RELOAD_RC, launches)
+            break
         waiting = tests_waiting(dev)
         if waiting:
             out(f"DEV gpud: card tests of pids {waiting} wait for the card (a gate or test): letting them run")
@@ -1510,8 +1543,12 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
                 return (f"train build {facts['train_pending']} waiting knows the settings of deferred request(s) "
                         f"{', '.join(facts['deferred_known'])}")
             idle = elapsed - (server.idle_since if server.idle_since is not None else server.world_at or 0)
-            if facts.get("train_pending") and idle >= args.swap_idle_s:
+            if facts.get("train_pending") and (idle >= args.swap_idle_s
+                                               or idle >= SWAP_SOON_S and deferred(root)):
+                # Requests waiting for a build that knows their settings: swap once the request in hand is done.
                 return f"train build {facts['train_pending']} waiting, idle {idle:.0f} s"
+            if (root / RELOAD).exists() and idle >= SWAP_SOON_S:
+                return f"tools reload asked, idle {idle:.0f} s"
             if elapsed >= args.recycle_s:
                 return f"recycled after {args.recycle_s:.0f} s"
             return None
