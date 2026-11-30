@@ -12,6 +12,7 @@ pub mod heapcount;
 pub mod live_resolution;
 pub mod logging;
 pub mod policy;
+pub mod quickresume;
 pub mod render_plan;
 pub mod settings;
 
