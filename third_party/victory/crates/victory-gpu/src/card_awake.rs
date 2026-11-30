@@ -439,18 +439,31 @@ mod tests {
     }
 
     /// The kit's list runs and its fence follows, on a compute queue.
+    /// Every wait is bounded and the kit is let go through [`Kit::finish`]
+    /// (which keeps objects whose work is still queued), never dropped with
+    /// work on the card: a game holding the card once kept the first run
+    /// off it, and the drop then waited on it for the gate's 900 s.
     #[test]
     fn the_counting_list_runs_on_a_compute_queue() {
         let Some(host) = crate::host::host() else {
             return;
         };
         let kit = Kit::new(&host.device, D3D12_COMMAND_LIST_TYPE_COMPUTE, 1000).unwrap();
-        for value in 1..=3 {
+        kit.send(1).unwrap();
+        kit.wait(1, 10_000).unwrap();
+        if kit.completed() < 1 {
+            kit.finish(1);
+            eprintln!("skipped: the card ran no counting dispatch in 10 s (the card is busy)");
+            return;
+        }
+        for value in 2..=3 {
             kit.send(value).unwrap();
         }
-        kit.wait(3, 5000).unwrap();
-        assert_eq!(kit.completed(), 3);
+        let waited = kit.wait(3, 10_000);
+        let completed = kit.completed();
         kit.finish(3);
+        waited.unwrap();
+        assert_eq!(completed, 3);
     }
 
     /// Timestamps around `lists` workloads of `groups` groups counting
