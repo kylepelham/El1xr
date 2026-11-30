@@ -414,6 +414,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_WINDOW_REACH_KB", "Root-view windows reach this many KiB past their 4 MiB cell."),
     ("VICTORY_WORKING_SET_FLOOR", "Keeps a floor of game RAM Windows cannot trim when the PC runs short."),
     ("VICTORY_WREXEC_SCC", "Waterfall loops leave SCC false after them, instead of a refusal."),
+    ("VICTORY_XMEM_OWN_SEARCH", "Title reservations placed by our own address search, not the kernel's."),
     ("VICTORY_ZERO_OUT", "Listed shader programs clear their outputs instead of running."),
 ];
 

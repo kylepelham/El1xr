@@ -35,6 +35,8 @@ use crate::{HleModule, hle_export};
 /// (mandy 6e80eb8648) `VICTORY_ALIAS_LATER=1`: page-mapping copies looked up in the call, mapped behind it.
 mod alias_later;
 mod lock_runs;
+/// (heapcap, after trustno1 #3765) `VICTORY_XMEM_OWN_SEARCH=1`: our own search of a reservation's window.
+mod own_search;
 pub use alias_later::map_aliases_later;
 mod probe;
 mod refused;
@@ -77,6 +79,8 @@ const HOST_PROTECTION: u32 = 0x1ff;
 const GRAPHICS: u64 = 3;
 /// XMem flag bit of 32-bit graphics memory.
 const ADDRESS_32BIT: u64 = 4;
+/// The host's top-down placement (not in windows-sys' memory module).
+const MEM_TOP_DOWN: u32 = 0x10_0000;
 /// The host's write watching (not in windows-sys' memory module).
 const MEM_WRITE_WATCH: u32 = 0x20_0000;
 
@@ -149,9 +153,13 @@ pub extern "system" fn XMemVirtualAlloc(
             kind |= MEM_WRITE_WATCH;
         }
     }
+    // (`VICTORY_XMEM_OWN_SEARCH=1`) placed by our search, no kernel search under its lock
+    let own = (constrained && kind & MEM_TOP_DOWN == 0 && own_search::on())
+        .then(|| own_search::reserve(size, kind, protect, lowest, highest, requirements.Alignment))
+        .flatten();
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
-    let at = unsafe {
+    let at = own.unwrap_or_else(|| unsafe {
         VirtualAlloc2(
             GetCurrentProcess(),
             base,
@@ -165,7 +173,7 @@ pub extern "system" fn XMemVirtualAlloc(
             },
             constrained.into(),
         )
-    };
+    });
     if constrained && at.is_null() {
         refused::said(size, kind, flags, lowest, highest);
     }
