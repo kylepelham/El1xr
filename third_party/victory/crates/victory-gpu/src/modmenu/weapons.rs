@@ -178,7 +178,8 @@ enum Job {
 
 struct State {
     checked: Option<Result<usize, String>>,
-    jobs: Vec<Job>,
+    /// Jobs, and whether each is quiet (led to by another: logged, not reported).
+    jobs: Vec<(Job, bool)>,
     items: Vec<Item>,
 }
 
@@ -232,7 +233,25 @@ pub fn resolve(items: &[Item], v: &str, carried: bool) -> Option<u32> {
             .or_else(|| items.iter().find(hit))
             .map(|i| i.hash);
     }
-    (!v.is_empty()).then(|| joaat(v))
+    if v.is_empty() {
+        return None;
+    }
+    let h = joaat(v);
+    let alt = other_family(v).map(|a| joaat(&a));
+    Some(match alt {
+        Some(a) if !items.iter().any(|i| i.hash == h) && items.iter().any(|i| i.hash == a) => a,
+        _ => h,
+    })
+}
+
+/// `WEAPONSPEC_<KIND>_DEFAULT` for `WEAPON_<KIND>` and back (any case).
+pub fn other_family(v: &str) -> Option<String> {
+    let u = v.to_ascii_uppercase();
+    if let Some(kind) = u.strip_prefix("WEAPONSPEC_") {
+        return kind.strip_suffix("_DEFAULT").map(|k| format!("WEAPON_{k}"));
+    }
+    u.strip_prefix("WEAPON_")
+        .map(|k| format!("WEAPONSPEC_{k}_DEFAULT"))
 }
 
 /// Words from [`cheat::extra`]; whether `t` was one (`raw` keeps the name's case).
@@ -274,7 +293,7 @@ pub fn word(t: &str, raw: &str) -> bool {
         },
         _ => return false,
     };
-    lock(&STATE).jobs.push(job);
+    lock(&STATE).jobs.push((job, false));
     true
 }
 
@@ -522,7 +541,7 @@ unsafe fn step(
     job: Job,
     items: &mut Vec<Item>,
     native: &mut Native,
-    next: &mut Vec<Job>,
+    next: &mut Vec<(Job, bool)>,
 ) -> Option<(bool, String)> {
     let (ped, id, inv) = match player_inv(base) {
         Ok(p) => p,
@@ -600,11 +619,14 @@ unsafe fn step(
                     };
                     let item = unsafe { find_item(base, inv, victim) };
                     let r = unsafe { draw(base, id, item) };
-                    next.push(Job::Drop {
-                        victim,
-                        hash,
-                        at: Instant::now() + DROP_WAIT,
-                    });
+                    next.push((
+                        Job::Drop {
+                            victim,
+                            hash,
+                            at: Instant::now() + DROP_WAIT,
+                        },
+                        false,
+                    ));
                     Some((
                         true,
                         format!(
@@ -625,10 +647,13 @@ unsafe fn step(
                 Ok(true) => {
                     let txn = unsafe { add(base, inv, hash) };
                     if equip && matches!(txn, Ok(t) if t != 0) {
-                        next.push(Job::Equip {
-                            hash,
-                            until: Instant::now() + EQUIP_TRIES,
-                        });
+                        next.push((
+                            Job::Equip {
+                                hash,
+                                until: Instant::now() + EQUIP_TRIES,
+                            },
+                            false,
+                        ));
                     }
                     Some((
                         matches!(txn, Ok(t) if t != 0),
@@ -645,7 +670,7 @@ unsafe fn step(
             let item = unsafe { find_item(base, inv, hash) };
             if item == 0 {
                 if Instant::now() < until {
-                    next.push(Job::Equip { hash, until });
+                    next.push((Job::Equip { hash, until }, true));
                     return None;
                 }
                 return Some((
@@ -661,7 +686,7 @@ unsafe fn step(
         }
         Job::Drop { victim, hash, at } => {
             if Instant::now() < at {
-                next.push(Job::Drop { victim, hash, at });
+                next.push((Job::Drop { victim, hash, at }, true));
                 return None;
             }
             let p = match player(native) {
@@ -670,11 +695,14 @@ unsafe fn step(
             };
             let hand = super::survey::in_hand(native, p);
             let r = native(DROP_WEAPON, &[p[0], p[1], 1, 0, 0, 0]);
-            next.push(Job::Give {
-                hash,
-                equip: true,
-                replace: false,
-            });
+            next.push((
+                Job::Give {
+                    hash,
+                    equip: true,
+                    replace: false,
+                },
+                false,
+            ));
             Some((
                 r.is_some(),
                 format!(
@@ -728,19 +756,24 @@ pub fn tick(native: &mut Native) {
     drop(s);
     let mut next = Vec::new();
     let mut lines = Vec::new();
-    for job in jobs {
+    for (job, quiet) in jobs {
+        let mut led = Vec::new();
         // SAFETY: the checked image, on the title thread that reads input.
-        if let Some(l) = unsafe { step(base, job, &mut items, native, &mut next) } {
-            lines.push(l);
+        if let Some(l) = unsafe { step(base, job, &mut items, native, &mut led) } {
+            lines.push((l, quiet));
         }
+        // A job waiting for its time stays as quiet as it was; what it leads to is quiet.
+        next.extend(led.into_iter().map(|(j, again)| (j, quiet || !again)));
     }
     let mut s = lock(&STATE);
     s.items = items;
     s.jobs.extend(next);
     drop(s);
-    for (ok, l) in lines {
+    for ((ok, l), quiet) in lines {
         tracing::info!("mod menu: {l}");
-        cheat::report(ok, &l);
+        if !quiet {
+            cheat::report(ok, &l);
+        }
     }
 }
 
@@ -780,6 +813,20 @@ mod tests {
             Some(joaat("weapon_pistol"))
         );
         assert_eq!(resolve(&i, "", false), None);
+        let spec = vec![Item {
+            hash: joaat("WEAPONSPEC_SMG_MICRO_DEFAULT"),
+            label: "Micro SMG".into(),
+            carried: false,
+        }];
+        assert_eq!(
+            resolve(&spec, "WEAPON_SMG_MICRO", false),
+            Some(spec[0].hash)
+        );
+        assert_eq!(
+            other_family("weaponspec_smg_micro_default").as_deref(),
+            Some("WEAPON_SMG_MICRO")
+        );
+        assert_eq!(other_family("WEAPONSPEC_SMG_MICRO_SHORT"), None);
         assert_eq!(resolve(&i, "0xzz", false), None);
     }
 
