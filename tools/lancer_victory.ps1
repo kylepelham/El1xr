@@ -152,7 +152,7 @@ param(
     [switch]$AutoA,
     [switch]$FrametimeDump,
     [switch]$Diag,
-    [ValidateSet('release', 'release-lto')][string]$CargoProfile = 'release',
+    [ValidateSet('release', 'release-lto', 'release-dev')][string]$CargoProfile = 'release',
     [switch]$SkipBuild,
     [string]$SkipPipelines,
     [switch]$NoTunedSettings,
