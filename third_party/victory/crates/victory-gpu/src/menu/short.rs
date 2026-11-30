@@ -486,7 +486,6 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_TABLE_VIEW_MEMO_KEEP", "A thread keeps its table view memo across lists, used while valid."),
     ("VICTORY_TARGET_REUSE_REREAD", "Rereads textures that sit in memory a render target used."),
     ("VICTORY_TBUFFER_D16", "Fixes a 16-bit buffer load instruction to pack two channels."),
-    ("VICTORY_TEXTURES_ONCE", "Refreshes textures once per submission instead of once per list."),
     ("VICTORY_TEXTURE_BLOCK_THREAD", "Makes and frees texture heap blocks ahead on a thread of their own."),
     ("VICTORY_TEXTURE_HASH_BACKOFF", "Looks less often for missed writes to textures that stay unchanged."),
     ("VICTORY_TEXTURE_HASH_BACKOFF_AFTER", "Unchanged looks before a texture's missed-write looks back off."),
