@@ -392,6 +392,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_SPLIT_AHEAD", "Clamps split indirect dispatches in the list prelude, not in place."),
     ("VICTORY_SPLIT_RAW", "Runs split indirect dispatches in one piece from the game's record."),
     ("VICTORY_STAGED_PREP", "Asks the next submission's write watch while this one waits for refreshes."),
+    ("VICTORY_STAGED_STALE", "Merges the next submission's copies under flights while this one waits."),
     ("VICTORY_STAGING_BLOCKS", "Takes staging buffers from shared upload blocks instead of making each."),
     ("VICTORY_STAGING_FLIGHT_WAIT", "Detiles into a spare staging buffer while a copy may still read it."),
     ("VICTORY_STAGING_HOLD_MS", "How long an unused staging buffer is kept when memory is low, in ms."),
