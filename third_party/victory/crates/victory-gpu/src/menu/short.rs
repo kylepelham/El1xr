@@ -382,6 +382,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_TRAINER_RAW", "Lets the trainer script call natives as written (testing)."),
     ("VICTORY_TRAINER_TELEPORT", "F8 teleports: map marker, places, saved spots, last vehicle."),
     ("VICTORY_TRAINER_VMCALL", "Trainer spawns and weapon gives run on a game script."),
+    ("VICTORY_TRANSLATE_AHEAD_LOADING", "More shader threads at normal priority until the world."),
     ("VICTORY_TREE_CULL_WIDE", "Runs the four tree instance-culling compute shaders wave-wide."),
     ("VICTORY_TRIM_IDLE_RINGS", "Trims idle upload, staging, scratch, and spare rings every 5 seconds."),
     ("VICTORY_TYPELESS_VIEW_DESC", "Fixes typeless RTV/DSV dimensions and Format=0 views on typeless copies."),
