@@ -9,8 +9,8 @@ use victory_core::settings::Live;
 use victory_gpu::modmenu::pc_context;
 
 use super::pc_controls::{
-    Config, Context, DEFAULT_TEXT, Look, MouseCarry, Script, Scripted, Tracker, VK_LMB, VK_MMB,
-    VK_RMB, VK_X1, VK_X2,
+    Config, Context, DEFAULT_TEXT, Look, MenuGuard, MouseCarry, Script, Scripted, Tracker, VK_LMB,
+    VK_MMB, VK_RMB, VK_X1, VK_X2,
 };
 use super::{KeyState, Mouse, PadState};
 
@@ -42,6 +42,20 @@ fn sens() -> f32 {
         s.to_bits()
     });
     SENS.get_f64() as f32
+}
+
+/// `VICTORY_PC_MENU_GUARD=1` (live): [`MenuGuard`].
+fn menu_guard() -> bool {
+    static ON: Live = Live::flag("VICTORY_PC_MENU_GUARD");
+    ON.get_bool()
+}
+
+/// `VICTORY_PC_HIDE_BOUND=1` (live): the title's own keyboard device does not get the keys the
+/// bindings use, so a key does only what `controls.txt` says (the title also reads the keyboard
+/// and may act on some keys itself, as upstream's #3801 saw with Space and Tab).
+fn hide_bound() -> bool {
+    static ON: Live = Live::flag("VICTORY_PC_HIDE_BOUND");
+    ON.get_bool()
 }
 
 /// `VICTORY_PC_INVERT_Y=1` (live): mouse up looks down (on top of the bindings' `invert_y`).
@@ -129,6 +143,7 @@ struct Pc {
     look: Look,
     scripting: Scripting,
     scripted_mouse: MouseCarry,
+    guard: MenuGuard,
 }
 
 static PC: LazyLock<Mutex<Pc>> = LazyLock::new(|| {
@@ -138,6 +153,7 @@ static PC: LazyLock<Mutex<Pc>> = LazyLock::new(|| {
         look: Look::default(),
         scripting: Scripting::default(),
         scripted_mouse: MouseCarry::default(),
+        guard: MenuGuard::default(),
     })
 });
 
@@ -163,6 +179,7 @@ pub(super) fn pad(
         look,
         scripting,
         scripted_mouse,
+        guard,
     } = &mut *pc;
     let mut held: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
     for (down, vk) in [
@@ -175,6 +192,13 @@ pub(super) fn pad(
         if down {
             held.push(vk);
         }
+    }
+    if menu_guard() {
+        let left_out = guard.filter(victory_gpu::menu::blocked(), &mut held);
+        keys.retain(|k| !left_out.contains(&k.virtual_key));
+    }
+    if hide_bound() {
+        keys.retain(|k| !config.uses(k.virtual_key));
     }
     let (mut dx, mut dy) = counts;
     let (mut rx, mut ry) = (None, None);
