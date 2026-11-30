@@ -78,6 +78,8 @@ pub const GIVE_CELLS: usize = 9;
 /// How much of module `native`'s code the scan reads, in chunks.
 pub const SCAN_MAX: usize = 16 << 20;
 pub const SCAN_CHUNK: usize = 1 << 16;
+pub const PAGE: usize = 0x1000;
+pub const PROGRAM_DATA: usize = 0xf0;
 /// The wrapper's two operands (byte offsets of their instructions) and what they hold in the
 /// ped wrapper: its task type and `_0x84FAC91ED5FE7B56` (`+0x4bc8cf0`).
 pub const TYPE_OPERAND: usize = 19;
@@ -558,16 +560,21 @@ unsafe fn run(base: usize, thread: usize, p: &mut Pending) -> Step {
             let Some(module) = import(read, root, NATIVE_MODULE) else {
                 return Step::Wait;
             };
-            let code = le(read, module + PROGRAM_CODE, 8).unwrap_or(0) as usize;
             let once = *offset == GIVE;
-            let offset = &if once {
-                match give_wrapper(read, module, code, args.len()) {
-                    Ok(o) => o,
+            let mut module = module;
+            let mut give_at = 0;
+            if once {
+                match give_wrapper(read, root, args.len()) {
+                    Ok((m, o)) => (module, give_at) = (m, o),
                     Err(e) => {
                         say(format!("vm call: give wrapper not used: {e}"));
                         return Step::Done;
                     }
                 }
+            }
+            let code = le(read, module + PROGRAM_CODE, 8).unwrap_or(0) as usize;
+            let offset = &if once {
+                give_at
             } else if *offset == VEHICLE {
                 // SAFETY: the caller's contract.
                 match unsafe { place_vehicle_wrapper(read, module, code) } {
@@ -687,11 +694,16 @@ unsafe fn run(base: usize, thread: usize, p: &mut Pending) -> Step {
 }
 
 static VEHICLE_AT: AtomicUsize = AtomicUsize::new(0);
-static GIVE_AT: AtomicUsize = AtomicUsize::new(0);
+/// The give wrapper found: its program's name hash and its offset (0: not yet scanned).
+static GIVE_AT: Mutex<Option<(u32, u32)>> = Mutex::new(None);
 
-/// Module `native`'s code as far as it reads, up to [`SCAN_MAX`] or its data.
-fn module_code(read: Read, module: usize, code: usize) -> Vec<u8> {
-    let data = le(read, module + 0xf0, 8).unwrap_or(0) as usize;
+/// A program's code as far as it reads: up to [`SCAN_MAX`], its data, or the first unreadable chunk.
+fn module_code(read: Read, module: usize) -> Vec<u8> {
+    let code = le(read, module + PROGRAM_CODE, 8).unwrap_or(0) as usize;
+    if code == 0 {
+        return Vec::new();
+    }
+    let data = le(read, module + PROGRAM_DATA, 8).unwrap_or(0) as usize;
     let end = if data > code && data - code <= SCAN_MAX {
         data
     } else {
@@ -700,30 +712,85 @@ fn module_code(read: Read, module: usize, code: usize) -> Vec<u8> {
     let mut out = Vec::new();
     let mut at = code;
     while at < end {
-        match read(at, SCAN_CHUNK.min(end - at)) {
+        let n = SCAN_CHUNK.min(end - at);
+        match read(at, n) {
             Some(b) => out.extend_from_slice(&b),
-            None => break,
+            // The last part of a region: read what is left of it page by page.
+            None => {
+                let mut p = at;
+                while p < at + n {
+                    match read(p, PAGE) {
+                        Some(b) => out.extend_from_slice(&b),
+                        None => return out,
+                    }
+                    p += PAGE;
+                }
+            }
         }
-        at += SCAN_CHUNK;
+        at += n;
     }
     out
 }
 
-/// The give wrapper's offset in `code` (scanned once), when it takes `cells` cells.
-fn give_wrapper(read: Read, module: usize, code: usize, cells: usize) -> Result<u32, String> {
-    let known = GIVE_AT.load(Relaxed);
-    if known != 0 {
-        return Ok(known as u32);
+/// The root and every program it imports (each once).
+fn programs(read: Read, root: usize) -> Vec<usize> {
+    let mut out = vec![root];
+    let n = le(read, root + IMPORT_COUNT, 4).unwrap_or(0) as usize;
+    let t = le(read, root + IMPORTS, 8).unwrap_or(0) as usize;
+    if n == 0 || n > MAX_IMPORTS {
+        return out;
     }
-    let bytes = module_code(read, module, code);
-    let found = super::wrapper::find(&bytes, GIVE_NATIVE);
+    if let Some(raw) = read(t, n * IMPORT) {
+        for e in raw.chunks_exact(IMPORT).skip(1) {
+            let p = u64::from_le_bytes(e[..8].try_into().unwrap_or_default()) as usize;
+            if p != 0 && !out.contains(&p) && program_name(read, p).is_some() {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+/// The give wrapper, scanned once over the root and its imports: its program and offset, for a
+/// call with `cells` cells. Every native-call site of the give is logged.
+fn give_wrapper(read: Read, root: usize, cells: usize) -> Result<(usize, u32), String> {
+    let progs = programs(read, root);
+    if let Some((name, off)) = *lock(&GIVE_AT) {
+        let m = progs
+            .iter()
+            .find(|&&p| program_name(read, p) == Some(name))
+            .ok_or_else(|| format!("program {name:#010x} is not imported by this thread"))?;
+        return Ok((*m, off));
+    }
+    let mut found = Vec::new();
+    let mut total = 0usize;
+    for &m in &progs {
+        let bytes = module_code(read, m);
+        total += bytes.len();
+        let name = program_name(read, m).unwrap_or(0);
+        let sites = super::wrapper::sites(&bytes, GIVE_NATIVE);
+        for &at in sites.iter().take(4) {
+            let from = at.saturating_sub(48);
+            let to = (at + 16).min(bytes.len());
+            say(format!(
+                "vm call: give native called in program {name:#010x} at {at:#x}: {:02x?}",
+                &bytes[from..to]
+            ));
+        }
+        for f in super::wrapper::find(&bytes, GIVE_NATIVE) {
+            found.push((m, name, f));
+        }
+    }
     say(format!(
-        "vm call: give wrapper scan of {:#x} code bytes: {found:x?}",
-        bytes.len()
+        "vm call: give wrapper scan of {} programs, {total:#x} code bytes: {:x?}",
+        progs.len(),
+        found.iter().map(|(_, n, f)| (*n, *f)).collect::<Vec<_>>()
     ));
-    let f = super::wrapper::pick(&found, cells)?;
-    GIVE_AT.store(f.start as usize, Relaxed);
-    Ok(f.start)
+    let list: Vec<super::wrapper::Found> = found.iter().map(|f| f.2).collect();
+    let f = super::wrapper::pick(&list, cells)?;
+    let (m, name, _) = found.iter().find(|x| x.2 == f).ok_or("lost the pick")?;
+    *lock(&GIVE_AT) = Some((*name, f.start));
+    Ok((*m, f.start))
 }
 
 /// Puts the vehicle wrapper after `module`'s code (once) and returns its offset from `code`.

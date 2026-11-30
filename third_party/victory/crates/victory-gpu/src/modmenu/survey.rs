@@ -62,6 +62,35 @@ pub const CLASSIC: [&str; 24] = [
     "WEAPON_STUNGUN",
 ];
 
+/// What the game counts as weapons but a menu does not offer: the animals' attacks.
+pub const ANIMALS: [&str; 13] = [
+    "ALLIGATOR",
+    "ANIMAL",
+    "BEAR",
+    "COUGAR",
+    "COYOTE",
+    "DEER",
+    "FOX",
+    "HORSE",
+    "MUSKRAT",
+    "SHARK",
+    "SNAKE",
+    "SNAPPING_TURTLE",
+    "WOLF",
+];
+
+/// Whether `name` (`WEAPON_<KIND>` or `WEAPONSPEC_<KIND>_<VARIANT>`) is an animal's.
+pub fn is_animal(name: &str) -> bool {
+    let kind = name
+        .strip_prefix("WEAPONSPEC_")
+        .or_else(|| name.strip_prefix("WEAPON_"))
+        .unwrap_or(name);
+    ANIMALS.iter().any(|a| {
+        kind.strip_prefix(a)
+            .is_some_and(|r| r.is_empty() || r.starts_with('_'))
+    })
+}
+
 /// Every name tried, without repeats (by hash).
 pub fn weapon_candidates() -> Vec<String> {
     let mut v: Vec<String> = CLASSIC.iter().map(|s| s.to_string()).collect();
@@ -301,7 +330,12 @@ pub fn tick(call: &mut Native) {
             mut at,
             mut valid,
         } => {
-            for n in names.iter().skip(at).take(PER_TICK) {
+            for n in names
+                .iter()
+                .skip(at)
+                .take(PER_TICK)
+                .filter(|n| !is_animal(n))
+            {
                 let h = joaat(n);
                 if call(IS_WEAPON_VALID, &[u64::from(h)]).is_some_and(|r| r[0] & 0xff != 0) {
                     let group =
@@ -479,6 +513,10 @@ mod tests {
         assert!(c.iter().any(|n| n == "WEAPON_PISTOL_CIVILIAN"));
         assert!(c.iter().any(|n| n == "PISTOL_CIVILIAN"));
         assert!(c.len() > 700);
+        assert!(is_animal("WEAPON_BEAR"));
+        assert!(is_animal("WEAPONSPEC_SNAPPING_TURTLE_DEFAULT"));
+        assert!(!is_animal("WEAPONSPEC_PISTOL_MILITARY_DEFAULT"));
+        assert!(!is_animal("WEAPON_FOXTROT"));
     }
 
     #[test]
