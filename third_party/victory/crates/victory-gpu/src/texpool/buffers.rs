@@ -246,6 +246,10 @@ fn block(device: &ID3D12Device, kind: Kind) -> Option<Mem> {
     if crate::alloc_backoff::refused() {
         return None;
     }
+    // (lowmem #463, `VICTORY_REFUSAL_RELIEF`) After a refusal: buffers of their size only.
+    if kind != Kind::Card && crate::refusal_relief::holds_block() {
+        return None;
+    }
     let resident = wait_resident();
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: BLOCK,

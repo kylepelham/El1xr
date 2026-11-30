@@ -7259,11 +7259,28 @@ impl Shadow {
         }
         let n = to - from;
         let Some(chunk) = crate::windowup::alloc(n as u64) else {
+            // (lowmem #463, `VICTORY_UPLOAD_REFUSAL_SURVIVE`) Relief, pieces, a wait; else the
+            // pages are left to be sent again.
+            if crate::upload_survive::on() {
+                let Some(got) = crate::upload_survive::window_chunks(from, to) else {
+                    self.left_uncopied(from, to);
+                    return 0;
+                };
+                for (a, b, chunk) in got {
+                    self.chunk_noted(card, a, b, chunk);
+                }
+                return n;
+            }
             crate::host::fail(format_args!(
                 "no upload memory for a window of title memory ({n} bytes)"
             ));
         };
-        crate::host::copy_mapped(chunk.ptr(), from as *const u8, n, false);
+        self.chunk_noted(card, from, to, chunk);
+        n
+    }
+
+    fn chunk_noted(&self, card: &Card, from: usize, to: usize, chunk: crate::windowup::Chunk) {
+        crate::host::copy_mapped(chunk.ptr(), from as *const u8, to - from, false);
         let (a, b) = (from - self.start as usize, to - self.start as usize);
         let mut chunks = card.chunks.lock().unwrap_or_else(|e| e.into_inner());
         // Pages sent again before a send replace the earlier ones (their chunks go back at once).
@@ -7271,7 +7288,20 @@ impl Shadow {
         chunks.push((a, b, chunk));
         drop(chunks);
         self.card_flag(card);
-        n
+    }
+
+    /// (lowmem #463) Title memory `[from, to)` that got no upload memory: its pages count as
+    /// never copied, so the next walk copies and sends them again. If the stamps are held now,
+    /// the pages stay as they are (counted in the line as lost).
+    fn left_uncopied(&self, from: usize, to: usize) {
+        let base = self.start as usize / PAGE;
+        let Some(mut copied) = self.copied.try_lock() else {
+            tracing::warn!(from, to, "upload refusal survive: a window's pages could not be left uncopied (stamps held): sent when next written");
+            return;
+        };
+        for page in from / PAGE..to.div_ceil(PAGE) {
+            copied.set(page - base, 0);
+        }
     }
 
     fn card_flag(&self, card: &Card) {
