@@ -500,6 +500,8 @@ mod ccd_split;
 /// (cpuhot, #469) `VICTORY_SPLIT_CCD`: the process's threads placed on the two CCDs by name.
 mod split_ccd;
 #[cfg(windows)]
+mod other_die;
+#[cfg(windows)]
 pub mod topology;
 #[cfg(windows)]
 pub mod priority;
