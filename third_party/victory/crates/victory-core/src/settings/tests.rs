@@ -758,7 +758,9 @@ fn default_on_var_os_bool_switches_declare_default_one_in_table() {
         let compact: String = text.split_whitespace().collect();
         for entry in table::TABLE.iter().filter(|i| i.kind == Kind::Bool) {
             let needle = format!("var_os(\"{}\").is_none_or(|v|v!=\"0\")", entry.name);
-            if compact.contains(&needle) && entry.default != "1" {
+            // (auditfix #506) `init` puts the safe value of these into the environment.
+            let safe = safe_defaults::SAFE.iter().any(|(n, v)| *n == entry.name && *v == entry.default);
+            if compact.contains(&needle) && entry.default != "1" && !safe {
                 bad.push((entry.name, entry.default, file.display().to_string()));
             }
         }
@@ -805,4 +807,42 @@ fn a_hot_switch_follows_a_change_only_with_the_master_switch() {
     assert!(check_live("VICTORY_JOINED_APART", "1", || ON.get_bool(), false, true));
     hot::force(None);
     set("VICTORY_OVERLAY", "").unwrap();
+/// (auditfix #506) A reader that parsed before a live change and stores after the new value
+/// was kept does not pin the old value as current.
+#[test]
+fn a_late_stale_reader_does_not_pin_the_old_value() {
+    static CELL: Live = Live::new("VICTORY_TEST_LIVE_KEEP_ORDER", |v| v.map_or(7, |_| 9));
+    let now = GENERATION.load(Ordering::Acquire) + 1;
+    CELL.keep(now + 1, 42);
+    CELL.keep(now, 7);
+    assert_eq!(CELL.seen.load(Ordering::Acquire), now + 1);
+    assert_eq!(CELL.bits.load(Ordering::Acquire), 42);
+}
+
+/// Many threads reading through live changes: after the last change every reader sees it.
+#[test]
+fn readers_racing_a_change_all_end_on_it() {
+    static CELL: Live = Live::new("VICTORY_TEST_LIVE_RACE", |v| v.and_then(|v| v.parse().ok()).unwrap_or(0));
+    for round in 1..=50u64 {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        std::hint::black_box(CELL.get());
+                    }
+                })
+            })
+            .collect();
+        store().changed.insert("VICTORY_TEST_LIVE_RACE".into(), round.to_string());
+        GENERATION.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        stop.store(true, Ordering::Relaxed);
+        for r in readers {
+            r.join().unwrap();
+        }
+        assert_eq!(CELL.get(), round, "round {round}");
+    }
+    store().changed.remove("VICTORY_TEST_LIVE_RACE");
 }

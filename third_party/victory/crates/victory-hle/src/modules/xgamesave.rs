@@ -186,10 +186,27 @@ fn version_number(file: &str) -> Option<u64> {
     (n > 0 && format!("v{n}") == file).then_some(n)
 }
 
+/// (auditfix #506) `path`'s bytes; a file another program holds for a moment (a virus
+/// scanner, a backup: sharing violation, lock violation, access denied) is read again for up
+/// to a second before its error stands, which fails the whole container.
+fn read_held(path: &Path) -> std::io::Result<Vec<u8>> {
+    const HELD: [i32; 3] = [32, 33, 5];
+    let mut tries = 0;
+    loop {
+        match std::fs::read(path) {
+            Err(e) if tries < 20 && e.raw_os_error().is_some_and(|c| HELD.contains(&c)) => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            done => return done,
+        }
+    }
+}
+
 /// The names in version folder `dir`: container, display, blobs; `None` if
 /// its manifest is missing or does not parse.
 fn load(dir: &Path) -> std::io::Result<Option<(String, String, Vec<String>)>> {
-    let bytes = match std::fs::read(dir.join(MANIFEST)) {
+    let bytes = match read_held(&dir.join(MANIFEST)) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
@@ -996,6 +1013,23 @@ mod tests {
 
     use super::*;
     use crate::modules::xgameruntime::method;
+
+    /// (auditfix #506) A manifest another program holds for a moment is read once it lets go.
+    #[cfg(windows)]
+    #[test]
+    fn a_manifest_held_for_a_moment_is_read() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(MANIFEST), manifest("c", "d", &["b"])).unwrap();
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(dir.path().join(MANIFEST)).unwrap();
+        let free = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            drop(held);
+        });
+        let got = load(dir.path());
+        free.join().unwrap();
+        assert_eq!(got.unwrap(), Some(("c".into(), "d".into(), vec!["b".into()])));
+    }
 
     fn block() -> AsyncBlock {
         AsyncBlock {

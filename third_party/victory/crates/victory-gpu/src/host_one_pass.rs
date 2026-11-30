@@ -161,7 +161,9 @@ impl<C: Clone> Run<C> {
         loop {
             if let Some(work) = q.work.pop_front() {
                 drop(q);
-                let next = match work {
+                // (auditfix #506) A panic still closes its work and wakes the others (they
+                // wait for `open` to reach 0), then goes on here.
+                let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match work {
                     Work::Steps(copy, rest) => {
                         steps(&copy);
                         rest
@@ -174,6 +176,10 @@ impl<C: Clone> Run<C> {
                             None
                         }
                     }
+                }));
+                let (next, panic) = match done {
+                    Ok(next) => (next, None),
+                    Err(panic) => (None, Some(panic)),
                 };
                 let mut queued = Vec::new();
                 if let Some(rest) = next {
@@ -193,6 +199,11 @@ impl<C: Clone> Run<C> {
                     self.more.notify_all();
                 } else if woken == 1 {
                     self.more.notify_one();
+                }
+                if let Some(panic) = panic {
+                    drop(q);
+                    self.more.notify_all();
+                    std::panic::resume_unwind(panic);
                 }
                 continue;
             }
@@ -260,6 +271,40 @@ mod tests {
         victory_core::settings::set("VICTORY_FLUSH_ONE_PASS", "").unwrap();
         assert!(now, "a change takes effect while running");
         assert!(!on(), "and clears back to the launch value");
+    }
+
+    /// (auditfix #506) A step that panics on one thread still lets the others finish: the
+    /// panic goes on in its own thread, nobody waits for its work for good.
+    #[test]
+    fn a_panicking_step_does_not_hang_the_others() {
+        let copies: Vec<_> = (0..8).map(|i| batch(i, vec![ShadowStep::Write(i, 1)])).collect();
+        let r = Arc::new(Run::new(copies, 16, 4, 2));
+        let (tx, rx) = std::sync::mpsc::channel();
+        for _ in 0..3 {
+            let (r, tx) = (r.clone(), tx.clone());
+            std::thread::spawn(move || {
+                let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    r.work(
+                        |copy| {
+                            if copy.shadow == 3 {
+                                panic!("a refresh that fails");
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(2));
+                        },
+                        |_, _, _| {},
+                    )
+                }));
+                tx.send(ended.is_err()).unwrap();
+            });
+        }
+        drop(tx);
+        let mut panicked = 0;
+        for _ in 0..3 {
+            let one = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("a thread hung");
+            panicked += usize::from(one);
+        }
+        assert_eq!(panicked, 1);
+        assert_eq!(r.queue.lock().unwrap().open, 0);
     }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
