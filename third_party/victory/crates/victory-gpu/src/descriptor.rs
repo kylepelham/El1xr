@@ -18,6 +18,15 @@ pub(crate) mod copies;
 pub(crate) mod host;
 #[cfg(windows)]
 mod sync_in_place;
+/// (watchcut, #448) `VICTORY_HEAP_SYNC_4K=1`: the heap-sync pass reads written 4 KiB pages only.
+#[cfg(windows)]
+mod sync_4k;
+/// (watchcut, #448) Where the heap-sync pass's time goes.
+#[cfg(windows)]
+mod sync_parts;
+/// (watchcut, #448) The title's descriptor writes: their lock waits; `VICTORY_MIRROR_FAST`.
+#[cfg(windows)]
+mod mirror_wait;
 #[cfg(windows)]
 mod tabled_all;
 #[cfg(windows)]
@@ -194,16 +203,10 @@ fn mirror(handle: u64) {
     let Some((heap, index)) = shader_slot(handle) else {
         return;
     };
-    let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
-    match heap.host.get() {
-        None => pending.push(index),
-        Some(host) => {
-            drop(pending);
-            if let Some(host) = host {
-                host.mirror(index, handle, false);
-            }
-        }
-    }
+    let _writing = mirror_wait::writing();
+    mirror_wait::route(&heap.host, &heap.pending, index, mirror_wait::fast(), || {}, |host| {
+        host.mirror(index, handle, false);
+    });
 }
 
 /// Mirrors records copied directly into placed shader-visible heaps. Calls
@@ -235,10 +238,16 @@ pub(crate) fn sync_heaps() {
     let mut all_held = sync_in_place::on().then(sync_in_place::all);
     let mut live: Vec<u64> = Vec::new();
     let mut scratch = sync_in_place::Scratch::default();
+    let mut scratch_4k = sync_4k::Scratch::default();
+    sync_4k::begin();
+    sync_parts::pass();
+    let locking = std::time::Instant::now();
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    sync_parts::since(sync_parts::LOCK, locking);
     for &(start, end, at) in heaps.iter() {
         // SAFETY: registered heaps are live (removed when dropped, which takes `.write()`).
         let heap = unsafe { &*(at as *const Heap) };
+        let capping = std::time::Instant::now();
         if let (Some(Some(host)), Some(step)) = (heap.host.get(), increment(heap.desc.kind)) {
             let null = victory_shader::emit::view_heap_limit();
             host::heap_cap::watch(start, u64::from(step), host, heap.desc.count, null);
@@ -246,6 +255,7 @@ pub(crate) fn sync_heaps() {
                 host::buffer_ranges::refresh(start, u64::from(step), host, heap.desc.count);
             }
         }
+        sync_parts::since(sync_parts::CAP, capping);
         let (Some(Some(host)), Some(written), Some(step)) =
             (heap.host.get(), &heap.written, increment(heap.desc.kind))
         else {
@@ -260,7 +270,18 @@ pub(crate) fn sync_heaps() {
             .as_mut()
             .filter(|_| step == 32)
             .map(|all| all.of(host.id(), mirrored_count));
+        if held.is_none() && sync_4k::fits(start, step) {
+            let (p, l, m) =
+                sync_4k::heap(heap, host, written, start, end, step, mirrored_count, &mut scratch_4k);
+            (pages, looked, mirrored) = (pages + p, looked + l, mirrored + m);
+            continue;
+        }
+        let taking = std::time::Instant::now();
+        written.drop_partly();
+        crate::watch::take_path::take();
+        let asking = std::time::Instant::now();
         let mut ranges = written.take(start as usize, end as usize);
+        sync_parts::took(asking, (end - start) as usize);
         let mut retries = heap
             .table_retries
             .as_ref()
@@ -268,9 +289,12 @@ pub(crate) fn sync_heaps() {
         if let Some(retries) = &mut retries {
             retries.include_due(crate::frame::current(), start as usize, end as usize, &mut ranges);
         }
+        sync_parts::since(sync_parts::TAKE, taking);
+        let noting = std::time::Instant::now();
         host::heap_cap::note_writes(&ranges, start, step, host.count(), heap.desc.count);
         host::buffer_ranges::note_writes(host, &ranges, start, step, heap.desc.count);
         host::buffer_ranges::refresh(start, step, host, heap.desc.count);
+        sync_parts::since(sync_parts::NOTES, noting);
         for (range_from, range_end) in ranges {
             let mut page = range_from & !(crate::watch::PAGE - 1);
             while page < range_end {
@@ -284,7 +308,9 @@ pub(crate) fn sync_heaps() {
                 let slots = changed_slots(from, to, start as usize, step, mirrored_count);
                 looked += slots.end - slots.start;
                 let mut retry_at = u64::MAX;
+                let leaving = std::time::Instant::now();
                 host.not_left_to_draws(slots, &mut asked, retries.is_some().then_some(&mut retry_at));
+                sync_parts::since(sync_parts::NOT_LEFT, leaving);
                 if let Some(retries) = &mut retries {
                     retries.after_read(page, retry_at);
                 }
@@ -349,6 +375,9 @@ pub(crate) fn sync_heaps() {
     drop(heaps);
     if let Some(all) = all_held.as_mut() {
         all.keep_only(&live);
+    }
+    if sync_4k::on() {
+        sync_4k::keep_only(&live);
     }
     drop(all_held);
     for (count, n) in SYNCED.iter().zip([
@@ -553,6 +582,7 @@ fn flush_sync_batch(
     let began = sync_in_place::now();
     let mirrored = flush_sync_pages(host, start, step, batch_pages, batch_asked, page_bytes, changed);
     sync_in_place::batch_since(began);
+    sync_parts::since(sync_parts::READ, began);
     mirrored
 }
 
@@ -655,6 +685,10 @@ pub(crate) fn sync_line(frames: f64) {
         place.join(", ")
     );
     sync_in_place::line(frames);
+    sync_4k::line(frames);
+    sync_parts::line(frames);
+    mirror_wait::line(frames);
+    host::copied_shadow::line(frames);
     busy_later::line(frames);
 }
 
@@ -710,6 +744,7 @@ impl Drop for Heap {
         {
             let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
             heaps.retain(|&(_, _, h)| h != at);
+            crate::watch::keep_heaps::set(heaps.iter().map(|h| (h.0, h.1)));
         }
         copies::unregister(at);
         if let Some(Some(host)) = self.host.get() {
@@ -1667,6 +1702,22 @@ pub(crate) fn record_at(handle: u64) -> [u32; 3] {
     unsafe { (handle as *const [u32; 3]).read_unaligned() }
 }
 
+/// What a record is (`crate::table_miss`): 0 no view of ours, 1 a table entry, 2 a constant
+/// buffer view named whole, 3 a view of placed memory named whole.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn record_kind(record: [u32; 3]) -> u8 {
+    let [tag, _, generation] = record;
+    if tag != VIEW_TAG {
+        return 0;
+    }
+    match generation >> KIND_SHIFT {
+        0 => 1,
+        CONSTANT => 2,
+        PLACED => 3,
+        _ => 0,
+    }
+}
+
 /// The view table entry a record names, if it names one (not a view named
 /// whole in its record, not a record of no view).
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -2077,6 +2128,16 @@ pub(crate) extern "system" fn create_heap(
         }
     };
     let visible = desc.flags & SHADER_VISIBLE != 0 && matches!(desc.kind, VIEWS_KIND | SAMPLERS);
+    if placed && visible {
+        // (watchcut, #448) Where the heap-sync pass's takes walk.
+        tracing::info!(
+            start = format_args!("{start:#x}"),
+            mib = size >> 20,
+            count = desc.count,
+            kind = desc.kind,
+            "placed shader-visible descriptor heap"
+        );
+    }
     let heap = Box::new(Heap {
         object: Object::new(&FUNCTIONS),
         desc,
@@ -2103,6 +2164,7 @@ pub(crate) extern "system" fn create_heap(
         let at = std::ptr::from_ref::<Heap>(&heap) as usize;
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
         heaps.push((start, start + size, at));
+        crate::watch::keep_heaps::set(heaps.iter().map(|h| (h.0, h.1)));
     }
     #[cfg(windows)]
     if desc.kind == VIEWS_KIND {
