@@ -121,6 +121,15 @@ fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
     while out.last() == Some(&backslash) {
         out.pop();
     }
+    for part in parts(tail) {
+        out.push(backslash);
+        out.extend_from_slice(part);
+    }
+    out
+}
+
+/// The parts of a title's `tail`, with `.` and `..` resolved (`..` stops at the root).
+fn parts(tail: &[u16]) -> Vec<&[u16]> {
     let dot = u16::from(b'.');
     let mut parts: Vec<&[u16]> = Vec::new();
     for part in tail.split(|c| SEPARATORS.contains(c)) {
@@ -131,11 +140,13 @@ fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
             _ => parts.push(part),
         }
     }
-    for part in parts {
-        out.push(backslash);
-        out.extend_from_slice(part);
-    }
-    out
+    parts
+}
+
+/// Whether `tail` has a `..` part, which could climb out of the drive's root.
+fn climbs(tail: &[u16]) -> bool {
+    let dot = u16::from(b'.');
+    tail.split(|c| SEPARATORS.contains(c)).any(|part| part == [dot; 2])
 }
 
 /// The host path, NUL-terminated, for `path` (without its NUL) if it is on
@@ -163,6 +174,19 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
     }
     let mut out = prefix.to_vec();
     out.extend_from_slice(root);
+    // (#506) A `..` is resolved here and stops at the root, as in [`verbatim`]: the host's own
+    // clean-up would take `G:\..\x` out of the drive's folder.
+    if climbs(tail) {
+        while out.last() == Some(&u16::from(b'\\')) {
+            out.pop();
+        }
+        for part in parts(tail) {
+            out.push(b'\\'.into());
+            out.extend_from_slice(part);
+        }
+        out.push(0);
+        return Some(out);
+    }
     // `X:` and `X:name` are relative to the root.
     if !tail.first().is_some_and(|c| SEPARATORS.contains(c)) {
         out.push(b'\\'.into());
@@ -895,6 +919,17 @@ mod tests {
             tr(format!(r"G:/a/./b/../{long}//f")),
             Some(format!(r"\\?\{}\a\{long}\f", package.path().display()))
         );
+        // (#506) Short ones too: `..` stops at the drive's root.
+        assert_eq!(
+            tr(r"G:\..\..\Windows\x".into()),
+            Some(format!(r"{}\Windows\x", package.path().display()))
+        );
+        assert_eq!(tr(r"G:/a/../b".into()), Some(format!(r"{}\b", package.path().display())));
+        assert_eq!(
+            tr(r"\\?\G:\..\y".into()),
+            Some(format!(r"\\?\{}\y", package.path().display()))
+        );
+        assert_eq!(tr(r"G:\a..b\c".into()), Some(format!(r"{}\a..b\c", package.path().display())));
         assert_eq!(
             verbatim(&w(r"\\server\share\")[..15], &w("/x/../../y")[..10]),
             w(r"\\?\UNC\server\share\y")[..22].to_vec()
