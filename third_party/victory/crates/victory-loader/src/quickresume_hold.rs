@@ -19,7 +19,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT_FULL_AMD64, GetThreadContext};
+use windows_sys::Win32::System::Diagnostics::Debug::{
+    CONTEXT_CONTROL_AMD64, CONTEXT_FULL_AMD64, GetThreadContext,
+};
 use windows_sys::Win32::System::Threading::{GetCurrentThreadId, ResumeThread, SuspendThread};
 
 use crate::crash::{MAX_FRAMES, locate, unwind_checks_enabled, unwind_into};
@@ -122,6 +124,21 @@ fn watchdog() {
     }
 }
 
+/// The name `LoadedImage::spawn_main` gives the title's main thread.
+const TITLE_MAIN: &str = "title-main";
+
+/// Whether a held thread's stack is walked: one that may be the title's always, one of ours
+/// only when it is stopped in title code or ours (one of ours waiting in the system is not
+/// inside a call the title made).
+fn walks(
+    always: bool,
+    rip: u64,
+    is_title: impl Fn(u64) -> bool,
+    is_ours: impl Fn(u64) -> bool,
+) -> bool {
+    always || is_title(rip) || is_ours(rip)
+}
+
 /// What one try found.
 struct Try {
     present: u64,
@@ -134,6 +151,8 @@ struct Try {
     sites: Vec<&'static str>,
     suspend_us: u64,
     walk_us: u64,
+    /// Threads whose stacks were walked.
+    walked: usize,
     rescued: bool,
 }
 
@@ -179,11 +198,12 @@ fn say(found: &Try, tries: u32, ms: u64, note: Option<&str>) {
     sites.dedup();
     println!(
         "quickresume hold: {} {ms} ms at present {} after {tries} tries; suspend {} us, walk {} \
-         us; threads {} title {} parked {} ({}); in our code {}{}; rescued {}",
+         us ({} walked); threads {} title {} parked {} ({}); in our code {}{}; rescued {}",
         note.unwrap_or("held"),
         found.present,
         found.suspend_us,
         found.walk_us,
+        found.walked,
         found.held,
         found.title,
         found.parked,
@@ -223,6 +243,16 @@ fn attempt(
         .filter(|(_, h)| !h.is_null())
         .collect();
     let stacks: Vec<Option<(usize, usize)>> = threads.iter().map(|&(_, h)| stack_of(h)).collect();
+    // Every thread not started by us (the title's, whatever CRT or system start it went
+    // through, and the system's) and the title's main thread, which we start, are always
+    // walked; one of ours only when it is stopped in title code or ours.
+    let always: Vec<bool> = threads
+        .iter()
+        .map(|&(_, h)| {
+            !within(ours, crate::sample_profile::start_of(h) as u64)
+                || crate::sample_profile::name_of(h) == TITLE_MAIN
+        })
+        .collect();
     let checks = unwind_checks_enabled();
     let mut frames = Vec::with_capacity(MAX_FRAMES);
     let mut found = Try {
@@ -235,6 +265,7 @@ fn attempt(
         sites: Vec::with_capacity(threads.len()),
         suspend_us: 0,
         walk_us: 0,
+        walked: 0,
         rescued: false,
     };
     // SAFETY: zeroed is a valid CONTEXT.
@@ -266,11 +297,20 @@ fn attempt(
         let Some((low, high)) = stacks[i] else {
             continue;
         };
-        context.0.ContextFlags = CONTEXT_FULL_AMD64;
-        // SAFETY: a held thread; the first call also waits for its suspension to land.
+        context.0.ContextFlags = CONTEXT_CONTROL_AMD64;
+        // SAFETY: a held thread; the call also waits for its suspension to land.
         if unsafe { GetThreadContext(thread, &mut context.0) } == 0 {
             continue;
         }
+        if !walks(always[i], context.0.Rip, is_title, is_ours) {
+            continue;
+        }
+        context.0.ContextFlags = CONTEXT_FULL_AMD64;
+        // SAFETY: as above.
+        if unsafe { GetThreadContext(thread, &mut context.0) } == 0 {
+            continue;
+        }
+        found.walked += 1;
         frames.clear();
         unwind_into(context.0, low, high, &mut frames, checks);
         let parked = victory_core::quickresume::parked_at(u64::from(id));
@@ -316,6 +356,28 @@ mod tests {
         assert_eq!(parse_ms(Some("2000")), 2000);
         assert_eq!(parse_ms(Some("60000")), MAX_MS);
         assert_eq!(parse_ms(Some("x")), 0);
+    }
+
+    #[test]
+    fn only_title_threads_and_threads_stopped_in_code_are_walked() {
+        let title = |f: u64| (0x1000..0x2000).contains(&f);
+        let ours = |f: u64| (0x5000..0x6000).contains(&f);
+        assert!(
+            walks(true, 0x9000, title, ours),
+            "a thread not ours in a system wait"
+        );
+        assert!(
+            walks(false, 0x1100, title, ours),
+            "a thread of ours in a title callback"
+        );
+        assert!(
+            walks(false, 0x5100, title, ours),
+            "a thread of ours running"
+        );
+        assert!(
+            !walks(false, 0x9000, title, ours),
+            "a thread of ours in a system wait"
+        );
     }
 
     #[test]
