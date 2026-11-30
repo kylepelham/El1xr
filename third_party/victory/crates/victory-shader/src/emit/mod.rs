@@ -526,7 +526,8 @@ fn translate_retried(container: &[u8]) -> Result<HostShader, ShaderError> {
 
 /// Brings a console program into the form this host translates, where one differs from the
 /// program as the title has it: on a host of 32-lane waves, with `VICTORY_WATER_TILE_SLOTS=1`,
-/// the water light's tile lists take a slot a lane ([`water_tile_slots`]). [`translate`] does
+/// the water light's tile lists take a slot a lane ([`water_tile_slots`]), and with
+/// `VICTORY_WATER_LOCAL_PLAIN=1` the tiles with lamps join the plain list. [`translate`] does
 /// this itself; a caller that parses the container and calls [`emit`] calls this first.
 /// Returns whether the program changed.
 pub fn host_form(c: &Container, native: &mut NativeProgram) -> bool {
@@ -544,10 +545,12 @@ pub fn host_form(c: &Container, native: &mut NativeProgram) -> bool {
     {
         return true;
     }
-    lower::host_max_wave() == 32
-        && c.digest == water_tile_slots::CONTAINER
-        && water_tile_slots::on()
-        && water_tile_slots::rewrite(native)
+    if lower::host_max_wave() != 32 || c.digest != water_tile_slots::CONTAINER {
+        return false;
+    }
+    let slots = water_tile_slots::on() && water_tile_slots::rewrite(native);
+    let plain = water_tile_slots::local_plain() && water_tile_slots::local_to_plain(native);
+    slots || plain
 }
 
 /// The part whose data holds a container's native programs, as the translator reads it: `DXIL`,
@@ -2433,8 +2436,9 @@ mod tests {
             io: crate::native::StageIo::Cs(crate::native::ComputeIo { rsrc2: 5 << 1, threads: [1, 1, 1] }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
-        let lowered = |raw: bool| {
+        let lowered = |raw: bool, wide: bool| {
             super::shader::CONSTANTS_RAW_HERE.set(Some(raw));
+            super::shader::CONSTANTS_WIDE_HERE.set(Some(wide));
             let p = crate::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
             let res = crate::resource::track(&p, &native.layout, native.stage, None).unwrap();
             let io = crate::io::raise(&p, &native).unwrap();
@@ -2452,15 +2456,19 @@ mod tests {
             })
             .unwrap();
             super::shader::CONSTANTS_RAW_HERE.set(None);
+            super::shader::CONSTANTS_WIDE_HERE.set(None);
             l
         };
-        let (before, after) = (lowered(false), lowered(true));
+        let (before, after, wide) = (lowered(false, false), lowered(true, false), lowered(true, true));
         assert_ne!(before.dxil, after.dxil, "the switch changes the translation");
+        // VICTORY_CONST_WIDE_LOADS=1: the x4 load is one raw load, not four.
+        assert_ne!(after.dxil, wide.dxil, "VICTORY_CONST_WIDE_LOADS changes the translation");
+        assert_eq!(before.dxil, lowered(false, true).dxil, "wide loads touch only raw constants");
         let data: Vec<u32> = (0..16u32).map(|i| 0x0101_0101u32.wrapping_mul(i + 3) ^ 0x4000_0000).collect();
         let s0 = 8u32;
         let want: Vec<u32> = vec![data[4], data[5], data[6], data[7], data[(s0 / 4) as usize]];
         let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-        for (raw, l) in [(false, before), (true, after)] {
+        for (raw, l) in [(false, before), (true, after), (true, wide)] {
             let mut dxil = l.dxil;
             if let Ok(mut v) = super::validator::Validator::load(super::validator::Validator::default_path().as_deref()) {
                 v.validate(&mut dxil).unwrap();
