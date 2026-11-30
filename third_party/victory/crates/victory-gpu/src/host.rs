@@ -5694,6 +5694,16 @@ impl HostList {
     fn twins_to_depth(&self) {
         const SHADER_RESOURCE: u32 = 0x40 | 0x80;
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+        // (`VICTORY_TWIN_CLOSE_COPY`) And the twin of a depth the list wrote after it.
+        let twin_copies = crate::twin_close::on();
+        let to_twin: Vec<_> = twins
+            .values_mut()
+            .filter(|u| crate::twin_close::copies(twin_copies, u.behind[1]))
+            .map(|u| {
+                u.behind[1] = Some(false);
+                (u.depth.clone(), u.twin.clone())
+            })
+            .collect();
         let written: Vec<_> = twins
             .values_mut()
             .filter(|u| u.behind[0] == Some(true) || u.late)
@@ -5707,6 +5717,10 @@ impl HostList {
             })
             .collect();
         drop(twins);
+        for (depth, twin) in &to_twin {
+            self.twin_copy(depth, twin, true);
+            crate::twin_close::note();
+        }
         for (depth, twin, copy) in &written {
             if *copy {
                 self.twin_copy(depth, twin, false);
