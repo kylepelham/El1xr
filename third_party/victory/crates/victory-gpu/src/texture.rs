@@ -54,6 +54,7 @@ mod staging_flight;
 pub(crate) mod stream_ahead;
 pub(crate) mod take_by_table;
 mod through_fits;
+mod through_unlocked;
 pub(crate) mod zero_skip;
 
 macro_rules! once {
@@ -308,13 +309,19 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         through
     } else {
         let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
-        let map = map.get_or_insert_with(HashMap::new);
         if through_fits::on() {
-            through_fits_or_drop(map, placed as usize, from, to);
+            through_fits_or_drop(map.get_or_insert_with(HashMap::new), placed as usize, from, to);
         }
-        match map.get(&(placed as usize)) {
+        match map.get_or_insert_with(HashMap::new).get(&(placed as usize)) {
             Some(through) => through.clone(),
             None => {
+                // `VICTORY_THROUGH_UNLOCKED=1`: the copy buffer is made with the table unlocked.
+                let held = if through_unlocked::on() {
+                    drop(map);
+                    None
+                } else {
+                    Some(map)
+                };
                 // SAFETY: live textures.
                 let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
                 // Levels times layers (a volume's slices are one part).
@@ -398,8 +405,8 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                     parts: of_written.into_iter().zip(of_read).collect(),
                     from_parts: None,
                 });
-                map.insert(placed as usize, through.clone());
-                through
+                let mut map = held.unwrap_or_else(|| THROUGH.lock().unwrap_or_else(|e| e.into_inner()));
+                through_unlocked::keep(map.get_or_insert_with(HashMap::new), placed as usize, through)
             }
         }
     };
@@ -839,8 +846,8 @@ pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
     stale_audit::tick();
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(map) = map.as_mut() else {
+    let mut staging_guard = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = staging_guard.as_mut() else {
         return;
     };
     if map.is_empty() {
@@ -854,6 +861,8 @@ pub(crate) fn let_go_idle() {
     // A list that recorded an upload or a check holds the staging until it
     // is reset: one only the table holds is named by no list, recorded or
     // running.
+    let async_sweep = crate::host_sweep_async::on();
+    let mut to_retire = Vec::new();
     let (mut went, mut bytes) = (0u64, 0u64);
     // (`VICTORY_REAP_IDLE`) Held past the removal, then dropped on the reaper.
     let reap = crate::reap_idle::on();
@@ -873,12 +882,20 @@ pub(crate) fn let_go_idle() {
             LET_GO[1].fetch_add(s.bytes, Relaxed);
             went += 1;
             bytes += s.bytes;
-            if reap {
+            if async_sweep {
+                to_retire.push(Arc::clone(s));
+            } else if reap {
                 held.push(s.clone());
             }
         }
         keep
     });
+    if async_sweep {
+        drop(staging_guard);
+        for s in to_retire {
+            crate::host::retire(s);
+        }
+    }
     if !held.is_empty() {
         crate::reap_idle::hand(held);
     }
@@ -1993,7 +2010,7 @@ impl Staging {
         let read = self.refresh_timed(&mut blind, &mut behind);
         if let Some(expect) = behind {
             let staging = Arc::clone(self);
-            hash_behind::queue(move || staging.look_behind(expect));
+            hash_behind::queue(move || hash_behind::guarded(|| staging.look_behind(expect), || staging.look_failed(expect)));
         }
         let us = whole.elapsed().as_micros() as u64;
         REFRESH_WAITS[3].fetch_add(us, std::sync::atomic::Ordering::Relaxed);
@@ -2026,6 +2043,14 @@ impl Staging {
         let last = &mut *last;
         let stood = hash_behind::landed(&mut last.behind, last.hash, expect, seen);
         hash_backoff::landed(&mut last.quiet, stood, seen);
+    }
+
+    /// A look behind against `expect` that panicked (`VICTORY_HASH_BEHIND_CATCH`): taken as one
+    /// that could not read the memory, so the next check reads the texture whole.
+    fn look_failed(&self, expect: blake3::Hash) {
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        let last = &mut *last;
+        hash_behind::landed(&mut last.behind, last.hash, expect, hash_behind::Seen::Unread);
     }
 
     /// `blind` says whether the texture was read although no write to it was

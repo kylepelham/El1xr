@@ -983,9 +983,21 @@ fn zeroed(size: usize) -> std::io::Result<Vec<u8>> {
 /// the mapping goes on reading the old one for as long as a handle on it
 /// is open ([`holds`]; with none, only the pages in memory at that moment
 /// stay: the rest read as zeros). Where a system refuses, the new library
-/// is left beside it as [`NEXT_FILE`] for the next start.
+/// is left beside it as [`NEXT_FILE`] for the next start. A [`NEXT_FILE`] an
+/// earlier save of this run left is removed once a later one is renamed in
+/// place: [`Blob::of`] would otherwise put that older library over the newer
+/// one at the next start, and every pipeline saved since would be made again.
 fn replace_library(dir: &std::path::Path, tmp: &std::path::Path) -> std::io::Result<()> {
-    std::fs::rename(tmp, dir.join(LIBRARY_FILE)).or_else(|_| std::fs::rename(tmp, dir.join(NEXT_FILE)))
+    if std::fs::rename(tmp, dir.join(LIBRARY_FILE)).is_err() {
+        return std::fs::rename(tmp, dir.join(NEXT_FILE));
+    }
+    let next = dir.join(NEXT_FILE);
+    if next.exists()
+        && let Err(e) = std::fs::remove_file(&next)
+    {
+        tracing::warn!(error = %e, "an older host pipeline library left beside the library could not be removed: the next start takes it");
+    }
+    Ok(())
 }
 
 /// Writes `bytes` to a temporary file beside `path`, then renames it over
@@ -1276,6 +1288,39 @@ mod tests {
         // The next start reads the new one, wherever the save left it.
         assert_eq!(Blob::of(dir.path()).bytes(), &new[..]);
         assert!(!dir.path().join(NEXT_FILE).exists());
+    }
+
+    /// A save refused in place leaves its library beside the file; a later
+    /// save of the run renamed in place removes that older one, and the next
+    /// start reads the newest library (audit round 3 #17).
+    #[test]
+    fn a_later_save_in_place_removes_the_library_left_beside() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, next) = (dir.path().join(LIBRARY_FILE), dir.path().join(NEXT_FILE));
+        std::fs::write(&path, b"first").unwrap();
+        // What a save the system refused in place left.
+        std::fs::write(&next, b"second").unwrap();
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, b"third").unwrap();
+        replace_library(dir.path(), &tmp).unwrap();
+        assert!(!tmp.exists());
+        assert!(!next.exists(), "the older library beside is removed");
+        assert_eq!(std::fs::read(&path).unwrap(), b"third");
+        assert_eq!(Blob::of(dir.path()).bytes(), b"third");
+    }
+
+    /// Nothing else beside the library is touched by a save in place.
+    #[test]
+    fn a_save_in_place_leaves_the_other_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(LIBRARY_FILE);
+        let other = dir.path().join(EARLY_FILE);
+        std::fs::write(&other, b"keys").unwrap();
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, b"lib").unwrap();
+        replace_library(dir.path(), &tmp).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"lib");
+        assert_eq!(std::fs::read(&other).unwrap(), b"keys");
     }
 
     /// The bytes at `at` of the pattern the test below writes.
