@@ -496,6 +496,7 @@ fn count_table(i: usize, n: u64) {
 
 /// A list closes on this thread: its bind counts go to the shared ones.
 pub(crate) fn flush_bind_counts() {
+    crate::table_unready::flush();
     TABLES_HERE.with(|t| t.flush());
     BIND_NS_HERE.with(|t| t.flush());
 }
@@ -1128,6 +1129,7 @@ pub(crate) fn bind_split_line(frames: f64) {
     crate::descriptor::host::null_copy::line(frames);
     crate::root_memo::stats::line(frames);
     crate::descriptor::host::mirror_known::line(frames);
+    crate::table_unready::line(frames);
     if !bind_split() {
         return;
     }
@@ -2767,6 +2769,7 @@ impl State {
                     if srv && slot == victory_shader::emit::SLOT_STRIDES {
                         // Ours, not the title's: the shader picks buffers
                         // from the view heap by an index it computes.
+                        crate::table_unready::strides();
                         match self.heap_buffers(list) {
                             Some(gpu) => {
                                 self.bind_resource(list, compute, param, RootResource::Srv(gpu))
@@ -2957,6 +2960,7 @@ impl State {
         compute: bool,
         writes: bool,
     ) -> bool {
+        crate::table_unready::root_uav();
         const UNORDERED: i32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
         static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
         let limit = *LIMIT.get_or_init(|| {
@@ -5498,6 +5502,7 @@ impl State {
                 // Whether the table is one to remember: views that are only read, of
                 // textures without another texture's memory behind them.
                 let mut plain = true;
+                let mut why = None;
                 textures.clear();
                 // (cpuhot; speed audit round 5 #25) Gives the placed texture it
                 // found, so `readable_with` does not look it up again.
@@ -5506,6 +5511,7 @@ impl State {
                     // remembered.)
                     if kind == ResourceType::Uav {
                         plain = false;
+                        why = crate::table_unready::first(why, crate::table_unready::Why::Uav);
                     }
                     let placed = crate::descriptor::host::placed_texture(view);
                     if let View::Shader(resource, _) = placed.as_ref().unwrap_or(view) {
@@ -5513,6 +5519,7 @@ impl State {
                         // bring over does nothing, and anything else moves the list's count.)
                         if crate::resource::alias_of(*resource as This).is_some() {
                             plain = false;
+                            why = crate::table_unready::first(why, crate::table_unready::Why::Alias);
                         }
                         textures.push(*resource);
                     }
@@ -5579,6 +5586,7 @@ impl State {
                     }
                 } else {
                     self.ready_tables.remove(&key);
+                    crate::table_unready::left(why.unwrap_or(crate::table_unready::Why::Tested));
                 }
                 crate::table_prof::done(crate::table_prof::P::Again, prof);
                 made.push((slot, first * 32));
@@ -5617,6 +5625,11 @@ impl State {
             let mut null_run_len = 0u32;
             let _keep_scope = crate::descriptor::host::keep_per_list::Scope::new(list);
             let mut plain = ready_tables_on() && !group.has_uav;
+            let mut why = if !ready_tables_on() {
+                Some(crate::table_unready::Why::Off)
+            } else {
+                group.has_uav.then_some(crate::table_unready::Why::Uav)
+            };
             let mut deferred = false;
             let mut skipped_cbvs = 0u64;
             textures.clear();
@@ -5784,6 +5797,7 @@ impl State {
                         ) {
                             host.make_null_for(index, &view);
                             plain = false;
+                            why = crate::table_unready::first(why, crate::table_unready::Why::Deferred);
                             deferred = true;
                             continue;
                         }
@@ -5830,6 +5844,7 @@ impl State {
                             if plain && kind != ResourceType::Cbv {
                                 if kind == ResourceType::Uav {
                                     plain = false;
+                                    why = crate::table_unready::first(why, crate::table_unready::Why::Uav);
                                 } else {
                                     let placed = crate::descriptor::host::placed_texture(&view);
                                     if let View::Shader(resource, _) =
@@ -5837,6 +5852,7 @@ impl State {
                                     {
                                         if crate::resource::alias_of(*resource as This).is_some() {
                                             plain = false;
+                                            why = crate::table_unready::first(why, crate::table_unready::Why::Alias);
                                         }
                                         textures.push(*resource);
                                     }
@@ -5852,6 +5868,7 @@ impl State {
                             // Another shader sharing this table may read this slot, so do not
                             // mark the table ready for all future shaders without readable().
                             plain = false;
+                            why = crate::table_unready::first(why, crate::table_unready::Why::Unnamed);
                         }
                         // The title's slot is a table's: out of the queue
                         // of textures picked by index if the draw read it
@@ -5923,9 +5940,11 @@ impl State {
                         .insert(key, (here, list.changes.load(Ordering::Relaxed), stored));
                 } else {
                     self.ready_tables.remove(&key);
+                    crate::table_unready::left(crate::table_unready::Why::Tested);
                 }
             } else {
                 self.ready_tables.remove(&key);
+                crate::table_unready::left(why.unwrap_or(crate::table_unready::Why::Off));
             }
             crate::table_prof::done(crate::table_prof::P::Made, prof);
             made.push((slot, first * 32));
