@@ -1475,3 +1475,106 @@ def test_every_gpud_launch_holds_never_wanted_before_its_first_request(tmp_path,
     rc, root, launches = daemon(tmp_path, monkeypatch, script)
     assert rc == 0, capsys.readouterr().out
     assert seen["held"] and seen["taken"] and seen["sent"] == ["script direct=never:on"]
+
+
+PAD_START = "2026-11-30T15:29:13Z  INFO victory_hle::modules::gameinput::pad_script: pad script: VICTORY_PAD_SCRIPT holds pad inputs (diag) spans=12\n"
+
+
+def test_a_session_request_served_early_gets_the_whole_launchs_grep_and_scheduled_snaps(tmp_path, monkeypatch, capsys):
+    """photomode, 2026-11-30: served at 51 s, its pad presses and photo saves at 60-134 s were only in the launch log
+    and no PNG showed them. Now its --grep runs over the whole launch log (session_grep) and --snaps-at PNGs are taken
+    on the pad clock between requests, keeping the launch up until the last."""
+    sess = {**SESSION, "seconds": 75.0, "snaps_at": [62.0, 70.0]}
+    reqs, seen = {}, {}
+
+    def script(n, mon, game):
+        root = mon.server.root
+        if n == 1:
+            reqs["a"] = submit_at(root, time.time(), session=sess, grep="photo save|pad script: down", settle="none")
+            serve_some(mon, game, n=1)
+            return {"boot_s": 28.0}
+        if n == 2:
+            group = mon.group
+            assert group.seconds == 75.0 and group.schedule.todo == [62.0, 70.0]
+            Path(mon.server.facts["log"]).write_text(
+                "photo save before the world\n" + window() + 'pad script: down input="MENU" at_s=60.0\n'
+                "photo save path=Captures/a.png at_s=80.0\n", encoding="utf-8")
+            mon.feed(PAD_START, 10.0)
+            mon.feed(window(), 30.0)
+            t = 30.0
+            while not (root / "results" / reqs["a"]["id"] / "partial.json").exists():
+                t += 1
+                mon.feed(game.answer(), t)
+            reqs["c"] = submit_at(root, time.time(), session=sess, settle="none", measure=10.0)
+            mon.feed("", 65.0)
+            assert mon.server.job.req["id"] == reqs["c"]["id"]
+            mon.feed(game.answer(), 66.0)
+            mon.feed(window(), 72.0)
+            assert group.schedule.asked is None, "never inside a request"
+            mon.feed(game.answer() + window(), 77.0)
+            assert mon.server.job is None and group.schedule.asked == (62.0, 77.0)
+            mon.feed("", 78.0)
+            assert mon.server.pick([]) == [], "no request is taken while the scheduled snap is out"
+            assert mon.ended is None, "seconds reached, a scheduled snap still to come: the launch stays up"
+            assert game.answer() and game.seen[-1] == ["snap"]
+            mon.feed(saved(png(tmp_path / "snaps" / "s1.png")), 79.0)
+            mon.feed("", 80.0)
+            assert group.schedule.asked == (70.0, 80.0)
+            game.answer()
+            mon.feed(saved(png(tmp_path / "snaps" / "s2.png")), 81.0)
+            seen["before"] = mon.ended
+            mon.feed("", 82.0)
+            assert mon.ended and mon.ended["why"] == "group served"
+            return {"boot_s": 28.0}
+        (root / "stop").write_text("stop")
+        serve_some(mon, game, n=1)
+        return {"boot_s": 28.0}
+
+    rc, root, launches = daemon(tmp_path, monkeypatch, script)
+    assert rc == 0, capsys.readouterr().out
+    assert seen["before"] is None
+    a = result(root, reqs["a"]["id"])
+    assert a["ok"] and a["grep"]["lines"] == 0, "its own window saw none of it"
+    sg = a["session_grep"]
+    assert sg["lines"] == 2 and sg["from"] == "world" and "at_s=80.0" in sg["first"][1]
+    assert "before the world" not in Path(sg["file"]).read_text()
+    snaps = a["session_snaps"]
+    assert [(s["at_s"], s["took_at_s"]) for s in snaps] == [(62.0, 67.0), (70.0, 70.0)]
+    assert all(Path(s["path"]).is_file() and Path(s["path"]).parent.name == reqs["a"]["id"] for s in snaps)
+    assert Path(snaps[0]["path"]).name == "session-62s.png"
+    c = result(root, reqs["c"]["id"])
+    assert "session_grep" not in c and len(c["session_snaps"]) == 2
+
+
+def test_snaps_at_is_checked_and_raises_the_session_length(tmp_path):
+    import dev_session
+    dev = load_dev()
+    assert dev_session.parse_times("70, 62,62") == [62.0, 70.0]
+    for bad in ("6x", "-1", ",".join(["1"] * 1) + "," + ",".join(str(i) for i in range(2, 70))):
+        with pytest.raises(ValueError):
+            dev_session.parse_times(bad)
+    args = types.SimpleNamespace(build=None, save=None, restart=[], until=None, seconds=0.0, snaps_at="62,76")
+    sess = dev._ask_session(args)
+    assert sess["snaps_at"] == [62.0, 76.0] and sess["seconds"] == 81.0 and sess["build"] == "train"
+    args.seconds = 150.0
+    assert dev._ask_session(args)["seconds"] == 150.0
+    args.snaps_at = None
+    assert "snaps_at" not in dev._ask_session(args)
+    with pytest.raises(dev_serve.AskError):
+        dev_serve.make_request("j", None, {}, 0.0, False, 0.0, 600.0,
+                               session={**SESSION, "seconds": 60.0, "snaps_at": [62.0]})
+    with pytest.raises(dev_serve.AskError):
+        dev_serve.make_request("j", None, {}, 0.0, False, 0.0, 600.0,
+                               session={**SESSION, "seconds": 90.0, "snaps_at": [-1.0]})
+
+
+def test_session_grep_reads_the_log_once_from_world_up(tmp_path):
+    import dev_session
+    log = tmp_path / "gpud_1.log"
+    log.write_text("\x1b[32mphoto\x1b[0m save early\n" + window() + "\x1b[32mphoto\x1b[0m save late\nx\n",
+                   encoding="utf-8")
+    got = dev_session.session_grep(log, {"a": "photo save", "b": "", "c": "nothing"}, tmp_path / "results")
+    assert set(got) == {"a", "c"}
+    assert got["a"]["lines"] == 1 and got["a"]["first"] == ["photo save late"]
+    assert got["c"]["lines"] == 0 and (tmp_path / "results" / "c" / "session_grep.txt").read_text() == ""
+    assert dev_session.session_grep(tmp_path / "gone.log", {"a": "x"}, tmp_path)["a"]["error"].startswith("log not")

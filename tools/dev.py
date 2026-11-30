@@ -44,6 +44,7 @@ import dev_train
 import dev_gpud
 import dev_seed
 import dev_serve
+import dev_session
 import dev_trainer
 import dev_until
 import dev_verdict
@@ -1244,7 +1245,8 @@ def cmd_gpud(args: argparse.Namespace) -> int:
 
 
 def _ask_session(args: argparse.Namespace) -> dict | None:
-    if not (args.build or args.save or args.restart or args.until or args.seconds):
+    times = dev_session.parse_times(args.snaps_at)
+    if not (args.build or args.save or args.restart or args.until or args.seconds or times):
         return None
     if args.build and args.build != "train":
         build = dev_gpud.build_dir(args.build)
@@ -1254,7 +1256,9 @@ def _ask_session(args: argparse.Namespace) -> dict | None:
         if why:
             raise dev_gpud.GpudError(f"--build {args.build}: {why}")
     return {"build": args.build or "train", "save": args.save or dev_serve.SERVE_SAVE,
-            "restart": parse_overrides(args.restart), "until": args.until or "", "seconds": float(args.seconds or 0)}
+            "restart": parse_overrides(args.restart), "until": args.until or "",
+            "seconds": max(float(args.seconds or 0), dev_session.least_seconds(times)), **(
+                {"snaps_at": times} if times else {})}
 
 
 def _print_answer(result: dict, rid: str, total: float | None) -> int:
@@ -1264,6 +1268,11 @@ def _print_answer(result: dict, rid: str, total: float | None) -> int:
         print(f"  snap {path}")
     for line in (result.get("grep") or {}).get("first") or []:
         print(f"  grep {line[:200]}")
+    for snap in result.get("session_snaps") or []:
+        print(f"  session snap {snap['at_s']:g}s {snap.get('path') or snap.get('note')}")
+    if result.get("session_grep"):
+        sg = result["session_grep"]
+        print(f"  session_grep lines={sg.get('lines')} file={sg.get('file') or sg.get('error')}")
     for line in (result.get("abab") or {}).get("table") or []:
         print(f"  {line}")
     if result.get("error"):
@@ -2478,6 +2487,8 @@ def build_parser() -> argparse.ArgumentParser:
                        help="Session request: a restart-only or shader-key switch for its launch.")
     p_ask.add_argument("--until", metavar="EVENT[+S]", help="Session request: keep the launch until world/steady(+S).")
     p_ask.add_argument("--seconds", type=float, default=0.0, help="Session request: keep the launch at least S s.")
+    p_ask.add_argument("--snaps-at", metavar="S,S,...", help="Session request: PNGs at these seconds of the pad "
+                       "script's clock (its @N), between requests, for the whole launch (result session_snaps).")
     p_ask.add_argument("--abab", metavar="VICTORY_X=A,B",
                        help="One-request ABAB of a Live switch: one teleport and settle, then --segments segments of "
                             "--segment-s s, the switch A, B, A, B, ...; each segment measured and snapped "
