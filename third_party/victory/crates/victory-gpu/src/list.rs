@@ -1045,6 +1045,12 @@ extern "system" fn copy_buffer_region(
         && let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
     {
+        // (`VICTORY_SLOT_COPY_LATE`) Out of a compacted-size slot: once the
+        // list has run, behind the builder's answer.
+        if crate::bvh_issue66::is_size_slot(from as u64, len) {
+            list.defer_write(to, crate::queue::Written::CopyOf(from as usize), len as usize);
+            return;
+        }
         if !card_copy(list, to, from, len) {
             list.defer_copy(to, from, len as usize);
         }
