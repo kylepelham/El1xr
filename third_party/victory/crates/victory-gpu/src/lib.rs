@@ -240,6 +240,7 @@ mod hold_frame;
 mod flicker_catch;
 #[cfg(windows)]
 mod present_own;
+mod presents_ahead;
 #[cfg(windows)]
 mod present_pace;
 #[cfg(windows)]

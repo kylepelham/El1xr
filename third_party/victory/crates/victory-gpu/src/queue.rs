@@ -103,6 +103,20 @@ struct Later {
     pending: bool,
     job: Option<Box<dyn FnOnce() + Send>>,
     next: Vec<(usize, Held)>,
+    /// (`VICTORY_PRESENTS_AHEAD` over 1, [`crate::presents_ahead`]) Presents behind the
+    /// one pending, each with what the title gave its queues after it, in order.
+    behind: std::collections::VecDeque<(Box<dyn FnOnce() + Send>, Vec<(usize, Held)>)>,
+}
+
+#[cfg(windows)]
+impl Later {
+    /// Where what the title gives its queues now is kept: behind the last present waiting.
+    fn tail(&mut self) -> &mut Vec<(usize, Held)> {
+        match self.behind.back_mut() {
+            Some((_, next)) => next,
+            None => &mut self.next,
+        }
+    }
 }
 
 // SAFETY: the pieces hold host lists and plain words; they are handed from the title's
@@ -112,7 +126,10 @@ unsafe impl Send for Later {}
 
 #[cfg(windows)]
 static LATER: (std::sync::Mutex<Later>, std::sync::Condvar) =
-    (std::sync::Mutex::new(Later { pending: false, job: None, next: Vec::new() }), std::sync::Condvar::new());
+    (
+        std::sync::Mutex::new(Later { pending: false, job: None, next: Vec::new(), behind: std::collections::VecDeque::new() }),
+        std::sync::Condvar::new(),
+    );
 
 /// Keeps `pieces` of queue `q` aside if a present waits its turn; gives them back if not.
 #[cfg(windows)]
@@ -124,7 +141,7 @@ fn later(q: usize, pieces: Vec<Held>) -> Option<Vec<Held>> {
     if !later.pending {
         return Some(pieces);
     }
-    later.next.extend(pieces.into_iter().map(|piece| (q, piece)));
+    later.tail().extend(pieces.into_iter().map(|piece| (q, piece)));
     None
 }
 
@@ -140,8 +157,17 @@ fn present_later() -> bool {
     // What the title gave its queues meanwhile, into their lines.
     let next = {
         let mut later = lock(&LATER.0);
-        later.pending = false;
-        std::mem::take(&mut later.next)
+        match later.behind.pop_front() {
+            // The next present waits its turn now; what came after it stays aside.
+            Some((job, after)) => {
+                later.job = Some(job);
+                std::mem::replace(&mut later.next, after)
+            }
+            None => {
+                later.pending = false;
+                std::mem::take(&mut later.next)
+            }
+        }
     };
     LATER.1.notify_all();
     for (q, piece) in next {
@@ -492,7 +518,7 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
     if async_present() {
         let mut later = lock(&LATER.0);
         if later.pending {
-            later.next.push((this as usize, what()));
+            later.tail().push((this as usize, what()));
             return true;
         }
     }
@@ -732,6 +758,7 @@ fn raise_behind(q: usize, held: &[Held]) {
     if async_present() {
         let later = lock(&LATER.0);
         later.next.iter().filter(|(of, _)| *of == q).for_each(|(_, h)| raise(h));
+        later.behind.iter().flat_map(|(_, n)| n).filter(|(of, _)| *of == q).for_each(|(_, h)| raise(h));
     }
 }
 
@@ -1045,7 +1072,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
         let aside = async_present() && {
             let mut later = lock(&LATER.0);
             if later.pending && waits() {
-                later.next.push((this as usize, Held::Wait(crate::fence::FenceRef::retain(fence), value)));
+                later.tail().push((this as usize, Held::Wait(crate::fence::FenceRef::retain(fence), value)));
             }
             later.pending
         };
@@ -1198,19 +1225,26 @@ extern "system" fn present(
     #[cfg(windows)]
     if async_present() {
         let ticket = {
-            // One present at a time waits its turn: the title is not let more than a
-            // frame ahead of what has been sent.
+            // One present at a time waits its turn (`VICTORY_PRESENTS_AHEAD`: up to that
+            // many): the title is not let further ahead of what has been sent.
             let _turn = crate::hitch::span(crate::hitch::Phase::PresentTurn);
             let mut later = lock(&LATER.0);
-            while later.pending {
+            let began = std::time::Instant::now();
+            while later.pending && !crate::presents_ahead::room(later.behind.len()) {
                 later = LATER.1.wait(later).unwrap_or_else(|e| e.into_inner());
             }
+            crate::presents_ahead::waited(began, later.pending);
             // (texflicker #96) The last present has run: what the title recorded since is
             // this frame's (`VICTORY_FLICKER_CATCH_TITLE_CUT`).
             crate::flicker_catch::title_presents();
-            later.pending = true;
             let asked = std::time::Instant::now();
-            later.job = Some(Box::new(move || present_now(named, Some(asked))));
+            let job: Box<dyn FnOnce() + Send> = Box::new(move || present_now(named, Some(asked)));
+            if later.pending {
+                later.behind.push_back((job, Vec::new()));
+            } else {
+                later.pending = true;
+                later.job = Some(job);
+            }
             crate::present_own::TURNS.ask()
         };
         wake_releaser();
