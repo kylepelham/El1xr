@@ -268,7 +268,7 @@ fn through_fits_or_drop(map: &mut HashMap<usize, Arc<Through>>, view: usize, fro
     // SAFETY: live textures.
     let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
     let direct = reinterpret::on() && reinterpret::direct(of_from.Format, of_to.Format);
-    if !through_fits::fits(&through.parts, through.buffer.is_some(), &of_from, &of_to, direct) {
+    if !through_fits::fits(&through.parts, !through.direct(), &of_from, &of_to, direct) {
         through_fits::stale(view, &through.parts, &of_from, &of_to);
         map.remove(&view);
     }
