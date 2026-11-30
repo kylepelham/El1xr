@@ -140,6 +140,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_F16_FMA_ONCE", "16-bit fused multiply-adds round once, as on the console."),
     ("VICTORY_F16_ROUND_MODE", "Rounds 16-bit float results as the console's MODE register says."),
     ("VICTORY_FACE_WATCH", "Logs bad texture reads by the character material shaders."),
+    ("VICTORY_FANOUT_LEARN", "Times the refresh fan-out; at 2 runs flush sizes where it loses on the submitting thread."),
     ("VICTORY_FAST_LEGACY_MUL", "Uses plain IEEE fmul/fma for legacy f32 multiply and mad instructions."),
     ("VICTORY_FAULT_PREDICT", "A write fault opens the block's usual pages too: fewer faults."),
     ("VICTORY_FAULT_TRUST", "Write faults on pages already open skip asking Windows."),
