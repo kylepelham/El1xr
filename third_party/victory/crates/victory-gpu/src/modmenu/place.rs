@@ -59,9 +59,18 @@ pub const NORMAL_Z: f32 = 0.96;
 /// Rings sampled for a road when the node natives find none, metres.
 pub const RINGS: [f32; 7] = [10.0, 20.0, 35.0, 50.0, 70.0, 95.0, 120.0];
 pub const RANDOM_RADIUS: f32 = 150.0;
-/// Ground this low is the canal's or the sea's floor (r36: the water natives said "no water" over
-/// the canal shallows at z -0.7 to -1.8, and the ambulances and the sanchez were placed there).
+/// Ground below 0 is the canal's or the sea's floor (r36: the water natives said "no water" over
+/// the canal shallows at z -0.7 to -1.8, and the ambulances and the sanchez were placed there);
+/// ground below this is refused only with water within [`NEAR_WATER`] (a low beach or waterfront
+/// street is dry land).
 pub const SEA_FLOOR: f32 = 0.3;
+pub const NEAR_WATER: f32 = 10.0;
+
+/// Whether ground at `g` is the water's floor; `wet` says whether water lies near (asked only for
+/// ground between 0 and [`SEA_FLOOR`]).
+pub fn sea_floor(g: f32, wet: impl FnOnce() -> bool) -> bool {
+    g < 0.0 || (g < SEA_FLOOR && wet())
+}
 /// A vehicle's ground may lie this far below the player's feet at most (the deck's edge to the
 /// shallows under it was 2-3 m).
 pub const BELOW_FEET: f32 = 1.2;
@@ -199,7 +208,20 @@ pub fn fits(
     if g < feet - LAND_BELOW.min(BELOW_FEET) || g > feet + LAND_ABOVE {
         return Err("ground not at the feet");
     }
-    if g < SEA_FLOOR {
+    let wet = |call: &mut Call| {
+        [[1.0, 0.0], [-1.0, 0.0], [0.0, 1.0], [0.0, -1.0]]
+            .iter()
+            .any(|d| {
+                water(
+                    call,
+                    c[0] + d[0] * NEAR_WATER,
+                    c[1] + d[1] * NEAR_WATER,
+                    from,
+                )
+                .is_some()
+            })
+    };
+    if sea_floor(g, || wet(call)) {
         return Err("below sea level");
     }
     // The vertical water probe also meets the water under a pier's deck (r36b refused every
@@ -517,13 +539,21 @@ pub fn place(
             centre = Some(([s[0], s[1]], half[0].hypot(half[1])));
             format!("moved to {} ({how}, heading {h:.0})", show(s))
         }
-        // Never leave it where the spawn put it (r36b: in the canal, the player seated under
-        // water): the player's own spot, which holds the player, is the last resort.
+        // r36b: left where the spawn put it, in the canal, with the player seated under water. The
+        // player's own spot is the last resort, when it passes the same checks as any spot (not
+        // inside stairs or geometry, not over water); else it stays where the spawn put it, and
+        // the line says whether that is in water (the upright check still follows).
         Err(e) => {
-            let g = ground(call, p[0], p[1], p[2] + PROBE_UP)
-                .filter(|g| *g >= SEA_FLOOR && *g <= p[2] + LAND_ABOVE);
-            match g {
-                Some(g) => {
+            let own = fits(
+                call,
+                [p[0], p[1]],
+                p[2],
+                dir_of(heading),
+                half,
+                &Keep::default(),
+            );
+            match own {
+                Ok(g) => {
                     let [a, b] = pack([p[0], p[1], g + LIFT]);
                     let _ = call(SET_ENTITY_COORDS, &[v0, v1, a, b, 0, 0, 0, 0, 0]);
                     let _ = call(SET_ENTITY_HEADING, &[v0, v1, f(heading)]);
@@ -533,8 +563,8 @@ pub fn place(
                         show([p[0], p[1], g])
                     )
                 }
-                None => format!(
-                    "left where the spawn put it: no spot near {} and no ground under the player ({e})",
+                Err(o) => format!(
+                    "left where the spawn put it: no spot near {} ({e}) and the player's own spot does not fit ({o})",
                     show(p)
                 ),
             }
@@ -830,6 +860,34 @@ mod tests {
         assert_eq!(
             fits(&mut call, [0.0, 0.0], -0.5, [0.0, 1.0], CAR, &keep),
             Err("below sea level")
+        );
+    }
+
+    #[test]
+    fn low_ground_is_the_sea_floor_only_near_water() {
+        // A low beach (0.1 m) with no water within 10 m is land; beside water it is the shallows.
+        assert!(!sea_floor(0.1, || false));
+        assert!(sea_floor(0.1, || true));
+        // Below 0 is always refused, without asking (the water natives miss the canal).
+        assert!(sea_floor(-0.2, || panic!("not asked")));
+        assert!(!sea_floor(0.5, || panic!("not asked")));
+        let mut call = |addr: u64, a: &[u64]| match addr {
+            GROUND_Z => {
+                unsafe { (a[2] as *mut f32).write(0.1) };
+                Some([1, 0, 0, 0])
+            }
+            _ => Some([0, 0, 0, 0]),
+        };
+        assert_eq!(
+            fits(
+                &mut call,
+                [0.0, 0.0],
+                0.5,
+                [0.0, 1.0],
+                CAR,
+                &Keep::default()
+            ),
+            Ok(0.1)
         );
     }
 
