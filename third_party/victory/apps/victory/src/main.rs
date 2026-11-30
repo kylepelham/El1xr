@@ -12,6 +12,7 @@ mod run;
 mod shader;
 mod translate;
 mod discord;
+mod exit_code;
 
 /// Counts the Rust heap's live bytes and their peak for the resident line. Not in diagnostics
 /// builds, where `victory-gpu`'s allocator does the counting. With the `mimalloc` feature the
@@ -337,11 +338,15 @@ fn main() -> Result<()> {
             let console = resolve_console(console, env_console.as_deref());
             let result = run::run(&exe, unimplemented, strict, execute, console, &title_args);
             // The process's own end, as `main`'s Result maps it: Ok is 0,
-            // Err is 1. A title that ends the process itself logs its own
-            // line and never returns here.
-            let code = if result.is_ok() { 0 } else { 1 };
+            // Err is 1; with `VICTORY_TITLE_EXIT_CODE=1` the title's own code. A
+            // title that ends the process itself logs its own line and never
+            // returns here.
+            let code = exit_code::code(&result, exit_code::on());
             tracing::info!("runtime exit: code {code}");
-            result
+            if code != 0 && result.is_ok() {
+                std::process::exit(code);
+            }
+            result.map(|_| ())
         }
         Command::Config => show_config(),
     }
