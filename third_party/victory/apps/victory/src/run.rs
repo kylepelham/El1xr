@@ -215,6 +215,9 @@ pub fn run(
         // rate, with the shortest step and the scripts' rate to match.
         // SAFETY: as above.
         unsafe { victory_loader::sim_target::arm(image.base(), size) };
+        // VICTORY_SIM_STEP_WATCH=1 (Live diagnostic): the game timer once a second.
+        // SAFETY: as above.
+        unsafe { victory_loader::sim_watch::arm(image.base(), size) };
         // The settings that can then change live (the in-game menu's).
         crate::live_hooks::register(take && upscale_mode.is_some(), live_res);
         // VICTORY_UPSCALE_LIVE_TEST (off without it): live upscale changes on a timer.
