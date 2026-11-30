@@ -40,6 +40,7 @@ mod refit;
 #[cfg(test)]
 mod refit_bench;
 mod safe;
+mod trace_quality;
 
 /// Whether host structures are built (`VICTORY_NATIVE_BVH=1`).
 pub fn on() -> bool {
@@ -101,6 +102,9 @@ struct Structure {
     /// the CPU at its build: kept from idling out while it is traced
     /// ([`safe`]).
     names: Vec<u64>,
+    /// Refits in a row since its last build from scratch
+    /// (`VICTORY_NATIVE_BVH_REBUILD_REFITS`, [`trace_quality`]).
+    refits: u32,
 }
 
 /// Structures neither built nor named by a top level for this many frames
@@ -160,6 +164,8 @@ static SAFE_REFUSED: AtomicU64 = AtomicU64::new(0);
 /// Instances read on the CPU whose flag byte held more than DXR's four
 /// standard bits ([`safe::standard_flags`]).
 static SAFE_FLAGS: AtomicU64 = AtomicU64::new(0);
+/// Updates built from scratch for trace quality ([`trace_quality`]).
+static QUALITY_REBUILDS: AtomicU64 = AtomicU64::new(0);
 
 /// What a bottom level is built from: its flags and each geometry's
 /// description (addresses, counts, formats). Equal: the same structure, unless
@@ -270,6 +276,7 @@ pub fn copy(dest: u64, source: u64, mode: u32) {
         updatable: src.updatable,
         shape: src.shape,
         names: src.names.clone(),
+        refits: src.refits,
     };
     store.by_title.insert(dest, alias);
     ALIASED.fetch_add(1, Ordering::Relaxed);
@@ -413,6 +420,7 @@ pub fn build(list: *const Object, builds: &[Build]) {
                     updatable: false,
                     shape: 0,
                     names: Vec::new(),
+            refits: 0,
                 }
             });
         }
@@ -467,6 +475,14 @@ fn build_one(
         UPDATES_ASKED.fetch_add(1, Ordering::Relaxed);
     }
     let refit = update && refit::on() && refit_planned(store, b, source_title, shape);
+    let source_refits = store.by_title.get(&source_title).map_or(0, |s| s.refits);
+    let bottom = matches!(b, Build::Bottom { .. });
+    let refit = if refit && bottom && trace_quality::rebuild_due(source_refits, trace_quality::rebuild_after()) {
+        QUALITY_REBUILDS.fetch_add(1, Ordering::Relaxed);
+        false
+    } else {
+        refit
+    };
     // A bottom level built from the same inputs, not one that moves: kept.
     let mut sig = 0;
     if let Build::Bottom {
@@ -550,7 +566,10 @@ fn build_one(
                 *dest,
                 D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
                     Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
-                    Flags: flags(*f, refit),
+                    Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(trace_quality::bottom_flags(
+                        refit::host_flags(*f, refit),
+                        trace_quality::fast_trace(),
+                    ) as i32),
                     NumDescs: geometry.len() as u32,
                     DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
                     Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
@@ -696,6 +715,7 @@ fn build_one(
             updatable: false,
             shape: 0,
             names: Vec::new(),
+            refits: 0,
         };
         if let Some(old) = store.by_title.insert(dest, fresh) {
             // The list may still read the old one: it holds it until done.
@@ -751,6 +771,7 @@ fn build_one(
             updatable: false,
             shape: 0,
             names: Vec::new(),
+            refits: 0,
         };
         if let Some(old) = store.scratch.replace(fresh) {
             host.keep(&old.buffer);
@@ -795,6 +816,7 @@ fn build_one(
         st.built = true;
         st.updatable = refit::host_flags(title_flags, refit) & refit::ALLOW_UPDATE != 0;
         st.shape = shape;
+        st.refits = if refit { source_refits.saturating_add(1) } else { 0 };
     }
     match b {
         _ if refit => {
@@ -1056,6 +1078,7 @@ fn summary() {
         packed_refused = PACKED_REFUSED.swap(0, Ordering::Relaxed),
         safe_refused = SAFE_REFUSED.swap(0, Ordering::Relaxed),
         safe_flags_cleared = SAFE_FLAGS.swap(0, Ordering::Relaxed),
+        quality_rebuilds = QUALITY_REBUILDS.swap(0, Ordering::Relaxed),
         structures_kept = kept,
         mb_live = BYTES.load(Ordering::Relaxed) >> 20,
         held_buffers = held.0,
