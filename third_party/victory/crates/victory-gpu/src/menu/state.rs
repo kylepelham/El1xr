@@ -322,6 +322,14 @@ impl Menu {
         self.v2.as_ref().filter(|_| self.v2_view()).map(|n| n.crumb())
     }
 
+    /// What Enter does on the menu v2's selected row ("open", "spawn", ...).
+    pub fn v2_enter(&self, model: &dyn MenuModel) -> &'static str {
+        self.v2
+            .as_ref()
+            .filter(|_| self.v2_view())
+            .map_or("open", |n| n.enter_word(model, self.selected))
+    }
+
     /// Whether typed keys go into the menu v2's search.
     pub fn v2_typing(&self) -> bool {
         self.v2.as_ref().is_some_and(|n| self.v2_view() && n.typing())

@@ -191,10 +191,14 @@ fn weapons_list_by_group_and_say_give_does_not_work_yet() {
         let pistols: Vec<(&str, &str)> = lines.iter().map(|l| (l.label.as_str(), l.value.as_str())).collect();
         assert_eq!(
             pistols,
-            [("Military pistol", "Carrying"), ("Military pistol (burst)", "Not working yet")],
-            "a spec stands for its type"
+            [
+                ("Giving weapons is not working yet", ""),
+                ("Military pistol", "Carrying"),
+                ("Military pistol (burst)", "")
+            ],
+            "one note row, not a value on every weapon; a spec stands for its type"
         );
-        go(&mut menu, &mut m, &[Action::Down, Action::Activate]);
+        go(&mut menu, &mut m, &[Action::Down, Action::Down, Action::Activate]);
         assert_eq!(
             menu.status.as_deref(),
             Some("Giving weapons does not work in this game build yet"),
@@ -238,6 +242,23 @@ fn teleport_puts_the_map_marker_first_and_places_in_a_submenu() {
     );
     let rows = labels(&menu, &m);
     assert_eq!(rows[..3], ["To map marker", "Places", "Into last vehicle"]);
+    assert!(rows.iter().all(|r| !r.contains("spot ")), "spots live in their submenu: {rows:?}");
+    let at = rows.iter().position(|r| r == "Saved spots").expect("Saved spots row");
+    assert_eq!(rows.last().map(String::as_str), Some("Position"));
+    for _ in 0..at {
+        menu.act(&mut m, Action::Down);
+    }
+    go(&mut menu, &mut m, &[Action::Activate]);
+    assert_eq!(menu.crumb().as_deref(), Some("Teleport / Saved spots"));
+    assert_eq!(
+        labels(&menu, &m),
+        ["Go to spot 1", "Save spot 1", "Save spot 2", "Save spot 3"],
+        "going back comes first"
+    );
+    go(&mut menu, &mut m, &[Action::Close]);
+    for _ in 0..at {
+        menu.act(&mut m, Action::Up);
+    }
     go(&mut menu, &mut m, &[Action::Down, Action::Activate]);
     assert_eq!(menu.crumb().as_deref(), Some("Teleport / Places"));
     go(&mut menu, &mut m, &[Action::Activate]);
@@ -286,10 +307,14 @@ fn search_puts_word_starts_first_and_hints_follow_the_page() {
     let tug = hits.iter().position(|l| l.contains("Airtug")).unwrap();
     assert!(tug < chair, "{hits:?}");
     use crate::menu::input::Device;
-    let keys = hints(Device::Keys, "F8", true);
+    let keys = hints(Device::Keys, "F8", true, "spawn");
     assert!(keys.iter().any(|(c, w)| c == "Esc" && *w == "back"));
     assert!(!keys.iter().any(|(_, w)| *w == "tabs"));
-    assert!(hints(Device::Pad, "F8", false).iter().any(|(c, w)| c == "B" && *w == "back"));
+    let pad = hints(Device::Pad, "F8", false, "spawn");
+    assert!(pad.iter().any(|(c, w)| c == "B" && *w == "back"));
+    assert!(pad.iter().any(|(c, w)| c == "A" && *w == "spawn"), "Enter says what it does");
+    go(&mut menu, &mut m, &[Action::Down]);
+    assert_eq!(menu.v2_enter(&m), "spawn");
 }
 
 #[test]

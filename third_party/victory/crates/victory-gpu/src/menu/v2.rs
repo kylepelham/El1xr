@@ -33,7 +33,12 @@ pub fn enabled() -> bool {
 /// How many rows Page Up / Page Down move.
 pub const PAGE: usize = 10;
 /// The footer's (control, what it does) pairs in the menu v2.
-pub fn hints(device: super::input::Device, hotkey: &str, typing: bool) -> Vec<(String, &'static str)> {
+pub fn hints(
+    device: super::input::Device,
+    hotkey: &str,
+    typing: bool,
+    enter: &'static str,
+) -> Vec<(String, &'static str)> {
     let list: &[(&str, &'static str)] = match (device, typing) {
         (super::input::Device::Keys, true) => &[("Type", "search"), ("\u{2191}\u{2193}", "select"), ("Enter", "spawn"), ("Esc", "back")],
         (super::input::Device::Keys, false) => &[
@@ -51,7 +56,10 @@ pub fn hints(device: super::input::Device, hotkey: &str, typing: bool) -> Vec<(S
             ("LB RB", "page"),
         ],
     };
-    let mut v: Vec<(String, &'static str)> = list.iter().map(|&(c, w)| (c.to_string(), w)).collect();
+    let mut v: Vec<(String, &'static str)> = list
+        .iter()
+        .map(|&(c, w)| (c.to_string(), if w == "open" { enter } else { w }))
+        .collect();
     if device == super::input::Device::Keys {
         v.push((hotkey.to_string(), "close"));
     }
@@ -79,6 +87,7 @@ pub enum Page {
     Carrying,
     Teleport,
     Places,
+    Spots,
     World,
     Peds,
     Settings,
@@ -111,6 +120,7 @@ impl Page {
             Page::Class(_) | Page::Group(_) => return None,
             Page::Teleport => "Teleport",
             Page::Places => "Places",
+            Page::Spots => "Saved spots",
             Page::World => "World",
             Page::Peds => "Peds",
             Page::Settings => "Settings",
@@ -255,6 +265,10 @@ fn entries(model: &dyn MenuModel, tab: u8, skip: &[&str]) -> Vec<Row> {
         .collect()
 }
 
+fn is_spot(r: &Row) -> bool {
+    r.label.contains("spot")
+}
+
 const NOT_YET: &str = "Not available in this game build yet";
 
 fn vehicle_rows(list: impl IntoIterator<Item = data::Vehicle>, favs: &[String]) -> Vec<Row> {
@@ -341,20 +355,20 @@ pub fn rows(model: &dyn MenuModel, page: Page, search: &str) -> Vec<Row> {
             ));
             v
         }
-        Page::Group(g) => data::weapons()
-            .into_iter()
-            .filter(|w| w.group == g)
-            .map(|w| {
-                let value = if w.carried {
-                    "Carrying"
-                } else if data::GIVE_WORKS {
-                    ""
-                } else {
-                    "Not working yet"
-                };
+        Page::Group(g) => {
+            let mut v = Vec::new();
+            if !data::GIVE_WORKS {
+                v.push(Row::new(
+                    "Giving weapons is not working yet",
+                    "",
+                    "This list shows what the game has and what you carry.",
+                    Act::Say("Giving weapons does not work in this game build yet".into()),
+                ));
+            }
+            v.extend(data::weapons().into_iter().filter(|w| w.group == g).map(|w| {
                 Row::new(
                     w.name.clone(),
-                    value,
+                    if w.carried { "Carrying" } else { "" },
                     if data::GIVE_WORKS {
                         "Enter gives it and puts it in your hands; at the limit it takes the slot of the one in hand."
                     } else {
@@ -365,8 +379,9 @@ pub fn rows(model: &dyn MenuModel, page: Page, search: &str) -> Vec<Row> {
                         name: w.name,
                     },
                 )
-            })
-            .collect(),
+            }));
+            v
+        }
         Page::Vehicles => {
             let all = data::vehicles();
             let p = data::prefs();
@@ -474,12 +489,26 @@ pub fn rows(model: &dyn MenuModel, page: Page, search: &str) -> Vec<Row> {
             if ready(model, "MOD_TP_PLACE_GO") {
                 v.push(Row::open(Page::Places, "", "Named places."));
             }
-            v.extend(entries(
-                model,
-                TELEPORT,
-                &["To map marker", "Place", "Go to place"],
-            ));
+            let rest = entries(model, TELEPORT, &["To map marker", "Place", "Go to place"]);
+            let mut spots = rest.iter().any(is_spot).then(|| {
+                Row::open(Page::Spots, "", "Save where you stand; go back there later.")
+            });
+            for r in rest.into_iter().filter(|r| !is_spot(r)) {
+                if r.label == "Position" {
+                    v.extend(spots.take());
+                }
+                v.push(r);
+            }
+            v.extend(spots);
             v
+        }
+        Page::Spots => {
+            let (mut go, save): (Vec<Row>, Vec<Row>) = entries(model, TELEPORT, &[])
+                .into_iter()
+                .filter(is_spot)
+                .partition(|r| r.label.starts_with("Go"));
+            go.extend(save);
+            go
         }
         Page::Places => crate::modmenu::places::with_coords()
             .map(|p| Row::new(p.label, "", "Enter takes you there.", Act::Place(p)))
@@ -587,6 +616,18 @@ impl Nav {
 
     pub fn lines(&self, model: &dyn MenuModel) -> Vec<Line> {
         self.rows(model).iter().map(line).collect()
+    }
+
+    /// What Enter (A) does on the selected row, for the footer.
+    pub fn enter_word(&self, model: &dyn MenuModel, selected: usize) -> &'static str {
+        match self.rows(model).get(selected).map(|r| &r.act) {
+            Some(Act::Spawn { .. }) => "spawn",
+            Some(Act::Give { .. }) => "give",
+            Some(Act::Place(_)) => "go",
+            Some(Act::Toggle(_)) => "switch",
+            Some(Act::Entry(_) | Act::Refresh | Act::Say(_)) => "use",
+            _ => "open",
+        }
     }
 
     pub fn help(&self, model: &dyn MenuModel, selected: usize) -> Option<String> {
