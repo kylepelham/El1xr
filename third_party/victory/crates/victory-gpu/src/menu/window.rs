@@ -251,6 +251,12 @@ impl Ctx {
                 tracing::warn!("menu selftest: {name} skipped: no frame went through the read-back present in {} s", SHOT_WAIT.as_secs());
             }
         }
+        if !self.spec.selftest {
+            if let Some(plan) = super::v2_drive::take_request() {
+                tracing::info!(steps = plan.len(), at_s = now as f64 / 1000.0, "menu v2 drive: started again (serve drive)");
+                self.drive = (!plan.is_empty()).then(|| super::v2_drive::Drive::starting_at(plan, now));
+            }
+        }
         if let Some(drive) = self.drive.as_mut() {
             let t = drive.tick(now);
             keys.extend(t.keys);

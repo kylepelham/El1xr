@@ -68,9 +68,37 @@ pub fn parse(text: &str) -> Option<Vec<(u64, Step)>> {
     (!plan.is_empty()).then_some(plan)
 }
 
+/// A plan from a serve `drive` command, waiting for the trainer window (`take_request`).
+static REQUEST: std::sync::Mutex<Option<Vec<(u64, Step)>>> = std::sync::Mutex::new(None);
+
+/// A serve `drive` command: `text` (this module's plan syntax; empty: stop) replaces the walk at
+/// the window's next tick, its times counted from then. The steps it holds.
+pub fn request(text: &str) -> Result<usize, String> {
+    let plan = if text.trim().is_empty() {
+        Vec::new()
+    } else {
+        parse(text).ok_or_else(|| format!("no usable drive step in {text:?}"))?
+    };
+    let n = plan.len();
+    *REQUEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(plan);
+    Ok(n)
+}
+
+/// The plan of the last `request` not taken yet.
+pub fn take_request() -> Option<Vec<(u64, Step)>> {
+    REQUEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+}
+
 /// The plan as it runs: the steps due, and whether the last poll held a key.
 pub struct Drive {
     plan: VecDeque<(u64, Step)>,
+    /// The window time (ms) the plan's times count from: 0, or when a `drive` request came.
+    origin: u64,
     keys: VecDeque<Key>,
     held: bool,
     /// A step for the window, taken by [`Drive::take`].
@@ -79,8 +107,14 @@ pub struct Drive {
 
 impl Drive {
     pub fn new(plan: Vec<(u64, Step)>) -> Self {
+        Self::starting_at(plan, 0)
+    }
+
+    /// A plan whose times count from `origin` (ms since the window was made).
+    pub fn starting_at(plan: Vec<(u64, Step)>, origin: u64) -> Self {
         Drive {
             plan: plan.into(),
+            origin,
             keys: VecDeque::new(),
             held: false,
             pending: None,
@@ -93,6 +127,7 @@ impl Drive {
 
     /// One poll at `now` (ms since the window was made).
     pub fn tick(&mut self, now: u64) -> Tick {
+        let now = now.saturating_sub(self.origin);
         let mut t = Tick::default();
         if self.held {
             self.held = false;
@@ -157,5 +192,18 @@ mod tests {
         d.tick(2000);
         assert_eq!(d.take(), Some(Do::Go("Pistols".into())));
         assert_eq!(d.take(), None);
+    }
+
+    #[test]
+    fn a_requested_plan_counts_from_its_origin_and_an_empty_one_stops() {
+        assert_eq!(request("2:down;1:open"), Ok(2));
+        let plan = take_request().unwrap();
+        assert_eq!(take_request(), None);
+        let mut d = Drive::starting_at(plan, 50_000);
+        assert!(d.tick(50_500).keys.is_empty());
+        assert_eq!(d.tick(51_000).keys, vec![Key::Hotkey]);
+        assert!(request("1:nope").is_err());
+        assert_eq!(request(""), Ok(0));
+        assert_eq!(take_request(), Some(Vec::new()));
     }
 }
