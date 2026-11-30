@@ -5,6 +5,11 @@
 
 use super::*;
 
+/// (watchcut, #448; speed audit r5 #17) The relay's sets of pieces with [`AddressHash`] in place of
+/// SipHash: looked up and inserted only, never walked in an order that matters.
+type FastSet<K> = std::collections::HashSet<K, std::hash::BuildHasherDefault<AddressHash>>;
+type FastMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<AddressHash>>;
+
 impl Host {
     pub(super) fn make_card_work(&self) -> windows::core::Result<CardWork> {
         use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
@@ -838,8 +843,8 @@ impl Host {
         let check = crate::fetch_check::on();
         // (El1xr) `VICTORY_FETCH_CHECK`: per piece, the hash of the last
         // compare of it, and of the compare that kept it.
-        let mut latest_hash: std::collections::HashMap<(usize, u32), u32> = Default::default();
-        let mut kept_hash: std::collections::HashMap<(usize, u32), u32> = Default::default();
+        let mut latest_hash: FastMap<(usize, u32), u32> = Default::default();
+        let mut kept_hash: FastMap<(usize, u32), u32> = Default::default();
         if let Some((differs, dwords)) = differs {
             // SAFETY: the mapping of the results. The compares of these
             // plans have run, and their dwords are given to no other plan
@@ -856,17 +861,15 @@ impl Host {
             // Per plan, the pieces to fetch; and for each piece the last
             // plan that flagged it, with the number of the slot its compare
             // kept it in, if it did.
-            let mut flagged: Vec<std::collections::HashSet<(usize, u32)>> =
-                Vec::with_capacity(plans.len());
-            let mut last: std::collections::HashMap<(usize, u32), (usize, Option<u32>)> =
-                std::collections::HashMap::new();
+            let mut flagged: Vec<FastSet<(usize, u32)>> = Vec::with_capacity(plans.len());
+            let mut last: FastMap<(usize, u32), (usize, Option<u32>)> = FastMap::default();
             let mut done = SNAP_DONE.load(Ordering::Acquire);
             let mut adds_up = true;
             for (k, plan) in plans.iter().enumerate() {
                 let mut flags: Vec<(usize, u32, bool)> = Vec::new();
                 let mut numbers: Vec<((usize, u32), u32)> = Vec::new();
                 let mut count = 0u32;
-                let mut counted = std::collections::HashSet::new();
+                let mut counted = FastSet::default();
                 for r in &plan.ranges {
                     let copy = Arc::as_ptr(&r.shadow) as usize;
                     for p in 0..r.span.pieces {
@@ -902,7 +905,7 @@ impl Host {
                         }
                     }
                 }
-                let fetched = flagged_pieces(&flags);
+                let fetched: FastSet<(usize, u32)> = flags.iter().filter(|f| f.2).map(|f| (f.0, f.1)).collect();
                 for key in &fetched {
                     last.insert(*key, (k, None));
                 }
@@ -927,7 +930,7 @@ impl Host {
             }
             let own = own && adds_up;
             let slots = snaps.as_ref().map_or(0, |s| s.1);
-            let mut seen = std::collections::HashSet::new();
+            let mut seen = FastSet::default();
             for (plan, fetched) in plans.iter().zip(&flagged) {
                 for r in &plan.ranges {
                     let copy = Arc::as_ptr(&r.shadow) as usize;

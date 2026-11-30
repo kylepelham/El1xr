@@ -60,6 +60,9 @@ mod lookup_span;
 /// (faultcut, #435) `VICTORY_REFRESH_GAPS=1`: one asking over the gaps between pending shader writes.
 #[path = "shadow_refresh_gaps.rs"]
 pub(crate) mod refresh_gaps;
+/// (watchcut, #448) `VICTORY_RELAY_BACK_PAGES=1`: the relay's copy-back writes only the pages it changed.
+#[path = "shadow_relay_pages.rs"]
+pub(crate) mod relay_pages;
 pub use lazy::LazyAccessHold;
 pub(crate) use lazy::{
     LAZY_ARMED_COUNT, LAZY_EAGER, LAZY_RESYNC, LazyRemapGuard, has_lazy_mapped_view_pages,
@@ -7669,7 +7672,15 @@ impl Shadow {
         // title's, and may have been written again since.
         let as_read = (mapped && merge_race_on()).then(|| title.to_vec());
         let mut changed = false;
-        if skip.is_empty() {
+        let mut pages = relay_pages::on().then(|| relay_pages::Pages::new(start + at, n));
+        if let Some(pages) = pages.as_mut() {
+            let skip = if skip.is_empty() { Vec::new() } else { joined(skip) };
+            let mut parts = Vec::new();
+            crate::shadow_under::outside_sorted_into(at, at + n, &skip, &mut parts);
+            for (a, b) in parts {
+                changed |= pages.merge(a - at, b - at, gpu, held, title, merge_piece);
+            }
+        } else if skip.is_empty() {
             changed = merge_piece(gpu, held, title);
         } else if crate::shadow_under::on() {
             let skip = joined(skip);
@@ -7723,6 +7734,16 @@ impl Shadow {
                 self.holds(&marks, &theirs);
                 return n;
             }
+        }
+        if let Some(pages) = pages {
+            merge_race(as_read.as_deref(), (self.start, self.len), start + at, &title[..], "card relay");
+            let runs = pages.runs();
+            relay_pages::count(n, &runs);
+            for &(a, b) in &runs {
+                crate::watch::writing(start + at + a, b - a);
+                crate::host::write_mapped((start + at + a) as *mut u8, title[a..].as_ptr(), b - a);
+            }
+            return runs.iter().map(|r| r.1 - r.0).sum();
         }
         crate::watch::writing(start + at, n);
         merge_race(
