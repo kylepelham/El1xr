@@ -122,10 +122,31 @@ fn parse_priority(value: Option<&str>) -> Option<i32> {
     (p != 0).then_some(p.clamp(-2, 2))
 }
 
-/// `VICTORY_HELPER_PRIORITY`, read once.
+/// `VICTORY_HELPER_PRIORITY`, read once (with `VICTORY_PRIORITY_LIVE=1`: as set now).
 fn helper_priority() -> Option<i32> {
     static P: OnceLock<Option<i32>> = OnceLock::new();
+    if PRIORITY_LIVE.get_bool() {
+        return unpack(HELPER_NOW.get());
+    }
     *P.get_or_init(|| parse_priority(std::env::var("VICTORY_HELPER_PRIORITY").ok().as_deref()))
+}
+
+/// (hitchfree, audit round 3 #19) `VICTORY_PRIORITY_LIVE=1`, Live, off unless set:
+/// `VICTORY_HELPER_PRIORITY` and `VICTORY_DSTORAGE_PRIORITY` are live (the hooks set the threads
+/// running), but a thread started after a change, and a worker `VICTORY_DSTORAGE_WORLD_BOOST`
+/// sets back, took the value read at the start, so a live A/B judged a mix. With the switch, they
+/// take the value as set now.
+static PRIORITY_LIVE: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_PRIORITY_LIVE");
+static HELPER_NOW: victory_core::settings::Live = victory_core::settings::Live::new("VICTORY_HELPER_PRIORITY", pack);
+static DSTORAGE_NOW: victory_core::settings::Live = victory_core::settings::Live::new("VICTORY_DSTORAGE_PRIORITY", pack);
+
+/// [`parse_priority`] as a live cell's bits (0: `None`).
+fn pack(value: Option<&str>) -> u64 {
+    parse_priority(value).map_or(0, |p| (p + 3) as u64)
+}
+
+fn unpack(bits: u64) -> Option<i32> {
+    (bits != 0).then(|| bits as i32 - 3)
 }
 
 /// Whether a thread of this name is one of ours (the title's threads have
@@ -189,9 +210,13 @@ fn workers_from(value: Option<&str>, processors: usize) -> usize {
     }
 }
 
-/// `VICTORY_DSTORAGE_PRIORITY` (`None`: as made), read once.
+/// `VICTORY_DSTORAGE_PRIORITY` (`None`: as made), read once (with `VICTORY_PRIORITY_LIVE=1`:
+/// as set now).
 pub fn dstorage_priority() -> Option<i32> {
     static P: OnceLock<Option<i32>> = OnceLock::new();
+    if PRIORITY_LIVE.get_bool() {
+        return unpack(DSTORAGE_NOW.get());
+    }
     *P.get_or_init(|| parse_priority(std::env::var("VICTORY_DSTORAGE_PRIORITY").ok().as_deref()))
 }
 
@@ -252,6 +277,31 @@ mod tests {
     fn priority_now() -> i32 {
         // SAFETY: the calling thread's pseudo handle.
         unsafe { GetThreadPriority(GetCurrentThread()) }
+    }
+
+    #[test]
+    fn priorities_pack_into_live_bits_and_back() {
+        for v in [None, Some("0"), Some("x"), Some("-2"), Some("-1"), Some("1"), Some("2"), Some("9")] {
+            assert_eq!(unpack(pack(v)), parse_priority(v), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn with_the_switch_new_threads_take_the_priority_set_now() {
+        use victory_core::settings::{check_live, set};
+        let names = ["VICTORY_PRIORITY_LIVE", "VICTORY_HELPER_PRIORITY", "VICTORY_DSTORAGE_PRIORITY"];
+        if names.iter().any(|n| std::env::var_os(n).is_some()) {
+            return;
+        }
+        check_live("VICTORY_PRIORITY_LIVE", "1", || PRIORITY_LIVE.get_bool(), false, true);
+        set("VICTORY_PRIORITY_LIVE", "1").unwrap();
+        set("VICTORY_DSTORAGE_PRIORITY", "2").unwrap();
+        set("VICTORY_HELPER_PRIORITY", "-1").unwrap();
+        assert_eq!((dstorage_priority(), helper_priority()), (Some(2), Some(-1)));
+        set("VICTORY_DSTORAGE_PRIORITY", "").unwrap();
+        set("VICTORY_HELPER_PRIORITY", "").unwrap();
+        assert_eq!((dstorage_priority(), helper_priority()), (None, None));
+        set("VICTORY_PRIORITY_LIVE", "").unwrap();
     }
 
     #[test]
