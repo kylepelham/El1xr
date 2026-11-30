@@ -141,20 +141,22 @@ fn a_hit_records_what_a_make_records() {
         for view in table.iter() {
             readable_with(&made, ResourceType::Uav, view, None);
         }
-        let mut notes = Notes::new();
         for view in table.iter() {
             assert!(
                 eligible_with(view, false).is_none() || matches!(view, View::Placed(..)),
                 "table {i}: off"
             );
-            notes.push(eligible_with(view, true).unwrap_or_else(|| panic!("table {i}: eligible")));
         }
+        let (_, slots) = standing(|| {
+            let mut notes = Notes::new();
+            for view in table.iter() {
+                notes.push(eligible_with(view, true).unwrap_or_else(|| panic!("table {i}: eligible")));
+            }
+            notes
+        });
         let hit = host.new_list().unwrap();
         prefix(&hit);
-        for slot in notes
-            .stands()
-            .unwrap_or_else(|| panic!("table {i}: stands"))
-        {
+        for slot in slots {
             again(&hit, &slot, memo);
         }
         let (a, b) = (recorded(&made), recorded(&hit));
@@ -207,9 +209,11 @@ fn a_resource_views_notes_go_with_its_copy() {
     );
     // Its copy made by a first look-up.
     assert!(crate::descriptor::host::buffer_copy(&whole).is_some());
-    let mut notes = Notes::new();
-    notes.push(eligible_with(&whole, true).unwrap());
-    assert!(notes.stands().is_some());
+    let (notes, _) = standing(|| {
+        let mut notes = Notes::new();
+        notes.push(eligible_with(&whole, true).unwrap());
+        notes
+    });
     crate::resource::test_release_texture(buffer);
     assert!(notes.stands().is_none(), "the buffer and its copy are gone");
 }
