@@ -136,7 +136,7 @@ tools\lancer_victory.ps1 -GameDir <Spielordner> -Precompile -Warm   # erster Sta
 tools\lancer_victory.ps1 -GameDir <Spielordner>                     # danach
 ```
 
-Der erste Start baut El1xr und übersetzt die Shader des Spiels, bevor das Spiel startet. Der [Schnellstart](../running-gta6.md#quick-start-el1xr-november-2026) (auf Englisch) nennt jeden Schritt, die 64-GB-Auslagerungsdatei eingeschlossen.
+Der erste Start baut El1xr und übersetzt die Shader des Spiels, bevor das Spiel startet. Die [ersten Schritte](../running-gta6.md#getting-started) (auf Englisch) nennen jeden Schritt, die Einstellung der Auslagerungsdatei eingeschlossen.
 
 Die vollständige Anleitung (Installation, Einstellungen, Fehlerbehebung) steht in [docs/running-gta6.md](../running-gta6.md).
 
