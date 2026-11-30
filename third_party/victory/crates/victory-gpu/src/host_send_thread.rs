@@ -291,6 +291,10 @@ impl<W: Work> Sender<W> {
             let count_job = job.is_job();
             let items = 1 + job.absorbed();
             let began = Instant::now();
+            let probed = crate::present_probe::on();
+            if probed {
+                crate::present_probe::send_began(self.name);
+            }
             let failure = match std::panic::catch_unwind(AssertUnwindSafe(|| job.run())) {
                 Ok(Ok(())) => None,
                 Ok(Err(e)) => Some(e),
@@ -300,6 +304,9 @@ impl<W: Work> Sender<W> {
                 }
             };
             drop(job);
+            if probed {
+                crate::present_probe::send_ended(self.name);
+            }
             if count_job {
                 self.stats[JOBS].fetch_add(items, Ordering::Relaxed);
                 self.stats[BUSY_NS].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -623,6 +630,21 @@ pub(crate) fn wait_present() {
 /// [`wait_idle`] for the relay's fetch under `QUEUE_ORDER` (`VICTORY_FETCH_TICKET`).
 pub(crate) fn wait_fetch() {
     SEND.wait_before(&FETCH_TICKET);
+}
+
+/// (pacing #427, `VICTORY_PRESENT_PROBE`) Jobs handed to `victory-send` and not finished yet;
+/// the host queue's fence: the value the card has reached and the last one signalled.
+pub(crate) fn probe() -> (u64, u64, u64) {
+    let outstanding = {
+        let state = SEND.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.handed.saturating_sub(state.done)
+    };
+    let Some(host) = super::host() else {
+        return (outstanding, 0, 0);
+    };
+    // SAFETY: our fence.
+    let reached = unsafe { host.fence.GetCompletedValue() };
+    (outstanding, reached, host.submitted_fence.load(Ordering::Acquire))
 }
 
 /// (`VICTORY_PRESENT_BESIDE`) The jobs handed over so far, for [`wait_ticket`].
