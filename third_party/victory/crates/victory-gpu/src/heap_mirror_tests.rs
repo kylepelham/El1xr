@@ -106,3 +106,14 @@ fn the_mapped_table_gets_every_change_and_starts_as_identity() {
     assert_eq!(&out[8..15], &[NULL; 7]);
     assert_eq!(out[15], 0);
 }
+
+#[test]
+fn a_ring_slot_heap_sync_never_noted_is_found_at_its_first_bind() {
+    // (=2) heap-sync notes low slots only; the ring is looked up when a bind reads it.
+    let (mut heap, core) = setup();
+    heap.0[11] = heap.0[7];
+    assert_eq!(core.entry(11), NULL);
+    assert_eq!(core.bind_slot(11, &heap.0[11], &heap.read()), Some(7));
+    assert_eq!(core.entry(11), 7);
+    assert_eq!(heap.0[core.entry(11) as usize], heap.0[11]);
+}

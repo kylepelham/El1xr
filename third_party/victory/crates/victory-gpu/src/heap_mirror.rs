@@ -306,7 +306,7 @@ fn mirror_of(
         buffer,
         gpu,
     }));
-    let counts = mirror.scan(start as usize, start as usize + title as usize * 32);
+    let counts = mirror.scan(start as usize, start as usize + title as usize * 32, mode() == 1);
     let _ = SLOTS[*made].set(mirror);
     *made += 1;
     tracing::info!(
@@ -337,11 +337,15 @@ impl Mirror {
     }
 
     /// Notes every record in title bytes `[from, to)`; counts by [`Note`] (unchanged, low,
-    /// matched, unmatched, zero).
-    fn scan(&self, from: usize, to: usize) -> [u64; 5] {
+    /// matched, unmatched, zero). Past the host count only with `ring` (`=1`, to count them):
+    /// at `=2` a ring slot is found when a bind reads it (`Core::bind_slot`), since heap-sync
+    /// sees ~500,000 ring records a frame, most unchanged, and noting them all cost 35-45 ms a
+    /// frame (measured, house, round 2).
+    fn scan(&self, from: usize, to: usize, ring: bool) -> [u64; 5] {
         let mut counts = [0u64; 5];
         let start = self.start as usize;
-        let end = start + self.title as usize * 32;
+        let reach = if ring { self.title } else { self.core.host_count };
+        let end = start + reach as usize * 32;
         let (from, to) = (from.max(start), to.min(end));
         if from >= to {
             return counts;
@@ -386,7 +390,7 @@ pub(crate) fn note_writes(
     };
     let mut counts = [0u64; 5];
     for &(from, to) in ranges {
-        for (c, n) in counts.iter_mut().zip(m.scan(from, to)) {
+        for (c, n) in counts.iter_mut().zip(m.scan(from, to, mode() == 1)) {
             *c += n;
         }
     }
@@ -463,17 +467,16 @@ fn bind_inner(
         return Err(Miss::Shape);
     }
     let read = m.read();
-    let mut hosts = [0u32; MAX_SPAN as usize];
-    for k in 0..n {
-        let t = first + k;
-        let rec = read(t).ok_or(Miss::Unmatched)?;
-        hosts[k as usize] = m.core.bind_slot(t, &rec, &read).ok_or(Miss::Unmatched)?;
+    // Only the slots the shader reads: a table's span also holds slots no entry names (other
+    // kinds, stale ring records), which need no twin. Shape first, so no slot is looked up for
+    // a table that cannot be bound.
+    if entries.clone().any(|d| d % 8 != 0 || d / 8 >= n) {
+        return Err(Miss::Shape);
     }
     for dword in entries {
-        if dword % 8 != 0 || dword / 8 >= n {
-            return Err(Miss::Shape);
-        }
-        let low = hosts[(dword / 8) as usize];
+        let t = first + dword / 8;
+        let rec = read(t).ok_or(Miss::Unmatched)?;
+        let low = m.core.bind_slot(t, &rec, &read).ok_or(Miss::Unmatched)?;
         let view = host
             .mirror(low, heap.start + u64::from(low) * 32, true)
             .ok_or(Miss::NotTexture)?;
