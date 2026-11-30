@@ -5,9 +5,28 @@
 
 use std::sync::Arc;
 
-use super::{HostTexture, Resource, alias_of, pc_format, resource};
+use super::{HostTexture, Resource, alias_of, hosted, pc_format, resource};
 use crate::object::This;
 use crate::texture::alias_cast;
+
+/// For placed texture `this` (`r`), before its lock is taken: makes the
+/// host copy of the target at its memory if it has none yet, so
+/// [`source`] finds it. In batch 10 every placed `R9G9B9E5_SHAREDEXP`
+/// texture (59) came before its target's host copy and kept its own.
+/// The target is `R32_*`, so this does not recurse.
+pub(super) fn make_target(this: This, r: &Resource) {
+    const RGB9E5: u32 = 67;
+    if pc_format(r.desc.format) != RGB9E5 || r.desc.sample_count > 1 {
+        return;
+    }
+    let Some(held) = alias_of(this) else {
+        return;
+    };
+    let target = held.get();
+    if target != this && pc_format(resource(target).desc.format) != RGB9E5 {
+        drop(hosted(target, true));
+    }
+}
 
 /// For placed texture `this` (`r`), whose host copy is about to be made: the
 /// host copy of the target at its memory, if that target is the same size,
