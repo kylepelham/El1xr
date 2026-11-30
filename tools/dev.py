@@ -1423,12 +1423,19 @@ def _print_hang_lines(log_path: Path) -> None:
         print(f"DEV hang: {line}")
 
 
+def fresh_cap_dir(cap_dir: Path) -> None:
+    """`cap_<tag>/`, emptied of an earlier run's PNGs, so `frames=` counts only this run's (#506)."""
+    cap_dir.mkdir(parents=True, exist_ok=True)
+    for old in cap_dir.glob("*.png"):
+        old.unlink()
+
+
 def cmd_capture(args: argparse.Namespace) -> int:
     tag = args.tag or datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     safe_tag = re.sub(r"[^A-Za-z0-9_.-]+", "_", tag)
     cap_dir = DEV_DIR / f"cap_{safe_tag}"
     log_path = DEV_DIR / f"capture_{safe_tag}.log"
-    cap_dir.mkdir(parents=True, exist_ok=True)
+    fresh_cap_dir(cap_dir)
     try:
         game_dir = resolve_game_dir(args.game_dir)
         skip_build = should_skip_build(args, diag=True, profile="release")
