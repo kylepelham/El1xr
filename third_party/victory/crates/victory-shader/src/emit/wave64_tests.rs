@@ -2960,3 +2960,51 @@ fn a_count_behind_a_skip_that_ends_with_an_outer_one_takes_the_wave_wide_form() 
     assert!(ir::deep_skip_holds(&p, the_count(&p)));
     assert_eq!(wide_auto_taken(&looped, true).0, Some(false), "a barrier in the loop: not taken");
 }
+
+/// After trustno1-coder/VIctory-NVIDIA #3917 (issue #3916): in a group of 96 threads the
+/// second console wave has lanes 64..95 only; `s_not_b64` of a compare's mask sets the bits of
+/// its missing lanes 96..127 too, and `s_bcnt1_i32_b64` counts them (64 for `s0` = 0). A check
+/// of what the whole translation gives on a host of 32-lane waves (the default switches).
+/// It fails today (32 for thread 64 with `s0` = 0): the halves' exchange gives 0 for the
+/// missing host wave, and the complement's "whole wave" ballot cannot tell `s_not_b64 vcc`
+/// from `s_andn2_b64 exec, vcc`; the fix reads such a mask through its writer
+/// ([`super::lower`]'s `mask_by_writer`, refused with an exchange today).
+#[test]
+#[ignore = "known wrong in 96-thread groups (trustno1 #3916); run with --ignored"]
+fn a_mask_complement_in_a_group_of_96_counts_the_missing_lanes() {
+    let words = [
+        0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
+        0xBE8C_086A, // s_not_b64 s[12:13], vcc
+        0xBE8E_100C, // s_bcnt1_i32_b64 s14, s[12:13]
+        0x7E0C_020E, // v_mov_b32 v6, s14
+        0x340E_0082, // v_lshlrev_b32 v7, 2, v0
+        0xE070_1000,
+        0x8002_0607, // buffer_store_dword v6, v7, s[8:11], 0 offen
+    ];
+    let native = native_of(&words, true, 96);
+    let p = crate::spill::build(&native).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let container = crate::dxbc::Container { digest: [0; 16], version: (0, 0), parts: Vec::new() };
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    lower::take_needs();
+    let r = super::emit(&container, &native, &p, &st, &io, &res);
+    lower::take_needs();
+    lower::TEST_HOST_WAVE.set(was);
+    let Ok(shader) = r else {
+        eprintln!("left untranslated: {r:?}");
+        return;
+    };
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for s0 in [0u32, 20, 70, 96] {
+        let Some(out) = whole_uav(&shader, [s0, 0], 128) else {
+            return;
+        };
+        for t in 0..96usize {
+            let wave = t / 64 * 64;
+            let want = (0..64).filter(|&l| !(wave + l < 96 && (s0 as usize) > wave + l)).count() as u32;
+            assert_eq!(out[t], want, "thread {t}, s0 {s0}");
+        }
+    }
+}
