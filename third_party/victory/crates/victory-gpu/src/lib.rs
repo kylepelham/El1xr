@@ -390,6 +390,8 @@ mod record_dump;
 mod target_reuse;
 #[cfg(windows)]
 mod skin_watch;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod mirror_watch;
 #[cfg(windows)]
 mod pixel_watch;
 mod tile_args_watch;

@@ -4942,13 +4942,16 @@ impl State {
         }
         let issued = crate::consumer_gate::issued_count();
         let watch = crate::skin_watch::on();
-        if watch {
+        if watch || crate::mirror_watch::on() {
             crate::drop_why::clear_last();
         }
         self.dispatch_run(list, x, y, z);
         let ran = crate::consumer_gate::issued_count() != issued;
         if watch {
             self.skin_watch_plain(true, ran);
+        }
+        if crate::mirror_watch::on() {
+            self.mirror_watch(ran, "dispatch");
         }
         if ran && crate::tile_args_watch::on() {
             self.tile_args_producer(list);
@@ -5474,6 +5477,9 @@ impl State {
             };
         if ran && crate::pixel_watch::on() {
             self.pixel_watch_draw(list);
+        }
+        if crate::mirror_watch::on() {
+            self.mirror_watch(ran, "mesh");
         }
         if crate::bake_replay::mode() > 0 {
             self.bake_replay_drawn(ran, bake_replay::Again::Mesh(x));
@@ -6620,6 +6626,9 @@ impl State {
         if crate::skin_watch::on() {
             self.skin_watch_plain(false, ran);
         }
+        if crate::mirror_watch::on() {
+            self.mirror_watch(ran, "draw");
+        }
         if ran && crate::pixel_watch::on() {
             self.pixel_watch_draw(list);
         }
@@ -6752,6 +6761,9 @@ impl State {
         if crate::skin_watch::on() {
             self.skin_watch_plain(false, ran);
         }
+        if crate::mirror_watch::on() {
+            self.mirror_watch(ran, "draw");
+        }
         if ran && crate::pixel_watch::on() {
             self.pixel_watch_draw(list);
         }
@@ -6796,6 +6808,13 @@ impl State {
         let ran = self.run_indirect(list, (kind, stride, max), arguments, count);
         if let Some(w) = watch {
             self.skin_watch_after(list, w, ran);
+        }
+        if crate::mirror_watch::on() {
+            let how = ["indirect", "indirect_indexed", "indirect_dispatch"]
+                .get(kind as usize)
+                .copied()
+                .unwrap_or("indirect_mesh");
+            self.mirror_watch(ran, how);
         }
         if ran && kind == 2 && crate::tile_args_watch::on() {
             self.tile_args_producer(list);
@@ -7677,6 +7696,7 @@ mod bake_replay;
 mod bake_zero;
 mod face_watch;
 mod material_pass;
+mod mirror_watch;
 mod skin_views;
 mod skin_watch;
 mod tile_args_watch;
