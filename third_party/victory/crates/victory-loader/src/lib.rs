@@ -30,6 +30,7 @@ pub mod frame_rate;
 pub mod hud_layout;
 pub mod live_render;
 pub mod no_watchdog;
+pub mod watchdog_s;
 pub mod prepare;
 pub mod resolution;
 pub mod resolve;
