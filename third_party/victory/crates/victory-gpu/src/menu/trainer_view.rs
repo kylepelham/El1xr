@@ -239,6 +239,18 @@ pub const COPY: &[(&str, &str, &str)] = &[
         "Teleport",
         "Whether teleport is set up. Find teleport on Set up does it.",
     ),
+    ("MOD_DIRECT_GOD", "God mode", "Keeps you from being hurt."),
+    ("MOD_DIRECT_HEAL", "Refill health", "Fills your health."),
+    (
+        "MOD_DIRECT_WANTED",
+        "Wanted level",
+        "Sets how many stars the police give you.",
+    ),
+    (
+        "MOD_DIRECT_NEVER",
+        "Never wanted",
+        "The police never come after you while this is on.",
+    ),
     (
         "MOD_TP_JUMP",
         "Last jump",

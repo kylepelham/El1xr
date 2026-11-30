@@ -194,6 +194,22 @@ fn wanted_next(model: &dyn MenuModel, dir: i32) -> Option<(String, String)> {
         .then(|| (next.to_string(), format!("Wanted level {next}")))
 }
 
+/// Whether the direct Player rows run (`VICTORY_TRAINER_DIRECT`); the finder-based ones hide.
+fn no_direct(model: &dyn MenuModel) -> bool {
+    !ready(model, "MOD_DIRECT_GOD")
+}
+
+fn direct_wanted(model: &dyn MenuModel) -> String {
+    int_of(model, "MOD_DIRECT_WANTED").unwrap_or(0).clamp(0, 5).to_string()
+}
+
+fn direct_wanted_next(model: &dyn MenuModel, dir: i32) -> Option<(String, String)> {
+    let next = int_of(model, "MOD_DIRECT_WANTED").unwrap_or(0) + dir;
+    (0..=5)
+        .contains(&next)
+        .then(|| (next.to_string(), format!("Wanted level {next}")))
+}
+
 /// The picked vehicle by name, `Any` before one is picked.
 fn vehicle_value(model: &dyn MenuModel) -> String {
     let raw = model.get("MOD_VEHICLE_MODEL").unwrap_or_default();
@@ -264,9 +280,9 @@ pub const ENTRIES: &[Entry] = &[
         ..entry(
             PLAYER,
             "God mode",
-            |m| on_off(m, "MOD_GOD_MODE"),
-            Do::Toggle("MOD_GOD_MODE"),
-            &["MOD_HEALTH_REFILL"],
+            |m| on_off(m, "MOD_DIRECT_GOD"),
+            Do::Toggle("MOD_DIRECT_GOD"),
+            &["MOD_DIRECT_GOD"],
         )
     },
     entry(
@@ -274,12 +290,68 @@ pub const ENTRIES: &[Entry] = &[
         "Refill health",
         none,
         Do::Press {
-            set: "MOD_HEALTH_REFILL",
+            set: "MOD_DIRECT_HEAL",
             value: "refill",
             toast: "Health refilled",
         },
-        &["MOD_HEALTH_REFILL"],
+        &["MOD_DIRECT_HEAL"],
     ),
+    entry(
+        PLAYER,
+        "Wanted level",
+        direct_wanted,
+        Do::Step {
+            set: "MOD_DIRECT_WANTED",
+            next: direct_wanted_next,
+        },
+        &["MOD_DIRECT_WANTED"],
+    ),
+    entry(
+        PLAYER,
+        "Clear wanted level",
+        none,
+        Do::Press {
+            set: "MOD_DIRECT_WANTED",
+            value: "0",
+            toast: "Wanted level cleared",
+        },
+        &["MOD_DIRECT_WANTED"],
+    ),
+    Entry {
+        help: Some("The police never come after you while this is on."),
+        ..entry(
+            PLAYER,
+            "Never wanted",
+            |m| on_off(m, "MOD_DIRECT_NEVER"),
+            Do::Toggle("MOD_DIRECT_NEVER"),
+            &["MOD_DIRECT_NEVER"],
+        )
+    },
+    Entry {
+        help: Some("Keeps you from being hurt."),
+        when: Some(no_direct),
+        ..entry(
+            PLAYER,
+            "God mode",
+            |m| on_off(m, "MOD_GOD_MODE"),
+            Do::Toggle("MOD_GOD_MODE"),
+            &["MOD_HEALTH_REFILL"],
+        )
+    },
+    Entry {
+        when: Some(no_direct),
+        ..entry(
+            PLAYER,
+            "Refill health",
+            none,
+            Do::Press {
+                set: "MOD_HEALTH_REFILL",
+                value: "refill",
+                toast: "Health refilled",
+            },
+            &["MOD_HEALTH_REFILL"],
+        )
+    },
     entry(
         PLAYER,
         "Refill armour",
@@ -291,29 +363,36 @@ pub const ENTRIES: &[Entry] = &[
         },
         &["MOD_ARMOUR_REFILL"],
     ),
-    entry(
-        PLAYER,
-        "Wanted level",
-        wanted_value,
-        Do::Step {
-            set: "MOD_WANTED_LEVEL",
-            next: wanted_next,
-        },
-        &["MOD_WANTED_LEVEL"],
-    ),
-    entry(
-        PLAYER,
-        "Clear wanted level",
-        none,
-        Do::Press {
-            set: "MOD_WANTED_CLEAR",
-            value: "clear",
-            toast: "Wanted level cleared",
-        },
-        &["MOD_WANTED_CLEAR"],
-    ),
+    Entry {
+        when: Some(no_direct),
+        ..entry(
+            PLAYER,
+            "Wanted level",
+            wanted_value,
+            Do::Step {
+                set: "MOD_WANTED_LEVEL",
+                next: wanted_next,
+            },
+            &["MOD_WANTED_LEVEL"],
+        )
+    },
+    Entry {
+        when: Some(no_direct),
+        ..entry(
+            PLAYER,
+            "Clear wanted level",
+            none,
+            Do::Press {
+                set: "MOD_WANTED_CLEAR",
+                value: "clear",
+                toast: "Wanted level cleared",
+            },
+            &["MOD_WANTED_CLEAR"],
+        )
+    },
     Entry {
         help: Some("The police never come after you while this is on."),
+        when: Some(no_direct),
         ..entry(
             PLAYER,
             "Never wanted",
@@ -978,6 +1057,38 @@ pub(crate) mod tests {
         );
     }
 
+    /// With the direct calls up, the Player tab shows their rows once each (the finder rows hide)
+    /// and each writes its own row; off, the finder rows are back.
+    #[test]
+    fn player_tab_uses_the_direct_rows_when_they_run() {
+        let mut m = Fake::new(true);
+        for (k, v) in [
+            ("MOD_DIRECT_GOD", "off"),
+            ("MOD_DIRECT_HEAL", "refill"),
+            ("MOD_DIRECT_WANTED", "0"),
+            ("MOD_DIRECT_NEVER", "off"),
+        ] {
+            m.values.insert(k, v.to_string());
+        }
+        let labels: Vec<String> = lines(&m, Tab::Trainer(PLAYER))
+            .into_iter()
+            .map(|l| l.label)
+            .collect();
+        for l in ["God mode", "Refill health", "Wanted level", "Clear wanted level", "Never wanted"] {
+            assert_eq!(labels.iter().filter(|x| *x == l).count(), 1, "{l} once in {labels:?}");
+        }
+        let god = rows(&m, PLAYER).into_iter().find(|e| e.label == "God mode").unwrap();
+        assert_eq!(god.needs, ["MOD_DIRECT_GOD"]);
+        assert_eq!(run(&mut m, god, 1, true).as_deref(), Some("God mode on"));
+        assert_eq!(m.sets.last().unwrap(), &("MOD_DIRECT_GOD".into(), "on".into()));
+        let wanted = rows(&m, PLAYER).into_iter().find(|e| e.label == "Wanted level").unwrap();
+        assert_eq!(run(&mut m, wanted, 1, false).as_deref(), Some("Wanted level 1"));
+        assert_eq!(m.sets.last().unwrap(), &("MOD_DIRECT_WANTED".into(), "1".into()));
+        m.values.insert("MOD_DIRECT_GOD", "not found: VICTORY_TRAINER_DIRECT is off".into());
+        let god = rows(&m, PLAYER).into_iter().find(|e| e.label == "God mode").unwrap();
+        assert_eq!(god.needs, ["MOD_HEALTH_REFILL"], "the finder row is back");
+    }
+
     /// Readouts sit in their controls: the Time row shows the game time and steps the hour, the
     /// Weather row shows the weather and steps it, the Wanted level shows the stars it sets.
     #[test]
@@ -1005,7 +1116,10 @@ pub(crate) mod tests {
             m.sets.last().unwrap(),
             &("MOD_WEATHER".to_string(), "CLEAR".to_string())
         );
-        let wanted = ENTRIES.iter().find(|e| e.label == "Wanted level").unwrap();
+        let wanted = ENTRIES
+            .iter()
+            .find(|e| e.label == "Wanted level" && e.needs == ["MOD_WANTED_LEVEL"])
+            .unwrap();
         assert_eq!(line(&m, wanted).value, "2");
         run(&mut m, wanted, 1, false);
         assert_eq!(
