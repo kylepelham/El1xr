@@ -77,8 +77,28 @@ pub const SET_VEHICLE_FIXED: usize = 0x4a9_3300;
 pub const MOVE_RATE: usize = 0x4bd_6370;
 pub const CLEAR_MOVE_RATE: usize = 0x4bc_8270;
 pub const CHEAT_WEATHER: usize = 0x301_1cb0;
-/// How long a vehicle model may take to load before the spawn gives up.
-pub const LOAD_MAX: Duration = Duration::from_secs(12);
+/// How long the spawn waits for HAS_MODEL_LOADED before it spawns anyway. Called outside a
+/// script, the model request does not show as loaded (r31: 12 s at the house and never true),
+/// while the cheat spawn streams the model itself (r27e spawned after the fixed [`LOAD_TIME`]).
+pub const LOAD_MAX: Duration = Duration::from_secs(6);
+
+/// What a loading vehicle does now: wait, or spawn (saying whether the model showed as loaded).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoadStep {
+    Wait,
+    Spawn { loaded: bool },
+}
+
+pub fn load_step(elapsed: Duration, loaded: impl FnOnce() -> bool) -> LoadStep {
+    if elapsed < LOAD_TIME {
+        return LoadStep::Wait;
+    }
+    match loaded() {
+        true => LoadStep::Spawn { loaded: true },
+        false if elapsed >= LOAD_MAX => LoadStep::Spawn { loaded: false },
+        false => LoadStep::Wait,
+    }
+}
 /// Fast run's move rate, and how often never wanted clears the wanted level (ticks).
 pub const FAST_RATE: f32 = 1.45;
 pub const NEVER_WANTED_TICKS: u32 = 15;
@@ -957,32 +977,33 @@ pub fn tick() {
                 label,
                 seat,
                 since,
-            } if since.elapsed() >= LOAD_TIME
-                && !native(base, HAS_MODEL_LOADED, &[key]).is_ok_and(|r| r[0] & 0xff != 0) =>
+            } if load_step(since.elapsed(), || {
+                native(base, HAS_MODEL_LOADED, &[key]).is_ok_and(|r| r[0] & 0xff != 0)
+            }) == LoadStep::Wait =>
             {
-                if since.elapsed() > LOAD_MAX {
-                    let l = format!(
-                        "vehicle {label}: model not loaded after {} s, not spawned",
-                        LOAD_MAX.as_secs()
-                    );
-                    s.note = format!("{label} did not load");
-                    done(&mut s, false, &l);
-                    log.push(l);
-                } else {
-                    s.phase = Phase::Loading {
-                        key,
-                        label,
-                        seat,
-                        since,
-                    };
-                }
+                s.phase = Phase::Loading {
+                    key,
+                    label,
+                    seat,
+                    since,
+                };
             }
             Phase::Loading {
                 key,
                 label,
                 seat,
                 since,
-            } if since.elapsed() >= LOAD_TIME => {
+            } => {
+                let loaded = native(base, HAS_MODEL_LOADED, &[key]).is_ok_and(|r| r[0] & 0xff != 0);
+                log.push(format!(
+                    "vehicle {label}: model {} after {} ms, cheat spawn",
+                    if loaded {
+                        "loaded"
+                    } else {
+                        "not shown as loaded (the spawn streams it)"
+                    },
+                    since.elapsed().as_millis()
+                ));
                 let at = (base + LAST_SPAWNED) as *mut u32;
                 // Kept, the last handle makes the cheat spawn remove that vehicle first.
                 if !super::actions::replace_spawn() {
@@ -1063,7 +1084,7 @@ pub fn tick() {
                         log.push(l);
                         continue;
                     }
-                    let r = native(base, REQUEST_MODEL, &[key]);
+                    let r = native(base, REQUEST_MODEL, &[key, 0]);
                     if let Err(e) = &r {
                         let l =
                             format!("vehicle {label}: model request faulted ({e}), not spawned");
@@ -1285,6 +1306,23 @@ pub fn tick() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_vehicle_spawns_once_loaded_or_after_the_wait_even_when_never_shown_loaded() {
+        let s = Duration::from_secs;
+        assert_eq!(
+            load_step(s(1), || panic!("not asked before LOAD_TIME")),
+            LoadStep::Wait
+        );
+        assert_eq!(load_step(s(3), || true), LoadStep::Spawn { loaded: true });
+        assert_eq!(load_step(s(4), || false), LoadStep::Wait);
+        // r31: HAS_MODEL_LOADED never true outside a script; the spawn must still happen.
+        assert_eq!(
+            load_step(LOAD_MAX, || false),
+            LoadStep::Spawn { loaded: false }
+        );
+        assert!(LOAD_MAX + SPAWN_WAIT < Duration::from_secs(20));
+    }
 
     #[test]
     fn the_give_table_item_is_the_first_candidate_in_it() {
