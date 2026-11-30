@@ -86,6 +86,8 @@ pub(crate) mod remap_split;
 pub(crate) mod look_skip;
 mod reservation;
 pub(crate) use reservation::line as reservation_line;
+/// (cpuhot, #469) `VICTORY_REFUSED_KEEP=1`: a range the kernel refused is not asked again for a while.
+mod refused_keep;
 /// (critpath #88) `VICTORY_PAGE_ASK=1`: a write fault asks about its one page.
 mod page_ask;
 /// (feedcard, #88) `VICTORY_SUBPAGES_SKIP=1`: skips dead `SUB_PAGES` lock/table when `VICTORY_WATCH_4K=1`.
@@ -2103,9 +2105,10 @@ fn spread_each<T: Send + 'static>(
 fn kernel_written(first: usize, last: usize) -> Option<Vec<usize>> {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
-    if known_view(first * PAGE) {
+    if known_view(first * PAGE) || refused_keep::skip(first, last) {
         return None;
     }
+    let asked = std::time::Instant::now();
     thread_local! {
         static ASK_FOUND: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
     }
@@ -2131,6 +2134,7 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<usize>> {
             )
         } != 0;
         if failed {
+            refused_keep::refused(first, last, asked);
             return None;
         }
         #[cfg(feature = "diagnostics")]
@@ -2885,9 +2889,13 @@ fn ask_kernel_found(j: &mut Journal, first: usize, last: usize) -> Option<usize>
     // (Neptune) View memory the guards already hold cannot be write-watched, and a range that
     // starts in it fails as a whole: no asking (fxceless/victory-fork 9376fd6).
     let known = known_view(first * PAGE);
+    if !known && refused_keep::skip(first, last) {
+        return None;
+    }
     if !known {
         reservation::count_kernel(count);
     }
+    let asked = std::time::Instant::now();
     let split = ask_split::asking().then(std::time::Instant::now);
     // SAFETY: the answer buffer holds `count` entries.
     let failed = known
@@ -2902,6 +2910,9 @@ fn ask_kernel_found(j: &mut Journal, first: usize, last: usize) -> Option<usize>
             )
         } != 0;
     if failed {
+        if !known {
+            refused_keep::refused(first, last, asked);
+        }
         return None;
     }
     #[cfg(feature = "diagnostics")]
@@ -5727,6 +5738,7 @@ pub fn title_memory_reading_now(at: usize, len: usize) -> Option<Reading> {
 pub fn title_memory_remapped(at: usize, len: usize) {
     use remap_split::{Part, lap};
     let mut clock = remap_split::start(false);
+    refused_keep::forget(at, len);
     reservation::quiet::forget(at, len);
     lap(Part::Quiet, &mut clock);
     if empty_notice::skip(at, len) {

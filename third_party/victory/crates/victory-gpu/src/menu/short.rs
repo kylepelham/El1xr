@@ -278,6 +278,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_REAP_IDLE", "Frees idle staging buffers and depth twins on the reaper thread, not the submitting one."),
     ("VICTORY_REFRESH_GAPS", "One watch asking over the gaps between pending shader writes."),
     ("VICTORY_REFRESH_STAMP", "Skips refreshing a range already refreshed whole in the submission."),
+    ("VICTORY_REFUSED_KEEP", "Leaves ranges the kernel refused unasked by the submission's asking for 64 frames."),
     ("VICTORY_REMAP_GPU_SPLIT", "Logs where the GPU-side time of game memory remaps goes."),
     ("VICTORY_REMAP_LOCK_RUNS", "Takes the remap lock per run of pages, not for a whole title call."),
     ("VICTORY_REMAP_TELL_JOINED", "Tells the GPU side once per run of remapped views, not per view."),
