@@ -12,6 +12,7 @@ mod run;
 mod shader;
 mod translate;
 mod discord;
+mod dump_out;
 mod exit_code;
 
 /// Counts the Rust heap's live bytes and their peak for the resident line. Not in diagnostics
