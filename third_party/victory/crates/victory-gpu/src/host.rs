@@ -735,6 +735,7 @@ fn card_clock_watch(clock: &'static CardClock) {
 /// frame's time.
 fn card_clock_line(frames: f64, ms: f64) {
     crate::timeline::line(frames);
+    crate::submit_gap::frame_line(frames);
     crate::title_waits::line(frames);
     crate::title_path::line(frames, ms);
     ask_aside::line(frames);
@@ -4951,7 +4952,7 @@ impl Host {
                     send_thread::wait_idle();
                     // SAFETY: closed lists; the fence is ours.
                     let signalled = unsafe {
-                        self.queue.ExecuteCommandLists(&lists);
+                        crate::submit_gap::execute(&self.queue, &lists);
                         crate::prep_cut::lap(crate::prep_cut::F::ExecLists, &mut t_lists);
                         crate::compare_apart::send(&self.queue, &apart);
                         self.queue.Signal(&self.fence, *submitted)
@@ -5028,7 +5029,7 @@ impl Host {
                 let waited = {
                     let _lazy_gpu = crate::shadow::lazy_submit_gpu_guard();
                     send_thread::wait_idle();
-                    self.queue.ExecuteCommandLists(group);
+                    crate::submit_gap::execute(&self.queue, group);
                     if i + 1 == groups.len() {
                         crate::compare_apart::send(&self.queue, &apart);
                     }

@@ -316,7 +316,7 @@ impl Work for Job {
             || {
                 // SAFETY: closed lists (the card's recorded just now); the fence is ours.
                 let sent = unsafe {
-                    host.queue.ExecuteCommandLists(&self.lists);
+                    crate::submit_gap::execute(&host.queue, &self.lists);
                     crate::compare_apart::send(&host.queue, &self.apart);
                     host.queue.Signal(&host.fence, fence)
                 };
