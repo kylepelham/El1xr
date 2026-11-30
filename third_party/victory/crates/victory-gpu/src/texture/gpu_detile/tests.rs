@@ -37,11 +37,11 @@ impl Rig {
         unsafe {
             let mut device: Option<ID3D12Device> = None;
             if card {
-                D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
+                crate::no_card::D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
             } else {
                 crate::test_d3d12_debug::enable();
                 let adapter = crate::host::warp_adapter().ok()?;
-                D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
+                crate::no_card::D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
             }
             let device = device?;
             let debug = (!card).then(|| crate::test_d3d12_debug::messages(&device)).flatten();

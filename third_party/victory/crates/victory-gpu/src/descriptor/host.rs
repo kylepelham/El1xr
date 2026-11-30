@@ -50,7 +50,13 @@ mod sweep_fast;
 pub(crate) mod view_ages;
 mod view_addresses;
 pub(crate) mod buffer_ranges;
+/// (faultcut, #435) `VICTORY_SYNC_SHADOW=1`: heap-sync compares records against their last bytes.
+pub(crate) mod copied_shadow;
 pub(crate) mod view_cache;
+pub(crate) mod view_cache_fast;
+pub(crate) mod null_copy;
+/// (watchcut, #448) `VICTORY_HEAP_SYNC_4K=1`: slots looked at and not compared whose record may be new.
+pub(crate) mod sync_4k_prints;
 pub(crate) mod fast_alloc;
 pub(crate) mod keep_per_list;
 pub(crate) mod miss_diag;
@@ -218,6 +224,8 @@ pub(crate) struct HostHeap {
     /// records copied in as bytes last looked at it
     /// ([`HostHeap::mirror_copied`]; 0: never looked at). Made on first use.
     copied: Mutex<Vec<u64>>,
+    /// (#435) `VICTORY_SYNC_SHADOW=1`: the bytes behind `copied`'s prints; locked inside it.
+    copied_shadow: Mutex<Vec<u8>>,
     /// The host resource each slot views, held while the slot does: shaders
     /// index heaps directly, so a slot the title has not rewritten since it
     /// released the resource may still be read, and a freed host resource
@@ -1635,12 +1643,28 @@ impl TextureQueue {
 
     /// The card has room again at `frame`: the slots held back for lack of
     /// it are due now, as if they had never been held. Returns how many.
+    #[cfg(test)]
     fn room(&mut self, frame: u64) -> usize {
+        self.room_most(frame, usize::MAX)
+    }
+
+    /// [`Self::room`] for at most `most` held slots (the lowest first); the rest stay held
+    /// (`VICTORY_HELD_WAKE`, `held_wake`).
+    fn room_most(&mut self, frame: u64, most: usize) -> usize {
         if self.held.is_empty() {
             return 0;
         }
-        let held = std::mem::take(&mut self.held);
-        self.marks.set_held(false);
+        let held = if most >= self.held.len() {
+            std::mem::take(&mut self.held)
+        } else {
+            let mut some = std::collections::BTreeMap::new();
+            while some.len() < most {
+                let Some((index, write)) = self.held.pop_first() else { break };
+                some.insert(index, write);
+            }
+            some
+        };
+        self.marks.set_held(!self.held.is_empty());
         let mut back = 0;
         if let Some(b) = &mut self.due_buckets {
             for (index, write) in held {
@@ -2100,6 +2124,7 @@ impl HostHeap {
             sampler,
             made: Mutex::new(vec![0; count as usize]),
             copied: Mutex::new(Vec::new()),
+            copied_shadow: Mutex::new(Vec::new()),
             made_too: (0..count)
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
@@ -2724,10 +2749,11 @@ impl HostHeap {
         if due_index::on() && !self.marks.has_held() {
             return 0;
         }
+        let most = crate::held_wake::most();
         self.textures
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .room(frame)
+            .room_most(frame, most)
     }
 
     /// Bytes of title slot `index`'s memory that were mapped when it was
@@ -3550,6 +3576,12 @@ impl HostHeap {
     /// draw bound lately is left too, and `retry_at` is made the first
     /// frame in which one so left is left no longer, if that is before the
     /// frame it holds: the caller reads the page again then.
+    /// (`VICTORY_HEAP_PASS_CAP`, `crate::heap_pass_cap`) Whether slot `index` is left to its
+    /// draws now ([`HostHeap::left_to_draws`]): its draws mirror it when they bind its table.
+    pub(crate) fn left_to_draws_now(&self, index: u32) -> bool {
+        self.left_to_draws(index, crate::frame::current())
+    }
+
     pub(crate) fn not_left_to_draws(
         &self,
         slots: std::ops::Range<u64>,
@@ -4284,34 +4316,20 @@ impl HostHeap {
         changed: &mut Vec<(u32, u64)>,
     ) -> u64 {
         changed.clear();
-        let step_usize = step as usize;
         {
             let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-            if copied.is_empty() {
-                copied.resize(self.count as usize, 0);
-            }
-            for &index in asked {
-                if index >= self.count {
-                    continue;
-                }
-                let handle = start + u64::from(index) * step;
-                let Some(at) = (handle as usize).checked_sub(from) else {
-                    continue;
-                };
-                let Some(record) = page_bytes.get(at..at + step_usize) else {
-                    continue;
-                };
-                let last = &mut copied[index as usize];
-                if *last == 0 && record_is_zero(record) {
-                    continue;
-                }
-                let print = record_print(record) | 1;
-                if *last == print {
-                    continue;
-                }
-                *last = print;
-                changed.push((index, handle));
-            }
+            let mut shadow = self.copied_shadow.lock().unwrap_or_else(|e| e.into_inner());
+            copied_shadow::find_new(
+                &mut copied,
+                &mut shadow,
+                self.count,
+                start,
+                step,
+                from,
+                page_bytes,
+                asked,
+                changed,
+            );
         }
         let compared = super::sync_in_place::now();
         let mirrored = self.mirror_changed(changed);
@@ -4386,6 +4404,8 @@ impl HostHeap {
             if copied.is_empty() {
                 copied.resize(self.count as usize, 0);
             }
+            let mut shadow = self.copied_shadow.lock().unwrap_or_else(|e| e.into_inner());
+            copied_shadow::noted(&mut shadow, index, u64::from(self.step), record);
             let Some(last) = copied.get_mut(index as usize) else {
                 return false;
             };
@@ -6595,6 +6615,14 @@ fn null_uav_desc(dimension: Option<u32>) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
 /// A buffer view that reads zeros (raw, as translated shaders mostly read
 /// buffers).
 fn null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    if null_copy::copied(at, null_copy::Shape::Buffer) {
+        return;
+    }
+    made_null_buffer_view(at);
+}
+
+/// [`null_buffer_view`] made by the device.
+fn made_null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
     let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT_R32_TYPELESS,
@@ -6622,6 +6650,14 @@ fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     if !TEXTURES.contains(&words[1]) {
         return null_view(at);
     }
+    if null_copy::copied(at, null_copy::Shape::Dimension(words[1])) {
+        return;
+    }
+    made_null_like(words, at);
+}
+
+/// [`null_like`] made by the device (`words[1]` a texture dimension).
+fn made_null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
     // One mip, one slice or cube, plane 0: fields a null view still checks.
     let mut w = [0u32; 10];
@@ -6647,6 +6683,14 @@ fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 /// view; null buffer views there did not stop the world's low-address
 /// page faults (2026-11-24, run w10), so they are not the cause.
 fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    if null_copy::copied(at, null_copy::Shape::Plain) {
+        return;
+    }
+    made_null_view(at);
+}
+
+/// [`null_view`] made by the device.
+fn made_null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
     let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT_R8G8B8A8_UNORM,

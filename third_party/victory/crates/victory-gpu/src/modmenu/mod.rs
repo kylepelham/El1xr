@@ -30,6 +30,8 @@
 //! Teleport ([`teleport`]) needs a set-coords native that offline analysis did not pin: Find
 //! teleport ([`finder`]) names it in game, or `VICTORY_MOD_MENU_TP_NATIVE=<hash>:<slots>` does at
 //! start (logged as `mod menu: teleport native <hash> from VICTORY_MOD_MENU_TP_NATIVE`).
+//! `VICTORY_TRAINER_TELEPORT=1` ([`jump`]) pins it on 1.0.2.1 and adds the player's teleports: the
+//! map marker, named places, saved spots kept across launches, the last vehicle.
 //!
 //! `VICTORY_TRAINER_SCRIPT` ([`script`]) drives the rows without keys, at times from world entry,
 //! and logs `trainer script:` and `trainer state:` lines; it turns the trainer on by itself.
@@ -39,22 +41,39 @@
 
 pub mod candidates;
 pub mod census;
+pub mod cheat;
 pub mod clock;
 pub mod finder;
 pub mod found;
 pub mod god;
+pub mod direct;
 pub mod guard;
+pub mod jump;
 pub mod model;
+pub mod names;
 pub mod natives;
+pub mod pc_context;
 pub mod ped;
+pub mod pedspawn;
+pub mod pins;
+pub mod place;
+pub mod rawcall;
+pub mod scriptctx;
+pub mod spawn;
 pub mod places;
 pub mod probe;
 pub mod queue;
 pub mod script;
 pub mod spot;
 pub mod stats;
+pub mod survey;
+pub mod actions;
 pub mod teleport;
 pub mod vehicle;
+pub mod vmcall;
+pub mod wanted;
+pub mod weapons;
+pub mod wrapper;
 pub mod weather;
 
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering::Relaxed};
@@ -183,11 +202,30 @@ pub unsafe fn init(base: usize, size: usize) {
                     ),
                 }
             }
+            if vmcall::enabled() {
+                // SAFETY: the caller's contract (the title has not started).
+                match unsafe { vmcall::install(base, size) } {
+                    Ok(()) => tracing::info!("mod menu: script call hooked ({}=1)", vmcall::VAR),
+                    Err(e) => tracing::warn!("mod menu: script call not hooked ({e})"),
+                }
+            }
+            for line in pins::apply(image) {
+                tracing::info!("mod menu: {line}");
+            }
             if let Some((v, from)) = found::load() {
                 tracing::info!("mod menu: finds from {from}");
                 for line in found::apply(&v) {
                     tracing::info!("mod menu: {line}");
                 }
+            }
+            let known = pins::build(image).is_some();
+            if let Some(line) = jump::pin(known, scan.find(jump::TP_PIN.0).is_some()) {
+                tracing::info!("mod menu: {line}");
+            }
+            if jump::on()
+                && let Some(line) = teleport::load_spots()
+            {
+                tracing::info!("mod menu: {line}");
             }
             if let Some(h) = found::take_trying() {
                 tracing::warn!(
@@ -204,6 +242,22 @@ pub unsafe fn init(base: usize, size: usize) {
         }
     };
     let _ = TABLE.set(table);
+}
+
+/// Where the title image is mapped, once the native table is built.
+pub fn image_base() -> Option<usize> {
+    match TABLE.get() {
+        Some(Ok(t)) => Some(t.base),
+        _ => None,
+    }
+}
+
+/// The handler of native `hash` in the mapped image, when the scan found it and it may be called.
+pub fn native_entry(hash: u64) -> Option<usize> {
+    match TABLE.get() {
+        Some(Ok(t)) if may_call(hash) => t.scan.find(hash).map(|rva| t.base + rva as usize),
+        _ => None,
+    }
 }
 
 /// The table's state for the menu.
@@ -240,7 +294,20 @@ pub fn game_tick() {
         }
         // SAFETY: a handler the scan found in the mapped image, on the title's thread; the
         // options, scripts and finders pass each native the slots its shape takes.
-        match unsafe { natives::invoke(table.base + rva as usize, args) } {
+        let run = || unsafe { natives::invoke(table.base + rva as usize, args) };
+        let r = if pins::lends(hash) || rawcall::lends(hash) {
+            // SAFETY: the game-thread hook runs on a title thread.
+            match unsafe { scriptctx::with(table.base, run) } {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::info!("mod menu: native {hash:#018x} not called: {e}");
+                    return None;
+                }
+            }
+        } else {
+            run()
+        };
+        match r {
             Ok(r) => Some(r),
             Err(f) => {
                 tracing::warn!(
@@ -263,13 +330,27 @@ pub fn game_tick() {
     if vehicle::real_wanted() && TICKS.load(Relaxed) % vehicle::refresh_every() == 0 {
         vehicle::refresh_real(|| vehicle::real_models(&vehicle::live_read, table.base));
     }
+    pedspawn::tick_read(TICKS.load(Relaxed), table.base);
     script::tick(&mut native);
     spot::tick(&mut native);
+    pc_context::tick(&mut native);
     ped::tick(&mut native);
     clock::tick(&mut native);
     god::hold(TICKS.load(Relaxed), stats::god_on(), &mut native);
     vehicle::spawn_tick(&mut native);
+    pedspawn::tick(&mut native);
+    spawn::tick(&mut native);
+    cheat::tick();
+    survey::tick(&mut native);
+    actions::tick(&mut native);
+    weapons::tick(&mut native);
+    if rawcall::allowed() {
+        rawcall::tick(&mut native);
+    }
     finder::tick(&mut native);
+    if jump::on() {
+        jump::tick(&mut native);
+    }
     if QUEUE.idle() {
         return;
     }
