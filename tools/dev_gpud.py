@@ -79,7 +79,8 @@ import dev_until
 
 PRIORITIES = ("fps", "visual", "diag")
 RANK = {"fps": 0, "visual": 1, "diag": 2}
-BUMPED = -1
+BUMPED = -2
+AGED = -1
 STABLE_S = 60.0
 KEEP_BINS = 4
 BOOT_EST_S = 45.0
@@ -225,8 +226,11 @@ def urgent(req: dict, now: float | None = None) -> bool:
 
 
 def rank(req: dict, now: float | None = None) -> tuple:
-    """Bumped or aged (`urgent`) first, then fps, visual, diag; FIFO within."""
-    level = BUMPED if urgent(req, now) else RANK.get(req.get("priority") or "visual", RANK["visual"])
+    """Bumped first (in the order they were bumped), then aged, then fps, visual, diag; FIFO within. (2026-11-30: a
+    request bumped at 21:44 waited 45 min behind aged ones queued before it, both ranked "urgent" by queue time.)"""
+    if req.get("bumped"):
+        return (BUMPED, float(req.get("bumped_at") or req.get("queued_at", 0)), str(req.get("id", "")))
+    level = AGED if urgent(req, now) else RANK.get(req.get("priority") or "visual", RANK["visual"])
     return (level, float(req.get("queued_at", 0)), str(req.get("id", "")))
 
 
@@ -705,6 +709,7 @@ def bump(root: Path, rid: str, priority: str | None = None) -> bool:
         req.pop("bumped", None)
     else:
         req["bumped"] = True
+        req.setdefault("bumped_at", time.time())
     dev_serve.write_whole(path, json.dumps(req, indent=1))
     return True
 

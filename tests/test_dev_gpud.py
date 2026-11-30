@@ -1332,12 +1332,15 @@ def test_an_abab_change_the_game_refuses_fails_the_request_with_the_segments_so_
     assert s.job.phase == "abab"
     s.feed(game.answer(), 32.0)
     s.feed("", 41.0)
+    s.feed(game.answer(), 42.0)
+    assert game.seen[-1] == [f"mark request {r['id']} segment 2 VICTORY_A=0", "set VICTORY_A=0"], "warm-up, then A"
+    s.feed("", 52.0)
     log = game.answer()
-    assert game.seen[-1] == [f"mark request {r['id']} segment 2 VICTORY_A=1", "set VICTORY_A=1"]
-    s.feed(log, 42.0)
+    assert game.seen[-1] == [f"mark request {r['id']} segment 3 VICTORY_A=1", "set VICTORY_A=1"]
+    s.feed(log, 53.0)
     res = result(root, r["id"])
-    assert not res["ok"] and "refused in segment 2" in res["error"] and "Restart, not Live" in res["error"]
-    assert len(res["abab"]["segments"]) == 2 and res["snaps"] == []
+    assert not res["ok"] and "refused in segment 3" in res["error"] and "Restart, not Live" in res["error"]
+    assert len(res["abab"]["segments"]) == 3 and res["snaps"] == []
     game.answer()
     assert game.seen[-1] == ["set VICTORY_A="]
 
@@ -2640,3 +2643,66 @@ def test_an_exiting_game_is_killed_once_its_exit_library_save_is_logged_unless_a
     args = types.SimpleNamespace(build=None, save=None, restart=[], until=None, seconds=0.0, snaps_at=None, pair=None,
                                  clean_exit=True)
     assert dev._ask_session(args)["clean_exit"] is True
+
+
+def test_abab_with_a_warm_up_labels_each_segment_by_the_value_the_games_mark_line_says_it_ran(tmp_path):
+    """heappass 20261130T210547491: with the warm-up, the Server sent values by raw position (segment 2 ran B but
+    was labelled A): every side, B-A and the verdict came out inverted."""
+    root = tmp_path / "serve"
+    s = server(tmp_path, root)
+    game = Game(root)
+    r = abab_req(root, segments=4, snap=False, settle="none")
+    s.feed(window(), 30.0)
+    s.feed(game.answer(), 31.0)
+    assert s.job.phase == "abab" and s.job.flip.spec["warmup"]
+    value = {"VICTORY_A": "0"}
+    t = 31.0
+    while s.job is not None:
+        log = game.answer()
+        for lines in game.seen:
+            for x in lines:
+                if x.startswith("set VICTORY_A="):
+                    value["VICTORY_A"] = x.split("=", 1)[1]
+        s.feed(log, t + 1)
+        fps = 30.0 if value["VICTORY_A"] == "0" else 40.0
+        s.feed(pace(fps=fps), t + 6)
+        s.feed(pace(fps=fps), t + 9)
+        s.feed("", t + 16)
+        t += 16
+    marks = [x[0].rsplit("=", 1)[1] for x in game.seen if x and x[0].startswith(f"mark request {r['id']} segment")]
+    assert marks == ["0", "0", "1", "0", "1"], "warm-up A, then A B A B as sent"
+    ab = result(root, r["id"])["abab"]
+    got = [(x["side"], x["value"], x["applied"], x["measure"]["fps"]) for x in ab["segments"]]
+    assert got == [("W", "0", "0", 30.0), ("A", "0", "0", 30.0), ("B", "1", "1", 40.0), ("A", "0", "0", 30.0),
+                   ("B", "1", "1", 40.0)]
+    assert ab["sides"]["B-A"]["fps"] == 10.0 and ab["verdict"]["verdict"] == "KEEP"
+
+
+def test_abab_sides_follow_the_mark_lines_when_they_disagree_with_place():
+    f = dev_abab.Flip({**dev_abab.parse_spec("VICTORY_A=0,1", 2, 10), "warmup": True})
+    for i in range(3):
+        f.start(i * 12.0, i)
+        f.state = "snap"
+    for n, v in ((1, "0"), (2, "1"), (3, "0")):
+        f.marked(n, v)
+    res = f.result()
+    assert [(x["side"], x["value"]) for x in res["segments"]] == [("W", "0"), ("B", "1"), ("A", "0")]
+    assert any("labelled by the game's mark lines" in w for w in res["verdict"]["why"])
+
+
+def test_a_bumped_request_beats_aged_ones_and_bumped_ones_go_in_bump_order(tmp_path, monkeypatch):
+    """20261130T214233838-coord, bumped 21:44, waited 45+ min behind aged requests queued before it."""
+    monkeypatch.setattr(dev_gpud, "AGE_S", 2400.0)
+    root = tmp_path / "serve"
+    now = time.time()
+    aged = submit_at(root, now - 5000, sets={"VICTORY_A": "1"}, priority="diag")
+    aged_fps = submit_at(root, now - 4000, sets={"VICTORY_A": "2"})
+    late = submit_at(root, now - 60, session=SESSION, priority="fps")
+    later = submit_at(root, now - 30, sets={"VICTORY_A": "3"})
+    fresh = submit_at(root, now - 10, sets={"VICTORY_A": "4"}, priority="fps")
+    assert dev_gpud.bump(root, later["id"])
+    assert dev_gpud.bump(root, late["id"])
+    order = [r["id"] for _, r in dev_gpud.load_queue(root, now)]
+    assert order == [later["id"], late["id"], aged["id"], aged_fps["id"], fresh["id"]]
+    assert dev_gpud.bumped_session_first([(None, r) for r in (dev_serve.read_json(
+        root / "queue" / f"{late['id']}.json"),)], now)

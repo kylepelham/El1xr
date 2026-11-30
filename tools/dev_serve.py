@@ -172,6 +172,8 @@ PACING_FULL_RE = re.compile(
 )
 # The host's stats line (about once a second): draws dropped without a host pipeline, per frame.
 DROPPED_RE = re.compile(r"draws/frame, dropped ([0-9.]+) without a host pipeline")
+# The game's answer to an --abab segment's mark (sent with the segment's `set`): which value that segment ran.
+SEGMENT_MARK_RE = re.compile(r"serve: request \S+ mark request (\S+) segment (\d+) (\S+?)=(\S*) ok\b")
 OUT_RE = re.compile(r"serve: request (\S+) (.*) (ok|failed)(?: \((.*)\))?$")
 # A line the game did not run: an earlier one failed and VICTORY_SERVE_STOP_ON_REFUSAL=1 ended the request there.
 SKIPPED_RE = re.compile(r"serve: request (\S+) (.*) skipped \((.*)\)$")
@@ -921,6 +923,9 @@ class Server:
             d = DROPPED_RE.search(line)
             if d:
                 job.flip.dropped(float(d.group(1)), elapsed)
+            mk = SEGMENT_MARK_RE.search(line)
+            if mk and mk.group(1) == job.req["id"] and mk.group(3) == job.flip.spec["name"]:
+                job.flip.marked(int(mk.group(2)), mk.group(4))
             load = dev_window.LOAD_RE.search(line)
             if load:
                 job.flip.load(float(load.group(1)), elapsed)
@@ -1237,7 +1242,7 @@ class Server:
         request's switches), its switch's value."""
         f = job.flip
         i = len(f.segments)
-        name, value = f.spec["name"], dev_abab.value_of(f.spec, i)
+        name, value = f.spec["name"], f.next_value()
         self.seq += 1
         job.seq = self.seq
         self._send([f"mark request {job.req['id']} segment {i + 1} {name}={value}"]
