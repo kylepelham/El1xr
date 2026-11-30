@@ -70,6 +70,7 @@ from pathlib import Path
 
 import dev_abab
 import dev_gpudstat
+import dev_hold
 import dev_serve
 import dev_until
 
@@ -127,6 +128,14 @@ def read_base_env(path: Path) -> dict[str, str]:
             raise GpudError(f"{path}:{n}: {raw!r} is not VICTORY_NAME=value")
         out[key] = value.strip().strip("'\"")
     return out
+
+
+def never_wanted_hold(overrides: dict[str, str], out) -> dev_hold.Hold | None:
+    """Every launch holds never wanted between its requests (`dev_hold`): the wanted HUD and police would pollute the
+    PNGs and numbers. It needs the trainer's direct rows (VICTORY_TRAINER_DIRECT=1, base.env)."""
+    if overrides.get("VICTORY_TRAINER_DIRECT", "").strip() != "1":
+        return None
+    return dev_hold.Hold(out)
 
 
 def launch_overrides(base_env: dict[str, str], cli: dict[str, str], restart: dict[str, str]) -> dict[str, str]:
@@ -1057,6 +1066,9 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
                  "base_env": base_env}
         server = dev_serve.Server(root, float("inf"), snap_dir, facts, out=out, ready_s=args.ready_s)
         server.same_spot = not args.no_same_spot
+        server.hold = never_wanted_hold(overrides, out)
+        if server.hold is None:
+            facts["never_wanted_off"] = "VICTORY_TRAINER_DIRECT is not 1 in this launch (base.env)"
         if key[1] != dev_serve.SERVE_SAVE:
             server.ready = True
         checked = {"at": -1e9}
