@@ -190,7 +190,7 @@ impl Painter {
         let mut x = l.list.x + px(size::INSET);
         let status_w = menu.status.as_deref().map_or(0, |s| t.measure(C_LABEL, s).0 + px(22.0));
         let hints = if menu.v2_view() {
-            super::v2::hints(menu.hints.device, &menu.hints.hotkey, menu.v2_typing())
+            super::v2::hints(menu.hints.device, &menu.hints.hotkey, menu.v2_typing(), menu.v2_enter(model))
         } else {
             super::player::hints(menu.hints.device, &menu.hints.hotkey)
         };
