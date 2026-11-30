@@ -88,7 +88,7 @@ pub(crate) fn start() {
         if !on() {
             return;
         }
-        victory_core::settings::on_change(SWITCH, changed);
+        victory_core::settings::on_change("VICTORY_HOT_CODE_DLL", changed);
         if let Err(e) = std::thread::Builder::new()
             .name("victory-hot-code".into())
             .spawn(watch)
@@ -96,7 +96,7 @@ pub(crate) fn start() {
             tracing::warn!(error = %e, "hot code: the watcher could not be started");
         }
         tracing::info!(
-            dll = ?victory_core::settings::live_var(SWITCH),
+            dll = ?victory_core::settings::live_var("VICTORY_HOT_CODE_DLL"),
             "hot code: the shader translator can be loaded anew while the title runs (VICTORY_HOT_CODE=1; VICTORY_HOT_CODE_DLL names the DLL)"
         );
         changed(SWITCH);
@@ -112,7 +112,7 @@ fn parse(value: Option<&str>) -> Option<PathBuf> {
 }
 
 fn changed(_: &str) {
-    let path = parse(victory_core::settings::live_var(SWITCH).as_deref());
+    let path = parse(victory_core::settings::live_var("VICTORY_HOT_CODE_DLL").as_deref());
     *WATCHED.lock().unwrap_or_else(|e| e.into_inner()) = path.clone();
     match path {
         None => use_dll(None, "the built-in translator"),

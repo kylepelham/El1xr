@@ -1,5 +1,5 @@
 //! (hotswap #457) The translator as a DLL a running title loads anew (`victory-shader-hot`,
-//! victory-gpu's `hot_code`, `VICTORY_HOT_CODE`): the narrow C ABI between the two.
+//! victory-gpu's `hot_code`, the hot code switch): the narrow C ABI between the two.
 //!
 //! In: a console shader container and [`Options`] (the host facts the device gave, the
 //! per-container choices the shader cache made, the hot switch values), as bytes. Out: the
@@ -134,7 +134,7 @@ pub struct Options {
     pub facts: Facts,
     /// `with_uniform_strict`.
     pub strict: bool,
-    /// `without_lane_mask_wide` (a `VICTORY_WAVE_PAIRS_ONLY` container).
+    /// `without_lane_mask_wide` (a container on the wave pairs list).
     pub pairs: bool,
     /// `with_wave_pairs_vt`.
     pub vt: bool,
@@ -235,8 +235,8 @@ impl Options {
 }
 
 /// The translation of `container` under `options`, as the host's shader cache makes it (the
-/// `VICTORY_WAVE_WIDE`/`VICTORY_WAVE_PAIRS` overrides of a listed container are the process
-/// environment's, which the host sets around the call).
+/// wave width overrides of a listed container are the process environment's, which the host
+/// sets around the call).
 pub fn translate_as(container: &[u8], options: &Options) -> Result<HostShader, ShaderError> {
     options.facts.apply();
     let overlay = options.overlay();
@@ -535,8 +535,8 @@ mod tests {
                 position_row: Some(2),
             }),
             overlay: vec![
-                ("VICTORY_WAVE_COLLAPSE".into(), Some("1".into())),
-                ("VICTORY_SELECT_ARMS".into(), None),
+                ("HOT_ABI_TEST_A".into(), Some("1".into())),
+                ("HOT_ABI_TEST_B".into(), None),
             ],
         };
         let bytes = options.encode();
