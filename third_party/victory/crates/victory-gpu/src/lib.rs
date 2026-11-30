@@ -190,6 +190,7 @@ mod overlay;
 #[cfg(windows)]
 mod overlay_split;
 #[cfg(windows)]
+mod pace_waits;
 mod pacing;
 #[cfg(windows)]
 mod pixels;

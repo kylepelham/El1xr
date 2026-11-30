@@ -482,3 +482,8 @@ fn streamline_probe() {
     }
 }
 
+
+#[test]
+fn the_reflex_sleep_switch_is_live() {
+    victory_core::settings::check_live("VICTORY_DLSSG_SLEEP", "0", sleep_on, true, false);
+}

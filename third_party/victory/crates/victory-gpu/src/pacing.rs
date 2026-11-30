@@ -252,6 +252,7 @@ pub(crate) fn present(swap_chain: &IDXGISwapChain3) {
 /// [`present`]'s hold, Present and timing; `ticket`: wait for the send thread's jobs up to it
 /// only, else for all of them.
 fn present_paced(swap_chain: &IDXGISwapChain3, ready: Instant, ticket: Option<u64>) {
+    let began = Instant::now();
     let (sync, cap, smooth) = live();
     let mut guard = WINDOW_STATE.lock().unwrap_or_else(|e| e.into_inner());
     let w = guard.get_or_insert_with(|| Window {
@@ -304,6 +305,7 @@ fn present_paced(swap_chain: &IDXGISwapChain3, ready: Instant, ticket: Option<u6
     } else {
         DXGI_PRESENT(0)
     };
+    let held = Instant::now();
     // The present goes to the host queue behind the frame's lists (`VICTORY_SEND_THREAD`).
     match ticket {
         Some(ticket) => crate::host::send_thread::wait_ticket(ticket),
@@ -313,8 +315,15 @@ fn present_paced(swap_chain: &IDXGISwapChain3, ready: Instant, ticket: Option<u6
     if dlssg {
         crate::dlssg::before_present();
     }
+    let sent = Instant::now();
     // SAFETY: our swap chain; its buffer was written and moved to the present state.
     let _ = unsafe { swap_chain.Present(sync, flags) };
+    let shown = Instant::now();
+    crate::pace_waits::presented(
+        (held - began).as_micros() as u64,
+        (sent - held).as_micros() as u64,
+        (shown - sent).as_micros() as u64,
+    );
     if dlssg {
         crate::dlssg::after_present();
     }
@@ -363,6 +372,7 @@ fn present_paced(swap_chain: &IDXGISwapChain3, ready: Instant, ticket: Option<u6
     }
     crate::present_beside::line(frames);
     crate::present_pace::line();
+    crate::pace_waits::line(frames, elapsed.as_secs_f64());
     (w.held_us, w.held) = (0, 0);
     (w.since, w.drawn) = (Instant::now(), drawn);
     w.intervals.clear();

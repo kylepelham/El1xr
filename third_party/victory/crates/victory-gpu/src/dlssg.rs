@@ -35,7 +35,7 @@
 //!    without this frame's depth and motion vectors, and on
 //!    again with a reset, the backbuffer tag, the PC-latency markers around
 //!    `Present`, then the next frame's token and `slReflexSleep`
-//!    (`VICTORY_DLSSG_SLEEP=0` skips the sleep).
+//!    (`VICTORY_DLSSG_SLEEP=0` skips the sleep; Live).
 //!
 //! With `VICTORY_CAMERA_HUDLESS=1` the camera job's copy of the picture just
 //! before the title's UI blit (`camera_copy::hudless`) is tagged as the
@@ -185,9 +185,20 @@ fn signs() -> (f32, f32) {
     })
 }
 
+/// (pacing #427) `VICTORY_DLSSG_SLEEP`, Live: on unless "0". The sleep runs on the thread that
+/// presents, which with `VICTORY_ASYNC_PRESENT` is `victory-submit`: while it sleeps the next
+/// frame's submissions wait aside (`queue::present_later`). Broadside-RT measured the same sleep,
+/// at their frame origin, at 70-82% of the presenting thread, and 29.3 -> 35.5 fps on an RTX
+/// 5090 without it (`VICTORY_REFLEX_ORIGIN_SLEEP=0`, README test 14). The markers stay either way.
+static SLEEP: victory_core::settings::Live =
+    victory_core::settings::Live::new("VICTORY_DLSSG_SLEEP", |v| u64::from(v.is_none_or(|v| v.trim() != "0")));
+
 fn sleep_on() -> bool {
-    std::env::var_os("VICTORY_DLSSG_SLEEP").is_none_or(|v| v != "0")
+    SLEEP.get_bool()
 }
+
+/// Microseconds slept in `slReflexSleep` and the sleeps, since the last `DLSS-G: window` line.
+static SLEPT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// The most frames Streamline generates per real one (6x).
 const MAX_GENERATED: u32 = 5;
@@ -979,10 +990,14 @@ pub(crate) fn after_present() {
                 crate::dlssg_status::set_caps(s.max_generated, s.dynamic_ok);
             }
             let secs = s.since.elapsed().as_secs_f64();
+            let slept_us = SLEPT[0].swap(0, std::sync::atomic::Ordering::Relaxed);
+            let sleeps = SLEPT[1].swap(0, std::sync::atomic::Ordering::Relaxed);
             tracing::info!(
                 result = sl::result_name(r),
                 real = s.real,
                 real_fps = format_args!("{:.1}", s.real as f64 / secs),
+                reflex_sleeps = sleeps,
+                reflex_sleep_ms_per_real = format_args!("{:.2}", slept_us as f64 / 1000.0 / s.real.max(1) as f64),
                 generating_presents = s.generating,
                 upscale_tags = s.upscale_tags,
                 camera_tags = s.camera_tags,
@@ -1017,7 +1032,12 @@ pub(crate) fn after_present() {
     // SAFETY: Streamline calls with its token.
     unsafe {
         if sleep_on() {
+            let began = Instant::now();
             let _ = sleep(token);
+            let us = began.elapsed().as_micros() as u64;
+            SLEPT[0].fetch_add(us, std::sync::atomic::Ordering::Relaxed);
+            SLEPT[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::pace_waits::reflex_slept(us);
         }
         let _ = marker(sl::MARKER_SIMULATION_START, token);
     }

@@ -1201,10 +1201,12 @@ extern "system" fn present(
             // One present at a time waits its turn: the title is not let more than a
             // frame ahead of what has been sent.
             let _turn = crate::hitch::span(crate::hitch::Phase::PresentTurn);
+            let turn = std::time::Instant::now();
             let mut later = lock(&LATER.0);
             while later.pending {
                 later = LATER.1.wait(later).unwrap_or_else(|e| e.into_inner());
             }
+            crate::pace_waits::turn(turn.elapsed().as_micros() as u64);
             // (texflicker #96) The last present has run: what the title recorded since is
             // this frame's (`VICTORY_FLICKER_CATCH_TITLE_CUT`).
             crate::flicker_catch::title_presents();
