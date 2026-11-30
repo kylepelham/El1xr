@@ -433,6 +433,8 @@ mod ccd_place;
 /// `VICTORY_CCD_SPLIT`: our threads placed by die, live.
 #[cfg(windows)]
 mod ccd_split;
+/// (cpuhot, #469) `VICTORY_SPLIT_CCD`: the process's threads placed on the two CCDs by name.
+mod split_ccd;
 #[cfg(windows)]
 pub mod topology;
 #[cfg(windows)]
