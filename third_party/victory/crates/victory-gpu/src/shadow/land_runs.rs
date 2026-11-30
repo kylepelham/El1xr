@@ -56,6 +56,42 @@ pub(crate) fn runs(differing: &[(usize, usize)], skip: &[bool]) -> Vec<(usize, u
     out
 }
 
+thread_local! {
+    /// Whether this thread's relay merges have their runs opened already.
+    static OPENED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the relay merge on this thread is to open its piece itself.
+pub(crate) fn opened() -> bool {
+    OPENED.with(std::cell::Cell::get)
+}
+
+/// The relay's pieces of `shadow` (offsets and lengths in it), opened a run
+/// at a time while the value lives, if the switch is on; their merges then
+/// open nothing themselves.
+pub(crate) struct Relay(bool);
+
+impl Relay {
+    pub(crate) fn open(shadow: &super::Shadow, pieces: impl Iterator<Item = (usize, usize)>) -> Self {
+        if !on() || shadow.card.is_some() || shadow.rebar {
+            return Relay(OPENED.with(|o| o.replace(false)));
+        }
+        let mut ranges: Vec<(usize, usize)> = pieces.filter(|&(at, n)| n > 0 && at + n <= shadow.len as usize).collect();
+        ranges.sort_unstable();
+        let start = shadow.start as usize;
+        for (lo, hi, pieces) in runs(&ranges, &[]) {
+            open(start + lo, hi - lo, pieces);
+        }
+        Relay(OPENED.with(|o| o.replace(true)))
+    }
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        OPENED.with(|o| o.set(self.0));
+    }
+}
+
 pub(crate) fn log(frames: f64) {
     let [calls, pieces, ns] = STATS.each_ref().map(|n| n.swap(0, Relaxed) as f64);
     if frames <= 0.0 || calls == 0.0 {

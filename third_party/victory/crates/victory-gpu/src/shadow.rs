@@ -5775,7 +5775,9 @@ impl Shadow {
         if !merge_piece(now, held, title) {
             return 0;
         }
-        crate::watch::writing(start + at, n);
+        if !land_runs::opened() {
+            land_runs::open(start + at, n, 1);
+        }
         merge_race(
             as_read.as_deref(),
             (self.start, self.len),
