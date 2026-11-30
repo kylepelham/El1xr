@@ -133,6 +133,22 @@ impl ListState {
     }
 }
 
+/// (heapcap) What a texture in a fresh table shows: its host copy's state.
+fn fresh_state(resource: This) -> &'static str {
+    if resource.is_null() {
+        return "fresh_placed";
+    }
+    if crate::resource::host_refused(resource) {
+        return "fresh_refused";
+    }
+    match crate::resource::host_copy_uploaded_from(resource) {
+        None => "fresh_no_host_copy",
+        Some(u32::MAX) => "fresh_not_uploaded",
+        Some(0) => "fresh_ready",
+        Some(_) => "fresh_low_mips_only",
+    }
+}
+
 fn roots_sig(roots: &[Root]) -> u64 {
     roots.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, r| match r {
         Root::Table(t) => (h ^ t).wrapping_mul(0x0100_0000_01b3),
@@ -215,7 +231,23 @@ impl State {
                 }
                 let record = crate::descriptor::record_at(handle);
                 let slot = heap.and_then(|h| h.index(handle));
+                // (heapcap) A table made afresh in dynamic slots (it has constant buffers, or it
+                // reaches past the host heap) is read there, made from the title's view: the
+                // title slot's own host state says nothing of what the draw reads.
+                let fresh = stage
+                    .translated()
+                    .tables
+                    .groups
+                    .iter()
+                    .find(|g| g.slot == u.slot)
+                    .is_some_and(|g| {
+                        g.has_cbv
+                            || heap.is_some_and(|h| {
+                                h.host().is_some_and(|hh| g.needs_snapshot(h, hh.count(), *table))
+                            })
+                    });
                 let host = match (heap, slot) {
+                    _ if fresh => fresh_state(resource as This),
                     (Some(h), Some(s)) => crate::descriptor::host_slot_state(h.start, s, record),
                     _ => "not_in_heap",
                 };
