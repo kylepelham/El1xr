@@ -22,6 +22,10 @@ use super::teleport::{Native, coords, player};
 pub const EVERY: u64 = 3;
 pub const TRACE_HZ: u64 = 10;
 
+/// `GET_GAME_TIMER()`: the game's clock in ms (it runs slower than the wall clock when the
+/// frame rate is under the title's lowest step), for turn rates per game second in the trace.
+pub const NATIVE_GET_GAME_TIMER: u64 = 0x582c_0998_b098_1713;
+
 /// `IS_PED_SITTING_IN_ANY_VEHICLE(ped)`: 2 argument cells, a BOOL back.
 pub const NATIVE_IS_PED_SITTING_IN_ANY_VEHICLE: u64 = 0x1246_0107_7d95_5a79;
 
@@ -124,7 +128,7 @@ pub fn tick(call: &mut Native) {
     let (frame, cam) = camera();
     let cam = cam.map_or("?,?".into(), |[p, y]| format!("{y:.2},{p:.2}"));
     tracing::info!(
-        "pc trace: world_s={} pos={} cam_yaw_pitch={cam} rx={:.3} ry={:.3} ctx={} seated={} mouse={},{} frame={} buttons={:#x} lx={:.2} ly={:.2} lt={:.2} rt={:.2}",
+        "pc trace: world_s={} pos={} cam_yaw_pitch={cam} rx={:.3} ry={:.3} ctx={} seated={} game_ms={} mouse={},{} frame={} buttons={:#x} lx={:.2} ly={:.2} lt={:.2} rt={:.2}",
         world_secs().map_or("?".into(), |s| format!("{s:.2}")),
         show(pos),
         f(0),
@@ -135,6 +139,7 @@ pub fn tick(call: &mut Native) {
             "foot"
         },
         seated.map_or("?", |s| if s { "1" } else { "0" }),
+        call(NATIVE_GET_GAME_TIMER, &[]).map_or("?".into(), |r| (r[0] as u32).to_string()),
         SENT[3].load(Relaxed) as i32,
         SENT[4].load(Relaxed) as i32,
         frame.map_or("?".into(), |f| f.to_string()),
