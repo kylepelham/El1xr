@@ -4052,7 +4052,7 @@ impl State {
                 if crate::pick_own::on()
                     && let Some(handle) = heap.handle(index)
                     && !host.texture_slot_made_from(index, handle)
-                    && crate::pick_own::copy_for(object as This, room)
+                    && crate::pick_own::copy_for(*object as This, room)
                 {
                     let _ = host.mirror(index, handle, true);
                 }
