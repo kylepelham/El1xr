@@ -192,12 +192,15 @@ def is_session(req: dict) -> bool:
 
 
 def group_key(req: dict, train: Path = DEFAULT_TRAIN) -> tuple | None:
-    """(build dir, save, restart switches) of a session request; None for a live one."""
+    """(build dir, save, restart switches) of a session request; None for a live one. A `--pair` launch
+    (tools/dev_pair.py) adds its pair and launch: it never shares a launch."""
     s = req.get("session")
     if not s:
         return None
     build = str(build_dir(s.get("build"), train)).lower().replace("\\", "/")
-    return (build, s.get("save") or dev_serve.SERVE_SAVE, tuple(sorted((s.get("restart") or {}).items())))
+    key = (build, s.get("save") or dev_serve.SERVE_SAVE, tuple(sorted((s.get("restart") or {}).items())))
+    p = req.get("pair")
+    return key + (f"pair {p['id']} {p['launch']}",) if p else key
 
 
 def base_key(train: Path = DEFAULT_TRAIN, save: str = dev_serve.SERVE_SAVE) -> tuple:
@@ -267,9 +270,9 @@ def next_group(root: Path, train: Path = DEFAULT_TRAIN) -> tuple | None:
 
 def hold_of(root: Path, reqs: list[dict], now: float, hold_s: float) -> dict | None:
     """Why a group of queued session requests `reqs` waits for more before its launch (`GROUP_MIN`), or None when it
-    may launch now: a bumped request, GROUP_MIN requests, every job in it at its queue cap, or its oldest has waited
-    `hold_s`."""
-    if hold_s <= 0 or any(urgent(r, now) for r in reqs) or len(reqs) >= GROUP_MIN:
+    may launch now: a bumped request, a --pair launch (none joins it), GROUP_MIN requests, every job in it at its
+    queue cap, or its oldest has waited `hold_s`."""
+    if hold_s <= 0 or any(urgent(r, now) or r.get("pair") for r in reqs) or len(reqs) >= GROUP_MIN:
         return None
     oldest = max(now - float(r.get("queued_at", now)) for r in reqs)
     if oldest >= hold_s:
@@ -646,7 +649,7 @@ def status_lines(root: Path, train: Path = DEFAULT_TRAIN, last: int = 5) -> list
     lines += dev_gpudstat.throughput_lines(root, st if alive else {}, [r for _, r in load_queue(root)])
     cur = None
     if sess.get("key"):
-        cur = tuple(sess["key"][:2]) + (tuple(tuple(x) for x in sess["key"][2]),)
+        cur = tuple(sess["key"][:2]) + (tuple(tuple(x) for x in sess["key"][2]),) + tuple(sess["key"][3:])
     q = etas(root, cur, train)
     oldest = max((e["waited_s"] for e in q), default=0)
     lines.append(f"queue: {len(q)}, oldest waited {oldest / 60:.0f} min (aged past {AGE_S / 60:.0f} min: served first)")
@@ -1303,7 +1306,7 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
         launches += 1
         log_path = dev.DEV_DIR / f"gpud_{launches}.log"
         session = {"kind": kind, "label": bin_dir.name, "bin": str(bin_dir), "save": key[1],
-                   "restart": dict(key[2]), "key": [key[0], key[1], [list(x) for x in key[2]]]}
+                   "restart": dict(key[2]), "key": [key[0], key[1], [list(x) for x in key[2]], *key[3:]]}
         facts = {**base_facts, "session": session, "launch": launches, "log": str(log_path),
                  "base_env": base_env}
         server = dev_serve.Server(root, float("inf"), snap_dir, facts, out=out, ready_s=args.ready_s)

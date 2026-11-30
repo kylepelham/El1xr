@@ -120,7 +120,7 @@ DARK_SHARE = 0.3
 # reference: a switch that blacks out the world shows against it even under a dim sky).
 DARK_JUMP = 0.2
 # What this server's request protocol does beyond the first one; `ask` checks it before it queues such a request.
-FEATURES = ("abab",)
+FEATURES = ("abab", "pair")
 
 HISTORY = "history.jsonl"
 HISTORY_MAX_BYTES = 4 << 20

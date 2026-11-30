@@ -34,6 +34,7 @@ import dev_longrun
 import dev_look
 import dev_mlrun
 import dev_multilive
+import dev_pair
 import dev_profile
 import dev_png
 import dev_prewarm
@@ -1246,7 +1247,7 @@ def cmd_gpud(args: argparse.Namespace) -> int:
 
 def _ask_session(args: argparse.Namespace) -> dict | None:
     times = dev_session.parse_times(args.snaps_at)
-    if not (args.build or args.save or args.restart or args.until or args.seconds or times):
+    if not (args.build or args.save or args.restart or args.until or args.seconds or times or args.pair):
         return None
     if args.build and args.build != "train":
         build = dev_gpud.build_dir(args.build)
@@ -1259,6 +1260,54 @@ def _ask_session(args: argparse.Namespace) -> dict | None:
             "restart": parse_overrides(args.restart), "until": args.until or "",
             "seconds": max(float(args.seconds or 0), dev_session.least_seconds(times)), **(
                 {"snaps_at": times} if times else {}), **({"at_boot": True} if getattr(args, "at_boot", False) else {})}
+
+
+def _pair_answer(pair_id: str) -> int:
+    """`ask --pair-result ID`: the pair's launches so far and its verdict (exit 2 while any is pending)."""
+    manifest = dev_pair.read_manifest(SERVE_DIR, pair_id)
+    if manifest is None:
+        print(f"DEV ask FAIL reason=no_pair id={pair_id} ({SERVE_DIR / 'pairs'} has no such pair)")
+        return 1
+    results = {x["id"]: dev_serve.read_json(SERVE_DIR / "results" / f"{x['id']}.json") for x in manifest["launches"]}
+    j = dev_pair.judge(manifest, results)
+    for line in dev_pair.lines(j):
+        print(f"  {line}")
+    v = j["verdict"]
+    ci = f" paired={v['mean_pct']:+.1f}%[{v['ci95_pct'][0]:+.1f},{v['ci95_pct'][1]:+.1f}]" if "ci95_pct" in v else ""
+    if j["pending"]:
+        print(f"DEV ask PENDING pair={pair_id} pending={len(j['pending'])}/{len(j['launches'])}")
+        return 2
+    print(f"DEV ask PASS pair={pair_id} {j['name']} verdict={v['verdict']}{ci}")
+    return 0
+
+
+def _ask_pair(args: argparse.Namespace, req: dict, alive: dict | None) -> int:
+    """`ask --pair`: queue the pair's launches (tools/dev_pair.py), then wait for them unless --submit."""
+    try:
+        reqs = dev_pair.requests(req, dev_pair.parse_spec(args.pair, args.launches))
+    except dev_pair.PairError as exc:
+        print(f"error: {exc}")
+        print("DEV ask FAIL reason=request")
+        return 1
+    if alive is not None and "pair" not in (alive.get("features") or []):
+        print(f"error: the running gpud (pid {alive.get('pid')}) predates --pair: it would merge the launches of one "
+              "arm. Ask the coordinator to deploy it.")
+        print("DEV ask FAIL reason=no_pair")
+        return 1
+    dev_pair.write_manifest(SERVE_DIR, reqs)
+    for r in reqs:
+        dev_serve.queue_request(SERVE_DIR, r)
+    pair_id = reqs[0]["id"]
+    if args.submit:
+        print(f"DEV ask SUBMITTED pair={pair_id} launches={len(reqs)} (collect with --pair-result {pair_id})")
+        print(pair_id)
+        return 0
+    for r in reqs:
+        print(f"DEV ask: queued {r['id']} ({r['pair']['arm']})", flush=True)
+        if dev_serve.wait_result(SERVE_DIR, r["id"], args.timeout, out=lambda line: print(line, flush=True)) is None:
+            print(f"DEV ask FAIL reason=no_answer id={r['id']}")
+            return 1
+    return _pair_answer(pair_id)
 
 
 def _print_answer(result: dict, rid: str, total: float | None) -> int:
@@ -1286,6 +1335,8 @@ def _print_answer(result: dict, rid: str, total: float | None) -> int:
 def cmd_ask(args: argparse.Namespace) -> int:
     """`dev.py ask`: queue one request for gpud (or `dev.py serve`) and wait for its answer; `--submit` returns at
     once with its id, `--wait ID` and `--result ID` collect it."""
+    if args.pair_result:
+        return _pair_answer(args.pair_result)
     if args.result:
         result = dev_serve.read_json(SERVE_DIR / "results" / f"{args.result}.json")
         if result is None:
@@ -1344,6 +1395,8 @@ def cmd_ask(args: argparse.Namespace) -> int:
         return 1
     began = time.monotonic()
     try:
+        if args.pair:
+            return _ask_pair(args, req, alive)
         dev_serve.queue_request(SERVE_DIR, req)
     except dev_serve.UnsafeRequest as exc:
         print(f"error: {exc}")
@@ -2501,6 +2554,13 @@ def build_parser() -> argparse.ArgumentParser:
                        help="With --abab: each segment's seconds (15; the first 5 s after a change are not measured).")
     p_ask.add_argument("--train", default=str(dev_gpud.DEFAULT_TRAIN),
                        help="With --abab: the train worktree whose settings table also tells Live switches.")
+    p_ask.add_argument("--pair", metavar="VICTORY_X=A,B",
+                       help="OFF/ON of a restart-only or shader-key switch over launches of its own: a warm-up launch "
+                            "with B, then --launches launches in ABBA order, each measured (--measure); judged by "
+                            "--pair-result (tools/dev_pair.py).")
+    p_ask.add_argument("--launches", type=int, default=dev_pair.LAUNCHES,
+                       help="With --pair: judged launches, even, 2 to 8 (4: A B B A), after the warm-up.")
+    p_ask.add_argument("--pair-result", metavar="ID", help="A --pair's launches so far and its verdict (exit 2: pending).")
     p_ask.set_defaults(func=cmd_ask)
 
     p_gpud = sub.add_parser("gpud", help="The one GPU owner: serves `dev.py ask` requests (tools/dev_gpud.py).")
