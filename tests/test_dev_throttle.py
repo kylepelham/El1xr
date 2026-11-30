@@ -515,12 +515,29 @@ def test_builds_suspended_spares_grandchild_after_intermediate_launcher_exits():
         ppid=701,
     )
     grandchild.ancestors = []
-    ps = _HardenedPsutil([], children_of_me=[launcher])
+    # Another job's victory.exe, started at the same moment: the same rescan must suspend it, which proves the
+    # rescan ran and saw both (sleeping a fixed time passed even when no rescan had run).
+    other = _HardenedProc(
+        703, "victory.exe", r"E:\Gta6\AnyXboxX-wt\other\third_party\victory\target\release\victory.exe", ppid=5)
+    other.ancestors = []
+    scans = []
+
+    class Counting(_HardenedPsutil):
+        def process_iter(self, attrs):
+            procs = super().process_iter(attrs)
+            scans.append(grandchild in procs)
+            return procs
+
+    ps = Counting([], children_of_me=[launcher])
     with dev_throttle.builds_suspended(ps, rescan_s=0.03) as paused:
         assert paused == 0
         ps.children_of_me.clear()
-        ps.procs.append(grandchild)
-        time.sleep(0.08)
+        ps.procs.extend([grandchild, other])
+        deadline = time.monotonic() + 30
+        while scans.count(True) < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert scans.count(True) >= 2, "a rescan saw the grandchild"
+        assert other.state == "suspended", "the rescan suspends what is not ours"
         assert grandchild.state == "running"
 
 

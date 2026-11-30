@@ -319,6 +319,8 @@ def unsafe_values(req: dict) -> list[str]:
     fields = [("id", req.get("id")), ("script", req.get("script"))]
     fields += [(f"set {k}", f"{k}={v}") for k, v in (req.get("set") or {}).items()]
     fields += [(f"unset {k}", k) for k in (req.get("unset") or [])]
+    abab = req.get("abab") or {}
+    fields += [(f"abab {abab.get('name')}={v}", f"{abab.get('name')}={v}") for v in abab.get("values") or []]
     return [name for name, value in fields if value is not None and UNSAFE_RE.search(str(value))]
 
 
@@ -352,9 +354,39 @@ def queue_request(root: Path, req: dict) -> Path:
         raise UnsafeRequest(f"a line break or control character in {', '.join(bad)}: refused (it would inject "
                             "commands into the game)")
     d = dirs(root)
-    path = d["queue"] / f"{req['id']}.json"
+    path = claim_id(d, req)
     write_whole(path, json.dumps(req, indent=1))
+    (d["queue"] / f"{req['id']}.claim").unlink(missing_ok=True)
     return path
+
+
+def id_used(d: dict[str, Path], rid: str) -> bool:
+    """Whether a request id is queued, being served, deferred or answered."""
+    return any(p.exists() for p in (d["queue"] / f"{rid}.json", d["queue"] / f"{rid}.taken",
+                                    d["results"] / f"{rid}.json", d["results"] / rid))
+
+
+def claim_id(d: dict[str, Path], req: dict) -> Path:
+    """Makes `req["id"]` unique, `-2`, `-3`, ... after it when taken, and returns its queue path. Two asks of one job
+    in the same millisecond (OFF and ON) used to get one id, the second overwriting the first and both reading one
+    answer. A `<id>.claim` made with O_EXCL settles a race between two processes; queue_request drops it once the
+    request is written (the .json, then .taken and the result, keep the id taken from then on)."""
+    base = req["id"]
+    for n in range(1, 1000):
+        rid = base if n == 1 else f"{base}-{n}"
+        if id_used(d, rid):
+            continue
+        try:
+            fd = os.open(str(d["queue"] / f"{rid}.claim"), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            continue
+        os.close(fd)
+        if id_used(d, rid):
+            (d["queue"] / f"{rid}.claim").unlink(missing_ok=True)
+            continue
+        req["id"] = rid
+        return d["queue"] / f"{rid}.json"
+    raise AskError(f"no free request id after {base}-999")
 
 
 def server_alive(root: Path, now: float | None = None) -> dict | None:
