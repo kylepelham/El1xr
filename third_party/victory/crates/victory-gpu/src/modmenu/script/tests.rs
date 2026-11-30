@@ -679,7 +679,7 @@ fn probing_finders_run_only_when_allowed() {
     assert_eq!(sets[0], ("MOD_FIND_STATS".into(), "run".into()));
     assert_eq!(
         PROBING.map(|i| STAGE_NAMES[i]),
-        ["stats", "god", "heading", "weapon", "seat"]
+        ["stats", "vehicle", "god", "heading", "weapon", "seat"]
     );
 }
 
