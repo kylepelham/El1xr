@@ -305,8 +305,7 @@ fn sweep() {
     crate::flicker_catch::periodic::ran(crate::flicker_catch::periodic::Task::Sweep);
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
-    crate::texture::let_go_idle();
-    crate::resource::let_go_idle();
+    crate::reap_idle::timed(crate::texture::let_go_idle, crate::resource::let_go_idle);
 }
 
 /// Drops `object` once every submission running now has finished: at once
@@ -743,6 +742,7 @@ fn card_clock_line(frames: f64, ms: f64) {
     readcopy::frame_line(frames);
     keep_ahead::line(frames);
     sweep_aside::line(frames);
+    crate::reap_idle::line(frames);
     let [idle, behind, stood] =
         [0, 1, 2].map(|i| CARD_CLOCK_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
     tracing::info!(
@@ -5770,138 +5770,7 @@ impl HostList {
         &self,
         uploads: &[(crate::texture::PreludeUpload, bool)],
     ) -> Option<ID3D12CommandList> {
-        const COPY_DEST: u32 = 0x400;
-        const COPY_SOURCE: u32 = 0x800;
-        let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
-        let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
-        // The copies (depth texture, twin, whether into the twin); the
-        // sides are then as this list leaves them.
-        let mut syncs = Vec::new();
-        let twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
-        for u in twins.values() {
-            let real = u.twin.behind.load(Ordering::Relaxed);
-            let mut behind = [real & 1 != 0, real & 2 != 0];
-            for side in [0, 1] {
-                if u.needs[side] && behind[side] {
-                    syncs.push((u.depth.clone(), u.twin.clone(), side == 1));
-                    behind = [false; 2];
-                }
-            }
-            let left = [0, 1].map(|side| u.behind[side].unwrap_or(behind[side]));
-            let left = u32::from(left[0]) | (u32::from(left[1]) << 1);
-            u.twin.behind.store(left, Ordering::Relaxed);
-        }
-        drop(twins);
-        // A copy runs with its textures in the copy states: each moves
-        // there from its real state, and from there to the state the list
-        // starts with (back to its real state if the list does not use it).
-        let mut to_copy = Vec::new();
-        let mut barriers = Vec::new();
-        let mut copying = std::collections::HashMap::new();
-        for (depth, twin, colour) in &syncs {
-            let (from, to) = if *colour {
-                (depth, &twin.colour)
-            } else {
-                (&twin.colour, depth)
-            };
-            for (texture, state) in [(from, COPY_SOURCE), (to, COPY_DEST)] {
-                let key = std::sync::Arc::as_ptr(texture) as usize;
-                let real = texture.state.load(Ordering::Relaxed);
-                copying.insert(key, state);
-                if real != state {
-                    to_copy.push(transition(
-                        &texture.texture,
-                        host_state(real),
-                        host_state(state),
-                    ));
-                    if !states.contains_key(&key) {
-                        barriers.push(transition(
-                            &texture.texture,
-                            host_state(state),
-                            host_state(real),
-                        ));
-                    }
-                }
-            }
-        }
-        for (upload, _) in uploads {
-            let copy = &upload.copy;
-            let key = std::sync::Arc::as_ptr(copy) as usize;
-            let real = copying
-                .get(&key)
-                .copied()
-                .unwrap_or_else(|| copy.state.load(Ordering::Relaxed));
-            if real != COPY_DEST {
-                to_copy.push(transition(
-                    &copy.texture,
-                    host_state(real),
-                    host_state(COPY_DEST),
-                ));
-                copying.insert(key, COPY_DEST);
-                if !states.contains_key(&key) {
-                    barriers.push(transition(
-                        &copy.texture,
-                        host_state(COPY_DEST),
-                        host_state(real),
-                    ));
-                }
-            } else {
-                copying.insert(key, COPY_DEST);
-            }
-        }
-        barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
-            let real = copy.state.swap(*last, Ordering::Relaxed);
-            let real = copying.get(key).copied().unwrap_or(real);
-            (real != *first)
-                .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
-        }));
-        // (Neptune) The records the list's draws read clamped
-        // (`HostList::clamp_ahead`).
-        let ahead: Vec<crate::indirect::Ahead> = self.deferred().ahead.clone();
-        let budget = (!ahead.is_empty()).then(|| self.budget()).flatten();
-        if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() && ahead.is_empty() {
-            return None;
-        }
-        let Some((allocator, list)) = self
-            .prelude
-            .get_or_init(|| run_split::made(|| host().and_then(|h| h.make_prelude())))
-            .as_ref()
-        else {
-            fail(format_args!("no host list for a state prelude"));
-        };
-        // SAFETY: the prelude is not executing (every submission is waited
-        // for); the textures are live.
-        let recorded = unsafe {
-            run_wait::open(self, allocator, list).and_then(|()| {
-                crate::gpucost::begin(list, crate::gpucost::PRELUDE_TWINS);
-                if !to_copy.is_empty() {
-                    list.ResourceBarrier(&to_copy);
-                }
-                for (depth, twin, colour) in &syncs {
-                    record_twin_copy(list, &depth.texture, twin, *colour);
-                }
-                crate::gpucost::at(list, crate::gpucost::PRELUDE_UPLOADS);
-                run_wait::uploads(uploads.len(), || {
-                    for (upload, _) in uploads {
-                        upload.record(self, list);
-                    }
-                });
-                if !barriers.is_empty() {
-                    list.ResourceBarrier(&barriers);
-                }
-                if let Some(budget) = budget {
-                    crate::gpucost::at(list, crate::gpucost::PRELUDE_AHEAD);
-                    let mut chunks = self.ahead_chunks.lock().unwrap_or_else(|e| e.into_inner());
-                    run_wait::ahead(|| crate::indirect::record_ahead(list, budget, &mut chunks, &ahead));
-                }
-                crate::gpucost::end(list);
-                run_wait::close(list)
-            })
-        };
-        if let Err(e) = recorded {
-            fail(format_args!("a host state prelude did not record ({e})"));
-        }
-        list.cast().ok()
+        prelude_send::prelude(self, uploads)
     }
 
     /// Notes what the command about to be recorded does, as a marker
@@ -8336,6 +8205,7 @@ impl Meter {
             [0, 1].map(|i| COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames);
         let dropped = crate::draw::take_dropped() as f64 / frames;
         let indirect = crate::list::take_indirect() as f64 / frames;
+        let (dropped, indirect, left_out) = crate::drop_split::split(dropped, indirect, frames);
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
         let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
         tracing::info!(
@@ -8495,6 +8365,7 @@ impl Meter {
             crate::port_order::line(frames);
             run_split::line(frames);
             run_wait::line(frames);
+            prelude_send::line(frames);
             let copies = CARD_COPIES.swap(0, Ordering::Relaxed) as f64 / frames;
             tracing::info!(
                 "title buffer copies run on the card per frame: {copies:.1} (they read memory shaders write; VICTORY_CARD_COPIES=0: on the CPU, after every flight has landed)"
@@ -8770,7 +8641,7 @@ impl Meter {
                  {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \
                  GPU; {back_ms:.1} copying back {back_mb:.1} MB), {draws:.0} draws/frame, \
                  dropped {dropped:.0} without a host pipeline ({making} being made) and \
-                 {indirect:.0} indirect; heap buffers {picked:.1} passes {picked_ms:.1} ms;                  texture slots written so far: {placed} placed, {objects} of objects; \
+                 {indirect:.0} indirect{left_out}; heap buffers {picked:.1} passes {picked_ms:.1} ms;                  texture slots written so far: {placed} placed, {objects} of objects; \
                  textures picked by index: {picked_textures} uploaded so far ({picked_mb} MB), \
                  {picked_waiting} waiting, {picked_away} passed over unmapped; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}; \
                  cpu {cpu_pct:.1}% gpu {gpu_pct:.0}% busy ram {ram_mb:.0} MB",
@@ -9733,6 +9604,8 @@ mod run_split;
 mod scoped_flush;
 #[path = "host_keep_ahead.rs"]
 mod keep_ahead;
+#[path = "host_prelude_send.rs"]
+mod prelude_send;
 #[path = "host_run_wait.rs"]
 mod run_wait;
 #[path = "host_ask.rs"]
