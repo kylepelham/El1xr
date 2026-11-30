@@ -97,6 +97,17 @@ pub(super) enum State {
 pub(super) struct Slots {
     next: u32,
     of: HashMap<u64, (u32, State)>,
+    /// Clean slots of lists gone (`VICTORY_BUDGET_SLOT_REUSE`).
+    free: Vec<u32>,
+}
+
+/// (auditfix #506) `VICTORY_BUDGET_SLOT_REUSE=1` (restart, off: as before): a list that goes
+/// gives its slot back (clean: to the next list; used or lost: kept out, its words may not be
+/// zero), so a later list whose budget buffer lands at the same address starts clean instead
+/// of inheriting a lost slot, and slots do not run out after 16,384 lists.
+pub(crate) fn slot_reuse() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BUDGET_SLOT_REUSE").is_some_and(|v| v == "1"))
 }
 
 impl Slots {
@@ -105,11 +116,18 @@ impl Slots {
     /// left or the slot was lost.
     pub(super) fn begin(&mut self, mirror: u64) -> Option<u32> {
         if !self.of.contains_key(&mirror) {
-            if self.next >= SLOTS {
+            let slot = if let Some(slot) = self.free.pop() {
+                slot
+            } else if self.next < SLOTS {
+                self.next += 1;
+                self.next - 1
+            } else {
+                if !OUT_TOLD.swap(true, Relaxed) {
+                    tracing::warn!("VICTORY_BUDGET_ON_CARD: all {SLOTS} card slots taken; later lists keep the PC's words");
+                }
                 return None;
-            }
-            self.of.insert(mirror, (self.next, State::Clean));
-            self.next += 1;
+            };
+            self.of.insert(mirror, (slot, State::Clean));
         }
         let e = self.of.get_mut(&mirror)?;
         e.1 = match e.1 {
@@ -130,6 +148,16 @@ impl Slots {
         self.of.get(&mirror).filter(|e| e.1 != State::Lost).map(|e| e.0)
     }
 
+    /// The list whose budget buffer is at `mirror` is gone: a clean slot goes back for another
+    /// list; a used or lost one stays out (its words may not be zero).
+    pub(super) fn forget(&mut self, mirror: u64) {
+        if let Some((slot, state)) = self.of.remove(&mirror)
+            && state == State::Clean
+        {
+            self.free.push(slot);
+        }
+    }
+
     /// The run's end pass is recorded: the slot's words will be zero.
     pub(super) fn end(&mut self, mirror: u64) -> Option<u32> {
         let e = self.of.get_mut(&mirror).filter(|e| e.1 == State::Used)?;
@@ -139,6 +167,19 @@ impl Slots {
 }
 
 static SLOTS_OF: Mutex<Option<Slots>> = Mutex::new(None);
+static OUT_TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A list going ([`Slots::forget`], with `VICTORY_BUDGET_SLOT_REUSE=1`).
+impl Drop for crate::host::HostList {
+    fn drop(&mut self) {
+        if on()
+            && slot_reuse()
+            && let Some(mirror) = self.budget_made()
+        {
+            slots(|s| s.forget(mirror));
+        }
+    }
+}
 
 fn slots<R>(f: impl FnOnce(&mut Slots) -> R) -> R {
     f(SLOTS_OF

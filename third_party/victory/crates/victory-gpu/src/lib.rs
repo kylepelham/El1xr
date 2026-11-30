@@ -175,6 +175,7 @@ pub mod dxgi;
 pub mod external;
 pub mod fence;
 mod fence_block;
+mod dispatch_guard;
 #[cfg(windows)]
 mod flight_settle;
 pub mod frame;

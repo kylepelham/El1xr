@@ -60,12 +60,55 @@ struct SendBuf(ID3D12Resource, u64);
 // SAFETY: D3D12 resources are free-threaded COM objects.
 unsafe impl Send for SendBuf {}
 
+/// The queries open on each list (by the list's address): heap, its address, index.
 #[cfg(windows)]
-static ACTIVE: OnceLock<Mutex<HashMap<usize, (SendHeap, u32)>>> = OnceLock::new();
+static ACTIVE: OnceLock<Mutex<HashMap<usize, Vec<(SendHeap, usize, u32)>>>> = OnceLock::new();
 
 #[cfg(windows)]
-fn active() -> &'static Mutex<HashMap<usize, (SendHeap, u32)>> {
+fn active() -> &'static Mutex<HashMap<usize, Vec<(SendHeap, usize, u32)>>> {
     ACTIVE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// (auditfix #506) `VICTORY_REAL_OCCLUSION_STRICT=1` (Live; off: as before): a list keeps
+/// several queries open at once, as D3D12 allows (off, a `BeginQuery` ends whatever was open,
+/// so the earlier query counts only part of its draws and its object may be culled while
+/// visible); and a resolve gives the old `1 << 20` (visible) for any index of the range never
+/// ended, instead of the heap's undefined bytes.
+pub(crate) fn strict() -> bool {
+    static ON: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_REAL_OCCLUSION_STRICT");
+    ON.get_bool()
+}
+
+/// What `1 << 20` stands for: a query the title reads as fully visible.
+const VISIBLE: u64 = 1 << 20;
+
+/// The open queries a `BeginQuery` of `(heap, index)` ends first: the same query if open
+/// (D3D12 refuses a second begin), and with `strict` off every other.
+fn ended_by_begin(open: &[(usize, u32)], heap: usize, index: u32, strict: bool) -> Vec<usize> {
+    (0..open.len()).filter(|&i| !strict || open[i] == (heap, index)).collect()
+}
+
+/// Ever ended, by host heap address: the indices whose data a resolve may read.
+static ENDED_INDICES: OnceLock<Mutex<HashMap<usize, std::collections::HashSet<u32>>>> = OnceLock::new();
+
+fn ended_indices() -> std::sync::MutexGuard<'static, HashMap<usize, std::collections::HashSet<u32>>> {
+    ENDED_INDICES.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The positions in `first..first + count` of `heap` never ended (their data is undefined).
+fn never_ended(heap: usize, first: u32, count: u32) -> Vec<u32> {
+    let ended = ended_indices();
+    let set = ended.get(&heap);
+    (0..count).filter(|i| !set.is_some_and(|s| s.contains(&(first + i)))).collect()
+}
+
+/// Puts [`VISIBLE`] at `positions` of `counts`.
+fn fill_never_ended(counts: &mut [u64], positions: &[u32]) {
+    for &i in positions {
+        if let Some(c) = counts.get_mut(i as usize) {
+            *c = VISIBLE;
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -153,11 +196,19 @@ pub(crate) fn begin(
         return;
     }
     let key = std::ptr::from_ref(list) as usize;
+    let heap_at = host_heap.as_raw() as usize;
     let prev = {
         let mut map = active().lock().unwrap_or_else(|e| e.into_inner());
-        map.insert(key, (SendHeap(host_heap.clone()), index))
+        let open = map.entry(key).or_default();
+        let pairs: Vec<(usize, u32)> = open.iter().map(|(_, h, i)| (*h, *i)).collect();
+        let mut prev = Vec::new();
+        for i in ended_by_begin(&pairs, heap_at, index, strict()).into_iter().rev() {
+            prev.push(open.remove(i));
+        }
+        open.push((SendHeap(host_heap.clone()), heap_at, index));
+        prev
     };
-    if let Some((old_heap, old_idx)) = prev {
+    for (old_heap, old_at, old_idx) in prev {
         UNCLOSED_AUTO.fetch_add(1, Relaxed);
         crate::query_guard::cut(old_heap.0.as_raw() as usize, old_idx);
         // SAFETY: open direct list and live query heap.
@@ -165,6 +216,7 @@ pub(crate) fn begin(
             list.list
                 .EndQuery(&old_heap.0, D3D12_QUERY_TYPE_OCCLUSION, old_idx)
         };
+        ended_indices().entry(old_at).or_default().insert(old_idx);
     }
     // SAFETY: open direct list, valid occlusion heap and in-bounds index.
     unsafe {
@@ -194,14 +246,16 @@ pub(crate) fn end(
         return;
     }
     let key = std::ptr::from_ref(list) as usize;
+    let heap_at = host_heap.as_raw() as usize;
     let matched = {
         let mut map = active().lock().unwrap_or_else(|e| e.into_inner());
-        match map.get(&key) {
-            Some((_, idx)) if *idx == index => {
-                map.remove(&key);
+        let open = map.entry(key).or_default();
+        match open.iter().position(|(_, h, i)| (*h, *i) == (heap_at, index)) {
+            Some(at) => {
+                open.remove(at);
                 true
             }
-            _ => false,
+            None => false,
         }
     };
     if !matched {
@@ -213,6 +267,7 @@ pub(crate) fn end(
         list.list
             .EndQuery(&host_heap, D3D12_QUERY_TYPE_OCCLUSION, index)
     };
+    ended_indices().entry(heap_at).or_default().insert(index);
     ENDED.fetch_add(1, Relaxed);
 }
 
@@ -226,8 +281,9 @@ pub(crate) fn before_close(list: &crate::host::HostList) {
     let leftover = active()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .remove(&key);
-    if let Some((old_heap, old_idx)) = leftover {
+        .remove(&key)
+        .unwrap_or_default();
+    for (old_heap, old_at, old_idx) in leftover {
         UNCLOSED_AUTO.fetch_add(1, Relaxed);
         crate::query_guard::cut(old_heap.0.as_raw() as usize, old_idx);
         // SAFETY: still-open list closing now.
@@ -235,6 +291,7 @@ pub(crate) fn before_close(list: &crate::host::HostList) {
             list.list
                 .EndQuery(&old_heap.0, D3D12_QUERY_TYPE_OCCLUSION, old_idx)
         };
+        ended_indices().entry(old_at).or_default().insert(old_idx);
     }
 }
 
@@ -273,6 +330,7 @@ pub(crate) fn resolve(
         list.list
             .ResolveQueryData(&host_heap, D3D12_QUERY_TYPE_OCCLUSION, first, count, &rb, 0);
     }
+    let unknown = if strict() { never_ended(host_heap.as_raw() as usize, first, count) } else { Vec::new() };
     crate::shadow::lazy_pin_range(dst as usize, bytes);
     if crate::shadow::find(dst as u64, bytes as u64).is_some() {
         RESOLVED_IN_SHADOW.fetch_add(1, Relaxed);
@@ -294,11 +352,12 @@ pub(crate) fn resolve(
         // SAFETY: list has finished on the GPU; readback buffer holds `bytes` of u64 counts.
         unsafe {
             if buf.Map(0, Some(&range), Some(&mut ptr)).is_ok() && !ptr.is_null() {
-                let src = std::slice::from_raw_parts(ptr.cast::<u64>(), count as usize);
+                let mut src = std::slice::from_raw_parts(ptr.cast::<u64>(), count as usize).to_vec();
+                fill_never_ended(&mut src, &unknown);
                 let mut zero = 0u64;
                 let mut nonzero = 0u64;
                 let mut hi = 0u64;
-                for &v in src {
+                for &v in &src {
                     if v == 0 {
                         zero += 1;
                     } else {
@@ -468,6 +527,23 @@ mod tests {
             );
             rb.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
         }
+    }
+
+    /// (auditfix #506) Strict, a begin ends only the same query; off, every open one (as
+    /// before). A resolve fills indices never ended with the visible count.
+    #[test]
+    fn overlapping_queries_stay_open_and_unended_ones_read_visible() {
+        let open = [(1, 0), (1, 1), (2, 0)];
+        assert_eq!(ended_by_begin(&open, 1, 2, true), Vec::<usize>::new());
+        assert_eq!(ended_by_begin(&open, 1, 1, true), vec![1]);
+        assert_eq!(ended_by_begin(&open, 1, 2, false), vec![0, 1, 2]);
+        let heap = 0x5150_0000;
+        ended_indices().entry(heap).or_default().extend([4, 6]);
+        assert_eq!(never_ended(heap, 4, 4), vec![1, 3]);
+        let mut counts = vec![7, 0xdead, 0, 0xbeef];
+        fill_never_ended(&mut counts, &never_ended(heap, 4, 4));
+        assert_eq!(counts, [7, VISIBLE, 0, VISIBLE]);
+        victory_core::settings::check_live("VICTORY_REAL_OCCLUSION_STRICT", "1", strict, false, true);
     }
 
     #[test]

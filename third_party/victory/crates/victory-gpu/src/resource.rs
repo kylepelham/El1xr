@@ -309,8 +309,17 @@ pub(crate) fn pc_format(format: u32) -> u32 {
         118 => 45,
         119 => 46,
         120 => 47,
+        191 if format_191_wide() => 28,
         other => other,
     }
+}
+
+/// (auditfix #506) `VICTORY_FORMAT_191_RGBA8=1` (restart; off: as before): the console's
+/// format 191, 4 bytes a texel there, is R8G8B8A8_UNORM on the host. Off it is the PC's
+/// A4B4G4R4 (2 bytes a texel), so the title's 4-byte rows overrun and scramble it.
+pub(crate) fn format_191_wide() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FORMAT_191_RGBA8").is_some_and(|v| v == "1"))
 }
 
 /// (El1xr) Logs the first texture in each of the console's own formats the host has no

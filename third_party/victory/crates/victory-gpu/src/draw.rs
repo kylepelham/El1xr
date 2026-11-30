@@ -1353,6 +1353,15 @@ macro_rules! prepare_failed {
     }};
 }
 
+/// The dwords a root signature holds in all (D3D12, as the console's).
+const ROOT_DWORDS: usize = 64;
+
+/// Whether constants `offset..offset + count` of root parameter `slot` can lie in a root
+/// signature.
+fn root_constants_fit(slot: u32, offset: u32, count: usize) -> bool {
+    (slot as usize) < ROOT_DWORDS && (offset as usize).saturating_add(count) <= ROOT_DWORDS
+}
+
 fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
     let slot = slot as usize;
     if roots.len() <= slot {
@@ -1660,6 +1669,12 @@ impl State {
     }
 
     pub(crate) fn set_constants(&mut self, compute: bool, slot: u32, values: &[u32], offset: u32) {
+        // (auditfix #506) No root signature has more than 64 dwords in all: past them a
+        // title's offset is a bad one, not a list to grow (and copy every draw).
+        if !root_constants_fit(slot, offset, values.len()) {
+            once!(slot, offset, count = values.len(), "root constants past the 64 dwords of a root signature left out");
+            return;
+        }
         let roots = self.roots(compute);
         let s = slot as usize;
         if !matches!(roots.get(s), Some(Root::Constants(_))) {
@@ -4700,6 +4715,12 @@ impl State {
         #[cfg(feature = "diagnostics")]
         list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
         note_defrag(p, Some(u64::from(x) * u64::from(y) * u64::from(z)));
+        if !crate::dispatch_guard::compute_fits(x, y, z, group_base(p).is_some())
+            && crate::dispatch_guard::past("dispatch", [x, y, z])
+        {
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         match group_base(p) {
             // (`VICTORY_SHADOW_TRACE_IDLE`) Bound and declared, run with no groups.
             _ if crate::pipeline::shadow_idle(self.pipeline as This) => crate::shadow_idle::idled(),
@@ -5084,6 +5105,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         let ran = mesh_test() != 1
+            && (crate::dispatch_guard::mesh_fits(x) || !crate::dispatch_guard::past("mesh dispatch", [x, 1, 1]))
             && mesh_kept(self.pipeline)
             && self.prepare_for(list, false, true)
             && match list.list.cast::<ID3D12GraphicsCommandList6>() {
@@ -7663,7 +7685,23 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
 
 #[cfg(test)]
 mod root_binding_tests {
-    use super::{RootResource, State, bind_argument, bind_constants};
+    use super::{Root, RootResource, State, bind_argument, bind_constants};
+
+    /// (auditfix #506) Constants past a root signature's 64 dwords are left out, not a list
+    /// grown to the title's offset.
+    #[test]
+    fn root_constants_past_the_signature_are_left_out() {
+        let mut state = State::default();
+        state.set_constants(false, 2, &[1, 2], 62);
+        state.set_constants(false, 2, &[9], 0x0100_0000);
+        state.set_constants(false, 0x4000, &[9], 0);
+        state.set_constants(false, 3, &[7], 64);
+        assert_eq!(state.graphics.len(), 3);
+        match &state.graphics[2] {
+            Root::Constants(c) => assert_eq!((c.len(), &c[62..]), (64, &[1, 2][..])),
+            _ => panic!("constants not set"),
+        }
+    }
 
     #[test]
     fn only_identical_resolved_arguments_in_one_domain_are_reused() {

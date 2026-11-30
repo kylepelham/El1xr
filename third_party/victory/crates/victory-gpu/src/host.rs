@@ -6358,6 +6358,11 @@ impl HostList {
         self.deferred().budget_open = true;
     }
 
+    /// The GPU address of the list's own budget words, if it has them (auditfix #506).
+    pub(crate) fn budget_made(&self) -> Option<u64> {
+        self.budget.get()?.as_ref().map(|b| b.2)
+    }
+
     pub(crate) fn budget(&self) -> Option<u64> {
         let (_, data, gpu) = self
             .budget
