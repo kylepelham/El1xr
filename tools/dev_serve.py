@@ -25,6 +25,8 @@ served in these phases, each read back from the game log:
    (the default for a request that does not move the player). At most SETTLE_WAIT_S, then `settled=no`.
 4. snap: one PNG at the next present, copied to SERVE_DIR/results/<id>/.
 5. measure: the pacing windows logged over measure_s seconds: fps, p50/p99/max frame ms, frames over 100 ms.
+   With `abab` (`ask --abab VICTORY_X=A,B`), 4 and 5 are segments instead: one Live switch flipped A, B, A, B, ...,
+   each segment measured and snapped (tools/dev_abab.py).
 6. undo: every switch the request set goes back to the launch value (`set NAME=`), so the next request
    starts from the same switches; the player stays where the request left it.
 
@@ -54,6 +56,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import dev_abab
 import dev_early
 import dev_until
 
@@ -87,6 +90,8 @@ READY_WAIT_S = 300.0
 BAR_SHARE = 0.04
 BAR_BLACK = 8
 BAR_FILLED = 0.98
+# What this server's request protocol does beyond the first one; `ask` checks it before it queues such a request.
+FEATURES = ("abab",)
 
 PACING_FULL_RE = re.compile(
     r"frame pacing: (\d+) frames in ([0-9.]+) s \(([0-9.]+) fps\), frame time p50 ([0-9.]+) ms "
@@ -194,9 +199,19 @@ def settle_mode(script: str | None, steady_s: float, settle: str | None) -> str:
 def make_request(job: str, script: str | None, sets: dict[str, str], steady_s: float, snap: bool,
                  measure_s: float, timeout_s: float, now: float | None = None, settle: str | None = None,
                  priority: str = "visual", unset: list[str] | tuple = (), snaps: int = 0, grep: str | None = None,
-                 session: dict | None = None) -> dict:
+                 session: dict | None = None, abab: dict | None = None) -> dict:
     """A request as `ask` queues it; AskError for one that asks nothing or a set that is not VICTORY_*.
-    `session` (gpud): {build, save, restart, until, seconds}, a launch of its own."""
+    `session` (gpud): {build, save, restart, until, seconds}, a launch of its own. `abab` (dev_abab.parse_spec):
+    its switch flips A, B, A, B, ... in segments after the settle; its first value goes out with the `set`s."""
+    if abab:
+        name = abab["name"]
+        if name in sets or name in unset or name in ((session or {}).get("restart") or {}):
+            raise AskError(f"--abab {name}: the same switch is given with --set, --unset or --restart too")
+        if measure_s > 0:
+            raise AskError("--abab measures each segment (--segment-s): leave out --measure")
+        if snaps > 1:
+            raise AskError("--abab takes one PNG per segment: leave out --snaps (--no-snap for none)")
+        sets = {**sets, name: abab["values"][0]}
     for k in [*sets, *unset, *((session or {}).get("restart") or {})]:
         if not k.startswith("VICTORY_") or not re.fullmatch(r"[A-Z0-9_]+", k):
             raise AskError(f"{k}: not a VICTORY_* name")
@@ -217,7 +232,7 @@ def make_request(job: str, script: str | None, sets: dict[str, str], steady_s: f
             raise AskError(str(exc)) from exc
         if any(c.event == "trainer" for c in conds):
             raise AskError("--until trainer is not for a session (its steps are live steps): use world or steady")
-    if not (script or sets or unset or snap or snaps or measure_s > 0 or steady_s > 0 or grep or session):
+    if not (script or sets or unset or snap or snaps or measure_s > 0 or steady_s > 0 or grep or session or abab):
         raise AskError("the request asks nothing: give --teleport/--spot/--script, --set/--unset, --steady, --snap, "
                        "--measure, --grep or a session (--build/--save/--restart/--until/--seconds)")
     now = time.time() if now is None else now
@@ -228,6 +243,8 @@ def make_request(job: str, script: str | None, sets: dict[str, str], steady_s: f
            "snaps": snaps, "measure_s": measure_s, "grep": grep or "", "timeout_s": timeout_s, "queued_at": now}
     if session:
         req["session"] = session
+    if abab:
+        req["abab"] = abab
     return req
 
 
@@ -384,6 +401,7 @@ class Job:
     windows: list[tuple] = field(default_factory=list)
     measure_from: float = 0.0
     marks: dict[str, float] = field(default_factory=dict)
+    flip: dev_abab.Flip | None = None
 
 
 class Server:
@@ -441,7 +459,7 @@ class Server:
             "world_at": self.world_at, "ready": self.ready, "cutscene": self.cutscene,
             "current": job.req["id"] if job else None,
             "phase": job.phase if job else None, "queue": len(queued(self.root)), "served": len(self.served),
-            **self.facts,
+            "features": list(FEATURES), **self.facts,
         }, indent=1))
 
     def summary(self) -> str:
@@ -517,8 +535,9 @@ class Server:
         job = self.job
         if job is None:
             return
+        flipping = job.flip is not None and job.phase == "abab"
         if job.grep_re is not None and job.grep_re.search(line):
-            job.grep.append(line)
+            job.grep.append((job.flip.grep_hit() if flipping else "") + line)
         if job.trainer is not None:
             job.trainer.line(line)
         if job.steady is not None:
@@ -532,6 +551,12 @@ class Server:
             w = PACING_FULL_RE.search(line)
             if w:
                 job.windows.append(tuple(float(x) for x in w.groups()))
+        if flipping:
+            w = PACING_FULL_RE.search(line)
+            if w:
+                job.flip.window(tuple(float(x) for x in w.groups()), elapsed)
+            if m and job.flip.state == "snap":
+                job.flip.current.snaps.append(m.group(1).strip())
 
     def _ready_step(self, elapsed: float) -> None:
         """Free roam yet? A snap every READY_RETRY_S from world + ready_s until one is clear."""
@@ -649,7 +674,11 @@ class Server:
                 job.result["settled"] = done
                 if job.streaming is not None:
                     job.result["settle_mbs"] = job.streaming.mbs
-                self._snap_or_measure(job, elapsed)
+                if req.get("abab"):
+                    job.flip = dev_abab.Flip(req["abab"])
+                    self._abab_segment(job, elapsed)
+                else:
+                    self._snap_or_measure(job, elapsed)
         if job.phase == "snap":
             if len(job.snaps) < snap_count(req) and len(job.snaps) >= job.snaps_asked:
                 job.snaps_asked += 1
@@ -682,6 +711,92 @@ class Server:
         if job.phase == "measure" and elapsed - job.phase_at >= float(req.get("measure_s", 0)):
             job.result["measure"] = measure(job.windows)
             self._finish(None)
+        if job.phase == "abab":
+            self._abab_step(job, elapsed)
+
+    def _abab_segment(self, job: Job, elapsed: float) -> None:
+        """Starts the next --abab segment: its mark line and, after the first (whose value went out with the
+        request's switches), its switch's value."""
+        f = job.flip
+        i = len(f.segments)
+        name, value = f.spec["name"], dev_abab.value_of(f.spec, i)
+        self.seq += 1
+        job.seq = self.seq
+        self._send([f"mark request {job.req['id']} segment {i + 1} {name}={value}"]
+                   + ([f"set {name}={value}"] if i else []))
+        f.start(elapsed, self.seq)
+        if not i:
+            self._next(job, "abab", elapsed)
+
+    def _abab_step(self, job: Job, elapsed: float) -> None:
+        """A segment: the game's answer to its change (a refusal fails the request), its time, then its PNG."""
+        f = job.flip
+        seg = f.current
+        if not seg.answered:
+            out = self.d["inbox"] / f"{seg.seq:04d}.out"
+            if out.exists():
+                seg.answered = True
+                refused = [f"{m.group(2)}: {m.group(4)}" for m in map(OUT_RE.search, out.read_text(
+                    encoding="utf-8").splitlines()) if m and m.group(3) == "failed"]
+                if refused:
+                    job.result["refused"] = refused
+                    self._abab_done(job)
+                    self._finish(f"refused in segment {seg.index + 1}: " + "; ".join(refused))
+                    return
+            elif elapsed - seg.began > SEND_WAIT_S:
+                self._abab_done(job)
+                self._finish(f"the game did not answer segment {seg.index + 1}'s change in {SEND_WAIT_S:.0f} s")
+                return
+            else:
+                return
+        if f.state == "run":
+            if elapsed < seg.ends:
+                return
+            seg.measure = measure(seg.windows)
+            if snap_count(job.req) > 0:
+                self.seq += 1
+                job.seq = self.seq
+                self._send(["snap"])
+                seg.snap_asked = elapsed
+                f.state = "snap"
+                return
+        elif seg.snaps or elapsed - seg.snap_asked > SNAP_WAIT_S:
+            self._abab_snaps(job, seg)
+        else:
+            return
+        if f.more:
+            self._abab_segment(job, elapsed)
+        else:
+            self._abab_done(job)
+            self._finish(None)
+
+    def _abab_snaps(self, job: Job, seg: dev_abab.Segment) -> None:
+        dest = self.d["results"] / job.req["id"]
+        dest.mkdir(parents=True, exist_ok=True)
+        kept = []
+        for src in map(Path, seg.snaps):
+            if src.exists():
+                to = dest / f"seg{seg.index + 1}{seg.side}-{src.name}"
+                shutil.copy2(src, to)
+                kept.append(str(to))
+                seg.picture = picture(src)
+        if not kept:
+            job.result.setdefault("notes", []).append(f"segment {seg.index + 1}: no snap written in {SNAP_WAIT_S:.0f} s")
+        seg.snaps = kept
+
+    def _abab_done(self, job: Job) -> None:
+        """The segments so far into the result (`abab`, `snaps`, `picture`) and results/<id>/abab.txt."""
+        ab = job.flip.result()
+        job.result["abab"] = ab
+        job.result["snaps"] = [p for s in ab["segments"] for p in s["snaps"]]
+        pics = [s["picture"] for s in ab["segments"] if s["picture"]]
+        if pics:
+            job.result["picture"] = "letterbox" if "letterbox" in pics else pics[-1]
+        if "letterbox" in pics:
+            job.result.setdefault("notes", []).append("a segment's snap is letterboxed (a cutscene?): look at the PNGs")
+        dest = self.d["results"] / job.req["id"]
+        dest.mkdir(parents=True, exist_ok=True)
+        write_whole(dest / "abab.txt", "".join(row + "\n" for row in ab["table"]))
 
     def _snap_or_measure(self, job: Job, elapsed: float) -> None:
         if snap_count(job.req) > 0:
@@ -769,6 +884,8 @@ def result_fields(r: dict) -> str:
         parts.append(f"picture={r['picture']}")
     if r.get("grep"):
         parts.append(f"grep_lines={r['grep']['lines']}")
+    if r.get("abab"):
+        parts.append(dev_abab.fields(r["abab"]))
     sess = r.get("session") or {}
     for k in ("boot_s", "settled_s", "fps"):
         if sess.get(k) is not None:

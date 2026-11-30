@@ -23,6 +23,7 @@ from datetime import UTC, datetime, timezone
 from pathlib import Path
 from typing import Iterator, NamedTuple
 
+import dev_abab
 import dev_autovis
 import dev_driver
 import dev_early
@@ -1218,6 +1219,8 @@ def _print_answer(result: dict, rid: str, total: float | None) -> int:
         print(f"  snap {path}")
     for line in (result.get("grep") or {}).get("first") or []:
         print(f"  grep {line[:200]}")
+    for line in (result.get("abab") or {}).get("table") or []:
+        print(f"  {line}")
     if result.get("error"):
         print(f"  error: {result['error']}")
     out = SERVE_DIR / "results" / f"{rid}.json"
@@ -1254,9 +1257,13 @@ def cmd_ask(args: argparse.Namespace) -> int:
             script = dev_trainer.join_scripts(dev_trainer.spot_script(args.spot, text, at=0.0), script)
         sets = parse_overrides(args.set)
         snap = args.snap or (not args.no_snap and not args.snaps)
+        abab = None
+        if args.abab:
+            abab = dev_abab.parse_spec(args.abab, args.segments, args.segment_s)
+            dev_abab.check_live(abab["name"], [dev_warm.apply_kinds(REPO_ROOT), dev_warm.apply_kinds(Path(args.train))])
         req = dev_serve.make_request(JOB or "main", script, sets, args.steady, snap, args.measure, args.timeout,
                                      settle=args.settle, priority=args.priority, unset=args.unset, snaps=args.snaps,
-                                     grep=args.grep, session=_ask_session(args))
+                                     grep=args.grep, session=_ask_session(args), abab=abab)
     except (ValueError, OSError) as exc:
         print(f"error: {exc}")
         print("DEV ask FAIL reason=request")
@@ -1266,6 +1273,11 @@ def cmd_ask(args: argparse.Namespace) -> int:
         print(f"error: no gpud (or `dev.py serve`) is alive ({SERVE_DIR / 'status.json'} not written in "
               f"{dev_serve.ALIVE_S:.0f} s): `--submit` queues it for later, or use bench/capture")
         print("DEV ask FAIL reason=no_server")
+        return 1
+    if req.get("abab") and alive is not None and "abab" not in (alive.get("features") or []):
+        print(f"error: the running gpud (pid {alive.get('pid')}) predates --abab: it would serve this as one plain "
+              "request. Ask the coordinator to deploy it, or judge with 4 requests (--set A, B, A, B).")
+        print("DEV ask FAIL reason=no_abab")
         return 1
     if req.get("session") and (alive or {}).get("daemon") != "gpud" and not args.submit:
         print("error: a session request (--build/--save/--restart/--until/--seconds) needs gpud, not `dev.py serve`")
@@ -2398,6 +2410,15 @@ def build_parser() -> argparse.ArgumentParser:
                        help="Session request: a restart-only or shader-key switch for its launch.")
     p_ask.add_argument("--until", metavar="EVENT[+S]", help="Session request: keep the launch until world/steady(+S).")
     p_ask.add_argument("--seconds", type=float, default=0.0, help="Session request: keep the launch at least S s.")
+    p_ask.add_argument("--abab", metavar="VICTORY_X=A,B",
+                       help="One-request ABAB of a Live switch: one teleport and settle, then --segments segments of "
+                            "--segment-s s, the switch A, B, A, B, ...; each segment measured and snapped "
+                            "(tools/dev_abab.py). A|B when a value holds commas.")
+    p_ask.add_argument("--segments", type=int, default=dev_abab.SEGMENTS, help="With --abab: how many segments (4).")
+    p_ask.add_argument("--segment-s", type=float, default=dev_abab.SEGMENT_S,
+                       help="With --abab: each segment's seconds (20; the first 5 s after a change are not measured).")
+    p_ask.add_argument("--train", default=str(dev_gpud.DEFAULT_TRAIN),
+                       help="With --abab: the train worktree whose settings table also tells Live switches.")
     p_ask.set_defaults(func=cmd_ask)
 
     p_gpud = sub.add_parser("gpud", help="The one GPU owner: serves `dev.py ask` requests (tools/dev_gpud.py).")

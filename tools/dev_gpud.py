@@ -65,6 +65,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+import dev_abab
 import dev_serve
 import dev_until
 
@@ -429,6 +430,8 @@ def estimate_s(req: dict) -> float:
     t = LIVE_EST_S + 2.0 * dev_serve.snap_count(req) + float(req.get("measure_s") or 0)
     if (req.get("settle") or "") != "none" and (dev_serve.teleports(req.get("script")) or req.get("steady_s")):
         t += SETTLE_EST_S
+    if req.get("abab"):
+        t += dev_abab.estimate_s(req["abab"])
     s = req.get("session") or {}
     return t + float(s.get("seconds") or 0)
 
@@ -653,6 +656,8 @@ def worst_s(req: dict) -> float:
         t += dev_serve.trainer_wait_s(req["script"])
     if (req.get("settle") or "none") != "none" or float(req.get("steady_s") or 0) > 0:
         t += dev_serve.SETTLE_WAIT_S
+    if req.get("abab"):
+        t += dev_abab.worst_s(req["abab"], dev_serve.SNAP_WAIT_S, dev_serve.SEND_WAIT_S)
     return t + dev_serve.SNAP_WAIT_S * dev_serve.snap_count(req)
 
 
@@ -759,7 +764,8 @@ def run_daemon(dev, args) -> int:
     snap_dir = dev.DEV_DIR / "gpud_snaps"
     launches, rc, reason = 0, 0, ""
     bin_dir: Path | None = None
-    base_facts = {"daemon": "gpud", "worktree": str(dev.REPO_ROOT), "train": str(train), "nudge": True}
+    base_facts = {"daemon": "gpud", "worktree": str(dev.REPO_ROOT), "train": str(train), "nudge": True,
+                  "features": list(dev_serve.FEATURES)}
 
     def stopped(why: str, code: int, launches: int = 0) -> tuple[int, str]:
         write_status(root, "stopped", {**base_facts, "stopped": why, "launch": launches})

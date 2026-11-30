@@ -17,7 +17,7 @@ if str(TOOLS) not in sys.path:
 import dev_gpud  # noqa: E402
 import dev_serve  # noqa: E402
 from test_dev_early import window  # noqa: E402
-from test_dev_serve import Game, png, saved  # noqa: E402
+from test_dev_serve import Game, pace, png, saved  # noqa: E402
 from test_dev_train import load_dev  # noqa: E402
 
 
@@ -911,3 +911,146 @@ def test_a_worktree_exe_older_than_its_last_commit_is_refused(tmp_path):
     os.utime(exe, (1000.0, 1000.0))
     assert dev_gpud.stale_build(tmp_path, 999.0) is None
     assert "older than" in dev_gpud.stale_build(tmp_path, 1001.0)
+
+
+# In-request ABAB (`ask --abab`, tools/dev_abab.py) ---------------------------------------------------------------------
+
+
+def abab_req(root, spec="VICTORY_A=0,1", segments=4, segment_s=10.0, **kw):
+    import dev_abab
+    return submit(root, abab=dev_abab.parse_spec(spec, segments, segment_s), **kw)
+
+
+TRAINER_OK = "2026-11-29T13:00:00Z  INFO x: trainer script: teleport=1,2,3 ok at_s=1 (landed)\n"
+DS = "2026-11-29T13:00:00Z  INFO victory_hle::modules::dstorage: dstorage: last 5.0 s: 10 reads mb_per_s={mbs}\n"
+
+
+def test_abab_specs_live_switches_only_and_its_worst_case():
+    import dev_abab
+    spec = dev_abab.parse_spec("VICTORY_A=0,1")
+    assert spec == {"name": "VICTORY_A", "values": ["0", "1"], "segments": 4, "segment_s": 20.0, "drop_s": 5.0}
+    assert dev_abab.parse_spec("VICTORY_PIN=1,2,3|4,5,6", 6, 30)["values"] == ["1,2,3", "4,5,6"]
+    assert dev_abab.parse_spec("VICTORY_A=,1")["values"] == ["", "1"], "an empty A is the launch's own value"
+    for text, seg, seg_s, why in (("VICTORY_A=1", 4, 20, "two different"), ("VICTORY_A=1,1", 4, 20, "two different"),
+                                  ("FOO=0,1", 4, 20, "VICTORY_NAME"), ("VICTORY_A=0,1", 1, 20, "--segments"),
+                                  ("VICTORY_A=0,1", 4, 9, "at least 10")):
+        with pytest.raises(dev_abab.AbabError, match=why):
+            dev_abab.parse_spec(text, seg, seg_s)
+    kinds = {"VICTORY_A": "Live", "VICTORY_R": "Restart", "VICTORY_S": "Retranslate"}
+    dev_abab.check_live("VICTORY_A", [None, kinds])
+    # A name no table knows is left to the game (it refuses a non-Live set); the job's own table comes first.
+    dev_abab.check_live("VICTORY_NEW", [kinds, None])
+    dev_abab.check_live("VICTORY_R", [{"VICTORY_R": "Live"}, kinds])
+    with pytest.raises(dev_abab.AbabError, match=r"Apply::Restart .*--restart VICTORY_R="):
+        dev_abab.check_live("VICTORY_R", [None, kinds])
+    with pytest.raises(dev_abab.AbabError, match="shader/pipeline cache key"):
+        dev_abab.check_live("VICTORY_S", [kinds])
+    req = {"measure_s": 0, "settle": "none", "snap": True, "abab": spec}
+    assert dev_gpud.worst_s(req) == (dev_serve.SEND_WAIT_S + 10 + dev_serve.SNAP_WAIT_S
+                                     + 4 * (20 + dev_serve.SNAP_WAIT_S))
+    assert dev_gpud.estimate_s(req) > 4 * 20
+    with pytest.raises(dev_serve.AskError, match="leave out --measure"):
+        dev_serve.make_request("j", None, {}, 0, True, 20, 600, abab=spec)
+    with pytest.raises(dev_serve.AskError, match="--set, --unset or --restart"):
+        dev_serve.make_request("j", None, {"VICTORY_A": "1"}, 0, True, 0, 600, abab=spec)
+    with pytest.raises(dev_serve.AskError, match="one PNG per segment"):
+        dev_serve.make_request("j", None, {}, 0, False, 0, 600, snaps=3, abab=spec)
+
+
+def test_an_abab_request_settles_once_then_flips_the_switch_each_segment(tmp_path):
+    root = tmp_path / "serve"
+    s = server(tmp_path, root)
+    game = Game(root)
+    r = abab_req(root, script="teleport=1,2,3", snap=True, grep="my counter")
+    assert r["set"] == {"VICTORY_A": "0"} and r["settle"] == "streaming"
+    s.feed(window(), 30.0)
+    s.feed(game.answer(), 31.0)
+    assert game.seen[0] == [f"mark request {r['id']} begin", "set VICTORY_A=0", "script teleport=1,2,3"]
+    s.feed(TRAINER_OK, 32.0)
+    for t, mbs in ((37.0, 90.0), (42.0, 10.0), (47.0, 9.0)):
+        s.feed(DS.format(mbs=mbs), t)
+    assert s.job.phase == "abab", "one settle, then the segments"
+    st = json.loads((root / "status.json").read_text())
+    assert "abab" in st["features"]
+    t = 47.0
+    for i in range(4):
+        fps, p99 = (30.0, 50.0) if i % 2 == 0 else (40.0, 60.0)
+        s.feed(game.answer(), t + 1)
+        s.feed(pace(fps=99.0), t + 3)
+        s.feed(pace(fps=fps, p99=p99) + "2026-11-29T13:00:00Z  INFO x: my counter 7\n", t + 6)
+        s.feed(pace(fps=fps, p99=p99, over=i), t + 9)
+        s.feed("", t + 10)
+        game.answer()
+        assert game.seen[-1] == ["snap"]
+        s.feed(saved(png(tmp_path / "snaps" / f"snap-{i}.png")), t + 11)
+        t += 11
+    assert s.job is None
+    game.answer()
+    marks = [x for x in game.seen if x[0].startswith(f"mark request {r['id']} segment")]
+    assert marks == [[f"mark request {r['id']} segment 1 VICTORY_A=0"],
+                     [f"mark request {r['id']} segment 2 VICTORY_A=1", "set VICTORY_A=1"],
+                     [f"mark request {r['id']} segment 3 VICTORY_A=0", "set VICTORY_A=0"],
+                     [f"mark request {r['id']} segment 4 VICTORY_A=1", "set VICTORY_A=1"]]
+    assert game.seen[-1] == ["set VICTORY_A="], "the switch goes back after the request"
+    res = result(root, r["id"])
+    assert res["ok"] and res["settled"] and res["phases_s"]["settle"] == 15.0 and "abab" in res["phases_s"]
+    ab = res["abab"]
+    assert [(x["side"], x["value"], x["measure"]["windows"], x["grep"]) for x in ab["segments"]] == [
+        ("A", "0", 2, 1), ("B", "1", 2, 1), ("A", "0", 2, 1), ("B", "1", 2, 1)], "the drop leaves out the 99 fps window"
+    assert ab["sides"]["A"]["fps"] == 30.0 and ab["sides"]["B"]["fps"] == 40.0
+    assert ab["sides"]["B-A"] == {"fps": 10.0, "p50_ms": 0.0, "p99_ms": 10.0, "over100": 2, "grep": 0,
+                                  "fps_within_spread": False}
+    assert len(res["snaps"]) == 4 and all(Path(p).is_file() for p in res["snaps"])
+    assert Path(res["snaps"][1]).name.startswith("seg2B-") and res["picture"] == "clear"
+    table = (root / "results" / r["id"] / "abab.txt").read_text()
+    assert table.splitlines() == ab["table"] and "B-A: fps +10.0" in table
+    grep = (root / "results" / r["id"] / "grep.txt").read_text().splitlines()
+    assert grep[0].startswith("[segment 1 A VICTORY_A=0] ") and grep[1].startswith("[segment 2 B VICTORY_A=1] ")
+    line = dev_serve.result_fields(res)
+    assert "abab=VICTORY_A segments=4 A_fps=30.0 B_fps=40.0 dfps=+10.0 dp99=+10.0" in line
+
+
+def test_an_abab_change_the_game_refuses_fails_the_request_with_the_segments_so_far(tmp_path):
+    root = tmp_path / "serve"
+    s = server(tmp_path, root)
+    game = Game(root, refuse=("set VICTORY_A=1",), why="VICTORY_A is Restart, not Live")
+    r = abab_req(root, segments=2, snap=False)
+    assert r["settle"] == "none"
+    s.feed(window(), 30.0)
+    s.feed(game.answer(), 31.0)
+    assert s.job.phase == "abab"
+    s.feed(game.answer(), 32.0)
+    s.feed("", 41.0)
+    log = game.answer()
+    assert game.seen[-1] == [f"mark request {r['id']} segment 2 VICTORY_A=1", "set VICTORY_A=1"]
+    s.feed(log, 42.0)
+    res = result(root, r["id"])
+    assert not res["ok"] and "refused in segment 2" in res["error"] and "Restart, not Live" in res["error"]
+    assert len(res["abab"]["segments"]) == 2 and res["snaps"] == []
+    game.answer()
+    assert game.seen[-1] == ["set VICTORY_A="]
+
+
+def test_ask_abab_queues_one_request_and_refuses_restart_switches_and_old_servers(tmp_path, monkeypatch, capsys):
+    dev = load_dev()
+    monkeypatch.setattr(dev, "SERVE_DIR", tmp_path / "serve")
+    monkeypatch.setattr(dev.dev_warm, "apply_kinds",
+                        lambda root: {"VICTORY_A": "Live", "VICTORY_R": "Restart", "VICTORY_S": "Retranslate"})
+    assert dev.main(["ask", "--abab", "VICTORY_A=0,1", "--teleport=1,2,3", "--segment-s", "15", "--submit"]) == 0
+    rid = capsys.readouterr().out.strip().splitlines()[-1]
+    q = json.loads((tmp_path / "serve" / "queue" / f"{rid}.json").read_text())
+    assert q["abab"] == {"name": "VICTORY_A", "values": ["0", "1"], "segments": 4, "segment_s": 15.0, "drop_s": 5.0}
+    assert q["set"] == {"VICTORY_A": "0"} and q["snap"] and q["settle"] == "streaming"
+    for argv, why in ((["--abab", "VICTORY_R=0,1"], "Apply::Restart"),
+                      (["--abab", "VICTORY_S=0,1"], "shader/pipeline"),
+                      (["--abab", "VICTORY_A=0,1", "--measure", "20"], "leave out --measure"),
+                      (["--abab", "VICTORY_A=1,1"], "two different values"),
+                      (["--abab", "VICTORY_A=0,1", "--segment-s", "5"], "at least 10"),
+                      (["--abab", "VICTORY_A=0,1", "--set", "VICTORY_A=1"], "--set")):
+        assert dev.main(["ask", *argv, "--submit"]) == 1, argv
+        assert why in capsys.readouterr().out, argv
+    monkeypatch.setattr(dev.dev_serve, "server_alive", lambda root: {"pid": 7, "daemon": "gpud"})
+    assert dev.main(["ask", "--abab", "VICTORY_A=0,1", "--submit"]) == 1
+    assert "predates --abab" in capsys.readouterr().out
+    monkeypatch.setattr(dev.dev_serve, "server_alive", lambda root: {"pid": 7, "daemon": "gpud", "features": ["abab"]})
+    assert dev.main(["ask", "--abab", "VICTORY_A=0,1", "--submit"]) == 0
