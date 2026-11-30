@@ -114,6 +114,10 @@ fn main() {
 /// How the site of a switch's name read in `rel` (text `whole`, `head` before the name's quote,
 /// `after` past its closing quote) reads it: `1`, `T`, `0` (see `main`), `?` any other way.
 fn read_kind(rel: &str, whole: &str, head: &str, after: &str) -> char {
+    // (hotswap) `hot.rs`'s own test module names switches only to test the overlay.
+    if rel == "hot.rs" && head.contains("mod tests {") {
+        return 't';
+    }
     let after: String = after.chars().take(80).filter(|c| !c.is_whitespace()).collect();
     let head: String = head.chars().rev().take(40).collect::<Vec<_>>().into_iter().rev().filter(|c| !c.is_whitespace()).collect();
     if head.ends_with("env::var_os(") {
@@ -131,6 +135,12 @@ fn read_kind(rel: &str, whole: &str, head: &str, after: &str) -> char {
         if after.starts_with(").is_ok_and(|v|v.trim()==\"1\")") {
             return 'T';
         }
+    }
+    // (hotswap) `crate::hot::flag(name, &ON, |v| v.is_some_and(|v| v.trim() == "1"))`.
+    if head.ends_with("hot::flag(")
+        && after.starts_with(",&ON,|v|v.is_some_and(|v|v.trim()==\"1\"))")
+    {
+        return 'T';
     }
     // `emit/isa_fixes.rs`: each fix's name in `Fix::name`, read in `Fix::on` alone.
     if rel == "emit/isa_fixes.rs"
