@@ -147,14 +147,59 @@ unsafe fn patch(base: usize, size: usize, pages: u32) -> Result<usize, String> {
             retarget(site, to).ok_or("the page array is out of reach")?,
         ));
     }
-    for (site, code) in codes {
+    write_in_order(
+        &codes,
         // SAFETY: the caller's promise; every site matched above.
-        let done = unsafe { write(base, size, site, &code) };
+        |site, code| unsafe { write(base, size, site, code) },
+        // SAFETY: the caller's promise; a site written just now, back to the title's bytes.
+        |site| unsafe { restore(base + site.at, site.bytes) },
+    )?;
+    Ok(array)
+}
+
+/// (auditfix #506) Writes `codes` (the count first in the list) with the count last, and on
+/// a failure puts the sites already written back: the title never runs a raised count with
+/// a `lea` still at its smaller array, nor half its `lea`s at each array.
+fn write_in_order(
+    codes: &[(&Site, Vec<u8>)],
+    mut write: impl FnMut(&Site, &[u8]) -> Patched,
+    mut restore: impl FnMut(&Site),
+) -> Result<(), String> {
+    let order = codes.iter().skip(1).chain(codes.iter().take(1));
+    let mut written: Vec<&Site> = Vec::new();
+    for (site, code) in order {
+        let done = write(site, code);
         if done != Patched::Done {
+            for site in written.into_iter().rev() {
+                restore(site);
+            }
             return Err(format!("{} at title+{:#x}: {done:?}", site.what, site.at));
         }
+        written.push(site);
     }
-    Ok(array)
+    Ok(())
+}
+
+/// Puts `bytes` back at `at` (code this module wrote over them).
+///
+/// # Safety
+/// `at..at + bytes.len()` is the title's mapped code and no thread runs it yet.
+#[cfg(windows)]
+unsafe fn restore(at: usize, bytes: &[u8]) {
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut old = 0;
+    // SAFETY: the caller's promise.
+    unsafe {
+        if VirtualProtect(at as *const _, bytes.len(), PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+            tracing::error!(at = %format_args!("{at:#x}"), "target pool: a site could not be put back");
+            return;
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len());
+        VirtualProtect(at as *const _, bytes.len(), old, &mut old);
+        FlushInstructionCache(GetCurrentProcess(), at as *const _, bytes.len());
+    }
 }
 
 #[cfg(test)]
@@ -185,6 +230,42 @@ mod tests {
         let pages = asked_pages(Some("1536")).unwrap();
         assert!(GROUP_4K <= u64::from(pages) * PAGE);
         assert!(pages <= MAX_PAGES);
+    }
+
+    /// (auditfix #506) The count goes last; a failed site puts back what was written.
+    #[test]
+    fn the_count_is_written_last_and_a_failure_undoes() {
+        let mut codes = vec![(&COUNT, count_code(0x6000))];
+        for site in &ARRAY_LEAS {
+            codes.push((site, retarget(site, 0x2000_0000).unwrap()));
+        }
+        let log = std::cell::RefCell::new(Vec::new());
+        let ok = write_in_order(
+            &codes,
+            |s, _| {
+                log.borrow_mut().push(("w", s.at));
+                Patched::Done
+            },
+            |s| log.borrow_mut().push(("r", s.at)),
+        );
+        assert!(ok.is_ok());
+        assert_eq!(log.borrow().last(), Some(&("w", COUNT.at)));
+        assert_eq!(log.borrow().len(), 5);
+        log.borrow_mut().clear();
+        let failing = ARRAY_LEAS[2].at;
+        let r = write_in_order(
+            &codes,
+            |s, _| {
+                log.borrow_mut().push(("w", s.at));
+                if s.at == failing { Patched::Failed("refused") } else { Patched::Done }
+            },
+            |s| log.borrow_mut().push(("r", s.at)),
+        );
+        assert!(r.is_err());
+        let log = log.into_inner();
+        assert!(!log.contains(&("w", COUNT.at)), "the count never raised");
+        let a = |i: usize| ARRAY_LEAS[i].at;
+        assert_eq!(log, [("w", a(0)), ("w", a(1)), ("w", a(2)), ("r", a(1)), ("r", a(0))]);
     }
 
     #[test]
