@@ -291,6 +291,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_NATIVE_BVH_BATCH", "Runs native ray tracing builds side by side instead of one by one."),
     ("VICTORY_NATIVE_BVH_FAST_TRACE", "Builds moving native ray tracing structures to trace fast, not build fast."),
     ("VICTORY_NATIVE_BVH_GPU_INSTANCES", "Builds native top-level instances on the card from title memory."),
+    ("VICTORY_NATIVE_BVH_POOLED", "Reuses native ray tracing build memory instead of making it each time."),
     ("VICTORY_NATIVE_BVH_REBUILD_REFITS", "Rebuilds a native ray tracing structure after this many refits."),
     ("VICTORY_NATIVE_BVH_REFIT", "Refits native ray tracing structures on update instead of rebuilding."),
     ("VICTORY_NATIVE_BVH_SAFE", "Keeps native ray tracing memory alive while the card may still read it."),
