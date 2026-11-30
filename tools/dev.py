@@ -160,7 +160,10 @@ def gpud_owns_card() -> dict | None:
 
 
 @contextlib.contextmanager
-def acquire_gpu_lock(tag: str, timeout_s: float = 4 * 3600.0) -> Iterator[None]:
+def acquire_gpu_lock(tag: str, timeout_s: float = 4 * 3600.0, clear_tests: bool = True) -> Iterator[None]:
+    """The gpu lock. Test runs on the card are stopped on taking it (`clear_card_tests`) unless `clear_tests` is
+    False: gpud taking the card back after a hand-over lets the runs it handed the card to finish
+    (`dev_gpud._drain_card_tests`) and stops only those still running after DRAIN_MAX_S."""
     if GPU_LOCK_HELD:
         yield
         return
@@ -173,7 +176,7 @@ def acquire_gpu_lock(tag: str, timeout_s: float = 4 * 3600.0) -> Iterator[None]:
         raise SystemExit(3)
     ensure_coord_dirs()
     with dev_throttle.hold_first_free([LOCKS_DIR / GPU_LOCK.name], tag, timeout_s):
-        if not builds_free():
+        if clear_tests and not builds_free():
             dev_throttle.clear_card_tests(LOCKS_DIR, tag, out=lambda line: print(line, flush=True))
         yield
 
@@ -1314,7 +1317,12 @@ def cmd_ask(args: argparse.Namespace) -> int:
         print("DEV ask FAIL reason=no_gpud")
         return 1
     began = time.monotonic()
-    dev_serve.queue_request(SERVE_DIR, req)
+    try:
+        dev_serve.queue_request(SERVE_DIR, req)
+    except dev_serve.UnsafeRequest as exc:
+        print(f"error: {exc}")
+        print("DEV ask FAIL reason=unsafe_value")
+        return 1
     if args.submit:
         note = "" if alive else " (no gpud alive now: it waits in the queue)"
         print(f"DEV ask SUBMITTED id={req['id']}{note}")
