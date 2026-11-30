@@ -298,6 +298,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_REMAP_TELL_JOINED", "Tells the GPU side once per run of remapped views, not per view."),
     ("VICTORY_RESET_ASIDE", "Resets finished lists on a separate thread, not the submitting one."),
     ("VICTORY_RESIDENCY_PRIORITY", "Render targets keep the card's memory before textures when it is full."),
+    ("VICTORY_RESIDENT_ASYNC", "New texture memory is made resident through the residency queue, not a blocking call."),
     ("VICTORY_RESIDENT_LINE_SKIP", "Skips the 30 s address-space walk behind the resident line (periodic hitches)."),
     ("VICTORY_RESULT_RING", "Returns card compare result space as soon as it is read."),
     ("VICTORY_ROOT_VIEW_MEMO", "Reuses a root view a list already bound and refreshed."),
