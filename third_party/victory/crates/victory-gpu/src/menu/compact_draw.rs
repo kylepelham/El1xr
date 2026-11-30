@@ -66,6 +66,17 @@ impl Painter {
         if let Some(&(_, first)) = l.tabs.first() {
             rule(&mut bm, l, l.list.x, first.bottom(), l.list.w, RULE);
         }
+        // The menu v2 has no tabs: where it is, in their place.
+        if let Some(crumb) = menu.crumb() {
+            let r = Rect {
+                x: l.list.x,
+                y: l.header.bottom() + px(4.0),
+                w: l.list.w,
+                h: px(size::TABS_H),
+            };
+            t.mid(&mut bm, C_TAB, &crumb, l.list.x + px(size::INSET), r, LABEL);
+            rule(&mut bm, l, l.list.x, r.bottom(), l.list.w, RULE);
+        }
         let lines = menu.compact_lines(model);
         for &(i, r) in &l.rows {
             let Some(line) = lines.get(i) else { continue };
@@ -177,7 +188,18 @@ impl Painter {
         let f = l.footer;
         rule(&mut bm, l, l.list.x, f.y, l.list.w, RULE);
         let mut x = l.list.x + px(size::INSET);
-        for (control, what) in super::player::hints(menu.hints.device, &menu.hints.hotkey) {
+        let status_w = menu.status.as_deref().map_or(0, |s| t.measure(C_LABEL, s).0 + px(22.0));
+        let hints = if menu.v2_view() {
+            super::v2::hints(menu.hints.device, &menu.hints.hotkey, menu.v2_typing(), menu.v2_enter(model))
+        } else {
+            super::player::hints(menu.hints.device, &menu.hints.hotkey)
+        };
+        for (control, what) in hints {
+            let w = t.measure(C_SMALL, &control).0 + px(6.0) + t.measure(C_SMALL, what).0;
+            // A toast takes the room it needs; the hints that would run under it wait.
+            if x + w > l.list.right() - px(size::INSET) - status_w {
+                break;
+            }
             t.mid(&mut bm, C_SMALL, &control, x, f, LABEL);
             x += t.measure(C_SMALL, &control).0 + px(6.0);
             t.mid(&mut bm, C_SMALL, what, x, f, SECONDARY);

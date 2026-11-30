@@ -452,13 +452,13 @@ fn tables_by_content() -> bool {
 
 /// (Neptune) `VICTORY_INDIRECT_RAW=2`: see `State::execute_indirect`.
 fn raw_all() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_RAW").is_some_and(|v| v == "2"))
+    static ON: victory_core::settings::Live = victory_core::settings::Live::new("VICTORY_INDIRECT_RAW", |v| u64::from(v == Some("2")));
+    ON.get_bool()
 }
 
 fn raw_indirect() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_RAW").is_some_and(|v| v == "1"))
+    static ON: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_INDIRECT_RAW");
+    ON.get_bool()
 }
 
 fn windows() -> bool {
@@ -1197,6 +1197,15 @@ fn held_skip_walk() -> bool {
 /// lets it go up anyway (`!room`, not an existing texture with reupload-when-full,
 /// not already prepared, and not allowed by bake room).
 #[inline]
+/// (lowmem #463, `VICTORY_FILL_FREE_PIECES`) Whether a texture the full card holds back is a
+/// placed one that fits in a free piece of the texture blocks (`crate::texpool::fill_free_fits`).
+fn fills_a_free_piece(view: &Option<View>) -> bool {
+    crate::texpool::fill_free_on()
+        && matches!(view, Some(View::Placed(false, resource, desc))
+            if crate::resource::placed_bytes_from(resource, crate::resource::first_mip(desc))
+                .is_some_and(crate::texpool::fill_free_fits))
+}
+
 const fn held_and_nothing_goes_up(
     room: bool,
     made: bool,
@@ -3187,6 +3196,34 @@ impl State {
         }
         // `VICTORY_HEAP_KEEP_BATCH`: what each slot's look found, applied after the makes.
         let mut ops = crate::heap_pass::batch::Ops::new(crate::heap_pass::batch::on(), slots.len());
+        // `VICTORY_HEAP_PASS_THREADS`: the views made on threads first (`pass_threads`), but
+        // those that make others stale, which are made below at their place. `heap.handle`
+        // as above, the heap object not being shared with threads.
+        use crate::descriptor::host::pass_threads;
+        let made_threads = pass_threads::threads_for(slots.len());
+        let beside = if made_threads > 1 && threads <= 1 && same.is_none() {
+            let (first, step, count) = (heap.start, heap.slot_stride() as u64, heap.count());
+            let handle_of = |index: u32| (step > 0 && index < count).then(|| first + u64::from(index) * step);
+            pass_threads::make(
+                &slots,
+                made_threads,
+                |index| handle_of(index).is_some_and(|h| host.heap_buffer_alone(h)),
+                |index| {
+                    let Some(handle) = handle_of(index) else {
+                        return (None, Look::Forget);
+                    };
+                    let record = crate::descriptor::record_at(handle);
+                    match host.mirror_heap_buffer(index, handle) {
+                        Some((view, resolved)) => (Some(record), heap_buffer_look(&view, resolved)),
+                        None => (Some(record), Look::Forget),
+                    }
+                },
+            )
+        } else {
+            Vec::new()
+        };
+        let threaded = !beside.is_empty();
+        let mut beside = beside.into_iter();
         let counts = crate::heap_pass_split::run(
             &slots,
             pre,
@@ -3196,6 +3233,10 @@ impl State {
             },
             |index| {
                 use crate::descriptor::host::slot_same;
+                if let Some((record, look)) = beside.next().flatten() {
+                    seen.set(record);
+                    return look;
+                }
                 let Some(handle) = heap.handle(index) else {
                     seen.set(None);
                     if let Some(s) = same.as_mut() {
@@ -3335,6 +3376,9 @@ impl State {
         drop(kept);
         times.spans = spanning.elapsed().as_micros() as u64;
         crate::heap_pass_split::line(slots.len(), all, net, threads, counts, copies, times);
+        if threaded {
+            pass_threads::line(made_threads);
+        }
         let textures_began = std::time::Instant::now();
         {
             let _hitch = crate::hitch::span(crate::hitch::Phase::HeapTextures);
@@ -3708,8 +3752,8 @@ impl State {
         let mut refused = 0;
         // Room again: the slots held back while the card was full are due
         // now (`full_card_pass`).
-        if room {
-            host.texture_slots_room(frame);
+        if room && crate::held_wake::may_wake() {
+            crate::held_wake::woke(host.texture_slots_room(frame));
         }
         // Slots whose texture's memory the runtime mapped, unmapped or
         // wrote since the last pass are due again.
@@ -3719,7 +3763,7 @@ impl State {
         host.texture_views_remade();
         // And with room, the textures whose upload left a held level
         // without the card's memory are uploaded again.
-        if room {
+        if room && crate::tiles::shrink::grown() {
             host.texture_slots_waiting(frame);
         }
         host.texture_sweep(heap, frame);
@@ -4057,6 +4101,9 @@ impl State {
             // had its colour only in the launches that entered the world
             // under the line. `VICTORY_REUPLOAD_WHEN_FULL=0`: refused, as
             // before.
+            // (`VICTORY_FILL_FREE_PIECES`) Held while this slot's texture is made only in a
+            // free piece of the texture blocks: it is that, or not made and held back.
+            let mut gap: Option<crate::texpool::FillFree> = None;
             if !room {
                 let reupload = reupload_when_full();
                 let made = reupload
@@ -4068,7 +4115,12 @@ impl State {
                 let prepared = is_ready;
                 // (`VICTORY_BAKE_ROOM=1`: a bake draw's own input is made all the same.)
                 let bake_room = crate::bake_fresh::room_lets(i < pinned);
-                if held_and_nothing_goes_up(room, made, reupload, prepared, bake_room) {
+                let held = held_and_nothing_goes_up(room, made, reupload, prepared, bake_room);
+                if held && fills_a_free_piece(&seen_view) {
+                    gap = Some(crate::texpool::FillFree::new());
+                }
+                // (`VICTORY_TEXTURE_SHRINK=1`: made anyway, with card memory for its small levels.)
+                if held && gap.is_none() && !crate::tiles::shrink::lets_new() {
                     if skip_walk {
                         HEAP_TEXTURES_HELD_SKIP.fetch_add(1, Ordering::Relaxed);
                     }
@@ -4205,6 +4257,17 @@ impl State {
                 }
             }
             laps.lap(Laps::STAGE);
+            if let Some(gap) = gap.take() {
+                let made = crate::resource::host_copy_made(resource);
+                gap.outcome(made);
+                if !made {
+                    refused += 1;
+                    if full_card_pass() {
+                        host.texture_slot_held(index, write, frame + most);
+                    }
+                    continue;
+                }
+            }
             // A texture view the host refuses removes the device: name it.
             static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !GONE.load(Ordering::Relaxed)
@@ -4390,8 +4453,8 @@ impl State {
     /// transparent surfaces so missed reflection rays under `BVH_NO_HIT=1` keep screen-space
     /// reflections instead of injecting sky white grain indoors. Water's layer is kept.
     fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
-        crate::ambient_day::raymiss_leave_out()
-            && !crate::ambient::reflections_traced()
+        (crate::ambient_day::raymiss_leave_out() && !crate::ambient::reflections_traced()
+            || crate::rt_frost::miss_left_out())
             && p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
             && matches!(self.miss_layer(p), crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
     }
@@ -4483,6 +4546,7 @@ impl State {
             crate::rt_diag::builder(false);
             crate::drop_why::set("ray-tracing structure builder off");
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::drop_split::dispatch_left_out();
             crate::drop_why::count_of("dispatch", self.pipeline);
             #[cfg(feature = "diagnostics")]
             {
@@ -6216,11 +6280,13 @@ impl State {
             );
             RT_SKIN_SKIPPED.fetch_add(1, Ordering::Relaxed);
             crate::drop_why::set("ray-only pass left out");
+            crate::drop_split::indirect_left_out();
             return false;
         }
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             crate::rt_diag::builder(false);
             crate::drop_why::set("ray-tracing structure builder off");
+            crate::drop_split::indirect_left_out();
             return false;
         }
         const DRAW: u32 = 0;
