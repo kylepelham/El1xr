@@ -1,6 +1,6 @@
 //! (hotswap #457) A live console on the serve channel (`crate::serve`, `dev.py live "<cmd>"`):
 //! straight to the running game, beside gpud's queue, one line in and the answer back.
-//! `VICTORY_LIVE_CONSOLE=1` (read at start, off by default); without it every line is refused.
+//! `VICTORY_LIVE_CONSOLE=1` (Live, off by default); without it every line is refused.
 //!
 //! Read-only commands run always:
 //! - `get VICTORY_X` the value in effect and when a change applies;
@@ -27,9 +27,9 @@ const WINDOW: Duration = Duration::from_secs(180);
 const MOST_PEEK: usize = 4096;
 const MOST_LISTED: usize = 64;
 
+/// Live: `dev.py ask --set VICTORY_LIVE_CONSOLE=1` turns it on in a running game.
 pub(crate) fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_LIVE_CONSOLE").is_ok_and(|v| v.trim() == "1"))
+    victory_core::settings::live_var("VICTORY_LIVE_CONSOLE").is_some_and(|v| v.trim() == "1")
 }
 
 /// The request gpud is measuring now and until when.
