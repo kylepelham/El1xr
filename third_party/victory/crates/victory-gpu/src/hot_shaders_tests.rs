@@ -127,3 +127,12 @@ fn keys_name_the_values_and_are_never_zero() {
     assert_eq!(a.0, values("1").0);
     assert_ne!(a.0, 0);
 }
+
+#[test]
+fn the_thread_cap_is_one_to_four_and_four_unless_set() {
+    assert_eq!(super::parse_threads(None), 4);
+    assert_eq!(super::parse_threads(Some("1")), 1);
+    assert_eq!(super::parse_threads(Some("0")), 1);
+    assert_eq!(super::parse_threads(Some("9")), 4);
+    assert_eq!(super::parse_threads(Some("x")), 4);
+}
