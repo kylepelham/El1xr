@@ -652,6 +652,7 @@ def status_lines(root: Path, train: Path = DEFAULT_TRAIN, last: int = 5) -> list
     if st.get("train_pending"):
         lines.append(f"train build {st['train_pending']} waiting: taken at the next session boundary")
     lines += dev_gpudstat.throughput_lines(root, st if alive else {}, [r for _, r in load_queue(root)])
+    lines += dev_gpudstat.six_hour_lines(root, st if alive else {})
     cur = None
     if sess.get("key"):
         cur = tuple(sess["key"][:2]) + (tuple(tuple(x) for x in sess["key"][2]),) + tuple(sess["key"][3:])
@@ -982,6 +983,22 @@ class Ledger:
     def __post_init__(self) -> None:
         self.crashes = {} if self.crashes is None else self.crashes
         self.empty = {} if self.empty is None else self.empty
+        # Deaths before the world, per restart set whatever the build snapshot (a new train build between two would
+        # otherwise buy a third launch): [(why, log)].
+        self.boot_deaths: dict = {}
+
+    def died_at_boot(self, key: tuple, why: str, log: str) -> int:
+        self.boot_deaths.setdefault(key, []).append((why, log))
+        return len(self.boot_deaths[key])
+
+    def boot_dead(self, key: tuple) -> str | None:
+        """Why this restart set is not launched again: it died before the world in two launches; else None."""
+        deaths = self.boot_deaths.get(key, [])
+        if len(deaths) < 2:
+            return None
+        return (f"the game died before the world in {len(deaths)} launches with restart {dict(key[2]) or 'none'} ("
+                + "; ".join(f"{why}, log {log}" for why, log in deaths[-2:])
+                + "): not launched again until the restart set changes or gpud restarts")
 
     def launched(self, key: tuple, bin_name: str, served: int, log: str) -> int:
         """Counts a group launch; how many in a row of this snapshot and set served nothing."""
@@ -1331,6 +1348,16 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
                 continue
             rc, reason = stopped(f"base session cannot start: {exc}", 1, launches)
             break
+        if kind == "group" and ledger.boot_dead(key):
+            why_dead = ledger.boot_dead(key)
+            ids = []
+            for p in pick_group(root, key, train):
+                r = dev_serve.read_json(p) or {"id": p.stem}
+                fail_request(root, r, why_dead)
+                p.unlink(missing_ok=True)
+                ids.append(r["id"])
+            out(f"DEV gpud: failed {', '.join(ids) or 'no request'}: {why_dead}")
+            continue
         if kind == "group" and ledger.dead(key, bin_dir.name):
             for p in pick_group(root, key, train):
                 fail_request(root, dev_serve.read_json(p) or {"id": p.stem},
@@ -1404,6 +1431,12 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
                 return f"train build {facts['train_pending']} waiting, idle {idle:.0f} s"
             if elapsed >= args.recycle_s:
                 return f"recycled after {args.recycle_s:.0f} s"
+            if elapsed - checked.get("held", -1e9) >= dev_gpudstat.HELD_SAMPLE_S:
+                # Idle with only held groups queued: the 6 h status counts it as `held`, not idle.
+                checked["held"] = elapsed
+                if held_groups(root, train, hold_s=args.group_hold_s):
+                    dev_serve._history(root, {"kind": "held", "t": round(time.time(), 1),
+                                              "s": dev_gpudstat.HELD_SAMPLE_S})
             return None
 
         if group is not None:
@@ -1531,6 +1564,10 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
             break
         if kind_end == "crash":
             n = ledger.crashed(key, bin_dir.name)
+            if kind == "group" and server.world_at is None:
+                b = ledger.died_at_boot(key, why, str(log_path))
+                out(f"DEV gpud: launch {launches} died before the world ({why}): "
+                    + ("its group gets one more launch" if b < 2 else "its group is failed, not launched again"))
             out(f"DEV gpud: launch {launches} crashed ({why}; request in hand {culprit or 'none'}); "
                 f"{bin_dir.name} with restart {dict(key[2]) or 'none'} crashed {n}x: carrying on")
             if kind == "base":

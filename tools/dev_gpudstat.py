@@ -134,3 +134,62 @@ def throughput_lines(root: Path, status: dict, queue: list[dict], now: float | N
     jobs = Counter(e.get("job") or "?" for e in queue)
     lines.append("queued per job: " + (", ".join(f"{j} {n}" for j, n in jobs.most_common()) or "none"))
     return lines
+
+
+# The 6 h view (`gpud --status`, coordinator 2026-11-30 22:10): where the wall went, by state, and served per hour.
+SIX_H_S = 6 * 3600.0
+WALL6 = {
+    "serving": ("serving",),
+    "boot": ("switching", "copying", "boot", "starting", "waiting for the gpu lock"),
+    "settle": ("settling", "holding never wanted"),
+    "exit": ("exiting", "ended"),
+    "idle": ("idle",),
+    "ram_refused": ("waiting for free RAM",),
+    "card_tests": ("waiting for card tests to end", "yielding to card tests"),
+}
+# gpud samples, this often, whether an idle base session idles because the only queued requests are held groups
+# (history lines {"kind": "held", "t", "s"}).
+HELD_SAMPLE_S = 10.0
+
+
+def six_hours(events: list[dict], status: dict, now: float, window_s: float = SIX_H_S) -> dict:
+    since = now - window_s
+    states = [e for e in events if e.get("kind") == "state"]
+    cur = _open_state(status, now)
+    if cur is not None:
+        states.append(cur)
+    wall: Counter = Counter()
+    first = now
+    for e in states:
+        t0, t1 = max(float(e["t0"]), since), min(float(e["t1"]), now)
+        if t1 > t0:
+            first = min(first, t0)
+            wall[next((k for k, v in WALL6.items() if e["state"] in v), "other")] += t1 - t0
+    held = sum(float(e.get("s") or 0) for e in events if e.get("kind") == "held" and float(e["t"]) >= since)
+    held = min(held, wall.get("idle", 0.0))
+    wall["idle"] = wall.get("idle", 0.0) - held
+    wall["held"] = held
+    hours = int(round(window_s / 3600.0))
+    per_h = [0] * hours
+    game = 0.0
+    for e in events:
+        if e.get("kind") != "request" or e.get("requeued") or float(e["t"]) < since:
+            continue
+        per_h[min(hours - 1, int((float(e["t"]) - since) // 3600.0))] += 1
+        game += float(e.get("served_s") or 0)
+    return {"wall": dict(wall), "covered_s": max(now - first, 0.0), "per_h": per_h, "served": sum(per_h),
+            "game_s": game}
+
+
+def six_hour_lines(root: Path, status: dict, now: float | None = None, window_s: float = SIX_H_S) -> list[str]:
+    now = time.time() if now is None else now
+    s = six_hours(read_history(root, now - window_s), status, now, window_s)
+    if not s["covered_s"] and not s["served"]:
+        return []
+    w = s["wall"]
+    keys = ("serving", "boot", "settle", "exit", "idle", "held", "ram_refused", "card_tests", "other")
+    return [f"last {window_s / 3600:.0f} h wall min (of {_min(s['covered_s'])}): "
+            + " ".join(f"{k} {_min(w.get(k, 0))}" for k in keys),
+            f"last {window_s / 3600:.0f} h served per hour, oldest first: "
+            + " ".join(str(n) for n in s["per_h"]) + f" ({s['served']} served, {_min(s['game_s'])} min inside "
+            "requests)"]

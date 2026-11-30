@@ -2478,3 +2478,69 @@ def test_ask_measures_only_when_asked_and_no_measure_wins(tmp_path, monkeypatch,
     assert asked("--priority", "diag") == 0.0
     assert asked("--measure", "20") == 20.0
     assert asked("--measure", "20", "--no-measure", "--priority", "diag") == 0.0
+
+
+def test_a_group_whose_game_dies_before_the_world_gets_one_retry_then_a_clear_failure(tmp_path, monkeypatch, capsys):
+    """lowmem, 2026-11-30 (gpud_6.log): a launch died exit_1 at 2.5 s, before the world."""
+    reqs = {}
+
+    def script(n, mon, game):
+        root = mon.server.root
+        if n == 1:
+            reqs["a"] = submit_at(root, time.time(), session=SESSION, settle="none")
+            serve_some(mon, game)
+            return {"boot_s": 28.0}
+        if n in (2, 3):
+            mon.feed("booting\n", 2.5)
+            return {"boot_s": 0.0, "died_s": 2.5, "died_why": "exit_1"}
+        (root / "stop").write_text("stop")
+        serve_some(mon, game, n=1)
+        return {"boot_s": 26.0}
+
+    rc, root, launches = daemon(tmp_path, monkeypatch, script)
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert [x["restart"] for x in launches] == [None, "1", "1", None], "one retry, then not launched again"
+    a = result(root, reqs["a"]["id"])
+    assert not a["ok"] and "died before the world in 2 launches with restart {'VICTORY_R': '1'}" in a["error"]
+    assert "exit_1" in a["error"] and "gpud_2.log" in a["error"] and "gpud_3.log" in a["error"]
+    assert "its group gets one more launch" in out and "its group is failed, not launched again" in out
+    ledger = dev_gpud.Ledger()
+    key = ("b", "s", (("VICTORY_R", "1"),))
+    ledger.died_at_boot(key, "exit_1", "l1")
+    assert ledger.boot_dead(key) is None
+    ledger.died_at_boot(key, "exit_1", "l2")
+    assert "l1" in ledger.boot_dead(key) and not ledger.dead(key, "other-snapshot"), "whatever the build snapshot"
+
+
+def test_the_six_hour_status_splits_the_wall_and_counts_served_per_hour(tmp_path):
+    import dev_gpudstat
+    root = tmp_path / "serve"
+    root.mkdir()
+    now = 100000.0
+    h = 3600.0
+    ev = [
+        {"kind": "state", "state": "boot", "t0": now - 7 * h, "t1": now - 6 * h + 60, "launch": 1},
+        {"kind": "state", "state": "settling", "t0": now - 6 * h + 60, "t1": now - 6 * h + 120, "launch": 1},
+        {"kind": "state", "state": "serving", "t0": now - 6 * h + 120, "t1": now - 3 * h, "launch": 1},
+        {"kind": "state", "state": "idle", "t0": now - 3 * h, "t1": now - 3 * h + 600, "launch": 1},
+        {"kind": "state", "state": "exiting", "t0": now - 3 * h + 600, "t1": now - 3 * h + 630, "launch": 1},
+        {"kind": "state", "state": "waiting for free RAM", "t0": now - 3 * h + 630, "t1": now - 2 * h, "launch": 2},
+        {"kind": "held", "t": now - 3 * h + 100, "s": 10.0},
+        {"kind": "held", "t": now - 3 * h + 110, "s": 10.0},
+        {"kind": "held", "t": now - 7 * h, "s": 10.0},
+    ] + [{"kind": "request", "t": now - 6 * h + 200 + i * 900, "served_s": 30.0} for i in range(4)] + [
+        {"kind": "request", "t": now - 100, "served_s": 60.0},
+        {"kind": "request", "t": now - 50, "requeued": True, "served_s": 5.0}]
+    (root / "history.jsonl").write_text("".join(json.dumps(e) + "\n" for e in ev))
+    status = {"state": "holding never wanted", "state_since": now - 2 * h, "launch": 3, "served": 0}
+    s = dev_gpudstat.six_hours(dev_gpudstat.read_history(root, now - 6 * h), status, now)
+    w = s["wall"]
+    assert w["boot"] == 60 and w["serving"] == 3 * h - 120 and w["exit"] == 30 and w["ram_refused"] == h - 630
+    assert w["held"] == 20 and w["idle"] == 580, "held samples come out of idle"
+    assert w["settle"] == 60 + 2 * h, "settling and the never wanted hold"
+    assert s["per_h"] == [4, 0, 0, 0, 0, 1] and s["served"] == 5 and s["game_s"] == 180
+    lines = dev_gpudstat.six_hour_lines(root, status, now=now)
+    assert lines[0].startswith("last 6 h wall min (of 360.0): serving 178.0 boot 1.0 settle 121.0 exit 0.5 idle 9.7 "
+                               "held 0.3 ram_refused 49.5")
+    assert lines[1] == "last 6 h served per hour, oldest first: 4 0 0 0 0 1 (5 served, 3.0 min inside requests)"
