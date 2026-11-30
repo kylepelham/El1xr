@@ -560,6 +560,8 @@ class Server:
         self.should_end = None
         self.defer = None
         self.requeue = None
+        # The never wanted hold (`dev_hold.Hold`, gpud sets it): changed only between requests.
+        self.hold = None
         # Where the last request left the player (`placement` of its script) while nothing since moved them; a
         # request placing them there again skips its script and settle when `same_spot` (gpud --no-same-spot).
         self.spot: str | None = None
@@ -647,6 +649,8 @@ class Server:
     def _line(self, line: str, elapsed: float) -> None:
         if self.fatal is None:
             self.fatal = dev_early.fatal_line(line)
+        if self.hold is not None:
+            self.hold.line(line)
         if self.world_at is None:
             m = dev_early.PACING_RE.search(line)
             if m and float(m.group(6)) >= dev_until.dev_stats.WORLD_DRAWS_MIN:
@@ -710,6 +714,14 @@ class Server:
     def _take(self, elapsed: float) -> None:
         paths = queued(self.root)
         for path in (self.pick(paths) if self.pick is not None else paths):
+            if self.hold is not None:
+                peek = read_json(path)
+                if peek is None:
+                    continue
+                if not self.hold.ready(peek, elapsed, self._send):
+                    self.status("holding never wanted")
+                    return
+                self.facts.update(self.hold.facts())
             taken = path.with_suffix(".taken")
             try:
                 os.replace(path, taken)
@@ -970,6 +982,9 @@ class Server:
     def _finish(self, error: str | None) -> None:
         job = self.job
         self._next(job, "done", self.elapsed)
+        if self.hold is not None:
+            job.result.update(self.hold.facts())
+            self.hold.served(job.req)
         job.result.update(ok=error is None, error=error, served_s=round(self.elapsed - job.started, 1),
                           at_s=round(self.elapsed, 1), log=self.facts.get("log"))
         if job.req.get("script"):
