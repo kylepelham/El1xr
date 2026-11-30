@@ -221,6 +221,7 @@ pub(super) const EXPERT: &[(&str, Apply)] = &[
     ("VICTORY_KEEP_VIEWS", Apply::Restart),
     ("VICTORY_KEYS", Apply::Restart),
     ("VICTORY_LAND_ASIDE", Apply::Restart),
+    ("VICTORY_LAND_RUNS", Apply::Live),
     ("VICTORY_LANE_CORE", Apply::Restart),
     ("VICTORY_LANE_MASK_WIDE", Apply::Retranslate),
     // Not live: how submissions are prepared against flights in the air (late copies, merges

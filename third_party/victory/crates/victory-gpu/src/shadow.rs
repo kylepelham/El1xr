@@ -31,6 +31,8 @@ mod build;
 mod builder_windows;
 /// (cpuhot, #469) `VICTORY_STREAM_COPY=1`: snapshots copied with streaming stores.
 pub(crate) mod stream_copy;
+/// (cpuhot, #469) `VICTORY_LAND_RUNS=1`: the copy-back opens title memory once per run of pieces.
+pub(crate) mod land_runs;
 mod placement;
 #[path = "shadow_pending.rs"]
 mod pending;
@@ -5620,6 +5622,13 @@ impl Shadow {
             // range, most of whose ranges differ nowhere, was most of the
             // work for small ranges.
             let (mut title, mut mask, mut runs) = (Vec::new(), Vec::new(), Vec::new());
+            // (`VICTORY_LAND_RUNS`) Title memory got ready once per run of adjacent pieces.
+            let by_run = land_runs::on();
+            if by_run {
+                for (lo, hi, pieces) in land_runs::runs(&differing, &deferred_mask) {
+                    land_runs::open(start + lo, hi - lo, pieces);
+                }
+            }
             for (idx, (at, n)) in differing.into_iter().enumerate() {
                 if deferred_mask.get(idx).copied().unwrap_or(false) {
                     continue;
@@ -5637,7 +5646,9 @@ impl Shadow {
                     continue;
                 };
                 let at = at + first;
-                crate::watch::writing(start + at, n);
+                if !by_run {
+                    land_runs::open(start + at, n, 1);
+                }
                 // Only the GPU's bytes (upstream #2009): the rest of the
                 // stretch is the title's as read, and a title write landing
                 // there since stays.
