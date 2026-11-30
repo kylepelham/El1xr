@@ -989,15 +989,25 @@ def test_status_stays_fresh_while_a_launch_makes_room_and_boots(tmp_path):
     s, _ = serve_server(tmp_path)
     mon = dev_gpud.Monitor(s, None)
     status = tmp_path / "serve" / "status.json"
+    s.clock = lambda: time.monotonic_ns()  # `updated` moves on every write
+
+    def until(pred, what):
+        """Waits (up to 30 s, the gate runs pytest beside builds) for `pred(status)`; no fixed sleeps."""
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            st = dev_serve.read_json(status)
+            if st is not None and pred(st):
+                return st
+            time.sleep(0.005)
+        raise AssertionError(what)
+
     with dev_gpud.heartbeat(mon, every_s=0.01):
-        time.sleep(0.1)
-        first = json.loads(status.read_text())
-        time.sleep(0.05)
-        assert json.loads(status.read_text())["updated"] > first["updated"], "rewritten while nothing is fed"
-        assert first["state"] == "starting"
+        first = until(lambda st: st["state"] == "starting", "the heartbeat writes 'starting'")
+        until(lambda st: st["updated"] > first["updated"], "rewritten while nothing is fed")
         mon.feed("mapped at 0x0\n", 1.0)
-        time.sleep(0.05)
-        assert json.loads(status.read_text())["state"] == "boot", "the server's own status from the first text"
+        until(lambda st: st["state"] == "boot", "the server's own status from the first text")
+        boot = until(lambda st: True, "")
+    assert dev_serve.read_json(status)["state"] == "boot" and boot["state"] == "boot", "no 'starting' after it"
 
 
 def test_gpud_taking_the_card_back_lets_handed_over_tests_finish_and_stops_only_hangers(tmp_path, monkeypatch):
