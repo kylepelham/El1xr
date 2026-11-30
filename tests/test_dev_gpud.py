@@ -911,3 +911,38 @@ def test_a_worktree_exe_older_than_its_last_commit_is_refused(tmp_path):
     os.utime(exe, (1000.0, 1000.0))
     assert dev_gpud.stale_build(tmp_path, 999.0) is None
     assert "older than" in dev_gpud.stale_build(tmp_path, 1001.0)
+
+
+def test_a_base_session_busy_with_live_asks_still_hands_the_card_to_waiting_tests(tmp_path, monkeypatch, capsys):
+    gate = {"waiting": False, "handed": 0}
+    monkeypatch.setattr(dev_gpud, "tests_waiting", lambda dev: [4242] if gate["waiting"] else [])
+
+    def let_run(*a):
+        gate["handed"] += 1
+        gate["waiting"] = False
+
+    monkeypatch.setattr(dev_gpud, "_let_tests_run", let_run)
+    monkeypatch.setattr(dev_gpud, "_drain_card_tests", lambda *a: None)
+    ids = []
+
+    def script(n, mon, game):
+        root = mon.server.root
+        if n == 1:
+            ids.extend(submit_at(root, time.time() + i, sets={"VICTORY_A": "1"}, settle="none")["id"] for i in range(200))
+            mon.feed(window(), 30.0)
+            t = 30.0
+            while not mon.ended and t < 400:
+                t += 1
+                gate["waiting"] = t >= 100
+                mon.feed(game.answer(), t)
+            assert mon.ended and "card tests waiting" in mon.ended["why"], mon.ended
+            assert t >= 30 + dev_gpud.TESTS_MIN_UP_S and t < 30 + dev_gpud.TESTS_MIN_UP_S + 30, t
+            assert mon.server.served, "it served live asks first"
+            return {"boot_s": 28.0}
+        (root / "stop").write_text("stop")
+        serve_some(mon, game, n=1)
+        return {"boot_s": 27.0}
+
+    rc, root, launches = daemon(tmp_path, monkeypatch, script)
+    assert rc == 0 and len(launches) == 2 and gate["handed"] == 1, capsys.readouterr().out
+    assert len(list((root / "queue").glob("*.json"))) > 40, "asks were still queued when it handed over"
