@@ -393,6 +393,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_VIEWS_REMADE_QUIET", "Applies mip view changes at once instead of waiting for idle."),
     ("VICTORY_VIEWS_REMADE_SAFE", "Shows a texture's new mip only once no list on the card can read it."),
     ("VICTORY_VIEW_CACHE_FAST", "View cache hits read textures without their lock."),
+    ("VICTORY_VIEW_CACHE_WIDE", "The global view cache keeps eight times as many views."),
     ("VICTORY_VIEW_MISS_DIAG", "Logs why fresh tables' views are made rather than copied."),
     ("VICTORY_VIEW_REPOINT", "Streamed textures left out by a neighbour show as soon as their data lands."),
     ("VICTORY_VOLUMETRICS_WIDE", "Water volumetrics run wave-wide on 32-lane cards (1 untiled, 2 all 3)."),
