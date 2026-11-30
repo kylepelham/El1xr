@@ -33,10 +33,12 @@ fn parse_parallel_refresh(value: Option<&str>) -> u8 {
 /// one after the other at each `Step::Texture`; `alt`: twenty seconds on,
 /// twenty seconds off, in turn).
 pub(crate) fn parallel_refresh() -> bool {
-    static MODE: OnceLock<u8> = OnceLock::new();
-    match *MODE.get_or_init(|| {
-        parse_parallel_refresh(std::env::var("VICTORY_PARALLEL_REFRESH").ok().as_deref())
-    }) {
+    // (hotswap) a Live cell: with `VICTORY_HOT_SWITCHES=1` a change applies at the next check
+    fn parse(value: Option<&str>) -> u64 {
+        u64::from(parse_parallel_refresh(value))
+    }
+    static MODE: victory_core::settings::Live = victory_core::settings::Live::new("VICTORY_PARALLEL_REFRESH", parse);
+    match MODE.get() as u8 {
         MODE_OFF => false,
         MODE_ON => true,
         _ => {
