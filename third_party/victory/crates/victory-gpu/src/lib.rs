@@ -21,9 +21,11 @@ mod capture;
 mod barrier_skip;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod card_share;
+mod no_card;
 mod card_skip_compare;
 mod card_sync_upload;
 #[cfg_attr(not(windows), allow(dead_code))]
+mod close_drop;
 mod cold_skip;
 pub mod console;
 #[cfg(windows)]
@@ -36,6 +38,9 @@ mod commit_rest;
 mod idle_rings;
 #[cfg(windows)]
 mod vram_cap;
+mod wait_mask;
+#[cfg(windows)]
+mod heap_pass_cap;
 #[cfg(windows)]
 mod targets_settle;
 #[cfg(windows)]
@@ -62,6 +67,10 @@ pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
 mod alloc_backoff;
+#[cfg(windows)]
+mod refusal_relief;
+#[cfg(windows)]
+mod upload_survive;
 #[cfg(windows)]
 mod stack_commit;
 #[cfg(windows)]
@@ -112,6 +121,9 @@ mod brlock;
 #[cfg(windows)]
 mod table_cbv_fast;
 mod table_prof;
+mod indirect_prof;
+#[cfg(windows)]
+mod table_miss;
 #[cfg(windows)]
 mod bake_watch;
 #[cfg(windows)]
@@ -130,6 +142,8 @@ mod consumer_gate;
 mod hang_watch;
 #[cfg(windows)]
 mod raw_watch;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod drop_split;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod drop_why;
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -197,6 +211,8 @@ mod screenshot;
 #[cfg(windows)]
 mod snap;
 #[cfg(windows)]
+pub mod serve;
+#[cfg(windows)]
 mod scratch_spare;
 #[cfg(windows)]
 mod indirect;
@@ -236,6 +252,8 @@ mod rt_bind;
 mod rt_diag;
 #[cfg(windows)]
 mod rt_hit_only;
+#[cfg(windows)]
+mod rt_frost;
 pub mod object;
 pub mod pipeline;
 #[cfg(windows)]
@@ -258,11 +276,14 @@ mod table_null;
 #[cfg(windows)]
 mod readable_once;
 #[cfg(windows)]
+mod reap_idle;
+#[cfg(windows)]
 mod dlss;
 #[cfg(windows)]
 pub mod framegen;
 #[cfg(windows)]
 mod dlssg;
+mod dlssg_status;
 #[cfg(windows)]
 mod streamline;
 #[cfg(windows)]
@@ -294,6 +315,7 @@ mod wave_more;
 mod zero_out;
 mod zero_fill;
 mod shadow_idle;
+mod shadow_under;
 #[cfg(windows)]
 mod face_watch;
 mod exposure_reset_skip;
@@ -317,6 +339,8 @@ pub mod bvh_premap;
 #[cfg(windows)]
 mod bvh_declare;
 #[cfg(windows)]
+mod bvh_refresh_once;
+#[cfg(windows)]
 mod skin_fill;
 #[cfg(windows)]
 mod ramline;
@@ -328,12 +352,16 @@ mod working_set_floor;
 mod shadow;
 #[cfg(windows)]
 mod copy_profile;
+#[cfg(windows)]
+mod copy_again;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod trace_va;
 #[cfg(windows)]
 mod refresh_prof;
 #[cfg(windows)]
 mod stale_batch;
+#[cfg(windows)]
+mod host_sweep_async;
 #[cfg(windows)]
 mod sweep_every;
 #[cfg(windows)]
@@ -365,6 +393,10 @@ mod title_waits;
 mod title_path;
 #[cfg(windows)]
 mod merge_runs;
+#[cfg(all(test, windows))]
+mod hot_switches_tests;
+#[cfg(windows)]
+mod hot_shaders;
 #[cfg(windows)]
 mod windowup;
 #[cfg(windows)]
@@ -403,6 +435,17 @@ mod wc_skip;
 mod default_back;
 #[cfg(windows)]
 mod machine_load;
+mod stall_test;
+#[cfg(windows)]
+mod ws_trim;
+#[cfg(windows)]
+mod cache_files;
+#[cfg(windows)]
+mod driver_quiet;
+#[cfg(windows)]
+mod residency_priority;
+#[cfg(windows)]
+mod held_wake;
 
 #[cfg(windows)]
 pub fn place_process() {
@@ -428,6 +471,8 @@ pub fn off_the_frames_cores() -> usize {
 pub use defrag::log_defrag_counters;
 #[cfg(windows)]
 pub use host::on_failure;
+#[cfg(windows)]
+pub use screenshot::request_photo;
 #[cfg(windows)]
 pub use inplace::{before_virtual_free, free_hook_on, free_with_eviction, note_err87, title_memory_freeing, title_memory_section, title_memory_view};
 #[cfg(windows)]

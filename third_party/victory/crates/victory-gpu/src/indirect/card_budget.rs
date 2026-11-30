@@ -48,11 +48,8 @@ pub(crate) fn on() -> bool {
 /// rides along the work in flight. One a list run that clamped (49 a frame
 /// in the batch 5 Part AA base runs).
 pub(crate) fn end_no_wait() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_BUDGET_END_NO_WAIT").is_some_and(|v| v == "1")
-            && !barrier_test_drops_waits()
-    })
+    static ON: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_BUDGET_END_NO_WAIT");
+    ON.get_bool() && !barrier_test_drops_waits()
 }
 
 /// (Diagnostics) `VICTORY_BARRIER_TEST=indirect` leaves the clamps' waits
