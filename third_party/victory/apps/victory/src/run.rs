@@ -245,12 +245,23 @@ pub fn run(
     // (avatarmanz/VIctory-7900XTX PR #449)
     #[cfg(windows)]
     if execute && let Some(load) = victory_loader::frame_rate::asked_load_rate() {
-        use victory_loader::frame_rate::{Patched, SITES, apply, change};
+        use victory_loader::frame_rate::{Patched, SITES, apply, apply_rush, asked_rush_rate, change, change_frame_time};
         use victory_loader::sim_target::playing_rate;
         let size = image.info().size_of_image as usize;
         let base = image.base();
+        // (loadfast) VICTORY_LOAD_RUSH=<rate>: the frame time at that rate
+        // until the first bake draw, the timers' step at the loading rate.
+        let rush = asked_rush_rate(load);
         // SAFETY: the image stays mapped and nothing of it has run yet.
-        let done = unsafe { apply(base, size, load, &SITES) };
+        let done = unsafe {
+            match rush {
+                Some(r) => apply_rush(base, size, load, r, &SITES),
+                None => apply(base, size, load, &SITES),
+            }
+        };
+        if let Some(r) = rush {
+            println!("frame rate: the title's frame time at {r} until its first bake draw, its timers' shortest step at 1/{load} (VICTORY_LOAD_RUSH)");
+        }
         let patched = done.iter().filter(|d| **d == Patched::Done).count();
         println!(
             "frame rate: the title's rate {load} while it loads, {} after ({patched} of {} reads of its setting patched)",
@@ -259,6 +270,15 @@ pub fn run(
         );
         if patched > 0 {
             std::thread::spawn(move || {
+                use std::sync::atomic::Ordering::Relaxed;
+                if let Some(r) = rush {
+                    while !victory_core::BAKE_SEEN.load(Relaxed) && !victory_core::LOADING_OVER.load(Relaxed) {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    // SAFETY: the title's image, mapped for the run.
+                    let changed = unsafe { change_frame_time(base, size, r, load, &SITES) };
+                    tracing::info!(rush = r, load, changed, "frame rate: loading rush over at the first bake draw, the title's frame time at the loading rate (VICTORY_LOAD_RUSH)");
+                }
                 while !victory_core::LOADING_OVER.load(std::sync::atomic::Ordering::Relaxed) {
                     std::thread::sleep(std::time::Duration::from_millis(250));
                 }

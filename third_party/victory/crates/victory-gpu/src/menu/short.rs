@@ -244,6 +244,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_LIMIT_EXITS", "Plain-jump compute loops test their limit at their exits."),
     ("VICTORY_LIST_VIEWS_KEEP_REF", "List-made views take no extra reference when the slot holds it."),
     ("VICTORY_LIVE_RESOLUTION", "Resolution, upscaler and quality change in game, without a restart."),
+    ("VICTORY_LOAD_RUSH", "Loading screen runs unlimited until the first skin bake."),
     ("VICTORY_LOG", "Log filter, such as info or debug."),
     ("VICTORY_LOOKUP_SPAN", "Finds big parent buffers past 64 buffers placed inside them."),
     ("VICTORY_LOOPS_WAVE", "Translates wave64 compute loops so each host wave branches together."),
