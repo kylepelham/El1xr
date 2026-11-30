@@ -1017,6 +1017,56 @@ def base_yields(root: Path, train: Path, ledger: Ledger, now: float | None = Non
 
 # The daemon ------------------------------------------------------------------------------------------------------------
 
+# How long a new gpud waits for one asked to stop (the `stop` file) to go before refusing to start.
+START_WAIT_S = 60.0
+
+
+def pid_running(pid) -> bool:
+    """Whether process `pid` still runs; True when that cannot be told (a pid of another user's process)."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return True
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED: it exists
+        try:
+            code = ctypes.c_ulong()
+            return not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)) or code.value == 259  # STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def start_blocker(root: Path, out=print, wait_s: float = START_WAIT_S, clock=time.monotonic, sleep=time.sleep,
+                  running=pid_running) -> dict | None:
+    """The status of a server or gpud a new gpud must not start beside, else None. A status that says stopped, or
+    whose pid has exited, blocks nothing (2026-11-30: a start seconds after a stop was refused while the old gpud's
+    status was still fresh); one asked to stop (the `stop` file) is waited for up to `wait_s`."""
+    began = clock()
+    said = False
+    while True:
+        st = dev_serve.server_alive(root)
+        if st is None or st.get("state") == "stopped" or not running(st.get("pid")):
+            return None
+        if not (root / "stop").exists() or clock() - began >= wait_s:
+            return st
+        if not said:
+            out(f"DEV gpud: waiting up to {wait_s:.0f} s for the stopping gpud (pid {st.get('pid')}) to exit")
+            said = True
+        sleep(1.0)
+
 
 def run_daemon(dev, args) -> int:
     """`dev.py gpud`: serve the queue until `--stop`, a fatal end or a driver reset. `dev` is tools/dev.py (its
@@ -1025,9 +1075,9 @@ def run_daemon(dev, args) -> int:
     d = dev_serve.dirs(root)
     train = Path(args.train)
     out = getattr(args, "out", None) or (lambda line: print(line, flush=True))
-    st = dev_serve.read_json(root / "status.json") or {}
-    if dev_serve.server_alive(root) is not None:
-        out(f"error: a server or gpud is alive already (pid {st.get('pid')}): `dev.py gpud --status`")
+    st = start_blocker(root, out)
+    if st is not None:
+        out(f"error: a server or gpud is alive already (pid {st.get('pid')}, {st.get('state')}): `dev.py gpud --status`")
         out("DEV gpud FAIL reason=running")
         return 1
     try:

@@ -219,7 +219,7 @@ def test_no_segment_lines_is_a_problem_not_a_crash():
     result = dev_live.analyse(arm_of(), "\n".join([frame_line(10, 30, 5), pacing_line(10, 33, 40)]))
     assert result["sets"] == {} and "schedule was not applied" in result["problems"][0]
     row = dev_verdict.live_verdict(result)
-    assert row["verdict"] == "INCONCLUSIVE"
+    assert row["verdict"] == "INVALID", "no segment applied: not judged, not read as inconclusive"
 
 
 def test_change_lines_of_one_segment_cluster_and_a_wrong_order_is_reported():
@@ -257,8 +257,19 @@ def test_verdicts_use_the_spread_of_repeats_as_the_noise_floor():
 def test_without_repeats_the_default_floors_apply_and_small_deltas_are_noise():
     sets = {"off": {}, "on": {"VICTORY_FOO": "1"}}
     rows, floor, sources = dev_verdict.set_verdicts(sets, "off", {1: rec(1, "off"), 2: rec(2, "on", fps=32.0)}, {})
-    assert sources == [] and floor == dev_verdict.DEFAULT_FLOOR
+    assert sources == [] and floor == {**dev_verdict.DEFAULT_FLOOR, "fps": 2.4}, "8% of the baseline's 30 fps"
     assert rows[0]["verdict"] == "INCONCLUSIVE" and rows[0]["why"][0] == "within noise"
+    rows, floor, _ = dev_verdict.set_verdicts(sets, "off", {1: rec(1, "off", fps=60.0), 2: rec(2, "on", fps=63.0)}, {})
+    assert floor["fps"] == 4.8 and rows[0]["verdict"] == "INCONCLUSIVE", "+3 fps at 60 is 5%: under the floor"
+    rows, _, _ = dev_verdict.set_verdicts(sets, "off", {1: rec(1, "off", fps=20.0), 2: rec(2, "on", fps=23.0)}, {})
+    assert rows[0]["verdict"] == "KEEP", "+3 fps at 20 is 15%: over it (the old 4 fps floor called it noise)"
+
+
+def test_a_set_whose_every_run_was_noisy_is_invalid():
+    sets = {"off": {}, "on": {"VICTORY_FOO": "1"}}
+    done = {1: rec(1, "off"), 2: rec(2, "on", fps=40.0), 3: rec(3, "on", fps=41.0)}
+    rows, _, _ = dev_verdict.set_verdicts(sets, "off", done, {}, {2: "others 2.0 cores", 3: "others 3.0 cores"})
+    assert rows[0]["verdict"] == "INVALID" and "every run noisy" in rows[0]["why"][0]
 
 
 def test_a_live_verdict_takes_its_floor_from_its_own_segments():
@@ -482,7 +493,7 @@ def test_a_run_that_never_launched_or_lost_the_driver_is_inconclusive_not_drop()
     done = {1: rec(1, "off"), 2: never, 3: reset, 4: rec(4, "half", fps=31.0), 5: rec(5, "broke", ok=False)}
     rows, _, _ = dev_verdict.set_verdicts(sets, "off", done, {})
     got = {r["set"]: r for r in rows}
-    assert got["on"]["verdict"] == "INCONCLUSIVE" and "02 prewarm failed (never launched)" in got["on"]["why"][0]
+    assert got["on"]["verdict"] == "INVALID" and "02 prewarm failed (never launched)" in got["on"]["why"][0]
     assert got["half"]["verdict"] == "INCONCLUSIVE", "judged on its one clean run (within noise)"
     assert any("03 driver reset during the run (4 -> 5)" in w for w in got["half"]["why"])
     assert got["broke"]["verdict"] == "DROP", "a run that launched and failed still drops its switch"

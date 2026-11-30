@@ -1721,9 +1721,9 @@ def write_verdict(
 def train_verdict(plan: dev_train.Plan, done: dict[int, dict[str, object]], train_dir: Path) -> int:
     text, rows, sources = write_verdict(plan, done, train_dir)
     print(text, end="")
-    counts = {v: sum(1 for r in rows if r["verdict"] == v) for v in ("KEEP", "DROP", "INCONCLUSIVE")}
+    counts = {v: sum(1 for r in rows if r["verdict"] == v) for v in ("KEEP", "DROP", "INCONCLUSIVE", "INVALID")}
     print(f"DEV train-verdict PASS rows={len(rows)} keep={counts['KEEP']} drop={counts['DROP']} "
-          f"inconclusive={counts['INCONCLUSIVE']} floors={'repeats' if sources else 'defaults'} "
+          f"inconclusive={counts['INCONCLUSIVE']} invalid={counts['INVALID']} floors={'repeats' if sources else 'defaults'} "
           f"verdict={train_dir / 'verdict.md'} (suggestions)")
     return 0
 
@@ -2496,9 +2496,9 @@ def build_parser() -> argparse.ArgumentParser:
                        help="One-request ABAB of a Live switch: one teleport and settle, then --segments segments of "
                             "--segment-s s, the switch A, B, A, B, ...; each segment measured and snapped "
                             "(tools/dev_abab.py). A|B when a value holds commas.")
-    p_ask.add_argument("--segments", type=int, default=dev_abab.SEGMENTS, help="With --abab: how many segments (4).")
+    p_ask.add_argument("--segments", type=int, default=dev_abab.SEGMENTS, help="With --abab: how many segments (8, plus a warm-up when not settled).")
     p_ask.add_argument("--segment-s", type=float, default=dev_abab.SEGMENT_S,
-                       help="With --abab: each segment's seconds (20; the first 5 s after a change are not measured).")
+                       help="With --abab: each segment's seconds (15; the first 5 s after a change are not measured).")
     p_ask.add_argument("--train", default=str(dev_gpud.DEFAULT_TRAIN),
                        help="With --abab: the train worktree whose settings table also tells Live switches.")
     p_ask.set_defaults(func=cmd_ask)
@@ -2595,7 +2595,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     mode.add_argument(
         "--verdict", action="store_true",
-        help="KEEP/DROP/INCONCLUSIVE per set (and live arm) against the baseline, with noise floors from same-set repeats.",
+        help="KEEP/DROP/INCONCLUSIVE/INVALID per set (and live arm) against the baseline, with noise floors from same-set repeats.",
     )
     mode.add_argument(
         "--all", action="store_true",

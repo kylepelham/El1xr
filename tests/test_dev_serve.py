@@ -135,8 +135,9 @@ def test_a_request_is_served_phase_by_phase_and_its_switches_undone(tmp_path):
     assert result["ok"] and result["settled"] and result["settle"] == "steady" and result["trainer"][0].startswith("trainer script: teleport=1,2,3 ok")
     assert result["snaps"] == [str(root / "results" / req["id"] / png.name)]
     assert result["measure"] == {"windows": 2, "secs": 10.0, "frames": 250, "fps": 25.0, "p50_ms": 33.0,
-                                 "p99_ms": 60.0, "max_ms": 140.0, "over100": 2, "draws": 1500}
+                                 "p99_ms": 60.0, "p99_med_ms": 55.0, "max_ms": 140.0, "over100": 2, "draws": 1500}
     assert result["phases_s"] == {"send": 1.0, "trainer": 2.0, "settle": 15.0, "snap": 2.0, "measure": 20.0}
+    assert result["launch_age_s"] >= 0, "how long the game had been in its world when the request began"
     assert game.answer() == "" or game.seen[-1] == ["set VICTORY_A="], "the switch goes back after the request"
     assert game.seen[-1] == ["set VICTORY_A="]
     assert any("request" in p and " ok in 40s" in p for p in printed), printed
