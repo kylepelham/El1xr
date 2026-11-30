@@ -170,6 +170,7 @@ def test_recover_answers_requests_left_in_hand(tmp_path):
 def server(tmp_path, root):
     s = dev_serve.Server(root, float("inf"), tmp_path / "snaps", {"log": "x"}, out=lambda line: None)
     s.ready = True
+    s.early_s = 0.0
     return s
 
 
@@ -611,6 +612,7 @@ def daemon(tmp_path, monkeypatch, script, dev_out=None):
     """dev.main(["gpud"]) with run_bench played by `script(n, mon, game) -> stats` for launch n (1-based); `dev_out`
     (a list) gets the dev module."""
     import contextlib
+    monkeypatch.setattr(dev_serve, "EARLY_S", 0.0)
     dev = load_dev()
     if dev_out is not None:
         dev_out.append(dev)
@@ -1595,3 +1597,72 @@ def test_session_grep_reads_the_log_once_from_world_up(tmp_path):
     assert got["a"]["lines"] == 1 and got["a"]["first"] == ["photo save late"]
     assert got["c"]["lines"] == 0 and (tmp_path / "results" / "c" / "session_grep.txt").read_text() == ""
     assert dev_session.session_grep(tmp_path / "gone.log", {"a": "x"}, tmp_path)["a"]["error"].startswith("log not")
+
+
+# Launch fixed costs: the free-roam check, the boot's streaming, the hold's state ---------------------------------------
+
+
+def test_free_roam_is_checked_two_seconds_after_the_world_and_a_measure_then_waits_for_streaming(tmp_path):
+    root = tmp_path / "serve"
+    s = server(tmp_path, root)
+    s.ready, s.early_s = False, dev_serve.EARLY_S
+    game = Game(root)
+    assert (dev_serve.READY_S, dev_serve.READY_RETRY_S, dev_serve.EARLY_S) == (2.0, 3.0, 20.0)
+    r = submit(root, sets={"VICTORY_A": "1"}, measure=5)
+    assert r["settle"] == "none"
+    s.feed(window(), 30.0)
+    s.feed("", 32.0)
+    game.answer()
+    s.feed(saved(png(tmp_path / "snaps" / "ready.png")), 33.0)
+    assert s.ready and s.job is not None, "taken 3 s after the world, not 11"
+    s.feed(game.answer(), 34.0)
+    s.feed("", 35.0)
+    assert s.job.phase == "settle" and s.job.result["settle"] == "streaming"
+    assert "after the world came up" in s.job.result["settle_why"]
+    for t, mbs in ((39.0, 90.0), (44.0, 10.0), (49.0, 9.0)):
+        s.feed(DS.format(mbs=mbs), t)
+    assert s.job.phase == "measure"
+    s.feed(pace(), 55.0)
+    s.feed(pace(), 60.0)
+    assert result(root, r["id"])["settled"]
+    game.answer()
+    late = submit(root, sets={"VICTORY_A": "1"}, measure=5)
+    s.feed(window(), 70.0)
+    s.feed(game.answer(), 71.0)
+    s.feed("", 72.0)
+    assert s.job.req["id"] == late["id"] and s.job.phase == "measure", "40 s after the world: no settle"
+    assert dev_serve.measures({"abab": {"name": "X"}}) and not dev_serve.measures({"snap": True})
+
+
+class _Hold:
+    def __init__(self):
+        self.go = False
+
+    def ready(self, req, elapsed, send):
+        return self.go
+
+    def line(self, line):
+        pass
+
+    def facts(self):
+        return {}
+
+
+def test_a_hold_that_settles_is_one_state_not_a_flicker_with_idle(tmp_path):
+    root = tmp_path / "serve"
+    now = [1000.0]
+    s = dev_serve.Server(root, float("inf"), tmp_path / "snaps", {"log": "x", "launch": 1}, out=lambda line: None,
+                         clock=lambda: now[0])
+    s.ready, s.early_s, s.hold = True, 0.0, _Hold()
+    submit(root, sets={"VICTORY_A": "1"}, snap=False)
+    s.feed(window(), 30.0)
+    for i in range(10):
+        now[0] += 0.5
+        s.feed("", 31.0 + i / 2)
+    assert json.loads((root / "status.json").read_text())["state"] == "holding never wanted"
+    s.hold.go = True
+    now[0] += 0.5
+    s.feed("", 40.0)
+    states = [json.loads(x)["state"] for x in (root / "history.jsonl").read_text().splitlines()
+              if json.loads(x)["kind"] == "state"]
+    assert states == ["boot", "holding never wanted"], states

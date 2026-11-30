@@ -59,6 +59,7 @@ def server(tmp_path, idle_s=300.0, ready=True):
     printed = []
     s = dev_serve.Server(tmp_path / "serve", idle_s, tmp_path / "snaps", {"log": "serve_1.log"}, out=printed.append)
     s.ready = ready
+    s.early_s = 0.0
     return s, printed
 
 
@@ -257,19 +258,19 @@ def test_requests_wait_for_free_roam_after_the_world(tmp_path):
     game = Game(root)
     req = ask(root, script="teleport=1,2,3")
     s.feed(window(), 30.0)
-    s.feed("", 35.0)
+    s.feed("", 31.5)
     assert not list((root / "inbox").glob("*.req")), "no check before world + ready_s"
-    s.feed("", 40.0)
+    s.feed("", 32.0)
     game.answer()
     assert game.seen[-1] == ["snap"]
-    s.feed(saved(png(tmp_path / "snaps" / "snap-1.png", letterbox=True)), 41.0)
-    assert not s.ready and s.job is None and "letterbox picture at 41s" in printed[-1]
+    s.feed(saved(png(tmp_path / "snaps" / "snap-1.png", letterbox=True)), 33.0)
+    assert not s.ready and s.job is None and "letterbox picture at 33s" in printed[-1]
     assert json.loads((root / "status.json").read_text())["state"] == "settling"
-    s.feed("", 50.0)
-    assert not list((root / "inbox").glob("*.req"))
-    s.feed("", 51.0)
+    s.feed("", 35.5)
+    assert not list((root / "inbox").glob("*.req")), "the next check READY_RETRY_S on"
+    s.feed("", 36.0)
     game.answer()
-    s.feed(saved(png(tmp_path / "snaps" / "snap-2.png")), 52.0)
+    s.feed(saved(png(tmp_path / "snaps" / "snap-2.png")), 37.0)
     assert s.ready and not s.cutscene and s.job.req["id"] == req["id"]
     assert [c["picture"] for c in s.ready_checks] == ["letterbox", "clear"]
 
@@ -468,6 +469,7 @@ def test_with_the_nudge_a_letterboxed_teleport_snap_is_a_cutscene(tmp_path):
     printed = []
     s = dev_serve.Server(tmp_path / "serve", 300, tmp_path / "snaps", {"log": "x", "nudge": True}, out=printed.append)
     s.ready = True
+    s.early_s = 0.0
     root = tmp_path / "serve"
     game = Game(root)
     s.feed(window(), 30.0)
