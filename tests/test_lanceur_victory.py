@@ -170,6 +170,7 @@ REGLAGES = {
     "VICTORY_TRAINER_VMCALL": "1",
     "VICTORY_HELPERS_ANY_CORE": "1",
     "VICTORY_MEMO_TEXTURE_GEN": "1",
+    "VICTORY_PHOTO_SAVE": "1",
     "VICTORY_MEMO_WIDE": "1",
     "VICTORY_SIM_FREE_STEP": "1",
     "VICTORY_SHADER_KEY_NORMAL": "1",
@@ -183,6 +184,25 @@ REGLAGES = {
     "VICTORY_SWEEP_ASYNC": "1",
     "VICTORY_MENU": "1",
     "VICTORY_MENU_PLAYER": "1",
+    "VICTORY_TRAINER_DIRECT": "1",
+    "VICTORY_TRAINER_EXTRAS": "1",
+    "VICTORY_TRAINER_NEVER_FLAG": "1",
+    "VICTORY_TRAINER_PLACE": "1",
+    "VICTORY_MENU_V2": "1",
+    "VICTORY_RT_REFLECT_BOUND": "1",
+    "VICTORY_PRIORITY_LIVE": "1",
+    "VICTORY_SHADOW_FAST": "1",
+    "VICTORY_KEEP_PER_LIST": "1",
+    "VICTORY_HOT_SWITCHES": "1",
+    "VICTORY_HOT_SHADERS": "1",
+    "VICTORY_DROP_SPLIT": "1",
+    "VICTORY_CLOSE_DROP": "1",
+    "VICTORY_ASK_OUTSIDE": "1",
+    "VICTORY_HEAP_MADE_STRIPES": "64",
+    "VICTORY_HEAP_PASS_THREADS": "4",
+    "VICTORY_REAL_OCCLUSION_STRICT": "1",
+    "VICTORY_REFUSAL_RELIEF": "1",
+    "VICTORY_UPLOAD_REFUSAL_SURVIVE": "1",
     "VICTORY_ASYNC_SUBMIT": "1",
 }
 # -Quality, par-dessus la table (lu dans le bloc `if ($Quality)` du lanceur).
@@ -884,3 +904,13 @@ def test_skip_build_fails_clearly_when_victory_exe_is_missing(tmp_path, faux_out
     assert fini.returncode != 0
     assert "-SkipBuild requested" in fini.stderr and "does not exist" in fini.stderr
     assert not journal.exists() or journal.read_text(encoding="utf-8").strip() == ""
+
+
+def test_a_run_leaves_the_calling_powershell_environment_as_it_found_it(tmp_path, faux_outil):
+    # Kyle runs the launcher twice in one console: -Dred, the game folder and the tuned set must not stay behind.
+    apres = ("; Write-Output ('after: dred=[' + $env:VICTORY_D3D12_DRED + '] game=[' + $env:VICTORY_GAME_DIR + "
+             "'] discord=[' + $env:VICTORY_DISCORD + '] target=[' + ($env:CARGO_TARGET_DIR -ne $null) + ']')")
+    fini, appels, _, _ = _lancer(tmp_path, faux_outil, commande="-Dred" + apres)
+    assert fini.returncode == CODE_SORTIE_VICTORY, fini.stderr
+    assert appels[-1].startswith("victory run"), appels
+    assert "after: dred=[] game=[] discord=[] target=[True]" in fini.stdout, fini.stdout

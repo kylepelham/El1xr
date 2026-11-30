@@ -25,6 +25,7 @@ mod no_card;
 mod card_skip_compare;
 mod card_sync_upload;
 #[cfg_attr(not(windows), allow(dead_code))]
+mod close_drop;
 mod cold_skip;
 pub mod console;
 #[cfg(windows)]
@@ -66,6 +67,10 @@ pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
 mod alloc_backoff;
+#[cfg(windows)]
+mod refusal_relief;
+#[cfg(windows)]
+mod upload_survive;
 #[cfg(windows)]
 mod stack_commit;
 #[cfg(windows)]
@@ -137,6 +142,8 @@ mod consumer_gate;
 mod hang_watch;
 #[cfg(windows)]
 mod raw_watch;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod drop_split;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod drop_why;
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -245,6 +252,8 @@ mod rt_bind;
 mod rt_diag;
 #[cfg(windows)]
 mod rt_hit_only;
+#[cfg(windows)]
+mod rt_frost;
 pub mod object;
 pub mod pipeline;
 #[cfg(windows)]
@@ -384,6 +393,10 @@ mod title_waits;
 mod title_path;
 #[cfg(windows)]
 mod merge_runs;
+#[cfg(all(test, windows))]
+mod hot_switches_tests;
+#[cfg(windows)]
+mod hot_shaders;
 #[cfg(windows)]
 mod windowup;
 #[cfg(windows)]
@@ -423,6 +436,16 @@ mod default_back;
 #[cfg(windows)]
 mod machine_load;
 mod stall_test;
+#[cfg(windows)]
+mod ws_trim;
+#[cfg(windows)]
+mod cache_files;
+#[cfg(windows)]
+mod driver_quiet;
+#[cfg(windows)]
+mod residency_priority;
+#[cfg(windows)]
+mod held_wake;
 
 #[cfg(windows)]
 pub fn place_process() {
@@ -448,6 +471,8 @@ pub fn off_the_frames_cores() -> usize {
 pub use defrag::log_defrag_counters;
 #[cfg(windows)]
 pub use host::on_failure;
+#[cfg(windows)]
+pub use screenshot::request_photo;
 #[cfg(windows)]
 pub use inplace::{before_virtual_free, free_hook_on, free_with_eviction, note_err87, title_memory_freeing, title_memory_section, title_memory_view};
 #[cfg(windows)]

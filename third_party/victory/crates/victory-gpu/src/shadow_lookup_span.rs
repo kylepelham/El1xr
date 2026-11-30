@@ -12,7 +12,8 @@
 //! ask ([`BIG`], kept beside the table under its write lock). The near walk is unchanged, so an
 //! ask the near walk answers is answered by the same buffer. In-place copies of big buffers are
 //! taken out by `in_place_take` through [`overlapping`] as well, so a buffer found this way is
-//! never left behind there. Read at start: the buffer an ask selects must not change mid-run.
+//! never left behind there. Read at start: the buffer an ask selects must not change mid-run,
+//! unless `VICTORY_HOT_SWITCHES=1` makes it live ([`overlapping`] then looks whatever it says).
 
 use std::collections::BTreeMap;
 use std::sync::RwLock;
@@ -27,8 +28,8 @@ const BIG_LEN: u64 = 1 << 20;
 static BIG: RwLock<BTreeMap<(u64, usize), u64>> = RwLock::new(BTreeMap::new());
 
 pub(super) fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LOOKUP_SPAN").is_some_and(|v| v == "1"))
+    static ON: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_LOOKUP_SPAN");
+    ON.get_bool()
 }
 
 /// The table's write lock held: a title buffer is at `start` (`len` bytes). The same key can
@@ -88,9 +89,11 @@ fn holding_in(
 }
 
 /// With the switch: the big title buffers overlapping `[at, end)`, whose in-place copies go
-/// with that memory.
+/// with that memory. With `VICTORY_HOT_SWITCHES=1` whatever the switch says now: a big buffer
+/// found while it was on keeps its in-place copy after it is turned off, and that copy must
+/// still go with its memory.
 pub(super) fn overlapping(at: u64, end: u64) -> Vec<(u64, usize)> {
-    if !on() {
+    if !on() && !victory_core::settings::hot::on() {
         return Vec::new();
     }
     let big = BIG.read().unwrap_or_else(|e| e.into_inner());

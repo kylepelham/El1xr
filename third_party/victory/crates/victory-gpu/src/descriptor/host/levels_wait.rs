@@ -153,7 +153,7 @@ impl super::HostHeap {
     /// A title write (not a draw's read) of slot `index` with `view`, of key
     /// `key`, that is to be made now: true if the slot goes on showing what
     /// it shows (noted as made from `key`; the caller leaves it).
-    pub(super) fn levels_wait(&self, made: &mut [u64], index: u32, key: u64, view: &View) -> bool {
+    pub(super) fn levels_wait(&self, made: &mut super::made_stripes::MadeLock<'_>, index: u32, key: u64, view: &View) -> bool {
         let n = frames();
         if n == 0 || self.sampler {
             return false;
@@ -177,7 +177,7 @@ impl super::HostHeap {
 
     /// [`super::HostHeap::levels_wait`] with the slot found to wait: until
     /// frame `frame`.
-    fn hold_levels(&self, made: &mut [u64], index: u32, key: u64, frame: u64) -> bool {
+    fn hold_levels(&self, made: &mut super::made_stripes::MadeLock<'_>, index: u32, key: u64, frame: u64) -> bool {
         {
             let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
             if pending.len() >= MOST {
@@ -410,7 +410,8 @@ mod tests {
         let (a, _) = host.upload_buffer(256).unwrap();
         let raw = windows::core::Interface::as_raw(&a) as usize;
         let (old, new) = (5u64 << 32 | 1, 6u64 << 32 | 2);
-        let mut made = vec![0u64; 8];
+        let records = crate::descriptor::host::made_stripes::Made::one(8);
+        let mut made = records.lock().unwrap();
         for i in [1, 2] {
             made[i] = old;
             heap.keep(i as u32, Some(a.clone()));

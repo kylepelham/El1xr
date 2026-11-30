@@ -26,9 +26,10 @@ pub const VAR: &str = "VICTORY_TRAINER_DIRECT";
 
 pub const CHEAT_TABLE: usize = 0x63b_6d10;
 /// Cheat table slots and the handlers they must point at (the image check).
-pub const CHEAT_SLOTS: [(usize, usize); 4] = [
+pub const CHEAT_SLOTS: [(usize, usize); 5] = [
     (2, CHEAT_HEAL),
     (4, CHEAT_WANTED_DOWN),
+    (6, CHEAT_WEATHER),
     (8, 0x301_3300),
     (15, 0x301_3470),
 ];
@@ -61,7 +62,94 @@ pub const LOAD_TIME: Duration = Duration::from_secs(3);
 pub const SPAWN_WAIT: Duration = Duration::from_secs(10);
 
 /// The first bytes of each function called, as in 1.0.2.1.
-pub const PROLOGUES: [(usize, &[u8]); 14] = [
+pub const REFILL_AMMO: usize = 0x4a8_ca20;
+pub const INFINITE_AMMO_ALL: usize = 0x4a9_0bd0;
+pub const INFINITE_CLIP: usize = 0x4a9_0c30;
+pub const IS_PED_ARMED: usize = 0x4a8_9230;
+/// IS_PED_ARMED's flags: any gun, melee or thrown.
+pub const ARMED_ANY: u64 = 7;
+
+pub const IS_MODEL_A_VEHICLE: usize = 0x446_0540;
+pub const HAS_MODEL_LOADED: usize = 0x446_95e0;
+pub const CLEAR_PLAYER_WANTED_LEVEL: usize = 0x3e8_3400;
+pub const VEHICLE_PED_IS_USING: usize = 0x4bf_5050;
+pub const SET_VEHICLE_FIXED: usize = 0x4a9_3300;
+pub const MOVE_RATE: usize = 0x4bd_6370;
+pub const CLEAR_MOVE_RATE: usize = 0x4bc_8270;
+pub const CHEAT_WEATHER: usize = 0x301_1cb0;
+/// How long the spawn waits for HAS_MODEL_LOADED before it spawns anyway. Called outside a
+/// script, the model request does not show as loaded (r31: 12 s at the house and never true),
+/// while the cheat spawn streams the model itself (r27e spawned after the fixed [`LOAD_TIME`]).
+pub const LOAD_MAX: Duration = Duration::from_secs(6);
+
+/// What a loading vehicle does now: wait, or spawn (saying whether the model showed as loaded).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoadStep {
+    Wait,
+    Spawn { loaded: bool },
+}
+
+pub fn load_step(elapsed: Duration, loaded: impl FnOnce() -> bool) -> LoadStep {
+    if elapsed < LOAD_TIME {
+        return LoadStep::Wait;
+    }
+    match loaded() {
+        true => LoadStep::Spawn { loaded: true },
+        false if elapsed >= LOAD_MAX => LoadStep::Spawn { loaded: false },
+        false => LoadStep::Wait,
+    }
+}
+/// Fast run's move rate, and how often never wanted clears the wanted level (ticks).
+pub const FAST_RATE: f32 = 1.45;
+pub const NEVER_WANTED_TICKS: u32 = 15;
+pub const MAX_WANTED: u64 = 5;
+pub const EXTRAS_VAR: &str = "VICTORY_TRAINER_EXTRAS";
+
+pub const PROLOGUES: [(usize, &[u8]); 25] = [
+    (
+        IS_MODEL_A_VEHICLE,
+        &[0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x83, 0x79, 0x10, 0x00],
+    ),
+    (
+        HAS_MODEL_LOADED,
+        &[0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x83, 0x79, 0x10, 0x00],
+    ),
+    (
+        CLEAR_PLAYER_WANTED_LEVEL,
+        &[0x56, 0x48, 0x83, 0xec, 0x30, 0x83, 0x79, 0x10, 0x00],
+    ),
+    (
+        VEHICLE_PED_IS_USING,
+        &[0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x83, 0x79, 0x10, 0x00],
+    ),
+    (
+        SET_VEHICLE_FIXED,
+        &[0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x83, 0x79, 0x10, 0x00],
+    ),
+    (
+        MOVE_RATE,
+        &[0x56, 0x48, 0x83, 0xec, 0x40, 0xc5, 0xf8, 0x29, 0x74, 0x24],
+    ),
+    (
+        CLEAR_MOVE_RATE,
+        &[0x56, 0x48, 0x83, 0xec, 0x30, 0x83, 0x79, 0x10, 0x00],
+    ),
+    (
+        REFILL_AMMO,
+        &[0x56, 0x48, 0x83, 0xec, 0x30, 0x83, 0x79, 0x10, 0x00],
+    ),
+    (
+        INFINITE_AMMO_ALL,
+        &[0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x83, 0x79, 0x10, 0x00],
+    ),
+    (
+        INFINITE_CLIP,
+        &[0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x83, 0x79, 0x10, 0x00],
+    ),
+    (
+        IS_PED_ARMED,
+        &[0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x83, 0x79, 0x10, 0x00],
+    ),
     (
         SET_PED_INTO_VEHICLE,
         &[0x56, 0x48, 0x83, 0xec, 0x40, 0x83, 0x79, 0x10, 0x00],
@@ -148,6 +236,24 @@ pub const WEAPONS: [(&str, u32); 39] = [
     ("TOOL_FLASHLIGHT", 0xc508_a0ca),
     ("TOOL_FUELCAN", 0x3ad8_6e4d),
 ];
+/// The give table holds loadouts, not weapons (27f: 569 items, 150 of them named `lo_*` by the
+/// shipped scripts' hash literals, no weapon name among them). Give weapon's words, each the
+/// mission default loadout the story scripts give the player (all in the 1.0.2.1 give table).
+pub const LOADOUTS: [(&str, &str); 10] = [
+    ("pistol", "lo_mission_default_pistol"),
+    ("revolver", "lo_mission_default_revolver_civilian"),
+    ("compact", "lo_mission_default_revolver_compact"),
+    ("smg", "lo_mission_default_smg_tactical"),
+    ("micro", "lo_mission_default_smg_micro"),
+    ("shotgun", "lo_mission_default_shotgun_pump"),
+    ("carbine", "lo_mission_default_carbine"),
+    ("rifle", "lo_mission_default_assault"),
+    ("sniper", "lo_coa_ship_sniper"),
+    ("rocket", "lo_coa_helis_rocket"),
+];
+/// `all`: one after another, the pistol last so it is in hand.
+pub const ALL_LOADOUTS: [&str; 5] = ["rocket", "sniper", "shotgun", "carbine", "pistol"];
+
 /// What Give weapon "all" gives: one of each kind a player carries.
 pub const ALL: [&str; 6] = [
     "PISTOL_SERVICE",
@@ -163,8 +269,9 @@ fn le(read: Read, at: usize, n: usize) -> Option<u64> {
     (b.len() == n).then(|| b.iter().rev().fold(0u64, |v, &x| v << 8 | u64::from(x)))
 }
 
+/// A Live switch: read on every use, so a live request can turn it on.
 pub fn enabled() -> bool {
-    std::env::var(VAR).is_ok_and(|v| v.trim() == "1")
+    victory_core::settings::live_var("VICTORY_TRAINER_DIRECT").is_some_and(|v| v.trim() == "1")
 }
 
 /// Whether the image is the one the addresses are for: the cheat table points at the pinned
@@ -192,6 +299,17 @@ pub fn weapons(v: &str) -> Vec<(&'static str, u32)> {
         return u32::from_str_radix(h, 16)
             .map(|h| vec![("", h)])
             .unwrap_or_default();
+    }
+    let word = v.to_ascii_lowercase().replace([' ', '-'], "_");
+    if word == "all" {
+        return ALL_LOADOUTS
+            .iter()
+            .filter_map(|w| LOADOUTS.iter().find(|(k, _)| k == w))
+            .map(|&(_, n)| (n, joaat(n)))
+            .collect();
+    }
+    if let Some(&(_, n)) = LOADOUTS.iter().find(|(k, _)| *k == word) {
+        return vec![(n, joaat(n))];
     }
     if v.eq_ignore_ascii_case("all") {
         return ALL
@@ -231,9 +349,15 @@ enum Want {
     Vehicle { key: u64, label: String, seat: bool },
     Seat,
     Weapons(Vec<(&'static str, u32)>),
+    Refill,
+    Infinite(bool),
     God(bool),
     Wanted(u64),
     Heal,
+    Repair,
+    NeverWanted(bool),
+    FastRun(bool),
+    NextWeather,
 }
 
 struct State {
@@ -242,6 +366,13 @@ struct State {
     wants: Vec<Want>,
     note: String,
     vehicle: Option<[u64; 2]>,
+    /// The outcome of the last request, for the trainer script's check (taken).
+    result: Option<Result<String, String>>,
+    /// The give table was written to the log and [`GIVE_TABLE_FILE`].
+    dumped: bool,
+    never_wanted: bool,
+    fast_run: bool,
+    ticks: u32,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
@@ -250,7 +381,25 @@ static STATE: Mutex<State> = Mutex::new(State {
     wants: Vec::new(),
     note: String::new(),
     vehicle: None,
+    result: None,
+    dumped: false,
+    never_wanted: false,
+    fast_run: false,
+    ticks: 0,
 });
+
+fn done(s: &mut State, ok: bool, line: &str) {
+    s.result = Some(if ok {
+        Ok(line.to_string())
+    } else {
+        Err(line.to_string())
+    });
+}
+
+/// The outcome of the last request since it was made, once (the trainer script's check).
+pub fn take_result() -> Option<Result<String, String>> {
+    lock(&STATE).result.take()
+}
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -258,6 +407,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 fn want(w: Want) {
     let mut s = lock(&STATE);
+    s.result = None;
     s.note = match &w {
         Want::Vehicle { label, .. } => format!("Loading {label}"),
         Want::Weapons(list) if list.is_empty() => "No such weapon".into(),
@@ -281,8 +431,26 @@ pub fn seat() {
     want(Want::Seat);
 }
 
+/// A weapon word or hash ([`weapons`]); `ammo` refills the weapon in hand, `infinite` /
+/// `infinite off` turns infinite ammo (all weapons, no reloads) on or off.
 pub fn give(v: &str) {
-    want(Want::Weapons(weapons(v)));
+    let t = v.trim().to_ascii_lowercase();
+    want(match t.as_str() {
+        "ammo" | "refill" => Want::Refill,
+        "infinite" | "infinite on" | "infinite ammo" => Want::Infinite(true),
+        "infinite off" | "finite" => Want::Infinite(false),
+        _ => Want::Weapons(weapons(v)),
+    });
+}
+
+/// Refills the weapon in hand.
+pub fn refill_ammo() {
+    want(Want::Refill);
+}
+
+/// Infinite ammo for every weapon, with no reloads.
+pub fn infinite_ammo(on: bool) {
+    want(Want::Infinite(on));
 }
 
 pub fn god(on: bool) {
@@ -295,6 +463,122 @@ pub fn wanted(level: u64) {
 
 pub fn heal() {
     want(Want::Heal);
+}
+
+/// Whether the image check passed (`None` before the first game tick ran it).
+pub fn ready() -> Option<bool> {
+    lock(&STATE).checked.as_ref().map(Result::is_ok)
+}
+
+/// `VICTORY_TRAINER_EXTRAS=1` (Live, with DIRECT): repair, never wanted, fast run, next weather.
+pub fn extras_enabled() -> bool {
+    enabled()
+        && victory_core::settings::live_var("VICTORY_TRAINER_EXTRAS")
+            .is_some_and(|v| v.trim() == "1")
+}
+
+/// Repairs the vehicle the player is in (or the last one spawned here) and heals the player.
+pub fn repair() {
+    want(Want::Repair);
+}
+
+/// Keeps the wanted level at 0 while on.
+pub fn never_wanted(on: bool) {
+    want(Want::NeverWanted(on));
+}
+
+/// The player runs [`FAST_RATE`] times as fast while on.
+pub fn fast_run(on: bool) {
+    want(Want::FastRun(on));
+}
+
+/// The game's next-weather cheat.
+pub fn next_weather() {
+    want(Want::NextWeather);
+}
+
+pub fn never_wanted_on() -> bool {
+    lock(&STATE).never_wanted
+}
+
+pub fn fast_run_on() -> bool {
+    lock(&STATE).fast_run
+}
+
+/// The extras by word (the trainer script's `extra=` step and a menu row): `repair`,
+/// `never wanted on|off`, `fast run on|off`, `next weather`.
+pub fn extra(v: &str) {
+    let t = v.trim().to_ascii_lowercase().replace(['_', '-'], " ");
+    if !extras_enabled() {
+        return fail(&format!("{t}: needs {EXTRAS_VAR}=1 and {VAR}=1"));
+    }
+    lock(&STATE).result = None;
+    let raw = v.trim();
+    if super::weapons::word(&t, raw) {
+        return;
+    }
+    if raw
+        .get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case("equip "))
+    {
+        super::survey::word(&format!("equip {}", &raw[6..]));
+        return;
+    }
+    if super::actions::word(&t, raw) {
+        return;
+    }
+    match t.as_str() {
+        "repair" | "fix" | "fix vehicle" => repair(),
+        "never wanted on" | "never wanted" => never_wanted(true),
+        "never wanted off" => never_wanted(false),
+        "fast run on" | "fast run" => fast_run(true),
+        "fast run off" => fast_run(false),
+        "next weather" | "weather" => next_weather(),
+        w if super::survey::word(w) => {}
+        _ => fail(&format!("{t}: want {}", EXTRAS.join(", "))),
+    }
+}
+
+pub const EXTRAS: &[&str] = &[
+    "survey weapons",
+    "survey vehicles",
+    "inventory",
+    "drop",
+    "fill clip",
+    "ammo max",
+    "infinite clip on",
+    "infinite clip off",
+    "infinite ammo on",
+    "infinite ammo off",
+    "engine on",
+    "road",
+    "flip",
+    "engine off",
+    "replace spawn on",
+    "replace spawn off",
+    "armour",
+    "invisible on",
+    "invisible off",
+    "repair",
+    "never wanted on",
+    "never wanted off",
+    "fast run on",
+    "fast run off",
+    "next weather",
+];
+
+/// Ends a request at once with `line` (the rows say it, the script's check fails).
+/// Ends the current request with `line` (from [`super::survey`]).
+pub fn report(ok: bool, line: &str) {
+    let mut s = lock(&STATE);
+    s.note = line.to_string();
+    done(&mut s, ok, line);
+}
+
+pub fn fail(line: &str) {
+    let mut s = lock(&STATE);
+    s.note = line.to_string();
+    done(&mut s, false, line);
 }
 
 /// What the last request did, for the rows.
@@ -352,6 +636,46 @@ unsafe fn vehicle_ref(base: usize, handle: u32) -> Result<[u64; 2], String> {
     Ok(r)
 }
 
+/// Sets the wanted level. 0 clears it the way the game's scripts do (CLEAR_PLAYER_WANTED_LEVEL,
+/// which also takes the stars off the HUD, then the level 0); the cap goes back to
+/// [`MAX_WANTED`] unless never wanted holds it at 0.
+///
+/// # Safety
+/// The checked image; on a title thread.
+unsafe fn clear_or_set_wanted(
+    base: usize,
+    p: [u64; 2],
+    level: u64,
+    never: bool,
+) -> Result<(), String> {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let cap = if never { 0 } else { MAX_WANTED.max(level) };
+        native(base, SET_MAX_WANTED_LEVEL, &[cap])?;
+        if level == 0 {
+            native(base, CLEAR_PLAYER_WANTED_LEVEL, &[p[0], p[1]])?;
+        }
+        native(base, SET_PLAYER_WANTED_LEVEL, &[p[0], p[1], level])?;
+    }
+    Ok(())
+}
+
+/// Whether the player is armed, and the refill of the weapon in hand.
+///
+/// # Safety
+/// The checked image; on a title thread.
+unsafe fn armed_and_refill(base: usize) -> (Result<bool, String>, Result<bool, String>) {
+    // SAFETY: the caller's contract.
+    let p = unsafe { player_ref(base) };
+    let armed = p.clone().and_then(|p| unsafe {
+        native(base, IS_PED_ARMED, &[p[0], p[1], ARMED_ANY]).map(|r| r[0] & 0xff != 0)
+    });
+    let refilled = p.and_then(|p| unsafe {
+        native(base, REFILL_AMMO, &[p[0], p[1]]).map(|r| r[0] & 0xff != 0)
+    });
+    (armed, refilled)
+}
+
 /// # Safety
 /// The checked image; on a title thread.
 unsafe fn put_in(base: usize, vehicle: [u64; 2]) -> String {
@@ -381,6 +705,85 @@ extern "C" fn put_id_back(_: usize, _: usize, _: usize) -> u64 {
         unsafe { (at as *mut u32).write(id) };
     }
     0
+}
+
+/// The weapon names of scripthook-vi nativedb `weapons.tsv` (CC BY 4.0), `_DESC` rows left out:
+/// what the give table's items are named by.
+const WEAPON_NAMES: &str = include_str!("names/weapons.txt");
+pub const GIVE_TABLE_FILE: &str = "trainer_give_table.txt";
+
+pub fn joaat(s: &str) -> u32 {
+    let mut h = 0u32;
+    for b in s.bytes() {
+        h = h.wrapping_add(u32::from(b.to_ascii_lowercase()));
+        h = h.wrapping_add(h << 10);
+        h ^= h >> 6;
+    }
+    h = h.wrapping_add(h << 3);
+    h ^= h >> 11;
+    h.wrapping_add(h << 15)
+}
+
+/// Item names a weapon (`PISTOL_SERVICE`) may have in the give table, most likely first.
+pub fn candidates(stem: &str) -> Vec<String> {
+    let mut v = vec![
+        format!("weapon_{}", stem.to_ascii_lowercase()),
+        format!("WEAPONSPEC_{stem}_DEFAULT"),
+        format!("WEAPONPRESET_{stem}_STANDARD"),
+        stem.to_string(),
+    ];
+    let mid = format!("_{stem}_");
+    v.extend(
+        WEAPON_NAMES
+            .lines()
+            .filter(|n| n.contains(&mid))
+            .map(str::to_string),
+    );
+    v
+}
+
+/// The give table's item for a weapon, by the first of its [`candidates`] in the table.
+pub fn item_for(stem: &str, table: &[u32]) -> Option<(String, u32)> {
+    candidates(stem)
+        .into_iter()
+        .map(|n| (joaat(&n), n))
+        .find(|(h, _)| table.contains(h))
+        .map(|(h, n)| (n, h))
+}
+
+/// Every name the give table's items may have: the weapon names and `weapon_<kind>` for each
+/// kind a `WEAPONSPEC_<KIND>_DEFAULT` names.
+fn known_names() -> Vec<String> {
+    let mut v: Vec<String> = WEAPON_NAMES.lines().map(str::to_string).collect();
+    v.extend(
+        WEAPON_NAMES
+            .lines()
+            .filter_map(|n| n.strip_prefix("WEAPONSPEC_")?.strip_suffix("_DEFAULT"))
+            .map(|k| format!("weapon_{}", k.to_ascii_lowercase())),
+    );
+    v
+}
+
+/// Writes the give table, named where a name is known, to [`GIVE_TABLE_FILE`]; a line for the log.
+fn dump_give_table(table: &[u32]) -> String {
+    let names: std::collections::HashMap<u32, String> =
+        known_names().into_iter().map(|n| (joaat(&n), n)).collect();
+    let text: String = table
+        .iter()
+        .map(|h| format!("{h:08x} {}\n", names.get(h).map_or("", String::as_str)))
+        .collect();
+    let named: Vec<&str> = table
+        .iter()
+        .filter_map(|h| names.get(h).map(String::as_str))
+        .collect();
+    let file = super::rawcall::cache_file().map(|p| p.with_file_name(GIVE_TABLE_FILE));
+    let wrote = file.as_ref().map(|f| std::fs::write(f, &text).is_ok());
+    format!(
+        "give table: {} items, {} named (written {wrote:?} to {file:?}); named: {}",
+        table.len(),
+        named.len(),
+        named.join(",")
+    )
 }
 
 /// The hashes of the title's give table.
@@ -581,9 +984,38 @@ pub fn tick() {
                 label,
                 seat,
                 since,
-            } if since.elapsed() >= LOAD_TIME => {
+            } if load_step(since.elapsed(), || {
+                native(base, HAS_MODEL_LOADED, &[key]).is_ok_and(|r| r[0] & 0xff != 0)
+            }) == LoadStep::Wait =>
+            {
+                s.phase = Phase::Loading {
+                    key,
+                    label,
+                    seat,
+                    since,
+                };
+            }
+            Phase::Loading {
+                key,
+                label,
+                seat,
+                since,
+            } => {
+                let loaded = native(base, HAS_MODEL_LOADED, &[key]).is_ok_and(|r| r[0] & 0xff != 0);
+                log.push(format!(
+                    "vehicle {label}: model {} after {} ms, cheat spawn",
+                    if loaded {
+                        "loaded"
+                    } else {
+                        "not shown as loaded (the spawn streams it)"
+                    },
+                    since.elapsed().as_millis()
+                ));
                 let at = (base + LAST_SPAWNED) as *mut u32;
-                at.write(at.read() | NO_HANDLE);
+                // Kept, the last handle makes the cheat spawn remove that vehicle first.
+                if !super::actions::replace_spawn() {
+                    at.write(at.read() | NO_HANDLE);
+                }
                 let r = call(base + SPAWN_VEHICLE, &[key]);
                 log.push(format!(
                     "vehicle {label} ({key:#018x}): spawn {:?}",
@@ -603,6 +1035,24 @@ pub fn tick() {
                         Ok(v) => {
                             s.vehicle = Some(v);
                             super::rawcall::note(None, Some(v));
+                            let placed = if super::place::on() {
+                                match player_ref(base) {
+                                    Ok(p) => {
+                                        let mut call = |hash: u64, a: &[u64]| {
+                                            let e = super::native_entry(hash)?;
+                                            // A scanned handler, on the title thread (the block's contract).
+                                            super::natives::invoke(e, a).ok()
+                                        };
+                                        super::place::place(&mut call, p, v)
+                                    }
+                                    Err(e) => format!("placement: {e}"),
+                                }
+                            } else {
+                                String::new()
+                            };
+                            if !placed.is_empty() {
+                                log.push(format!("vehicle {label}: {placed}"));
+                            }
                             let seated = if seat { put_in(base, v) } else { String::new() };
                             s.note = format!(
                                 "Spawned {label}{}",
@@ -624,9 +1074,13 @@ pub fn tick() {
                             format!("vehicle {label}: made, handle {h:#x}, {e}")
                         }
                     };
+                    let ok = !seat || line.contains("in the driver's seat");
+                    done(&mut s, ok, &line);
                     log.push(line);
                 } else if since.elapsed() > SPAWN_WAIT {
                     s.note = format!("{label} did not appear");
+                    let l = format!("{label} did not appear");
+                    done(&mut s, false, &l);
                     log.push(format!(
                         "vehicle {label}: no handle after {} s",
                         SPAWN_WAIT.as_secs()
@@ -643,9 +1097,26 @@ pub fn tick() {
                 Want::Vehicle { key, label, seat } => {
                     if !matches!(s.phase, Phase::Idle) {
                         s.note = "Still spawning the last one".into();
+                        done(&mut s, false, "still spawning the last one");
                         continue;
                     }
-                    let r = native(base, REQUEST_MODEL, &[key]);
+                    if !native(base, IS_MODEL_A_VEHICLE, &[key]).is_ok_and(|r| r[0] & 0xff != 0) {
+                        let l = format!(
+                            "vehicle {label} ({key:#018x}): not a vehicle model in this build, not spawned"
+                        );
+                        s.note = format!("{label} is not a vehicle here");
+                        done(&mut s, false, &l);
+                        log.push(l);
+                        continue;
+                    }
+                    let r = native(base, REQUEST_MODEL, &[key, 0]);
+                    if let Err(e) = &r {
+                        let l =
+                            format!("vehicle {label}: model request faulted ({e}), not spawned");
+                        done(&mut s, false, &l);
+                        log.push(l);
+                        continue;
+                    }
                     log.push(format!(
                         "vehicle {label} ({key:#018x}): model requested {:?}",
                         r.map(|_| ())
@@ -667,49 +1138,192 @@ pub fn tick() {
                         (_, Some(v)) => put_in(base, v),
                         (_, None) => "no vehicle spawned yet".into(),
                     };
+                    if !line.starts_with("seat once") {
+                        let ok = line.starts_with("in the driver");
+                        done(&mut s, ok, &line);
+                    }
                     s.note = line.clone();
                     log.push(format!("seat: {line}"));
                 }
                 Want::Weapons(list) => {
                     let table = give_table(&live_read, base);
+                    if !s.dumped && !table.is_empty() {
+                        s.dumped = true;
+                        log.push(dump_give_table(&table));
+                    }
                     let mut given = 0;
                     for (name, h) in &list {
-                        let listed = table.contains(h);
-                        let r = give_one(base, *h);
+                        let item = if name.is_empty() || name.starts_with("lo_") {
+                            Some((format!("{h:#010x}"), *h))
+                        } else {
+                            item_for(name, &table)
+                        };
+                        let Some((item, ih)) = item else {
+                            log.push(format!(
+                                "weapon {name}: no item for it in the give table ({} items)",
+                                table.len()
+                            ));
+                            continue;
+                        };
+                        let r = give_one(base, ih);
                         given += usize::from(r.starts_with("given"));
-                        log.push(format!(
-                            "weapon {name} {h:#010x} (in give table: {listed}): {r}"
-                        ));
+                        log.push(format!("weapon {name}: item {item} {ih:#010x}: {r}"));
                     }
+                    let (armed, refilled) = armed_and_refill(base);
+                    log.push(format!(
+                        "weapons: armed {armed:?}, ammo refilled {refilled:?}"
+                    ));
                     s.note = match list.len() {
                         0 => "No such weapon".into(),
                         n => format!("Gave {given} of {n}"),
                     };
+                    let l = format!("weapons given {given} of {}; armed {armed:?}", list.len());
+                    done(&mut s, given > 0 && armed == Ok(true), &l);
+                }
+                Want::Refill => {
+                    let (armed, refilled) = armed_and_refill(base);
+                    s.note = "Ammo refilled".into();
+                    let l = format!("armed {armed:?}, refilled {refilled:?}");
+                    done(&mut s, refilled.is_ok(), &l);
+                    log.push(format!("ammo: armed {armed:?}, refilled {refilled:?}"));
+                }
+                Want::Infinite(on) => {
+                    let r = player_ref(base).and_then(|p| {
+                        native(base, INFINITE_AMMO_ALL, &[p[0], p[1], u64::from(on)])?;
+                        native(base, INFINITE_CLIP, &[p[0], p[1], u64::from(on)])
+                    });
+                    s.note = format!("Infinite ammo {}", if on { "on" } else { "off" });
+                    let l = format!("infinite ammo {on}: {:?}", r.as_ref().map(|_| ()));
+                    done(&mut s, r.is_ok(), &l);
+                    log.push(l);
                 }
                 Want::God(on) => {
                     let r = player_ref(base).and_then(|p| {
                         native(base, SET_ENTITY_INVINCIBLE, &[p[0], p[1], u64::from(on)])
                     });
                     s.note = format!("God mode {}", if on { "on" } else { "off" });
-                    log.push(format!("god mode {on}: {:?}", r.map(|_| ())));
+                    let l = format!("god mode {on}: {:?}", r.as_ref().map(|_| ()));
+                    done(&mut s, r.is_ok(), &l);
+                    log.push(l);
                 }
                 Want::Wanted(level) => {
-                    let r = player_ref(base).and_then(|p| {
-                        native(base, SET_MAX_WANTED_LEVEL, &[level])?;
-                        native(base, SET_PLAYER_WANTED_LEVEL, &[p[0], p[1], level])
-                    });
+                    let never = s.never_wanted;
+                    let r =
+                        player_ref(base).and_then(|p| clear_or_set_wanted(base, p, level, never));
                     s.note = format!("Wanted level {level}");
-                    log.push(format!("wanted {level}: {:?}", r.map(|_| ())));
+                    let l = format!("wanted {level}: {:?}", r.as_ref().map(|_| ()));
+                    done(&mut s, r.is_ok(), &l);
+                    log.push(l);
+                }
+                Want::Repair => {
+                    let target = player_ref(base).and_then(|p| {
+                        let r = native(base, VEHICLE_PED_IS_USING, &[p[0], p[1], 0])?;
+                        Ok(if r[0] | r[1] != 0 {
+                            Some([r[0], r[1]])
+                        } else {
+                            None
+                        })
+                    });
+                    let vehicle = match target {
+                        Ok(Some(v)) => Some(("the vehicle in use", v)),
+                        _ => s.vehicle.map(|v| ("the last spawned vehicle", v)),
+                    };
+                    let healed = call(base + CHEAT_HEAL, &[]);
+                    let fixed = vehicle
+                        .map(|(what, v)| (what, native(base, SET_VEHICLE_FIXED, &[v[0], v[1]])));
+                    let l = format!(
+                        "repair: heal {:?}, {}",
+                        healed.as_ref().map(|_| ()),
+                        match &fixed {
+                            Some((what, r)) => format!("{what} fixed {:?}", r.as_ref().map(|_| ())),
+                            None => "no vehicle to fix".into(),
+                        }
+                    );
+                    let ok = matches!(fixed, Some((_, Ok(_))));
+                    s.note = if ok {
+                        "Vehicle repaired".into()
+                    } else {
+                        "No vehicle to repair".into()
+                    };
+                    done(&mut s, ok, &l);
+                    log.push(l);
+                }
+                Want::NeverWanted(on) => {
+                    s.never_wanted = on;
+                    let r = player_ref(base).and_then(|p| clear_or_set_wanted(base, p, 0, on));
+                    let flag = if super::wanted::on() {
+                        format!("; wanted component {:?}", super::wanted::apply(base, on))
+                    } else {
+                        String::new()
+                    };
+                    s.note = format!("Never wanted {}", if on { "on" } else { "off" });
+                    let l = format!("never wanted {on}: {:?}{flag}", r.as_ref().map(|_| ()));
+                    done(&mut s, r.is_ok(), &l);
+                    log.push(l);
+                }
+                Want::FastRun(on) => {
+                    s.fast_run = on;
+                    let r = player_ref(base).and_then(|p| {
+                        if on {
+                            native(
+                                base,
+                                MOVE_RATE,
+                                &[p[0], p[1], u64::from(FAST_RATE.to_bits())],
+                            )
+                        } else {
+                            native(base, CLEAR_MOVE_RATE, &[p[0], p[1]])
+                        }
+                    });
+                    s.note = format!("Fast run {}", if on { "on" } else { "off" });
+                    let l = format!("fast run {on}: {:?}", r.as_ref().map(|_| ()));
+                    done(&mut s, r.is_ok(), &l);
+                    log.push(l);
+                }
+                Want::NextWeather => {
+                    let r = call(base + CHEAT_WEATHER, &[]);
+                    s.note = "Weather changed".into();
+                    let l = format!("next weather: {:?}", r.as_ref().map(|_| ()));
+                    done(&mut s, r.is_ok(), &l);
+                    log.push(l);
                 }
                 Want::Heal => {
                     let r = call(base + CHEAT_HEAL, &[]);
                     s.note = "Healed".into();
-                    log.push(format!("heal: {:?}", r.map(|_| ())));
+                    let l = format!("heal: {:?}", r.as_ref().map(|_| ()));
+                    done(&mut s, r.is_ok(), &l);
+                    log.push(l);
                 }
             }
         }
     }
+    s.ticks = s.ticks.wrapping_add(1);
+    let (never, fast, tick) = (s.never_wanted, s.fast_run, s.ticks);
     drop(s);
+    if never || fast {
+        // SAFETY: the checked image, on the title thread that reads input.
+        unsafe {
+            if let Ok(p) = player_ref(base) {
+                if never && tick % NEVER_WANTED_TICKS == 0 {
+                    let _ = clear_or_set_wanted(base, p, 0, true);
+                    if super::wanted::on() {
+                        match super::wanted::apply(base, true) {
+                            // r33: the game clears the ignore-crimes flag again within a hold
+                            // period, so its rewrite alone is not news; a cleared level is.
+                            Ok(d) if !d.contains("level") && !d.contains("cap") => {}
+                            r => log.push(format!("never wanted hold: {r:?}")),
+                        }
+                    }
+                }
+                if fast {
+                    let _ = native(
+                        base,
+                        MOVE_RATE,
+                        &[p[0], p[1], u64::from(FAST_RATE.to_bits())],
+                    );
+                }
+            }
+        }
+    }
     for l in log {
         tracing::info!("mod menu: direct {l}");
         super::rawcall::note(Some(format!("direct {l}")), None);
@@ -721,12 +1335,58 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_vehicle_spawns_once_loaded_or_after_the_wait_even_when_never_shown_loaded() {
+        let s = Duration::from_secs;
+        assert_eq!(
+            load_step(s(1), || panic!("not asked before LOAD_TIME")),
+            LoadStep::Wait
+        );
+        assert_eq!(load_step(s(3), || true), LoadStep::Spawn { loaded: true });
+        assert_eq!(load_step(s(4), || false), LoadStep::Wait);
+        // r31: HAS_MODEL_LOADED never true outside a script; the spawn must still happen.
+        assert_eq!(
+            load_step(LOAD_MAX, || false),
+            LoadStep::Spawn { loaded: false }
+        );
+        assert!(LOAD_MAX + SPAWN_WAIT < Duration::from_secs(20));
+    }
+
+    #[test]
+    fn the_give_table_item_is_the_first_candidate_in_it() {
+        assert_eq!(joaat("WEAPONPRESET_PISTOL_SERVICE_STANDARD"), 0x6ad6_a697);
+        let spec = joaat("WEAPONSPEC_PISTOL_CIVILIAN_DEFAULT");
+        let table = [1, spec, joaat("weapon_pistol_civilian")];
+        assert_eq!(
+            item_for("PISTOL_CIVILIAN", &table).unwrap().0,
+            "weapon_pistol_civilian"
+        );
+        assert_eq!(
+            item_for("PISTOL_CIVILIAN", &[spec]).unwrap(),
+            ("WEAPONSPEC_PISTOL_CIVILIAN_DEFAULT".into(), spec)
+        );
+        assert_eq!(item_for("PISTOL_CIVILIAN", &[1, 2]), None);
+        assert!(known_names().iter().any(|n| n == "weapon_melee_bat"));
+        assert!(!WEAPON_NAMES.lines().any(|n| n.ends_with("_DESC")));
+    }
+
+    #[test]
     fn weapons_by_word_hash_or_all() {
-        assert_eq!(weapons("pistol"), vec![("PISTOL_SERVICE", 0x6ad6_a697)]);
+        assert_eq!(
+            weapons("pistol"),
+            vec![("lo_mission_default_pistol", 0x8db3_5c42)]
+        );
+        assert_eq!(
+            weapons("Carbine"),
+            vec![("lo_mission_default_carbine", 0x17f4_910c)]
+        );
+        assert_eq!(weapons("all").last().unwrap().1, 0x8db3_5c42);
+        for (_, n) in LOADOUTS {
+            assert!(n.starts_with("lo_"));
+        }
         assert_eq!(weapons("smg micro"), vec![("SMG_MICRO", 0x09c2_3e69)]);
         assert_eq!(weapons("RPG"), vec![("LAUNCHED_RPG", 0x48f1_a820)]);
         assert_eq!(weapons("0x25df60b3"), vec![("", 0x25df_60b3)]);
-        assert_eq!(weapons("all").len(), ALL.len());
+        assert_eq!(weapons("all").len(), ALL_LOADOUTS.len());
         assert!(weapons("bazooka").is_empty());
     }
 

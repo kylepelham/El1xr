@@ -36,7 +36,8 @@ crash fails them and any later request for the same build snapshot and set until
 
 Fairness. Live requests are served only in the base session, so a stream of session requests could starve them: a
 boundary picks the base session when the first queued request is live, when a live request has waited LIVE_MAX_WAIT_S,
-or after MAX_GROUPS_IN_ROW group launches in a row while one waits (`choose`).
+or after MAX_GROUPS_IN_ROW group launches in a row while one waits (`choose`). A session request the coordinator
+bumped beats these rules: the base session takes no more live requests and the next launch is its group.
 
 Caps. A launch has a time cap (a group: its seconds + --group-cap-s + its requests' worst cases + boots; the base:
 --recycle-s + 300). A request is taken only when its worst case (`worst_s`: every phase's own timeout plus its
@@ -68,8 +69,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import dev_abab
+import dev_fold
 import dev_gpudstat
+import dev_hold
 import dev_serve
+import dev_session
 import dev_until
 
 PRIORITIES = ("fps", "visual", "diag")
@@ -89,6 +93,17 @@ EMPTY_MAX = 2
 RAM_RETRY_S = 30.0
 # status.json is rewritten this often while a launch makes room and boots (`heartbeat`); well under ALIVE_S.
 HEARTBEAT_S = 5.0
+# A session whose machine stays under this much free commit for COMMIT_FLOOR_S is ended before Windows runs out
+# (one ran at 1.5 GB free, 2026-11-30); `ANYXBOXX_COMMIT_FLOOR_GB` sets it, 0 turns the watchdog off.
+COMMIT_FLOOR_GB = 2.5
+COMMIT_FLOOR_S = 10.0
+
+
+def commit_floor_gb() -> float:
+    try:
+        return float(os.environ.get("ANYXBOXX_COMMIT_FLOOR_GB", COMMIT_FLOOR_GB))
+    except ValueError:
+        return COMMIT_FLOOR_GB
 DEFER_MAX_S = 6 * 3600.0
 UNKNOWN_RE = re.compile(r"no setting is called (VICTORY_\w+)")
 # Game deaths that mean the card itself is in trouble (dev.py DEATH_LINES tokens): gpud stops on these.
@@ -115,6 +130,14 @@ def read_base_env(path: Path) -> dict[str, str]:
             raise GpudError(f"{path}:{n}: {raw!r} is not VICTORY_NAME=value")
         out[key] = value.strip().strip("'\"")
     return out
+
+
+def never_wanted_hold(overrides: dict[str, str], out) -> dev_hold.Hold | None:
+    """Every launch holds never wanted between its requests (`dev_hold`): the wanted HUD and police would pollute the
+    PNGs and numbers. It needs the trainer's direct rows (VICTORY_TRAINER_DIRECT=1, base.env)."""
+    if overrides.get("VICTORY_TRAINER_DIRECT", "").strip() != "1":
+        return None
+    return dev_hold.Hold(out)
 
 
 def launch_overrides(base_env: dict[str, str], cli: dict[str, str], restart: dict[str, str]) -> dict[str, str]:
@@ -145,6 +168,14 @@ def stale_build(build: Path, head_time: float, profile: str = "release") -> str 
         return (f"{exe} is older than {build}'s last commit: run `python tools/dev.py build` there first "
                 "(gpud launches the exe as it is)")
     return None
+
+
+def tree_of(req: dict, train: Path = DEFAULT_TRAIN) -> tuple[Path, bool]:
+    """A session request's build tree, and whether it is train (`dev_fold`)."""
+    build = (req.get("session") or {}).get("build")
+    path = build_dir(build, train)
+    same = str(path.resolve()).lower() == str(train.resolve()).lower() if path.exists() else False
+    return path, (build in (None, "", "train")) or same
 
 
 def is_session(req: dict) -> bool:
@@ -181,8 +212,17 @@ def load_queue(root: Path) -> list[tuple[Path, dict]]:
 
 
 def pick_live(root: Path, paths: list[Path]) -> list[Path]:
-    """What the base session may take: live requests, in serving order."""
-    return [p for p, r in load_queue(root) if not is_session(r) and p in paths]
+    """What the base session may take: live requests, in serving order; nothing while a bumped session request is
+    first, so the session ends (`base_end`) instead of serving the whole live backlog ahead of it."""
+    q = load_queue(root)
+    if bumped_session_first(q):
+        return []
+    return [p for p, r in q if not is_session(r) and p in paths]
+
+
+def bumped_session_first(q: list[tuple[Path, dict]]) -> bool:
+    """The coordinator bumped a session request to the front: it beats the live fairness rules (`choose`)."""
+    return bool(q) and is_session(q[0][1]) and bool(q[0][1].get("bumped"))
 
 
 def pick_group(root: Path, key: tuple, train: Path = DEFAULT_TRAIN) -> list[Path]:
@@ -562,6 +602,7 @@ class Group:
 
     def __post_init__(self) -> None:
         self.waiting: dict[str, dict] = {}
+        self.schedule = dev_session.Schedule()
 
     @classmethod
     def of(cls, root: Path, key: tuple, train: Path = DEFAULT_TRAIN) -> Group:
@@ -581,8 +622,12 @@ class Group:
         for c in specs:
             if c.event not in merged or c.after_s > merged[c.event].after_s:
                 merged[c.event] = c
-        return cls(root, key, train, dev_until.Until(list(merged.values())) if merged else None,
-                   max((float(r["session"].get("seconds") or 0) for r in reqs), default=0.0))
+        times = [t for r in reqs for t in dev_session.times_of(r)]
+        g = cls(root, key, train, dev_until.Until(list(merged.values())) if merged else None,
+                max([float(r["session"].get("seconds") or 0) for r in reqs] + [dev_session.least_seconds(times)],
+                    default=0.0))
+        g.schedule = dev_session.Schedule(times)
+        return g
 
     def defer(self, result: dict, req: dict) -> bool:
         if not is_session(req):
@@ -591,6 +636,7 @@ class Group:
         d.mkdir(parents=True, exist_ok=True)
         dev_serve.write_whole(d / "partial.json", json.dumps(result, indent=1))
         self.waiting[req["id"]] = {"result": result, "req": req}
+        self.schedule.add(dev_session.times_of(req))
         return True
 
     def done(self, elapsed: float, fits=None) -> bool:
@@ -598,7 +644,7 @@ class Group:
         left = pick_group(self.root, self.key, self.train)
         if fits is not None:
             left = [p for p in left if fits(dev_serve.read_json(p) or {})]
-        if left:
+        if left or self.schedule.pending:
             return False
         if self.until is not None and self.until.ended is None:
             return False
@@ -606,10 +652,18 @@ class Group:
 
     def finish(self, session: dict, error: str | None = None, culprit: str | None = None) -> list[str]:
         """Answers each served request of the group with the launch's numbers; the ids. With `error` (the game
-        died), `culprit` is the request in hand then: it keeps `error`, the others say they died with it."""
+        died), `culprit` is the request in hand then: it keeps `error`, the others say they died with it.
+        Each also gets its --grep over the whole launch log (`session_grep`) and its --snaps-at PNGs (`dev_session`)."""
+        greps = dev_session.session_grep(Path(session["log"]), {
+            rid: w["req"].get("grep") for rid, w in self.waiting.items()}, self.root / "results") if session.get(
+            "log") else {}
         for rid, w in self.waiting.items():
             r = dict(w["result"])
             r["session"] = session
+            if rid in greps:
+                r["session_grep"] = greps[rid]
+            if dev_session.times_of(w["req"]):
+                r["session_snaps"] = self.schedule.answer(w["req"], self.root / "results" / rid)
             if error:
                 mine = error if culprit in (None, rid) else (
                     f"game died in group with {culprit} ({error}); this request was served before it: resubmit")
@@ -628,11 +682,16 @@ class Monitor:
 
     poll_s = dev_serve.Server.poll_s
 
-    def __init__(self, server: dev_serve.Server, group: Group | None):
+    def __init__(self, server: dev_serve.Server, group: Group | None, commit_free=None):
         self.server = server
         self.group = group
         self.fed = threading.Event()
         self.fed_lock = threading.Lock()
+        self.low_since: float | None = None
+        if commit_free is None:
+            import dev_throttle
+            commit_free = dev_throttle.commit_free_gb
+        self.commit_free = commit_free
 
     @property
     def ended(self) -> dict | None:
@@ -647,7 +706,28 @@ class Monitor:
                 self.fed.set()
         if self.group is not None and self.group.until is not None:
             self.group.until.feed(text, elapsed)
-        return self.server.feed(text, elapsed)
+        why = self.server.feed(text, elapsed)
+        if self.group is not None:
+            self.group.schedule.feed(text, elapsed, self.server)
+        return why or self._commit_floor(elapsed)
+
+    def _commit_floor(self, elapsed: float) -> str | None:
+        """Ends the session (the request in hand failed, named) once free commit has stayed under the floor for
+        COMMIT_FLOOR_S: the game, builds and tests would otherwise hit "out of memory" together."""
+        floor = commit_floor_gb()
+        free = self.commit_free() if floor > 0 else None
+        if free is None or free >= floor:
+            self.low_since = None
+            return None
+        if self.low_since is None:
+            self.low_since = elapsed
+        if elapsed - self.low_since < COMMIT_FLOOR_S or self.server.ended is not None:
+            return None
+        why = f"free commit {free:.1f} GB, under the {floor:g} GB floor for {elapsed - self.low_since:.0f} s"
+        self.server.out(f"DEV gpud: ending the session: {why}")
+        self.server.abandon(f"the session was ended: {why}")
+        self.server.ended = {"how": "until", "why": why, "at_s": round(elapsed, 1)}
+        return "until"
 
 
 @contextlib.contextmanager
@@ -777,11 +857,20 @@ def choose(root: Path, train: Path, ledger: Ledger, now: float | None = None) ->
     group = next_group(root, train)
     if group is None:
         return None
+    if bumped_session_first(load_queue(root)):
+        return group
     wait = oldest_live_wait(root, now)
     if wait is not None and (not session_first(root) or wait >= LIVE_MAX_WAIT_S
                              or ledger.groups_in_row >= MAX_GROUPS_IN_ROW):
         return None
     return group
+
+
+def base_yields(root: Path, train: Path, ledger: Ledger, now: float | None = None) -> bool:
+    """Whether the base session ends for a session request: as `choose` would decide now. A base session started
+    for a live request that waited too long serves the overdue live requests first (2026-11-30 17:18: it ended
+    at once, was chosen again, and booted 10+ times without serving anything)."""
+    return session_first(root) and choose(root, train, ledger, now) is not None
 
 
 # The daemon ------------------------------------------------------------------------------------------------------------
@@ -935,7 +1024,24 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
     ledger = ledger if ledger is not None else Ledger()
     known = getattr(bins, "known", None) or Known()
     bins.known = known
+    kinds, seen = dev_fold.Kinds(), set()
+
+    def fold_now() -> None:
+        """Live restart switches of new session requests become per-request sets (dev_fold), unless --no-fold."""
+        if not getattr(args, "no_fold", False):
+            dev_fold.fold_queue(root, lambda r: tree_of(r, train), kinds, seen, out)
+
+    def unfold(result, req) -> bool:
+        """A folded switch the game refused as not Live: the request goes back to the queue asked at boot."""
+        if not dev_fold.refused_not_live(result, req):
+            return False
+        dev_serve.write_whole(root / "queue" / f"{req['id']}.json", json.dumps(dev_fold.unfold(req), indent=1))
+        (root / "queue" / f"{req['id']}.taken").unlink(missing_ok=True)
+        out(f"DEV gpud: request {req['id']}: the game refused {', '.join(req['folded'])} live; queued again at boot")
+        return True
+
     while True:
+        fold_now()
         if (root / "stop").exists():
             rc, reason = stopped("stopped by `dev.py gpud --stop`", 0, launches)
             break
@@ -1010,6 +1116,9 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
                  "base_env": base_env}
         server = dev_serve.Server(root, float("inf"), snap_dir, facts, out=out, ready_s=args.ready_s)
         server.same_spot = not args.no_same_spot
+        server.hold = never_wanted_hold(overrides, out)
+        if server.hold is None:
+            facts["never_wanted_off"] = "VICTORY_TRAINER_DIRECT is not 1 in this launch (base.env)"
         if key[1] != dev_serve.SERVE_SAVE:
             server.ready = True
         checked = {"at": -1e9}
@@ -1026,7 +1135,8 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
         def base_end(elapsed: float, server=server, facts=facts) -> str | None:
             if (root / "stop").exists():
                 return "stop requested"
-            if session_first(root):
+            fold_now()
+            if base_yields(root, train, ledger):
                 return "a session request is next"
             if tests_turn(elapsed):
                 return f"card tests waiting (pids {facts['tests_waiting']})"
@@ -1052,9 +1162,14 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
             def fit(req: dict, server=server, cap=cap) -> bool:
                 return fits(req, server.elapsed, cap)
 
-            server.pick = lambda paths, key=key, fit=fit: [
-                p for p in pick_group(root, key, train) if fit(dev_serve.read_json(p) or {})]
+            def pick_in_group(paths, key=key, fit=fit, group=group) -> list[Path]:
+                fold_now()
+                return [] if group.schedule.asked else [
+                    p for p in pick_group(root, key, train) if fit(dev_serve.read_json(p) or {})]
+
+            server.pick = pick_in_group
             server.defer = group.defer
+            server.requeue = unfold
             server.should_end = lambda el, group=group, fit=fit: (
                 "stop requested" if (root / "stop").exists() else "group served" if group.done(el, fit) else None)
         else:
@@ -1068,6 +1183,7 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
             def pick_base(paths, fit=fit, exe=exe, name=bin_dir.name, server=server) -> list[Path]:
                 if tests_turn(server.elapsed):
                     return []
+                fold_now()
                 out_paths = []
                 for p in pick_live(root, paths):
                     r = dev_serve.read_json(p) or {}
@@ -1080,6 +1196,8 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
                 return out_paths
 
             def requeue(result, req, name=bin_dir.name) -> bool:
+                if unfold(result, req):
+                    return True
                 unknown = only_unknown(result)
                 if is_session(req) or not unknown:
                     return False
