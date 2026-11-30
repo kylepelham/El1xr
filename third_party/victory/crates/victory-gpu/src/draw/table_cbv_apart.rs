@@ -133,7 +133,19 @@ fn validity(by_epoch: bool, reset_gen: u64, n: u64) -> u64 {
 }
 
 pub(crate) fn log(frames: f64) {
-    if !victory_shader::emit::table_cbvs_apart() || frames <= 0.0 {
+    if !victory_shader::emit::table_cbvs_apart() {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        let asked = std::env::var_os("VICTORY_TABLE_CBV_APART").is_some_and(|v| v == "1");
+        if let Some(why) = shadowed(
+            asked,
+            victory_shader::emit::constants_raw(),
+            victory_shader::emit::heap_buffer_address(),
+        ) {
+            SAID.call_once(|| tracing::warn!("{why}"));
+        }
+        return;
+    }
+    if frames <= 0.0 {
         return;
     }
     let [made, found, binds, left] = STATS.each_ref().map(|n| n.swap(0, Relaxed) as f64 / frames);
@@ -164,5 +176,36 @@ mod tests {
     #[test]
     fn the_switch_is_live() {
         victory_core::settings::check_live("VICTORY_TABLE_CBV_APART_KEEP", "1", keep_on, false, true);
+    }
+}
+
+/// Why `VICTORY_TABLE_CBV_APART=1`, asked for, does nothing: the switches
+/// that read table constant buffers their own way turn it off (the
+/// launcher sets `VICTORY_PORT_CBV=1`).
+fn shadowed(asked: bool, port_cbv: bool, buffer_address: bool) -> Option<&'static str> {
+    if !asked {
+        return None;
+    }
+    if port_cbv {
+        return Some(
+            "VICTORY_TABLE_CBV_APART=1 does nothing: VICTORY_PORT_CBV=1 reads table constant buffers in place; \
+             set VICTORY_PORT_CBV=0 to use it",
+        );
+    }
+    buffer_address.then_some(
+        "VICTORY_TABLE_CBV_APART=1 does nothing: VICTORY_HEAP_BUFFER_ADDRESS=1 reads table constant buffers by address",
+    )
+}
+
+#[cfg(test)]
+mod shadowed_tests {
+    use super::shadowed;
+
+    #[test]
+    fn apart_asked_for_under_port_cbv_or_hba_says_so() {
+        assert_eq!(shadowed(false, true, true), None);
+        assert_eq!(shadowed(true, false, false), None);
+        assert!(shadowed(true, true, false).is_some_and(|w| w.contains("VICTORY_PORT_CBV=0")));
+        assert!(shadowed(true, false, true).is_some_and(|w| w.contains("HEAP_BUFFER_ADDRESS")));
     }
 }
