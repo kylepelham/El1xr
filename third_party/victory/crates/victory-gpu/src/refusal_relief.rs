@@ -59,6 +59,13 @@ pub(crate) fn refused(error: &windows::core::Error) {
     let now = now_ms();
     COUNTS[0].fetch_add(1, Relaxed);
     HOLD_UNTIL.fetch_max(now.saturating_add(HOLD_MS), Relaxed);
+    trim_now(error.code());
+}
+
+/// Lets every pool's empty blocks past one go now, at most once per [`TRIM_EVERY_MS`] (also
+/// `crate::upload_survive`, with or without this switch). Called outside every pool's lock.
+pub(crate) fn trim_now(why: impl std::fmt::Display) {
+    let now = now_ms();
     let last = LAST_TRIM.load(Relaxed);
     if !trims(last, now)
         || LAST_TRIM
@@ -81,8 +88,7 @@ pub(crate) fn refused(error: &windows::core::Error) {
         .collect::<Vec<_>>()
         .join(", ");
     tracing::warn!(
-        "refusal relief: the host refused memory ({}): let go {blocks} empty blocks ({} MB): {each}; free commit {} -> {} MB; new blocks of the PC's memory held back {} s (since the start: {} refusals, {} trims, {} blocks let go, {} blocks not made)",
-        error.code(),
+        "refusal relief: the host refused memory ({why}): let go {blocks} empty blocks ({} MB): {each}; free commit {} -> {} MB; new blocks of the PC's memory held back {} s (since the start: {} refusals, {} trims, {} blocks let go, {} blocks not made)",
         mb(blocks * crate::texpool::BLOCK_BYTES),
         mb(before),
         mb(after),

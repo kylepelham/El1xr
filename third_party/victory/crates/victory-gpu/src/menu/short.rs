@@ -410,6 +410,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_UNORDERED_NOW_KB", "Small unordered-access textures get their host copy with their view."),
     ("VICTORY_UNORDERED_NOW_MIPS", "Sizes small view-created textures across their actual mip chain."),
     ("VICTORY_UPLOAD_BLOCKS", "Takes upload buffers from pooled blocks instead of making each."),
+    ("VICTORY_UPLOAD_REFUSAL_SURVIVE", "A refused upload for a window or fetch waits and retries instead of ending the run."),
     ("VICTORY_UPSCALE_ALONE", "Stretch or DLSS alone renders at Quality of 3840x2160 instead of off."),
     ("VICTORY_UPSCALE_LIVE_TEST", "Steps through upscaler settings live on a timer, for testing."),
     ("VICTORY_UPSCALE_OFF_STRETCH", "Turning the upscaler off live stretches the image until the next start."),
