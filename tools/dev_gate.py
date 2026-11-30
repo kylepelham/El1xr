@@ -25,6 +25,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -39,6 +40,11 @@ STEP_TIMEOUT_S = 900.0
 # every worktree test executable for its length (15 min for `bench --longrun`), which used to time
 # out a gate's shards while they stood still.
 STEP_POLL_S = 1.0
+# In a shard (one test thread) a test that prints nothing for this many seconds of running is taken as hung: the shard
+# is killed, the test fails, and its tests that had not run yet go on in a new process. A hung card test used to hold
+# the card (and gpud's launch) for the whole STEP_TIMEOUT_S.
+TEST_STALL_S = 240.0
+TEST_LINE_RE = re.compile(r"^test (\S+) \.\.\. ?(ok|FAILED|ignored)?", re.M)
 CARGO_RESULT_RE = re.compile(r"test result: (?:ok|FAILED)\.\s*(\d+) passed;\s*(\d+) failed;")
 PYTEST_COUNT_RE = re.compile(r"\b(\d+) (passed|failed|error|errors)\b")
 SUMMARY_WARNING_RE = re.compile(r"^\d+ warnings? emitted")
@@ -221,43 +227,91 @@ def suspended(pid: int) -> bool:
 
 
 def wait_running(
-    proc: subprocess.Popen, timeout_s: float, poll_s: float = STEP_POLL_S,
-    is_suspended: Callable[[int], bool] = suspended,
-) -> tuple[str, bool]:
-    """`proc`'s output once it exits, and whether it ran out of `timeout_s` seconds of running
-    (suspended seconds do not count): then it is killed and its output so far returned."""
-    ran = 0.0
+    proc: subprocess.Popen, timeout_s: float, poll_s: float | None = None,
+    is_suspended: Callable[[int], bool] = suspended, stall_s: float | None = None,
+) -> tuple[str, str | None]:
+    """`proc`'s output once it exits, and None, or why it was killed: "timeout" once it ran `timeout_s` seconds, or
+    "stall" once it printed no line for `stall_s` seconds of running (suspended seconds count for neither)."""
+    poll_s = STEP_POLL_S if poll_s is None else poll_s
+    lines: list[str] = []
+    reader = threading.Thread(target=lambda: lines.extend(iter(proc.stdout.readline, "")), daemon=True)
+    reader.start()
+    ran = quiet = 0.0
+    seen = 0
+    why = None
     while True:
         try:
-            out, _ = proc.communicate(timeout=poll_s)
-            return out or "", False
+            proc.wait(timeout=poll_s)
+            break
         except subprocess.TimeoutExpired:
-            if not is_suspended(proc.pid):
-                ran += poll_s
-            if ran >= timeout_s:
-                proc.kill()
-                out, _ = proc.communicate()
-                return out or "", True
+            pass
+        if is_suspended(proc.pid):
+            continue
+        ran += poll_s
+        quiet = 0.0 if len(lines) != seen else quiet + poll_s
+        seen = len(lines)
+        if ran >= timeout_s:
+            why = "timeout"
+        elif stall_s is not None and quiet >= stall_s:
+            why = "stall"
+        if why:
+            proc.kill()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=60)
+            break
+    reader.join(timeout=10)
+    return "".join(lines), why
+
+
+def shard_names(cmd: list[str]) -> list[str]:
+    """The test names a shard's command runs (after `--exact`), or [] for a whole binary."""
+    return cmd[cmd.index("--exact") + 1:] if "--exact" in cmd else []
+
+
+def tally(output: str) -> tuple[int, int]:
+    """(passed, failed) of a libtest run cut off before its result line, from its per-test lines."""
+    done = [m.group(2) for m in TEST_LINE_RE.finditer(output)]
+    return done.count("ok"), done.count("FAILED")
 
 
 def run_step(step: Step) -> Step:
     t0 = time.monotonic()
-    proc = subprocess.Popen(
-        step.cmd, cwd=str(step.cwd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        text=True, encoding="utf-8", errors="replace",
-    )
-    step.output, timed_out = wait_running(proc, STEP_TIMEOUT_S)
-    if timed_out:
-        step.output += f"\n(timed out after {STEP_TIMEOUT_S:.0f} s of running)\n"
+    names = shard_names(step.cmd)
+    cmd = step.cmd
+    step.ok = True
+    while True:
+        proc = subprocess.Popen(
+            cmd, cwd=str(step.cwd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, encoding="utf-8", errors="replace",
+        )
+        out, why = wait_running(proc, STEP_TIMEOUT_S, stall_s=TEST_STALL_S if names else None)
+        step.output += out
+        if why is None:
+            if proc.returncode != 0:
+                step.ok = False
+                step.output += f"\n(exit code {proc.returncode})\n"
+            passed, failed = count_results(step.kind, out)
+            if step.kind == "cargo" and proc.returncode != 0 and failed == 0:
+                failed = 1  # crashed: no result line
+            step.passed += passed
+            step.failed += failed
+            break
         step.ok = False
-    else:
-        step.ok = proc.returncode == 0
-        if not step.ok:
-            step.output += f"\n(exit code {proc.returncode})\n"
+        passed, failed = tally(out)
+        step.passed += passed
+        step.failed += failed + 1
+        if why == "timeout":
+            step.output += f"\n(timed out after {STEP_TIMEOUT_S:.0f} s of running)\n"
+            break
+        done = TEST_LINE_RE.findall(out)
+        hung = done[-1][0] if done and not done[-1][1] else "?"
+        rest = [n for n in shard_names(cmd) if n not in {name for name, _ in done}]
+        step.output += (f"\n(test {hung} printed nothing for {TEST_STALL_S:.0f} s of running: killed as hung; "
+                        f"{len(rest)} of the shard's tests go on in a new process)\n")
+        if not rest:
+            break
+        cmd = cmd[:cmd.index("--exact") + 1] + rest
     step.secs = time.monotonic() - t0
-    step.passed, step.failed = count_results(step.kind, step.output)
-    if step.kind == "cargo" and not step.ok and step.failed == 0:
-        step.failed = 1  # crashed or hung: no result line
     return step
 
 
@@ -304,24 +358,59 @@ def summary(b: Build, steps: list[Step], wall: float) -> dict[str, str]:
     return fields
 
 
+# A gate over this long gets a WARN line naming where its time went (Kyle, 2026-11-30: "65 MINUTES?! FOR A GATE?").
+SLOW_GATE_S = 600.0
+TIMING_PARTS = (
+    ("slot_wait_s", "waiting for a build slot (other jobs' builds)"),
+    ("build_s", "the build (a cold or stale target, or a loaded machine)"),
+    ("room_wait_s", "waiting for commit room beside a game run"),
+    ("card_wait_s", "waiting for the gpu lock (a game run holds the card)"),
+    ("tests_s", "the tests (see slowest= on the DEV gate line)"),
+)
+
+
+def timing_lines(times: dict[str, float], card: str) -> list[str]:
+    """The gate's timing line, and a WARN line naming the biggest part when it took over SLOW_GATE_S."""
+    total = times.get("total_s", 0.0)
+    parts = " ".join(f"{k}={times.get(k, 0.0):.0f}" for k, _ in TIMING_PARTS)
+    lines = [f"DEV gate timing: {parts} total_s={total:.0f} card={card}"]
+    if total > SLOW_GATE_S:
+        key, why = max(TIMING_PARTS, key=lambda kw: times.get(kw[0], 0.0))
+        lines.append(f"DEV gate WARN: {total / 60:.0f} min, over {SLOW_GATE_S / 60:.0f}; most of it ({times[key] / 60:.0f} "
+                     f"min) {why}")
+    return lines
+
+
 def gate(
     victory_dir: Path, repo_root: Path, coord_dir: Path, log_path: Path, crate: str | None,
     build_slot: Callable[[], ContextManager[object]] = contextlib.nullcontext,
     wait_room: Callable[[], object] = lambda: None,
     card_guard: Callable[[], ContextManager[object]] = contextlib.nullcontext,
+    times: dict[str, float] | None = None,
 ) -> tuple[bool, Build, dict[str, str]]:
     """Builds inside `build_slot()`, then outside it runs every check at once and logs them;
     whether all passed, the build, and the DEV line's fields. `wait_room()` runs before the checks
     (they hold tens of GB of commit: `dev.py` waits there while a game run is short of it); the
-    checks run inside `card_guard()` (they make devices on the card: `dev_throttle.card_tests`)."""
+    checks run inside `card_guard()` (they make devices on the card: `dev_throttle.card_tests`; it
+    yields the seconds it waited). `times` gets each part's seconds (`TIMING_PARTS`, `total_s`)."""
+    times = {} if times is None else times
     t0 = time.monotonic()
     with build_slot():
+        times["slot_wait_s"] = time.monotonic() - t0
         b = build(victory_dir / "Cargo.toml", crate)
+    times["build_s"] = b.secs
     steps: list[Step] = []
     if b.ok:
+        t = time.monotonic()
         wait_room()
-        with card_guard():
+        times["room_wait_s"] = time.monotonic() - t
+        t = time.monotonic()
+        with card_guard() as waited:
+            times["card_wait_s"] = waited if isinstance(waited, (int, float)) else time.monotonic() - t
+            t = time.monotonic()
             steps = run_all(plan(b, victory_dir, repo_root, python_for_tests(repo_root, coord_dir)))
+            times["tests_s"] = time.monotonic() - t
     write_log(log_path, b, steps)
     ok = b.ok and all(s.ok for s in steps)
-    return ok, b, summary(b, steps, time.monotonic() - t0)
+    times["total_s"] = time.monotonic() - t0
+    return ok, b, summary(b, steps, times["total_s"])

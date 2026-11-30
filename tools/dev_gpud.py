@@ -42,18 +42,33 @@ Caps. A launch has a time cap (a group: its seconds + --group-cap-s + its reques
 --recycle-s + 300). A request is taken only when its worst case (`worst_s`: every phase's own timeout plus its
 measure) ends before the cap with EXIT_MARGIN_S to spare; one that does not fit waits for the next launch of its kind,
 so the cap never cuts a request.
+
+Unknown settings. A live request naming a setting (`set`/`unset`) the base session's build does not know (its name is
+not in the snapshot's exe, or the game refused it with "no setting is called") is not failed: it stays queued, marked
+`deferred` (keeping its place), until a train build that knows every name it names is taken (`release_deferred` at each
+session boundary). An idle base session ends as soon as a waiting train build knows a deferred request's names. A
+request no train build has known for DEFER_MAX_S is failed. `--status` lists the deferred ones.
+
+Empty launches. A group launch that ends with no request served (the cap, a world that never came, no end line) is
+counted per (build snapshot, restart set); after EMPTY_MAX such launches in a row the group's requests are failed with
+the launches' logs, as after two crashes, until it is rebuilt or the set changes.
 """
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
+import re
 import shutil
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
+import dev_abab
+import dev_gpudstat
 import dev_serve
 import dev_until
 
@@ -69,6 +84,13 @@ LIVE_MAX_WAIT_S = 600.0
 MAX_GROUPS_IN_ROW = 3
 BASE_CRASHES_MAX = 3
 EXIT_MARGIN_S = 60.0
+EMPTY_MAX = 2
+# A launch refused for want of free RAM (dev.RoomRefused) is tried again after this long.
+RAM_RETRY_S = 30.0
+# status.json is rewritten this often while a launch makes room and boots (`heartbeat`); well under ALIVE_S.
+HEARTBEAT_S = 5.0
+DEFER_MAX_S = 6 * 3600.0
+UNKNOWN_RE = re.compile(r"no setting is called (VICTORY_\w+)")
 # Game deaths that mean the card itself is in trouble (dev.py DEATH_LINES tokens): gpud stops on these.
 GPU_FATAL_DEATHS = ("device_removed", "host_gpu_failure")
 DEFAULT_TRAIN = Path(os.environ.get("ANYXBOXX_TRAIN_WT", "E:/Gta6/AnyXboxX-wt/train"))
@@ -111,6 +133,20 @@ def build_dir(build: str | None, train: Path = DEFAULT_TRAIN) -> Path:
     return p.resolve()
 
 
+def stale_build(build: Path, head_time: float, profile: str = "release") -> str | None:
+    """Why a worktree's victory.exe cannot stand for its branch (gpud snapshots the exe as it is and builds
+    nothing): missing, or older than the branch's last commit (`head_time`, seconds). None when it can.
+    rtport, 2026-11-30: a worktree's exe seeded from main on Nov 26 was launched 8 times for native-RT
+    requests; it logged no `frame pacing:` line, so gpud never saw the world and served nothing."""
+    exe = exe_of(build, profile)
+    if not exe.is_file():
+        return f"{exe} does not exist: run `python tools/dev.py build` in {build} first"
+    if exe.stat().st_mtime < head_time:
+        return (f"{exe} is older than {build}'s last commit: run `python tools/dev.py build` there first "
+                "(gpud launches the exe as it is)")
+    return None
+
+
 def is_session(req: dict) -> bool:
     return bool(req.get("session"))
 
@@ -135,11 +171,11 @@ def rank(req: dict) -> tuple:
 
 
 def load_queue(root: Path) -> list[tuple[Path, dict]]:
-    """The queued (not taken) requests, in serving order."""
+    """The queued (not taken) requests, in serving order; deferred ones (`deferred`) are left out."""
     out = []
     for path in dev_serve.queued(root):
         req = dev_serve.read_json(path)
-        if req is not None:
+        if req is not None and not req.get("deferred"):
             out.append((path, req))
     return sorted(out, key=lambda pr: rank(pr[1]))
 
@@ -179,19 +215,107 @@ def session_first(root: Path) -> bool:
 
 
 def bad_requests(root: Path, train: Path = DEFAULT_TRAIN) -> list[tuple[Path, dict, str]]:
-    """Queued session requests whose build cannot be used: answered as failed rather than left to block."""
+    """Queued session requests whose build cannot be used, or whose --until does not parse: answered as failed
+    rather than left to block (or to crash `Group.of`)."""
     out = []
     for p, r in load_queue(root):
         if is_session(r):
             try:
                 group_key(r, train)
-            except GpudError as exc:
+                if r["session"].get("until"):
+                    dev_until.parse_spec(r["session"]["until"])
+            except (GpudError, dev_until.UntilError) as exc:
                 out.append((p, r, str(exc)))
     return out
 
 
 def fail_request(root: Path, req: dict, why: str, extra: dict | None = None) -> None:
     dev_serve.write_result(root, {"id": req["id"], "job": req.get("job"), "ok": False, "error": why, **(extra or {})})
+
+
+# Settings a build does not know yet ----------------------------------------------------------------------------------
+
+
+def named_settings(req: dict) -> list[str]:
+    """The settings a live request sets or unsets."""
+    return sorted(set(req.get("set") or {}) | set(req.get("unset") or []))
+
+
+class Known:
+    """Which setting names an exe holds (the settings table's names are string literals in it); one read of the exe
+    for each batch of names it has not been asked about."""
+
+    def __init__(self) -> None:
+        self.seen: dict[tuple, bool] = {}
+
+    def missing(self, exe: Path, names: list[str]) -> list[str]:
+        try:
+            st = exe.stat()
+        except OSError:
+            return list(names)
+        tag = (str(exe), st.st_mtime_ns, st.st_size)
+        new = [n for n in names if (tag, n) not in self.seen]
+        if new:
+            data = exe.read_bytes()
+            for n in new:
+                self.seen[(tag, n)] = n.encode() in data
+        return [n for n in names if not self.seen[(tag, n)]]
+
+
+def deferred(root: Path) -> list[tuple[Path, dict]]:
+    """The deferred queued requests, oldest first."""
+    out = []
+    for path in dev_serve.queued(root):
+        req = dev_serve.read_json(path)
+        if req is not None and req.get("deferred"):
+            out.append((path, req))
+    return sorted(out, key=lambda pr: float(pr[1].get("queued_at", 0)))
+
+
+def defer(root: Path, path: Path, req: dict, unknown: list[str], bin_name: str, refused: bool = False) -> None:
+    """Puts `req` (queued at `path`, or taken) back in the queue as deferred: it waits for a train build that knows
+    `unknown`. A refusal by the game also rules out `bin_name` itself (its exe may hold the name for another reason)."""
+    d = dict(req.get("deferred") or {"since": time.time(), "refused_in": []})
+    d["unknown"] = list(unknown)
+    d["bin"] = bin_name
+    if refused and bin_name not in d["refused_in"]:
+        d["refused_in"] = [*d["refused_in"], bin_name]
+    dest = root / "queue" / f"{req['id']}.json"
+    dev_serve.write_whole(dest, json.dumps({**req, "deferred": d}, indent=1))
+    if path != dest:
+        path.unlink(missing_ok=True)
+
+
+def release_deferred(root: Path, exe: Path, bin_name: str, known: Known, now: float | None = None,
+                     ) -> tuple[list[str], list[str]]:
+    """Clears the mark of each deferred request the train build `exe` (snapshot `bin_name`) knows every name of;
+    fails those no build has known for DEFER_MAX_S. (released ids, failed ids)."""
+    now = time.time() if now is None else now
+    released, failed = [], []
+    for path, req in deferred(root):
+        d = req["deferred"]
+        if not known.missing(exe, named_settings(req)) and bin_name not in d.get("refused_in", []):
+            req.pop("deferred")
+            dev_serve.write_whole(path, json.dumps(req, indent=1))
+            released.append(req["id"])
+        elif now - float(d.get("since", now)) >= DEFER_MAX_S:
+            fail_request(root, req, f"no train build knew {', '.join(d.get('unknown') or [])} in "
+                                    f"{DEFER_MAX_S / 3600:.0f} h (last {d.get('bin')}): merge it into train and resubmit")
+            path.unlink(missing_ok=True)
+            failed.append(req["id"])
+    return released, failed
+
+
+def waiting_knows(root: Path, exe: Path, known: Known) -> list[str]:
+    """The deferred requests whose names `exe` (a waiting train build) holds."""
+    return [r["id"] for _, r in deferred(root) if not known.missing(exe, named_settings(r))]
+
+
+def only_unknown(result: dict) -> list[str]:
+    """The unknown setting names when every refusal of a request is "no setting is called", else []."""
+    refused = result.get("refused") or []
+    names = [UNKNOWN_RE.search(x) for x in refused]
+    return sorted({m.group(1) for m in names if m}) if refused and all(names) else []
 
 
 # Binaries ------------------------------------------------------------------------------------------------------------
@@ -286,6 +410,16 @@ class Bins:
             self.current_train = snapshot(self.train, self.root, "train", self.profile)
         return self.current_train
 
+    def next_train(self) -> tuple[Path, str] | None:
+        """(exe, snapshot name) the next base launch runs: a waiting train build, else the one in use; None before
+        the first train launch."""
+        if self.current_train is None:
+            return None
+        sig = self.pending()
+        if sig is not None:
+            return exe_of(self.train, self.profile), f"train-{sig}"
+        return self.current_train / "target" / self.profile / "victory.exe", self.current_train.name
+
     def pending(self) -> str | None:
         """The newer train build's hash when train's exe differs from the snapshot in use and is stable."""
         exe = exe_of(self.train, self.profile)
@@ -306,6 +440,8 @@ def estimate_s(req: dict) -> float:
     t = LIVE_EST_S + 2.0 * dev_serve.snap_count(req) + float(req.get("measure_s") or 0)
     if (req.get("settle") or "") != "none" and (dev_serve.teleports(req.get("script")) or req.get("steady_s")):
         t += SETTLE_EST_S
+    if req.get("abab"):
+        t += dev_abab.estimate_s(req["abab"])
     s = req.get("session") or {}
     return t + float(s.get("seconds") or 0)
 
@@ -350,6 +486,7 @@ def status_lines(root: Path, train: Path = DEFAULT_TRAIN, last: int = 5) -> list
     ]
     if st.get("train_pending"):
         lines.append(f"train build {st['train_pending']} waiting: taken at the next session boundary")
+    lines += dev_gpudstat.throughput_lines(root, st if alive else {}, [r for _, r in load_queue(root)])
     cur = None
     if sess.get("key"):
         cur = tuple(sess["key"][:2]) + (tuple(tuple(x) for x in sess["key"][2]),)
@@ -357,6 +494,13 @@ def status_lines(root: Path, train: Path = DEFAULT_TRAIN, last: int = 5) -> list
     lines.append(f"queue: {len(q)}")
     for e in q:
         lines.append(f"  {e['id']} {e['kind']} {e['priority']} waited {e['waited_s']}s eta ~{e['eta_s']}s")
+    held = deferred(root)
+    if held:
+        lines.append(f"deferred (waiting for a train build that knows their settings): {len(held)}")
+    for _, r in held:
+        d = r["deferred"]
+        lines.append(f"  {r['id']} {r.get('job')} unknown {','.join(d.get('unknown') or [])} in {d.get('bin')} "
+                     f"waited {round(time.time() - float(r.get('queued_at', time.time())))}s")
     res = sorted((root / "results").glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)[:last]
     lines.append(f"last results: {len(res)}")
     for p in res:
@@ -367,9 +511,11 @@ def status_lines(root: Path, train: Path = DEFAULT_TRAIN, last: int = 5) -> list
 
 def write_status(root: Path, state: str, facts: dict) -> None:
     import contextlib
+    now = time.time()
+    since = dev_serve.note_state(root, state, facts.get("launch"), None, now)
     with contextlib.suppress(PermissionError):
         dev_serve.write_whole(root / "status.json", json.dumps({
-            "pid": os.getpid(), "state": state, "updated": time.time(), **facts}, indent=1))
+            "pid": os.getpid(), "state": state, "updated": now, "state_since": since, **facts}, indent=1))
 
 
 def bump(root: Path, rid: str, priority: str | None = None) -> bool:
@@ -419,9 +565,18 @@ class Group:
 
     @classmethod
     def of(cls, root: Path, key: tuple, train: Path = DEFAULT_TRAIN) -> Group:
-        reqs = [r for _, r in load_queue(root) if is_session(r) and group_key(r, train) == key]
-        specs = [c for r in reqs for c in dev_until.parse_spec(r["session"]["until"])] if any(
-            r["session"].get("until") for r in reqs) else []
+        """The group of `key`'s queued requests. A request whose build went or whose --until does not parse (it
+        changed since `bad_requests` looked) is left out here, not allowed to stop the daemon."""
+        reqs, specs = [], []
+        for _, r in load_queue(root):
+            try:
+                if not is_session(r) or group_key(r, train) != key:
+                    continue
+                if r["session"].get("until"):
+                    specs += dev_until.parse_spec(r["session"]["until"])
+            except (GpudError, dev_until.UntilError):
+                continue
+            reqs.append(r)
         merged: dict[str, dev_until.Cond] = {}
         for c in specs:
             if c.event not in merged or c.after_s > merged[c.event].after_s:
@@ -476,6 +631,8 @@ class Monitor:
     def __init__(self, server: dev_serve.Server, group: Group | None):
         self.server = server
         self.group = group
+        self.fed = threading.Event()
+        self.fed_lock = threading.Lock()
 
     @property
     def ended(self) -> dict | None:
@@ -485,9 +642,35 @@ class Monitor:
         return self.server.summary()
 
     def feed(self, text: str, elapsed: float) -> str | None:
+        if not self.fed.is_set():
+            with self.fed_lock:
+                self.fed.set()
         if self.group is not None and self.group.until is not None:
             self.group.until.feed(text, elapsed)
         return self.server.feed(text, elapsed)
+
+
+@contextlib.contextmanager
+def heartbeat(monitor: Monitor, every_s: float = HEARTBEAT_S):
+    """Keeps status.json fresh ("starting") from a thread until the launch's first log text reaches the monitor:
+    making room (up to minutes) and the boot to "mapped at" feed nothing, and a status older than ALIVE_S reads as
+    no gpud (a blocking ask withdrew its request; bench/capture could start a second game)."""
+    stop = threading.Event()
+
+    def beat() -> None:
+        while not stop.is_set() and not monitor.fed.is_set():
+            with monitor.fed_lock, contextlib.suppress(OSError):
+                if not monitor.fed.is_set():
+                    monitor.server.status("starting")
+            stop.wait(every_s)
+
+    t = threading.Thread(target=beat, daemon=True)
+    t.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        t.join(timeout=5)
 
 
 def session_numbers(stats: dict, log: Path, key: tuple, bin_dir: Path, ended: dict | None) -> dict:
@@ -523,6 +706,8 @@ def worst_s(req: dict) -> float:
         t += dev_serve.trainer_wait_s(req["script"])
     if (req.get("settle") or "none") != "none" or float(req.get("steady_s") or 0) > 0:
         t += dev_serve.SETTLE_WAIT_S
+    if req.get("abab"):
+        t += dev_abab.worst_s(req["abab"], dev_serve.SNAP_WAIT_S, dev_serve.SEND_WAIT_S)
     return t + dev_serve.SNAP_WAIT_S * dev_serve.snap_count(req)
 
 
@@ -544,9 +729,24 @@ class Ledger:
     crashes: dict = None
     groups_in_row: int = 0
     base_crashes: int = 0
+    empty: dict = None
 
     def __post_init__(self) -> None:
         self.crashes = {} if self.crashes is None else self.crashes
+        self.empty = {} if self.empty is None else self.empty
+
+    def launched(self, key: tuple, bin_name: str, served: int, log: str) -> int:
+        """Counts a group launch; how many in a row of this snapshot and set served nothing."""
+        if served:
+            self.empty.pop((key, bin_name), None)
+            return 0
+        self.empty.setdefault((key, bin_name), []).append(log)
+        return len(self.empty[(key, bin_name)])
+
+    def futile(self, key: tuple, bin_name: str) -> list[str] | None:
+        """The logs of EMPTY_MAX launches in a row of this snapshot and set that served nothing, else None."""
+        logs = self.empty.get((key, bin_name), [])
+        return logs if len(logs) >= EMPTY_MAX else None
 
     def crashed(self, key: tuple, bin_name: str) -> int:
         self.crashes[(key, bin_name)] = self.crashes.get((key, bin_name), 0) + 1
@@ -614,7 +814,8 @@ def run_daemon(dev, args) -> int:
     snap_dir = dev.DEV_DIR / "gpud_snaps"
     launches, rc, reason = 0, 0, ""
     bin_dir: Path | None = None
-    base_facts = {"daemon": "gpud", "worktree": str(dev.REPO_ROOT), "train": str(train), "nudge": True}
+    base_facts = {"daemon": "gpud", "worktree": str(dev.REPO_ROOT), "train": str(train), "nudge": True,
+                  "features": list(dev_serve.FEATURES)}
 
     def stopped(why: str, code: int, launches: int = 0) -> tuple[int, str]:
         write_status(root, "stopped", {**base_facts, "stopped": why, "launch": launches})
@@ -624,9 +825,10 @@ def run_daemon(dev, args) -> int:
         out(f"DEV gpud: waiting for the gpu file lock ({dev.LOCKS_DIR / 'gpu.lock'})")
         write_status(root, "waiting for the gpu lock", {**base_facts, "launch": launches})
         yield_tests = False
-        with dev.acquire_gpu_lock("gpud", timeout_s=args.lock_wait_s):
+        with dev.acquire_gpu_lock("gpud", timeout_s=args.lock_wait_s, clear_tests=False):
             dev.GPU_LOCK_HELD = True
             try:
+                _drain_card_tests(dev, root, base_facts, launches, out)
                 launches, rc, reason, bin_dir, yield_tests = _serve(dev, args, root, d, train, out, cli, bins, snap_dir,
                                                                     launches, base_facts, stopped, ledger)
             finally:
@@ -644,9 +846,13 @@ TESTS_CHECK_S = 10.0
 TESTS_MIN_UP_S = 120.0
 TESTS_QUIET_S = 6.0
 TESTS_MAX_S = 1800.0
+# Before a launch, wait at most this long for card tests already running (a hung test must not idle the queue).
+DRAIN_MAX_S = 180.0
 # Card tests get the card at most once in this many seconds while requests are queued (each hand-over ends a launch
 # and costs a boot): the gates that wait meanwhile run together at the next hand-over. With nothing queued, at once.
 YIELD_GAP_S = 600.0
+# Test runs that ask for the card this soon after a hand-over starts join it (`_let_tests_run`).
+YIELD_JOIN_S = 20.0
 _last_yield: list[float | None] = [None]
 
 
@@ -654,23 +860,40 @@ def tests_waiting(dev) -> list[int]:
     import dev_throttle
     waiting = dev_throttle.card_waiting(dev.LOCKS_DIR)
     last = _last_yield[0]
-    if waiting and last is not None and time.monotonic() - last < YIELD_GAP_S and dev_serve.queued(dev.SERVE_DIR):
+    if waiting and last is not None and time.monotonic() - last < YIELD_GAP_S and load_queue(dev.SERVE_DIR):
         return []
     return waiting
 
 
-def _let_tests_run(dev, root: Path, base_facts: dict, launches: int, out) -> None:
-    """With the game ended and the gpu lock let go: wait until no test run waits for the card or uses it
-    (TESTS_QUIET_S in a row, at most TESTS_MAX_S), keeping status.json fresh so asks do not give up."""
+def _card_pids(dev) -> tuple[list[int], list[int]]:
+    """(waiting for the card, running on it): test runs' live markers."""
     import dev_throttle
+    return (dev_throttle.card_waiting(dev.LOCKS_DIR),
+            dev_throttle.card_waiting(dev.LOCKS_DIR, sub=dev_throttle.CARD_TESTS_DIR))
+
+
+def _let_tests_run(dev, root: Path, base_facts: dict, launches: int, out) -> None:
+    """With the game ended and the gpu lock let go: let the test runs waiting for the card start, keeping
+    status.json fresh so asks do not give up. While requests are queued the hand-over is for a cohort: the runs
+    waiting at its start and those that ask within YIELD_JOIN_S; once all of them have started, gpud takes the lock
+    back (later runs wait for the next hand-over, YIELD_GAP_S on) and `_drain_card_tests` lets the started ones
+    finish. With nothing queued, or no cohort, as before: until no run waits or runs for TESTS_QUIET_S in a row. At
+    most TESTS_MAX_S either way."""
     sleep, clock = time.sleep, time.monotonic
     began = clock()
     quiet_since = None
+    cohort: set[int] = set()
     while clock() - began < TESTS_MAX_S:
-        busy = dev_throttle.card_waiting(dev.LOCKS_DIR) + dev_throttle.card_waiting(
-            dev.LOCKS_DIR, sub=dev_throttle.CARD_TESTS_DIR)
-        write_status(root, "yielding to card tests", {**base_facts, "launch": launches, "tests": busy})
-        if busy:
+        waiting, running = _card_pids(dev)
+        write_status(root, "yielding to card tests", {**base_facts, "launch": launches, "tests": waiting + running})
+        if clock() - began <= YIELD_JOIN_S:
+            cohort |= set(waiting)
+        if cohort and not cohort & set(waiting) and load_queue(root):
+            out(f"DEV gpud: card tests {sorted(cohort)} started after {clock() - began:.0f} s; taking the card back "
+                "(later ones wait for the next hand-over)")
+            _last_yield[0] = clock()
+            return
+        if waiting or running:
             quiet_since = None
         elif quiet_since is None:
             quiet_since = clock()
@@ -683,6 +906,26 @@ def _let_tests_run(dev, root: Path, base_facts: dict, launches: int, out) -> Non
     _last_yield[0] = clock()
 
 
+def _drain_card_tests(dev, root: Path, base_facts: dict, launches: int, out) -> None:
+    """With the gpu lock held (new test runs now wait), before a launch: wait for the test runs already on the card
+    to end, so no test device meets the game; at most DRAIN_MAX_S."""
+    sleep, clock = time.sleep, time.monotonic
+    began = clock()
+    running = _card_pids(dev)[1]
+    if not running:
+        return
+    out(f"DEV gpud: waiting for the card tests of pids {running} to end before the next launch")
+    while running and clock() - began < DRAIN_MAX_S:
+        write_status(root, "waiting for card tests to end", {**base_facts, "launch": launches, "tests": running})
+        sleep(2.0)
+        running = _card_pids(dev)[1]
+    out(f"DEV gpud: card tests {'ended' if not running else 'still running'} after {clock() - began:.0f} s; "
+        "launching")
+    if running and not dev.builds_free():
+        import dev_throttle
+        dev_throttle.clear_card_tests(dev.LOCKS_DIR, "gpud", out=out)
+
+
 def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_facts, stopped, ledger=None):
     """Launches under the gpu lock until a stop, a fatal end, or card tests waiting for the card (then the last
     value is True: the caller lets them run and comes back)."""
@@ -690,6 +933,8 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
 
     rc, reason, bin_dir = 0, "", None
     ledger = ledger if ledger is not None else Ledger()
+    known = getattr(bins, "known", None) or Known()
+    bins.known = known
     while True:
         if (root / "stop").exists():
             rc, reason = stopped("stopped by `dev.py gpud --stop`", 0, launches)
@@ -705,6 +950,13 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
             fail_request(root, r, f"it could take {worst_s(r):.0f} s, longer than a base launch ({args.recycle_s:.0f} s): "
                                   "measure less, or send it as a session request (--seconds)")
             p.unlink(missing_ok=True)
+        nxt = bins.next_train()
+        if nxt is not None:
+            released, failed = release_deferred(root, nxt[0], nxt[1], known)
+            for rid in released:
+                out(f"DEV gpud: deferred request {rid} queued again: {nxt[1]} knows its settings")
+            for rid in failed:
+                out(f"DEV gpud: deferred request {rid} failed: no train build knew its settings in time")
         key = choose(root, train, ledger)
         kind = "group" if key is not None else "base"
         if key is None:
@@ -712,6 +964,8 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
         write_status(root, "switching", {**base_facts, "launch": launches, "session": {"kind": kind}})
         try:
             bin_dir = bins.for_build(Path(key[0]))
+            # Each build adds a snapshot (exe + pdb): keep the newest KEEP_BINS at every boundary, not only at exit.
+            prune(bins.root, {bin_dir} | ({bins.current_train} if bins.current_train else set()))
             base_env = read_base_env(root / "base.env")
         except (GpudError, OSError) as exc:
             if kind == "group":
@@ -727,6 +981,17 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
                              f"build {bin_dir.name} with restart {dict(key[2]) or 'none'} crashed in two launches: "
                              "not launched again until it is rebuilt or the restart set changes")
                 p.unlink(missing_ok=True)
+            continue
+        if kind == "group" and ledger.futile(key, bin_dir.name):
+            logs = ledger.futile(key, bin_dir.name)
+            for p in pick_group(root, key, train):
+                fail_request(root, dev_serve.read_json(p) or {"id": p.stem},
+                             f"build {bin_dir.name} with restart {dict(key[2]) or 'none'} served no request in "
+                             f"{len(logs)} launches in a row (logs {', '.join(logs)}): not launched again until it is "
+                             "rebuilt or the restart set changes")
+                p.unlink(missing_ok=True)
+            out(f"DEV gpud: {bin_dir.name} with restart {dict(key[2]) or 'none'} served nothing in {len(logs)} "
+                "launches: its requests failed")
             continue
         ledger.groups_in_row = ledger.groups_in_row + 1 if kind == "group" else 0
         overrides = launch_overrides(base_env, cli, dict(key[2]))
@@ -744,24 +1009,35 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
         facts = {**base_facts, "session": session, "launch": launches, "log": str(log_path),
                  "base_env": base_env}
         server = dev_serve.Server(root, float("inf"), snap_dir, facts, out=out, ready_s=args.ready_s)
+        server.same_spot = not args.no_same_spot
         if key[1] != dev_serve.SERVE_SAVE:
             server.ready = True
         checked = {"at": -1e9}
+
+        def tests_turn(elapsed: float, server=server, facts=facts) -> bool:
+            """Card tests wait and get the card now (checked between requests, so a base session busy with live
+            asks still hands over: it takes no request, then `base_end` ends it)."""
+            if elapsed - checked.get("tests", -1e9) >= TESTS_CHECK_S:
+                checked["tests"] = elapsed
+                facts["tests_waiting"] = tests_waiting(dev)
+            up = elapsed - (server.world_at or elapsed)
+            return bool(facts.get("tests_waiting")) and (up >= TESTS_MIN_UP_S or not load_queue(root))
 
         def base_end(elapsed: float, server=server, facts=facts) -> str | None:
             if (root / "stop").exists():
                 return "stop requested"
             if session_first(root):
                 return "a session request is next"
-            if elapsed - checked.get("tests", -1e9) >= TESTS_CHECK_S:
-                checked["tests"] = elapsed
-                facts["tests_waiting"] = tests_waiting(dev)
-            up = elapsed - (server.world_at or elapsed)
-            if facts.get("tests_waiting") and (up >= TESTS_MIN_UP_S or not dev_serve.queued(root)):
+            if tests_turn(elapsed):
                 return f"card tests waiting (pids {facts['tests_waiting']})"
             if elapsed - checked["at"] >= 30:
                 checked["at"] = elapsed
                 facts["train_pending"] = bins.pending()
+                facts["deferred_known"] = (waiting_knows(root, exe_of(train, bins.profile), known)
+                                           if facts["train_pending"] else [])
+            if facts.get("deferred_known"):
+                return (f"train build {facts['train_pending']} waiting knows the settings of deferred request(s) "
+                        f"{', '.join(facts['deferred_known'])}")
             idle = elapsed - (server.idle_since if server.idle_since is not None else server.world_at or 0)
             if facts.get("train_pending") and idle >= args.swap_idle_s:
                 return f"train build {facts['train_pending']} waiting, idle {idle:.0f} s"
@@ -787,7 +1063,32 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
             def fit(req: dict, server=server, cap=cap) -> bool:
                 return fits(req, server.elapsed, cap)
 
-            server.pick = lambda paths, fit=fit: [p for p in pick_live(root, paths) if fit(dev_serve.read_json(p) or {})]
+            exe = bin_dir / "target" / bins.profile / "victory.exe"
+
+            def pick_base(paths, fit=fit, exe=exe, name=bin_dir.name, server=server) -> list[Path]:
+                if tests_turn(server.elapsed):
+                    return []
+                out_paths = []
+                for p in pick_live(root, paths):
+                    r = dev_serve.read_json(p) or {}
+                    unknown = known.missing(exe, named_settings(r))
+                    if unknown:
+                        defer(root, p, r, unknown, name)
+                        out(f"DEV gpud: request {r.get('id')} deferred: {name} does not know {', '.join(unknown)}")
+                    elif fit(r):
+                        out_paths.append(p)
+                return out_paths
+
+            def requeue(result, req, name=bin_dir.name) -> bool:
+                unknown = only_unknown(result)
+                if is_session(req) or not unknown:
+                    return False
+                defer(root, root / "queue" / f"{req['id']}.taken", req, unknown, name, refused=True)
+                out(f"DEV gpud: request {req['id']} deferred: {name} refused {', '.join(unknown)} (unknown)")
+                return True
+
+            server.pick = pick_base
+            server.requeue = requeue
             server.should_end = base_end
         run = argparse.Namespace(**vars(args))
         run.save, run.seconds, run.monitor = key[1], int(cap), Monitor(server, group)
@@ -798,8 +1099,12 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
             f"restart {dict(key[2]) or 'none'}; log {log_path}")
         old_target = os.environ.get("CARGO_TARGET_DIR")
         os.environ["CARGO_TARGET_DIR"] = str(bin_dir / "target")
+        short_of_ram = None
         try:
-            stats, before, after, _ = dev.run_bench(run, overrides, log_path, snap_dir, "gpud")
+            with heartbeat(run.monitor):
+                stats, before, after, _ = dev.run_bench(run, overrides, log_path, snap_dir, "gpud")
+        except dev.RoomRefused as exc:
+            short_of_ram = str(exc)
         except (FileNotFoundError, ValueError) as exc:
             stats, before, after = {"died_why": f"setup: {exc}"}, None, None
         finally:
@@ -807,6 +1112,13 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
                 os.environ.pop("CARGO_TARGET_DIR", None)
             else:
                 os.environ["CARGO_TARGET_DIR"] = old_target
+        if short_of_ram is not None:
+            # Not a crash: nothing started. No crash or empty-launch count; the same pick is tried again.
+            out(f"DEV gpud: launch {launches} not started ({short_of_ram}); trying again in {RAM_RETRY_S:.0f} s")
+            for _ in range(int(RAM_RETRY_S / HEARTBEAT_S)):
+                write_status(root, "waiting for free RAM", {**base_facts, "launch": launches, "why": short_of_ram})
+                time.sleep(HEARTBEAT_S)
+            continue
         reset = before is not None and after is not None and after > before
         fatal = (server.ended or {}).get("how") == "fatal"
         kind_end, why = classify_end(reset, server.fatal if fatal else None, stats.get("died_why"))
@@ -836,4 +1148,9 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
             continue
         if kind == "base":
             ledger.base_crashes = 0
+        elif not (root / "stop").exists():
+            n = ledger.launched(key, bin_dir.name, len(server.served), str(log_path))
+            if n:
+                out(f"DEV gpud: launch {launches} served nothing ({(server.ended or {}).get('why') or 'cap'}); "
+                    f"{bin_dir.name} with restart {dict(key[2]) or 'none'}: {n}x in a row")
     return launches, rc, reason, bin_dir, False
