@@ -1518,6 +1518,16 @@ def _quiet(args: argparse.Namespace, what: str) -> Iterator[None]:
     quiet = getattr(args, "quiet", False)
     tag = f"{JOB or 'main'}:{'quiet' if quiet else 'run'}-{what}"
     dev_throttle.resume_stale_builds(LOCKS_DIR, check_gpu_lock=False, out=lambda line: print(line, flush=True))
+    if dev_throttle.split_ccd() and not quiet:
+        # Opt-in (ANYXBOXX_SPLIT_CCD=1): the game on the V-cache CCD, builds and tools on the other at their own
+        # priority, even with builds free: writers keep building, on cores the game does not use.
+        vcache, others = dev_throttle.ccd_cpus()
+        with dev_throttle.game_on_vcache(cpus=vcache) as mine, \
+                dev_throttle.builds_aside(cpus=others, lower=False) as aside:
+            print(f"DEV {what}: split CCDs: the game on CPUs {mine[0]}-{mine[-1]}, {aside} builds/tools on "
+                  f"{others[0]}-{others[-1]}", flush=True)
+            yield
+        return
     if builds_free():
         print(f"DEV {what}: builds free: builds and tests left running beside the game", flush=True)
         yield

@@ -861,6 +861,16 @@ class Group:
         return ids
 
 
+def fps_measuring(server) -> bool:
+    """An --abab request inside a segment's run, or a --pair launch in its measure phase."""
+    job = getattr(server, "job", None)
+    if job is None:
+        return False
+    if job.req.get("abab"):
+        return job.phase == "abab" and getattr(job.flip, "state", None) == "run"
+    return bool(job.req.get("pair")) and job.phase == "measure"
+
+
 class Monitor:
     """The launch's monitor: the Server, and the group's `until` fed the same text."""
 
@@ -873,6 +883,9 @@ class Monitor:
         self.fed_lock = threading.Lock()
         self.low_since: float | None = None
         self.exit_saved = False
+        # ANYXBOXX_FREEZE_BUILDS_FOR_FPS (off by default): builds suspended while an --abab or --pair request
+        # measures (`fps_measuring`); `close()` at the launch's end always resumes them.
+        self.freeze = None
         if commit_free is None:
             import dev_throttle
             commit_free = dev_throttle.commit_free_gb
@@ -895,7 +908,13 @@ class Monitor:
         why = self.server.feed(text, elapsed)
         if self.group is not None:
             self.group.schedule.feed(text, elapsed, self.server)
+        if self.freeze is not None:
+            self.freeze.want(fps_measuring(self.server))
         return why or self._fast_exit(text, elapsed, exiting) or self._commit_floor(elapsed)
+
+    def close(self) -> None:
+        if self.freeze is not None:
+            self.freeze.close()
 
     def _fast_exit(self, text: str, elapsed: float, was_exiting: bool) -> str | None:
         """Kill the exiting game once its exit's library save is logged, or EXIT_KILL_S after the exit request."""
@@ -1582,8 +1601,10 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
         old_target = os.environ.get("CARGO_TARGET_DIR")
         os.environ["CARGO_TARGET_DIR"] = str(bin_dir / "target")
         short_of_ram = None
+        if dev_throttle.freeze_for_fps():
+            run.monitor.freeze = dev_throttle.FpsFreeze(dev.LOCKS_DIR / dev_throttle.SUSPENDED_STATE, out=out)
         try:
-            with heartbeat(run.monitor):
+            with heartbeat(run.monitor), contextlib.closing(run.monitor):
                 stats, before, after, _ = dev.run_bench(run, overrides, log_path, snap_dir, "gpud")
         except dev.RoomRefused as exc:
             short_of_ram = str(exc)
