@@ -1,0 +1,52 @@
+[package]
+name = "el1xr-launcher"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "GPL-3.0-or-later"
+description = "El1xr launcher: sets up and starts GTA VI (Xbox Series build) through VIctory, with a GPUI window."
+publish = false
+
+[[bin]]
+name = "El1xr"
+path = "src/main.rs"
+required-features = ["ui"]
+
+[features]
+default = ["ui"]
+# The window; the logic and its tests build without it (`--no-default-features`).
+ui = ["dep:gpui"]
+
+[lib]
+name = "el1xr_launcher"
+path = "src/lib.rs"
+
+[dependencies]
+gpui = { version = "=0.2.2", optional = true }
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+victory-core = { path = "../../third_party/victory/crates/victory-core" }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_UI_Shell",
+] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true
+panic = "abort"
