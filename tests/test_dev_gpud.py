@@ -1065,8 +1065,9 @@ def test_status_stays_fresh_while_a_launch_makes_room_and_boots(tmp_path):
         until(lambda st: st["updated"] > first["updated"], "rewritten while nothing is fed")
         mon.feed("mapped at 0x0\n", 1.0)
         until(lambda st: st["state"] == "boot", "the server's own status from the first text")
-        boot = until(lambda st: True, "")
-    assert dev_serve.read_json(status)["state"] == "boot" and boot["state"] == "boot", "no 'starting' after it"
+    # The heartbeat has stopped: every later read (each retried while a write renames over it, `until`) says boot.
+    for _ in range(5):
+        assert until(lambda st: True, "status.json readable")["state"] == "boot", "no 'starting' after it"
 
 
 def test_gpud_taking_the_card_back_lets_handed_over_tests_finish_and_stops_only_hangers(tmp_path, monkeypatch):
