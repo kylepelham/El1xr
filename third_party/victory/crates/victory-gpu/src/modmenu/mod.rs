@@ -58,6 +58,7 @@ pub mod pc_context;
 pub mod ped;
 pub mod pedspawn;
 pub mod pins;
+pub mod place;
 pub mod rawcall;
 pub mod scriptctx;
 pub mod spawn;

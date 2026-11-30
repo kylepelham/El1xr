@@ -514,6 +514,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_TRAINER_NEVER_FLAG", "Never wanted also sets the ignore-crimes flag, held."),
     ("VICTORY_TRAINER_PED", "Lets Find ped try unconfirmed natives; may hang the game."),
     ("VICTORY_TRAINER_PINS", "The trainer uses natives confirmed for this game build at start."),
+    ("VICTORY_TRAINER_PLACE", "Spawned vehicles go on dry land or a road, wheels down."),
     ("VICTORY_TRAINER_RAW", "Lets the trainer script call natives as written (testing)."),
     ("VICTORY_TRAINER_TELEPORT", "F8 teleports: map marker, places, saved spots, last vehicle."),
     ("VICTORY_TRAINER_VMCALL", "Trainer spawns and weapon gives run on a game script."),
