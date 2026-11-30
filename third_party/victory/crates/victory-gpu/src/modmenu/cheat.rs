@@ -465,6 +465,11 @@ pub fn heal() {
     want(Want::Heal);
 }
 
+/// Whether the image check passed (`None` before the first game tick ran it).
+pub fn ready() -> Option<bool> {
+    lock(&STATE).checked.as_ref().map(Result::is_ok)
+}
+
 /// `VICTORY_TRAINER_EXTRAS=1` (Live, with DIRECT): repair, never wanted, fast run, next weather.
 pub fn extras_enabled() -> bool {
     enabled()
