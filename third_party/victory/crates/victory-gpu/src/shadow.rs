@@ -49,6 +49,8 @@ pub(crate) mod fast;
 pub(crate) mod pending_shared;
 #[path = "shadow_clean_lockfree.rs"]
 pub(crate) mod clean_lockfree;
+#[path = "shadow_partial_clean.rs"]
+pub(crate) mod partial_clean;
 #[path = "shadow_refresh_stamp.rs"]
 pub(crate) mod refresh_stamp;
 #[path = "shadow_merge_due.rs"]
@@ -6747,7 +6749,11 @@ impl Shadow {
                 let clean = clean
                     || (!skip
                         && clean_lockfree::on()
-                        && crate::refresh_skip::skip(from, to, self.start as usize / PAGE, self.copied.atomic_at()));
+                        && crate::refresh_skip::skip(from, to, self.start as usize / PAGE, self.copied.atomic_at()))
+                    // (`VICTORY_PARTIAL_CLEAN`) Pages held in part by spans that hold the range.
+                    || (!skip
+                        && clean_lockfree::on()
+                        && partial_clean::clean(&self.copied, self.copied.atomic_at(), self.start as usize / PAGE, from, to));
                 if clean {
                     crate::refresh_prof::add(crate::refresh_prof::P::CleanCalls, 1);
                     crate::refresh_prof::finish(crate::refresh_prof::P::CleanUs, asking);

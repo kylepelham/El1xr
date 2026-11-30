@@ -79,6 +79,12 @@ fn record(from: usize, to: usize, now: u64) {
     }
 }
 
+/// Whether every page of `[from, to)` was asked about during this submission's preparation,
+/// with the switch on (for `crate::shadow::partial_clean`).
+pub(crate) fn asked_now(from: usize, to: usize) -> bool {
+    on() && crate::watch::ask_once_active() && all_asked(from, to, SUBMISSION.load(Ordering::Acquire))
+}
+
 /// Whether every page of `[from, to)` was asked about during this submission.
 fn all_asked(from: usize, to: usize, now: u64) -> bool {
     (from / PAGE..to.div_ceil(PAGE))
