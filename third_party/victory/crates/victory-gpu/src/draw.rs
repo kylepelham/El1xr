@@ -3161,6 +3161,34 @@ impl State {
         }
         // `VICTORY_HEAP_KEEP_BATCH`: what each slot's look found, applied after the makes.
         let mut ops = crate::heap_pass::batch::Ops::new(crate::heap_pass::batch::on(), slots.len());
+        // `VICTORY_HEAP_PASS_THREADS`: the views made on threads first (`pass_threads`), but
+        // those that make others stale, which are made below at their place. `heap.handle`
+        // as above, the heap object not being shared with threads.
+        use crate::descriptor::host::pass_threads;
+        let made_threads = pass_threads::threads_for(slots.len());
+        let beside = if made_threads > 1 && threads <= 1 && same.is_none() {
+            let (first, step, count) = (heap.start, heap.slot_stride() as u64, heap.count());
+            let handle_of = |index: u32| (step > 0 && index < count).then(|| first + u64::from(index) * step);
+            pass_threads::make(
+                &slots,
+                made_threads,
+                |index| handle_of(index).is_some_and(|h| host.heap_buffer_alone(h)),
+                |index| {
+                    let Some(handle) = handle_of(index) else {
+                        return (None, Look::Forget);
+                    };
+                    let record = crate::descriptor::record_at(handle);
+                    match host.mirror_heap_buffer(index, handle) {
+                        Some((view, resolved)) => (Some(record), heap_buffer_look(&view, resolved)),
+                        None => (Some(record), Look::Forget),
+                    }
+                },
+            )
+        } else {
+            Vec::new()
+        };
+        let threaded = !beside.is_empty();
+        let mut beside = beside.into_iter();
         let counts = crate::heap_pass_split::run(
             &slots,
             pre,
@@ -3170,6 +3198,10 @@ impl State {
             },
             |index| {
                 use crate::descriptor::host::slot_same;
+                if let Some((record, look)) = beside.next().flatten() {
+                    seen.set(record);
+                    return look;
+                }
                 let Some(handle) = heap.handle(index) else {
                     seen.set(None);
                     if let Some(s) = same.as_mut() {
@@ -3310,6 +3342,9 @@ impl State {
         times.spans = spanning.elapsed().as_micros() as u64;
         crate::heap_pass_split::line(slots.len(), all, net, threads, counts, copies, times);
         pass_tabled::line();
+        if threaded {
+            pass_threads::line(made_threads);
+        }
         let textures_began = std::time::Instant::now();
         {
             let _hitch = crate::hitch::span(crate::hitch::Phase::HeapTextures);

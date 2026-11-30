@@ -161,6 +161,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_HEAP_NET_SPREAD", "Spreads the heap pass's every-256-frames look over many frames."),
     ("VICTORY_HEAP_PASS_SPLIT", "Looks at the heap-buffers pass's slots on helper threads."),
     ("VICTORY_HEAP_PASS_TABLED", "Leaves slots of draws' tables out of the heap-buffers pass."),
+    ("VICTORY_HEAP_PASS_THREADS", "Makes the heap-buffers pass's views on N threads."),
     ("VICTORY_HEAP_POOL_CLASSES", "Texture pool cuts small, mid and large pieces from blocks of their own."),
     ("VICTORY_HEAP_POOL_DRAIN", "With pool trim, sparse blocks stop taking new pieces until they empty."),
     ("VICTORY_HEAP_POOL_TRACE", "Writes every texture pool cut and give-back to a file for replay."),
