@@ -1253,7 +1253,8 @@ def cmd_gpud(args: argparse.Namespace) -> int:
 
 def _ask_session(args: argparse.Namespace) -> dict | None:
     times = dev_session.parse_times(args.snaps_at)
-    if not (args.build or args.save or args.restart or args.until or args.seconds or times or args.pair):
+    if not (args.build or args.save or args.restart or args.until or args.seconds or times or args.pair
+            or getattr(args, "clean_exit", False)):
         return None
     if args.build and args.build != "train":
         build = dev_gpud.build_dir(args.build)
@@ -1265,7 +1266,8 @@ def _ask_session(args: argparse.Namespace) -> dict | None:
     return {"build": args.build or "train", "save": args.save or dev_serve.SERVE_SAVE,
             "restart": parse_overrides(args.restart), "until": args.until or "",
             "seconds": max(float(args.seconds or 0), dev_session.least_seconds(times)), **(
-                {"snaps_at": times} if times else {}), **({"at_boot": True} if getattr(args, "at_boot", False) else {})}
+                {"snaps_at": times} if times else {}), **({"at_boot": True} if getattr(args, "at_boot", False) else {}),
+            **({"clean_exit": True} if getattr(args, "clean_exit", False) else {})}
 
 
 def _pair_answer(pair_id: str) -> int:
@@ -2550,6 +2552,9 @@ def build_parser() -> argparse.ArgumentParser:
                        help="Session request: a restart-only or shader-key switch for its launch.")
     p_ask.add_argument("--until", metavar="EVENT[+S]", help="Session request: keep the launch until world/steady(+S).")
     p_ask.add_argument("--seconds", type=float, default=0.0, help="Session request: keep the launch at least S s.")
+    p_ask.add_argument("--clean-exit", action="store_true",
+                       help="Session request: its launch ends by the game's own exit (teardown, ~6 s), not killed once "
+                            "the pipeline library is saved; for questions about the exit itself.")
     p_ask.add_argument("--at-boot", action="store_true",
                        help="Session request: keep every --restart switch at boot (gpud otherwise sets the Live ones per "
                             "request, sharing the launch, when the request measures; tools/dev_fold.py).")

@@ -2581,3 +2581,29 @@ def test_grep_requests_differing_in_a_live_switch_share_one_launch_each_with_its
     assert off["log"] == on["log"] and off["session"]["restart"] == {"VICTORY_R": "1"}
     assert "session_grep" not in off, "a whole-launch grep would mix the arms"
     assert any("set VICTORY_B=0" in x for x in seen) and any("set VICTORY_B=1" in x for x in seen)
+
+
+def test_an_exiting_game_is_killed_once_its_exit_library_save_is_logged_unless_a_clean_exit_was_asked(tmp_path):
+    from test_dev_serve import server as serve_server
+    saved = "2026-11-30T22:18:56Z  INFO victory_gpu::pipeline::library: host pipeline library saved bytes=1\n"
+    s, _ = serve_server(tmp_path)
+    mon = dev_gpud.Monitor(s, None, commit_free=lambda: None)
+    s.exiting_at, s.ended = 100.0, {"how": "until", "why": "group served", "at_s": 100.0}
+    assert mon.feed("teardown line\n", 101.0) is None
+    assert mon.feed(saved, 101.5) == "exit: killed" and s.ended["killed_after_s"] == 1.5
+    s2, _ = serve_server(tmp_path / "b")
+    mon2 = dev_gpud.Monitor(s2, None, commit_free=lambda: None)
+    s2.exiting_at, s2.ended = 10.0, {"how": "until", "why": "x", "at_s": 10.0}
+    assert mon2.feed("", 13.9) is None and mon2.feed("", 14.0) == "exit: killed", "no save line: EXIT_KILL_S"
+    group = dev_gpud.Group(tmp_path / "serve", ("b", "s", ()))
+    group.defer({"id": "c"}, {"id": "c", "session": {**SESSION, "clean_exit": True}})
+    s3, _ = serve_server(tmp_path / "c")
+    mon3 = dev_gpud.Monitor(s3, group, commit_free=lambda: None)
+    s3.exiting_at, s3.ended = 10.0, {"how": "until", "why": "x", "at_s": 10.0}
+    assert mon3.feed(saved, 20.0) is None, "--clean-exit: the game's own exit"
+    import dev_fold
+    assert dev_fold.why_not({"session": {"restart": {"VICTORY_B": "1"}, "clean_exit": True}}) == "asks a clean exit"
+    dev = load_dev()
+    args = types.SimpleNamespace(build=None, save=None, restart=[], until=None, seconds=0.0, snaps_at=None, pair=None,
+                                 clean_exit=True)
+    assert dev._ask_session(args)["clean_exit"] is True

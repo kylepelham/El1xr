@@ -53,6 +53,8 @@ def why_not(req: dict) -> str | None:
         return "no restart switches"
     if s.get("at_boot"):
         return "asked at boot"
+    if s.get("clean_exit"):
+        return "asks a clean exit"
     if s.get("until") or float(s.get("seconds") or 0) > 0 or s.get("snaps_at"):
         return "a launch timeline (until, seconds or snaps-at)"
     if not dev_serve.measures(req) and not dev_serve.snap_count(req) and not req.get("grep"):
