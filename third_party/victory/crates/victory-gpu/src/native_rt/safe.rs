@@ -112,7 +112,16 @@ impl<T> Held<T> {
 }
 
 /// Arenas kept at rest at most; more are let go through the graveyard.
-const MAX_ARENAS: usize = 16;
+/// The house at 11-15 fps made 5-7 calls a frame: with 16, 30-45 arenas
+/// at a time went to the graveyard (`mb_held` 640-1,440 MB) instead of
+/// being taken again.
+const MAX_ARENAS: usize = 64;
+
+/// An arena's least size with these lifetimes: one is held per title call
+/// for [`HOLD_FRAMES`] frames, so the 32 MiB of `batch::ARENA_MIN` made
+/// 1.5-2 GB of scratch at the house; a call's builds need a few MiB, and
+/// one that needs more makes a bigger arena (a barrier first).
+pub(super) const ARENA_MIN: u64 = 4 << 20;
 
 /// Whether every index in `bytes` (`size` bytes each, little endian) names
 /// one of `vertex_count` vertices.

@@ -402,7 +402,7 @@ pub fn build(list: *const Object, builds: &[Build]) {
             if let Some(old) = store.scratch.take() {
                 store.held.give_arena(frame, old.buffer, old.size);
             }
-            store.scratch = store.held.take_arena(frame, batch::ARENA_MIN).map(|(buffer, size)| {
+            store.scratch = store.held.take_arena(frame, safe::ARENA_MIN).map(|(buffer, size)| {
                 Structure {
                     buffer,
                     size,
@@ -722,7 +722,8 @@ fn build_one(
             barrier_all(l4);
             batch.flushed();
         }
-        scratch_want = scratch_size.max(batch::ARENA_MIN);
+        let least = if safe::on() { safe::ARENA_MIN } else { batch::ARENA_MIN };
+        scratch_want = scratch_size.max(least);
     }
     let scratch_fits = store
         .scratch
