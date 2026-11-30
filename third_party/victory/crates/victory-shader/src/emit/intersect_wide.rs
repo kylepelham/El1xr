@@ -16,9 +16,15 @@
 //!   That holds only if every copy of title memory starts on 16 bytes
 //!   (`crate::memory` in victory-gpu says so in the log when one does not).
 //!
+//!
+//! With either, a triangle node's 64 bytes are read in four loads and its
+//! three vertices picked from them in registers, not read in three loads
+//! that wait on the node's vertex byte.
+//!
 //! The idea (test boxes as their bounds arrive, 16-byte node loads) is from
-//! Zirex-alt/VIctory-LockInZRX d526cd14 (GPL-3.0); the code is ours and
-//! keeps this tree's box growing and resident-page checks.
+//! Zirex-alt/VIctory-LockInZRX d526cd14 (GPL-3.0), the triangle vertices
+//! from registers from ReTerryDavis/ReVIctory 925ac0a3 (GPL-3.0); the code
+//! is ours and keeps this tree's box growing and resident-page checks.
 
 use super::super::Lower;
 use super::Attr;
@@ -138,6 +144,34 @@ impl<'a> Lower<'a> {
             self.s.m.select(c, hit, child, none),
             self.s.m.select(c, hit, enter, infinity),
         )
+    }
+
+    /// A triangle node's 16 dwords (five vertices of three, then the
+    /// triangles' vertex bytes), in four loads in the current block.
+    pub(super) fn bvh_wide_node(&mut self, at: NodeAt) -> Vec<V> {
+        let (handle, byte) = match at {
+            NodeAt::Buffer { handle, byte } | NodeAt::Memory { handle, byte, .. } => (handle, byte),
+        };
+        let aligned = wide() >= 2 && matches!(at, NodeAt::Memory { .. });
+        self.bvh_wide_words(handle, byte, 0, 16, aligned)
+    }
+
+    /// Vertex `vertex` (0 to 4: the vertex maps of `bvh::vertex_map` name
+    /// no other) of a triangle node [`Self::bvh_wide_node`] read: its three
+    /// dwords, picked in registers.
+    pub(super) fn bvh_wide_vertex(&mut self, node: &[V], vertex: V) -> Vec<V> {
+        let c = self.cur;
+        (0..3)
+            .map(|a| {
+                let mut v = node[12 + a];
+                for n in (0..4).rev() {
+                    let k = self.s.m.i32(n);
+                    let is = self.s.m.cmp(c, pred::EQ, vertex, k);
+                    v = self.s.m.select(c, is, node[3 * n as usize + a], v);
+                }
+                v
+            })
+            .collect()
     }
 
     /// [`super`] `bvh_boxes` under `VICTORY_BVH_WIDE` ([`wide`]): the same
