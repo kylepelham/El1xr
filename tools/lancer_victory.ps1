@@ -558,9 +558,10 @@ $lowMemoryWhy = if ($env:VICTORY_LOW_MEMORY -eq '1') {
 if ($lowMemoryWhy) {
     # Kept to what measured safe (r29 5090 pair: the wider set cost fps and saved nothing; idle evict let nothing go).
     $lowMemory = [ordered]@{
-        VICTORY_LIBRARY_CAP_MB        = '512'       # pipeline library file and its save buffer stay small (Joe: 698 MB + a 727 MB save)
+        VICTORY_LIBRARY_CAP_MB        = '1024'      # pipeline library and its save buffer bounded; above Joe's 698 MB so starts stay warm
         VICTORY_POOL_SLACK_MB         = '8192'      # under 8 GB free commit every pool keeps 1 empty 64 MB block (Joe: 12 kept, 768 MB)
         VICTORY_REFUSAL_RELIEF        = '1'         # pools give empty blocks back on a refusal
+        VICTORY_WINDOW_OVERFLOW_FLOOR_MB = '4096'   # under 4 GB free commit window copies wait for the upload pool, no 1 MB slabs (loads)
     }
     foreach ($name in $lowMemory.Keys) {
         Set-Item -Path "Env:$name" -Value $lowMemory[$name]

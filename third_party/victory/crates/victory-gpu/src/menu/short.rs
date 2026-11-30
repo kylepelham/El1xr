@@ -462,6 +462,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_WIDE_REFRESH", "Spreads a flush's host copy refreshes over helper threads."),
     ("VICTORY_WIDE_WAKE_ONE", "Wakes only as many helper threads as there are jobs."),
     ("VICTORY_WINDOW_MODE", "Windowed, or borderless covering the whole monitor; changes at once."),
+    ("VICTORY_WINDOW_OVERFLOW_FLOOR_MB", "Short of commit, window copies wait for the upload pool instead of new slabs."),
     ("VICTORY_WINDOW_REACH_KB", "Root-view windows reach this many KiB past their 4 MiB cell."),
     ("VICTORY_WORKING_SET_FLOOR", "Keeps a floor of game RAM Windows cannot trim when the PC runs short."),
     ("VICTORY_WREXEC_SCC", "Waterfall loops leave SCC false after them, instead of a refusal."),

@@ -919,7 +919,8 @@ def test_a_run_leaves_the_calling_powershell_environment_as_it_found_it(tmp_path
 
 
 PROFIL_MEMOIRE_BASSE = {
-    "VICTORY_LIBRARY_CAP_MB": "512", "VICTORY_POOL_SLACK_MB": "8192", "VICTORY_REFUSAL_RELIEF": "1",
+    "VICTORY_LIBRARY_CAP_MB": "1024", "VICTORY_POOL_SLACK_MB": "8192", "VICTORY_REFUSAL_RELIEF": "1",
+    "VICTORY_WINDOW_OVERFLOW_FLOOR_MB": "4096",
 }
 ECHO_MEMOIRE = (*PROFIL_MEMOIRE_BASSE, "VICTORY_LOW_MEMORY_PROFILE")
 
@@ -952,7 +953,7 @@ def test_low_memory_profile_stays_off_on_a_big_pc_and_can_be_forced(tmp_path, fa
     fini, _, _, _ = _lancer(tmp_path / "force", faux_outil, echo=ECHO_MEMOIRE,
                             memoire={"VICTORY_LOW_MEMORY": "1", "EL1XR_TEST_RAM_MB": "131072"})
     valeurs = _valeurs(fini.stdout)
-    assert valeurs["VICTORY_LIBRARY_CAP_MB"] == "512"
+    assert valeurs["VICTORY_LIBRARY_CAP_MB"] == "1024"
     assert valeurs["VICTORY_LOW_MEMORY_PROFILE"] == "forced on (VICTORY_LOW_MEMORY=1)"
 
     fini, _, _, _ = _lancer(tmp_path / "eteint", faux_outil, echo=ECHO_MEMOIRE,
@@ -965,7 +966,7 @@ def test_override_wins_over_the_low_memory_profile(tmp_path, faux_outil):
                             commande="-Override @{ VICTORY_POOL_SLACK_MB = '0' }",
                             memoire={"EL1XR_TEST_RAM_MB": "31744", "EL1XR_TEST_COMMIT_MB": "62690"})
     valeurs = _valeurs(fini.stdout)
-    assert valeurs == {"VICTORY_POOL_SLACK_MB": "0", "VICTORY_LIBRARY_CAP_MB": "512"}
+    assert valeurs == {"VICTORY_POOL_SLACK_MB": "0", "VICTORY_LIBRARY_CAP_MB": "1024"}
 
 
 def test_launcher_keeps_crlf_line_endings():
