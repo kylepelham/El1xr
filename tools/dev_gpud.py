@@ -790,6 +790,8 @@ TESTS_CHECK_S = 10.0
 TESTS_MIN_UP_S = 120.0
 TESTS_QUIET_S = 6.0
 TESTS_MAX_S = 1800.0
+# Before a launch, wait at most this long for card tests already running (a hung test must not idle the queue).
+DRAIN_MAX_S = 180.0
 # Card tests get the card at most once in this many seconds while requests are queued (each hand-over ends a launch
 # and costs a boot): the gates that wait meanwhile run together at the next hand-over. With nothing queued, at once.
 YIELD_GAP_S = 600.0
@@ -850,14 +852,14 @@ def _let_tests_run(dev, root: Path, base_facts: dict, launches: int, out) -> Non
 
 def _drain_card_tests(dev, root: Path, base_facts: dict, launches: int, out) -> None:
     """With the gpu lock held (new test runs now wait), before a launch: wait for the test runs already on the card
-    to end, so no test device meets the game; at most TESTS_MAX_S."""
+    to end, so no test device meets the game; at most DRAIN_MAX_S."""
     sleep, clock = time.sleep, time.monotonic
     began = clock()
     running = _card_pids(dev)[1]
     if not running:
         return
     out(f"DEV gpud: waiting for the card tests of pids {running} to end before the next launch")
-    while running and clock() - began < TESTS_MAX_S:
+    while running and clock() - began < DRAIN_MAX_S:
         write_status(root, "waiting for card tests to end", {**base_facts, "launch": launches, "tests": running})
         sleep(2.0)
         running = _card_pids(dev)[1]
