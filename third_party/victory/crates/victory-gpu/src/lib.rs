@@ -379,10 +379,18 @@ mod fresh_open;
 mod scratch_landing;
 #[cfg(windows)]
 mod submit_chunk;
+/// (threadplace #528) `VICTORY_SUBMIT_CLASS`: the submitting thread at highest or in MMCSS "Games".
+#[cfg(windows)]
+mod submit_class;
+/// (threadplace #528) `VICTORY_RELEASE_HANDOFF`: who runs the held submissions, and handing them to the submitting thread.
+#[cfg(windows)]
+mod release_who;
 #[cfg(windows)]
 mod timeline;
 /// (critpath #88) The title's thread placement calls; `VICTORY_OWN_CPUS`, `VICTORY_TITLE_BOOST`.
 pub mod title_threads;
+/// (threadplace #528) `VICTORY_TITLE_SPREAD`: the title's masks one physical core per processor first.
+mod title_spread;
 /// (critpath #88) `VICTORY_TITLE_WAITS=1`: the title's threads' time in our faults, and their die.
 mod title_waits;
 /// (racefix #57) `VICTORY_TITLE_PATH=1`: the title's critical path per frame, thread by thread.
