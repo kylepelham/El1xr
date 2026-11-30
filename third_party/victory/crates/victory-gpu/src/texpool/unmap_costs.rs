@@ -373,7 +373,7 @@ fn unmap_costs_while_pools_work() {
             }
         })),
         ("pool staging of 256 KiB taken, written, given back", Box::new(|| {
-            if let Some((piece, _, _, data)) = super::staging(host, 256 << 10) {
+            if let Some((piece, _, _, data, _)) = super::staging(host, 256 << 10, false) {
                 // SAFETY: the piece's mapping.
                 unsafe { std::ptr::write_bytes(data, 1, 256 << 10) };
                 drop(piece);

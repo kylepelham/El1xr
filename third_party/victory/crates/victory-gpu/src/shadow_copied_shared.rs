@@ -72,6 +72,11 @@ impl CopiedLock {
         self.inner.write()
     }
 
+    /// The stamps to change if no one holds them now (`VICTORY_UPLOAD_REFUSAL_SURVIVE`).
+    pub(super) fn try_lock(&self) -> Option<RwLockWriteGuard<'_, CopiedPages>> {
+        self.inner.try_write().ok()
+    }
+
     /// The stamps to read only, shared whatever the switch (`VICTORY_PLAN_SNAPSHOT`'s snapshot).
     pub(super) fn read(&self) -> RwLockReadGuard<'_, CopiedPages> {
         self.inner.read().unwrap_or_else(|e| e.into_inner())

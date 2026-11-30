@@ -461,7 +461,7 @@ mod tests {
             } else {
                 cur_write
             };
-            match next() % 10 {
+            match next() % 11 {
                 0 | 1 => {
                     let due = frame + (next() % 8);
                     let seen = next() % 3 == 0;
@@ -487,6 +487,10 @@ mod tests {
                 }
                 6 => {
                     assert_eq!(flat.room(frame), idx.room(frame));
+                }
+                9 => {
+                    let most = 1 + (next() % 8) as usize;
+                    assert_eq!(flat.room_most(frame, most), idx.room_most(frame, most));
                 }
                 7 => {
                     let due = frame + (next() % 12);

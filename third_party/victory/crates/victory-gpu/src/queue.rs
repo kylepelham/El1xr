@@ -1163,6 +1163,7 @@ extern "system" fn present(
     _parameters: *const u8,
 ) -> HRESULT {
     crate::hitch::title_presents();
+    crate::stall_test::at_present();
     // (Neptune) What the title names, read now: the first plane's first resource, and a
     // second plane's if it is another one.
     #[cfg(windows)]
@@ -1200,10 +1201,12 @@ extern "system" fn present(
             // One present at a time waits its turn: the title is not let more than a
             // frame ahead of what has been sent.
             let _turn = crate::hitch::span(crate::hitch::Phase::PresentTurn);
+            let turn = std::time::Instant::now();
             let mut later = lock(&LATER.0);
             while later.pending {
                 later = LATER.1.wait(later).unwrap_or_else(|e| e.into_inner());
             }
+            crate::pace_waits::turn(turn.elapsed().as_micros() as u64);
             // (texflicker #96) The last present has run: what the title recorded since is
             // this frame's (`VICTORY_FLICKER_CATCH_TITLE_CUT`).
             crate::flicker_catch::title_presents();
@@ -1236,6 +1239,7 @@ type Named = Option<(usize, Option<usize>)>;
 /// it waited its turn).
 fn present_now(named: Named, asked: Option<std::time::Instant>) {
     let _hitch = crate::hitch::span(crate::hitch::Phase::Present);
+    crate::present_probe::begin();
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::copystat::present_begins();
     #[cfg(windows)]
@@ -1257,6 +1261,7 @@ fn present_now(named: Named, asked: Option<std::time::Instant>) {
         release_held(false);
         crate::host::settle_for_present();
         crate::present_own::presented(crate::present_own::level(), settling.elapsed().as_micros() as u64);
+        crate::present_probe::part(crate::present_probe::Part::Settle, settling.elapsed().as_micros() as u64);
     } else if crate::host::late() {
         // The present is sent ahead too: what waits for a value a flight
         // will write runs behind that flight, and nothing is settled here.
@@ -1265,7 +1270,11 @@ fn present_now(named: Named, asked: Option<std::time::Instant>) {
     // shortcut: what a queue still holds at a present runs now, whatever
     // its fence: a wait is not kept across frames.
     #[cfg(windows)]
-    release_held(forces());
+    {
+        let releasing = std::time::Instant::now();
+        release_held(forces());
+        crate::present_probe::part(crate::present_probe::Part::Release, releasing.elapsed().as_micros() as u64);
+    }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     #[cfg(windows)]
     crate::hdr_scrub::presented(frame);
@@ -1343,6 +1352,7 @@ fn present_now(named: Named, asked: Option<std::time::Instant>) {
     let _ = named;
     #[cfg(windows)]
     crate::pipeline::presented(frame);
+    crate::present_probe::end(frame);
     crate::hitch::presented(frame);
 }
 /// Diagnostics: logs a presented frame that is black after one that was

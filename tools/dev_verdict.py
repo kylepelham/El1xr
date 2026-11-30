@@ -190,6 +190,19 @@ def judge(deltas: dict[str, float], floor: dict[str, float], metrics) -> tuple[s
     return "INCONCLUSIVE", ["within noise"]
 
 
+def not_judged(rec: dict[str, object]) -> str | None:
+    """Why a run says nothing about its switch (it never launched, or the driver reset under it), else None: such a
+    run is neither a failure of the switch (DROP) nor numbers to judge it by."""
+    if rec.get("prewarm_failed"):
+        return "prewarm failed (never launched)"
+    if rec.get("skipped"):
+        return "skipped"
+    before, after = rec.get("resets_before"), rec.get("resets_after")
+    if isinstance(before, int) and isinstance(after, int) and after > before:
+        return f"driver reset during the run ({before} -> {after})"
+    return None
+
+
 def set_verdicts(
     sets: dict[str, dict[str, str]], baseline: str, done: dict[int, dict[str, object]], flagged: dict[str, list[str]],
     noisy: dict[int, str] | None = None,
@@ -201,16 +214,20 @@ def set_verdicts(
         rec = done[step]
         if rec.get("kind", "set") == "set":
             by_set.setdefault(str(rec["set"]), []).append(rec)
-    base_runs = [r["stats"] for r in by_set.get(baseline, []) if r.get("ok")]
+    base_runs = [r["stats"] for r in by_set.get(baseline, []) if r.get("ok") and not not_judged(r)]
     rows = []
     for name, recs in by_set.items():
         if name == baseline:
             continue
         row = {"set": name, "switches": switches(sets, name, baseline), "runs": len(recs)}
+        unjudged = [f"{r['step']:02d} {not_judged(r)}" for r in recs if not_judged(r)]
+        recs = [r for r in recs if not not_judged(r)]
         failed = [f"{r['step']:02d} failed" for r in recs if not r.get("ok")] + flagged.get(name, [])
         good = [r["stats"] for r in recs if r.get("ok")]
         if failed:
             row["verdict"], row["why"] = "DROP", ["; ".join(failed)]
+        elif not good:
+            row["verdict"], row["why"] = "INCONCLUSIVE", ["no run says anything: " + "; ".join(unjudged)]
         elif not base_runs:
             row["verdict"], row["why"] = "INCONCLUSIVE", [f"no passed run of the baseline '{baseline}'"]
         else:
@@ -232,6 +249,7 @@ def set_verdicts(
                 row["verdict"], why, row["window"] = window_verdict(done, pairs)
                 row["why"] = [*why, median_rule]
             left_out = [f"{s:02d} noisy: {noisy[s]}" for s in sorted(noisy) if done[s]["set"] in (name, baseline)]
+            left_out += unjudged
             if left_out:
                 row["why"].append("left out " + ", ".join(left_out))
         rows.append(row)

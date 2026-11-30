@@ -2,6 +2,8 @@
 
 # Test game: SimpleTriangle
 
+> Historical. Written for the earlier prototype (`PrototypeScarlett/`, `runtime/`), removed on 2026-11-30 (#513); its commands no longer exist outside git history. To run GTA VI today, see [running-gta6.md](running-gta6.md).
+
 A legal test game that already runs at 100 % on PC, to compare native behavior with El1xr's. Measurements from 21 November 2026.
 
 ## Why this one

@@ -55,12 +55,73 @@ static COUNTS: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
 pub(crate) fn note(why: Why) {
     if on() {
         COUNTS[why as usize].fetch_add(1, Relaxed);
+        LAST.set(Some(why));
     }
+}
+
+thread_local! {
+    /// (tablereuse) The last reason this thread noted, for [`timed`].
+    static LAST: std::cell::Cell<Option<Why>> = const { std::cell::Cell::new(None) };
+}
+
+/// (tablereuse) What a memo miss's resolve cost, by what it was: a hit in the global view cache
+/// (nothing noted), made into the cache, outside it (no view entry or another kind), no host
+/// copy yet, a stand-in. Per class: count, ns.
+const COSTS: usize = 5;
+static COST: [[AtomicU64; 2]; COSTS] = [const { [const { AtomicU64::new(0) }; 2] }; COSTS];
+
+fn cost_class(why: Option<Why>) -> usize {
+    match why {
+        None => 0,
+        Some(Why::NoViewEntry | Why::OtherKind) => 2,
+        Some(Why::NoHostCopy) => 3,
+        Some(Why::StandIn) => 4,
+        Some(_) => 1,
+    }
+}
+
+/// Starts timing a memo miss's resolve (None with the switch off).
+#[inline]
+pub(crate) fn start() -> Option<std::time::Instant> {
+    on().then(|| {
+        LAST.set(None);
+        std::time::Instant::now()
+    })
+}
+
+/// A memo miss's resolve begun at `began` ended.
+pub(crate) fn timed(began: Option<std::time::Instant>) {
+    if let Some(began) = began {
+        let c = &COST[cost_class(LAST.take())];
+        c[0].fetch_add(1, Relaxed);
+        c[1].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+    }
+}
+
+fn cost_text(c: &[[u64; 2]; COSTS], frames: f64) -> String {
+    let names = ["global cache hits", "made into the cache", "made outside it", "no host copy yet", "stand-ins"];
+    let parts: Vec<String> = names
+        .iter()
+        .zip(c)
+        .map(|(name, &[n, ns])| {
+            let each = if n > 0 { ns as f64 / n as f64 } else { 0.0 };
+            format!("{name} {:.0} {:.1} ms ({each:.0} ns each)", n as f64 / frames, ns as f64 / 1e6 / frames)
+        })
+        .collect();
+    parts.join(", ")
 }
 
 /// One line a second, once the switch counted.
 pub(crate) fn line(frames: f64) {
     let c = COUNTS.each_ref().map(|a| a.swap(0, Relaxed));
+    let cost: [[u64; 2]; COSTS] = std::array::from_fn(|k| std::array::from_fn(|i| COST[k][i].swap(0, Relaxed)));
+    if frames > 0.0 && cost.iter().any(|k| k[0] > 0) {
+        tracing::info!(
+            "table view miss cost per frame (VICTORY_VIEW_MISS_DIAG=1, VICTORY_VIEW_CACHE_FAST={}): {}",
+            u8::from(super::view_cache_fast::on()),
+            cost_text(&cost, frames)
+        );
+    }
     if frames <= 0.0 || c.iter().all(|&n| n == 0) {
         return;
     }
@@ -87,6 +148,19 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn miss_costs_are_told_by_class() {
+        use super::*;
+        assert_eq!(
+            [None, Some(Why::NewRecord), Some(Why::OtherKind), Some(Why::NoHostCopy), Some(Why::StandIn)].map(cost_class),
+            [0, 1, 2, 3, 4]
+        );
+        let mut c = [[0u64; 2]; COSTS];
+        c[0] = [1000, 2_000_000];
+        let t = cost_text(&c, 2.0);
+        assert!(t.starts_with("global cache hits 500 1.0 ms (2000 ns each), made into the cache 0 0.0 ms (0 ns each)"), "{t}");
+    }
+
     #[test]
     fn miss_diag_switch_is_live() {
         victory_core::settings::check_live("VICTORY_VIEW_MISS_DIAG", "1", super::on, false, true);

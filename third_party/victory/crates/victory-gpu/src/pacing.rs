@@ -191,6 +191,9 @@ pub(crate) fn swap_chain_flags(factory: &IDXGIFactory2) -> DXGI_SWAP_CHAIN_FLAG 
             flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32;
         }
     }
+    if crate::present_waitable::frames().is_some() {
+        flags |= crate::present_waitable::FLAG;
+    }
     CHAIN_FLAGS.store(flags, Ordering::Relaxed);
     DXGI_SWAP_CHAIN_FLAG(flags as i32)
 }
@@ -252,6 +255,7 @@ pub(crate) fn present(swap_chain: &IDXGISwapChain3) {
 /// [`present`]'s hold, Present and timing; `ticket`: wait for the send thread's jobs up to it
 /// only, else for all of them.
 fn present_paced(swap_chain: &IDXGISwapChain3, ready: Instant, ticket: Option<u64>) {
+    let began = Instant::now();
     let (sync, cap, smooth) = live();
     let mut guard = WINDOW_STATE.lock().unwrap_or_else(|e| e.into_inner());
     let w = guard.get_or_insert_with(|| Window {
@@ -267,7 +271,9 @@ fn present_paced(swap_chain: &IDXGISwapChain3, ready: Instant, ticket: Option<u6
     let ready_mode = SMOOTH_READY.get() as u8;
     // Frame generation's proxy swap chain paces its own presents.
     let paced_by_proxy = crate::framegen::active();
-    if let Some(period) = cap.filter(|_| !paced_by_proxy) {
+    // `VICTORY_PRESENT_PACE`: held to its refresh instead of the cap and the smoothing.
+    let on_grid = crate::present_pace::hold(swap_chain);
+    if let Some(period) = cap.filter(|_| !paced_by_proxy && !on_grid) {
         let now = Instant::now();
         let at = match w.turn {
             Some(turn) if turn > now => {
@@ -279,7 +285,8 @@ fn present_paced(swap_chain: &IDXGISwapChain3, ready: Instant, ticket: Option<u6
         w.turn = Some(at + period);
     }
     let loading_free = ready_mode >= 2 && !crate::load_rate::in_world();
-    if let (Some(fraction), Some(last), false, false) = (smooth, w.last, paced_by_proxy, loading_free)
+    if let (Some(fraction), Some(last), false, false, false) =
+        (smooth, w.last, paced_by_proxy, loading_free, on_grid)
     {
         let hold = last + Duration::from_micros((w.mean_us * fraction) as u64);
         let now = Instant::now();
@@ -293,25 +300,57 @@ fn present_paced(swap_chain: &IDXGISwapChain3, ready: Instant, ticket: Option<u6
             }
         }
     }
-    // Tearing goes with a sync interval of 0 only (DXGI refuses the present otherwise).
-    let flags = if CHAIN_FLAGS.load(Ordering::Relaxed) != 0 && sync == 0 {
+    // Tearing goes with a sync interval of 0 only (DXGI refuses the present otherwise); a paced
+    // present is made right after its blank and never tears.
+    let sync = if on_grid { 0 } else { sync };
+    let tearing = CHAIN_FLAGS.load(Ordering::Relaxed) & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32 != 0;
+    let flags = if tearing && sync == 0 && !on_grid {
         DXGI_PRESENT_ALLOW_TEARING
     } else {
         DXGI_PRESENT(0)
     };
+    let held = Instant::now();
+    use crate::present_probe::{Part, part};
+    part(Part::Hold, (held - began).as_micros() as u64);
     // The present goes to the host queue behind the frame's lists (`VICTORY_SEND_THREAD`).
     match ticket {
         Some(ticket) => crate::host::send_thread::wait_ticket(ticket),
         None => crate::host::send_thread::wait_idle(),
     }
+    let waited = Instant::now();
+    part(Part::SendWait, (waited - held).as_micros() as u64);
     let dlssg = crate::dlssg::active();
     if dlssg {
         crate::dlssg::before_present();
     }
-    // SAFETY: our swap chain; its buffer was written and moved to the present state.
-    let _ = unsafe { swap_chain.Present(sync, flags) };
+    let sent = Instant::now();
+    part(Part::DlssgBefore, (sent - waited).as_micros() as u64);
+    let probed = crate::present_probe::on().then(|| crate::present_probe::around::before(swap_chain, sync));
+    // `VICTORY_PRESENT_WAITABLE`: skipped when the swap chain still holds its latency's presents.
+    let hr = if crate::present_waitable::ready(swap_chain, CHAIN_FLAGS.load(Ordering::Relaxed)) {
+        // SAFETY: our swap chain; its buffer was written and moved to the present state.
+        unsafe { swap_chain.Present(sync, flags) }
+    } else {
+        windows::core::HRESULT(0x087A_0002)
+    };
+    let shown = Instant::now();
+    part(Part::Present, (shown - sent).as_micros() as u64);
+    if let Some(c) = probed {
+        let slow = crate::present_probe::slow_so_far();
+        crate::present_probe::chain(crate::present_probe::around::after(swap_chain, c, hr, slow));
+    }
+    crate::pace_waits::presented(
+        (held - began).as_micros() as u64,
+        (sent - held).as_micros() as u64,
+        (shown - sent).as_micros() as u64,
+    );
     if dlssg {
+        let reflex = Instant::now();
         crate::dlssg::after_present();
+        part(Part::DlssgAfter, reflex.elapsed().as_micros() as u64);
+    }
+    if on_grid {
+        crate::present_pace::returned();
     }
     let now = Instant::now();
     if let Some(last) = w.last {
@@ -354,6 +393,10 @@ fn present_paced(swap_chain: &IDXGISwapChain3, ready: Instant, ticket: Option<u6
         );
     }
     crate::present_beside::line(frames);
+    crate::present_pace::line();
+    crate::pace_waits::line(frames, elapsed.as_secs_f64());
+    crate::present_probe::line();
+    crate::present_waitable::line(frames);
     (w.held_us, w.held) = (0, 0);
     (w.since, w.drawn) = (Instant::now(), drawn);
     w.intervals.clear();
