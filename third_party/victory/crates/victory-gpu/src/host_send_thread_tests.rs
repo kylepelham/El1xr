@@ -496,3 +496,30 @@ fn a_ticket_waits_for_the_jobs_before_it_and_not_after() {
     assert!(at("present") > at("signal 1"), "{seen:?}");
     assert!(at("present") < at("signal 4"), "the Present waited for the next frame's jobs: {seen:?}");
 }
+
+/// (`VICTORY_SEND_WAIT_COUNTED`, second audit #7) A wait for a ticket counts as a waiter while
+/// it waits, so nothing handed over meanwhile joins a job it waits for.
+#[test]
+fn a_ticket_wait_counts_as_a_waiter_with_the_switch() {
+    if std::env::var_os("VICTORY_SEND_WAIT_COUNTED").is_some() {
+        return;
+    }
+    victory_core::settings::set("VICTORY_SEND_WAIT_COUNTED", "1").unwrap();
+    let s = sender();
+    let q = queue();
+    let mut slow = Fake::new(1, &q);
+    slow.sleep_ms = 200;
+    assert!(s.hand_over(slow).is_ok());
+    let ticket = s.handed();
+    let waiter = std::thread::spawn(move || s.wait_done(ticket));
+    let began = std::time::Instant::now();
+    let mut seen = 0;
+    while seen == 0 && !waiter.is_finished() && began.elapsed() < Duration::from_secs(5) {
+        seen = s.state.lock().unwrap().waiters;
+        std::thread::yield_now();
+    }
+    waiter.join().unwrap();
+    victory_core::settings::set("VICTORY_SEND_WAIT_COUNTED", "").unwrap();
+    assert_eq!(seen, 1, "the ticket wait was not counted");
+    assert_eq!(s.state.lock().unwrap().waiters, 0, "counted out when done");
+}

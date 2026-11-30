@@ -316,6 +316,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_SEND_OWN", "Card copy uploads use bytes taken when the frame was prepared."),
     ("VICTORY_SEND_OWN_COPIED", "Takes own send memory only for copies the title copied into lately."),
     ("VICTORY_SEND_THREAD", "Sends submissions to the card from a separate thread."),
+    ("VICTORY_SEND_WAIT_COUNTED", "A Present waiting on the send thread is not held up by mappings handed over after it."),
     ("VICTORY_SETTLE_ROOM", "Allows more lists and changed runs in flight before settling."),
     ("VICTORY_SHADER_KEY_NORMAL", "Shader cache key ignores defaults spelled out and diagnostic switches."),
     ("VICTORY_SHADER_PACK", "Reads translated shaders from one pack file, not a million loose files."),
