@@ -1643,6 +1643,7 @@ impl TextureQueue {
 
     /// The card has room again at `frame`: the slots held back for lack of
     /// it are due now, as if they had never been held. Returns how many.
+    #[cfg(test)]
     fn room(&mut self, frame: u64) -> usize {
         self.room_most(frame, usize::MAX)
     }
