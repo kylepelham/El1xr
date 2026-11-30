@@ -3123,12 +3123,14 @@ impl State {
             }
             Some(slot_ranges)
         });
-        let slots = ranges.plan_in_ranges(
+        // `VICTORY_HEAP_NET_LEFT_OUT`: a spread net's part leaves slots left to draws out.
+        let slots = ranges.plan_net_left(
             changed,
             || pass_tabled::all(tabled_on, host.buffer_slots(), &tabled),
             record,
             crate::descriptor::record_entry,
             dirty_slots.as_deref(),
+            &|i| host.left_to_draws_now(i),
         );
         // `VICTORY_HEAP_PASS_CAP`: at most N due slots this pass, the rest the next.
         let cut_began = std::time::Instant::now();
@@ -3377,6 +3379,7 @@ impl State {
         crate::heap_pass_split::line(slots.len(), all, net, threads, counts, copies, times);
         pass_tabled::line();
         crate::heap_span_counts::line();
+        crate::heap_pass::net_left_out_line();
         if crate::heap_pass::spread::mode() > 0 {
             crate::heap_pass::spread::line(spread_pending);
         }
