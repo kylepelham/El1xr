@@ -159,6 +159,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_HEAP_KEEP_BATCH", "Heap pass applies its slot keeps after the view makes, maps kept warm."),
     ("VICTORY_HEAP_NET_IN_PLACE", "Updates the heap pass's safety-net look in place, not from empty."),
     ("VICTORY_HEAP_NET_SPREAD", "Spreads the heap pass's every-256-frames look over many frames."),
+    ("VICTORY_HEAP_PASS_CAP", "Spreads big heap-buffers passes over frames (hitches about once a second)."),
     ("VICTORY_HEAP_PASS_SPLIT", "Looks at the heap-buffers pass's slots on helper threads."),
     ("VICTORY_HEAP_POOL_CLASSES", "Texture pool cuts small, mid and large pieces from blocks of their own."),
     ("VICTORY_HEAP_POOL_DRAIN", "With pool trim, sparse blocks stop taking new pieces until they empty."),

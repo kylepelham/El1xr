@@ -134,6 +134,8 @@ pub(crate) struct Picked<C> {
     /// The slots of the net under way that are left (sorted), from `net_next` on, and the
     /// first slot index the next part covers.
     net_left: Vec<u32>,
+    /// Due slots a capped pass left for the next (`crate::heap_pass_cap`).
+    pub(crate) carry: Vec<u32>,
     net_next: usize,
     net_from: u32,
     /// Parts of the net under way: done, and how many in all; whether the last plan took one.
@@ -165,6 +167,7 @@ impl<C: Clone> Picked<C> {
             net_in_place: false,
             net_spread: 0,
             net_left: Vec::new(),
+            carry: Vec::new(),
             net_next: 0,
             net_from: 0,
             net_parts: (0, 0),
@@ -562,6 +565,15 @@ impl<C: Clone> Picked<C> {
     }
 
     /// The views kept.
+    /// The kept slots (slot, copy key, range, record) and orphans, for tests comparing passes.
+    #[cfg(test)]
+    pub(crate) fn kept_records(&self) -> (Vec<(u32, usize, u64, u64, Record)>, Vec<(u32, Record)>) {
+        (
+            self.slots.iter().map(|(&s, k)| (s, k.copy, k.from, k.to, k.record)).collect(),
+            self.orphans.iter().map(|(&s, &r)| (s, r)).collect(),
+        )
+    }
+
     pub(crate) fn views(&self) -> usize {
         self.slots.len()
     }
