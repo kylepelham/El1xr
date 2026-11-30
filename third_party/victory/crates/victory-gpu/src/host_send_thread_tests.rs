@@ -507,7 +507,7 @@ fn jobs_taken_along_signal_every_value_on_a_card() {
     let job = |fence: u64| {
         let list = host.new_list().ok()?;
         list.close();
-        Some(Job { host, card: None, lists: vec![list.list.cast().ok()], apart: None, fence, signalled: false, more: Vec::new() })
+        Some(Job { host, card: None, lists: vec![list.list.cast().ok()], apart: None, fence, signalled: false, timeline: None, more: Vec::new() })
     };
     let base = 1u64 << 42;
     let (Some(mut a), Some(b), Some(c), Some(d)) = (job(base), job(base + 1), job(base + 2), job(base + 1)) else {
