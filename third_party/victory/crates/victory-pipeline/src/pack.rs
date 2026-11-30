@@ -637,6 +637,20 @@ mod tests {
             .collect()
     }
 
+    /// `Pack::open` once the dropped pack's writer thread has let go of the
+    /// writer's lock. The thread holds the pack alive (and with it the lock)
+    /// while it looks at its queue after each 250 ms wait, so an open right
+    /// after a drop could find the lock taken and the pack read-only (the
+    /// gate saw `a_full_pack_stops_and_starts_anew` fail so under load).
+    fn reopen(dir: &Path, most: u64) -> Pack {
+        let until = Instant::now() + Duration::from_secs(10);
+        while writer_lock(dir).is_none() {
+            assert!(Instant::now() < until, "the writer's lock was never let go");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Pack::open(dir, most).unwrap()
+    }
+
     #[test]
     fn puts_come_back_in_this_process_and_the_next() {
         let tmp = tempfile::tempdir().unwrap();
@@ -652,7 +666,7 @@ mod tests {
         let s = pack.stats();
         assert_eq!((s.appended, s.records, s.hits, s.misses), (100, 100, 1, 1));
         drop(pack);
-        let again = Pack::open(tmp.path(), 1 << 30).unwrap();
+        let again = reopen(tmp.path(), 1 << 30);
         let s = again.stats();
         assert!(s.index_used);
         assert_eq!((s.records_at_open, s.torn_bytes), (100, 0));
@@ -740,7 +754,7 @@ mod tests {
         assert_eq!(second.get(&key(3)), None);
         drop(first);
         drop(second);
-        let third = Pack::open(tmp.path(), 1 << 30).unwrap();
+        let third = reopen(tmp.path(), 1 << 30);
         assert!(!third.stats().read_only);
         assert_eq!(third.get(&key(3)), Some(payload(3, 64)));
     }
@@ -769,7 +783,7 @@ mod tests {
         let s = pack.stats();
         assert_eq!((s.appended, s.dropped), (3, 2));
         drop(pack);
-        let smaller = Pack::open(tmp.path(), most / 2).unwrap();
+        let smaller = reopen(tmp.path(), most / 2);
         let s = smaller.stats();
         assert!(s.started_anew);
         assert_eq!(s.records_at_open, 0);

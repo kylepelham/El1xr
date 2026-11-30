@@ -71,7 +71,7 @@ impl Rig {
             crate::test_d3d12_debug::enable();
             let adapter = crate::host::warp_adapter().ok()?;
             let mut device: Option<ID3D12Device> = None;
-            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
+            crate::no_card::D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
             let device = device?;
             let debug = crate::test_d3d12_debug::messages(&device);
             let queue: ID3D12CommandQueue = device

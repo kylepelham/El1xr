@@ -110,16 +110,15 @@ def update(rid: str, info: dict[str, object], snap_dir: Path, autovis_dir: Path)
     sig = {"schema": SCHEMA, "snaps": sorted(p.name for p in snap_dir.glob("snap-*.png")) if snap_dir.is_dir() else [],
            "arms": list(info.get("results", {}))}
     cache = out_dir / "multilive.json"
-    if cache.exists():
-        old = json.loads(cache.read_text(encoding="utf-8"))
-        if old.get("sig") == sig:
-            return old
+    old = dev_autovis.dev_train.read_json_or_none(cache)
+    if old is not None and old.get("sig") == sig:
+        return old
     for stale in out_dir.glob("*.png") if out_dir.is_dir() else []:
         stale.unlink()
     out_dir.mkdir(parents=True, exist_ok=True)
     arms = {arm: arm_visual(rid, arm, res, snap_dir, out_dir) for arm, res in info.get("results", {}).items()}
     summary = {"sig": sig, "run": rid, "arms": arms}
-    cache.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    dev_autovis.dev_train.write_atomic(cache, json.dumps(summary, indent=2))
     return summary
 
 
