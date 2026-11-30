@@ -753,3 +753,62 @@ fn a_let_go_makes_only_its_own_texture_stale_once() {
     crate::resource::test_release_texture(a);
     crate::resource::test_release_texture(b);
 }
+
+#[test]
+fn the_wide_switch_is_live_and_off_by_default() {
+    victory_core::settings::check_live("VICTORY_MEMO_WIDE", "1", super::wide_on, false, true);
+}
+
+/// (`VICTORY_MEMO_WIDE`) 9,000 records in one thread: the narrow memo fills and forgets every
+/// entry (the first record misses again); the wide one keeps them all (it hits), and each slot
+/// still gets the record's own descriptor.
+#[test]
+fn a_wide_memo_keeps_more_records_than_the_narrow_ring() {
+    retried(a_wide_memo_keeps_more_records_than_the_narrow_ring_once);
+}
+
+fn a_wide_memo_keeps_more_records_than_the_narrow_ring_once() {
+    let _guard = EPOCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (Some(host), Some(mut memo), Some((_dst_heap, dst_base, step))) =
+        (crate::host::host(), ViewMemo::new(), cpu_heap(4))
+    else {
+        return;
+    };
+    let device = &host.device;
+    let texture = crate::resource::test_lazy_texture();
+    let view = View::Shader(texture as usize, None);
+    let mut batch = CopyBatch::new();
+    let mut resolve = |memo: &mut ViewMemo, record: u32, dst: u32| {
+        assert!(memo.resolve_slot(
+            40,
+            [super::super::VIEW_TAG, 0x7e_0000 + record, 21],
+            &view,
+            dst,
+            D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: dst_base + dst as usize * step
+            },
+            &mut batch,
+            true,
+            true,
+            |b, sb, ss| b.flush_raw(device, dst_base, step, sb, ss),
+            |_| {},
+        ));
+        batch.flush_raw(device, dst_base, step, memo.start, memo.step);
+    };
+    for wide in [false, true] {
+        super::WIDE_FORCED.set(Some(wide));
+        memo.clear();
+        memo.set_keep(true);
+        for record in 0..9000 {
+            resolve(&mut memo, record, 0);
+        }
+        let used = memo.next;
+        resolve(&mut memo, 0, 1);
+        assert_eq!(slot_bytes(dst_base, step, 1), made_bytes(&view), "wide={wide}");
+        let missed = memo.next != used;
+        assert_eq!(missed, !wide, "wide={wide}: record 0 forgotten only by the narrow memo");
+    }
+    super::WIDE_FORCED.set(None);
+    drop(memo);
+    crate::resource::test_release_texture(texture);
+}
