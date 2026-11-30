@@ -71,6 +71,8 @@ pub mod device;
 #[cfg(windows)]
 mod alloc_backoff;
 #[cfg(windows)]
+mod refusal_relief;
+#[cfg(windows)]
 mod stack_commit;
 #[cfg(windows)]
 mod buffer_ahead;
