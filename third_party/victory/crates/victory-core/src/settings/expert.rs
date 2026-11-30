@@ -492,6 +492,7 @@ pub(super) const EXPERT: &[(&str, Apply)] = &[
     ("VICTORY_WATCH", Apply::Restart),
     ("VICTORY_WATCH_ALIAS_BATCH", Apply::Restart),
     ("VICTORY_WATCH_COALESCE", Apply::Restart),
+    ("VICTORY_WATCH_PER_SUBMIT", Apply::Restart),
     ("VICTORY_WATCH_SINGLE_LOCK", Apply::Restart),
     ("VICTORY_WATCH_SKIP_VIEWS", Apply::Restart),
     ("VICTORY_WATCH_STATS", Apply::Restart),

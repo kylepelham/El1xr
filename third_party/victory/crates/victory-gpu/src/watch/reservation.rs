@@ -43,6 +43,7 @@ pub(crate) fn line(frames: f64) {
     super::look_skip::line(frames);
     gap_cost::line(frames);
     super::refused_keep::line(frames);
+    super::per_submit::line(frames);
     if stats() && frames > 0.0 {
         let _journal = JOURNAL.read().unwrap_or_else(|e| e.into_inner());
         let [calls, pages, regions] = STATS.each_ref().map(|n| n.swap(0, Relaxed) as f64 / frames);
@@ -56,11 +57,16 @@ pub(crate) fn line(frames: f64) {
 }
 
 pub(super) fn covered(j: &Journal, first: usize, last: usize) -> bool {
-    if j.ordered {
-        let i = j.ahead.partition_point(|&(_, end)| end < last);
-        j.ahead.get(i).is_some_and(|&(start, _)| start <= first)
+    covered_in(&j.ahead, j.ordered, first, last)
+}
+
+/// Whether page ranges `ahead` (sorted and disjoint when `ordered`) hold `[first, last)`.
+pub(super) fn covered_in(ahead: &[(usize, usize)], ordered: bool, first: usize, last: usize) -> bool {
+    if ordered {
+        let i = ahead.partition_point(|&(_, end)| end < last);
+        ahead.get(i).is_some_and(|&(start, _)| start <= first)
     } else {
-        j.ahead.iter().any(|&(a, b)| a <= first && last <= b)
+        ahead.iter().any(|&(a, b)| a <= first && last <= b)
     }
 }
 
