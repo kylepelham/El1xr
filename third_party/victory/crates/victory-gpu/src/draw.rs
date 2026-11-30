@@ -1047,6 +1047,9 @@ impl Drop for BindLap {
             BIND_NS[part].fetch_add(ns, Ordering::Relaxed);
             if part == 0 {
                 BIND_NS[4].fetch_add(1, Ordering::Relaxed);
+                if crate::indirect_prof::on() {
+                    crate::indirect_prof::bound(ns);
+                }
             }
             crate::hitch_bind::lap(part, ns);
         }
@@ -1056,6 +1059,9 @@ impl Drop for BindLap {
 /// With the frame line: [`BIND_NS`] per frame over `frames`, taken.
 pub(crate) fn bind_split_line(frames: f64) {
     crate::table_prof::line(frames);
+    crate::table_miss::line(frames);
+    crate::indirect_prof::line(frames);
+    crate::descriptor::host::null_copy::line(frames);
     crate::root_memo::stats::line(frames);
     crate::descriptor::host::mirror_known::line(frames);
     if !bind_split() {
@@ -1172,6 +1178,33 @@ fn full_card_pass() -> bool {
 fn reupload_when_full() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_REUPLOAD_WHEN_FULL").is_none_or(|v| v != "0"))
+}
+
+/// Slots held for lack of card room whose `mapped_bytes` `VirtualQuery` walk
+/// was skipped (`VICTORY_HELD_SKIP_WALK=1`, port of `trustno1-coder` PR #1877).
+#[allow(dead_code)]
+pub(crate) static HEAP_TEXTURES_HELD_SKIP: AtomicU64 = AtomicU64::new(0);
+
+/// `VICTORY_HELD_SKIP_WALK=1`: check card room / held state before walking
+/// `mapped_bytes` (`VirtualQuery`) for placed texture slots (default off).
+fn held_skip_walk() -> bool {
+    static SET: victory_core::settings::Live =
+        victory_core::settings::Live::flag("VICTORY_HELD_SKIP_WALK");
+    SET.get_bool()
+}
+
+/// True when the card has no room for new textures and nothing about this slot
+/// lets it go up anyway (`!room`, not an existing texture with reupload-when-full,
+/// not already prepared, and not allowed by bake room).
+#[inline]
+const fn held_and_nothing_goes_up(
+    room: bool,
+    made: bool,
+    reupload: bool,
+    prepared: bool,
+    bake_room: bool,
+) -> bool {
+    !room && !(reupload && made) && !prepared && !bake_room
 }
 /// Times a placed texture's slot was passed over because its memory is not
 /// mapped.
@@ -3093,6 +3126,8 @@ impl State {
             crate::descriptor::record_entry,
             dirty_slots.as_deref(),
         );
+        // `VICTORY_HEAP_PASS_CAP`: at most N due slots this pass, the rest the next.
+        let slots = crate::heap_pass_cap::cut(ranges, slots, |i| host.left_to_draws_now(i));
         // Whether the device was there before the pass: a view that removes
         // it is named below.
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -3954,51 +3989,57 @@ impl State {
             // page alone, one whose first page is the one missing counted
             // as not there.)
             let mut partly = None;
-            if let Some(View::Placed(false, resource, desc)) =
-                heap.handle(index).and_then(crate::descriptor::view)
-            {
-                let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-                // Of the mips the view shows: what lies behind them is
-                // another texture's.
-                let len = crate::resource::placed_bytes_from(
-                    &resource,
-                    crate::resource::first_mip(&desc),
-                )
-                .unwrap_or(1);
-                let mapped = crate::texture::mapped_bytes(address as *const u8, len as usize);
-                if mapped == 0 {
-                    HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
-                    // Streamed out: what the slot showed is let go. (`VICTORY_BAKE_KEEP_GONE=1`:
-                    // not a bake draw's own input, which would read the null view.)
-                    // (`VICTORY_AWAY_GRACE`: its own view's slot keeps its last upload a while.)
-                    if !crate::bake_publish::keeps_gone(i < pinned)
-                        && !host.texture_slot_keeps_away(index, heap.handle(index), frame)
-                    {
-                        host.texture_slot_gone(index);
-                    }
-                    host.texture_slot_later(index, write, frame, most);
-                    continue;
-                }
-                if mapped < len {
-                    if mapped <= host.texture_slot_mapped(index) {
-                        HEAP_TEXTURES_PARTLY[0].fetch_add(1, Ordering::Relaxed);
+            let seen_handle = heap.handle(index);
+            let seen_view = seen_handle.and_then(crate::descriptor::view);
+            let skip_walk = held_skip_walk();
+            let check_placed_mapped = |seen: &Option<View>, partly: &mut Option<u64>| -> bool {
+                if let Some(View::Placed(false, resource, desc)) = seen {
+                    let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                    // Of the mips the view shows: what lies behind them is
+                    // another texture's.
+                    let len = crate::resource::placed_bytes_from(
+                        resource,
+                        crate::resource::first_mip(desc),
+                    )
+                    .unwrap_or(1);
+                    let mapped = crate::texture::mapped_bytes(address as *const u8, len as usize);
+                    if mapped == 0 {
+                        HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
+                        // Streamed out: what the slot showed is let go. (`VICTORY_BAKE_KEEP_GONE=1`:
+                        // not a bake draw's own input, which would read the null view.)
+                        // (`VICTORY_AWAY_GRACE`: its own view's slot keeps its last upload a while.)
+                        if !crate::bake_publish::keeps_gone(i < pinned)
+                            && !host.texture_slot_keeps_away(index, seen_handle, frame)
+                        {
+                            host.texture_slot_gone(index);
+                        }
                         host.texture_slot_later(index, write, frame, most);
-                        continue;
+                        return true;
                     }
-                    if !crate::texture::committed(address as *const u8, 1) {
-                        HEAP_TEXTURES_PARTLY[2].fetch_add(1, Ordering::Relaxed);
+                    if mapped < len {
+                        if mapped <= host.texture_slot_mapped(index) {
+                            HEAP_TEXTURES_PARTLY[0].fetch_add(1, Ordering::Relaxed);
+                            host.texture_slot_later(index, write, frame, most);
+                            return true;
+                        }
+                        if !crate::texture::committed(address as *const u8, 1) {
+                            HEAP_TEXTURES_PARTLY[2].fetch_add(1, Ordering::Relaxed);
+                        }
+                        *partly = Some(mapped);
                     }
-                    partly = Some(mapped);
                 }
+                false
+            };
+            if !skip_walk && check_placed_mapped(&seen_view, &mut partly) {
+                continue;
             }
             // A texture object the host renders to or writes holds the
             // host's own contents: nothing to bring up to date, and this
             // pass is no use of it (its host copy is made when something
             // uses it, and its slots then: `descriptor::make_waiting`).
-            if let Some(View::Shader(object, _)) =
-                heap.handle(index).and_then(crate::descriptor::view)
-                && crate::resource::buffer_bytes(object as This).is_none()
-                && !crate::resource::title_fills(object as This)
+            if let Some(View::Shader(object, _)) = &seen_view
+                && crate::resource::buffer_bytes(*object as This).is_none()
+                && !crate::resource::title_fills(*object as This)
             {
                 host.texture_slot_done(index, write, None);
                 continue;
@@ -4017,15 +4058,20 @@ impl State {
             // under the line. `VICTORY_REUPLOAD_WHEN_FULL=0`: refused, as
             // before.
             if !room {
-                let has_its_texture = reupload_when_full()
-                    && heap
-                        .handle(index)
+                let reupload = reupload_when_full();
+                let made = reupload
+                    && seen_handle
                         .is_some_and(|handle| host.texture_slot_made_from(index, handle));
+                let has_its_texture = reupload && made;
                 // (Neptune) Nor a slot whose texture a prepare thread made
                 // ready (its host copy made while the card had room).
                 let prepared = is_ready;
                 // (`VICTORY_BAKE_ROOM=1`: a bake draw's own input is made all the same.)
-                if !has_its_texture && !prepared && !crate::bake_fresh::room_lets(i < pinned) {
+                let bake_room = crate::bake_fresh::room_lets(i < pinned);
+                if held_and_nothing_goes_up(room, made, reupload, prepared, bake_room) {
+                    if skip_walk {
+                        HEAP_TEXTURES_HELD_SKIP.fetch_add(1, Ordering::Relaxed);
+                    }
                     refused += 1;
                     if full_card_pass() {
                         // Held back for the frames of about four seconds
@@ -4050,6 +4096,9 @@ impl State {
                         );
                     }
                 }
+            }
+            if skip_walk && check_placed_mapped(&seen_view, &mut partly) {
+                continue;
             }
             // (Neptune) With prepare threads: a texture whose host copy or
             // staging buffer would be made here is handed to them instead,
@@ -4337,14 +4386,14 @@ impl State {
             .unwrap_or(u32::MAX)
     }
 
-    /// (`VICTORY_RAYMISS_LEAVE_OUT=1`, trustno1 #428) Skip `CS_RayMiss` for opaque and
-    /// transparent surfaces so missed reflection rays under `BVH_NO_HIT=1` keep screen-space
-    /// reflections instead of injecting sky white grain indoors. Water's layer is kept.
+    /// (`VICTORY_RAYMISS_LEAVE_OUT`, trustno1 #428) Skip `CS_RayMiss` for the layers it names
+    /// (`1`: opaque and alpha, `opaque`: opaque only, trustno1 #2534) so missed reflection rays
+    /// under `BVH_NO_HIT=1` keep screen-space reflections instead of injecting sky white grain
+    /// indoors. Water's layer is kept.
     fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
-        crate::ambient_day::raymiss_leave_out()
-            && !crate::ambient::reflections_traced()
+        !crate::ambient::reflections_traced()
             && p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
-            && matches!(self.miss_layer(p), crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
+            && crate::ambient_day::raymiss_leave_out(self.miss_layer(p))
     }
 
     /// The stand-in for the indirect light after a dispatch of `p`
@@ -4469,7 +4518,8 @@ impl State {
             return;
         }
         if self.sky_miss_left_out(p) {
-            once!("reflections' miss program left out for opaque and transparent surfaces (VICTORY_RAYMISS_LEAVE_OUT=1)");
+            once!("reflections' miss program left out (VICTORY_RAYMISS_LEAVE_OUT)");
+            self.clear_left_out_miss(list, p);
             return;
         }
         if self.zero_out(list, p) {
@@ -5261,6 +5311,10 @@ impl State {
             };
             let cbv_epoch = *cbv_epoch.get_or_insert_with(|| list.cbv_epoch());
             let here = (table, n, key.2);
+            let miss_seen = crate::table_miss::on().then(|| {
+                // SAFETY: `[table, table + n * 32)` lies inside `heap` (checked above).
+                unsafe { crate::table_miss::look(key, std::ptr::from_ref(list) as usize, table, n) }
+            });
             if let Some(&(first, epoch)) = self.fresh_tables.get(&key)
                 && epoch.is_none_or(|e| e == cbv_epoch)
             {
@@ -5404,6 +5458,10 @@ impl State {
                 crate::table_prof::done(crate::table_prof::P::Again, prof);
                 made.push((slot, first * 32));
                 continue;
+            }
+            if let Some(seen) = &miss_seen {
+                // SAFETY: as for `look`.
+                unsafe { crate::table_miss::made(seen, self.fresh_tables.contains_key(&key), table, n) };
             }
             let Some(first) = self.alloc_dynamic(std::ptr::from_ref(heap) as usize, host, n)
             else {
@@ -6222,7 +6280,8 @@ impl State {
             return false;
         }
         if kind == DISPATCH && self.sky_miss_left_out(p) {
-            once!("reflections' miss program left out for opaque and transparent surfaces (VICTORY_RAYMISS_LEAVE_OUT=1)");
+            once!("reflections' miss program left out (VICTORY_RAYMISS_LEAVE_OUT)");
+            self.clear_left_out_miss(list, p);
             return true;
         }
         if kind == DISPATCH && self.zero_out(list, p) {
@@ -6905,6 +6964,7 @@ mod skin_watch;
 mod tile_args_watch;
 mod zero_views;
 mod hdr_views;
+pub(crate) mod miss_clear;
 
 /// The host command signature for one argument of `kind` with records
 /// `stride` bytes apart (no root arguments, so no root signature), made
@@ -7662,6 +7722,25 @@ mod loading_drain_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn held_skip_walk_holds_only_when_no_room_and_nothing_goes_up() {
+        for made in [false, true] {
+            for reupload in [false, true] {
+                for prepared in [false, true] {
+                    for bake in [false, true] {
+                        assert!(!held_and_nothing_goes_up(true, made, reupload, prepared, bake));
+                    }
+                }
+            }
+        }
+        assert!(held_and_nothing_goes_up(false, false, false, false, false));
+        assert!(held_and_nothing_goes_up(false, true, false, false, false));
+        assert!(held_and_nothing_goes_up(false, false, true, false, false));
+        assert!(!held_and_nothing_goes_up(false, true, true, false, false));
+        assert!(!held_and_nothing_goes_up(false, false, false, true, false));
+        assert!(!held_and_nothing_goes_up(false, false, false, false, true));
+    }
 
     #[test]
     fn fixed_function_state_comparators_are_bit_exact() {

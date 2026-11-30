@@ -86,6 +86,7 @@
 mod bitcode;
 mod container;
 mod denorm;
+mod key_normal;
 pub mod glass_record;
 pub(crate) mod glass_splice;
 pub(crate) mod shadow_splice;
@@ -158,6 +159,8 @@ mod waterfall_tests;
 mod wave32_nvidia_tests;
 #[cfg(all(test, windows))]
 mod wave64_tests;
+#[cfg(all(test, windows))]
+mod uav_order_tests;
 mod wave;
 mod water_tile_slots;
 
@@ -170,6 +173,7 @@ pub use link::{link_mesh, mesh_fits};
 pub use mesh_launch::{LAUNCH_SPACE, mesh_payload_bytes};
 pub use sampler::StaticSampler;
 pub use lower::set_host_max_wave;
+pub use lower::uav_order::{ordered_programs as uav_ordered_programs, take_ordered as uav_take_ordered};
 pub use lower::with_uniform_strict;
 pub use lower::pixel_mask::{PixelMask, with_pixel_mask};
 
@@ -323,19 +327,25 @@ pub fn shader_opt() -> u32 {
 /// wave, view heap limit) and the settings above. The shader cache keys on
 /// this instead of on the whole executable, so a rebuild that leaves the
 /// translator alone keeps its translations. Call it after the device is made.
+/// Switches whose `0` translates as unset: keyed alike, so an OFF arm written `=0` finds the
+/// translations the launches without the switch made (batch 10: `VICTORY_NAN_SCRUB_BITS=0` and
+/// `VICTORY_UAV_ORDER=0` launches translated 2,900 shaders each the base cache held).
+const ZERO_IS_UNSET: [&str; 2] = ["VICTORY_NAN_SCRUB_BITS", "VICTORY_UAV_ORDER"];
+
+fn zero_is_unset(name: &str, value: &std::ffi::OsStr) -> bool {
+    ZERO_IS_UNSET.contains(&name) && value.to_str().is_some_and(|v| matches!(v.trim(), "" | "0"))
+}
+
 pub fn translation_fingerprint() -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(env!("VICTORY_SHADER_SOURCE_HASH").as_bytes());
     out.push(u8::from(cfg!(feature = "diagnostics")));
     out.push(u8::from(cfg!(debug_assertions)));
-    for name in env!("VICTORY_SHADER_SWITCHES").split(',').filter(|n| !n.is_empty()) {
-        out.extend_from_slice(name.as_bytes());
-        out.push(b'=');
-        if let Some(value) = std::env::var_os(name) {
-            out.extend_from_slice(value.as_encoded_bytes());
-        }
-        out.push(0);
-    }
+    key_normal::switches(
+        &mut out,
+        |name| std::env::var_os(name).filter(|v| !zero_is_unset(name, v)),
+        key_normal::on(),
+    );
     out.extend_from_slice(&lower::host_max_wave().to_le_bytes());
     out.extend_from_slice(&shader::view_heap_limit().to_le_bytes());
     // (heapcap) only when set: translations made without it keep their key
@@ -2867,6 +2877,42 @@ mod barycentric_tests {
         assert!(both != clamped && both != held_inf);
         assert_eq!(translated(false, false), plain);
         assert_eq!(HDR_MAX, 65024.0);
+    }
+
+    /// `0` keys as unset for the default-off switches listed, and for no other.
+    #[test]
+    fn zero_keys_as_unset_only_where_listed() {
+        let os = std::ffi::OsStr::new;
+        assert!(super::zero_is_unset("VICTORY_NAN_SCRUB_BITS", os("0")));
+        assert!(super::zero_is_unset("VICTORY_UAV_ORDER", os(" 0 ")));
+        assert!(!super::zero_is_unset("VICTORY_NAN_SCRUB_BITS", os("nan")));
+        assert!(!super::zero_is_unset("VICTORY_UAV_ORDER", os("1")));
+        assert!(!super::zero_is_unset("VICTORY_WAVE_PAIRS", os("0")));
+        assert!(!super::zero_is_unset("VICTORY_SCRUB_KEEP_INT", os("0")));
+    }
+
+    /// `VICTORY_NAN_SCRUB_BITS`: `1` and `nan` each translate the scrub to another program
+    /// than the float compare (and than each other), both valid; off, the one before.
+    #[test]
+    fn scrub_on_the_bits_when_asked() {
+        use lower::hdr_hold::{ScrubBits, TEST_SCRUB_BITS};
+        let [e0, e1] = exp_mrt0(2);
+        let words = [v_add_f32(2, 0, 1), e0, e1, 0xBF81_0000];
+        let translated = |set: ScrubBits| {
+            let was = TEST_SCRUB_BITS.replace(Some(set));
+            let shader = pixel(&words, PERSP_CENTER);
+            TEST_SCRUB_BITS.set(was);
+            let shader = shader.expect("the pixel program translates");
+            validate(&shader);
+            shader.dxil
+        };
+        let plain = translated(ScrubBits::Off);
+        let bits = translated(ScrubBits::Bits);
+        let nan = translated(ScrubBits::NanOnly);
+        assert_ne!(bits, plain, "the bit test changed nothing");
+        assert_ne!(nan, plain, "the NaN-only test changed nothing");
+        assert_ne!(nan, bits, "NaN-only and NaN-or-infinity translate alike");
+        assert_eq!(translated(ScrubBits::Off), plain);
     }
 
     /// Custom interpolation reads I and J (v0, v1 with PERSP_CENTER) as

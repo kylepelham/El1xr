@@ -101,6 +101,9 @@ pub(super) mod fma16;
 /// (`VICTORY_NAN_SCRUB_INF=1`, `VICTORY_HDR_CLAMP`).
 #[path = "hdr_hold.rs"]
 pub(super) mod hdr_hold;
+/// Cross-half UAV write-then-read ordering of wave64 programs (`VICTORY_UAV_ORDER=1`).
+#[path = "uav_order.rs"]
+pub(super) mod uav_order;
 
 /// The exchanges of two host waves taking turns between two sets of dwords
 /// (`VICTORY_EXCHANGE_PAIRS=1`).
@@ -457,6 +460,8 @@ struct Lower<'a> {
     /// With `split_lds`, LDS accesses in lane branches: per IR block whether every lane runs
     /// it, and whether the host waves meet at its start and before its exit ([`lds_meetings`]).
     lds_meet: Option<(Vec<bool>, Vec<(bool, bool)>)>,
+    /// Cross-half UAV write-then-read ordering ([`uav_order`]).
+    uav: uav_order::UavOrder,
     /// With `split_lds`, LDS atomics in loops that get a fence, no meeting
     /// ([`lds_loop::looped_atomics`], `VICTORY_LDS_LOOP_ATOMICS=1`).
     lds_looped: HashSet<(usize, usize)>,
@@ -1365,6 +1370,11 @@ impl<'a> Lower<'a> {
         } else {
             HashSet::new()
         };
+        let uav_host = if paired { 0 } else { host_max_wave() };
+        let (uav, uav_wave64) = uav_order::plan(p, x.st, x.native, x.res, &fence_only, writes_uavs, uav_host);
+        if uav_wave64 {
+            s.wave_size = Some(64);
+        }
         let mut no_barrier = HashSet::new();
         if let StageIo::Ms(ms) = &x.native.io {
             s.prims = x.prims.clone();
@@ -1493,6 +1503,7 @@ impl<'a> Lower<'a> {
             whole: whole_masks(x.p, x.st, x.native.wave64),
             split_lds,
             lds_meet,
+            uav,
             lds_looped: if split_lds && lds_loop::loop_atomics_on() {
                 lds_loop::looped_atomics(p, x.st)
             } else {
@@ -2499,6 +2510,7 @@ impl<'a> Lower<'a> {
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].1) {
                 self.lds_meeting();
             }
+            self.uav_order_exit(b);
             self.exit(b)?;
             // After the exit: a meet while the branch is emitted moves the terminator
             // into the continuation, and the joins name that block.
@@ -5803,6 +5815,7 @@ impl<'a> Lower<'a> {
                 self.lds_access_meet(name);
             }
         }
+        self.uav_order_before(b, i);
         let r = match &inst.fields {
             Fields::Sop { .. } => self.sop(inst),
             Fields::Sopp { .. } if name == "s_barrier" && self.no_barrier.contains(&b) => Ok(()),

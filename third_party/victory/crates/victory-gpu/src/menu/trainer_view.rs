@@ -28,6 +28,7 @@ pub const SET_UP_ROWS: &[&str] = &[
     "MOD_GOD_FIND",
     "MOD_WEATHER_FIND",
     "MOD_VEHICLE_FIND",
+    "MOD_PED_FIND",
     "MOD_CLOCK_FIND",
     "MOD_HEADING_FIND",
     "MOD_WEAPON_FIND",
@@ -149,6 +150,26 @@ pub const COPY: &[(&str, &str, &str)] = &[
         "Picks the vehicle to spawn by its name.",
     ),
     (
+        "MOD_RAW_CALL",
+        "Raw call",
+        "For testing only.",
+    ),
+    (
+        "MOD_PED_SPAWN",
+        "Spawn ped",
+        "Puts a person a few metres from the player.",
+    ),
+    (
+        "MOD_PED_MODEL",
+        "Ped model",
+        "Picks the person to spawn. Left and right step through them.",
+    ),
+    (
+        "MOD_PED_FIND",
+        "Find ped",
+        "Finds how to spawn people: puts one next to you.",
+    ),
+    (
         "MOD_FIND_ALL",
         "Find all",
         "Runs every step below in turn and saves what they find.",
@@ -219,6 +240,36 @@ pub const COPY: &[(&str, &str, &str)] = &[
         "Whether teleport is set up. Find teleport on Set up does it.",
     ),
     (
+        "MOD_TP_JUMP",
+        "Last jump",
+        "What the last map marker, place, spot or vehicle jump did.",
+    ),
+    (
+        "MOD_TP_WAYPOINT",
+        "To map marker",
+        "Takes you to the marker you set on the map, on the ground.",
+    ),
+    (
+        "MOD_TP_PLACE",
+        "Place",
+        "The place Go to place takes you to.",
+    ),
+    (
+        "MOD_TP_PLACE_GO",
+        "Go to place",
+        "Takes you to the place picked above.",
+    ),
+    (
+        "MOD_TP_VEHICLE",
+        "Into last vehicle",
+        "Puts you in the last vehicle you used, or beside it.",
+    ),
+    (
+        "MOD_TP_MARKER",
+        "Set map marker",
+        "Puts the map marker at the x,y,z written here.",
+    ),
+    (
         "MOD_TP_TO",
         "Teleport to",
         "Moves the player to the x,y,z written here.",
@@ -251,17 +302,17 @@ pub const COPY: &[(&str, &str, &str)] = &[
     (
         "MOD_TP_SAVE_1",
         "Save spot 1",
-        "Remembers where you stand as spot 1 until the game closes.",
+        "Remembers where you stand as spot 1.",
     ),
     (
         "MOD_TP_SAVE_2",
         "Save spot 2",
-        "Remembers where you stand as spot 2 until the game closes.",
+        "Remembers where you stand as spot 2.",
     ),
     (
         "MOD_TP_SAVE_3",
         "Save spot 3",
-        "Remembers where you stand as spot 3 until the game closes.",
+        "Remembers where you stand as spot 3.",
     ),
     (
         "MOD_TP_GOTO_1",
@@ -440,6 +491,7 @@ pub const VALUE_CHARS: usize = 44;
 /// states, the first part of a long status.
 pub fn plain_value(name: &str, raw: &str) -> String {
     // The full menu capitalises a choice's value: match the trainer's own words.
+    let original = raw.trim();
     let mut c = raw.trim().chars();
     let lowered: String = c.next().map(|f| f.to_lowercase().chain(c).collect()).unwrap_or_default();
     let raw = lowered.as_str();
@@ -450,7 +502,7 @@ pub fn plain_value(name: &str, raw: &str) -> String {
         return "Not run".into();
     }
     let special = match name {
-        "MOD_VEHICLE_MODEL" => vehicle_pick(raw),
+        "MOD_VEHICLE_MODEL" => vehicle_pick(raw).map(|v| keep_case(&v, original)),
         "MOD_VEHICLE_SPAWN" => vehicle_spawn(raw),
         "MOD_TP_NATIVE" if raw.split_whitespace().next().is_some_and(hexy) => Some("Ready".into()),
         "MOD_WEATHER_NOW" if hexy(raw) => Some("Unknown weather".into()),
@@ -512,6 +564,16 @@ fn vehicle_pick(raw: &str) -> Option<String> {
     } else {
         format!("{label} ({at} of {of})")
     })
+}
+
+/// `v` with an upper-case first letter when `original` has one (`HVY Airtug` keeps its case).
+fn keep_case(v: &str, original: &str) -> String {
+    match (v.chars().next(), original.chars().next()) {
+        (Some(a), Some(b)) if b.is_uppercase() && a.to_lowercase().eq(b.to_lowercase()) => {
+            format!("{b}{}", &v[a.len_utf8()..])
+        }
+        _ => v.to_string(),
+    }
 }
 
 /// The Spawn vehicle row: what was spawned, never its handle or the create native.
@@ -622,6 +684,7 @@ mod tests {
             "Vehicle 12 of 340"
         );
         assert_eq!(v("MOD_VEHICLE_MODEL", "adder (3/340)"), "adder (3 of 340)");
+        assert_eq!(v("MOD_VEHICLE_MODEL", "HVY Airtug (3/327)"), "HVY Airtug (3 of 327)");
         assert_eq!(
             v(
                 "MOD_VEHICLE_MODEL",
