@@ -270,14 +270,49 @@ impl ViewCache {
             return None;
         };
         let resource = title as crate::object::This;
+        if super::view_cache_fast::on() {
+            // (tablereuse) The host copy from this thread's generation-checked cache (no lock
+            // on the texture shared by every recording thread), and its first shown level from
+            // that same copy instead of a second lookup.
+            let found = crate::resource::with_host_copy_cached(resource, |copy| {
+                let first = if crate::tiles::wanted() {
+                    copy.tiled.as_ref().and_then(crate::tiles::Tiled::first_shown)
+                } else {
+                    None
+                };
+                self.copy_texture_on(shown, key, to, title, copy, first)
+            });
+            return match found {
+                Some(found) => found,
+                None => {
+                    miss_diag::note(Why::NoHostCopy);
+                    None
+                }
+            };
+        }
         let Some(copy) = crate::resource::host_copy(resource) else {
             miss_diag::note(Why::NoHostCopy);
             return None;
         };
+        let first = crate::resource::first_shown(resource);
+        self.copy_texture_on(shown, key, to, title, &copy, first)
+    }
+
+    /// [`copy_texture_memo`](Self::copy_texture_memo) once texture `title`'s host copy `copy`
+    /// and its first shown level `first` are known.
+    fn copy_texture_on(
+        &self,
+        shown: &View,
+        key: [u32; 3],
+        to: D3D12_CPU_DESCRIPTOR_HANDLE,
+        title: usize,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        first: Option<u32>,
+    ) -> Option<(ID3D12Resource, bool)> {
         let shows = Shows {
             title,
-            copy: std::sync::Arc::as_ptr(&copy),
-            first: crate::resource::first_shown(resource),
+            copy: std::sync::Arc::as_ptr(copy),
+            first,
             prefilled: copy.prefilled.load(std::sync::atomic::Ordering::Acquire),
             copies: [0; 2],
         };
@@ -288,7 +323,7 @@ impl ViewCache {
         let mut shard = self.shards[s].lock().unwrap_or_else(|e| e.into_inner());
         if let Some(slot) = shard.found(&key, &shows) {
             // `make`'s note of a view with no level uploaded, as for a view made.
-            super::flicker::made_view(&copy, shows.first);
+            super::flicker::made_view(copy, shows.first);
             // SAFETY: a slot of the cache made from this record and these; `to` a heap's slot.
             unsafe {
                 device.CopyDescriptorsSimple(
@@ -319,7 +354,7 @@ impl ViewCache {
             Entry {
                 slot,
                 shows,
-                _copy: std::sync::Arc::downgrade(&copy),
+                _copy: std::sync::Arc::downgrade(copy),
             },
         );
         // SAFETY: as above.

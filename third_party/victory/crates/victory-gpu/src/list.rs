@@ -2306,6 +2306,7 @@ extern "system" fn execute_indirect(
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
+    let _lap = crate::indirect_prof::Lap::start(args.first().map_or(u32::MAX, |a| a[0]));
     let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
     let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
     crate::drop_why::signature(args, stride, max, !count.is_null());

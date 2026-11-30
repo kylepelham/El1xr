@@ -30,6 +30,8 @@
 //! Teleport ([`teleport`]) needs a set-coords native that offline analysis did not pin: Find
 //! teleport ([`finder`]) names it in game, or `VICTORY_MOD_MENU_TP_NATIVE=<hash>:<slots>` does at
 //! start (logged as `mod menu: teleport native <hash> from VICTORY_MOD_MENU_TP_NATIVE`).
+//! `VICTORY_TRAINER_TELEPORT=1` ([`jump`]) pins it on 1.0.2.1 and adds the player's teleports: the
+//! map marker, named places, saved spots kept across launches, the last vehicle.
 //!
 //! `VICTORY_TRAINER_SCRIPT` ([`script`]) drives the rows without keys, at times from world entry,
 //! and logs `trainer script:` and `trainer state:` lines; it turns the trainer on by itself.
@@ -47,6 +49,7 @@ pub mod finder;
 pub mod found;
 pub mod god;
 pub mod guard;
+pub mod jump;
 pub mod model;
 pub mod names;
 pub mod natives;
@@ -209,6 +212,15 @@ pub unsafe fn init(base: usize, size: usize) {
                     tracing::info!("mod menu: {line}");
                 }
             }
+            let known = pins::build(image).is_some();
+            if let Some(line) = jump::pin(known, scan.find(jump::TP_PIN.0).is_some()) {
+                tracing::info!("mod menu: {line}");
+            }
+            if jump::on()
+                && let Some(line) = teleport::load_spots()
+            {
+                tracing::info!("mod menu: {line}");
+            }
             if let Some(h) = found::take_trying() {
                 tracing::warn!(
                     "mod menu: native {h:#018x} was being tried when the last run ended (a crash, or a stop mid-pass); not called again"
@@ -327,6 +339,9 @@ pub fn game_tick() {
         rawcall::tick(&mut native);
     }
     finder::tick(&mut native);
+    if jump::on() {
+        jump::tick(&mut native);
+    }
     if QUEUE.idle() {
         return;
     }
