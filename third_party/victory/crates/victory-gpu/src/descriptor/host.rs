@@ -3566,6 +3566,12 @@ impl HostHeap {
     /// draw bound lately is left too, and `retry_at` is made the first
     /// frame in which one so left is left no longer, if that is before the
     /// frame it holds: the caller reads the page again then.
+    /// (`VICTORY_HEAP_PASS_CAP`, `crate::heap_pass_cap`) Whether slot `index` is left to its
+    /// draws now ([`HostHeap::left_to_draws`]): its draws mirror it when they bind its table.
+    pub(crate) fn left_to_draws_now(&self, index: u32) -> bool {
+        self.left_to_draws(index, crate::frame::current())
+    }
+
     pub(crate) fn not_left_to_draws(
         &self,
         slots: std::ops::Range<u64>,
