@@ -34,6 +34,15 @@ fn the_closers_and_the_presenter_are_chosen() {
     assert_eq!(tids, [4, 2, 3, 6, 7]);
 }
 
+/// The busiest threads by CPU, busiest first, at most six, idle ones left out.
+#[test]
+fn the_busiest_threads_are_chosen_by_cpu() {
+    let mut all: Vec<Taken> = (1..=8).map(|tid| taken(tid, 0, 0, u64::from(tid) * 1_000)).collect();
+    all.push(taken(9, 50, 1, 0));
+    let tids: Vec<u32> = busiest(&all).iter().map(|t| t.tid).collect();
+    assert_eq!(tids, [8, 7, 6, 5, 4, 3]);
+}
+
 /// Per frame: CPU, ours by phase, faults, what is left running and not running.
 #[test]
 fn a_thread_part_splits_its_frame() {
