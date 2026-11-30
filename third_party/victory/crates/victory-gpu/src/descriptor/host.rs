@@ -4095,7 +4095,7 @@ impl HostHeap {
         }
         if let Some(slot) = self.kept.get(index as usize) {
             let old = {
-                let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = crate::lock_waits::lock(slot, crate::lock_waits::Which::KeepRef);
                 if guard.as_ref().is_some_and(|cur| {
                     windows::core::Interface::as_raw(cur)
                         == windows::core::Interface::as_raw(resource)

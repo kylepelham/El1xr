@@ -418,6 +418,8 @@ mod watch;
 mod wc_skip;
 /// (cpuhot, #469) `VICTORY_SKIP_WC_FLOOR=<bytes>`: the write-combined copy-back floor, live.
 mod wc_floor;
+/// (cpuhot, #469) `VICTORY_LOCK_WAITS=1`: waits on the list threads' hot locks, counted.
+mod lock_waits;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod default_back;
 #[cfg(windows)]

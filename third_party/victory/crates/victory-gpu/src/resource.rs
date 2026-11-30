@@ -4239,7 +4239,7 @@ fn texture_at_locked(address: u64, raw: [u32; 14], kept: bool) -> Option<This> {
     }
     let key = loose_key(key);
     let desc = &key;
-    let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = crate::lock_waits::lock(&PLACED_TEXTURES, crate::lock_waits::Which::Placed);
     // How many resources the filler alone would have added (a count for
     // the log: `placed_filler_twins`).
     if raw != key {

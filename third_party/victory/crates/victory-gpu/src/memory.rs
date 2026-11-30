@@ -682,7 +682,7 @@ pub(crate) fn ready(
     constants: &[u32],
     writes: bool,
 ) -> Option<Ready> {
-    let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = crate::lock_waits::lock(&MEMORY, crate::lock_waits::Which::Memory);
     if guard.is_none() {
         *guard = Memory::new();
     }
