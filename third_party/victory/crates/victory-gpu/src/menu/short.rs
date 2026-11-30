@@ -235,6 +235,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_NATIVE_BVH_REBUILD_REFITS", "Rebuilds a native ray tracing structure after this many refits."),
     ("VICTORY_NATIVE_BVH_REFIT", "Refits native ray tracing structures on update instead of rebuilding."),
     ("VICTORY_NATIVE_BVH_SAFE", "Keeps native ray tracing memory alive while the card may still read it."),
+    ("VICTORY_NATIVE_FIRST_HIT", "Ends native shadow rays at the first hit where only hit or miss is read."),
     ("VICTORY_NATIVE_GLASS", "Reflection trace uses native ray queries instead of the software walk."),
     ("VICTORY_NATIVE_RAY_GUARD", "Makes native ray queries miss on rays DXR leaves undefined."),
     ("VICTORY_NATIVE_RAY_SHARE", "Traces each native splice ray once for its hit and its indices."),

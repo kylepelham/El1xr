@@ -135,6 +135,9 @@ fn build(wave_wide: bool, wave_pairs: bool, wave_pairs_vt: bool, strict: bool) -
     if victory_shader::emit::ray_guard() {
         h.update(b"VICTORY_NATIVE_RAY_GUARD=1");
     }
+    if victory_shader::emit::native_first_hit() {
+        h.update(b"VICTORY_NATIVE_FIRST_HIT=1");
+    }
     if victory_shader::emit::ray_share() {
         h.update(b"VICTORY_NATIVE_RAY_SHARE=1");
     }
