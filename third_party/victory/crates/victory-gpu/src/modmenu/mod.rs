@@ -45,6 +45,7 @@ pub mod found;
 pub mod god;
 pub mod guard;
 pub mod model;
+pub mod names;
 pub mod natives;
 pub mod ped;
 pub mod pedspawn;
