@@ -350,6 +350,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_SEND_OWN", "Card copy uploads use bytes taken when the frame was prepared."),
     ("VICTORY_SEND_THREAD", "Sends submissions to the card from a separate thread."),
     ("VICTORY_SETTLE_ROOM", "Allows more lists and changed runs in flight before settling."),
+    ("VICTORY_SHADER_KEY_NORMAL", "Shader cache key ignores defaults spelled out and diagnostic switches."),
     ("VICTORY_SHADER_LOOP_LIMIT_OF", "Gives the named programs a loop limit of their own (hash:limit,...)."),
     ("VICTORY_SHADER_PACK", "Reads translated shaders from one pack file, not a million loose files."),
     ("VICTORY_SHADER_PREFETCH", "Threads that read the last boot's shaders ahead from the disk cache."),
