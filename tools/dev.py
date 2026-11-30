@@ -1258,7 +1258,7 @@ def _ask_session(args: argparse.Namespace) -> dict | None:
     return {"build": args.build or "train", "save": args.save or dev_serve.SERVE_SAVE,
             "restart": parse_overrides(args.restart), "until": args.until or "",
             "seconds": max(float(args.seconds or 0), dev_session.least_seconds(times)), **(
-                {"snaps_at": times} if times else {})}
+                {"snaps_at": times} if times else {}), **({"at_boot": True} if getattr(args, "at_boot", False) else {})}
 
 
 def _print_answer(result: dict, rid: str, total: float | None) -> int:
@@ -2487,6 +2487,9 @@ def build_parser() -> argparse.ArgumentParser:
                        help="Session request: a restart-only or shader-key switch for its launch.")
     p_ask.add_argument("--until", metavar="EVENT[+S]", help="Session request: keep the launch until world/steady(+S).")
     p_ask.add_argument("--seconds", type=float, default=0.0, help="Session request: keep the launch at least S s.")
+    p_ask.add_argument("--at-boot", action="store_true",
+                       help="Session request: keep every --restart switch at boot (gpud otherwise sets the Live ones per "
+                            "request, sharing the launch, when the request measures; tools/dev_fold.py).")
     p_ask.add_argument("--snaps-at", metavar="S,S,...", help="Session request: PNGs at these seconds of the pad "
                        "script's clock (its @N), between requests, for the whole launch (result session_snaps).")
     p_ask.add_argument("--abab", metavar="VICTORY_X=A,B",
@@ -2512,6 +2515,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_gpud.add_argument("--group-cap-s", type=float, default=900.0, help="A group session's cap beyond its seconds.")
     p_gpud.add_argument("--lock-wait-s", type=float, default=4 * 3600.0, help="Wait this long for the gpu file lock.")
     p_gpud.add_argument("--ready-s", type=float, default=dev_serve.READY_S, help="As serve --ready-s.")
+    p_gpud.add_argument("--no-fold", action="store_true",
+                        help="Launch every session request's restart set as asked (no Live switch set per request).")
     p_gpud.add_argument("--no-same-spot", action="store_true",
                         help="Teleport and settle every request, even one placing the player where the last left them.")
     add_bench_args(p_gpud)

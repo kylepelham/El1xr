@@ -1666,3 +1666,137 @@ def test_a_hold_that_settles_is_one_state_not_a_flicker_with_idle(tmp_path):
     states = [json.loads(x)["state"] for x in (root / "history.jsonl").read_text().splitlines()
               if json.loads(x)["kind"] == "state"]
     assert states == ["boot", "holding never wanted"], states
+
+
+# Folding Live restart switches into per-request sets (tools/dev_fold.py) ----------------------------------------------
+
+
+KINDS = {"VICTORY_B": "Live", "VICTORY_C": "Live", "VICTORY_R": "Restart", "VICTORY_S": "Retranslate"}
+
+
+def _sreq(restart, measure_s=5.0, **session):
+    return {"id": "x", "set": {"VICTORY_A": "1"}, "measure_s": measure_s,
+            "session": {"build": "train", "save": "house_spawn", "restart": restart, "until": "", "seconds": 0.0,
+                        **session}}
+
+
+def test_fold_moves_live_restart_switches_to_sets_only_for_requests_with_numbers_of_their_own():
+    import dev_fold
+    both = dev_fold.fold(_sreq({"VICTORY_B": "1", "VICTORY_R": "1"}), KINDS)
+    assert both["set"] == {"VICTORY_B": "1", "VICTORY_A": "1"} and both["folded"] == {"VICTORY_B": "1"}
+    assert both["session"]["restart"] == {"VICTORY_R": "1"}
+    live = dev_fold.fold(_sreq({"VICTORY_B": "0", "VICTORY_C": "2"}), KINDS)
+    assert "session" not in live and live["folded_session"]["restart"] == {}, "nothing at boot: a live request"
+    other_save = dev_fold.fold(_sreq({"VICTORY_B": "0"}, save="default_checkpoint"), KINDS)
+    assert other_save["session"]["restart"] == {} and other_save["session"]["save"] == "default_checkpoint"
+    own_build = dev_fold.fold(_sreq({"VICTORY_B": "0"}, build="mine"), KINDS, train=False)
+    assert own_build["session"]["build"] == "mine", "its own build still needs its own launch"
+    for req, why in ((_sreq({"VICTORY_R": "1", "VICTORY_S": "1"}), None),
+                     (_sreq({"VICTORY_B": "1"}, measure_s=0), "numbers of its own"),
+                     (_sreq({"VICTORY_B": "1"}, seconds=90.0), "timeline"),
+                     (_sreq({"VICTORY_B": "1"}, until="steady+20"), "timeline"),
+                     (_sreq({"VICTORY_B": "1"}, snaps_at=[60.0]), "timeline"),
+                     (_sreq({"VICTORY_B": "1"}, at_boot=True), "at boot")):
+        assert dev_fold.fold(req, KINDS) is None, req
+        assert why is None or why in dev_fold.why_not(req)
+    abab = _sreq({"VICTORY_B": "1"}, measure_s=0)
+    abab["abab"] = {"name": "VICTORY_C"}
+    assert dev_fold.fold(abab, KINDS)["folded"] == {"VICTORY_B": "1"}
+    back = dev_fold.unfold(live)
+    assert back["session"]["restart"] == {"VICTORY_B": "0", "VICTORY_C": "2"} and back["session"]["at_boot"]
+    assert back["set"] == {"VICTORY_A": "1"} and "folded" not in back and dev_fold.fold(back, KINDS) is None
+    assert dev_fold.refused_not_live({"refused": ["VICTORY_B: VICTORY_B is Restart, not Live"]}, live)
+    assert not dev_fold.refused_not_live({"refused": ["VICTORY_A: VICTORY_A is Restart, not Live"]}, live)
+
+
+def test_fold_kinds_are_read_again_when_the_settings_table_changes(tmp_path):
+    import dev_fold
+    import dev_warm
+    reads = []
+    kinds = dev_fold.Kinds(read=lambda tree: reads.append(tree) or {"VICTORY_B": "Live"})
+    table = tmp_path / dev_warm.SETTINGS_TABLE
+    table.parent.mkdir(parents=True)
+    table.write_text("a")
+    assert kinds(tmp_path) == {"VICTORY_B": "Live"} and kinds(tmp_path) == {"VICTORY_B": "Live"}
+    assert len(reads) == 1
+    os.utime(table, (1, 1))
+    kinds(tmp_path)
+    assert len(reads) == 2
+
+
+def _table(train: Path) -> None:
+    import dev_warm
+    table = train / dev_warm.SETTINGS_TABLE
+    table.parent.mkdir(parents=True, exist_ok=True)
+    table.write_text("".join(f'    Info {{ name: "{k}", group: "G", apply: Apply::{v}, expert: false }},\n'
+                             for k, v in KINDS.items()))
+
+
+def test_gpud_serves_session_arms_of_a_live_switch_in_the_base_session_and_keeps_restart_ones_at_boot(
+        tmp_path, monkeypatch, capsys):
+    reqs, seen = {}, []
+
+    def script(n, mon, game):
+        root = mon.server.root
+        if n == 1:
+            _table(tmp_path / "train")
+            for name, v in (("off", "0"), ("on", "1")):
+                reqs[name] = submit_at(root, time.time(), settle="none", measure=2,
+                                       session={**SESSION, "restart": {"VICTORY_B": v}})
+            reqs["boot"] = submit_at(root, time.time(), settle="none", measure=2, session=SESSION)
+            t = 30.0
+            mon.feed(window(), t)
+            for _ in range(12):
+                t += 1
+                mon.feed(game.answer(), t)
+                if mon.ended:
+                    break
+            seen.extend(game.seen)
+            return {"boot_s": 20.0}
+        if n == 2:
+            serve_some(mon, game, n=4)
+            return {"boot_s": 20.0}
+        (root / "stop").write_text("stop")
+        serve_some(mon, game, n=1)
+        return {"boot_s": 20.0}
+
+    rc, root, launches = daemon(tmp_path, monkeypatch, script)
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert [x["restart"] for x in launches][:2] == [None, "1"], "both arms in the base launch, R at boot after"
+    off, on, boot = (result(root, reqs[k]["id"]) for k in ("off", "on", "boot"))
+    assert off["ok"] and on["ok"] and off["folded"] == {"VICTORY_B": "0"} and on["folded"] == {"VICTORY_B": "1"}
+    assert "session" not in off and off["log"].endswith("gpud_1.log") and on["log"].endswith("gpud_1.log")
+    assert boot["ok"] and boot["log"].endswith("gpud_2.log") and "folded" not in boot
+    assert any("set VICTORY_B=0" in x for x in seen) and any("set VICTORY_B=1" in x for x in seen)
+    assert "VICTORY_B Live, set per request; served in the base session" in out
+
+
+def test_a_folded_switch_the_game_refuses_goes_back_at_boot(tmp_path, monkeypatch, capsys):
+    reqs = {}
+
+    def script(n, mon, game):
+        root = mon.server.root
+        if n == 1:
+            _table(tmp_path / "train")
+            reqs["a"] = submit_at(root, time.time(), settle="none", measure=2,
+                                  session={**SESSION, "restart": {"VICTORY_B": "1"}})
+            game.refuse, game.why = ("set VICTORY_B=1",), "VICTORY_B is Restart, not Live"
+            serve_some(mon, game, n=4)
+            return {"boot_s": 20.0}
+        if n == 2:
+            q = json.loads((root / "queue" / f"{reqs['a']['id']}.json").read_text())
+            assert q["session"]["restart"] == {"VICTORY_B": "1"} and q["session"]["at_boot"]
+            serve_some(mon, game, n=8)
+            return {"boot_s": 20.0}
+        (root / "stop").write_text("stop")
+        serve_some(mon, game, n=1)
+        return {"boot_s": 20.0}
+
+    rc, root, launches = daemon(tmp_path, monkeypatch, script)
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert "refused VICTORY_B live; queued again at boot" in out
+    r = result(root, reqs["a"]["id"])
+    assert r["ok"], r
+    assert r["log"].endswith("gpud_2.log") and r["session"]["restart"] == {"VICTORY_B": "1"}
