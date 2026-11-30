@@ -16,6 +16,7 @@
 //! so it simulates at once; the line reads back where it is and whether it is in water.
 
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use super::spawn::{LAND_ABOVE, LAND_BELOW};
 use super::teleport::{pack, show, unpack};
@@ -36,6 +37,28 @@ pub const LOAD_COLLISION: u64 = 0x12b7_f8d1_6461_1ce5;
 pub const ON_GROUND: u64 = 0xfe1f_80ad_8d9c_ccda;
 pub const ACTIVATE_PHYSICS: u64 = 0x0f1d_f8cf_8efc_ee52;
 pub const IN_WATER: u64 = 0x53bb_98dc_221a_3eda;
+pub const UPRIGHT_VALUE: u64 = 0xae9f_3c41_a9c6_7419;
+pub const NTH_NODE_ID: u64 = 0x5808_8992_beeb_1557;
+pub const NODE_ID_VALID: u64 = 0x0b0f_4c34_a7d6_5fd5;
+pub const NODE_POSITION: u64 = 0xdb21_1e04_7172_8d00;
+pub const RANDOM_NODE: u64 = 0xbf48_c582_6c1f_247b;
+pub const ROAD_SIDE: u64 = 0x737f_f61b_e90b_904e;
+pub const POINT_ON_ROAD: u64 = 0x03ac_94f6_eda4_0b54;
+/// GET_ENTITY_UPRIGHT_VALUE at least this (about 25 degrees of roll or pitch) counts as upright.
+pub const UPRIGHT_MIN: f32 = 0.9;
+/// How long after placement the vehicle is checked for upright (it has settled on its wheels).
+pub const UPRIGHT_WAIT: Duration = Duration::from_millis(1500);
+/// Ground spread allowed under the footprint per metre of length, and its bounds (r36c: the
+/// ambulance, 7.4 m, tipped on the canal bank): 0.2 m for a bike, 0.35 m for a bus or truck.
+pub const SPREAD_PER_M: f32 = 0.06;
+pub const SPREAD: [f32; 2] = [0.2, 0.35];
+/// The left and right sides' ground may differ by this much per metre of width (roll).
+pub const CROSS_PER_M: f32 = 0.07;
+/// The ground's normal must be at least this upright (about 15 degrees), when the game gives it.
+pub const NORMAL_Z: f32 = 0.96;
+/// Rings sampled for a road when the node natives find none, metres.
+pub const RINGS: [f32; 7] = [10.0, 20.0, 35.0, 50.0, 70.0, 95.0, 120.0];
+pub const RANDOM_RADIUS: f32 = 150.0;
 /// Ground this low is the canal's or the sea's floor (r36: the water natives said "no water" over
 /// the canal shallows at z -0.7 to -1.8, and the ambulances and the sanchez were placed there).
 pub const SEA_FLOOR: f32 = 0.3;
@@ -70,6 +93,21 @@ pub const NODE_Z: f32 = 3.0;
 
 static PLACED: Mutex<Vec<[u64; 2]>> = Mutex::new(Vec::new());
 
+/// A vector a native writes: 16-byte aligned, as the game's vector stores may need.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct V4(pub [f32; 4]);
+
+impl V4 {
+    fn ptr(&mut self) -> u64 {
+        self.0.as_mut_ptr() as u64
+    }
+    fn get(&self) -> [f32; 4] {
+        // SAFETY: ours and alive; a native may have written it through the pointer.
+        unsafe { std::ptr::read_volatile(&self.0) }
+    }
+}
+
 pub fn on() -> bool {
     victory_core::settings::live_var("VICTORY_TRAINER_PLACE").is_some_and(|v| v.trim() == "1")
 }
@@ -82,25 +120,28 @@ fn f(v: f32) -> u64 {
 }
 
 fn ground(call: &mut Call, x: f32, y: f32, from: f32) -> Option<f32> {
-    let mut z = [0f32; 4];
-    let mut normal = [0f32; 4];
+    ground_n(call, x, y, from).map(|g| g.0)
+}
+
+/// The ground under x, y and how upright its normal is (`None`: the game gave no normal).
+fn ground_n(call: &mut Call, x: f32, y: f32, from: f32) -> Option<(f32, Option<f32>)> {
+    let mut z = V4::default();
+    let mut normal = V4::default();
     let [a, b] = pack([x, y, from]);
-    let r = call(
-        GROUND_Z,
-        &[a, b, z.as_mut_ptr() as u64, normal.as_mut_ptr() as u64],
-    )?;
-    // SAFETY: ours and alive; the native wrote it through the pointer.
-    let g = unsafe { std::ptr::read_volatile(z.as_ptr()) };
-    (r[0] & 0xff != 0 && g.is_finite()).then_some(g)
+    let r = call(GROUND_Z, &[a, b, z.ptr(), normal.ptr()])?;
+    let g = z.get()[0];
+    let n = normal.get();
+    let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+    let up = (len.is_finite() && len > 0.5).then(|| n[2] / len);
+    (r[0] & 0xff != 0 && g.is_finite()).then_some((g, up))
 }
 
 /// Whether water lies under x, y (its surface, when it does).
 fn water(call: &mut Call, x: f32, y: f32, from: f32) -> Option<f32> {
-    let mut h = [0f32; 4];
+    let mut h = V4::default();
     let [a, b] = pack([x, y, from]);
-    let r = call(WATER_HEIGHT, &[a, b, h.as_mut_ptr() as u64])?;
-    // SAFETY: as above.
-    let w = unsafe { std::ptr::read_volatile(h.as_ptr()) };
+    let r = call(WATER_HEIGHT, &[a, b, h.ptr()])?;
+    let w = h.get()[0];
     (r[0] & 0xff != 0 && w.is_finite()).then_some(w)
 }
 
@@ -165,12 +206,19 @@ pub fn fits(
         return Err("water");
     }
     let over = g + half[2] + HEADROOM;
-    for q in footprint(c, dir, [half[0], half[1]]) {
-        match ground(call, q[0], q[1], from) {
-            Some(h) if (h - g).abs() <= FLAT => {}
-            _ => return Err("does not fit"),
+    let mut hs = [0f32; 8];
+    for (i, q) in footprint(c, dir, [half[0], half[1]])
+        .into_iter()
+        .enumerate()
+    {
+        match ground_n(call, q[0], q[1], from) {
+            Some((h, _)) if (h - g).abs() > FLAT => return Err("does not fit"),
+            Some((_, Some(up))) if up < NORMAL_Z => return Err("too steep"),
+            Some((h, _)) => hs[i] = h,
+            None => return Err("does not fit"),
         }
     }
+    flat(&hs, g, half)?;
     for q in std::iter::once(c).chain(footprint(c, dir, [half[0], half[1]])) {
         match ground(call, q[0], q[1], over.max(from)) {
             Some(h) if (h - g).abs() <= FLAT => {}
@@ -178,6 +226,25 @@ pub fn fits(
         }
     }
     Ok(g)
+}
+
+/// Whether the ground under a footprint ([`footprint`]'s order) is flat enough for the vehicle:
+/// the spread over all points within [`SPREAD_PER_M`] of its length, and the left and right
+/// sides within [`CROSS_PER_M`] of its width.
+pub fn flat(hs: &[f32; 8], centre: f32, half: Size) -> Result<(), &'static str> {
+    let (lo, hi) = hs
+        .iter()
+        .fold((centre, centre), |(lo, hi), &h| (lo.min(h), hi.max(h)));
+    let spread = (SPREAD_PER_M * 2.0 * half[1]).clamp(SPREAD[0], SPREAD[1]);
+    if hi - lo > spread {
+        return Err("not flat");
+    }
+    let left = (hs[0] + hs[2] + hs[6]) / 3.0;
+    let right = (hs[1] + hs[3] + hs[7]) / 3.0;
+    if (left - right).abs() > CROSS_PER_M * 2.0 * half[0] {
+        return Err("tilted sideways");
+    }
+    Ok(())
 }
 
 fn unit(v: [f32; 2]) -> [f32; 2] {
@@ -232,7 +299,84 @@ pub fn spot(
     }
 }
 
-/// The nearest road node within [`ROAD_MAX`] where the vehicle fits, facing along the road.
+/// A road point near `p` and the road's heading there, and which way found it; else what each
+/// way said. r35/r36: GET_CLOSEST_VEHICLE_NODE_WITH_HEADING returned 0 at the pier and the house
+/// with node types 1 and 0, so the n-th node id, a random node, the side of the road and, last,
+/// rings of points asked IS_POINT_ON_ROAD are tried in turn.
+pub fn road_point(call: &mut Call, p: [f32; 3]) -> Result<([f32; 3], f32, &'static str), String> {
+    let [a, b] = pack(p);
+    let ok3 = |n: [f32; 4]| {
+        let v = [n[0], n[1], n[2]];
+        (v.iter().all(|x| x.is_finite()) && (v[0] != 0.0 || v[1] != 0.0)).then_some(v)
+    };
+    let mut said = Vec::new();
+    for t in [NODE_TYPE, 0] {
+        let (mut node, mut h) = (V4::default(), V4::default());
+        let r = call(ROAD_NODE, &[a, b, node.ptr(), h.ptr(), t, f(NODE_Z), 0]);
+        match (r, ok3(node.get())) {
+            (Some(r), Some(n)) if r[0] & 0xff != 0 => return Ok((n, h.get()[0], "closest node")),
+            (r, _) => said.push(format!("closest node type {t}: {:x?}", r.map(|r| r[0]))),
+        }
+    }
+    for flags in [0u64, 1] {
+        let (mut h, mut lanes) = (V4::default(), V4::default());
+        let id = call(
+            NTH_NODE_ID,
+            &[a, b, 1, h.ptr(), lanes.ptr(), flags, f(NODE_Z), 0],
+        )
+        .map(|r| r[0] as u32);
+        let valid = id.is_some_and(|i| {
+            call(NODE_ID_VALID, &[u64::from(i)]).is_some_and(|r| r[0] & 0xff != 0)
+        });
+        if let (Some(i), true) = (id, valid) {
+            let mut pos = V4::default();
+            if call(NODE_POSITION, &[u64::from(i), pos.ptr()]).is_some()
+                && let Some(n) = ok3(pos.get())
+            {
+                return Ok((n, h.get()[0], "n-th node id"));
+            }
+        }
+        said.push(format!("n-th node flags {flags}: id {id:x?} valid {valid}"));
+    }
+    {
+        let (mut pos, mut id) = (V4::default(), V4::default());
+        let r = call(
+            RANDOM_NODE,
+            &[a, b, f(RANDOM_RADIUS), 0, 0, 0, pos.ptr(), id.ptr()],
+        );
+        match (r, ok3(pos.get())) {
+            (Some(r), Some(n)) if r[0] & 0xff != 0 => return Ok((n, f32::NAN, "random node")),
+            (r, _) => said.push(format!("random node: {:x?}", r.map(|r| r[0]))),
+        }
+    }
+    {
+        let mut pos = V4::default();
+        let r = call(ROAD_SIDE, &[a, b, u64::from(u32::MAX), pos.ptr()]);
+        match (r, ok3(pos.get())) {
+            (Some(r), Some(n)) if r[0] & 0xff != 0 => return Ok((n, f32::NAN, "side of the road")),
+            (r, _) => said.push(format!("side of the road: {:x?}", r.map(|r| r[0]))),
+        }
+    }
+    let mut asked = 0;
+    for &ring in &RINGS {
+        for k in 0..16 {
+            let t = k as f32 * std::f32::consts::TAU / 16.0;
+            let (x, y) = (p[0] + ring * t.cos(), p[1] + ring * t.sin());
+            let Some(g) = ground(call, x, y, p[2] + 30.0) else {
+                continue;
+            };
+            asked += 1;
+            let [qa, qb] = pack([x, y, g]);
+            if call(POINT_ON_ROAD, &[qa, qb, 0, 0]).is_some_and(|r| r[0] & 0xff != 0) {
+                return Ok(([x, y, g], f32::NAN, "ring sample"));
+            }
+        }
+    }
+    said.push(format!("rings: {asked} points with ground, none on a road"));
+    Err(said.join("; "))
+}
+
+/// The nearest road point within [`ROAD_MAX`] where the vehicle fits, facing along the road.
 pub fn road(
     call: &mut Call,
     p: [f32; 3],
@@ -240,48 +384,18 @@ pub fn road(
     half: Size,
     keep: &Keep,
 ) -> Result<([f32; 3], f32, &'static str), String> {
-    let mut node = [0f32; 4];
-    let mut h = [0f32; 4];
-    let [a, b] = pack(p);
-    // r35: type 1 found no node by the house; 0 (main roads only in GTA V) is tried second.
-    let mut r = [0u64; 4];
-    for t in [NODE_TYPE, 0] {
-        r = call(
-            ROAD_NODE,
-            &[
-                a,
-                b,
-                node.as_mut_ptr() as u64,
-                h.as_mut_ptr() as u64,
-                t,
-                f(NODE_Z),
-                0,
-            ],
-        )
-        .ok_or("the road node native was not called")?;
-        if r[0] & 0xff != 0 {
-            break;
-        }
-    }
-    // SAFETY: ours and alive; the native wrote them through the pointers.
-    let (n, nh) = unsafe {
-        (
-            std::ptr::read_volatile(&node),
-            std::ptr::read_volatile(h.as_ptr()),
-        )
-    };
-    let n = [n[0], n[1], n[2]];
-    if r[0] & 0xff == 0 || !n.iter().all(|v| v.is_finite()) {
-        return Err(format!("no node (returned {:#x}, node {n:?})", r[0]));
-    }
+    let (n, nh, how) = road_point(call, p)?;
     let far = (n[0] - p[0]).hypot(n[1] - p[1]);
     if far > ROAD_MAX {
-        return Err(format!("nearest node {} is {far:.0} m away", show(n)));
+        return Err(format!(
+            "nearest road {} ({how}) is {far:.0} m away",
+            show(n)
+        ));
     }
     let nh = if nh.is_finite() { nh } else { heading };
     let g = fits(call, [n[0], n[1]], n[2], dir_of(nh), half, keep)
-        .map_err(|e| format!("node {} {e}", show(n)))?;
-    Ok(([n[0], n[1], g], nh, "the nearest road"))
+        .map_err(|e| format!("road {} ({how}) {e}", show(n)))?;
+    Ok(([n[0], n[1], g], nh, how))
 }
 
 /// Moves the player to the nearest road (trainer word `road`): a known road spot for spawn tests
@@ -290,7 +404,7 @@ pub fn to_road(call: &mut Call, player: [u64; 2]) -> (bool, String) {
     let Some(p) = call(GET_ENTITY_COORDS, &[player[0], player[1], 0]).map(unpack) else {
         return (false, "road: no player position".into());
     };
-    let (s, h, _) = match road(call, p, 0.0, [0.4, 0.4, 1.8], &Keep::default()) {
+    let (s, h, how) = match road(call, p, 0.0, [0.4, 0.4, 1.8], &Keep::default()) {
         Ok(r) => r,
         Err(e) => return (false, format!("road: none near {}: {e}", show(p))),
     };
@@ -303,7 +417,7 @@ pub fn to_road(call: &mut Call, player: [u64; 2]) -> (bool, String) {
     (
         r.is_some(),
         format!(
-            "road: player moved from {} to {} heading {h:.0}",
+            "road: player moved from {} to {} heading {h:.0} ({how})",
             show(p),
             show(s)
         ),
@@ -331,17 +445,11 @@ fn half_of(call: &mut Call, v: [u64; 2]) -> (Size, bool) {
     let Some(model) = call(GET_ENTITY_MODEL, &[v[0], v[1]]).map(|r| r[0]) else {
         return (DEFAULT_HALF, false);
     };
-    let (mut lo, mut hi) = ([0f32; 4], [0f32; 4]);
-    if call(
-        MODEL_DIMENSIONS,
-        &[model, lo.as_mut_ptr() as u64, hi.as_mut_ptr() as u64],
-    )
-    .is_none()
-    {
+    let (mut lo, mut hi) = (V4::default(), V4::default());
+    if call(MODEL_DIMENSIONS, &[model, lo.ptr(), hi.ptr()]).is_none() {
         return (DEFAULT_HALF, false);
     }
-    // SAFETY: ours and alive; the native wrote them through the pointers.
-    let (lo, hi) = unsafe { (std::ptr::read_volatile(&lo), std::ptr::read_volatile(&hi)) };
+    let (lo, hi) = (lo.get(), hi.get());
     let half = [(hi[0] - lo[0]) / 2.0, (hi[1] - lo[1]) / 2.0, hi[2] - lo[2]];
     if half
         .iter()
@@ -353,10 +461,16 @@ fn half_of(call: &mut Call, v: [u64; 2]) -> (Size, bool) {
     }
 }
 
-/// Moves `vehicle` to dry land near `player` and wakes it; the line for the log.
-pub fn place(call: &mut Call, player: [u64; 2], vehicle: [u64; 2]) -> String {
+/// Moves `vehicle` to dry land near `player`, clear of `avoid` (spots it tipped on), and wakes
+/// it; the line for the log and the spot's centre and the vehicle's radius.
+pub fn place(
+    call: &mut Call,
+    player: [u64; 2],
+    vehicle: [u64; 2],
+    avoid: &[([f32; 2], f32)],
+) -> (String, Option<([f32; 2], f32)>) {
     let Some(p) = call(GET_ENTITY_COORDS, &[player[0], player[1], 0]).map(unpack) else {
-        return "placement: no player position".into();
+        return ("placement: no player position".into(), None);
     };
     let fwd = call(GET_ENTITY_FORWARD, &[player[0], player[1]]).map_or([0.0, 1.0], |r| {
         let v = unpack(r);
@@ -369,6 +483,8 @@ pub fn place(call: &mut Call, player: [u64; 2], vehicle: [u64; 2]) -> String {
     let mut keep = Keep {
         points: vec![([p[0], p[1]], 0.5)],
     };
+    keep.points.extend_from_slice(avoid);
+    let mut centre = None;
     let before: Vec<[u64; 2]> = PLACED.lock().unwrap_or_else(|e| e.into_inner()).clone();
     for o in before.iter().filter(|o| **o != vehicle) {
         if let Some(q) = call(GET_ENTITY_COORDS, &[o[0], o[1], 0]).map(unpack)
@@ -386,6 +502,7 @@ pub fn place(call: &mut Call, player: [u64; 2], vehicle: [u64; 2]) -> String {
             let [a, b] = pack([s[0], s[1], s[2] + LIFT]);
             let _ = call(SET_ENTITY_COORDS, &[v0, v1, a, b, 0, 0, 0, 0, 0]);
             let _ = call(SET_ENTITY_HEADING, &[v0, v1, f(h)]);
+            centre = Some(([s[0], s[1]], half[0].hypot(half[1])));
             format!("moved to {} ({how}, heading {h:.0})", show(s))
         }
         // Never leave it where the spawn put it (r36b: in the canal, the player seated under
@@ -398,6 +515,7 @@ pub fn place(call: &mut Call, player: [u64; 2], vehicle: [u64; 2]) -> String {
                     let [a, b] = pack([p[0], p[1], g + LIFT]);
                     let _ = call(SET_ENTITY_COORDS, &[v0, v1, a, b, 0, 0, 0, 0, 0]);
                     let _ = call(SET_ENTITY_HEADING, &[v0, v1, f(heading)]);
+                    centre = Some(([p[0], p[1]], half[0].hypot(half[1])));
                     format!(
                         "moved to the player's own spot {} (no room around: {e})",
                         show([p[0], p[1], g])
@@ -421,14 +539,117 @@ pub fn place(call: &mut Call, player: [u64; 2], vehicle: [u64; 2]) -> String {
     let _ = call(ACTIVATE_PHYSICS, &[v0, v1]);
     let at = call(GET_ENTITY_COORDS, &[v0, v1, 0]).map(unpack);
     let wet = call(IN_WATER, &[v0, v1]).is_some_and(|r| r[0] & 0xff != 0);
-    format!(
-        "placement: {how}; size {:.1} x {:.1} m{}; kept clear of {} vehicles; on ground {ground}; now {}; in water {wet}",
+    let line = format!(
+        "placement: {how}; size {:.1} x {:.1} m{}; kept clear of {} vehicles and spots; on ground {ground}; now {}; in water {wet}",
         half[0] * 2.0,
         half[1] * 2.0,
         if measured { "" } else { " (default)" },
         keep.points.len() - 1,
         at.map_or("?".into(), show)
-    )
+    );
+    (line, centre)
+}
+
+/// A placement in progress: placed, then checked for upright after [`UPRIGHT_WAIT`]; placed once
+/// more on the next spot if it is not.
+#[derive(Debug)]
+struct Job {
+    player: [u64; 2],
+    vehicle: [u64; 2],
+    /// When to check it (`None`: not placed yet).
+    check: Option<Instant>,
+    tries: u8,
+    avoid: Vec<([f32; 2], f32)>,
+    lines: Vec<String>,
+}
+
+static JOB: Mutex<Option<Job>> = Mutex::new(None);
+static DONE: Mutex<Option<([u64; 2], String)>> = Mutex::new(None);
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Starts placing `vehicle` for `player` (done by [`tick`], outside the cheat state's lock).
+pub fn request(player: [u64; 2], vehicle: [u64; 2]) {
+    *lock(&DONE) = None;
+    *lock(&JOB) = Some(Job {
+        player,
+        vehicle,
+        check: None,
+        tries: 0,
+        avoid: Vec::new(),
+        lines: Vec::new(),
+    });
+}
+
+/// The placement's line once `vehicle` is placed and checked.
+pub fn take_done(vehicle: [u64; 2]) -> Option<String> {
+    let mut d = lock(&DONE);
+    if d.as_ref().is_some_and(|(v, _)| *v == vehicle) {
+        return d.take().map(|(_, l)| l);
+    }
+    None
+}
+
+/// GET_ENTITY_UPRIGHT_VALUE: 1 upright, 0 on its side, -1 on its roof.
+fn upright(call: &mut Call, v: [u64; 2]) -> Option<f32> {
+    call(UPRIGHT_VALUE, &[v[0], v[1]])
+        .map(|r| f32::from_bits(r[0] as u32))
+        .filter(|u| u.is_finite())
+}
+
+/// The game-thread step: places, waits, checks upright, places again once if it is not.
+pub fn tick() {
+    let Some(mut job) = lock(&JOB).take() else {
+        return;
+    };
+    let mut call = |hash: u64, a: &[u64]| {
+        let e = super::native_entry(hash)?;
+        // SAFETY: a scanned handler of the image, on the title thread that ticks the trainer.
+        unsafe { super::natives::invoke(e, a) }.ok()
+    };
+    let v = job.vehicle;
+    match job.check {
+        Some(at) if Instant::now() < at => {
+            *lock(&JOB) = Some(job);
+            return;
+        }
+        Some(_) => {
+            let u = upright(&mut call, v);
+            let at = call(GET_ENTITY_COORDS, &[v[0], v[1], 0]).map(unpack);
+            let fine = u.is_none_or(|u| u >= UPRIGHT_MIN);
+            job.lines.push(format!(
+                "upright {} at {}",
+                u.map_or("?".into(), |u| format!("{u:.2}")),
+                at.map_or("?".into(), show)
+            ));
+            if fine || job.tries >= 2 {
+                if !fine {
+                    let (ok, l) = flip(&mut call, v);
+                    job.lines
+                        .push(format!("still not upright after a second spot: {l} ({ok})"));
+                }
+                *lock(&DONE) = Some((v, job.lines.join("; ")));
+                return;
+            }
+            job.lines
+                .push("not upright: placed again on the next spot".into());
+            if let Some(q) = at {
+                let r = half_of(&mut call, v).0;
+                job.avoid.push(([q[0], q[1]], r[0].hypot(r[1])));
+            }
+        }
+        None => {}
+    }
+    let (line, spot) = place(&mut call, job.player, v, &job.avoid);
+    job.lines.push(line);
+    if let Some(s) = spot {
+        job.avoid.push(s);
+    }
+    job.tries += 1;
+    job.check = Some(Instant::now() + UPRIGHT_WAIT);
+    *lock(&JOB) = Some(job);
 }
 
 #[cfg(test)]
@@ -498,7 +719,7 @@ mod tests {
             &Keep::default(),
         )
         .unwrap();
-        assert_eq!((s, h, how), ([30.0, 3.0, 2.0], 90.0, "the nearest road"));
+        assert_eq!((s, h, how), ([30.0, 3.0, 2.0], 90.0, "closest node"));
         let mut wet = |addr: u64, a: &[u64]| world(addr, a, Some([-20.0, 3.0, 0.0]));
         assert!(
             spot(
@@ -598,6 +819,21 @@ mod tests {
             fits(&mut call, [0.0, 0.0], -0.5, [0.0, 1.0], CAR, &keep),
             Err("below sea level")
         );
+    }
+
+    #[test]
+    fn a_wide_vehicle_needs_flatter_ground_than_a_bike() {
+        // The canal bank: the ground falls 0.3 m from one side to the other over 3 m.
+        let bank = [2.0, 2.3, 2.0, 2.3, 2.15, 2.15, 2.0, 2.3];
+        let ambulance = [1.55, 3.7, 3.0];
+        assert_eq!(flat(&bank, 2.15, ambulance), Err("tilted sideways"));
+        let level = [2.0, 2.05, 2.1, 2.0, 2.0, 2.1, 2.05, 2.05];
+        assert_eq!(flat(&level, 2.05, ambulance), Ok(()));
+        // A long slope: 0.5 m over a bus is too much, 0.15 m over a bike is fine.
+        let slope = [2.5, 2.5, 2.0, 2.0, 2.5, 2.0, 2.25, 2.25];
+        assert_eq!(flat(&slope, 2.25, [1.3, 5.0, 3.2]), Err("not flat"));
+        let bike = [2.15, 2.15, 2.0, 2.0, 2.15, 2.0, 2.07, 2.07];
+        assert_eq!(flat(&bike, 2.07, [0.5, 1.15, 1.2]), Ok(()));
     }
 
     #[test]
