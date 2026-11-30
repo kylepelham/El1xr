@@ -289,6 +289,12 @@ unsafe fn slot_of(base: usize, inv: usize, victim: u32) -> Option<u32> {
 pub const SLOW: Duration = Duration::from_millis(20);
 pub const EQUIP_TRIES: Duration = Duration::from_secs(4);
 pub const DROP_WAIT: Duration = Duration::from_millis(1500);
+/// How long after [`DROP_WAIT`] a swap waits for the drawn weapon to reach the hand.
+pub const DRAW_MAX: Duration = Duration::from_secs(4);
+/// After the drop, the game settles this long before the give ...
+pub const SETTLE: Duration = Duration::from_millis(1500);
+/// ... and waits at most this much more for the dropped weapon to leave the inventory.
+pub const GONE_MAX: Duration = Duration::from_secs(3);
 pub const DROP_WEAPON: u64 = 0x1afd_2c98_310b_39a2;
 
 /// A weapon item of the registry.
@@ -315,6 +321,13 @@ enum Job {
     },
     /// A swap: the victim was equipped at `at`; drop it, then give `hash`.
     Drop {
+        victim: u32,
+        hash: u32,
+        at: Instant,
+    },
+    /// A swap after its drop: give `hash` once `victim` has left the inventory and the game has
+    /// settled (from `at`).
+    After {
         victim: u32,
         hash: u32,
         at: Instant,
@@ -944,6 +957,33 @@ unsafe fn step(
                 format!("equip {}: item {item:#x}, request {r:?}", name(items, hash)),
             ))
         }
+        Job::After { victim, hash, at } => {
+            let now = Instant::now();
+            let still = held.as_ref().is_none_or(|h| h.contains_key(&victim));
+            if now < at || (still && now < at + GONE_MAX) {
+                next.push((Job::After { victim, hash, at }, true));
+                return None;
+            }
+            if still {
+                return Some((
+                    false,
+                    format!(
+                        "swap {}: {} still carried after the drop: nothing given",
+                        name(items, hash),
+                        name(items, victim)
+                    ),
+                ));
+            }
+            next.push((
+                Job::Give {
+                    hash,
+                    equip: true,
+                    replace: false,
+                },
+                false,
+            ));
+            None
+        }
         Job::Drop { victim, hash, at } => {
             if Instant::now() < at {
                 next.push((Job::Drop { victim, hash, at }, true));
@@ -954,12 +994,30 @@ unsafe fn step(
                 None => return Some((false, "weapons: no player reference".into())),
             };
             let hand = super::survey::in_hand(native, p);
+            // r36b: the drop ran before the drawn weapon reached the hand, the new weapon was
+            // given and equipped at once, and the game died on a null read 1.7 s later. Drop only
+            // what is in hand; give only after it has gone and the game has settled.
+            if hand != Some(victim) {
+                if Instant::now() < at + DRAW_MAX {
+                    next.push((Job::Drop { victim, hash, at }, true));
+                    return None;
+                }
+                return Some((
+                    false,
+                    format!(
+                        "swap {}: {} never came to hand (in hand {}): nothing dropped, nothing given",
+                        name(items, hash),
+                        name(items, victim),
+                        hand.map_or("?".into(), |h| name(items, h))
+                    ),
+                ));
+            }
             let r = native(DROP_WEAPON, &[p[0], p[1], 1, 0, 0, 0]);
             next.push((
-                Job::Give {
+                Job::After {
+                    victim,
                     hash,
-                    equip: true,
-                    replace: false,
+                    at: Instant::now() + SETTLE,
                 },
                 false,
             ));
