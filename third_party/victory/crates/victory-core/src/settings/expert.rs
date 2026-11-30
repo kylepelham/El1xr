@@ -251,6 +251,7 @@ pub(super) const EXPERT: &[(&str, Apply)] = &[
     ("VICTORY_LOADING_DRAIN", Apply::Live),
     ("VICTORY_LOOKUP_CACHE", Apply::Restart),
     ("VICTORY_LOOK_SKIP", Apply::Live),
+    ("VICTORY_LOW_PRIVATE_WATCH", Apply::Restart),
     ("VICTORY_MAPPED_BY_PAGE", Apply::Restart),
     ("VICTORY_MAPPED_BY_VIEWS", Apply::Live),
     ("VICTORY_MAPPED_HOLES", Apply::Live),
