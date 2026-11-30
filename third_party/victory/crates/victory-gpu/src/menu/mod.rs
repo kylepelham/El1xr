@@ -31,6 +31,7 @@ pub mod v2;
 pub mod v2_catalog;
 pub mod v2_data;
 pub mod v2_drive;
+pub mod v2_feedback;
 
 #[cfg(windows)]
 mod compact_draw;
@@ -422,6 +423,12 @@ impl Driver {
         }
         if self.draining && keys.is_empty() && pad == 0 {
             self.draining = false;
+        }
+        if self.menu.v2_view() {
+            if let Some(answer) = v2_feedback::poll() {
+                self.menu.status = Some(answer);
+                changed |= self.menu.open;
+            }
         }
         if self.menu.status != self.toast.0 {
             self.toast = (self.menu.status.clone(), now);

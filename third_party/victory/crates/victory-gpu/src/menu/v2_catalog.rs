@@ -283,6 +283,20 @@ pub fn parse_weapon_line(line: &str) -> Option<(u32, bool, String)> {
     Some((hash, carried, f.next()?.to_string()))
 }
 
+/// One line of the game's weapon item list: (hash, carried, label).
+pub fn parse_item_line(line: &str) -> Option<(u32, bool, String)> {
+    let (hash, rest) = line.trim().split_once(' ')?;
+    let (carried, label) = rest.split_once(' ')?;
+    let label = label.trim();
+    Some((u32::from_str_radix(hash, 16).ok()?, carried == "1", label.to_string()))
+        .filter(|_| !label.is_empty())
+}
+
+/// Whether an item label is the game's own name, not a stand-in (`WEAPON 117C38E9`).
+pub fn real_label(label: &str) -> bool {
+    !label.is_empty() && !label.starts_with("WEAPON ")
+}
+
 /// Which names the menu offers: the specs (what the player carries), and a type only where no
 /// spec of that kind exists.
 pub fn offered<'a>(names: &[&'a str]) -> Vec<&'a str> {
