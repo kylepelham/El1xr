@@ -60,6 +60,38 @@ pub(super) fn on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_WATER_TILE_SLOTS").is_ok_and(|v| v.trim() == "1"))
 }
 
+/// `VICTORY_WATER_LOCAL_PLAIN=1` (off by default): the tiles with lamps go to the plain list.
+///
+/// `_Tiled_LocalLights` (`6f225b641c5b0708`), which lights the lamp list, does not end on a
+/// host of 32-lane waves: its lanes loop to the translation's round limit, so those tiles keep
+/// no light (foxhound, RTX 4070 SUPER capture: 35 of 49 dark, the block beside a lit boat) and
+/// the one dispatch takes about 8.5 ms of the card. In the plain list `_Tiled` lights them as
+/// any other water tile, without the lamps' glow in the water's volume; the lamp list stays
+/// empty, so its indirect dispatch has no groups. Port of louketa/foxhound `85b56b99`
+/// (`VICTORY_WATER_LOCAL_PLAIN`, readmet3xt-lab, GPL-3.0).
+pub(super) fn local_plain() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_WATER_LOCAL_PLAIN").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The class test, `v_cmpx_eq_u32 exec, 0, v10` (lanes whose tile has no lamp take the plain
+/// list), and what it becomes: `v_cmpx_eq_u32 exec, v10, v10`, true for every lane.
+const CLASS_TEST: usize = 0x6a0;
+const CLASS_WAS: u32 = 0x7DA4_1480;
+const CLASS_NOW: u32 = 0x7DA4_150A;
+
+/// Sends every tile to the plain list ([`local_plain`]) in the known program (before or after
+/// [`rewrite`], which leaves the class test alone). Returns whether it changed the program.
+pub(super) fn local_to_plain(native: &mut NativeProgram) -> bool {
+    let known = native.stage == HwStage::Cs && native.wave64 && native.code.len() == BYTES;
+    let at = CLASS_TEST..CLASS_TEST + 4;
+    if !known || native.code[at.clone()] != CLASS_WAS.to_le_bytes() {
+        return false;
+    }
+    native.code[at].copy_from_slice(&CLASS_NOW.to_le_bytes());
+    true
+}
+
 fn fnv(bytes: &[u8]) -> u64 {
     bytes
         .iter()
@@ -116,6 +148,31 @@ mod tests {
             code[piece.clone()].fill(n as u8 + 1);
         }
         code
+    }
+
+    #[test]
+    fn the_class_test_sends_every_tile_to_the_plain_list() {
+        let mut code = stand_in();
+        code[CLASS_TEST..CLASS_TEST + 4].copy_from_slice(&CLASS_WAS.to_le_bytes());
+        let before = code.clone();
+        let mut native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 32,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: crate::native::StageIo::Cs(crate::native::ComputeIo { rsrc2: 0, threads: [8, 8, 1] }),
+            code,
+        };
+        assert!(local_to_plain(&mut native));
+        assert_eq!(&native.code[CLASS_TEST..CLASS_TEST + 4], &CLASS_NOW.to_le_bytes());
+        assert_eq!(&native.code[..CLASS_TEST], &before[..CLASS_TEST]);
+        assert_eq!(&native.code[CLASS_TEST + 4..], &before[CLASS_TEST + 4..]);
+        // Done once: a second call finds no class test to change.
+        assert!(!local_to_plain(&mut native));
+        // The appends' rewrite keeps the class test.
+        apply(&mut native.code);
+        assert_eq!(&native.code[CLASS_TEST..CLASS_TEST + 4], &CLASS_NOW.to_le_bytes());
     }
 
     #[test]

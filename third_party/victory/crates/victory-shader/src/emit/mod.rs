@@ -495,7 +495,8 @@ fn translate_retried(container: &[u8]) -> Result<HostShader, ShaderError> {
 
 /// Brings a console program into the form this host translates, where one differs from the
 /// program as the title has it: on a host of 32-lane waves, with `VICTORY_WATER_TILE_SLOTS=1`,
-/// the water light's tile lists take a slot a lane ([`water_tile_slots`]). [`translate`] does
+/// the water light's tile lists take a slot a lane ([`water_tile_slots`]), and with
+/// `VICTORY_WATER_LOCAL_PLAIN=1` the tiles with lamps join the plain list. [`translate`] does
 /// this itself; a caller that parses the container and calls [`emit`] calls this first.
 /// Returns whether the program changed.
 pub fn host_form(c: &Container, native: &mut NativeProgram) -> bool {
@@ -513,10 +514,12 @@ pub fn host_form(c: &Container, native: &mut NativeProgram) -> bool {
     {
         return true;
     }
-    lower::host_max_wave() == 32
-        && c.digest == water_tile_slots::CONTAINER
-        && water_tile_slots::on()
-        && water_tile_slots::rewrite(native)
+    if lower::host_max_wave() != 32 || c.digest != water_tile_slots::CONTAINER {
+        return false;
+    }
+    let slots = water_tile_slots::on() && water_tile_slots::rewrite(native);
+    let plain = water_tile_slots::local_plain() && water_tile_slots::local_to_plain(native);
+    slots || plain
 }
 
 /// The part whose data holds a container's native programs, as the translator reads it: `DXIL`,
