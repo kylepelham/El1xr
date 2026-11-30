@@ -46,6 +46,7 @@ pub mod xg_oracle;
 pub mod xgame;
 pub mod xgameruntime;
 pub mod xgamesave;
+mod xgamesave_files;
 pub mod xgameui;
 #[cfg(windows)]
 pub mod xmem;

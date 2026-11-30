@@ -311,6 +311,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_ROOT_VIEW_MEMO", "Reuses a root view a list already bound and refreshed."),
     ("VICTORY_RUN_SPLIT", "Logs a timing breakdown of submission steps; costs some CPU."),
     ("VICTORY_SAMPLE_MASK_X", "Honors OMSetSampleMaskX 2x2 quad dithering for foliage/LOD fades."),
+    ("VICTORY_SAVE_FILES", "XGameSaveFiles gives the title a save folder."),
     ("VICTORY_SCATTER_RUNS", "Unmaps runs of addresses at once and skips unchanged pages."),
     ("VICTORY_SCC_SHIFT_ADD", "Fixes the carry flag of shift-and-add shader instructions."),
     ("VICTORY_SCC_SIGNED_ADD", "Sets signed overflow SCC on s_add_i32, s_sub_i32 and s_addk_i32."),
