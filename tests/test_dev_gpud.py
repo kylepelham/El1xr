@@ -901,3 +901,13 @@ def test_a_group_whose_launches_serve_nothing_twice_is_failed_not_relaunched(tmp
         assert not r["ok"] and "served no request in 2 launches in a row" in r["error"]
         assert "gpud_2.log" in r["error"] and "gpud_3.log" in r["error"]
     assert "served nothing (cap)" in out and "1x in a row" in out and "2x in a row" in out
+
+
+def test_a_worktree_exe_older_than_its_last_commit_is_refused(tmp_path):
+    exe = dev_gpud.exe_of(tmp_path)
+    assert "does not exist" in dev_gpud.stale_build(tmp_path, 0.0)
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"MZ")
+    os.utime(exe, (1000.0, 1000.0))
+    assert dev_gpud.stale_build(tmp_path, 999.0) is None
+    assert "older than" in dev_gpud.stale_build(tmp_path, 1001.0)
