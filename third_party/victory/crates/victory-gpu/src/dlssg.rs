@@ -530,6 +530,7 @@ fn start_after_init(
             .map_err(|e| format!("the proxy factory refused the swap chain: {e}"))?
             .cast::<IDXGISwapChain3>()
             .map_err(|e| format!("the proxy swap chain is not IDXGISwapChain3: {e}"))?;
+        crate::fg_capture::start(&chain);
         let mut options = sl::DlssgOptions::new();
         options.mode = sl::DLSSG_MODE_OFF;
         options.num_frames_to_generate = 1;
@@ -1065,6 +1066,7 @@ pub(crate) fn after_present() {
         }
         s.real += 1;
         s.generating += u64::from(s.on);
+        crate::fg_capture::after_present(s.on && show_generated_on());
         s.upscale_tags += u64::from(s.upscaled_now);
         s.camera_tags += u64::from(!s.upscaled_now && s.camera_render.is_some());
         s.upscaled_now = false;
