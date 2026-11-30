@@ -492,6 +492,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_WREXEC_SCC", "Waterfall loops leave SCC false after them, instead of a refusal."),
     ("VICTORY_WS_TRIM", "Hands untouched memory back to Windows when the PC runs short."),
     ("VICTORY_WS_TRIM_MB", "Free memory (MB) under which the working set trim runs; 0: a tenth."),
+    ("VICTORY_XMEM_OWN_SEARCH", "Title reservations placed by our own address search, not the kernel's."),
     ("VICTORY_ZERO_OUT", "Listed shader programs clear their outputs instead of running."),
 ];
 
