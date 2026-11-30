@@ -1164,6 +1164,7 @@ pub(crate) fn bind_split_line(frames: f64) {
     crate::root_memo::stats::line(frames);
     crate::descriptor::host::mirror_known::line(frames);
     crate::table_unready::line(frames);
+    crate::buffer_view_memo::line(frames);
     if !bind_split() {
         return;
     }
@@ -7329,7 +7330,14 @@ fn readable_with(list: &HostList, kind: ResourceType, view: &View, known: Option
     let view = placed.as_ref().unwrap_or(view);
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.
-    if let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view) {
+    // (`VICTORY_BUFFER_VIEW_MEMO=1`) Found again without the look-up where nothing moved.
+    let memo = crate::buffer_view_memo::on();
+    let copy = if memo {
+        crate::buffer_view_memo::buffer_copy(view)
+    } else {
+        crate::descriptor::host::buffer_copy(view)
+    };
+    if let Some((shadow, address, len)) = copy {
         #[cfg(feature = "diagnostics")]
         crate::trace_va::view(kind == ResourceType::Uav, address, len);
         crate::bake_watch::view(address as u64, len as u64, kind == ResourceType::Uav);
@@ -7338,7 +7346,14 @@ fn readable_with(list: &HostList, kind: ResourceType, view: &View, known: Option
         let one_lock = writes && crate::host::one_lock::on();
         if one_lock {
             shadow.refresh_and_gpu_writes(list, address, len);
-        } else {
+        } else if !(memo
+            && crate::buffer_view_memo::refreshed(
+                (std::ptr::from_ref(list) as usize, list.reset_gen(), list.changes.load(Ordering::Relaxed)),
+                std::sync::Arc::as_ptr(&shadow) as usize,
+                address,
+                len,
+            ))
+        {
             shadow.refresh(list, address, len);
         }
         if kind == ResourceType::Uav {
