@@ -637,6 +637,7 @@ fn translate(
         &apart,
     );
     tables.cbvs = crate::draw::table_plan::cbvs_read_apart(&host.user_data);
+    tables.mark_read_apart(&crate::draw::table_cbv_skip::read_apart(&host.user_data, &host.root_indexed_views));
     Ok(Translated {
         host,
         used,

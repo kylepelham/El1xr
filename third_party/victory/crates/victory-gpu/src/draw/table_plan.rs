@@ -121,6 +121,10 @@ pub(crate) struct TableGroup {
     /// (`VICTORY_HEAP_TABLE_BUFFERS=1`) Sorted, deduplicated table dword offsets whose buffer SRV
     /// was dropped from `entries` (read by title address): nulled when this table is made afresh.
     pub(crate) address_srvs: Vec<u32>,
+    /// (`VICTORY_TABLE_CBV_APART=1`) The shader reads this table's constant buffers only through
+    /// slots of their own (`table_cbv_skip::read_apart`): a table made afresh may leave their
+    /// slots out (`VICTORY_TABLE_CBV_SKIP`).
+    pub(crate) cbv_read_apart: bool,
     /// Descriptor number -> first declaration index in `entries`, matching the
     /// linear bind-time search.
     by_descriptor: Vec<(u32, usize)>,
@@ -208,6 +212,7 @@ impl TablePlan {
                         .collect(),
                     half: slot_half,
                     address_srvs: slot_addr_srvs,
+                    cbv_read_apart: false,
                 }
             })
             .collect();
@@ -283,7 +288,33 @@ impl TablePlan {
     }
 }
 
+impl TablePlan {
+    /// (`VICTORY_TABLE_CBV_APART=1`) Marks the tables of `slots` (`table_cbv_skip::read_apart`).
+    pub(crate) fn mark_read_apart(&mut self, slots: &[u8]) {
+        for g in &mut self.groups {
+            g.cbv_read_apart = slots.binary_search(&g.slot).is_ok();
+        }
+    }
+}
+
 impl TableGroup {
+    #[cfg(test)]
+    pub(crate) fn for_test(slot: u8) -> Self {
+        TableGroup {
+            slot,
+            has_cbv: false,
+            cbv_by_address: false,
+            has_uav: false,
+            max_dword: None,
+            entries: Vec::new(),
+            indexed: Vec::new(),
+            half: Vec::new(),
+            address_srvs: Vec::new(),
+            cbv_read_apart: false,
+            by_descriptor: Vec::new(),
+        }
+    }
+
     pub(crate) fn entry(&self, descriptor: u32) -> Option<&UsedResource> {
         let i = self
             .by_descriptor
@@ -575,5 +606,9 @@ mod apart_tests {
         assert!(g(2).has_cbv && g(3).has_cbv);
         assert_eq!(plan.cbvs, vec![(1, 0, 10), (2, 0, 11), (3, 0, 13)]);
         assert_eq!(plan.apart_groups, 1);
+        // (`VICTORY_TABLE_CBV_SKIP`) Kept tables are not read apart; the UAV table is.
+        plan.mark_read_apart(&crate::draw::table_cbv_skip::read_apart(&words, &[]));
+        let read = |slot| plan.groups.iter().find(|g| g.slot == slot).unwrap().cbv_read_apart;
+        assert!(read(1) && !read(2) && read(3));
     }
 }
