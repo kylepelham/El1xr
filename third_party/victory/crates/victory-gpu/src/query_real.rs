@@ -376,7 +376,7 @@ mod tests {
             let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
             let warp: windows::Win32::Graphics::Dxgi::IDXGIAdapter1 = factory.EnumWarpAdapter().ok()?;
             let mut dev: Option<ID3D12Device> = None;
-            D3D12CreateDevice(&warp, D3D_FEATURE_LEVEL_12_0, &mut dev).ok()?;
+            crate::no_card::D3D12CreateDevice(&warp, D3D_FEATURE_LEVEL_12_0, &mut dev).ok()?;
             dev
         }
     }
