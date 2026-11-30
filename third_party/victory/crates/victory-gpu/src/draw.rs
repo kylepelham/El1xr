@@ -4418,8 +4418,8 @@ impl State {
     /// transparent surfaces so missed reflection rays under `BVH_NO_HIT=1` keep screen-space
     /// reflections instead of injecting sky white grain indoors. Water's layer is kept.
     fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
-        crate::ambient_day::raymiss_leave_out()
-            && !crate::ambient::reflections_traced()
+        (crate::ambient_day::raymiss_leave_out() && !crate::ambient::reflections_traced()
+            || crate::rt_frost::miss_left_out())
             && p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
             && matches!(self.miss_layer(p), crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
     }
