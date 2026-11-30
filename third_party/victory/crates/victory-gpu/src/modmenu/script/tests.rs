@@ -872,3 +872,9 @@ fn cam_steps_go_to_the_pin_and_read_its_line_back() {
     assert!(ok("trainer script: cam=off ok"), "{log:?}");
     assert!(parse("cam=1,2,3").is_err());
 }
+
+#[test]
+fn probing_is_live() {
+    assert_eq!(PROBE.name(), PROBE_VAR);
+    victory_core::settings::check_live(PROBE_VAR, "1", probe_wanted, false, true);
+}

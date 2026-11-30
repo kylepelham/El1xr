@@ -7,17 +7,24 @@
 //! the switches set, those the shader translation reads first. Every line
 //! starts with `hang watch:`.
 //!
+//! Live: the thread starts at the first submission with the switch set and
+//! then follows it (another number of seconds, or 0 to stop looking).
+//!
 //! It only reads: the fence (free-threaded), atomics, and the notes of
 //! `crate::dred` through `try_lock`, so a thread stuck while holding one of
 //! them never holds the watch up.
 
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-/// `VICTORY_HANG_WATCH=<seconds>`: how long the fence may stand.
+/// `VICTORY_HANG_WATCH=<seconds>` (live): how long the fence may stand.
+static SECONDS: victory_core::settings::Live =
+    victory_core::settings::Live::new("VICTORY_HANG_WATCH", |v| parse(v).map_or(0, f64::to_bits));
+
 pub(crate) fn seconds() -> Option<f64> {
-    static SECONDS: OnceLock<Option<f64>> = OnceLock::new();
-    *SECONDS.get_or_init(|| parse(std::env::var("VICTORY_HANG_WATCH").ok().as_deref()))
+    match SECONDS.get() {
+        0 => None,
+        bits => Some(f64::from_bits(bits)),
+    }
 }
 
 fn parse(value: Option<&str>) -> Option<f64> {
@@ -40,7 +47,7 @@ pub(crate) fn start() {
     STARTED.call_once(|| {
         let spawned = std::thread::Builder::new()
             .name("victory-hang-watch".into())
-            .spawn(move || watch(Duration::from_secs_f64(limit)));
+            .spawn(watch);
         match spawned {
             Ok(_) => tracing::info!(seconds = limit, "hang watch: on (VICTORY_HANG_WATCH)"),
             Err(e) => tracing::warn!(error = %e, "hang watch: no thread"),
@@ -48,15 +55,29 @@ pub(crate) fn start() {
     });
 }
 
-fn watch(limit: Duration) {
+fn watch() {
     let Some(host) = crate::host::host() else {
         return;
     };
     let mut last = 0;
     let mut since = Instant::now();
     let mut said = false;
+    let mut was = seconds();
     loop {
         std::thread::sleep(LOOK);
+        let now = seconds();
+        if now != was {
+            match now {
+                Some(s) => tracing::info!(seconds = s, "hang watch: on (VICTORY_HANG_WATCH changed)"),
+                None => tracing::info!("hang watch: off (VICTORY_HANG_WATCH changed)"),
+            }
+            was = now;
+            since = Instant::now();
+            said = false;
+        }
+        let Some(limit) = now.map(Duration::from_secs_f64) else {
+            continue;
+        };
         // SAFETY: a plain query of a free-threaded fence.
         let completed = unsafe { host.fence.GetCompletedValue() };
         if completed == u64::MAX {
@@ -214,6 +235,14 @@ fn split_switches(set: &[(String, String)], shader: &[&str]) -> (Vec<String>, Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_seconds_take_effect_when_set_while_running_and_so_does_the_tracking() {
+        victory_core::settings::check_live("VICTORY_HANG_WATCH", "5", seconds, None, Some(5.0));
+        if !crate::dred::on() {
+            victory_core::settings::check_live("VICTORY_HANG_WATCH", "3", crate::dred::tracking, false, true);
+        }
+    }
 
     #[test]
     fn reads_the_seconds() {

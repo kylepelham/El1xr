@@ -2515,6 +2515,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_gpud.add_argument("--group-cap-s", type=float, default=900.0, help="A group session's cap beyond its seconds.")
     p_gpud.add_argument("--lock-wait-s", type=float, default=4 * 3600.0, help="Wait this long for the gpu file lock.")
     p_gpud.add_argument("--ready-s", type=float, default=dev_serve.READY_S, help="As serve --ready-s.")
+    p_gpud.add_argument("--group-hold-s", type=float, default=dev_gpud.GROUP_HOLD_S,
+                        help=f"Hold a group launch until it has {dev_gpud.GROUP_MIN} requests, its jobs can add no more, "
+                             "or its oldest has waited this long (0: launch at once).")
     p_gpud.add_argument("--no-fold", action="store_true",
                         help="Launch every session request's restart set as asked (no Live switch set per request).")
     p_gpud.add_argument("--no-same-spot", action="store_true",

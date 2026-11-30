@@ -35,10 +35,9 @@ pub(crate) fn on() -> bool {
 }
 
 /// Whether title commands are noted per list: for this report or the hang
-/// watch.
+/// watch (live with it).
 pub(crate) fn tracking() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| on() || crate::hang_watch::seconds().is_some())
+    on() || crate::hang_watch::seconds().is_some()
 }
 
 /// Whether [`op`] places a marker command before each title command (the
@@ -76,6 +75,8 @@ const RECENT: usize = 64;
 /// else the last [`RECENT`] or so.
 pub(crate) struct Ops {
     id: u64,
+    /// Something was noted since the last reset (tracking may have gone off since).
+    kept: AtomicBool,
     inner: Mutex<Inner>,
 }
 
@@ -94,6 +95,7 @@ impl Ops {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Arc::new(Ops {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
+            kept: AtomicBool::new(false),
             inner: Mutex::default(),
         })
     }
@@ -106,7 +108,7 @@ impl Ops {
     /// The list is reset.
     pub(crate) fn reset(&self) {
         crate::raw_watch::reset(self.id);
-        if !tracking() {
+        if !self.kept.swap(false, Ordering::Relaxed) {
             return;
         }
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -117,6 +119,7 @@ impl Ops {
     }
 
     fn push(&self, kind: &'static str, pipeline: usize, name: impl FnOnce() -> String) {
+        self.kept.store(true, Ordering::Relaxed);
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let inner = &mut *inner;
         let index = match inner.by_pipeline.get(&pipeline) {
@@ -698,6 +701,20 @@ mod tests {
             ops: ops.iter().map(|s| ((*s).to_owned(), None)).collect(),
             marked,
         }
+    }
+
+    /// Notes kept while tracking was on go at the list's next reset even when tracking (the hang
+    /// watch, live) went off in between.
+    #[test]
+    fn a_reset_lets_go_of_notes_kept_before_tracking_went_off() {
+        let ops = Ops::new();
+        ops.push("draw", 1, || "ps 1".into());
+        ops.push("draw", 1, || "ps 1".into());
+        assert_eq!(ops.view().ops.len(), 2);
+        ops.reset();
+        assert!(ops.view().ops.is_empty());
+        ops.reset();
+        assert!(ops.view().ops.is_empty(), "nothing kept: nothing to do");
     }
 
     #[test]
