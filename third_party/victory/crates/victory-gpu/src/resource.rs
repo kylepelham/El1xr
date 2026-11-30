@@ -4298,11 +4298,21 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     if let Some(r) = placed_seen(address, &raw) {
         return Some(r);
     }
+    // `VICTORY_PLACED_SHARDS=1`: found before, found again under a shared lock.
+    let shards = crate::placed_shards::on();
+    let out = PLACED_OUT.load(std::sync::atomic::Ordering::Acquire);
+    if shards && let Some(r) = crate::placed_shards::found(address, &raw, out) {
+        keep_placed_seen(address, &raw, r as This);
+        return Some(r as This);
+    }
     let found = texture_at_locked(
         address,
         raw,
         *KEPT.get_or_init(|| std::env::var_os("VICTORY_PLACED_FILLER").is_some_and(|v| v == "1")),
     )?;
+    if shards {
+        crate::placed_shards::keep(address, &raw, found as usize, out);
+    }
     keep_placed_seen(address, &raw, found);
     Some(found)
 }
@@ -4367,7 +4377,7 @@ fn texture_at_locked(address: u64, raw: [u32; 14], kept: bool) -> Option<This> {
     }
     let key = loose_key(key);
     let desc = &key;
-    let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = crate::lock_waits::lock(&PLACED_TEXTURES, crate::lock_waits::Which::Placed);
     // How many resources the filler alone would have added (a count for
     // the log: `placed_filler_twins`).
     if raw != key {

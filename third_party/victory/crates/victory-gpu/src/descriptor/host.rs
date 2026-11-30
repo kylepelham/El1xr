@@ -24,6 +24,7 @@ mod heap_remap;
 mod heap_notices;
 pub(crate) mod host_textures;
 mod keep_shown;
+pub(crate) mod kept_fast;
 mod levels_wait;
 mod list_views;
 mod next_start_fix;
@@ -240,6 +241,8 @@ pub(crate) struct HostHeap {
     /// read there is a GPU page fault (the console reads stale memory).
     /// (Neptune) A lock to each slot: the recording threads write different slots.
     kept: Vec<Mutex<Option<ID3D12Resource>>>,
+    /// (cpuhot) What each of `kept` holds, set under its lock: `kept_fast`.
+    kept_raw: kept_fast::Mirror,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, DynamicBits)>,
@@ -2140,6 +2143,7 @@ impl HostHeap {
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
+            kept_raw: kept_fast::Mirror::new((count + extra) as usize),
             next: Mutex::new((0, taken)),
             released: Condvar::new(),
             timed_out_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
@@ -3361,6 +3365,7 @@ impl HostHeap {
                         if guard.as_ref().is_some_and(|res| {
                             raws.contains(&(windows::core::Interface::as_raw(res) as usize))
                         }) {
+                            self.kept_raw.set(index as usize, None);
                             guard.take()
                         } else {
                             None
@@ -3984,8 +3989,11 @@ impl HostHeap {
                         .clear_taken_with(at as usize, n as usize, |slot_idx| {
                             let index = self.count as usize + slot_idx;
                             if let Some(slot) = self.kept.get(index)
-                                && let Some(old) =
-                                    slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+                                && let Some(old) = {
+                                    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                                    self.kept_raw.set(index, None);
+                                    guard.take()
+                                }
                             {
                                 retired.push(old);
                             }
@@ -4099,7 +4107,10 @@ impl HostHeap {
                     {
                         return;
                     }
-                    _ => std::mem::replace(&mut *guard, resource),
+                    _ => {
+                        self.kept_raw.set(index as usize, resource.as_ref());
+                        std::mem::replace(&mut *guard, resource)
+                    }
                 }
             };
             // A running submission may still read the old resource through
@@ -4116,15 +4127,19 @@ impl HostHeap {
         if index >= self.count && keep_per_list::hold(resource) {
             return;
         }
+        if kept_fast::on() && self.kept_raw.holds(index, resource) {
+            return;
+        }
         if let Some(slot) = self.kept.get(index as usize) {
             let old = {
-                let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = crate::lock_waits::lock(slot, crate::lock_waits::Which::KeepRef);
                 if guard.as_ref().is_some_and(|cur| {
                     windows::core::Interface::as_raw(cur)
                         == windows::core::Interface::as_raw(resource)
                 }) {
                     return;
                 }
+                self.kept_raw.set(index as usize, Some(resource));
                 std::mem::replace(&mut *guard, Some(resource.clone()))
             };
             // A running submission may still read the old resource through
