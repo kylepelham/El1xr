@@ -69,6 +69,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import dev_abab
+import dev_fold
 import dev_gpudstat
 import dev_hold
 import dev_serve
@@ -167,6 +168,14 @@ def stale_build(build: Path, head_time: float, profile: str = "release") -> str 
         return (f"{exe} is older than {build}'s last commit: run `python tools/dev.py build` there first "
                 "(gpud launches the exe as it is)")
     return None
+
+
+def tree_of(req: dict, train: Path = DEFAULT_TRAIN) -> tuple[Path, bool]:
+    """A session request's build tree, and whether it is train (`dev_fold`)."""
+    build = (req.get("session") or {}).get("build")
+    path = build_dir(build, train)
+    same = str(path.resolve()).lower() == str(train.resolve()).lower() if path.exists() else False
+    return path, (build in (None, "", "train")) or same
 
 
 def is_session(req: dict) -> bool:
@@ -857,6 +866,13 @@ def choose(root: Path, train: Path, ledger: Ledger, now: float | None = None) ->
     return group
 
 
+def base_yields(root: Path, train: Path, ledger: Ledger, now: float | None = None) -> bool:
+    """Whether the base session ends for a session request: as `choose` would decide now. A base session started
+    for a live request that waited too long serves the overdue live requests first (2026-11-30 17:18: it ended
+    at once, was chosen again, and booted 10+ times without serving anything)."""
+    return session_first(root) and choose(root, train, ledger, now) is not None
+
+
 # The daemon ------------------------------------------------------------------------------------------------------------
 
 
@@ -1008,7 +1024,24 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
     ledger = ledger if ledger is not None else Ledger()
     known = getattr(bins, "known", None) or Known()
     bins.known = known
+    kinds, seen = dev_fold.Kinds(), set()
+
+    def fold_now() -> None:
+        """Live restart switches of new session requests become per-request sets (dev_fold), unless --no-fold."""
+        if not getattr(args, "no_fold", False):
+            dev_fold.fold_queue(root, lambda r: tree_of(r, train), kinds, seen, out)
+
+    def unfold(result, req) -> bool:
+        """A folded switch the game refused as not Live: the request goes back to the queue asked at boot."""
+        if not dev_fold.refused_not_live(result, req):
+            return False
+        dev_serve.write_whole(root / "queue" / f"{req['id']}.json", json.dumps(dev_fold.unfold(req), indent=1))
+        (root / "queue" / f"{req['id']}.taken").unlink(missing_ok=True)
+        out(f"DEV gpud: request {req['id']}: the game refused {', '.join(req['folded'])} live; queued again at boot")
+        return True
+
     while True:
+        fold_now()
         if (root / "stop").exists():
             rc, reason = stopped("stopped by `dev.py gpud --stop`", 0, launches)
             break
@@ -1102,7 +1135,8 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
         def base_end(elapsed: float, server=server, facts=facts) -> str | None:
             if (root / "stop").exists():
                 return "stop requested"
-            if session_first(root):
+            fold_now()
+            if base_yields(root, train, ledger):
                 return "a session request is next"
             if tests_turn(elapsed):
                 return f"card tests waiting (pids {facts['tests_waiting']})"
@@ -1128,9 +1162,14 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
             def fit(req: dict, server=server, cap=cap) -> bool:
                 return fits(req, server.elapsed, cap)
 
-            server.pick = lambda paths, key=key, fit=fit, group=group: [] if group.schedule.asked else [
-                p for p in pick_group(root, key, train) if fit(dev_serve.read_json(p) or {})]
+            def pick_in_group(paths, key=key, fit=fit, group=group) -> list[Path]:
+                fold_now()
+                return [] if group.schedule.asked else [
+                    p for p in pick_group(root, key, train) if fit(dev_serve.read_json(p) or {})]
+
+            server.pick = pick_in_group
             server.defer = group.defer
+            server.requeue = unfold
             server.should_end = lambda el, group=group, fit=fit: (
                 "stop requested" if (root / "stop").exists() else "group served" if group.done(el, fit) else None)
         else:
@@ -1144,6 +1183,7 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
             def pick_base(paths, fit=fit, exe=exe, name=bin_dir.name, server=server) -> list[Path]:
                 if tests_turn(server.elapsed):
                     return []
+                fold_now()
                 out_paths = []
                 for p in pick_live(root, paths):
                     r = dev_serve.read_json(p) or {}
@@ -1156,6 +1196,8 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
                 return out_paths
 
             def requeue(result, req, name=bin_dir.name) -> bool:
+                if unfold(result, req):
+                    return True
                 unknown = only_unknown(result)
                 if is_session(req) or not unknown:
                     return False

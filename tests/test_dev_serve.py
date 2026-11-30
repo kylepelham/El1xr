@@ -59,6 +59,7 @@ def server(tmp_path, idle_s=300.0, ready=True):
     printed = []
     s = dev_serve.Server(tmp_path / "serve", idle_s, tmp_path / "snaps", {"log": "serve_1.log"}, out=printed.append)
     s.ready = ready
+    s.early_s = 0.0
     return s, printed
 
 
@@ -257,19 +258,19 @@ def test_requests_wait_for_free_roam_after_the_world(tmp_path):
     game = Game(root)
     req = ask(root, script="teleport=1,2,3")
     s.feed(window(), 30.0)
-    s.feed("", 35.0)
+    s.feed("", 31.5)
     assert not list((root / "inbox").glob("*.req")), "no check before world + ready_s"
-    s.feed("", 40.0)
+    s.feed("", 32.0)
     game.answer()
     assert game.seen[-1] == ["snap"]
-    s.feed(saved(png(tmp_path / "snaps" / "snap-1.png", letterbox=True)), 41.0)
-    assert not s.ready and s.job is None and "letterbox picture at 41s" in printed[-1]
+    s.feed(saved(png(tmp_path / "snaps" / "snap-1.png", letterbox=True)), 33.0)
+    assert not s.ready and s.job is None and "letterbox picture at 33s" in printed[-1]
     assert json.loads((root / "status.json").read_text())["state"] == "settling"
-    s.feed("", 50.0)
-    assert not list((root / "inbox").glob("*.req"))
-    s.feed("", 51.0)
+    s.feed("", 35.5)
+    assert not list((root / "inbox").glob("*.req")), "the next check READY_RETRY_S on"
+    s.feed("", 36.0)
     game.answer()
-    s.feed(saved(png(tmp_path / "snaps" / "snap-2.png")), 52.0)
+    s.feed(saved(png(tmp_path / "snaps" / "snap-2.png")), 37.0)
     assert s.ready and not s.cutscene and s.job.req["id"] == req["id"]
     assert [c["picture"] for c in s.ready_checks] == ["letterbox", "clear"]
 
@@ -305,7 +306,7 @@ def test_a_letterboxed_snap_after_free_roam_is_only_noted_the_idle_camera_does_i
     assert s.job.phase == "measure"
     s.feed("", 56.0)
     r = json.loads((root / "results" / f"{req['id']}.json").read_text())
-    assert r["ok"] and r["picture"] == "letterbox" and "idle camera" in r["notes"][0]
+    assert r["ok"] and r["picture"] == "letterbox" and "idle camera" in r["notes"][-1]
 
 
 def test_teleporting_runs_start_from_free_roam_unless_a_save_is_named(capsys):
@@ -430,10 +431,45 @@ def test_a_teleport_settles_on_streaming_and_a_measure_only_request_does_not_wai
     assert m["settle"] == "none"
 
 
+def test_a_snap_soon_after_a_teleport_is_noted_as_still_adapting(tmp_path):
+    s, _ = server(tmp_path)
+    root = tmp_path / "serve"
+    game = Game(root)
+    s.feed(window(), 30.0)
+    early = ask(root, script="teleport=1,2,3", snap=True, settle="none")
+    s.feed("", 31.0)
+    s.feed(game.answer(), 32.0)
+    s.feed("2026-11-29T13:00:00Z  INFO x: trainer script: teleport=1,2,3 ok at_s=1 (landed)\n", 33.0)
+    s.feed("", 34.0)
+    game.answer()
+    s.feed(saved(png(tmp_path / "snaps" / "snap-9.png")), 35.0)
+    r = json.loads((root / "results" / f"{early['id']}.json").read_text())
+    assert r["ok"] and r["snap_after_steps_s"] == 0.0 and "still adapting" in r["notes"][0]
+    assert "snap_after_steps_s=0.0" in dev_serve.result_fields(r)
+    late = ask(root, script="teleport=1,2,4", snap=True)
+    s.feed("", 36.0)
+    s.feed(game.answer(), 37.0)
+    s.feed("2026-11-29T13:00:00Z  INFO x: trainer script: teleport=1,2,4 ok at_s=6 (landed)\n", 38.0)
+    s.feed(DS.format(mbs=10.0), 43.0)
+    s.feed(DS.format(mbs=10.0), 46.0)
+    game.answer()
+    s.feed(saved(png(tmp_path / "snaps" / "snap-10.png")), 47.0)
+    r = json.loads((root / "results" / f"{late['id']}.json").read_text())
+    assert r["ok"] and r["snap_after_steps_s"] >= dev_serve.ADAPT_S and not r.get("notes")
+    still = ask(root, sets={"VICTORY_A": "1"}, snap=True)
+    s.feed("", 48.0)
+    s.feed(game.answer(), 49.0)
+    game.answer()
+    s.feed(saved(png(tmp_path / "snaps" / "snap-11.png")), 50.0)
+    r = json.loads((root / "results" / f"{still['id']}.json").read_text())
+    assert r["ok"] and "snap_after_steps_s" not in r, "no teleport: nothing to adapt to"
+
+
 def test_with_the_nudge_a_letterboxed_teleport_snap_is_a_cutscene(tmp_path):
     printed = []
     s = dev_serve.Server(tmp_path / "serve", 300, tmp_path / "snaps", {"log": "x", "nudge": True}, out=printed.append)
     s.ready = True
+    s.early_s = 0.0
     root = tmp_path / "serve"
     game = Game(root)
     s.feed(window(), 30.0)
