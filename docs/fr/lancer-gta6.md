@@ -1,31 +1,248 @@
 > English: [running-gta6.md](../running-gta6.md)
 
-# Lancer GTA VI (build Xbox Series 1.0.2.1) avec El1xr
+# Jouer à GTA VI (build Xbox Series 1.0.2.1) avec El1xr
 
-Ce guide explique comment installer et lancer le projet, et tout ce qu'il faut installer pour refaire nos essais sur le build Xbox Series 1.0.2.1 de GTA VI, jusqu'au point où nous en sommes : la première cinématique. Il ne fournit pas le jeu et n'explique pas comment l'obtenir : vous apportez votre propre copie. Ne mettez jamais de fichier du jeu dans ce dépôt et ne les joignez à aucune issue.
+Cette page s'adresse aux joueurs. Elle couvre quatre choses : lancer le jeu, les réglages qui comptent, régler les problèmes selon ce que vous voyez, et le menu de mods F8. Vous apportez votre propre copie du jeu. Cette page ne la fournit pas et n'explique pas comment l'obtenir. Ne mettez jamais de fichier du jeu dans ce dépôt et ne les joignez à aucune issue.
 
-Le lancement passe par [VIctory](https://github.com/Marvisak/VIctory) (Marvisak, GPL-3.0 ou ultérieure), copié dans ce dépôt sous `third_party/victory`, où il est notre code : rien n'est synchronisé ni épinglé. La copie part de la branche `anyxboxx/fork-7b0-lot9-murs` du fork du mainteneur [LooperSalty/victory](https://github.com/LooperSalty/victory), puis a reçu 57 commits pour Proton et les cartes AMD (voir plus bas). Cette branche assemble le fork [fxceless/victory-fork](https://github.com/fxceless/victory-fork) (GPL-3.0) au commit `7b0f736`, huit de ses pull requests précédentes, sept nouvelles, le portage de la précompilation hors ligne de #282 et des commits à nous (disposition `xg_xs.dll` servie comme la bibliothèque de Microsoft, voir plus bas), au commit `80d58f8`. Le script `tools/lancer_victory.ps1` le compile et le lance sur votre dossier du jeu.
+Tout ce qui suit [Référence développeur et historique](#référence-développeur-et-historique) s'adresse aux développeurs. Vous n'en avez pas besoin pour jouer.
 
-## Démarrage rapide (El1xr, novembre 2026)
+Un lanceur plus simple, avec une fenêtre et des boutons, est en préparation ([#521](https://github.com/kylepelham/El1xr/issues/521)). En attendant, El1xr se lance depuis PowerShell, comme décrit ci-dessous.
 
-1. Installez [Git](https://git-scm.com/), Rust avec [rustup](https://rustup.rs/) (la chaîne d'outils épinglée s'installe d'elle-même à la première compilation) et les Build Tools de Visual Studio 2022 ou 2026 avec la charge de travail « Développement Desktop en C++ », en gardant son SDK Windows 11 (10.0.26100) : El1xr valide les shaders qu'il traduit avec le `dxil.dll` de ce SDK.
-2. Réglez le fichier d'échange de Windows sur une taille fixe de 64 Go, sur un disque qui a la place. Le jeu réserve 33 à 35 Go ; avec un fichier d'échange trop petit, il s'arrête sur l'erreur Windows 1455 dans `crashes.log`.
-3. Récupérez le code :
+## Premiers pas
+
+Suivez ces étapes dans l'ordre. Les étapes 1 à 5 ne se font qu'une fois.
+
+1. **Vérifiez votre PC.**
+   - Windows 10 ou 11, 64 bits.
+   - Une carte NVIDIA RTX série 20 ou plus récente, avec 12 Go de mémoire vidéo ou plus. Une carte de 16 Go a utilisé environ 12 à 13 Go dans la partie d'un testeur, ray tracing désactivé. Les autres cartes n'ont pas été testées avec la version actuelle.
+   - 32 Go de RAM ou plus.
+   - De l'espace disque. La compilation prend plusieurs Go dans le dossier El1xr. Les caches de shaders sur C: grossissent jusqu'à des dizaines de Go avec le temps : celui d'El1xr et celui du pilote graphique.
+   - Votre propre copie du jeu : le dossier qui contient `game_scarlett_master.exe`. Gardez-le hors du dossier El1xr.
+2. **Installez trois outils.** Gardez les options par défaut, sauf si une étape dit autre chose.
+   - [Git pour Windows](https://git-scm.com/).
+   - Rust, avec [rustup](https://rustup.rs/). La bonne version de Rust s'installe d'elle-même à la première compilation d'El1xr.
+   - Les [Build Tools de Visual Studio](https://visualstudio.microsoft.com/visual-cpp-build-tools/) 2022 ou 2026. Dans l'installateur, cochez « Développement Desktop en C++ » et gardez le SDK Windows 11 qu'il sélectionne.
+3. **Réglez le fichier d'échange.** Le jeu a besoin de plus de mémoire que la RAM de la plupart des PC, et Windows complète avec le fichier d'échange.
+   1. Appuyez sur Win+R, tapez `SystemPropertiesAdvanced` et appuyez sur Entrée.
+   2. Sous Performances, cliquez sur Paramètres. Ouvrez l'onglet Avancé. Sous Mémoire virtuelle, cliquez sur Modifier.
+   3. Décochez « Gestion automatique du fichier d'échange pour les lecteurs ».
+   4. Choisissez un disque avec au moins 60 Go libres. Choisissez Taille personnalisée et tapez 49152 pour la taille initiale et pour la taille maximale. Cela fait 48 Go.
+   5. Cliquez sur Définir, puis sur OK.
+4. **Laissez plus de temps à la carte graphique.** Par défaut, Windows réinitialise la carte après 2 secondes sans réponse, ce qui arrête le jeu. Ouvrez PowerShell en administrateur (clic droit sur Démarrer, puis « Terminal (administrateur) » ou « Windows PowerShell (admin) ») et collez :
+
+   ```powershell
+   Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers' TdrDelay 10 -Type DWord
+   Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers' TdrDdiDelay 10 -Type DWord
+   ```
+
+   Redémarrez ensuite Windows (Démarrer, Marche/Arrêt, Redémarrer). Ce redémarrage applique aussi le fichier d'échange.
+5. **Récupérez El1xr.** Ouvrez PowerShell (pas en administrateur), allez là où vous voulez le dossier El1xr, et lancez :
 
    ```powershell
    git clone https://github.com/kylepelham/El1xr.git
    cd El1xr
+   Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
    ```
 
-4. Premier lancement : il compile El1xr (plusieurs minutes la première fois), traduit les shaders du jeu et prépare ses pipelines de calcul à l'avance, puis démarre le jeu. La traduction des shaders seule a pris environ 8 minutes sur le PC de test avec 12 threads, pendant que d'autres travaux tournaient, et a écrit environ 1 Go dans `%LOCALAPPDATA%\victory\cache` ; les pipelines de calcul s'y ajoutent, et le pilote GPU tient son propre cache (sur le PC de test, après de nombreux lancements, celui de NVIDIA atteignait 12 Go plus 26 Go). Les pipelines graphiques sont créés pendant la partie, la première fois que chacun sert.
+   La dernière ligne permet à PowerShell d'exécuter le script du lanceur. Répondez O si on vous le demande.
+6. **Premier lancement.** Dans le dossier El1xr, lancez la ligne ci-dessous. Mettez votre propre dossier du jeu entre les guillemets.
 
    ```powershell
-   .\tools\lancer_victory.ps1 -GameDir <dossier du jeu> -Precompile -Warm
+   .\tools\lancer_victory.ps1 -GameDir "D:\Games\GTA6" -Precompile -Warm
    ```
 
-5. Ensuite, lancez-le avec `.\tools\lancer_victory.ps1 -GameDir <dossier du jeu>`. En jeu, F9 ouvre le menu des réglages et F12 enregistre une capture d'écran.
+   Le premier lancement prend 15 à 30 minutes avant que le jeu apparaisse. El1xr se compile, puis traduit les shaders du jeu. Laissez la fenêtre ouverte : il travaille même quand le texte ne bouge plus.
+7. **Les écrans de démarrage.** Appuyez sur Entrée sur l'écran de profil et sur chaque écran de réglages de première exécution. Sur les mentions légales, descendez sur « Suivant », attendez la fin du compte à rebours de l'avertissement de photosensibilité, cochez les deux cases, puis choisissez « Confirmer ». La fenêtre du jeu doit avoir le focus.
+8. **Les fois suivantes,** lancez la même ligne sans `-Precompile -Warm` :
 
-Le dossier du jeu est votre propre copie du build Xbox Series 1.0.2.1 (le dossier qui contient `game_scarlett_master.exe`) ; il n'est pas fourni et doit rester hors du dépôt. Chaque réglage qu'active le lanceur a été mesuré sur une seule machine, une RTX 5090 avec un Ryzen 9 9950X3D ; les autres GPU n'ont pas été mesurés avec la version actuelle. La suite de cette page retrace l'historique du projet et sert de référence.
+   ```powershell
+   .\tools\lancer_victory.ps1 -GameDir "D:\Games\GTA6"
+   ```
+
+Pour mettre El1xr à jour, lancez `git pull` dans le dossier El1xr, puis démarrez le jeu comme à l'étape 8. Le premier démarrage après une mise à jour peut prendre quelques minutes de plus, le temps qu'El1xr se recompile.
+
+### Touches
+
+| Touche | Effet |
+| --- | --- |
+| F9 | Menu des réglages (voir [Les réglages qui comptent](#les-réglages-qui-comptent)) |
+| F8 | Menu de mods (voir [Menu de mods](#menu-de-mods-f8)) |
+| F10 | Masque ou affiche la fréquence d'images dans le coin |
+| F12 | Enregistre une capture d'écran dans `Images\Neptune` |
+| Échap | Le menu pause du jeu |
+
+Sans manette, le clavier en fait office tant que la fenêtre du jeu a le focus :
+
+| Touches | Manette |
+| --- | --- |
+| Entrée, Retour arrière, X, Y | A, B, X, Y |
+| Flèches | croix directionnelle |
+| W A S D / I J K L | stick gauche / stick droit |
+| Q / E, Z / C | gâchettes hautes, gâchettes basses |
+| F / H | clics de sticks |
+| Échap | Menu |
+| Tab | View |
+
+Maintenez chaque touche un instant : le jeu lit les commandes 30 fois par seconde, un appui très bref peut être manqué.
+
+Le mode photo (menu pause, Photo Studio) ne sait pas encore enregistrer les photos : le jeu indique que la photo n'a pas été prise. Utilisez F12 à la place.
+
+## Les réglages qui comptent
+
+F9 ouvre le menu des réglages. La plupart des changements s'appliquent au prochain démarrage du jeu ; le menu l'indique par « applies on restart ». Vos choix sont gardés pour les lancements suivants.
+
+| Onglet | Réglage | Que choisir |
+| --- | --- | --- |
+| Display | Window mode | Borderless remplit l'écran sans cadre. |
+| Display | Resolution | Native suit votre écran. |
+| Display | Upscaling | Off : la mise à l'échelle du jeu lui-même. DLSS : celle de NVIDIA (voir plus bas). |
+| Display | Upscaling quality | Seulement avec DLSS. Voir plus bas. |
+| Graphics | Ray tracing | Off sur les cartes de moins de 24 Go de mémoire vidéo. Voir plus bas. |
+| Graphics | Frame generation | Voir plus bas. |
+| Performance | Frame-rate limit, V-sync, Variable refresh | Selon vos goûts. Variable refresh sert aux écrans G-SYNC et FreeSync. |
+| Performance | Performance overlay | « FPS and graph » montre la durée de chaque image ; les saccades s'affichent en rouge. |
+| Game | Problem report key | Activez-le avant de signaler un problème (voir [Quoi envoyer](#quoi-envoyer)). |
+
+**Ray tracing.** Il est désactivé par défaut. Activé, le jeu a besoin d'environ 20 Go de mémoire vidéo : laissez-le désactivé sur les cartes de 12 et 16 Go. Le premier démarrage après l'avoir activé ou désactivé est plus long, car les shaders sont traduits à nouveau.
+
+**DLSS (mise à l'échelle).** Le jeu dessine une image plus petite et DLSS l'affine jusqu'à la taille de votre écran. Aucun téléchargement n'est nécessaire. Le réglage Upscaling quality choisit de combien elle est plus petite :
+
+| Upscaling quality | Image dessinée à | Effet |
+| --- | --- | --- |
+| DLAA | pleine taille | La plus nette, la plus lente. Ne l'utilisez pas en 4K : elle manque de mémoire aujourd'hui. |
+| Quality | 0,67 de chaque côté | Un bon premier choix. |
+| Balanced | 0,58 | Plus rapide. |
+| Performance | 0,5 | Plus rapide encore, un peu plus douce. |
+| Ultra performance | 0,33 | La plus rapide, visiblement floue. |
+
+DLSS aide quand la carte graphique est la partie lente. Sur beaucoup de PC, c'est le processeur qui limite la fréquence d'images, et DLSS change alors peu de chose.
+
+**Frame generation** (NVIDIA RTX 40 et 50 seulement). La carte ajoute des images générées entre les vraies, et le jeu paraît plus fluide. Les commandes répondent toujours à la vraie fréquence d'images. Une RTX 40 fait 2x ; une RTX 50 peut faire plus. Elle prend un peu de mémoire vidéo (quelques centaines de Mo à environ 1 Go), et ne marche que lorsque la fenêtre du jeu a le focus. Elle demande des fichiers NVIDIA que nous n'avons pas le droit de fournir ; installez-les une fois :
+
+1. Téléchargez `streamline-sdk-v2.14.16.zip` depuis la [version v2.14.16 de Streamline](https://github.com/NVIDIA-RTX/Streamline/releases/tag/v2.14.16) de NVIDIA.
+2. Décompressez-le dans un dossier nommé `vendor\streamline` à côté de votre dossier El1xr, de sorte que ce fichier existe : `vendor\streamline\bin\x64\sl.interposer.dll`. Par exemple, avec El1xr dans `D:\GTA6\El1xr`, le fichier est `D:\GTA6\vendor\streamline\bin\x64\sl.interposer.dll`.
+3. En jeu, F9, Graphics : réglez Frame generation sur On, puis relancez le jeu.
+
+### PC avec 32 Go de RAM ou moins
+
+Sur ces PC, les plantages vus jusqu'ici viennent de Windows à court de mémoire : RAM plus fichier d'échange. La carte graphique n'est pas en cause.
+
+- Réglez le fichier d'échange sur 49152 Mo fixes, sur un disque avec 60 Go libres ([Premiers pas](#premiers-pas), étape 3). Un fichier d'échange géré par Windows ne peut pas grandir quand son disque est presque plein.
+- Fermez les autres programmes avant de jouer : navigateurs, lanceurs de jeux, overlays et téléchargements puisent tous dans la même mémoire.
+- Pour charger une sauvegarde, quittez le jeu et relancez-le. Charger une sauvegarde depuis le menu pause peut faire planter le jeu ; une correction est en cours ([#519](https://github.com/kylepelham/El1xr/issues/519)).
+- Après un plantage, redémarrez Windows (Démarrer, Marche/Arrêt, Redémarrer) avant de rejouer.
+
+Le lanceur active déjà deux protections pour le moment où la mémoire manque. Elles ne font rien avant, et vous n'avez rien à régler. Un mode mémoire réduite que le lanceur choisirait de lui-même sur ces PC est en test ([#463](https://github.com/kylepelham/El1xr/issues/463)).
+
+## En cas de problème
+
+Cherchez ce que vous voyez ci-dessous. Si la solution ne suffit pas, envoyez-nous les fichiers listés dans [Quoi envoyer](#quoi-envoyer).
+
+### Garder un journal à chaque partie
+
+Le journal du jeu n'apparaît que dans la fenêtre PowerShell, et il disparaît quand vous la fermez. Pour le garder dans un fichier sur votre bureau, lancez le jeu avec cette ligne à la place :
+
+```powershell
+.\tools\lancer_victory.ps1 -GameDir "D:\Games\GTA6" 2>&1 | Tee-Object -FilePath "$env:USERPROFILE\Desktop\victory.log"
+```
+
+Chaque lancement remplace le fichier : après un problème, copiez-le ailleurs avant de relancer.
+
+### Tout le PC se fige
+
+L'image s'arrête, le Gestionnaire des tâches ne s'ouvre pas, et seul le bouton d'alimentation répond.
+
+1. Maintenez le bouton d'alimentation pour éteindre le PC, puis rallumez-le.
+2. Supprimez le dossier `%LOCALAPPDATA%\victory\cache` (collez cela dans la barre d'adresse de l'Explorateur de fichiers). C'est le cache de shaders d'El1xr. Le démarrage suivant le reconstruit, ce qui prend plusieurs minutes.
+3. Fermez les autres gros programmes avant de lancer le jeu.
+4. Si le PC se fige encore, notez la minute et ce qui était à l'écran, et envoyez le journal. Ses dernières lignes montrent ce que faisait le jeu au moment du blocage.
+
+### Le jeu se ferme ou plante
+
+Ouvrez le journal et cherchez-y (Ctrl+F) ces codes.
+
+- **`0x8007000E`, ou « out of memory ».** Windows a manqué de mémoire. Suivez [PC avec 32 Go de RAM ou moins](#pc-avec-32-go-de-ram-ou-moins). Avant le démarrage suivant, ouvrez le Gestionnaire des tâches, onglet Détails, et terminez tout `victory.exe` encore présent : un jeu planté peut rester en mémoire et garder ce qu'il a pris.
+- **`DXGI_ERROR_DEVICE_HUNG` (`0x887A0006`) ou `device removed` (`0x887A0005`).** La carte graphique a cessé de répondre. Si des lignes `0x8007000E` les précèdent de peu, c'est le problème de mémoire ci-dessus. Sinon :
+  - Vérifiez que l'étape 4 des [Premiers pas](#premiers-pas) a été faite. Le lanceur affiche un avertissement au démarrage quand elle ne l'a pas été.
+  - Redémarrez Windows : après cette erreur, le pilote peut avoir besoin d'un redémarrage.
+  - Désactivez la génération d'images et regardez si cela se reproduit.
+  - Envoyez le journal.
+- **`did not close (0x80070057)`.** Un plantage connu sur les cartes de 16 Go avec la génération d'images, souvent au chargement du chapitre 2 ou après 10 à 15 minutes de jeu. Une correction est en test. D'ici là, désactivez la génération d'images, relancez le jeu et reprenez depuis votre dernière sauvegarde. Envoyez le journal.
+- **Le jeu ne démarre plus après un plantage.** Terminez tout `victory.exe` dans le Gestionnaire des tâches, onglet Détails, puis redémarrez Windows. Si le lanceur affiche « cargo build failed » juste après un `git pull`, un ancien `victory.exe` tourne encore : terminez-le et réessayez.
+
+### Plantage après le chargement d'une sauvegarde
+
+Charger une sauvegarde depuis le menu pause peut faire planter le jeu ; c'est en cours de correction ([#519](https://github.com/kylepelham/El1xr/issues/519)). En attendant, quittez le jeu et relancez-le à la place.
+
+### Saccades
+
+- **Juste après l'entrée dans le monde**, le jeu charge les environs pendant environ une minute. De courtes pauses et des objets qui apparaissent en retard sont normaux à ce moment-là.
+- **La première fois que vous voyez quelque chose de nouveau**, El1xr le prépare pour votre carte, ce qui peut causer une courte pause. Ces pauses se font plus rares à mesure que vous jouez, car le travail est gardé pour les lancements suivants. Elles reviennent un moment après une mise à jour.
+- **Mémoire.** Sur les PC avec 32 Go de RAM ou moins, Windows qui déplace de la mémoire vers le fichier d'échange cause des saccades. Suivez [PC avec 32 Go de RAM ou moins](#pc-avec-32-go-de-ram-ou-moins).
+- **Programmes en arrière-plan.** Fermez les navigateurs qui lisent une vidéo, les téléchargements et les lanceurs de jeux.
+- Pour nous montrer une saccade, activez Problem report key et maintenez F11 juste après (voir [Quoi envoyer](#quoi-envoyer)).
+
+### Taches noires ou blanches, scintillement
+
+- **Objets ou vêtements noirs un instant** pendant que le jeu charge leurs textures : connu, ils reviennent d'eux-mêmes.
+- **La peau d'un personnage noire quelques secondes**, le plus souvent dans le diner : connu ([#35](https://github.com/kylepelham/El1xr/issues/35)).
+- **Miroirs de salle de bain et rétroviseurs noirs** : connu ; une correction est en cours.
+- **Textures qui restent noires ou floues sur une carte de 12 à 16 Go** : la carte manque peut-être de mémoire vidéo. Désactivez d'abord la génération d'images, puis vérifiez que le ray tracing est désactivé, puis essayez DLSS avec une Upscaling quality plus basse.
+- Tout le reste : appuyez sur F12 pour une capture, maintenez F11 pour un rapport, et envoyez les deux avec le journal.
+
+### Quoi envoyer
+
+1. **Le journal** : `victory.log` sur votre bureau, si vous avez lancé le jeu comme dans [Garder un journal à chaque partie](#garder-un-journal-à-chaque-partie).
+2. **Le fichier de plantage** : `crashes.log`, dans un dossier numéroté sous `%LOCALAPPDATA%\victory\data`.
+3. **Un rapport**, quand le jeu tourne encore : activez F9, Game, Problem report key (il s'applique au démarrage suivant). Maintenez ensuite F11, ou View + RS à la manette, juste après le problème. Il enregistre les images et les durées d'image des dernières secondes dans `%LOCALAPPDATA%\victory\data\reports`. Compressez le dossier de ce rapport en zip.
+4. **Votre PC et vos réglages** : carte graphique et sa mémoire, RAM, taille du fichier d'échange, et vos réglages Ray tracing, Upscaling et Frame generation.
+5. **Ce qui s'est passé** : ce que vous faisiez, et après combien de minutes de jeu.
+
+Envoyez-les dans une [issue GitHub](https://github.com/kylepelham/El1xr/issues) ou à Bone/Nevaa sur Discord (**bonemeld**). Ne joignez jamais de fichier du jeu.
+
+## Menu de mods (F8)
+
+F8 au clavier, ou LS + RS enfoncés ensemble à la manette, ouvre et ferme le menu. Le jeu ignore vos commandes tant qu'il est ouvert. Le lanceur l'active ; il n'y a rien à configurer.
+
+| Action | Clavier | Manette |
+| --- | --- | --- |
+| Se déplacer, changer une valeur | Flèches | Croix directionnelle |
+| Valider | Entrée | A |
+| Retour (ferme au premier niveau) | Échap ou Retour arrière | B |
+| Sauter de dix lignes | Page préc., Page suiv. | LB, RB |
+| Marquer un véhicule en favori | F | X |
+| Chercher un véhicule | `/`, puis tapez | |
+
+Le pied du menu indique ce que fait Valider sur la ligne choisie. Chaque action répond en orange en bas à droite.
+
+| Catégorie | Contenu |
+| --- | --- |
+| Player | Mode dieu, santé remplie, niveau de recherche, effacer le niveau de recherche, jamais recherché (la police vous laisse tranquille et les étoiles sont effacées), course rapide. |
+| Vehicles | Recherche par nom, favoris, les dix derniers apparus, puis chaque catégorie avec les modèles les plus populaires en tête. Monter dans le véhicule, le réparer. Options d'apparition : apparaître à bord (actif par défaut), remplacer le véhicule précédent, moteur allumé, et poser sur la terre ferme (place un nouveau véhicule sur un sol sec à côté de vous ou sur la route la plus proche, roues au sol). |
+| Weapons | Carrying, recharger les munitions, munitions infinies, puis les armes par type. Valider vous donne une arme et la met en main. |
+| Teleport | Repère de la carte (posez-en un d'abord), route la plus proche, lieux nommés, dans le dernier véhicule, trois emplacements enregistrés (gardés d'un lancement à l'autre), votre position. |
+| World | Heure, figer l'heure, météo. |
+| Peds | Faire apparaître une personne à côté de vous. |
+| Settings | Les commandes, et le trainer complet des versions précédentes. |
+
+**Limites d'armes.** C'est le jeu qui les fixe, pas le menu :
+
+- Vous portez au plus 9 objets, Unarmed (mains nues) et les outils compris. Carrying affiche « N of 9 ». Ouvrez-le pour prendre en main une arme que vous portez (pas depuis un véhicule).
+- Chaque type d'arme a sa propre limite. Vous pouvez porter deux armes de poing, et les pistolets-mitrailleurs comptent comme armes de poing : avec deux pistolets, le jeu refuse un troisième pistolet ou un pistolet-mitrailleur.
+- Quand le jeu refuse une arme, le menu affiche « No room for the ... (full, or not allowed here) ». Le jeu refuse aussi les armes à certains endroits, comme le quartier de Jason au début.
+- Avec les 9 emplacements pris, choisir une nouvelle arme demande d'abord. « Replace one » jette une arme du même type (sinon la dernière que le menu vous a donnée) et vous donne la nouvelle. « Keep what I carry » revient en arrière.
+
+Les favoris, les derniers véhicules apparus et les options d'apparition sont gardés dans `%LOCALAPPDATA%\victory\trainer_menu.txt`.
+
+# Référence développeur et historique
+
+Tout ce qui suit est la référence développeur du projet et son historique, gardés tels qu'ils ont été écrits à chaque étape. Une partie n'est plus à jour. Les joueurs n'en ont pas besoin.
+
+## À propos de cette copie de VIctory
+
+Le lancement passe par [VIctory](https://github.com/Marvisak/VIctory) (Marvisak, GPL-3.0 ou ultérieure), copié dans ce dépôt sous `third_party/victory`, où il est notre code : rien n'est synchronisé ni épinglé. La copie part de la branche `anyxboxx/fork-7b0-lot9-murs` du fork du mainteneur [LooperSalty/victory](https://github.com/LooperSalty/victory), puis a reçu 57 commits pour Proton et les cartes AMD (voir plus bas). Cette branche assemble le fork [fxceless/victory-fork](https://github.com/fxceless/victory-fork) (GPL-3.0) au commit `7b0f736`, huit de ses pull requests précédentes, sept nouvelles, le portage de la précompilation hors ligne de #282 et des commits à nous (disposition `xg_xs.dll` servie comme la bibliothèque de Microsoft, voir plus bas), au commit `80d58f8`. Le script `tools/lancer_victory.ps1` le compile et le lance sur votre dossier du jeu.
+
+Chaque réglage qu'active le lanceur a été mesuré sur une seule machine, une RTX 5090 avec un Ryzen 9 9950X3D ; les autres GPU n'ont pas été mesurés avec la version actuelle.
 
 ## Base Neptune (25 novembre, soir)
 
@@ -427,9 +644,9 @@ El1xr lui-même (voir la section Setup d'[AGENTS.md](../../AGENTS.md)) :
 
 ```powershell
 py -3.12 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt -r requirements-dev.txt
-.\.venv\Scripts\python.exe -m pytest
-.\.venv\Scripts\python.exe -m ruff check --select W605,F,E9 PrototypeScarlett tests tools
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+python tools/dev.py gate
+.\.venv\Scripts\python.exe -m ruff check --select W605,F,E9 tests tools
 ```
 
 ## Où signaler un problème

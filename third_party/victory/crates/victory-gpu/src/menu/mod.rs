@@ -27,6 +27,11 @@ pub mod selftest;
 pub mod short;
 pub mod state;
 pub mod trainer_quick;
+pub mod v2;
+pub mod v2_catalog;
+pub mod v2_data;
+pub mod v2_drive;
+pub mod v2_feedback;
 
 #[cfg(windows)]
 mod compact_draw;
@@ -308,8 +313,45 @@ impl Driver {
         changed && self.menu.open
     }
 
+    /// A scripted walk's step ([`v2_drive`]): opens the menu at its top page, or puts the cursor
+    /// on a row by its label. The line for the log.
+    pub fn drive(&mut self, d: v2_drive::Do) -> String {
+        match d {
+            v2_drive::Do::Top => {
+                self.menu.open = true;
+                self.menu.advanced = false;
+                self.menu.set_v2(false);
+                self.sync_v2();
+                format!("top: open, {}", self.menu.crumb().unwrap_or_default())
+            }
+            v2_drive::Do::Go(label) => {
+                let lines = self.menu.compact_lines(&*self.model);
+                let want = label.to_ascii_lowercase();
+                match lines.iter().position(|l| l.label.to_ascii_lowercase().starts_with(&want)) {
+                    Some(i) => {
+                        self.menu.selected = i;
+                        format!("go {label}: row {i} on {}", self.menu.crumb().unwrap_or_default())
+                    }
+                    None => format!(
+                        "go {label}: no such row on {} ({})",
+                        self.menu.crumb().unwrap_or_default(),
+                        lines.iter().map(|l| l.label.as_str()).collect::<Vec<_>>().join(", ")
+                    ),
+                }
+            }
+        }
+    }
+
+    /// Follows `VICTORY_MENU_V2` on the trainer; whether an open menu changed.
+    fn sync_v2(&mut self) -> bool {
+        let on = self.model.quick() && v2::enabled();
+        let changed = on != self.menu.v2.is_some();
+        self.menu.set_v2(on);
+        changed && self.menu.open
+    }
+
     fn sync_filter(&mut self) -> bool {
-        let player = self.sync_player() | self.sync_plain();
+        let player = self.sync_player() | self.sync_plain() | self.sync_v2();
         let on = self.model.supports_filter() && filter_enabled();
         let changed = self.menu.filter_on != on;
         self.menu.filter_on = on;
@@ -364,7 +406,8 @@ impl Driver {
     /// and wheel movement. Returns whether the menu's picture changed.
     pub fn tick(&mut self, now: u64, keys: &[Key], pad: u32, wheel: i32) -> bool {
         let mut changed = self.sync_filter();
-        for action in self.inputs.update_with(now, keys, pad, self.menu.filter_on) {
+        let typing_keys = self.menu.filter_on || self.menu.v2_view();
+        for action in self.inputs.update_with(now, keys, pad, typing_keys) {
             changed |= self.act(action);
         }
         changed |= self.sync_filter();
@@ -380,6 +423,12 @@ impl Driver {
         }
         if self.draining && keys.is_empty() && pad == 0 {
             self.draining = false;
+        }
+        if self.menu.v2_view() {
+            if let Some(answer) = v2_feedback::poll() {
+                self.menu.status = Some(answer);
+                changed |= self.menu.open;
+            }
         }
         if self.menu.status != self.toast.0 {
             self.toast = (self.menu.status.clone(), now);

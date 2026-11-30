@@ -66,6 +66,7 @@ pub enum Item {
     Quality,
     RayTracing,
     FrameGen,
+    FrameGenMult,
     FrameCap,
     Vsync,
     VariableRefresh,
@@ -91,6 +92,7 @@ impl Item {
             Item::Quality => "Upscaling quality",
             Item::RayTracing => "Ray tracing",
             Item::FrameGen => "Frame generation",
+            Item::FrameGenMult => "Frame gen multiplier",
             Item::FrameCap => "Frame-rate limit",
             Item::Vsync => "V-sync",
             Item::VariableRefresh => "Variable refresh",
@@ -124,6 +126,7 @@ impl Item {
             Item::Quality => &["VICTORY_UPSCALE_QUALITY"],
             Item::RayTracing => &["VICTORY_RAY_TRACING"],
             Item::FrameGen => &["VICTORY_FRAME_GEN"],
+            Item::FrameGenMult => &["VICTORY_FRAME_GEN_MULT"],
             Item::FrameCap => &["VICTORY_PRESENT_CAP"],
             Item::Vsync => &["VICTORY_PRESENT_SYNC"],
             Item::VariableRefresh => &["VICTORY_PRESENT_TEARING"],
@@ -156,7 +159,13 @@ pub fn rows(tab: u8, get: &dyn Fn(&str) -> Option<String>) -> Vec<Item> {
             }
             v
         }
-        1 => vec![Item::RayTracing, Item::FrameGen],
+        1 => {
+            let mut v = vec![Item::RayTracing, Item::FrameGen];
+            if is_on(get("VICTORY_FRAME_GEN"), "dlss") {
+                v.push(Item::FrameGenMult);
+            }
+            v
+        }
         2 => vec![Item::FrameCap, Item::Vsync, Item::VariableRefresh, Item::Overlay],
         3 => vec![Item::SkipIntro, Item::Sound, Item::Trainer, Item::ReportKey],
         _ => vec![Item::OpenAdvanced],
@@ -222,6 +231,10 @@ fn choices(item: Item, native: Option<(u32, u32)>) -> Vec<(String, String)> {
             .collect(),
         Item::RayTracing => vec![pair("off", "Off"), pair("on", "On")],
         Item::FrameGen => vec![pair("off", "Off"), pair("dlss", "On")],
+        Item::FrameGenMult => mult_choices(
+            crate::dlssg_status::device_max_mult(),
+            crate::dlssg_status::dynamic_ok(),
+        ),
         Item::FrameCap => CAPS
             .iter()
             .map(|&c| {
@@ -246,6 +259,17 @@ fn choices(item: Item, native: Option<(u32, u32)>) -> Vec<(String, String)> {
         ],
         Item::OpenAdvanced => vec![pair("open", "Open")],
     }
+}
+
+/// The multiplier's choices: 2x up to the card's most (6x before DLSS-G has read it), and Auto
+/// where the card has Dynamic Multi Frame Generation (or it is not known yet).
+fn mult_choices(max: Option<u32>, dynamic_ok: bool) -> Vec<(String, String)> {
+    let top = max.unwrap_or(6).clamp(2, 6);
+    let mut v: Vec<(String, String)> = (2..=top).map(|m| (m.to_string(), format!("{m}x"))).collect();
+    if max.is_none() || dynamic_ok {
+        v.push(("auto".to_string(), "Auto".to_string()));
+    }
+    v
 }
 
 /// Every text the row's value can show, for the fit tests.
@@ -275,6 +299,16 @@ fn current(item: Item, get: &dyn Fn(&str) -> Option<String>, list: &[(String, St
         }
         Item::RayTracing => usize::from(value("VICTORY_RAY_TRACING").is_some_and(|v| v != "off")),
         Item::FrameGen => usize::from(value("VICTORY_FRAME_GEN").is_some_and(|v| v != "off")),
+        // More than the card can do shows (and runs) as its most.
+        Item::FrameGenMult => {
+            let most = list.iter().filter(|(k, _)| k != "auto").count().saturating_sub(1);
+            match value("VICTORY_FRAME_GEN_MULT") {
+                Some(v) => find(&v)
+                    .or_else(|| (v == "auto" || v.parse::<u32>().is_ok()).then_some(most))
+                    .unwrap_or(0),
+                None => 0,
+            }
+        }
         Item::FrameCap => {
             let c = value("VICTORY_PRESENT_CAP")
                 .and_then(|v| v.parse::<u32>().ok())
@@ -414,7 +448,7 @@ pub fn readout(
 
 /// The player label of a setting that waits for a restart, or `None` for advanced settings.
 fn label_of(name: &str) -> Option<&'static str> {
-    const ITEMS: [Item; 14] = [
+    const ITEMS: [Item; 15] = [
         Item::VariableRefresh,
         Item::SkipIntro,
         Item::Sound,
@@ -425,6 +459,7 @@ fn label_of(name: &str) -> Option<&'static str> {
         Item::Quality,
         Item::RayTracing,
         Item::FrameGen,
+        Item::FrameGenMult,
         Item::FrameCap,
         Item::Vsync,
         Item::Overlay,
@@ -573,6 +608,7 @@ pub fn lines(model: &dyn MenuModel, tab: u8, native: Option<(u32, u32)>) -> Vec<
 pub fn help_line(model: &dyn MenuModel, item: Item, native: Option<(u32, u32)>) -> Option<String> {
     match item {
         Item::Resolution | Item::Upscaling | Item::Quality => Some(render_help(model, native)),
+        Item::FrameGen | Item::FrameGenMult => crate::dlssg_status::line().or_else(|| item.help().map(str::to_string)),
         _ => item.help().map(str::to_string),
     }
 }
@@ -629,7 +665,7 @@ mod tests {
         move |n: &str| map.get(n).cloned()
     }
 
-    const ALL: [Item; 15] = [
+    const ALL: [Item; 16] = [
         Item::VariableRefresh,
         Item::SkipIntro,
         Item::Sound,
@@ -640,6 +676,7 @@ mod tests {
         Item::Quality,
         Item::RayTracing,
         Item::FrameGen,
+        Item::FrameGenMult,
         Item::FrameCap,
         Item::Vsync,
         Item::Overlay,
@@ -720,6 +757,10 @@ mod tests {
             ]
         );
         assert_eq!(rows(1, &with(&[])), [Item::RayTracing, Item::FrameGen]);
+        assert_eq!(
+            rows(1, &with(&[("VICTORY_FRAME_GEN", "dlss")])),
+            [Item::RayTracing, Item::FrameGen, Item::FrameGenMult]
+        );
         assert_eq!(
             rows(2, &with(&[])),
             [Item::FrameCap, Item::Vsync, Item::VariableRefresh, Item::Overlay]
@@ -832,6 +873,12 @@ mod tests {
             [("VICTORY_FRAME_GEN", "dlss".to_string())]
         );
         assert_eq!(
+            step(Item::FrameGenMult, &title, 1),
+            [("VICTORY_FRAME_GEN_MULT", "3".to_string())]
+        );
+        assert_eq!(value_text(Item::FrameGenMult, &title, None), "2x");
+        assert_eq!(value_text(Item::FrameGenMult, &with(&[("VICTORY_FRAME_GEN_MULT", "6")]), None), "6x");
+        assert_eq!(
             step(Item::FrameCap, &title, 1),
             [("VICTORY_PRESENT_CAP", "30".to_string())]
         );
@@ -865,6 +912,23 @@ mod tests {
         for item in [Item::OpenAdvanced] {
             assert!(step(item, &title, 1).is_empty() && step(item, &title, -1).is_empty());
         }
+    }
+
+    /// The multiplier offers what the card can do: an RTX 40 (max 2x, no Dynamic MFG) has 2x
+    /// alone, an RTX 50 2x to 6x and Auto; asking for more than the card shows its most.
+    #[test]
+    fn the_multiplier_offers_what_the_card_can_do() {
+        let texts = |v: Vec<(String, String)>| v.into_iter().map(|(_, t)| t).collect::<Vec<_>>();
+        assert_eq!(texts(mult_choices(Some(2), false)), ["2x"]);
+        assert_eq!(texts(mult_choices(Some(6), true)), ["2x", "3x", "4x", "5x", "6x", "Auto"]);
+        assert_eq!(texts(mult_choices(Some(4), false)), ["2x", "3x", "4x"]);
+        assert_eq!(texts(mult_choices(None, false)), ["2x", "3x", "4x", "5x", "6x", "Auto"]);
+        let rtx40 = mult_choices(Some(2), false);
+        let get = with(&[("VICTORY_FRAME_GEN_MULT", "6")]);
+        assert_eq!(rtx40[current(Item::FrameGenMult, &get, &rtx40)].1, "2x");
+        let rtx50 = mult_choices(Some(6), true);
+        let auto = with(&[("VICTORY_FRAME_GEN_MULT", "auto")]);
+        assert_eq!(rtx50[current(Item::FrameGenMult, &auto, &rtx50)].1, "Auto");
     }
 
     /// "Simple stretch" is what the stretch is. The render rows' help line says what renders now
