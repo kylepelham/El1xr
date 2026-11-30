@@ -328,6 +328,20 @@ pub enum Job {
         entry: usize,
         args: Vec<u64>,
     },
+    /// (camera pin) Natives run one after another on one script thread: (hash, entry, args),
+    /// an argument [`FIRST`] taking the handle the first call returned (none when negative).
+    /// Stops at the first that is not called; the results go to [`take_batch`].
+    Batch(Vec<(u64, usize, Vec<u64>)>),
+}
+
+/// A [`Job::Batch`] argument: the first slot the batch's first call returned.
+pub const FIRST: u64 = 0x7e57_f125_7000_0001;
+
+static BATCH: Mutex<Option<Vec<Result<[u64; 4], String>>>> = Mutex::new(None);
+
+/// The last [`Job::Batch`]'s results, once.
+pub fn take_batch() -> Option<Vec<Result<[u64; 4], String>>> {
+    lock(&BATCH).take()
 }
 
 struct Pending {
@@ -537,6 +551,35 @@ unsafe fn run(base: usize, thread: usize, p: &mut Pending) -> Step {
                 Err(e) => format!("call {hash:#018x}: not called ({e})"),
             };
             say(line);
+            Step::Done
+        }
+        Job::Batch(calls) => {
+            let mut out = Vec::new();
+            let mut first = None;
+            for (hash, entry, args) in calls {
+                if args.contains(&FIRST) && first.is_none_or(|f: u64| (f as u32 as i32) < 0) {
+                    out.push(Err(format!("{hash:#018x} not called: the first call gave no handle")));
+                    break;
+                }
+                let args: Vec<u64> = args.iter().map(|&a| if a == FIRST { first.unwrap_or(0) } else { a }).collect();
+                // SAFETY: the caller's contract; the entry is a handler the scan found.
+                match unsafe { as_script(base, thread, || super::natives::invoke(*entry, &args)) } {
+                    Ok(Ok(r)) => {
+                        first.get_or_insert(r[0]);
+                        out.push(Ok(r));
+                    }
+                    Ok(Err(f)) => {
+                        super::add_faulted(*hash);
+                        out.push(Err(format!("{hash:#018x} faulted ({})", f.describe(base))));
+                        break;
+                    }
+                    Err(e) => {
+                        out.push(Err(format!("{hash:#018x} not called ({e})")));
+                        break;
+                    }
+                }
+            }
+            *lock(&BATCH) = Some(out);
             Step::Done
         }
         Job::Script { offset, args } => {
