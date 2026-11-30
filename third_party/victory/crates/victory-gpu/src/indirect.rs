@@ -420,6 +420,22 @@ pub(crate) struct San {
 }
 
 impl San {
+    /// As `San::default()`, keeping the maps' room (a list reset).
+    pub(crate) fn clear(&mut self) {
+        let San { seq, writes, passed, clean, raw_flushed } = self;
+        *seq = 0;
+        writes.clear();
+        passed.clear();
+        clean.clear();
+        raw_flushed.clear();
+    }
+
+    /// Nothing known (as a default one).
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.seq == 0 && self.writes.is_empty() && self.passed.is_empty() && self.clean.is_empty() && self.raw_flushed.is_empty()
+    }
+
     /// Shaders of the list write `[from, to)` from here on.
     pub(crate) fn wrote(&mut self, from: usize, to: usize) {
         self.seq += 1;

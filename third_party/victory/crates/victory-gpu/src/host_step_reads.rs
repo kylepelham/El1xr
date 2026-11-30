@@ -43,6 +43,18 @@ pub(super) struct Reads {
 }
 
 impl Reads {
+    /// As `Reads::default()`, keeping the room (a list reset).
+    pub(super) fn clear(&mut self) {
+        let Reads { ranges, first_run } = self;
+        ranges.clear();
+        *first_run = None;
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.ranges.is_empty() && self.first_run.is_none()
+    }
+
     fn read(&mut self, at: usize, kind: u8, from: usize, len: usize) {
         self.ranges.push((from, from.saturating_add(len), at, kind));
     }

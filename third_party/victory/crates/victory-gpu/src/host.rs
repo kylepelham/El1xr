@@ -5428,7 +5428,7 @@ impl HostList {
         self.card_constants.clear();
         self.memory_ready.reset();
         crate::read_back_pool::give(&mut self.deferred().backs, |b| b.0);
-        *self.deferred() = Deferred::default();
+        self.deferred().clear_for_reset();
         use crate::list_reap::{alone, let_go};
         let_go(&mut self.states.lock().unwrap_or_else(|e| e.into_inner()), |(_, _, h)| alone(h));
         let_go(&mut self.twins.lock().unwrap_or_else(|e| e.into_inner()), |u| {
@@ -9626,6 +9626,8 @@ mod one_pass;
 mod pass_order;
 #[path = "host_step_reads.rs"]
 mod step_reads;
+#[path = "host_deferred_reset.rs"]
+mod deferred_reset;
 #[path = "host_run_split.rs"]
 mod run_split;
 #[path = "host_scoped_flush.rs"]
