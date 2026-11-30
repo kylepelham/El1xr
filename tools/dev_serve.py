@@ -107,6 +107,17 @@ READY_WAIT_S = 300.0
 BAR_SHARE = 0.04
 BAR_BLACK = 8
 BAR_FILLED = 0.98
+# picture=dark: the top third this bright (a lit sky) and this share of the lower two thirds' 16-pixel blocks dark
+# and flat. Over 821 PNGs of 2026-11-29/30, 9 met it: 7 were broken renders (black or untextured world), 2 a low
+# sun over dark water and a lens glare.
+DARK_BLOCK = 16
+DARK_LEVEL = 50
+DARK_FLAT = 1.5
+DARK_SKY = 150
+DARK_SHARE = 0.3
+# --abab: a side whose PNGs' dark share is this much above the other side's is called dark too (the OFF arm is the
+# reference: a switch that blacks out the world shows against it even under a dim sky).
+DARK_JUMP = 0.2
 # What this server's request protocol does beyond the first one; `ask` checks it before it queues such a request.
 FEATURES = ("abab",)
 
@@ -169,8 +180,21 @@ def placement(script: str | None) -> str | None:
     return ";".join(steps)
 
 
-def picture(path: Path) -> str | None:
-    """"letterbox" (a cutscene's black bars top and bottom), "black" (a fade, a loading screen), "clear", or None
+def flat_dark(a) -> float:
+    """The share of DARK_BLOCK-pixel blocks of the lower two thirds of a grey frame `a` that are dark and flat
+    (mean under DARK_LEVEL, spread under DARK_FLAT): untextured black geometry. Real shadow, grass and night keep
+    some texture at this size; the planes VICTORY_XMEM_OWN_SEARCH=1 drew (heapcap r10) are smooth."""
+    low = a[a.shape[0] // 3:].astype(np.float32)
+    b = DARK_BLOCK
+    h, w = (low.shape[0] // b) * b, (low.shape[1] // b) * b
+    if not h or not w:
+        return 0.0
+    blocks = low[:h, :w].reshape(h // b, b, w // b, b).swapaxes(1, 2).reshape(h // b, w // b, b * b)
+    return float(((blocks.mean(-1) < DARK_LEVEL) & (blocks.std(-1) < DARK_FLAT)).mean())
+
+
+def picture_facts(path: Path) -> dict | None:
+    """`picture` and the numbers behind it (`dark_share`: `flat_dark`; `sky`: the top third's mean), or None
     when it cannot be read."""
     if np is None:
         return None
@@ -182,12 +206,22 @@ def picture(path: Path) -> str | None:
     if a.size == 0:
         return None
     if a.mean() < 3:
-        return "black"
+        return {"picture": "black"}
     band = max(1, int(a.shape[0] * BAR_SHARE))
     top, bottom = a[:band], a[-band:]
     if (top <= BAR_BLACK).mean() >= BAR_FILLED and (bottom <= BAR_BLACK).mean() >= BAR_FILLED:
-        return "letterbox"
-    return "clear"
+        return {"picture": "letterbox"}
+    sky = float(a[: a.shape[0] // 3].mean())
+    dark = flat_dark(a)
+    kind = "dark" if sky >= DARK_SKY and dark >= DARK_SHARE else "clear"
+    return {"picture": kind, "dark_share": round(dark, 3), "sky": round(sky)}
+
+
+def picture(path: Path) -> str | None:
+    """"letterbox" (a cutscene's black bars top and bottom), "black" (a fade, a loading screen), "dark" (a lit sky
+    over flat black geometry: the world drawn without its surfaces), "clear", or None when it cannot be read."""
+    facts = picture_facts(path)
+    return facts["picture"] if facts else None
 
 
 class AskError(ValueError):
@@ -744,7 +778,7 @@ class Server:
             self.ready_next = elapsed + READY_RETRY_S
             return
         self.ready = True
-        why = "no letterbox" if seen == "clear" else "picture not checked"
+        why = "no letterbox" if seen in ("clear", "dark") else "picture not checked"
         self.out(f"DEV serve: free roam at {elapsed:.0f}s ({why}); taking requests from {self.d['queue']}")
 
     def _take(self, elapsed: float) -> None:
@@ -893,7 +927,14 @@ class Server:
                     if src.exists():
                         shutil.copy2(src, dest / src.name)
                         job.result["snaps"].append(str(dest / src.name))
-                        job.result["picture"] = picture(src)
+                        facts = picture_facts(src) or {"picture": None}
+                        job.result["picture"] = facts["picture"]
+                        if "dark_share" in facts:
+                            job.result["dark_share"] = facts["dark_share"]
+                if job.result.get("picture") == "dark":
+                    job.result.setdefault("notes", []).append(
+                        f"picture=dark: a lit sky over flat black geometry ({job.result['dark_share']:.0%} of the lower "
+                        "frame dark and untextured): the world may be drawn without its surfaces; look at the PNG")
                 if job.result.get("picture") == "letterbox":
                     if self.facts.get("nudge") and teleports(req.get("script")):
                         self._finish("the snap is letterboxed with the idle camera kept off: a cutscene plays, "
@@ -979,19 +1020,26 @@ class Server:
                 to = dest / f"seg{seg.index + 1}{seg.side}-{src.name}"
                 shutil.copy2(src, to)
                 kept.append(str(to))
-                seg.picture = picture(src)
+                facts = picture_facts(src) or {"picture": None}
+                seg.picture = facts["picture"]
+                seg.dark_share = facts.get("dark_share")
         if not kept:
             job.result.setdefault("notes", []).append(f"segment {seg.index + 1}: no snap written in {SNAP_WAIT_S:.0f} s")
         seg.snaps = kept
 
     def _abab_done(self, job: Job) -> None:
         """The segments so far into the result (`abab`, `snaps`, `picture`) and results/<id>/abab.txt."""
+        dark_side = dev_abab.dark_side(job.flip, DARK_JUMP)
         ab = job.flip.result()
         job.result["abab"] = ab
         job.result["snaps"] = [p for s in ab["segments"] for p in s["snaps"]]
         pics = [s["picture"] for s in ab["segments"] if s["picture"]]
         if pics:
-            job.result["picture"] = "letterbox" if "letterbox" in pics else pics[-1]
+            job.result["picture"] = next((k for k in ("letterbox", "dark") if k in pics), pics[-1])
+        if dark_side:
+            job.result.setdefault("notes", []).append(
+                f"side {dark_side} ({ab['name']}={ab['values'][dev_abab.SIDES.index(dark_side)]}) is picture=dark: its "
+                f"PNGs' flat black share is {DARK_JUMP:.0%}+ above the other side's: look at the PNGs")
         if "letterbox" in pics:
             job.result.setdefault("notes", []).append("a segment's snap is letterboxed (a cutscene?): look at the PNGs")
         dest = self.d["results"] / job.req["id"]

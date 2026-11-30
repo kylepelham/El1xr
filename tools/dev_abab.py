@@ -94,6 +94,7 @@ class Segment:
     snap_asked: float | None = None
     measure: dict = field(default_factory=dict)
     picture: str | None = None
+    dark_share: float | None = None
 
     @property
     def side(self) -> str:
@@ -136,11 +137,30 @@ class Flip:
 
     def result(self) -> dict:
         segs = [{"segment": s.index + 1, "side": s.side, "value": s.value, "at_s": round(s.began, 1),
-                 "measure": s.measure, "grep": s.grep, "snaps": s.snaps, "picture": s.picture} for s in self.segments]
+                 "measure": s.measure, "grep": s.grep, "snaps": s.snaps, "picture": s.picture,
+                 "dark_share": s.dark_share} for s in self.segments]
         out = {**{k: self.spec[k] for k in ("name", "values", "segment_s", "drop_s")},
                "segments_asked": self.spec["segments"], "segments": segs, "sides": sides(segs)}
         out["table"] = table(out)
         return out
+
+
+def dark_side(flip: Flip, jump: float) -> str | None:
+    """The side whose PNGs' mean flat black share (`dev_serve.flat_dark`) is `jump` or more above the other's, its
+    segments then called picture=dark (the other side is the reference); None when neither is."""
+    mean = {}
+    for side in SIDES:
+        xs = [s.dark_share for s in flip.segments if s.side == side and s.dark_share is not None]
+        if not xs:
+            return None
+        mean[side] = sum(xs) / len(xs)
+    side = max(SIDES, key=mean.get)
+    if mean[side] - mean[SIDES[1 - SIDES.index(side)]] < jump:
+        return None
+    for s in flip.segments:
+        if s.side == side and s.picture == "clear":
+            s.picture = "dark"
+    return side
 
 
 def _side(segs: list[dict]) -> dict:
