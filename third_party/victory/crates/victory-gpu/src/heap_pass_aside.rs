@@ -66,7 +66,7 @@ pub(crate) enum Taken<T> {
 /// Since the last line: aside passes begun; taken ready; binds that waited (and us waited);
 /// fallbacks by cause: not asked, timed out, stale; passes skipped (ranges held by a stalled
 /// aside pass).
-static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static COUNTS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 const BEGUN: usize = 0;
 const READY: usize = 1;
 const WAITED: usize = 2;
@@ -75,6 +75,7 @@ const NOT_ASKED: usize = 4;
 const TIMED_OUT: usize = 5;
 const STALE: usize = 6;
 const SKIPPED: usize = 7;
+const STALE_HEAP: usize = 8;
 
 impl<T: Send + 'static> Aside<T> {
     pub(crate) const fn new() -> Self {
@@ -153,7 +154,7 @@ impl<T: Send + 'static> Aside<T> {
             return Taken::NotAsked;
         };
         if done.host != host || done.seq != self.seq.load(Relaxed) {
-            COUNTS[STALE].fetch_add(1, Relaxed);
+            COUNTS[if done.host != host { STALE_HEAP } else { STALE }].fetch_add(1, Relaxed);
             return Taken::Stale;
         }
         COUNTS[READY].fetch_add(1, Relaxed);
@@ -179,7 +180,7 @@ pub(crate) fn line() {
     let c = COUNTS.each_ref().map(|c| c.swap(0, Relaxed));
     let text = format!(
         "heap buffers pass aside (VICTORY_HEAP_PASS_ASIDE=1, wait {} us) in 5 s: {} begun at present, {} taken ready; \
-         {} binds waited {:.1} ms in all; inline: {} none asked, {} timed out, {} stale; {} passes skipped (ranges held)",
+         {} binds waited {:.1} ms in all; inline: {} none asked, {} timed out, {} for another heap, {} stale; {} passes skipped (ranges held)",
         WAIT_US.get(),
         c[BEGUN],
         c[READY],
@@ -187,6 +188,7 @@ pub(crate) fn line() {
         c[WAITED_US] as f64 / 1000.0,
         c[NOT_ASKED],
         c[TIMED_OUT],
+        c[STALE_HEAP],
         c[STALE],
         c[SKIPPED],
     );
@@ -195,6 +197,14 @@ pub(crate) fn line() {
     } else {
         tracing::info!("{text}");
     }
+}
+
+/// The title heap (address, host heap id) to pass aside for the next frame, from the last
+/// bind's (`last`) and this bind's (`now`): the title may take turns between view heaps frame
+/// by frame (round 8 at the dock: 60-96 of about 100 aside passes in 5 s were for another
+/// heap), so when the two differ the next is taken to be the last one again.
+pub(crate) fn predict(last: (u64, u64), now: (u64, u64)) -> (u64, u64) {
+    if last.0 != 0 && last.1 != now.1 { last } else { now }
 }
 
 #[cfg(test)]
@@ -279,6 +289,15 @@ mod tests {
         a.passed();
         release.store(true, Relaxed);
         assert!(matches!(a.take(7, Duration::from_secs(10)), Taken::Stale));
+    }
+
+    #[test]
+    fn the_next_heap_is_the_one_before_when_the_title_takes_turns() {
+        let (a, b) = ((0x1000, 1), (0x2000, 2));
+        assert_eq!(predict((0, 0), a), a, "first bind");
+        assert_eq!(predict(a, a), a, "one heap");
+        assert_eq!(predict(a, b), a, "turns: b now, a next");
+        assert_eq!(predict(b, a), b);
     }
 
     #[test]

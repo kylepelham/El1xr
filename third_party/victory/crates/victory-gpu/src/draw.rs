@@ -942,11 +942,21 @@ type DueSpan = (std::sync::Arc<crate::shadow::Shadow>, u64, u64);
 
 /// (heappass, #481) `VICTORY_HEAP_PASS_ASIDE`: the pass done at present, kept for the bind.
 static ASIDE: crate::heap_pass_aside::Aside<(HeapPassCore, Vec<DueSpan>)> = crate::heap_pass_aside::Aside::new();
-/// The title heap of the last pass, for the next pass aside (0: none), and its host heap's
-/// id. Cleared under the ranges lock when that heap is destroyed (`forget_heap_ranges`), and
-/// the aside pass looks at it again under that lock before it touches the heap.
-static ASIDE_HEAP: AtomicU64 = AtomicU64::new(0);
-static ASIDE_HOST: AtomicU64 = AtomicU64::new(0);
+/// Title heaps (address, host heap id; 0: none): the last pass's, and the next pass's as
+/// `heap_pass_aside::predict` takes it. Entries of a destroyed heap are cleared under the
+/// ranges lock (`forget_heap_ranges`), and the aside pass looks again under that lock before
+/// it touches the heap.
+#[derive(Default, Clone, Copy)]
+struct AsideHeaps {
+    last: (u64, u64),
+    next: (u64, u64),
+}
+static ASIDE_HEAPS: std::sync::Mutex<AsideHeaps> =
+    std::sync::Mutex::new(AsideHeaps { last: (0, 0), next: (0, 0) });
+
+fn aside_heaps() -> std::sync::MutexGuard<'static, AsideHeaps> {
+    ASIDE_HEAPS.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// The heap-buffers pass at a frame's first heap bind: the aside pass's copies when one is
 /// ready, else the pass inline (`sink` records each due copy's span).
@@ -959,12 +969,10 @@ fn heap_pass_bind(
 ) -> HeapPassCore {
     use crate::heap_pass_aside::{self as aside, Taken};
     if !aside::on() {
-        ASIDE_HEAP.store(0, Ordering::Relaxed);
+        *aside_heaps() = AsideHeaps::default();
         let kept = RANGES.lock().unwrap_or_else(|e| e.into_inner());
         return heap_pass_core(heap, host, frame, started, kept, sink);
     }
-    ASIDE_HOST.store(host.id(), Ordering::Relaxed);
-    ASIDE_HEAP.store(std::ptr::from_ref(heap) as u64, Ordering::Relaxed);
     let core = match ASIDE.take(host.id(), aside::wait_bound()) {
         Taken::Ready((core, spans)) => {
             for (shadow, from, to) in &spans {
@@ -982,27 +990,33 @@ fn heap_pass_bind(
             }
         },
     };
+    // After the take: an aside pass still running keeps the heap it was begun for.
+    {
+        let mut h = aside_heaps();
+        let now = (std::ptr::from_ref(heap) as u64, host.id());
+        h.next = aside::predict(h.last, now);
+        h.last = now;
+    }
     ASIDE.passed();
     aside::line();
     core
 }
 
 /// At the title's present: the next frame's heap-buffers pass begun on a thread of ours, for
-/// the title heap of the last pass (`VICTORY_HEAP_PASS_ASIDE`).
+/// the title heap the next frame is taken to bind (`VICTORY_HEAP_PASS_ASIDE`).
 pub(crate) fn heap_pass_presented() {
-    let at = ASIDE_HEAP.load(Ordering::Relaxed);
+    let (at, host_id) = aside_heaps().next;
     if at == 0 || !crate::heap_pass_aside::on() {
         return;
     }
-    let host_id = ASIDE_HOST.load(Ordering::Relaxed);
     ASIDE.begin(host_id, move || {
-        // The heap destroyed since the last pass clears `ASIDE_HEAP` under this lock, and
+        // A heap destroyed since the bind is cleared from `ASIDE_HEAPS` under this lock, and
         // its destruction waits for it while this pass runs.
         let kept = RANGES.lock().unwrap_or_else(|e| e.into_inner());
-        if ASIDE_HEAP.load(Ordering::Relaxed) != at {
+        if aside_heaps().next != (at, host_id) {
             return None;
         }
-        // SAFETY: the title's view heap of the last pass, not destroyed (above).
+        // SAFETY: a title view heap bound lately, not destroyed (above).
         let heap: &crate::descriptor::Heap = unsafe { &*(at as *const crate::descriptor::Heap) };
         let host = heap.host()?;
         let mut spans = Vec::new();
@@ -1362,8 +1376,13 @@ fn heap_pass_core(
 pub(crate) fn forget_heap_ranges(id: u64) {
     let mut kept = RANGES.lock().unwrap_or_else(|e| e.into_inner());
     // `VICTORY_HEAP_PASS_ASIDE`: no pass aside on a heap destroyed.
-    if ASIDE_HOST.load(Ordering::Relaxed) == id {
-        ASIDE_HEAP.store(0, Ordering::Relaxed);
+    {
+        let h = &mut *aside_heaps();
+        for e in [&mut h.last, &mut h.next] {
+            if e.1 == id {
+                *e = (0, 0);
+            }
+        }
     }
     let ranges = kept.as_mut().and_then(|heaps| heaps.remove(&id));
     drop(kept);
