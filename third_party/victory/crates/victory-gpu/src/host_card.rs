@@ -1113,7 +1113,7 @@ impl Host {
                     let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
                     // Sends handed to the thread that sends (`VICTORY_SEND_THREAD`) are counted in `order`.
                     super::send_thread::wait_idle();
-                    self.queue.ExecuteCommandLists(&lists);
+                    crate::submit_gap::execute(&self.queue, &lists);
                     let after = *order;
                     drop(order);
                     self.card_sent();

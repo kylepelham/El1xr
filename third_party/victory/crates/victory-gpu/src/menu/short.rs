@@ -388,6 +388,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_STALL_TEST_S", "Test: the next present waits this many seconds, once."),
     ("VICTORY_STREAM_AHEAD", "Prepares a streamed texture as soon as its data arrives from disk."),
     ("VICTORY_STUCK_SLOT_LOG", "Logs texture slots still waiting 120 frames after their write."),
+    ("VICTORY_SUBMIT_GAP", "Logs whether the card waits idle with our lists already queued."),
     ("VICTORY_SUBPAGES_SKIP", "Skips dead SUB_PAGES lock and table when WATCH_4K=1 already tracks 4K."),
     ("VICTORY_SWEEP_ASIDE", "Runs the periodic cleanup sweep on its own thread."),
     ("VICTORY_SWEEP_ASYNC", "Runs the periodic cleanup sweep without blocking the submit thread."),
