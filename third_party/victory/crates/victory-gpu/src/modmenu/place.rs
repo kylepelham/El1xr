@@ -87,6 +87,8 @@ pub const HEADROOM: f32 = 1.0;
 pub const KEEP: usize = 6;
 /// A road node further than this is not "near".
 pub const ROAD_MAX: f32 = 80.0;
+/// The player's "nearest road" teleport accepts a road this far (r37: 135-149 m was the nearest).
+pub const TELEPORT_ROAD_MAX: f32 = 200.0;
 /// GET_CLOSEST_VEHICLE_NODE_WITH_HEADING's node type (1: any road) and its z weighting.
 pub const NODE_TYPE: u64 = 1;
 pub const NODE_Z: f32 = 3.0;
@@ -301,8 +303,9 @@ pub fn spot(
 
 /// A road point near `p` and the road's heading there, and which way found it; else what each
 /// way said. r35/r36: GET_CLOSEST_VEHICLE_NODE_WITH_HEADING returned 0 at the pier and the house
-/// with node types 1 and 0, so the n-th node id, a random node, the side of the road and, last,
-/// rings of points asked IS_POINT_ON_ROAD are tried in turn.
+/// with node types 1 and 0, so the n-th node id, rings of points asked IS_POINT_ON_ROAD, a random
+/// node and the side of the road are tried in turn (r37: the random node came back 100-150 m off
+/// with a road beside the house, so the rings go before it).
 pub fn road_point(call: &mut Call, p: [f32; 3]) -> Result<([f32; 3], f32, &'static str), String> {
     let [a, b] = pack(p);
     let ok3 = |n: [f32; 4]| {
@@ -338,6 +341,22 @@ pub fn road_point(call: &mut Call, p: [f32; 3]) -> Result<([f32; 3], f32, &'stat
         }
         said.push(format!("n-th node flags {flags}: id {id:x?} valid {valid}"));
     }
+    let mut asked = 0;
+    for &ring in &RINGS {
+        for k in 0..16 {
+            let t = k as f32 * std::f32::consts::TAU / 16.0;
+            let (x, y) = (p[0] + ring * t.cos(), p[1] + ring * t.sin());
+            let Some(g) = ground(call, x, y, p[2] + 30.0) else {
+                continue;
+            };
+            asked += 1;
+            let [qa, qb] = pack([x, y, g]);
+            if call(POINT_ON_ROAD, &[qa, qb, 0, 0]).is_some_and(|r| r[0] & 0xff != 0) {
+                return Ok(([x, y, g], f32::NAN, "ring sample"));
+            }
+        }
+    }
+    said.push(format!("rings: {asked} points with ground, none on a road"));
     {
         let (mut pos, mut id) = (V4::default(), V4::default());
         let r = call(
@@ -357,22 +376,6 @@ pub fn road_point(call: &mut Call, p: [f32; 3]) -> Result<([f32; 3], f32, &'stat
             (r, _) => said.push(format!("side of the road: {:x?}", r.map(|r| r[0]))),
         }
     }
-    let mut asked = 0;
-    for &ring in &RINGS {
-        for k in 0..16 {
-            let t = k as f32 * std::f32::consts::TAU / 16.0;
-            let (x, y) = (p[0] + ring * t.cos(), p[1] + ring * t.sin());
-            let Some(g) = ground(call, x, y, p[2] + 30.0) else {
-                continue;
-            };
-            asked += 1;
-            let [qa, qb] = pack([x, y, g]);
-            if call(POINT_ON_ROAD, &[qa, qb, 0, 0]).is_some_and(|r| r[0] & 0xff != 0) {
-                return Ok(([x, y, g], f32::NAN, "ring sample"));
-            }
-        }
-    }
-    said.push(format!("rings: {asked} points with ground, none on a road"));
     Err(said.join("; "))
 }
 
@@ -404,10 +407,19 @@ pub fn to_road(call: &mut Call, player: [u64; 2]) -> (bool, String) {
     let Some(p) = call(GET_ENTITY_COORDS, &[player[0], player[1], 0]).map(unpack) else {
         return (false, "road: no player position".into());
     };
-    let (s, h, how) = match road(call, p, 0.0, [0.4, 0.4, 1.8], &Keep::default()) {
+    let (n, nh, how) = match road_point(call, p) {
         Ok(r) => r,
         Err(e) => return (false, format!("road: none near {}: {e}", show(p))),
     };
+    let far = (n[0] - p[0]).hypot(n[1] - p[1]);
+    if far > TELEPORT_ROAD_MAX {
+        return (
+            false,
+            format!("road: nearest road {} ({how}) is {far:.0} m away", show(n)),
+        );
+    }
+    let g = ground(call, n[0], n[1], n[2] + PROBE_UP).unwrap_or(n[2]);
+    let (s, h) = ([n[0], n[1], g], if nh.is_finite() { nh } else { 0.0 });
     let [a, b] = pack([s[0], s[1], s[2] + 1.0]);
     let r = call(
         SET_ENTITY_COORDS,
