@@ -229,6 +229,7 @@ mod pace_waits;
 mod pacing;
 mod present_probe;
 mod present_waitable;
+mod present_window;
 #[cfg(windows)]
 mod pixels;
 #[cfg(windows)]
