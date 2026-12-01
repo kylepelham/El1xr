@@ -293,8 +293,11 @@ fn is_spot(r: &Row) -> bool {
 
 const PLACE: &str = "VICTORY_TRAINER_PLACE";
 
+/// A Live switch's state: the menu's model (a change made here), else the process's own value
+/// (the trainer's model lists only the player switches, so `get` can miss it).
 fn on_off(model: &dyn MenuModel, var: &str) -> &'static str {
-    if model.get(var).is_some_and(|v| v.trim() == "1") { "On" } else { "Off" }
+    let live = || if cfg!(test) { None } else { victory_core::settings::live_var(var) };
+    if model.get(var).or_else(live).is_some_and(|v| v.trim() == "1") { "On" } else { "Off" }
 }
 
 const NOT_YET: &str = "Not available in this game build yet";
@@ -519,14 +522,12 @@ pub fn rows(model: &dyn MenuModel, page: Page, search: &str) -> Vec<Row> {
             .map(|(o, help)| {
                 Row::new(o.label(), if o.get(&p) { "On" } else { "Off" }, help, Act::Toggle(o))
             })
-            .chain((model.infos().iter().any(|i| i.name == PLACE) || model.get(PLACE).is_some()).then(|| {
-                Row::new(
-                    "Place on land",
-                    on_off(model, PLACE),
-                    "On: a new vehicle goes on dry land beside you or on the nearest road, wheels down.",
-                    Act::Switch(PLACE),
-                )
-            }))
+            .chain(std::iter::once(Row::new(
+                "Place on land",
+                on_off(model, PLACE),
+                "On: a new vehicle goes on dry land beside you or on the nearest road, wheels down.",
+                Act::Switch(PLACE),
+            )))
             .collect()
         }
         Page::Teleport => {

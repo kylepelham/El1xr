@@ -366,8 +366,8 @@ fn a_walk_finds_rows_by_label() {
 #[test]
 fn place_on_land_is_a_live_switch_and_the_footer_drops_favourite_off_vehicles() {
     let mut menu = open();
+    // The trainer's model does not list VICTORY_TRAINER_PLACE (r7 walk: the row was missing).
     let mut m = Fake::new(true);
-    m.values.insert("VICTORY_TRAINER_PLACE", "0".into());
     go(&mut menu, &mut m, &[Action::Down, Action::Activate]);
     menu.act(&mut m, Action::SelectRow(3));
     go(&mut menu, &mut m, &[Action::Activate]);
@@ -383,4 +383,14 @@ fn place_on_land_is_a_live_switch_and_the_footer_drops_favourite_off_vehicles() 
     use crate::menu::input::Device;
     assert!(!hints(Device::Keys, "F8", false, "switch").iter().any(|(_, w)| *w == "favourite"));
     assert!(hints(Device::Pad, "F8", false, "spawn").iter().any(|(_, w)| *w == "favourite"));
+}
+
+#[test]
+fn carrying_lists_weapons_before_tools_and_unarmed_last() {
+    // r7 walk: Binoculars came first, alphabetically, above the guns.
+    let items = format!("{ITEMS}a120af7b 1 Binoculars\nccca787d 1 Fishing Rod\n");
+    with_items(&items, || {
+        let names: Vec<String> = data::carried_items().into_iter().map(|i| i.label).collect();
+        assert_eq!(names, ["Girardi ES9", "Hunting Knife", "Binoculars", "Fishing Rod", "Unarmed"]);
+    });
 }

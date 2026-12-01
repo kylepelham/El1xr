@@ -75,7 +75,8 @@ pub fn items() -> Vec<Item> {
 /// Unarmed last.
 pub fn carried_items() -> Vec<Item> {
     let mut v: Vec<Item> = items().into_iter().filter(|i| i.carried).collect();
-    v.sort_by_key(|i| (i.label == "Unarmed", i.label.clone()));
+    let arms: std::collections::HashSet<u32> = weapons().into_iter().map(|w| w.hash).collect();
+    v.sort_by_key(|i| (i.label == "Unarmed", !arms.contains(&i.hash), i.label.clone()));
     v.dedup_by_key(|i| i.hash);
     v
 }
