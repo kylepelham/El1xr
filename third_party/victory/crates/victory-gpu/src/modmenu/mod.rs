@@ -69,6 +69,7 @@ pub mod stats;
 pub mod survey;
 pub mod actions;
 pub mod teleport;
+pub mod tp_tasks;
 pub mod vehicle;
 pub mod vmcall;
 pub mod wanted;
