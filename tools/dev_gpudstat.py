@@ -243,7 +243,27 @@ def boot_lines(root: Path, now: float | None = None, window_s: float = SIX_H_S) 
             f"{secs[min(len(secs) - 1, int(len(secs) * 0.9))]:.0f}; slow (>{SLOW_BOOT_S:.0f} s) {len(slow)}, "
             f"{slow_ds} of them reading dstorage under {SLOW_DSTORAGE_MBS:.0f} MB/s; median dstorage MB/s "
             f"fast {med(fast, 'dstorage_mbs')} slow {med(slow, 'dstorage_mbs')}, disk writes MB/s fast "
-            f"{med(fast, 'disk_write_mbs')} slow {med(slow, 'disk_write_mbs')}" + _boot_load(fast, slow, med)]
+            f"{med(fast, 'disk_write_mbs')} slow {med(slow, 'disk_write_mbs')}" + _boot_load(fast, slow, med)] + \
+        first_boot_lines(root, boots, now - window_s)
+
+
+def first_boot_lines(root: Path, boots: list[dict], since: float) -> list[str]:
+    """First boots of a snapshot (a label no boot line of the 24 h before had) against later ones, and the first
+    boots by the exe's path (`exe_path` fixed: ANYXBOXX_FIXED_EXE_PATH=1)."""
+    seen = {e.get("label") for e in read_history(root, since - 24 * 3600)
+            if e.get("kind") == "boot" and float(e.get("t") or 0) < since}
+    first, later = [], []
+    for b in sorted(boots, key=lambda e: float(e.get("t") or 0)):
+        (later if b.get("label") in seen else first).append(b)
+        seen.add(b.get("label"))
+
+    def part(name: str, rows: list[dict]) -> str:
+        v = sorted(float(r["world_s"]) for r in rows)
+        return f"{name} {len(v)}, world_s p50 {v[len(v) // 2]:.0f}" if v else f"{name} 0"
+    fixed = [b for b in first if b.get("exe_path") == "fixed"]
+    own = [b for b in first if b.get("exe_path") != "fixed"]
+    return [f"  first boot of a snapshot: {part('boots', first)} (exe from its own path: {part('boots', own)}; "
+            f"from the fixed path: {part('boots', fixed)}); later boots: {part('boots', later)}"]
 
 
 def _boot_load(fast: list[dict], slow: list[dict], med) -> str:

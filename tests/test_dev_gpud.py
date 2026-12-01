@@ -3212,3 +3212,47 @@ def test_a_quiet_settled_fps_request_measures_without_the_second_gate(tmp_path, 
     monkeypatch.setenv("ANYXBOXX_GATE_AFTER_QUIET", "1")
     job = run("b")
     assert job.phase in ("snap", "steady"), job.phase
+
+
+def test_a_fixed_exe_path_runs_every_snapshot_from_one_folder_of_hard_links(tmp_path, monkeypatch):
+    bins = tmp_path / "bin"
+    a = worktree(tmp_path / "wa", exe=b"exeA")
+    b = worktree(tmp_path / "wb", exe=b"exeB")
+    snap_a = dev_gpud.snapshot(a, bins, "a")
+    snap_b = dev_gpud.snapshot(b, bins, "b")
+    (snap_a / "target" / "release" / "victory_engine.dll").write_bytes(b"dll")
+    assert dev_gpud.launch_dir(bins, snap_a) == snap_a, "off by default"
+    (tmp_path / dev_gpud.FIXED_EXE_FILE).write_text("")
+    assert dev_gpud.launch_dir(bins, snap_a) == bins / dev_gpud.RUN_DIR, "a file in the serve folder turns it on"
+    (tmp_path / dev_gpud.FIXED_EXE_FILE).unlink()
+    monkeypatch.setenv(dev_gpud.FIXED_EXE_ENV, "1")
+    run = dev_gpud.launch_dir(bins, snap_a)
+    exe = run / "target" / "release" / "victory.exe"
+    assert run == bins / dev_gpud.RUN_DIR and os.path.samefile(exe, snap_a / "target" / "release" / "victory.exe")
+    assert (run / "target" / "release" / "victory_engine.dll").read_bytes() == b"dll"
+    assert not (run / "ready").exists()
+    assert dev_gpud.launch_dir(bins, snap_b) == run
+    assert exe.read_bytes().startswith(b"exeB") and not (run / "target" / "release" / "victory_engine.dll").exists()
+    assert (snap_a / "target" / "release" / "victory.exe").read_bytes().startswith(b"exeA"), "the snapshot untouched"
+    assert dev_gpud.prune(bins, set(), n=0) and run.is_dir(), "prune leaves the run folder (no ready file)"
+    snap_c = dev_gpud.snapshot(worktree(tmp_path / "wc", exe=b"exeC"), bins, "c")
+    monkeypatch.setattr(dev_gpud.os, "link", lambda s, d: (_ for _ in ()).throw(PermissionError("held")))
+    monkeypatch.setattr(dev_gpud.shutil, "copy2", lambda s, d: (_ for _ in ()).throw(PermissionError("held")))
+    said = []
+    assert dev_gpud.launch_dir(bins, snap_c, said.append) == snap_c and "launching from the snapshot" in said[0]
+
+
+def test_the_boot_line_compares_first_boots_of_a_snapshot_with_later_ones(tmp_path):
+    import dev_gpudstat
+    root = tmp_path / "serve"
+    root.mkdir()
+    now = time.time()
+    rows = [{"kind": "boot", "t": now - 8 * 3600, "label": "old-1", "world_s": 40.0},
+            {"kind": "boot", "t": now - 600, "label": "old-1", "world_s": 21.0},
+            {"kind": "boot", "t": now - 500, "label": "new-2", "world_s": 50.0},
+            {"kind": "boot", "t": now - 400, "label": "new-2", "world_s": 20.0},
+            {"kind": "boot", "t": now - 300, "label": "new-3", "world_s": 24.0, "exe_path": "fixed"}]
+    (root / "history.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    line = dev_gpudstat.boot_lines(root, now)[-1]
+    assert line == ("  first boot of a snapshot: boots 2, world_s p50 50 (exe from its own path: boots 1, world_s p50 "
+                    "50; from the fixed path: boots 1, world_s p50 24); later boots: boots 2, world_s p50 21"), line
