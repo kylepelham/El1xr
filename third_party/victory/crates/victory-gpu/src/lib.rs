@@ -426,6 +426,8 @@ pub mod titlemem;
 #[cfg(windows)]
 mod ccd_place;
 #[cfg(windows)]
+mod boot_offload;
+#[cfg(windows)]
 pub mod topology;
 #[cfg(windows)]
 pub mod priority;
@@ -456,6 +458,7 @@ mod held_wake;
 #[cfg(windows)]
 pub fn place_process() {
     ccd_place::place_process();
+    boot_offload::start();
 }
 
 #[cfg(windows)]

@@ -1132,6 +1132,7 @@ fn workers() -> bool {
                     }
                     loop {
                         let (p, needed) = next();
+                        crate::boot_offload::place_worker("victory-pipelines");
                         super::library_beside::needed(needed, || p.make());
                         if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
                             drained();
