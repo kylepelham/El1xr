@@ -21,6 +21,8 @@ use crate::host::host;
 mod launch;
 pub(crate) use launch::Launch;
 mod mesh_link;
+#[path = "host_mirror.rs"]
+mod mirror;
 mod state_bytes;
 
 /// A stream's graphics state, owned (the title's stream lives only for the
@@ -433,7 +435,8 @@ impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader.
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
-        let made = Self::create(shaders, g);
+        let mirror = g.and_then(|g| mirror::unstenciled(g, shaders));
+        let made = Self::create(shaders, mirror.as_ref().or(g));
         if made.is_some() {
             // `VICTORY_DROP_DXIL=1`: the code was read to make the pipeline and is not needed again.
             shaders.iter().for_each(|s| s.release_dxil());
