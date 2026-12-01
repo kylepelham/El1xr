@@ -174,10 +174,15 @@ def test_free_build_slots_take_only_what_is_free(tmp_path, monkeypatch):
 def test_free_build_slots_do_not_wait_when_all_are_busy(tmp_path, monkeypatch):
     monkeypatch.setenv("ANYXBOXX_BUILD_SLOTS", "2")
     with dev_throttle.all_build_slots(tmp_path, "builds", timeout_s=0.3):
+        # No poll sleep, and no blocking lock (msvcrt's LK_LOCK retries for about 10 s): a wall bound well under
+        # that, loose enough for a loaded machine.
+        def no_sleep(s):
+            raise AssertionError(f"free_build_slots slept {s} s")
+        monkeypatch.setattr(dev_throttle.time, "sleep", no_sleep)
         started = time.monotonic()
         with dev_throttle.free_build_slots(tmp_path, "run") as held:
             assert held == []
-        assert time.monotonic() - started < 0.2
+        assert time.monotonic() - started < 5.0
 
 
 def test_a_single_slot_is_left_to_writers(tmp_path, monkeypatch):
@@ -362,8 +367,16 @@ class _AsideProc(_SuspendProc):
     def cpu_affinity(self, cpus):
         self.cpus = list(cpus)
 
-    def nice(self, value):
+    def nice(self, value=None):
+        if value is None:
+            return self.prio
         self.prio = value
+
+    def cwd(self):
+        return self.info.get("cwd") or ""
+
+    def cmdline(self):
+        return self.info.get("cmdline") or [self.info.get("exe") or ""]
 
 
 class _AsidePsutil(_SuspendPsutil):
@@ -375,6 +388,7 @@ class _AsidePsutil(_SuspendPsutil):
 
 def test_loud_runs_move_builds_and_tests_to_the_second_ccd_then_give_cpus_back():
     rustc = _AsideProc(401, "rustc.exe")
+    rustc.prio = "below_normal"
     test_exe = _AsideProc(402, "victory_gpu-2.exe", r"E:\Gta6\AnyXboxX-wt\feedcard\third_party\victory\target\debug\deps\victory_gpu-2.exe")
     game = _AsideProc(403, "victory.exe", r"E:\Gta6\AnyXboxX-wt\train\third_party\victory\target\release\victory.exe")
     ps = _AsidePsutil([rustc, test_exe, game], children_of_me=[game])
@@ -385,6 +399,7 @@ def test_loud_runs_move_builds_and_tests_to_the_second_ccd_then_give_cpus_back()
         assert game.cpus == list(range(32)) and game.prio == "normal"
         assert test_exe.state == "running"
     assert rustc.cpus == test_exe.cpus == list(range(32))
+    assert (rustc.prio, test_exe.prio) == ("below_normal", "normal"), "each gets its own priority class back"
 
 
 def test_quiet_never_suspends_a_process_this_run_started_even_between_scans():
@@ -506,12 +521,29 @@ def test_builds_suspended_spares_grandchild_after_intermediate_launcher_exits():
         ppid=701,
     )
     grandchild.ancestors = []
-    ps = _HardenedPsutil([], children_of_me=[launcher])
+    # Another job's victory.exe, started at the same moment: the same rescan must suspend it, which proves the
+    # rescan ran and saw both (sleeping a fixed time passed even when no rescan had run).
+    other = _HardenedProc(
+        703, "victory.exe", r"E:\Gta6\AnyXboxX-wt\other\third_party\victory\target\release\victory.exe", ppid=5)
+    other.ancestors = []
+    scans = []
+
+    class Counting(_HardenedPsutil):
+        def process_iter(self, attrs):
+            procs = super().process_iter(attrs)
+            scans.append(grandchild in procs)
+            return procs
+
+    ps = Counting([], children_of_me=[launcher])
     with dev_throttle.builds_suspended(ps, rescan_s=0.03) as paused:
         assert paused == 0
         ps.children_of_me.clear()
-        ps.procs.append(grandchild)
-        time.sleep(0.08)
+        ps.procs.extend([grandchild, other])
+        deadline = time.monotonic() + 30
+        while scans.count(True) < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert scans.count(True) >= 2, "a rescan saw the grandchild"
+        assert other.state == "suspended", "the rescan suspends what is not ours"
         assert grandchild.state == "running"
 
 
@@ -565,3 +597,26 @@ def test_stale_suspended_builds_recovery_and_cli_resume_builds(tmp_path, monkeyp
         assert dev.main(["resume-builds", "--force"]) == 0
         assert "DEV resume-builds PASS resumed=1 pids=801" in capsys.readouterr().out
         assert cargo.state == "running"
+
+
+def test_a_writers_python_goes_to_the_second_ccd_but_kyles_and_the_venvs_stay(monkeypatch):
+    """gpud_9 (2026-12-01 00:48): a python at 21-23 cores beside a boot on the V-cache CCD, 150 s to the world."""
+    monkeypatch.setenv("LOCALAPPDATA", r"C:\Users\Kyle\AppData\Local")
+    job = _AsideProc(601, "python.exe", r"C:\Python312\python.exe")
+    job.info["cwd"] = r"E:\Gta6\AnyXboxX-wt\hotswap"
+    script = _AsideProc(602, "python3.12.exe", r"C:\Python312\python3.12.exe")
+    script.info["cwd"] = r"E:\Gta6\AnyXboxX-coord\rtlight\dev"
+    coord = _AsideProc(603, "python.exe", r"E:\Gta6\AnyXboxX-coord\venv\Scripts\python.exe")
+    coord.info["cwd"] = "E:\\Gta6\\AnyXboxX-coord"
+    kyle = _AsideProc(604, "python.exe", r"C:\Python312\python.exe")
+    kyle.info["cwd"] = r"E:\Gta6\AnyXboxX"
+    hidden = _AsideProc(605, "python.exe", r"C:\Python312\python.exe")
+    gpud = _AsideProc(606, "python.exe", r"C:\Python312\python.exe")
+    gpud.info.update(cwd=r"E:\Gta6\AnyXboxX-wt\train", cmdline=["python.exe", "-u", "tools/dev.py", "gpud", "--train"])
+    ps = _AsidePsutil([job, script, coord, kyle, hidden, gpud])
+    with dev_throttle.builds_aside(ps, rescan_s=0, lower=False) as moved:
+        assert moved == 2
+        assert job.cpus == script.cpus == list(range(16, 32))
+        assert coord.cpus == kyle.cpus == hidden.cpus == gpud.cpus == list(range(32)), "gpud's game inherits its CPUs"
+        assert job.prio == "normal" and job.state == "running", "moved, never lowered or suspended"
+    assert job.cpus == script.cpus == list(range(32))

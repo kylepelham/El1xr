@@ -159,6 +159,7 @@ fn hook(hwnd: HWND) {
     if hwnd.is_null() {
         return;
     }
+    keep_awake();
     // SAFETY: a window this thread just created. The title's procedure is
     // stored before ours can run.
     unsafe {
@@ -195,6 +196,27 @@ fn menu_has_input(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> O
         wm::WM_INPUT => Some(unsafe { wm::DefWindowProcW(hwnd, message, wparam, lparam) }),
         _ => None,
     }
+}
+
+/// (hitchfree, MiniVI #246) `VICTORY_KEEP_AWAKE=1` (off by default): a console does not sleep
+/// while a title runs; Windows does, and pad input alone does not reset its idle timer, so a
+/// pad-only session (or a long cutscene) can turn the display off or sleep mid-game. Asks that
+/// the system and display stay awake, on the title's window thread, which lives as long as the
+/// title.
+fn keep_awake() {
+    use windows_sys::Win32::System::Power::{
+        ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
+    };
+    if !keep_awake_on(std::env::var("VICTORY_KEEP_AWAKE").ok().as_deref()) {
+        return;
+    }
+    // SAFETY: a plain request about the calling thread's execution state.
+    let before = unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED) };
+    tracing::info!(taken = before != 0, "system and display kept awake while the title runs (VICTORY_KEEP_AWAKE=1)");
+}
+
+fn keep_awake_on(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
 }
 
 extern "system" fn window_proc(
@@ -245,10 +267,12 @@ extern "system" fn window_proc(
     }
 }
 
+/// Set once the title is being ended ([`end_title`], [`end_title_now`]).
+static ENDING: AtomicBool = AtomicBool::new(false);
+
 /// Suspends the title as the console does when it ends it, runs `then`
 /// (once), then ends the process. Returns at once; later calls do nothing.
 pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
-    static ENDING: AtomicBool = AtomicBool::new(false);
     if ENDING.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -279,6 +303,30 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
         std::thread::sleep(SUSPEND_DEADLINE);
         late("title did not finish suspending in time");
     });
+}
+
+/// (bootfast) A trainer or serve `exit` (gpud ending a launch): with
+/// `VICTORY_EXIT_FAST=1` (live) the title is not suspended first. Every
+/// such exit in gpud's logs waited the whole [`SUSPEND_DEADLINE`] ("did not
+/// finish suspending in time"), a second per launch the process then ends
+/// with the routines still running all the same.
+pub(crate) fn end_title_now(why: &'static str) {
+    if !exit_fast() {
+        end_title(why, Box::new(|| {}));
+        return;
+    }
+    if ENDING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    tracing::info!("{why}: ending the title without suspending it (VICTORY_EXIT_FAST)");
+    victory_gpu::log_defrag_counters();
+    std::thread::spawn(end);
+}
+
+fn exit_fast() -> bool {
+    static FAST: victory_core::settings::Live =
+        victory_core::settings::Live::flag("VICTORY_EXIT_FAST");
+    FAST.get_bool()
 }
 
 /// Set in the environment of a relaunched `victory`: an inherited handle
@@ -367,6 +415,12 @@ mod tests {
 
     extern "system" fn noop(_: u8, _: *mut c_void) {}
 
+    /// (bootfast) Off unless set, and live: gpud sets it between launches.
+    #[test]
+    fn exit_fast_is_off_unless_set_and_live() {
+        victory_core::settings::check_live("VICTORY_EXIT_FAST", "1", exit_fast, false, true);
+    }
+
     #[test]
     fn registrations_come_and_go() {
         let (mut a, mut b) = (0, 0);
@@ -397,6 +451,14 @@ mod tests {
             fit_into(&area, wm::CW_USEDEFAULT, 0),
             (wm::CW_USEDEFAULT, 0)
         );
+    }
+
+    #[test]
+    fn keep_awake_is_off_unless_asked() {
+        assert!(!keep_awake_on(None));
+        assert!(!keep_awake_on(Some("0")));
+        assert!(keep_awake_on(Some("1")));
+        assert!(keep_awake_on(Some(" 1 ")));
     }
 
     #[test]

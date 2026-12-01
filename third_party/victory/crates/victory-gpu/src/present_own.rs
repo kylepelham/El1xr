@@ -84,6 +84,11 @@ impl Turns {
 
     /// Waits until the present with `ticket` has run.
     pub(crate) fn wait(&self, ticket: u64) {
+        // (quickresume #533) The present is queued; this only paces the title: a reload can
+        // return from it.
+        static PACE: victory_core::quickresume::Site =
+            victory_core::quickresume::Site("present pace");
+        let _parked = victory_core::quickresume::park(&PACE);
         let mut c = self.counts.lock().unwrap_or_else(|e| e.into_inner());
         while c.1 < ticket {
             c = self.moved.wait(c).unwrap_or_else(|e| e.into_inner());

@@ -1,5 +1,6 @@
 //! `VICTORY_AMBIENT_TILED`: on the software adapter, the tiled mean and gather give what the
-//! plain ones give (to float rounding) over the same depth and cells.
+//! plain ones give (to float rounding) over the same depth and cells; and
+//! `VICTORY_AMBIENT_GEO_TILED`: the tiled geometric mean gives what the plain one gives.
 
 use super::*;
 use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
@@ -10,7 +11,12 @@ use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 const W: u32 = 64;
 const H: u32 = 36;
 const CELLS: usize = 64 * 36;
-const CELL_COUNT: usize = 2 * CELLS + 1;
+/// Up to the geometric mean (`GEOMEAN` in the source), which follows the 25 shares of each cell.
+const GEOMEAN: usize = 2 * CELLS + 1 + 25 * CELLS;
+const CELL_COUNT: usize = GEOMEAN + 1;
+/// The geometric mean left from a frame before, and how fast it follows.
+const GEO_WAS: f32 = 0.3;
+const FOLLOW: f32 = 0.25;
 const POINT_COUNT: usize = 160 * 90 * 3;
 
 /// A pseudo-random float in [0, 1) from `i` (xorshift of a Weyl sequence).
@@ -102,12 +108,12 @@ fn barrier(
     }
 }
 
-/// The cells after `mean` and the points after `gather`, both made with `defines`, over the
-/// same depth and cells, on `device`.
-fn run(device: &ID3D12Device, defines: &str, groups: (u32, u32)) -> (Vec<f32>, Vec<f32>) {
-    let pipeline = |part: &str, entry| {
+/// The cells after `mean` and `geo_mean` and the points after `gather`, all made with
+/// `defines` (`geo_mean` with `geo` too), over the same depth and cells, on `device`.
+fn run(device: &ID3D12Device, defines: &str, geo: &str, groups: (u32, u32)) -> (Vec<f32>, Vec<f32>) {
+    let pipeline = |part: &str, more: &str, entry| {
         let code = crate::host::compile(
-            &format!("#define {part}\n{defines}{SOURCE}"),
+            &format!("#define {part}\n{defines}{more}{SOURCE}"),
             entry,
             s!("cs_5_1"),
         )
@@ -127,20 +133,24 @@ fn run(device: &ID3D12Device, defines: &str, groups: (u32, u32)) -> (Vec<f32>, V
             (root, pso)
         }
     };
-    let (root, mean) = pipeline("KEEP", s!("mean"));
-    let (_, gather) = pipeline("GATHER", s!("gather"));
+    let (root, mean) = pipeline("KEEP", "", s!("mean"));
+    let (_, gather) = pipeline("GATHER", "", s!("gather"));
+    let (_, geo_mean) = pipeline("SKY", geo, s!("geo_mean"));
     // Depths 0.05..1 (z = near / d: 0.1..2 metres), cells: light 0..4, places spread around
     // the eye with weights z^2, a slow mean left from a frame before.
     let depth: Vec<f32> = (0..W * H).map(|i| 0.05 + 0.95 * noise(i)).collect();
     let mut cells = vec![0f32; CELL_COUNT * 4];
     for i in 0..CELLS {
         let n = |k: u32| noise((i as u32) * 8 + k + 1000);
-        cells[i * 4..i * 4 + 4].copy_from_slice(&[4.0 * n(0), 4.0 * n(1), 4.0 * n(2), 1.0]);
+        // Every seventh cell sends out nothing: the geometric mean leaves it out.
+        let light = if i % 7 == 3 { 0.0 } else { 4.0 };
+        cells[i * 4..i * 4 + 4].copy_from_slice(&[light * n(0), light * n(1), light * n(2), 1.0]);
         let z = 0.1 + 20.0 * n(3);
         let place = [(n(4) - 0.5) * 2.0 * z, (n(5) - 0.5) * z, z, z * z];
         cells[(CELLS + 1 + i) * 4..(CELLS + 2 + i) * 4].copy_from_slice(&place);
     }
     cells[CELLS * 4..CELLS * 4 + 4].copy_from_slice(&[0.5, 0.6, 0.7, 1.0]);
+    cells[GEOMEAN * 4..GEOMEAN * 4 + 4].copy_from_slice(&[GEO_WAS, 0.0, 0.0, 1.0]);
     let set: [u32; 12] = [
         1f32.to_bits(),
         0f32.to_bits(),
@@ -150,7 +160,7 @@ fn run(device: &ID3D12Device, defines: &str, groups: (u32, u32)) -> (Vec<f32>, V
         0.7f32.to_bits(),
         W,
         H,
-        0.25f32.to_bits(),
+        FOLLOW.to_bits(),
         4f32.to_bits(),
         1f32.to_bits(),
         0f32.to_bits(),
@@ -309,6 +319,9 @@ fn run(device: &ID3D12Device, defines: &str, groups: (u32, u32)) -> (Vec<f32>, V
         list.ResourceBarrier(std::slice::from_ref(&uav_barrier));
         list.SetPipelineState(&mean);
         list.Dispatch(1, 1, 1);
+        list.ResourceBarrier(std::slice::from_ref(&uav_barrier));
+        list.SetPipelineState(&geo_mean);
+        list.Dispatch(1, 1, 1);
         list.ResourceBarrier(&[
             barrier(
                 &cells_buf,
@@ -359,13 +372,13 @@ fn the_tiled_mean_and_gather_give_what_the_plain_ones_give() {
     };
     let mut device: Option<ID3D12Device> = None;
     // SAFETY: a plain creation.
-    if unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_err() {
+    if unsafe { crate::no_card::D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_err() {
         eprintln!("no WARP device: skipped");
         return;
     }
     let device = device.unwrap();
-    let (plain_cells, plain_points) = run(&device, "", gather_groups(false));
-    let (tiled_cells, tiled_points) = run(&device, "#define TILED\n", gather_groups(true));
+    let (plain_cells, plain_points) = run(&device, "", "", gather_groups(false));
+    let (tiled_cells, tiled_points) = run(&device, "#define TILED\n", "", gather_groups(true));
     let close = |a: f32, b: f32| (a - b).abs() <= 1e-4 * a.abs().max(b.abs()).max(1.0);
     // The slow mean.
     for k in 0..4 {
@@ -418,4 +431,76 @@ fn the_tiled_passes_compile_and_differ() {
     }
     assert_eq!(gather_groups(false), (20, 45));
     assert_eq!(gather_groups(true), (10, 12));
+}
+
+/// The geometric mean of the lit cells' luminance, followed from `GEO_WAS` (in f64).
+fn geo_oracle(cells: &[f32]) -> f64 {
+    let luma = [0.2126f64, 0.7152, 0.0722];
+    let (mut logs, mut lit) = (0f64, 0f64);
+    for c in cells[..CELLS * 4].chunks_exact(4) {
+        let l: f64 = (0..3).map(|k| f64::from(c[k]) * luma[k]).sum();
+        if l > 1e-5 {
+            logs += l.ln();
+            lit += 1.0;
+        }
+    }
+    let g = (logs / lit).exp();
+    f64::from(GEO_WAS) + (g - f64::from(GEO_WAS)) * f64::from(FOLLOW)
+}
+
+#[test]
+fn the_tiled_geo_mean_gives_what_the_plain_one_gives() {
+    let _serial = crate::indirect::tests::WARP_SERIAL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Ok(adapter) = crate::host::warp_adapter() else {
+        eprintln!("no WARP adapter: skipped");
+        return;
+    };
+    let mut device: Option<ID3D12Device> = None;
+    // SAFETY: a plain creation.
+    if unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_err() {
+        eprintln!("no WARP device: skipped");
+        return;
+    }
+    let device = device.unwrap();
+    let groups = gather_groups(true);
+    let (plain, _) = run(&device, "#define TILED\n", "", groups);
+    let (tiled, _) = run(&device, "#define TILED\n", "#define GEO_TILED\n", groups);
+    let at = GEOMEAN * 4;
+    let want = geo_oracle(&plain);
+    let close = |a: f64, b: f64, by: f64| (a - b).abs() <= by * a.abs().max(b.abs());
+    eprintln!("geometric mean: plain {} tiled {} f64 {want}", plain[at], tiled[at]);
+    assert_ne!(plain[at], GEO_WAS, "the plain geometric mean ran");
+    assert_ne!(tiled[at], GEO_WAS, "the tiled geometric mean ran");
+    assert!(close(f64::from(plain[at]), want, 1e-4), "plain {} f64 {want}", plain[at]);
+    assert!(close(f64::from(tiled[at]), want, 1e-4), "tiled {} f64 {want}", tiled[at]);
+    assert!(
+        close(f64::from(plain[at]), f64::from(tiled[at]), 1e-5),
+        "plain {} tiled {}",
+        plain[at],
+        tiled[at]
+    );
+    assert_eq!(&plain[at + 1..at + 4], &[0.0, 0.0, 1.0]);
+    assert_eq!(&tiled[at + 1..at + 4], &[0.0, 0.0, 1.0]);
+    // Everything before the geometric mean is the same in both runs.
+    assert_eq!(&plain[..at], &tiled[..at]);
+}
+
+#[test]
+fn the_tiled_geo_mean_compiles_and_differs() {
+    let made = |defines: &str, entry| {
+        crate::host::compile(&format!("{defines}{SOURCE}"), entry, s!("cs_5_1"))
+            .unwrap_or_else(|e| panic!("{defines:?}: {e}"))
+    };
+    assert_eq!(geo_defines(false), "#define SKY\n");
+    assert_ne!(made(geo_defines(false), s!("geo_mean")), made(geo_defines(true), s!("geo_mean")));
+    // The bound and every other pass ignore the define.
+    assert_eq!(
+        made("#define SKY\n", s!("bound_sky")),
+        made("#define SKY\n#define GEO_TILED\n", s!("bound_sky"))
+    );
+    for (part, entry) in [("#define KEEP\n", s!("mean")), ("#define GATHER\n", s!("gather"))] {
+        assert_eq!(made(part, entry), made(&format!("{part}#define GEO_TILED\n"), entry));
+    }
 }

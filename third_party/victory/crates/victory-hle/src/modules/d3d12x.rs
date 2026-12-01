@@ -21,6 +21,7 @@ extern "system" fn create_device(
     victory_gpu::resource::use_page_mapper(super::xmem::map_alias);
     victory_gpu::resource::use_constant_page_mapper(super::xmem::map_alias_constant);
     victory_gpu::alias_later::use_later_page_mapper(super::xmem::map_aliases_later);
+    victory_gpu::map_once::use_once_page_mapper(super::xmem::map_aliases_once);
     #[cfg(windows)]
     victory_gpu::on_failure(host_gpu_failed);
     device::create(adapter, parameters, iid, out)

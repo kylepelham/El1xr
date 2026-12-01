@@ -206,7 +206,16 @@ pub fn warm_translations(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) 
                                 counts[3].fetch_add(1, Ordering::Relaxed);
                                 break;
                             }
-                            if (!all && !wanted.contains(&hash)) || !lock(&done).insert(hash) {
+                            if (!all && !wanted.contains(&hash)) || !lock(&done).insert(hash.clone()) {
+                                continue;
+                            }
+                            // `VICTORY_SHADER_SAVE=<dir>`: the asked containers are only saved, as
+                            // `<hash>.cdxil` for `shader-info --disasm` (no translation, no device).
+                            if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
+                                let dir = PathBuf::from(dir);
+                                let _ = std::fs::create_dir_all(&dir);
+                                let _ = std::fs::write(dir.join(format!("{hash}.cdxil")), &bytes);
+                                counts[1].fetch_add(1, Ordering::Relaxed);
                                 continue;
                             }
                             let n = counts[4].fetch_add(1, Ordering::Relaxed) + 1;
@@ -360,6 +369,9 @@ pub fn run(
         "             {} emitted of {} mesh programs; {} validated, {} pipelines",
         t.ms_emitted, t.ms_programs, t.ms_validated, t.ms_pipelines
     );
+    if emit::uav_ordered_programs() > 0 {
+        println!("uav order    {} wave64 programs ordered (VICTORY_UAV_ORDER=1)", emit::uav_ordered_programs());
+    }
     if !pairs.is_empty() {
         let host = Host::new(false).map_err(anyhow::Error::msg)?;
         let kept = lock(&kept);
@@ -563,8 +575,7 @@ fn translate(
                 .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
                 .take(70)
                 .collect();
-            let _ = std::fs::create_dir_all(dir);
-            let _ = std::fs::write(std::path::Path::new(dir).join(format!("{name}.{hash}.cdxil")), &bytes[..]);
+            crate::dump_out::write(&Path::new(dir).join(format!("{name}.{hash}.cdxil")), &bytes[..]);
         }
     }
     if !lock(seen).insert(code) {
@@ -603,8 +614,7 @@ fn translate(
             let was = before.get(reason).copied().unwrap_or(0);
             if *n > was && was < 3 {
                 let stem: String = reason.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).take(60).collect();
-                let _ = std::fs::create_dir_all(&dir);
-                let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{stem}_{was}.cdxil")), &bytes[..]);
+                crate::dump_out::write(&Path::new(&dir).join(format!("{stem}_{was}.cdxil")), &bytes[..]);
             }
         }
     }
@@ -727,7 +737,10 @@ fn census_line(label: &str, native: &NativeProgram, p: &ir::Program, shader: &em
     use victory_shader::gfx10::Fields;
     static OUT: std::sync::OnceLock<Option<Mutex<std::fs::File>>> = std::sync::OnceLock::new();
     let Some(out) = OUT.get_or_init(|| {
-        let path = std::env::var_os("VICTORY_SHADER_CENSUS")?;
+        let path = PathBuf::from(std::env::var_os("VICTORY_SHADER_CENSUS")?);
+        if !crate::dump_out::allowed(path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."))) {
+            return None;
+        }
         let file = std::fs::OpenOptions::new().create(true).append(true).open(path).ok()?;
         Some(Mutex::new(file))
     }) else {
@@ -771,6 +784,10 @@ fn check(
     checks: &mut Checks,
     label: impl Fn() -> String,
 ) {
+    // (`VICTORY_UAV_ORDER=1`) the programs whose cross-half UAV write-then-read it ordered
+    if emit::uav_take_ordered() && t.list {
+        t.lines.push(format!("{}  uav order", label()));
+    }
     if let Some(keep) = &checks.keep {
         lock(keep).push((label(), shader.clone(), bytes.to_vec()));
     }
@@ -782,8 +799,8 @@ fn check(
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
             .collect();
-        let _ = std::fs::write(
-            format!("{dir}/{}.dxil", &name[name.len().saturating_sub(100)..]),
+        crate::dump_out::write(
+            &Path::new(&dir).join(format!("{}.dxil", &name[name.len().saturating_sub(100)..])),
             &shader.dxil,
         );
     }
@@ -834,8 +851,8 @@ fn check(
                             .take(40)
                             .collect::<String>()
                     );
-                    let _ = std::fs::write(format!("{name}.dxil"), &shader.dxil);
-                    let _ = std::fs::write(format!("{name}.txt"), format!("{}\n{text}", label()));
+                    crate::dump_out::write(Path::new(&format!("{name}.dxil")), &shader.dxil);
+                    crate::dump_out::write(Path::new(&format!("{name}.txt")), format!("{}\n{text}", label()).as_bytes());
                 }
             }
             t.fail(format!("validator: {first}"), label);

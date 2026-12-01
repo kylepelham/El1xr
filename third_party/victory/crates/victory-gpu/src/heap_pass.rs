@@ -59,6 +59,45 @@ pub(crate) fn net_spread() -> u64 {
     NET_SPREAD.get()
 }
 
+/// (heappass, #481; CPU audit r6 #8) `VICTORY_HEAP_NET_LEFT_OUT=1` (Live, off by default): a
+/// spread net's part leaves out the slots left to their draws (a table's lately,
+/// `HostHeap::left_to_draws`), which their draws mirror; they are kept as they are. Each net
+/// put some 131,000 slots, mostly those, into the cap's carry (`left_most` 62,111), which then
+/// drained for some 80 passes. Not identical: the net no longer looks at a table's slot.
+static NET_LEFT_OUT_ON: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_HEAP_NET_LEFT_OUT");
+
+#[cfg(test)]
+thread_local! {
+    static NET_LEFT_OUT_FORCED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn net_left_out() -> bool {
+    #[cfg(test)]
+    if let Some(on) = NET_LEFT_OUT_FORCED.with(std::cell::Cell::get) {
+        return on;
+    }
+    NET_LEFT_OUT_ON.get_bool()
+}
+
+/// Net slots left out since the last line.
+static NET_LEFT_OUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Every 10 s while slots are left out of nets.
+pub(crate) fn net_left_out_line() {
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    match *last {
+        Some(at) if now.duration_since(at) < std::time::Duration::from_secs(10) => return,
+        _ => *last = Some(now),
+    }
+    drop(last);
+    let n = NET_LEFT_OUT.swap(0, std::sync::atomic::Ordering::Relaxed);
+    if n > 0 {
+        tracing::info!("heap pass safety net (VICTORY_HEAP_NET_LEFT_OUT=1): {n} slots left to their draws not looked at in 10 s");
+    }
+}
+
 /// A slot's record in title memory: the tag and two words
 /// (`descriptor::record_at`).
 pub(crate) type Record = [u32; 3];
@@ -77,6 +116,57 @@ struct Copy<C> {
     to: u64,
     /// A slot went: the span is worked out again from those left.
     stale: bool,
+    /// (`VICTORY_HEAP_SPAN_COUNTS`, mandy `d367675c`) Slots reading from `from`, and to `to`;
+    /// not kept while `stale` (counted afresh when worked out).
+    at_ends: [u32; 2],
+}
+
+impl<C> Copy<C> {
+    /// A slot reading `[from, to)` came.
+    fn include(&mut self, from: u64, to: u64) {
+        if self.stale {
+            return;
+        }
+        if from < self.from {
+            (self.from, self.at_ends[0]) = (from, 0);
+        }
+        if to > self.to {
+            (self.to, self.at_ends[1]) = (to, 0);
+        }
+        self.at_ends[0] += u32::from(from == self.from);
+        self.at_ends[1] += u32::from(to == self.to);
+    }
+
+    /// A slot reading `[from, to)` went: stale when it was the last at an end, or without
+    /// `VICTORY_HEAP_SPAN_COUNTS` when `before` (the rule from before the counts) says so.
+    fn exclude(&mut self, from: u64, to: u64, before: bool) {
+        if self.stale {
+            return;
+        }
+        self.at_ends[0] -= u32::from(from == self.from);
+        self.at_ends[1] -= u32::from(to == self.to);
+        self.stale = self.at_ends.contains(&0) || (before && !crate::heap_span_counts::on());
+    }
+
+    /// The span worked out again from its slots' ranges in `slots`.
+    fn rebuild(&mut self, slots: &BTreeMap<u32, Slot>) {
+        let Copy { slots: members, from, to, at_ends, stale, .. } = self;
+        *stale = false;
+        (*from, *to, *at_ends) = (u64::MAX, 0, [0; 2]);
+        let mut walked = 0;
+        for s in members.iter().filter_map(|s| slots.get(s)) {
+            if s.from < *from {
+                (*from, at_ends[0]) = (s.from, 0);
+            }
+            if s.to > *to {
+                (*to, at_ends[1]) = (s.to, 0);
+            }
+            at_ends[0] += u32::from(s.from == *from);
+            at_ends[1] += u32::from(s.to == *to);
+            walked += 1;
+        }
+        crate::heap_span_counts::note_rebuild(walked);
+    }
 }
 
 /// Passes between two scans of all kept slots' raw records in title memory
@@ -134,11 +224,18 @@ pub(crate) struct Picked<C> {
     /// The slots of the net under way that are left (sorted), from `net_next` on, and the
     /// first slot index the next part covers.
     net_left: Vec<u32>,
+    /// Due slots a capped pass left for the next, with the pass of the cap they were first
+    /// left at (`crate::heap_pass_cap`).
+    pub(crate) carry: crate::heap_pass_cap::Carry,
+    /// Capped passes so far (`crate::heap_pass_cap`).
+    pub(crate) cap_passes: u64,
     net_next: usize,
     net_from: u32,
     /// Parts of the net under way: done, and how many in all; whether the last plan took one.
     net_parts: (u32, u32),
     net_took: bool,
+    /// `VICTORY_HEAP_PASS_SPREAD`: written ranges pending ([`spread`]).
+    spread: spread::Spread,
 }
 
 impl<C: Clone> Picked<C> {
@@ -165,10 +262,13 @@ impl<C: Clone> Picked<C> {
             net_in_place: false,
             net_spread: 0,
             net_left: Vec::new(),
+            carry: crate::heap_pass_cap::Carry::default(),
+            cap_passes: 0,
             net_next: 0,
             net_from: 0,
             net_parts: (0, 0),
             net_took: false,
+            spread: spread::Spread::default(),
         }
     }
 
@@ -199,7 +299,7 @@ impl<C: Clone> Picked<C> {
     /// part's index range that held no buffer view at the net's start is let go, the others
     /// are looked at, over what is kept (as [`Picked::look_at_all`] in place does at once).
     /// A slot written meanwhile is looked at as changed; one gone, by the scan of records.
-    fn net_take(&mut self, due: &mut Vec<u32>) {
+    fn net_take(&mut self, due: &mut Vec<u32>, to_draws: &dyn Fn(u32) -> bool) {
         self.net_took = false;
         if self.net_parts.1 == 0 {
             return;
@@ -214,7 +314,14 @@ impl<C: Clone> Picked<C> {
         let mut stale: Vec<u32> = self.slots.range(from..).map(|(&s, _)| s).take_while(in_part).collect();
         stale.extend(self.orphans.range(from..).map(|(&s, _)| s).take_while(in_part));
         stale.retain(|s| part.binary_search(s).is_err());
-        due.extend_from_slice(part);
+        if net_left_out() {
+            // The part's slots left to their draws are not looked at: kept as they are.
+            let before = due.len();
+            due.extend(part.iter().copied().filter(|&s| !to_draws(s)));
+            NET_LEFT_OUT.fetch_add((part.len() - (due.len() - before)) as u64, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            due.extend_from_slice(part);
+        }
         for slot in stale {
             self.forget(slot);
         }
@@ -313,13 +420,28 @@ impl<C: Clone> Picked<C> {
     /// Like [`Picked::plan`], but when `dirty_slots` is `Some(ranges)` only
     /// kept slots and orphans inside those half-open `[lo, hi)` slot ranges
     /// are scanned for past-the-API record changes.
+    #[cfg(test)]
     pub(crate) fn plan_in_ranges(
+        &mut self,
+        changed: Vec<u32>,
+        all: impl FnOnce() -> Vec<u32>,
+        record: impl FnMut(u32) -> Option<Record>,
+        entry: impl Fn(Record) -> Option<u32>,
+        dirty_slots: Option<&[(u32, u32)]>,
+    ) -> Vec<u32> {
+        self.plan_net_left(changed, all, record, entry, dirty_slots, &|_| false)
+    }
+
+    /// [`Picked::plan_in_ranges`], with `left`: whether a slot is left to its draws, which a
+    /// spread net's part then does not take (with `VICTORY_HEAP_NET_LEFT_OUT=1`, [`net_left_out`]).
+    pub(crate) fn plan_net_left(
         &mut self,
         changed: Vec<u32>,
         all: impl FnOnce() -> Vec<u32>,
         mut record: impl FnMut(u32) -> Option<Record>,
         entry: impl Fn(Record) -> Option<u32>,
         dirty_slots: Option<&[(u32, u32)]>,
+        left: &dyn Fn(u32) -> bool,
     ) -> Vec<u32> {
         let pass = self.passes;
         self.passes += 1;
@@ -368,7 +490,7 @@ impl<C: Clone> Picked<C> {
             self.net_start(all);
         }
         let mut due = changed;
-        self.net_take(&mut due);
+        self.net_take(&mut due, left);
         if self.rescan_slices > 1
             && pass > 0
             && let Some(all) = all
@@ -391,7 +513,10 @@ impl<C: Clone> Picked<C> {
             }
         }
         let scan = self.scan_every == 1 || pass.is_multiple_of(self.scan_every);
-        if scan {
+        // `VICTORY_HEAP_PASS_SPREAD`: the written ranges scanned a share a pass (`spread`).
+        let spread_mode = spread::mode();
+        let spread = self.spread_scan(pass, spread_mode, dirty_slots, &mut record, &mut due);
+        if scan && spread.is_none() {
             match dirty_slots {
                 Some(ranges) => {
                     for &(lo, hi) in ranges {
@@ -414,9 +539,8 @@ impl<C: Clone> Picked<C> {
                 }
             }
         }
-        if pass.is_multiple_of(ORPHANS_EVERY) {
-            due.extend(self.orphans.keys().copied());
-        } else if scan {
+        if self.spread_orphans(pass, spread_mode, &mut due) {
+        } else if scan && spread.is_none() {
             match dirty_slots {
                 Some(ranges) => {
                     for &(lo, hi) in ranges {
@@ -488,8 +612,9 @@ impl<C: Clone> Picked<C> {
             copy.slots.remove(&slot);
             if copy.slots.is_empty() {
                 self.copies.remove(&old.copy);
-            } else if old.from <= copy.from || old.to >= copy.to {
-                copy.stale = true;
+            } else {
+                let before = old.from <= copy.from || old.to >= copy.to;
+                copy.exclude(old.from, old.to, before);
             }
         }
     }
@@ -514,12 +639,13 @@ impl<C: Clone> Picked<C> {
             old.from = from;
             old.to = to;
             old.record = record;
-            if let Some(c) = self.copies.get_mut(&key) {
-                if (old_from <= c.from && from > old_from) || (old_to >= c.to && to < old_to) {
-                    c.stale = true;
-                }
-                c.from = c.from.min(from);
-                c.to = c.to.max(to);
+            if let Some(c) = self.copies.get_mut(&key)
+                && (old_from, old_to) != (from, to)
+            {
+                let before = (old_from <= c.from && from > old_from) || (old_to >= c.to && to < old_to);
+                // In first: a range that grows past an end takes it over before the old goes.
+                c.include(from, to);
+                c.exclude(old_from, old_to, before);
             }
             if record_changed {
                 self.note_entry(slot, entry);
@@ -532,13 +658,13 @@ impl<C: Clone> Picked<C> {
         let c = self.copies.entry(key).or_insert_with(|| Copy {
             copy: copy.clone(),
             slots: HashSet::new(),
-            from,
-            to,
+            from: u64::MAX,
+            to: 0,
             stale: false,
+            at_ends: [0; 2],
         });
         c.slots.insert(slot);
-        c.from = c.from.min(from);
-        c.to = c.to.max(to);
+        c.include(from, to);
     }
 
     /// Slot `slot` holds a buffer view whose memory has no host copy yet.
@@ -562,6 +688,15 @@ impl<C: Clone> Picked<C> {
     }
 
     /// The views kept.
+    /// The kept slots (slot, copy key, range, record) and orphans, for tests comparing passes.
+    #[cfg(test)]
+    pub(crate) fn kept_records(&self) -> (Vec<(u32, usize, u64, u64, Record)>, Vec<(u32, Record)>) {
+        (
+            self.slots.iter().map(|(&s, k)| (s, k.copy, k.from, k.to, k.record)).collect(),
+            self.orphans.iter().map(|(&s, &r)| (s, r)).collect(),
+        )
+    }
+
     pub(crate) fn views(&self) -> usize {
         self.slots.len()
     }
@@ -572,13 +707,7 @@ impl<C: Clone> Picked<C> {
         let slots = &self.slots;
         for c in self.copies.values_mut() {
             if c.stale {
-                c.stale = false;
-                let (mut from, mut to) = (u64::MAX, 0);
-                for s in c.slots.iter().filter_map(|s| slots.get(s)) {
-                    from = from.min(s.from);
-                    to = to.max(s.to);
-                }
-                (c.from, c.to) = (from, to);
+                c.rebuild(slots);
             }
             f(&c.copy, c.from, c.to);
         }
@@ -605,13 +734,7 @@ impl<C: Clone> Picked<C> {
             .values_mut()
             .map(|c| {
                 if c.stale {
-                    c.stale = false;
-                    let (mut from, mut to) = (u64::MAX, 0);
-                    for s in c.slots.iter().filter_map(|s| slots.get(s)) {
-                        from = from.min(s.from);
-                        to = to.max(s.to);
-                    }
-                    (c.from, c.to) = (from, to);
+                    c.rebuild(slots);
                 }
                 (c.copy.clone(), c.from, c.to)
             })
@@ -622,6 +745,9 @@ impl<C: Clone> Picked<C> {
 /// (feedcard, #88) `VICTORY_HEAP_KEEP_BATCH`: a pass's keeps applied after its makes.
 #[path = "heap_pass_batch.rs"]
 pub(crate) mod batch;
+/// (heappass, #481) `VICTORY_HEAP_PASS_SPREAD`: the every-16th-pass work spread over the passes.
+#[path = "heap_pass_spread.rs"]
+pub(crate) mod spread;
 
 #[cfg(test)]
 mod tests {
@@ -789,6 +915,59 @@ mod tests {
         p.keep(15, 15 / 4, &(15 / 4), [15 * 16, 16 * 16], r15, entry(r15));
         let due = p.plan_in_ranges(vec![], || vec![], |s| heap.record(s), entry, None);
         assert_eq!(due, vec![500]);
+    }
+
+    /// (`VICTORY_HEAP_SPAN_COUNTS`, mandy `d367675c`) Random keeps and forgets of views of a
+    /// few copies: with the switch on or off, every copy's span is the bounds of its slots'
+    /// ranges at every step, and the switch works them out again less often.
+    #[test]
+    fn spans_with_end_counts_are_the_bounds_of_their_slots() {
+        let mut rebuilds = [0usize; 2];
+        for (n, on) in [false, true].into_iter().enumerate() {
+            crate::heap_span_counts::with(on, || {
+                let mut p: Picked<u32> = Picked::new(false);
+                let mut seed = 0x9e37_79b9_u64;
+                let mut next = |m: u64| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    seed % m
+                };
+                for _ in 0..20_000 {
+                    let slot = next(300) as u32;
+                    if next(4) == 0 {
+                        p.forget(slot);
+                    } else {
+                        // Most views of a copy start at its start, as per-draw constants do.
+                        let key = next(5) as usize;
+                        let from = if next(3) == 0 { next(8) * 64 } else { 0 };
+                        let to = from + 64 + next(4) * 64;
+                        p.keep(slot, key, &(key as u32), [from, to], [1, slot, 1], None);
+                    }
+                    if next(16) == 0 {
+                        let stale = p.copies.values().filter(|c| c.stale).count();
+                        rebuilds[n] += stale;
+                        let mut got = p.spans();
+                        got.sort_unstable();
+                        let mut want: BTreeMap<u32, (u64, u64)> = BTreeMap::new();
+                        for s in p.slots.values() {
+                            let w = want.entry(s.copy as u32).or_insert((u64::MAX, 0));
+                            (w.0, w.1) = (w.0.min(s.from), w.1.max(s.to));
+                        }
+                        let want: Vec<(u32, u64, u64)> = want.into_iter().map(|(k, (f, t))| (k, f, t)).collect();
+                        assert_eq!(got, want, "on: {on}");
+                        for c in p.copies.values() {
+                            let ends = c.slots.iter().filter_map(|s| p.slots.get(s));
+                            let ends = ends.fold([0, 0], |[a, b], s| {
+                                [a + u32::from(s.from == c.from), b + u32::from(s.to == c.to)]
+                            });
+                            assert_eq!(c.at_ends, ends, "on: {on}");
+                        }
+                    }
+                }
+            });
+        }
+        assert!(rebuilds[1] < rebuilds[0], "{rebuilds:?}");
     }
 
     #[test]
@@ -1011,6 +1190,36 @@ mod tests {
         assert!(!p.slots.contains_key(&900), "the slot that held no view at the start was let go");
         assert!(net(&mut p, &heap).is_empty(), "the net is done");
         assert_eq!(p.net_part(), None);
+    }
+
+    /// (`VICTORY_HEAP_NET_LEFT_OUT`) With the switch, a spread net's parts leave out the slots
+    /// left to their draws, and keep what they knew of them; without it, as before.
+    #[test]
+    fn a_spread_net_leaves_slots_left_to_draws_out_with_the_switch() {
+        for on in [false, true] {
+            NET_LEFT_OUT_FORCED.with(|c| c.set(Some(on)));
+            let heap = heap(1000);
+            let mut p = Picked::new(false);
+            p.set_net_spread(128);
+            assert_eq!(pass(&mut p, &heap, vec![], vec![]).len(), 1000);
+            for _ in 1..FULL_EVERY {
+                assert!(pass(&mut p, &heap, vec![], vec![]).is_empty());
+            }
+            let left = |s: u32| s % 3 == 0;
+            let mut seen = Vec::new();
+            while seen.is_empty() || p.net_part().is_some() {
+                p.note_forgotten(Some(&[]));
+                let due = p.plan_net_left(vec![], || (0..1000).collect(), |s| heap.record(s), entry, None, &left);
+                if p.net_part().is_none() {
+                    break;
+                }
+                seen.extend(due);
+            }
+            let want: Vec<u32> = (0..1000).filter(|&s| !on || !left(s)).collect();
+            assert_eq!(seen, want, "on: {on}");
+            assert_eq!(p.views(), 1000, "on: {on}: every slot still kept");
+        }
+        NET_LEFT_OUT_FORCED.with(|c| c.set(None));
     }
 
     /// A spread net ends where the net in place would: same slots, orphans and spans once

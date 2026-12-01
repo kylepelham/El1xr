@@ -93,7 +93,8 @@ pub(super) fn change<P, S, L>(
 /// After a group's lock is let go: while a read in place waits for its shards, give it the
 /// processor (at most [`YIELD_MOST`]), as the lock lets the writer take it again first.
 fn yield_to_readers(at: usize, len: usize) {
-    if !victory_gpu::title_memory_readers_waiting(at, len) {
+    // Under a whole copy's lock (`VICTORY_MAP_ONCE`) the reads wait for the copy anyway.
+    if super::map_once::held() || !victory_gpu::title_memory_readers_waiting(at, len) {
         return;
     }
     COUNTS[2].fetch_add(1, Relaxed);

@@ -242,11 +242,20 @@ impl LoadedImage {
                         address,
                         provenance,
                     } => {
-                        match provenance {
-                            Provenance::Hle => report.hle += 1,
-                            Provenance::Host => report.host += 1,
-                            Provenance::Title => report.title += 1,
-                        }
+                        let address = match provenance {
+                            Provenance::Hle => {
+                                report.hle += 1;
+                                crate::doors::door(address)
+                            }
+                            Provenance::Host => {
+                                report.host += 1;
+                                address
+                            }
+                            Provenance::Title => {
+                                report.title += 1;
+                                address
+                            }
+                        };
                         slots.push((entry.iat_slot_rva, address));
                     }
                     Resolution::Missing => {
@@ -281,6 +290,13 @@ impl LoadedImage {
             missing = report.missing.len(),
             "imports bound"
         );
+        if crate::doors::on() {
+            println!(
+                "quickresume doors: {} after binding {} imports of ours",
+                crate::doors::count(),
+                report.hle
+            );
+        }
         Ok(report)
     }
 

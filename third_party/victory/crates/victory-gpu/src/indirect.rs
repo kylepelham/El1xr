@@ -171,6 +171,8 @@ void main(uint3 id : SV_DispatchThreadID) {
 struct Clamp {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
+    /// Its source reads runs clamped ahead ([`ahead_batch`]).
+    runs: bool,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -199,10 +201,21 @@ fn make(taking: rest::Rest) -> windows::core::Result<Clamp> {
 }
 
 fn make_for(device: &ID3D12Device, taking: rest::Rest) -> windows::core::Result<Clamp> {
-    let source = budget::clamp_source(SOURCE, budget::log2());
+    make_for_runs(device, taking, ahead_batch::on())
+}
+
+/// [`make_for`] with a source that reads runs clamped ahead when `runs`.
+fn make_for_runs(
+    device: &ID3D12Device,
+    taking: rest::Rest,
+    runs: bool,
+) -> windows::core::Result<Clamp> {
+    let source = ahead_batch::clamp_source(SOURCE, runs);
+    let source = budget::clamp_source(&source, budget::log2());
     let source = wide::clamp_source(&source, wide::on());
     let source = mesh_one::clamp_source(&source, mesh_one::on());
-    make_from(device, &rest::clamp_source(&source, taking), s!("clamp"))
+    let clamp = make_from(device, &rest::clamp_source(&source, taking), s!("clamp"))?;
+    Ok(Clamp { runs, ..clamp })
 }
 
 fn make_from(
@@ -255,7 +268,7 @@ fn make_from(
             },
             ..Default::default()
         })?;
-        Ok(Clamp { root, pso })
+        Ok(Clamp { root, pso, runs: false })
     }
 }
 
@@ -302,7 +315,16 @@ pub(crate) fn bound(
     let (c, budget, (dst, from)) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
     recorded(
         list,
-        record_clamp_as(c, &list.list, (&dst, from), budget, src, count, spec, 0),
+        record_clamp_with(
+            c,
+            &list.list,
+            (&dst, from),
+            (scoped_uav::wanted(list, budget), budget),
+            src,
+            count,
+            spec,
+            0,
+        ),
         dst,
     )
 }
@@ -335,7 +357,16 @@ pub(crate) fn bound_ahead(
     let (c, budget, (dst, from)) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
     recorded(
         list,
-        record_clamp_as(c, &list.list, (&dst, from), budget, src, None, spec, AHEAD),
+        record_clamp_with(
+            c,
+            &list.list,
+            (&dst, from),
+            (scoped_uav::wanted(list, budget), budget),
+            src,
+            None,
+            spec,
+            AHEAD,
+        ),
         dst,
     )
 }
@@ -413,13 +444,31 @@ pub(crate) mod raw_check;
 #[derive(Default)]
 pub(crate) struct San {
     seq: u64,
-    writes: std::collections::HashMap<(usize, usize), u64>,
-    passed: std::collections::HashMap<u64, u64>,
-    clean: std::collections::HashMap<usize, (u32, u64)>,
-    raw_flushed: std::collections::HashMap<u64, u64>,
+    // (cpuhot; CPU audit round 6 #12) `bind_hash` maps, not SipHash: root UAV binds add to
+    // `writes` on every bind. Their order was already the hasher's (a random seed).
+    writes: crate::bind_hash::Map<(usize, usize), u64>,
+    passed: crate::bind_hash::Map<u64, u64>,
+    clean: crate::bind_hash::Map<usize, (u32, u64)>,
+    raw_flushed: crate::bind_hash::Map<u64, u64>,
 }
 
 impl San {
+    /// As `San::default()`, keeping the maps' room (a list reset).
+    pub(crate) fn clear(&mut self) {
+        let San { seq, writes, passed, clean, raw_flushed } = self;
+        *seq = 0;
+        writes.clear();
+        passed.clear();
+        clean.clear();
+        raw_flushed.clear();
+    }
+
+    /// Nothing known (as a default one).
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.seq == 0 && self.writes.is_empty() && self.passed.is_empty() && self.clean.is_empty() && self.raw_flushed.is_empty()
+    }
+
     /// Shaders of the list write `[from, to)` from here on.
     pub(crate) fn wrote(&mut self, from: usize, to: usize) {
         self.seq += 1;
@@ -658,11 +707,11 @@ pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Optio
     let (dst, from) = list.indirect_scratch(u64::from(SPLIT) * PART_BYTES)?;
     recorded(
         list,
-        record_clamp_as(
+        record_clamp_with(
             c,
             &list.list,
             (&dst, from),
-            budget,
+            (scoped_uav::wanted(list, budget), budget),
             src,
             None,
             spec,
@@ -689,6 +738,8 @@ pub(crate) mod wide;
 
 pub(crate) mod mesh_one;
 
+mod ahead_batch;
+
 /// (El1xr) `VICTORY_SPLIT_RAW=1` (off by default): a dispatch that would be split into parts
 /// ([`bound_split`]) runs in one piece from the title's own record, as the other indirect
 /// records do with `VICTORY_INDIRECT_RAW=2`: no pass of ours and no waits for every earlier
@@ -698,8 +749,8 @@ pub(crate) mod mesh_one;
 /// on the card running every group of the record, which the RTX 5090 does
 /// (`split_raw_tests`); D3D12 leaves it undefined. No bound on the record's groups either.
 pub(crate) fn split_raw() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SPLIT_RAW").is_some_and(|v| v == "1"))
+    static ON: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_SPLIT_RAW");
+    ON.get_bool()
 }
 
 /// Since the last frame line: dispatches run in one piece by [`split_raw`].
@@ -730,7 +781,7 @@ pub(crate) fn execute_parts(
 const AHEAD: u32 = 2;
 const IN_PARTS: u32 = 4;
 
-/// [`record_clamp_as`] of a scratch buffer in the common state.
+/// [`record_clamp_with`] of a scratch buffer in the common state.
 #[cfg(test)]
 fn record_clamp(
     c: &Clamp,
@@ -753,18 +804,36 @@ fn record_clamp(
     )
 }
 
+/// [`record_clamp_with`] with the budget buffer unknown (the null wait).
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn record_clamp_as(
+    c: &Clamp,
+    l: &ID3D12GraphicsCommandList,
+    dst: (&ID3D12Resource, D3D12_RESOURCE_STATES),
+    budget: u64,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    spec: (u32, u32, u32),
+    how: u32,
+) -> bool {
+    record_clamp_with(c, l, dst, (None, budget), src, count, spec, how)
+}
+
 /// Records the clamp into `dst`, in state `from` (common, or indirect
 /// argument as the clamp before left it: the executions since have read
 /// it), and leaves it in the indirect-argument state. `how`: 0, records as
 /// given ([`bound`]); [`AHEAD`], the records are a window clamped ahead of
 /// their draws ([`bound_ahead`]); [`IN_PARTS`], one dispatch in parts
 /// ([`bound_split`]).
+/// `budget_buf`: the buffer the budget words lie in when the wait before
+/// the clamp is to be scoped ([`scoped_uav::wanted`]).
 #[allow(clippy::too_many_arguments)]
-fn record_clamp_as(
+fn record_clamp_with(
     c: &Clamp,
     l: &ID3D12GraphicsCommandList,
     (dst, from): (&ID3D12Resource, D3D12_RESOURCE_STATES),
-    budget: u64,
+    (budget_buf, budget): (Option<&ID3D12Resource>, u64),
     (src, src_offset): (&ID3D12Resource, u64),
     count: Option<(&ID3D12Resource, u64)>,
     (kind, stride, records): (u32, u32, u32),
@@ -835,10 +904,17 @@ fn record_clamp_as(
     let waits = crate::copystat::barrier_test() & 2 == 0;
     #[cfg(not(feature = "diagnostics"))]
     let waits = true;
-    let first = [
-        uav_barrier(),
-        transition(dst, from, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-    ];
+    // (trustno1 #2360) `VICTORY_CLAMP_SCOPED_UAV=1`: the wait before is on
+    // the buffers the clamp reads and charges only ([`scoped_uav`]).
+    let scoped = budget_buf
+        .filter(|_| waits)
+        .and_then(|budget_buf| scoped_uav::buffers(src, count.map(|(b, _)| b), budget_buf));
+    let (first, first_len) = scoped_uav::entry(
+        waits,
+        scoped.as_ref().map(|(b, n)| &b[..*n]),
+        dst,
+        from,
+    );
     let second = [
         uav_barrier(),
         transition(
@@ -847,7 +923,6 @@ fn record_clamp_as(
             D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
         ),
     ];
-    let skip = usize::from(!waits);
     // (Androtim/MiniVI #64, 92959cd6) After the clamp, transitioning `dst`
     // `UNORDERED_ACCESS -> INDIRECT_ARGUMENT` already orders the clamp's writes
     // to `dst` before `ExecuteIndirect`, and `budget` is ordered by the next
@@ -858,7 +933,7 @@ fn record_clamp_as(
     let skip_after = clamp_after_skip(waits, clamp_no_global_uav());
     unsafe {
         // Earlier shader writes (the title's argument and count passes) first.
-        l.ResourceBarrier(&first[skip..]);
+        l.ResourceBarrier(&first[..first_len]);
         if records > 0 {
             l.SetComputeRootSignature(&c.root);
             l.SetPipelineState(&c.pso);
@@ -883,7 +958,7 @@ pub(super) fn clamp_no_global_uav() -> bool {
     ON.get_bool()
 }
 
-/// Index into `second = [uav_barrier(), transition(dst)]` in [`record_clamp_as`].
+/// Index into `second = [uav_barrier(), transition(dst)]` in [`record_clamp_with`].
 #[inline]
 const fn clamp_after_skip(waits: bool, no_global_uav: bool) -> usize {
     if !waits || no_global_uav { 1 } else { 0 }
@@ -941,6 +1016,8 @@ pub(crate) fn record_ahead(
 
 pub(crate) mod card_budget;
 
+pub(crate) mod scoped_uav;
+
 /// [`record_ahead`] with the clamp `c`.
 fn record_ahead_with(
     c: &Clamp,
@@ -983,6 +1060,14 @@ fn record_ahead_with(
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
         l.SetComputeRootUnorderedAccessView(4, budget);
+        if c.runs {
+            record_runs(l, chunks, jobs);
+            l.ResourceBarrier(&second);
+            for chunk in &mut chunks[..used] {
+                chunk.1 = true;
+            }
+            return;
+        }
         for (index, (src, offset, kind, stride)) in jobs.iter().enumerate() {
             let Some((buffer, _)) = chunks.get(index / AHEAD_SLOTS as usize) else {
                 break;
@@ -1015,6 +1100,60 @@ fn record_ahead_with(
     }
     for chunk in &mut chunks[..used] {
         chunk.1 = true;
+    }
+}
+
+/// (`VICTORY_AHEAD_BATCH`) [`record_ahead_with`]'s dispatches, one per run of `jobs`
+/// ([`ahead_batch::runs`]); a record alone as before.
+///
+/// # Safety
+/// As [`record_ahead_with`]'s, with the clamp, its root signature and the budget set.
+unsafe fn record_runs(l: &ID3D12GraphicsCommandList, chunks: &[(ID3D12Resource, bool)], jobs: &[Ahead]) {
+    use windows::core::Interface;
+    let plan: Vec<ahead_batch::Job> = jobs
+        .iter()
+        .map(|(src, offset, kind, stride)| {
+            // SAFETY: a live buffer.
+            let base = unsafe { src.GetGPUVirtualAddress() };
+            let fits = base.is_multiple_of(4)
+                && offset.checked_add(u64::from(*stride)).is_some_and(|end| end <= u64::from(u32::MAX));
+            ahead_batch::Job {
+                src: src.as_raw() as usize,
+                offset: fits.then_some(*offset as u32),
+                kind: *kind,
+                stride: *stride,
+            }
+        })
+        .collect();
+    for run in ahead_batch::runs(&plan, AHEAD_SLOTS as usize) {
+        let Some((buffer, _)) = chunks.get(run.first / AHEAD_SLOTS as usize) else {
+            break;
+        };
+        let (src, offset, kind, stride) = &jobs[run.first];
+        let at = run.first as u64 % AHEAD_SLOTS * AHEAD_SLOT;
+        // SAFETY: live buffers.
+        let (src_base, dst_gpu) = unsafe { (src.GetGPUVirtualAddress(), buffer.GetGPUVirtualAddress() + at) };
+        if !src_base.is_multiple_of(4) {
+            continue;
+        }
+        let (src_gpu, args_offset) = match plan[run.first].offset {
+            Some(o) => (src_base, o),
+            None => (src_base.wrapping_add(*offset), 0),
+        };
+        let how = if *kind == 2 { IN_PARTS } else { 0 };
+        let constants = if run.len == 1 {
+            [*kind, *stride, 1u32, args_offset, how, 0]
+        } else {
+            [*kind, *stride, run.len as u32, args_offset, how | ahead_batch::RUN, run.step]
+        };
+        // SAFETY: as the caller says.
+        unsafe {
+            l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+            l.SetComputeRootShaderResourceView(1, src_gpu);
+            l.SetComputeRootShaderResourceView(2, src_gpu);
+            l.SetComputeRootUnorderedAccessView(3, dst_gpu);
+            l.Dispatch((run.len as u32).div_ceil(64), 1, 1);
+        }
     }
 }
 
@@ -1105,8 +1244,14 @@ void main() {
     #[path = "../mesh_one_tests.rs"]
     mod mesh_one_tests;
 
+    #[path = "../ahead_batch_tests.rs"]
+    mod ahead_batch_tests;
+
     #[path = "../card_budget_tests.rs"]
     mod card_budget_tests;
+
+    #[path = "../scoped_uav_tests.rs"]
+    mod scoped_uav_tests;
 
     #[path = "../send_own_warp_tests.rs"]
     mod send_own_warp_tests;
@@ -1153,7 +1298,7 @@ void main() {
                 }
                 debug_layer_tests::enable();
                 let mut device: Option<ID3D12Device> = None;
-                D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
+                crate::no_card::D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
                 let device = device?;
                 let debug = debug_layer_tests::messages(&device);
                 let queue: ID3D12CommandQueue = device
@@ -1342,7 +1487,7 @@ void main() {
                 },
                 ..Default::default()
             })?;
-            Ok(Clamp { root, pso })
+            Ok(Clamp { root, pso, runs: false })
         }
     }
 
@@ -2787,7 +2932,7 @@ void work() {
             // views are made in heaps that live as long as the rig.
             unsafe {
                 let mut device: Option<ID3D12Device> = None;
-                D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
+                crate::no_card::D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
                 let device = device?;
                 let desc = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
                     .and_then(|factory| {

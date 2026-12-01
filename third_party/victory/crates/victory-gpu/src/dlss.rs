@@ -271,6 +271,13 @@ fn init(device: &ID3D12Device) -> Option<Dlss> {
     })
 }
 
+/// Starts NGX now if not tried yet (`VICTORY_DLSS_EARLY`): whether DLSS is
+/// available.
+pub(crate) fn start(device: &ID3D12Device) -> bool {
+    let mut guard = DLSS.lock().unwrap_or_else(|e| e.into_inner());
+    guard.get_or_insert_with(|| init(device)).is_some()
+}
+
 /// Records DLSS over `inputs` into `list`; false if it could not (the caller
 /// stretches instead). The list's descriptor heaps and root state are the
 /// SDK's afterwards: the caller replays the title's.
@@ -279,7 +286,9 @@ pub(crate) fn record(
     list: &ID3D12GraphicsCommandList,
     inputs: &Inputs<'_>,
 ) -> bool {
-    let mut guard = DLSS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut guard) = crate::dlss_early::lock(&DLSS) else {
+        return false;
+    };
     let dlss = match guard.get_or_insert_with(|| init(device)) {
         Some(d) => d,
         None => return false,
@@ -340,8 +349,9 @@ pub(crate) fn record(
     }
     let p = dlss.params;
     if dlss.feature.as_ref().is_none_or(|f| f.key != key) {
+        let safe = crate::dlss_release::on();
         if let Some(old) = dlss.feature.take() {
-            if live {
+            if crate::dlss_release::old(live, safe) == crate::dlss_release::Old::Retire {
                 // A live change: lists in flight may still evaluate it.
                 dlss.retired.retire(old.handle as usize);
             } else {
@@ -372,7 +382,7 @@ pub(crate) fn record(
                 ?key,
                 "DLSS: no feature for these sizes; the upscale stays a stretch"
             );
-            if live {
+            if crate::dlss_release::refused(live, safe) == crate::dlss_release::Refused::StretchKey {
                 dlss.failed = Some(key);
             } else {
                 *guard = Some(None);

@@ -1,7 +1,9 @@
 //! (El1xr) Teleport: saved spots and the native that moves the player there. The set-coords native
 //! is not pinned offline; the finder ([`super::finder`]) names it in game by reading the player's
 //! position back, or `VICTORY_MOD_MENU_TP_NATIVE=<hash>:<slots>` names it at start. Until then
-//! the Go to row says so and calls nothing.
+//! the Go to row says so and calls nothing. With [`super::jump`]'s switch on, the native is pinned
+//! at start, Go to spot jumps (holds the player until the ground has loaded) and the spots are kept
+//! in [`spots_file`] across launches.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -98,8 +100,15 @@ pub fn save_script(call: &mut Native, args: &[u64]) -> Option<[u64; 4]> {
     let i = slot(args)?;
     let ped = player(call)?;
     let at = coords(call, ped)?;
-    SAVED.lock().unwrap_or_else(|e| e.into_inner())[i] = Some(at);
+    let all = {
+        let mut saved = SAVED.lock().unwrap_or_else(|e| e.into_inner());
+        saved[i] = Some(at);
+        *saved
+    };
     note(format!("teleport saved spot {} at {}", i + 1, show(at)));
+    if super::jump::on() {
+        keep_spots(&all);
+    }
     Some([1, 0, 0, 0])
 }
 
@@ -145,6 +154,64 @@ pub fn push(queue: &Queue, name: &'static str, script: super::queue::Script, spo
     })
 }
 
+/// Saved spot `n` (1-based).
+pub fn saved(n: usize) -> Option<[f32; 3]> {
+    (1..=SPOTS)
+        .contains(&n)
+        .then(|| SAVED.lock().unwrap_or_else(|e| e.into_inner())[n - 1])
+        .flatten()
+}
+
+/// The kept spots: `%LOCALAPPDATA%\victory\trainer_tp_spots.txt`.
+pub fn spots_file() -> Option<std::path::PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|b| {
+        std::path::PathBuf::from(b)
+            .join("victory")
+            .join("trainer_tp_spots.txt")
+    })
+}
+
+/// The spots as the file keeps them: one line each, `x,y,z` or `empty`.
+pub fn format_spots(spots: &[Option<[f32; 3]>; SPOTS]) -> String {
+    spots
+        .iter()
+        .map(|s| s.map_or_else(|| "empty".into(), |[x, y, z]| format!("{x},{y},{z}")))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub fn parse_spots(text: &str) -> [Option<[f32; 3]>; SPOTS] {
+    let mut spots = [None; SPOTS];
+    for (s, line) in spots.iter_mut().zip(text.lines()) {
+        *s = parse_xyz(line);
+    }
+    spots
+}
+
+fn keep_spots(spots: &[Option<[f32; 3]>; SPOTS]) {
+    let Some(p) = spots_file() else { return };
+    let r = p
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::write(&p, format_spots(spots)));
+    if let Err(e) = r {
+        tracing::warn!("mod menu: spots not kept in {} ({e})", p.display());
+    }
+}
+
+/// At start, with the switch on: the kept spots; the log line.
+pub fn load_spots() -> Option<String> {
+    let p = spots_file()?;
+    let text = std::fs::read_to_string(&p).ok()?;
+    let spots = parse_spots(&text);
+    *SAVED.lock().unwrap_or_else(|e| e.into_inner()) = spots;
+    Some(format!(
+        "teleport spots from {}: {}",
+        p.display(),
+        format_spots(&spots).replace('\n', "; ")
+    ))
+}
+
 /// Spot `spot` (1-based) as its rows show it.
 pub fn spot(spot: usize) -> String {
     let saved = SAVED.lock().unwrap_or_else(|e| e.into_inner())[spot - 1];
@@ -157,7 +224,11 @@ macro_rules! spot_rows {
             push(&super::QUEUE, "tp save", save_script, $n);
         }
         pub fn $goto(_: &str) {
-            push(&super::QUEUE, "tp goto", goto_script, $n);
+            if super::jump::on() {
+                super::jump::ask(super::jump::Want::Spot($n));
+            } else {
+                push(&super::QUEUE, "tp goto", goto_script, $n);
+            }
         }
         pub fn $get() -> String {
             spot($n)
@@ -215,6 +286,7 @@ pub fn to_script(call: &mut Native, _: &[u64]) -> Option<[u64; 4]> {
         return None;
     };
     let ped = player(call)?;
+    super::tp_tasks::before_teleport(call, ped);
     move_to(call, hash, slots, ped, to);
     let now = coords(call, ped)?;
     *LANDED.lock().unwrap_or_else(|e| e.into_inner()) = Some((to, now));
@@ -225,6 +297,15 @@ pub fn to_script(call: &mut Native, _: &[u64]) -> Option<[u64; 4]> {
         dist(now, to)
     ));
     Some([1, 0, 0, 0])
+}
+
+/// A jump's aim and landing, for [`take_landed`].
+pub fn set_landed(aim: [f32; 3], now: [f32; 3]) {
+    *LANDED.lock().unwrap_or_else(|e| e.into_inner()) = Some((aim, now));
+}
+
+pub fn set_landed_none() {
+    *LANDED.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 /// Where the last Teleport to aimed and landed; taken (the next read is `None` until another).
@@ -267,9 +348,22 @@ pub fn native_status() -> String {
     }
 }
 
+/// Tests that set the teleport native take this first (it is one per process).
+#[cfg(test)]
+pub(crate) static TEST_NATIVE: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kept_spots_read_back() {
+        let spots = [Some([-1.5, 2.25, 3.0]), None, Some([10.0, -20.0, 0.5])];
+        let text = format_spots(&spots);
+        assert_eq!(text, "-1.5,2.25,3\nempty\n10,-20,0.5");
+        assert_eq!(parse_spots(&text), spots);
+        assert_eq!(parse_spots(""), [None; SPOTS]);
+    }
 
     #[test]
     fn natives_parse_with_their_slot_count() {
@@ -300,6 +394,7 @@ mod tests {
 
     #[test]
     fn saved_spots_teleport_through_the_found_native_and_read_back() {
+        let _lock = TEST_NATIVE.lock().unwrap_or_else(|e| e.into_inner());
         let mut pos = [10.0f32, 20.0, 5.0];
         let ped = [0x11, 0x22];
         let mut seen = Vec::new();

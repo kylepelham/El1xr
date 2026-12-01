@@ -130,8 +130,19 @@ fn a_division_by_infinity_is_zero_with_its_sign_only_with_the_switch() {
         .iter()
         .flat_map(|&(q, d, n, _, _)| [q, d, n, 0])
         .collect();
-    for on in [false, true] {
-        let l = fixup_program(on);
+    // (hotswap) The third: the switch off as launched, on in a translation overlay
+    // (`VICTORY_HOT_SHADERS`), which must run as the switch on does, and leave it off after.
+    let overlay = std::sync::Arc::new(crate::hot::Overlay::new(vec![(
+        "VICTORY_DIV_INF_ZERO".into(),
+        Some("1".into()),
+    )]));
+    let hot = crate::hot::with(Some(&overlay), || fixup_program(false));
+    let plain = fixup_program(false);
+    let forced = fixup_program(true);
+    assert_eq!(hot.dxil, forced.dxil, "the overlay's translation is the switch's");
+    assert_ne!(plain.dxil, forced.dxil, "the switch changes the code");
+    assert_eq!(fixup_program(false).dxil, plain.dxil, "and the overlay is gone after");
+    for (on, l) in [(false, plain), (true, forced), (true, hot)] {
         let mut dxil = l.dxil;
         if let Ok(mut v) = super::validator::Validator::load(
             super::validator::Validator::default_path().as_deref(),

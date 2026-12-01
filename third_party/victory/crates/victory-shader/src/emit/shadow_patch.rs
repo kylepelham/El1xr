@@ -377,6 +377,29 @@ const V_ADD_NC_U32: u32 = 0x25;
 /// A marker's `slc` bit (MIMG dword 0 bit 25): its hit part gives the hit kind
 /// ([`super::glass_splice::Marker::front`]).
 pub(super) const MARKER_FRONT: u32 = 1 << 25;
+/// A marker's `glc` bit (MIMG dword 0 bit 13): the first hit found ends its query
+/// ([`super::glass_splice::Marker::any`], [`first_hit_only`]).
+pub(super) const MARKER_ANY: u32 = 1 << 13;
+
+/// Whether a walk's results read only whether each lane hit, so any opaque hit along the ray
+/// gives the same results as the closest: every result is a constant on a hit or on every
+/// lane, the lane masks, or the title's own straight code. The distance ([`Out::HitT`]: the
+/// title reads the shrunk maximum distance), indices, barycentrics, hit kind, the title's leaf
+/// test ([`Out::Prefix`]) and the primitive read the closest hit.
+pub(super) fn first_hit_only(outs: &[Out]) -> bool {
+    outs.iter().all(|o| {
+        matches!(
+            o,
+            Out::Hit(..)
+                | Out::Always(..)
+                | Out::Exec { .. }
+                | Out::Saved(_)
+                | Out::SaveExec(_)
+                | Out::Copy { .. }
+                | Out::Misses { .. }
+        )
+    })
+}
 
 pub(super) const ARM_VGPRS: u16 = (RAY_DWORDS + 2 * HIT_DWORDS) as u16;
 
@@ -475,10 +498,14 @@ pub(super) fn arm(w: &mut Vec<u32>, walk: &Walk<'_>, own: u8, structure: u8, cod
         .iter()
         .any(|o| matches!(o, Out::Contribution(_) | Out::Geometry(_) | Out::Index(..) | Out::Material(_)));
     let front = walk.outs.iter().any(|o| matches!(o, Out::HitKind(_) | Out::Front(_)));
+    let first_hit = super::shadow_splice::native_first_hit() && first_hit_only(walk.outs);
     let marker = |data, slot| {
         let mut m = marker(data, ray, slot);
         if front && data == hit {
             m[0] |= MARKER_FRONT;
+        }
+        if first_hit && data == hit {
+            m[0] |= MARKER_ANY;
         }
         m
     };

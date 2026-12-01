@@ -23,8 +23,9 @@ use super::{HostHeap, Kept, View, make};
 
 /// The switch (`VICTORY_LIST_VIEWS`; on only when `1`).
 pub(crate) fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| switch(std::env::var_os("VICTORY_LIST_VIEWS").as_deref()))
+    static ON: victory_core::settings::Live =
+        victory_core::settings::Live::new("VICTORY_LIST_VIEWS", |v| u64::from(switch(v.map(std::ffi::OsStr::new))));
+    ON.get_bool()
 }
 
 fn switch(value: Option<&std::ffi::OsStr>) -> bool {
@@ -159,15 +160,100 @@ impl HostHeap {
                     D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
                 )
             };
-            self.keep(index, views.made[&words].1.clone());
+            self.keep_listed(index, &views.made[&words].1);
             true
         })
     }
+
+    /// Slot `index` now views `kept`, which the thread's made views hold:
+    /// with [`keep_ref_on`], a reference is taken only when the slot holds
+    /// another (most slots of a list's tables already hold the same one).
+    fn keep_listed(&self, index: u32, kept: &Kept) {
+        match kept.as_ref().filter(|_| keep_ref_on()) {
+            Some(resource) => self.keep_ref(index, resource),
+            None => self.keep(index, kept.clone()),
+        }
+    }
+}
+
+/// (ProjectLeonida/mandy 01d7f7f7, the `keep_ref` part)
+/// `VICTORY_LIST_VIEWS_KEEP_REF=1` (live, off by default): a view copied
+/// from the thread's made views takes no COM reference of its resource
+/// when the slot already holds it (taken before and given back at once:
+/// two atomic changes of a count every recording thread changes; mandy:
+/// keep and COM counts 9 % of the list threads' samples).
+pub(crate) fn keep_ref_on() -> bool {
+    static ON: victory_core::settings::Live =
+        victory_core::settings::Live::flag("VICTORY_LIST_VIEWS_KEEP_REF");
+    ON.get_bool()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::core::Interface;
+
+    #[test]
+    fn keep_ref_is_live_and_defaults_off() {
+        victory_core::settings::check_live("VICTORY_LIST_VIEWS_KEEP_REF", "1", keep_ref_on, false, true);
+    }
+
+    /// On or off, a slot ends holding what it was given (the one it held
+    /// before retired), and a keep of what it holds leaves the slot as it
+    /// was. Prints the cost of a keep of the same resource off and on.
+    /// (Reference counts are not compared: other tests' retires let go of
+    /// earlier references at any time.)
+    #[test]
+    fn keep_listed_holds_like_keep() {
+        let Some(h) = crate::host::host() else { return };
+        let Some(heap) = HostHeap::new(false, 16) else { return };
+        let (a, _) = h.shared_buffer(256).unwrap();
+        let (b, _) = h.shared_buffer(256).unwrap();
+        let slot = heap.dynamic(9).unwrap();
+        let held = |s: u32| heap.kept[s as usize].lock().unwrap().as_ref().map(Interface::as_raw);
+        let mut per_keep = Vec::new();
+        for value in ["", "1"] {
+            if std::env::var_os("VICTORY_LIST_VIEWS_KEEP_REF").is_none() {
+                victory_core::settings::set("VICTORY_LIST_VIEWS_KEEP_REF", value).unwrap();
+            }
+            let kept_a: Kept = Some(a.clone());
+            heap.keep_listed(slot, &kept_a);
+            assert_eq!(held(slot), Some(a.as_raw()));
+            // Eight recording threads, a slot each, all holding `a`.
+            const THREADS: u32 = 8;
+            const N: u32 = 100_000;
+            for t in 1..=THREADS {
+                heap.keep_listed(slot + t, &kept_a);
+            }
+            let started = std::time::Instant::now();
+            std::thread::scope(|s| {
+                for t in 1..=THREADS {
+                    let (heap, kept_a) = (&heap, &kept_a);
+                    s.spawn(move || {
+                        for _ in 0..N {
+                            heap.keep_listed(slot + t, kept_a);
+                        }
+                    });
+                }
+            });
+            per_keep.push(started.elapsed().as_nanos() as f64 / f64::from(N));
+            for t in 1..=THREADS {
+                assert_eq!(held(slot + t), Some(a.as_raw()));
+                heap.keep_listed(slot + t, &None);
+            }
+            assert_eq!(held(slot), Some(a.as_raw()), "the same again");
+            heap.keep_listed(slot, &Some(b.clone()));
+            assert_eq!(held(slot), Some(b.as_raw()));
+            heap.keep_listed(slot, &None);
+            assert_eq!(held(slot), None);
+            drop(kept_a);
+        }
+        if std::env::var_os("VICTORY_LIST_VIEWS_KEEP_REF").is_none() {
+            victory_core::settings::set("VICTORY_LIST_VIEWS_KEEP_REF", "").unwrap();
+        }
+        heap.release_many(heap.id(), &[(slot, 9)]);
+        eprintln!("keep of the resource a slot holds, 8 threads: {:.1} ns off, {:.1} ns on", per_keep[0], per_keep[1]);
+    }
 
     #[test]
     fn the_switch_is_off_unless_one() {

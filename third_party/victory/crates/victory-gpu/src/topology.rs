@@ -143,12 +143,14 @@ pub fn discover() -> &'static Placement {
 pub fn pin_hot(what: &str) {
     crate::priority::helper();
     pin(what, true);
+    crate::ccd_split::register(what);
 }
 
 /// Prefers the other sets for the calling bulk worker. Once per thread;
 /// nothing without the switch.
 pub fn pin_background(what: &str) {
     pin(what, false);
+    crate::ccd_split::register(what);
 }
 
 fn pin(what: &str, hot: bool) {

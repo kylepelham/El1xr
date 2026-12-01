@@ -2850,6 +2850,67 @@ fn guarded_readfirstlane_in_halves_mode_runs_correctly_and_halves_barriers() {
     }
 }
 
+/// `VICTORY_EXCHANGE_JOIN=1` (crbns/victory-tapin `9088449a`): packs `(has, mine)`
+/// of a guarded `v_readfirstlane_b32` into one 4-dword exchange (2 barriers instead of 4)
+/// independently of `VICTORY_WAVE_COLLAPSE=1`.
+#[test]
+fn exchange_join_halves_first_lane_barriers_independently() {
+    let mut w = vec![
+        vop2(0x1B, 2, k(63), 0), // v_and_b32 v2, 63, v0
+        vop2(0x25, 4, k(10), 2), // v_add_nc_u32 v4, 10, v2
+    ];
+    w.extend(vop3(0x360, 5, v(4), k(33)));
+    w.extend([
+        sop1(0x04, 24, EXEC), // s_mov_b64 s[24:25], exec
+        vopc(0xD1, k(39), 2), // v_cmpx_lt_u32 exec, 39, v2: lanes 40-63 only
+        vop1(0x02, 6, v(4)),  // v_readfirstlane_b32 s6, v4 -> 50
+        sop1(0x04, EXEC, 24), // s_mov_b64 exec, s[24:25]
+        vopc(0xD1, k(19), 2), // v_cmpx_lt_u32 exec, 19, v2: lanes 20-63
+        vop1(0x02, 7, v(4)),  // v_readfirstlane_b32 s7, v4 -> 30
+        sop1(0x04, EXEC, 24), // s_mov_b64 exec, s[24:25]
+        vop1(0x01, 6, 6),
+        vop1(0x01, 7, 7),
+        vop1(0x01, 5, 5),
+    ]);
+    w.extend(stores([5, 6, 7, 4]));
+    let native = native_with(&w, true, 64, 0);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+    let st = structure::structure_wide(&p, &HashSet::new()).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let run = |join: bool| {
+        let old_wave = lower::TEST_HOST_WAVE.replace(Some(32));
+        let old_pairs = super::TEST_PAIRS.replace(Some(false));
+        let old_collapse = super::TEST_COLLAPSE.replace(Some(false));
+        let old_join = lower::TEST_EXCHANGE_JOIN.replace(Some(join));
+        let out = lower::lower(&lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        });
+        lower::TEST_EXCHANGE_JOIN.set(old_join);
+        super::TEST_COLLAPSE.set(old_collapse);
+        super::TEST_PAIRS.set(old_pairs);
+        lower::TEST_HOST_WAVE.set(old_wave);
+        out.expect("halves shader should lower")
+    };
+    let off = run(false);
+    let on = run(true);
+    // Two guarded first-lane exchanges: 4 -> 2 barriers each = 4 fewer barriers total.
+    assert_eq!(off.barrier_modes.len(), on.barrier_modes.len() + 4);
+    if let Ok(mut validator) =
+        validator::Validator::load(validator::Validator::default_path().as_deref())
+    {
+        validator.validate(&mut on.dxil.clone()).unwrap();
+    }
+}
+
 /// 64 threads (one console wave): `if (t < s0) { if (t < s1) { n = WaveActiveCountBits(t ==
 /// s2); store n ? 2 : 1 } }`, the inner skip (`s_cbranch_execz`) ending at the outer one's
 /// join as the cascade-shadow rasters' inner skip ends with their outer one, or (`own_join`)
@@ -2959,4 +3020,60 @@ fn a_count_behind_a_skip_that_ends_with_an_outer_one_takes_the_wave_wide_form() 
     let p = ir::build(&looped.code, looped.wave64, looped.vgprs).expect("ir::build");
     assert!(ir::deep_skip_holds(&p, the_count(&p)));
     assert_eq!(wide_auto_taken(&looped, true).0, Some(false), "a barrier in the loop: not taken");
+}
+
+/// After trustno1-coder/VIctory-NVIDIA #3917 (issue #3916): in a group of 96 threads the
+/// second console wave has lanes 64..95 only; `s_not_b64` of a compare's mask sets the bits of
+/// its missing lanes 96..127 too, and `s_bcnt1_i32_b64` counts them (64 for `s0` = 0), while
+/// `s_andn2_b64 exec, vcc` sets none of them. The whole translation on a host of 32-lane waves,
+/// with `VICTORY_MASK_PARTIAL_GROUP=1` (off: the complement counts 32 there).
+#[test]
+fn a_mask_complement_in_a_group_of_96_counts_the_missing_lanes() {
+    let words = [
+        0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
+        0xBE8C_086A, // s_not_b64 s[12:13], vcc
+        0xBE8E_100C, // s_bcnt1_i32_b64 s14, s[12:13]
+        0x8A90_6A7E, // s_andn2_b64 s[16:17], exec, vcc
+        0xBE92_1010, // s_bcnt1_i32_b64 s18, s[16:17]
+        0x7E0C_020E, // v_mov_b32 v6, s14
+        0x7E10_0212, // v_mov_b32 v8, s18
+        0x340E_0083, // v_lshlrev_b32 v7, 3, v0
+        0xE070_1000,
+        0x8002_0607, // buffer_store_dword v6, v7, s[8:11], 0 offen
+        0xE070_1004,
+        0x8002_0807, // buffer_store_dword v8, v7, s[8:11], 0 offen offset:4
+    ];
+    let native = native_of(&words, true, 96);
+    let p = crate::spill::build(&native).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let container = crate::dxbc::Container { digest: [0; 16], version: (0, 0), parts: Vec::new() };
+    let translated = |on: bool| {
+        let was = lower::TEST_HOST_WAVE.replace(Some(32));
+        let partial = lower::mask_elsewhere::PARTIAL_HERE.replace(Some(on));
+        lower::take_needs();
+        let r = super::emit(&container, &native, &p, &st, &io, &res);
+        lower::take_needs();
+        lower::mask_elsewhere::PARTIAL_HERE.set(partial);
+        lower::TEST_HOST_WAVE.set(was);
+        r.expect("translated")
+    };
+    let (off, on) = (translated(false), translated(true));
+    assert!(off.dxil != on.dxil, "the switch changes the translation");
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for s0 in [0u32, 20, 70, 96] {
+        let Some(out) = whole_uav(&on, [s0, 0], 256) else {
+            return;
+        };
+        for t in 0..96usize {
+            let wave = t / 64 * 64;
+            let not = (0..64).filter(|&l| !(wave + l < 96 && (s0 as usize) > wave + l)).count() as u32;
+            let andn2 = (0..64).filter(|&l| wave + l < 96 && (s0 as usize) <= wave + l).count() as u32;
+            assert_eq!([out[2 * t], out[2 * t + 1]], [not, andn2], "thread {t}, s0 {s0}");
+        }
+    }
+    // Off: as before, the complement misses the lanes past the group.
+    let old = whole_uav(&off, [0, 0], 256).expect("ran once");
+    assert_eq!(old[2 * 64], 32, "switch off, thread 64");
 }

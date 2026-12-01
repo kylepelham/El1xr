@@ -105,6 +105,16 @@
   Optional. Isolated data directory for saves and persistent local storage (VICTORY_DATA_DIR). Set before -Override so
   -Override @{ VICTORY_DATA_DIR = '...' } still wins.
 
+.PARAMETER FreezeGuard
+  Optional. Turns on the freeze guard (freezeguard #514): VICTORY_FREEZE_GUARD=1, VICTORY_FREEZE_GUARD_KEY=ctrl+alt+end
+  and VICTORY_FREEZE_GUARD_RESUME=1, each also settable on its own (settings file, -Override). A watcher
+  (`victory guard`) runs beside the game: when no frame and no shader or pipeline work came for 30 s
+  (VICTORY_FREEZE_GUARD_S) it saves a minidump, the log's last lines and the memory figures in
+  %LOCALAPPDATA%\victory\freezeguard\freeze-<time> (VICTORY_FREEZE_GUARD_DIR), then asks: start the game
+  again, end it, or wait (VICTORY_FREEZE_GUARD_RESTART_S=<s>: starts again by itself). Ctrl+Alt+End ends a
+  frozen game at once. After a restart it offers to go back where the player was. The game's log is also
+  written to game.log in that folder.
+
 .PARAMETER TitleArgs
   Optional. Arguments forwarded to the title executable after `--` (e.g. -TitleArgs @('-skipToIIS')).
 
@@ -122,6 +132,21 @@
   Optional. NVIDIA DLSS frame generation through Streamline (VICTORY_FRAME_GEN=dlss): about 44 presented fps from
   22 real in batch 5. The menu's Frame generation = dlss does the same at the next launch. Either way the launcher
   adds what it needs when unset: VICTORY_CAMERA_CAPTURE=1, VICTORY_DLSSG_EVERY_FRAME=1 and VICTORY_STREAMLINE_DIR.
+
+.PARAMETER FrameGenMult
+  Optional. Frame generation multiplier, 2 to 6 or auto (VICTORY_FRAME_GEN_MULT); implies -FrameGen. Never above what
+  the card can do: an RTX 40 shows 2x whatever is asked, an RTX 50 up to 6x; auto is Dynamic Multi Frame Generation to
+  the display refresh where the card and driver have it. Live: the menu's Frame generation multiplier changes it in game.
+  Set before -Override, so -Override @{ VICTORY_FRAME_GEN_MULT = '2' } still wins.
+
+.PARAMETER Fps60
+  Optional. The card-time preset for 60 fps (job upscale60): the title's 3D scene drawn at half the output's width and
+  height and NVIDIA DLSS restoring the picture (VICTORY_UPSCALE=dlss, VICTORY_UPSCALE_QUALITY=performance: 1920x1080
+  at 4K output instead of the title's 2560x1440), DLSS model K (VICTORY_DLSS_PRESET=k) and NIS sharpening after DLSS
+  (VICTORY_SHARPEN=0.3), and the title's own 30 fps cap lifted to 60 with game time kept at real speed
+  (VICTORY_SIM_TARGET_FPS=60, physdetach; without it nothing passes 30). The CPU side still limits the frame rate.
+  Set after the settings file and before -Override, so -Override @{ VICTORY_UPSCALE_QUALITY = 'ultra_performance' }
+  goes lower and still wins.
 
 .PARAMETER StreamlineDir
   Optional. Folder with the Streamline DLLs (sl.interposer.dll); default: a vendor\streamline\bin\x64 folder next to
@@ -146,7 +171,7 @@ param(
     [switch]$AutoA,
     [switch]$FrametimeDump,
     [switch]$Diag,
-    [ValidateSet('release', 'release-lto')][string]$CargoProfile = 'release',
+    [ValidateSet('release', 'release-lto', 'release-dev')][string]$CargoProfile = 'release',
     [switch]$SkipBuild,
     [string]$SkipPipelines,
     [switch]$NoTunedSettings,
@@ -156,11 +181,14 @@ param(
     [switch]$BatchCardRehash,
     [switch]$Quality,
     [switch]$Mute,
+    [switch]$Fps60,
     [switch]$SkipIntro,
     [ValidateSet('windowed', 'borderless')][string]$WindowMode,
     [switch]$FrameGen,
+    [ValidateSet('2', '3', '4', '5', '6', 'auto')][string]$FrameGenMult,
     [string]$StreamlineDir,
     [string]$DataDir,
+    [switch]$FreezeGuard,
     [string[]]$TitleArgs = @(),
     [hashtable]$Override = @{}
 )
@@ -191,13 +219,25 @@ if ($useDiag) {
     $profileArgs = @('--profile', $CargoProfile, '-p', 'victory')
     $exe = Join-Path $target "$CargoProfile\victory.exe"
 } else {
-    $profileArgs = @('--release', '-p', 'victory')
+    # (quickresume #533) victory_engine.dll beside victory.exe, for VICTORY_QUICKRESUME_ENGINE=1.
+    $profileArgs = @('--release', '-p', 'victory', '-p', 'victory-engine')
     $exe = Join-Path $target 'release\victory.exe'
 }
 
 # Always ask cargo unless -SkipBuild is passed: cargo does nothing when victory.exe is current, and rebuilds it after
 # a pull that changes third_party/victory (an old victory.exe would ignore the settings the new tree reads).
 Write-Host 'El1xr by Bone/Nevaa, running on VIctory (Marvisak and contributors).'
+# Windows resets the GPU after 2 s without a response (TDR); some of the title's GPU work (shader warm-up, the BVH
+# builder, long compute chains) can run longer on the first frames, which ends the run with DXGI_ERROR_DEVICE_HUNG
+# (0x887A0006). 10 s is what the maintainers run with.
+$tdrKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers'
+$tdr = (Get-ItemProperty -LiteralPath $tdrKey -Name TdrDelay -ErrorAction SilentlyContinue).TdrDelay
+if ($null -eq $tdr -or $tdr -lt 10) {
+    Write-Warning ("GPU timeout (TdrDelay) is $(if ($null -eq $tdr) { 'the Windows default of 2 s' } else { "$tdr s" }): " +
+        'a long GPU stall can end the game with DXGI_ERROR_DEVICE_HUNG (0x887A0006). To raise it to 10 s, run in an ' +
+        'administrator PowerShell, then reboot: ' +
+        "Set-ItemProperty '$tdrKey' TdrDelay 10 -Type DWord; Set-ItemProperty '$tdrKey' TdrDdiDelay 10 -Type DWord")
+}
 if ($SkipBuild) {
     if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
         throw "-SkipBuild requested but '$exe' does not exist (build it first with dev.py build or cargo build)."
@@ -217,6 +257,12 @@ if ($SkipBuild) {
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed (exit code $LASTEXITCODE)." }
 }
 
+# Every variable from here on goes into this PowerShell's own environment for victory.exe: a second run in the same
+# console would inherit them (-Dred would leave DRED on). They are put back as they were when the script ends.
+$envBefore = @{}
+Get-ChildItem Env: | ForEach-Object { $envBefore[$_.Name] = $_.Value }
+try {
+
 # No victory.toml is needed: VIctory reads the game folder from VICTORY_GAME_DIR.
 $env:VICTORY_GAME_DIR = $GameDir
 # Neptune's Discord Rich Presence stays off (our copy also needs VICTORY_DISCORD=1 to turn it on).
@@ -225,6 +271,9 @@ $env:VICTORY_DISCORD = '0'
 # our copy (texback.rs); without it they read memory nothing wrote and boats sit on the sea bed. Linear layouts only
 # (VICTORY_TEXTURE_BACK_MODES left unset): the height maps are linear, XOR modes turned the water to foam.
 $env:VICTORY_OCEAN_READBACK = '1'
+# The six one-wave scene kernels' wave-wide form (emit/mod.rs is_scene_kernel) was the code default from
+# 05769baa until the second audit (#5) made it opt-in; every run, tuned or not, keeps it as it was.
+$env:VICTORY_SCENE_KERNEL_WIDE = '1'
 if (-not $NoTunedSettings) {
     # Neptune (VIctory Edit.) 2026-11-25c, play.ps1, Series X path. Its VICTORY_WAVE_OWN_LDS_GROUPS is left out: no code
     # of this tree reads it (Neptune's shader translator, from soldsawn/victory-nvidia-8gb, dropped that wave rule).
@@ -269,7 +318,6 @@ if (-not $NoTunedSettings) {
         VICTORY_CARD_BUFFERS_MB          = '1536'
         VICTORY_CARD_WINDOW_UPLOAD       = '1'
         VICTORY_DROP_DXIL                = '1'
-        VICTORY_DESC_DATA                = '1'         # shaders that read a descriptor as data translate
         VICTORY_VRAM_IDLE_MS             = '8000,2000,1000'    # an unused texture is kept 8 s while the card has room
         VICTORY_TEXTURE_ROOM_PERCENT     = '93'        # textures use up to 93 % of the card's room
         VICTORY_HEAP_PASS_DIRTY          = '1'         # the heap pass looks only at slots marked since its last pass
@@ -403,8 +451,63 @@ if (-not $NoTunedSettings) {
         VICTORY_SCC_SIGNED_ADD           = '1'         # bug phase (#398): signed overflow SCC on s_add_i32/s_sub_i32/s_addk_i32 (tn1 #1421, 7 shaders)
         VICTORY_WAVE_PROVENANCE          = '1'         # bug phase (#398): track VGPR source-lane provenance in whole-wave symbolic simulation (tn1 #1885)
         VICTORY_WATER_VBUFFER_MISS       = '1'         # bug phase (#385 r2): run CS_RaytraceVBuffer clean miss after CS_RayPrePass_Water* (fixes water blotches & restores near-water sky reflections)
+        VICTORY_SAMPLE_MASK_X            = '1'         # bug phase (#404): honor OMSetSampleMaskX 2x2 quad dithering + PSO reset (565-850 calls/f; fixes foliage/LOD cross-fade)
+        VICTORY_COPY_DEST_KEEP           = '1'         # bug phase (#404): keep GPU copy destinations from late CPU uploads (33,942 blocked; fixes printed shirt / BC3 decals)
+        VICTORY_FILTER_3D                = '1'         # bug phase (#404): 8-tap trilinear 3D LUT in PS_CompositeNMB (sky colors 1.6k-3.7k -> 12.2k; fixes green/magenta banding)
+        VICTORY_AMBIENT_ALPHA            = '1'         # bug phase (#404): bound 32x16x64 transparent/particle frustum volume (eliminates indoor floating white particle specks)
+        VICTORY_CLAMP_NO_GLOBAL_UAV      = '1'         # batch 6 (#405): drop redundant global NULL UAV barrier after record_clamp_as (-1.2 to -2.6 ms gpu_busy, -9 ms cw_p99)
+        VICTORY_INDIRECT_WIDE            = '1'         # batch 7 (r15 #3, trustno1 #2045): indirect dispatches over 65,535 groups run in full (dark blocks at 1440p/4K on NVIDIA; dock pair clean, gpu_busy -2.8 ms)
+        VICTORY_BCPACK_BC7_FIX           = '1'         # batch 7 (#415, tn1 f9de61c5 / mandy b589e0fe): BCPack BC7 dictionary indices read in order (73% of BC7 blocks wrong upstream; dock pair clean)
+        VICTORY_PRESENT_SMOOTH_READY     = '2'         # no smoothing hold before the first world frame: boot ~4.6 s shorter (itspeed r3)
+        VICTORY_FAULT_TRUST              = '1'         # batch 9 live ABAB: title-thread fault time -22..34%
+        VICTORY_DS_MARK                  = '1'         # batch 9: with FAULT_TRUST/REFRESH_GAPS
+        VICTORY_REFRESH_GAPS             = '1'         # batch 9: with FAULT_TRUST/DS_MARK
+        VICTORY_TABLE_VIEW_CACHE         = '1'         # batch 9: binding -7 ms/frame summed, no stale PNGs
+        VICTORY_TABLE_VIEW_CACHE_BUFFERS = '1'         # batch 9: with TABLE_VIEW_CACHE
+        VICTORY_TABLE_VIEW_MEMO          = '1'         # batch 9: with TABLE_VIEW_CACHE
+        VICTORY_TABLE_VIEW_MEMO_KEEP     = '1'         # batch 9: with TABLE_VIEW_CACHE
+        VICTORY_PRELUDE_SEND             = '1'         # batch 9: run_other -1.5 ms, 0 prelude waits (needs SEND_THREAD)
+        VICTORY_REAP_IDLE                = '1'         # batch 9: idle staging/twins dropped on the reaper
+        VICTORY_SYNC_SHADOW              = '1'         # batch 9 restart arm: heap-sync skips unchanged blocks (records 84,961 -> 346 fingerprinted, guard wait 2.6-3.9 -> 1.7 ms)
+        VICTORY_TEXTURE_HASH_BACKOFF     = '16'        # batch 10 KEEP: hash-behind 5.09 -> 0.46 ms/frame, 0 textures found changed
+        VICTORY_STAGING_ZERO_SKIP        = '1'         # batch 10 KEEP: zeroing a taken buffer 0.6-0.76 -> 0 ms/frame
+        VICTORY_ASK_GAP_COST             = '1'         # batch 10 KEEP: ask_once 5.4 -> 5.0 ms, pages walked -3.5%
+        VICTORY_READ_BACK_POOL           = '1'         # batch 10 KEEP: committed creations on title threads 172 -> 0 per window
+        VICTORY_MERGE_SUBMISSIONS        = '1'         # batch 10 KEEP: batch_flush -1.2..-1.7 ms in four OFF/ON pairs, no visual change
+        VICTORY_ALIAS_DIRECT             = '1'         # batch 10 KEEP (picked at boot): alias copies 1.45-1.61 -> 0.50-0.61 ms card time
+        VICTORY_CARD_SKIP_COMPARE        = '1'         # cardbatch r2 live ABAB: card check 2.28 -> 1.84 ms, ours 7.16 -> 6.85 ms, PNGs clean
+        VICTORY_RESIDENT_LINE_SKIP       = '1'         # hitchfree r3: no 30 s whole-address-space walk (0.9-1.7 s each; hitches 3.2x denser inside walks); diag line only
+        VICTORY_SIM_MAX_STEP_MS          = '100'       # physdetach r3: frames under 15 fps keep game speed (ABAB 0.92/0.89 -> 0.97/0.98)
+        VICTORY_TRAINER_TELEPORT         = '1'         # modux r1: F8 Teleport tab works without Find (map marker, places, saved spots kept across launches)
+        VICTORY_TRAINER_VMCALL           = '1'         # modmenu r28/r29: F8 Spawn ped / Spawn vehicle run on a script thread (proven 27a/27c)
+        VICTORY_HELPERS_ANY_CORE         = '1'         # submitpipe: refresh helpers on any core (ABAB flush wait -1.3/-1.8 ms, fps 17.5 -> 22.4)
+        VICTORY_MEMO_TEXTURE_GEN         = '1'         # tablereuse r2: a texture let-go stales only its memo entries (ABAB -6..-23% us/bind)
+        VICTORY_PHOTO_SAVE               = '1'         # photomode #502: Photo Studio (hold A) saves to Pictures\GTA VI (pair OFF 162120066 'screenshot not taken' / ON 162120077 two 3840x2160 PNGs, no HUD)
+        VICTORY_MEMO_WIDE                = '1'         # tablereuse r3: 64k-slot per-thread view memo (wraps -90%, misses -2..-5 pts)
+        VICTORY_SIM_FREE_STEP            = '1'
+        VICTORY_SHADER_KEY_NORMAL        = '1'
+        VICTORY_PIPELINE_COMPILE_NO_WAIT = '1'
+        VICTORY_PIPELINE_COMPILE_NO_WAIT_BACKLOG = '200'
+        VICTORY_VIEW_CACHE_FAST          = '1'
+        VICTORY_WATCHDOG_S               = '300'
+        VICTORY_RAMLINE_BESIDE           = '1'
+        VICTORY_HEAP_PASS_CAP            = '2048'
+        VICTORY_HEAP_PASS_CAP_INDEX      = '1'
+        VICTORY_SWEEP_ASYNC              = '1'
         VICTORY_MENU                     = '1'         # in-game settings menu: F9 (or View+Menu held 1 s); inert while closed
         VICTORY_MENU_PLAYER              = '1'         # F9 opens the player menu (Display/Performance/Game); the full menu is under Advanced
+        VICTORY_TRAINER_DIRECT           = '1'         # modmenu r27-r33: spawns, weapons give/equip/swap, god, wanted clear through the game's own calls (proven r32/r33 PNGs)
+        VICTORY_TRAINER_EXTRAS           = '1'         # modmenu r28: repair, never wanted, fast run, next weather rows
+        VICTORY_TRAINER_NEVER_FLAG       = '1'         # modmenu r32: never wanted holds (r33: stars stayed gone 37 s)
+        VICTORY_TRAINER_PLACE            = '1'         # modmenu r34/r35: spawned vehicles on dry land or the nearest road, wheels down
+        VICTORY_MENU_V2                  = '1'         # modux r4-r7: F8 menu v2 (categories, search, favourites, weapons with the 9-slot limit)
+        VICTORY_RT_REFLECT_BOUND         = '1'         # rtfrost: with RT on, keeps the reflection bounds (ABAB 195050759: white frost on floors gone)
+        VICTORY_PRIORITY_LIVE            = '1'         # base.env KEEP: thread priorities follow the switches while running
+        VICTORY_SHADOW_FAST              = '1'         # base.env KEEP (ABAB in STATE 2026-11-30)
+        VICTORY_KEEP_PER_LIST            = '1'         # base.env KEEP (ABAB in STATE 2026-11-30)
+        VICTORY_REAL_OCCLUSION_STRICT    = '1'         # auditfix r6: overlapping occlusion queries no longer cut short (320-394 per segment -> 0), visible objects no longer culled; fps same
+        VICTORY_REFUSAL_RELIEF           = '1'         # lowmem r26: on an out-of-memory refusal, pools free their empty blocks (no-op until memory runs out)
+        VICTORY_UPLOAD_REFUSAL_SURVIVE   = '1'         # lowmem r28: a refused upload steps down and retries within 150 ms a frame (2 s cool-down) instead of ending the run; no-op in play (ABAB 190138500)
     }
     foreach ($name in $tuned.Keys) {
         Set-Item -Path "Env:$name" -Value $tuned[$name]
@@ -444,8 +547,24 @@ if ($settingsFile -and $settingsFile -ne 'none' -and (Test-Path -LiteralPath $se
         Set-Item -Path "Env:$name" -Value $value
     }
 }
+# rtbudget (#460): VICTORY_RAYMISS_LEAVE_OUT is for ray tracing off (sky grain under BVH_NO_HIT); with ray tracing on
+# it would leave traced metal and glass black (trustno1 #3058) should the builder stop. -Override still wins.
+if ($env:VICTORY_RAY_TRACING -in @('on', 'native')) {
+    Remove-Item -Path Env:VICTORY_RAYMISS_LEAVE_OUT -ErrorAction SilentlyContinue
+}
 if ($Mute) {
     $env:VICTORY_MUTE = '1'
+}
+if ($Fps60) {
+    $env:VICTORY_UPSCALE = 'dlss'
+    $env:VICTORY_UPSCALE_QUALITY = 'performance'
+    $env:VICTORY_DLSS_PRESET = 'k'
+    $env:VICTORY_SHARPEN = '0.3'
+    $env:VICTORY_SIM_TARGET_FPS = '60'
+}
+if ($FrameGenMult) {
+    $FrameGen = $true
+    $env:VICTORY_FRAME_GEN_MULT = $FrameGenMult
 }
 if ($FrameGen) {
     $env:VICTORY_FRAME_GEN = 'dlss'
@@ -478,6 +597,11 @@ if ($WindowMode) {
 }
 if ($PSBoundParameters.ContainsKey('DataDir') -and $DataDir) {
     $env:VICTORY_DATA_DIR = $DataDir
+}
+if ($FreezeGuard) {
+    $env:VICTORY_FREEZE_GUARD = '1'
+    if (-not $env:VICTORY_FREEZE_GUARD_KEY) { $env:VICTORY_FREEZE_GUARD_KEY = 'ctrl+alt+end' }
+    $env:VICTORY_FREEZE_GUARD_RESUME = '1'
 }
 foreach ($name in $Override.Keys) {
     if ($name -notlike 'VICTORY_*') { throw "-Override takes VICTORY_* names only: '$name'." }
@@ -579,16 +703,67 @@ if ($NoGame) {
     exit 0
 }
 
+$titleTail = @()
+if ($TitleArgs.Count -gt 0) { $titleTail = @('--') + $TitleArgs }
+
+# (freezeguard #514) The freeze guard's watcher beside the game: a separate process, since a frozen game
+# cannot save itself. Off unless VICTORY_FREEZE_GUARD=1 or VICTORY_FREEZE_GUARD_KEY is set.
+$guard = $null
+$guardKey = $env:VICTORY_FREEZE_GUARD_KEY -and $env:VICTORY_FREEZE_GUARD_KEY -ne '0'
+if ($env:VICTORY_FREEZE_GUARD -eq '1' -or $guardKey) {
+    if (-not $env:VICTORY_FREEZE_GUARD_DIR) {
+        $env:VICTORY_FREEZE_GUARD_DIR = Join-Path $env:LOCALAPPDATA 'victory\freezeguard'
+    }
+    $guardDir = $env:VICTORY_FREEZE_GUARD_DIR
+    New-Item -ItemType Directory -Force -Path $guardDir | Out-Null
+    $gameLog = Join-Path $guardDir 'game.log'
+    $guard = Start-Process -FilePath $exe -PassThru -WindowStyle Minimized `
+        -ArgumentList @('guard', '--launcher', $PID, '--log', "`"$gameLog`"", '--dir', "`"$guardDir`"")
+    Write-Host "Freeze guard: watching (window 'victory guard', folder $guardDir)$(if ($guardKey) { "; $($env:VICTORY_FREEZE_GUARD_KEY) ends the game at once" })"
+}
+
 $prevErrorAction = $ErrorActionPreference
 try {
     $ErrorActionPreference = 'Continue'
-    if ($TitleArgs.Count -gt 0) {
-        $titleTail = @('--') + $TitleArgs
-        & $exe run $gameExe --execute @titleTail
-    } else {
-        & $exe run $gameExe --execute
-    }
+    do {
+        $again = $false
+        if ($guard) {
+            Remove-Item -LiteralPath (Join-Path $guardDir 'relaunch') -ErrorAction SilentlyContinue
+            # The game's log goes on to the console (or the caller's file) and into game.log for the evidence.
+            $logWriter = New-Object System.IO.StreamWriter($gameLog, $false, (New-Object System.Text.UTF8Encoding($false)))
+            $logWriter.AutoFlush = $true
+            try {
+                & $exe run $gameExe --execute @titleTail 2>&1 | ForEach-Object { $line = "$_"; $logWriter.WriteLine($line); $line }
+                $code = $LASTEXITCODE
+            } finally {
+                $logWriter.Dispose()
+            }
+            if (Test-Path -LiteralPath (Join-Path $guardDir 'relaunch')) {
+                $again = $true
+                $position = Join-Path $guardDir 'position.txt'
+                if ($env:VICTORY_FREEZE_GUARD_RESUME -eq '1' -and (Test-Path -LiteralPath $position)) {
+                    Copy-Item -LiteralPath $position -Destination (Join-Path $guardDir 'resume.txt') -Force
+                }
+                Copy-Item -LiteralPath $gameLog -Destination (Join-Path $guardDir 'game.before-freeze.log') -Force
+                Write-Host 'Freeze guard: the game froze and was ended; starting it again...'
+            }
+        } else {
+            & $exe run $gameExe --execute @titleTail
+            $code = $LASTEXITCODE
+        }
+    } while ($again)
 } finally {
     $ErrorActionPreference = $prevErrorAction
+    if ($guard -and -not $guard.HasExited) { Stop-Process -Id $guard.Id -ErrorAction SilentlyContinue }
 }
-exit $LASTEXITCODE
+$launcherExit = $code
+} finally {
+    Get-ChildItem Env: | Where-Object { -not $envBefore.ContainsKey($_.Name) } |
+        ForEach-Object { Remove-Item -LiteralPath "Env:$($_.Name)" -ErrorAction SilentlyContinue }
+    foreach ($name in @($envBefore.Keys)) {
+        if ([Environment]::GetEnvironmentVariable($name) -cne $envBefore[$name]) {
+            Set-Item -LiteralPath "Env:$name" -Value $envBefore[$name]
+        }
+    }
+}
+exit $launcherExit

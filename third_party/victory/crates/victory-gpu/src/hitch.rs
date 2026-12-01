@@ -29,6 +29,8 @@
 mod cpu;
 #[cfg(windows)]
 pub(crate) mod stacks;
+#[cfg(windows)]
+pub(crate) mod stall_stacks;
 
 use std::cell::Cell;
 use std::sync::Mutex;

@@ -328,7 +328,7 @@ fn modules() -> Vec<(u64, u64, String)> {
     out
 }
 
-fn name_of(thread: HANDLE) -> String {
+pub(crate) fn name_of(thread: HANDLE) -> String {
     let mut name = std::ptr::null_mut();
     // SAFETY: the system allocates the string; we free it with LocalFree.
     unsafe {
@@ -342,7 +342,7 @@ fn name_of(thread: HANDLE) -> String {
     }
 }
 
-fn start_of(thread: HANDLE) -> usize {
+pub(crate) fn start_of(thread: HANDLE) -> usize {
     let mut start = 0usize;
     // SAFETY: writes one pointer-sized start address.
     unsafe {
@@ -371,7 +371,6 @@ fn unwind_thread(
     let mut context = Aligned(unsafe { std::mem::zeroed() });
     context.0.ContextFlags = CONTEXT_FULL_AMD64;
     let since = epoch_us();
-    SUSPENDED_SINCE_US.store(since, Ordering::Release);
     // SAFETY: suspends and reads a thread of this process that is not this
     // one; between suspend and resume nothing allocates or takes a lock the
     // thread could hold besides the unwinder's own (the watchdog's case).
@@ -379,8 +378,13 @@ fn unwind_thread(
         if SuspendThread(thread) == u32::MAX {
             return None;
         }
+        // Returns once the thread has stopped, which waits for the scheduler
+        // to run it when the machine is loaded and takes no lock; the
+        // watchdog's clock starts after it.
+        let read = GetThreadContext(thread, &mut context.0) != 0;
+        SUSPENDED_SINCE_US.store(epoch_us(), Ordering::Release);
         SUSPENDED.store(thread, Ordering::Release);
-        if GetThreadContext(thread, &mut context.0) != 0 {
+        if read {
             // The TEB's NT_TIB: stack base at +8, current limit at +0x10.
             let (high, low) = (teb.add(1).read_volatile(), teb.add(2).read_volatile());
             unwind_into(context.0, low, high, frames, checks);
@@ -393,6 +397,7 @@ fn unwind_thread(
 fn sample(config: &Config) -> Profile {
     let done = std::sync::atomic::AtomicBool::new(false);
     let checks = unwind_checks_enabled();
+    let stuck_before = STUCK.load(Ordering::Relaxed);
     // SAFETY: plain query.
     let me = unsafe { GetCurrentThreadId() };
     let mut profile = Profile {
@@ -499,7 +504,7 @@ fn sample(config: &Config) -> Profile {
             unsafe { CloseHandle(w.handle) };
         }
     });
-    profile.stuck = STUCK.load(Ordering::Relaxed) as u64;
+    profile.stuck = STUCK.load(Ordering::Relaxed).wrapping_sub(stuck_before) as u64;
     profile.modules = modules();
     profile
 }
@@ -547,6 +552,9 @@ fn write(config: &Config, profile: &Profile) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
+    };
 
     fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
         move |name| {
@@ -597,20 +605,32 @@ mod tests {
         std::thread::scope(|scope| {
             let busy = scope.spawn(|| spin(&stop));
             let parked = scope.spawn(move || park_rx.recv().ok());
-            let config = Config {
+            let mut config = Config {
                 interval: Duration::from_millis(2),
                 start: Duration::ZERO,
                 window: Duration::from_millis(600),
                 out: PathBuf::new(),
             };
+            // The sampler ahead of the parallel builds of a loaded machine, so
+            // that its ticks come on time and it holds no thread long.
+            // SAFETY: plain calls on this thread's own pseudo handle.
+            let priority = unsafe { GetThreadPriority(GetCurrentThread()) };
+            // SAFETY: as above.
+            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
             let mut profile = sample(&config);
-            // A machine starved by parallel builds can give a window one tick: try again.
+            // A machine starved by parallel builds can give a window one tick
+            // (each first sample waits for its thread to be scheduled) or the
+            // busy thread no time: try again with a longer window.
+            let full = |p: &Profile| p.ticks >= 3 && p.threads.iter().any(|t| t.1 > 10.0);
             for _ in 0..5 {
-                if profile.ticks >= 3 {
+                if full(&profile) {
                     break;
                 }
+                config.window *= 2;
                 profile = sample(&config);
             }
+            // SAFETY: as above.
+            unsafe { SetThreadPriority(GetCurrentThread(), priority) };
             stop.store(true, Ordering::Relaxed);
             drop(park_tx);
             busy.join().unwrap();

@@ -821,6 +821,9 @@ fn state_of(g: &Graphics) -> Result<GraphicsState, Refusal> {
             ));
         };
         (s.depth.FrontFace, s.depth.BackFace) = (front, back);
+        if masks & 0xff != 0 && masks >> 16 & 0xff != 0 {
+            crate::mirror_watch::packet_stencil_value(masks, ops);
+        }
     }
     Ok(s)
 }

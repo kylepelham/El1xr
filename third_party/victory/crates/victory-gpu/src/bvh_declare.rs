@@ -185,6 +185,7 @@ pub(crate) fn arm(id: u64, frame: u64, others: bool) {
 /// card's at `address` into title memory. Logged when it is the copy under
 /// check.
 pub(crate) fn landed(id: u64, start: u64, len: u64, address: u64, bytes: usize) {
+    crate::shadow::window_census::landed(id, start, address, bytes);
     if bytes == 0 || id == 0 || CHECK[0].load(Ordering::Relaxed) != id {
         return;
     }

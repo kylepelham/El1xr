@@ -1,0 +1,17 @@
+# A stand-in engine piece for victory-loader's reload test (quickresume #533): a DLL whose
+# exports change with ENGINE_PIECE_VERSION at build time. NOT a workspace member: the test
+# builds it on demand, once per version, into its own target directories.
+[package]
+name = "engine-piece"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[profile.dev]
+panic = "abort"
+
+[workspace]

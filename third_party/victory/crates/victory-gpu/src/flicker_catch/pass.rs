@@ -349,17 +349,11 @@ fn pixels_of(buffer: &ID3D12Resource) -> Option<Vec<u32>> {
     Some(out)
 }
 
-/// The snap folder (`VICTORY_SNAP_DIR`, default `snaps`).
-fn folder() -> Option<&'static PathBuf> {
-    static FOLDER: OnceLock<Option<PathBuf>> = OnceLock::new();
-    FOLDER
-        .get_or_init(|| {
-            let folder = std::env::var_os("VICTORY_SNAP_DIR")
-                .map_or_else(|| PathBuf::from("snaps"), PathBuf::from);
-            std::fs::create_dir_all(&folder).ok()?;
-            Some(folder)
-        })
-        .as_ref()
+/// The snap folder (`VICTORY_SNAP_DIR`, live, default `snaps`), made if missing.
+fn folder() -> Option<PathBuf> {
+    let folder = crate::snap::folder();
+    std::fs::create_dir_all(&folder).ok()?;
+    Some(folder)
 }
 
 /// Saves the kept pictures of frames `frames` (with their roles) as PNGs:

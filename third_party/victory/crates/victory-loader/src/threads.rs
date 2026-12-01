@@ -45,6 +45,17 @@ pub(crate) fn mapped(image: &LoadedImage) {
 
 /// Its `DLL_PROCESS_ATTACH` is done. The list keeps attach order, which is
 /// the Windows loader's initialisation order.
+/// Every mapped title image as `(base, end)`.
+pub(crate) fn image_ranges() -> Vec<(usize, usize)> {
+    images()
+        .iter()
+        .map(|m| {
+            let base = m.image.base();
+            (base, base + m.image.info().size_of_image as usize)
+        })
+        .collect()
+}
+
 pub(crate) fn attached(base: usize) {
     let mut images = images();
     if let Some(i) = images.iter().position(|m| m.image.base() == base) {

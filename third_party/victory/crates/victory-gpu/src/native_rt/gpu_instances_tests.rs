@@ -40,6 +40,11 @@ fn instance(tag: u32, blas: u64) -> [u8; 64] {
 
 /// Runs the pass on WARP over `instances` with `pairs`: the host array.
 fn on_warp(instances: &[[u8; 64]], pairs: Vec<(u64, u64)>) -> Option<Vec<u8>> {
+    on_warp_safe(instances, pairs, false)
+}
+
+/// [`on_warp`], with `safe` given to the pass.
+fn on_warp_safe(instances: &[[u8; 64]], pairs: Vec<(u64, u64)>, safe: bool) -> Option<Vec<u8>> {
     let _serial = crate::indirect::tests::WARP_SERIAL
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -52,7 +57,7 @@ fn on_warp(instances: &[[u8; 64]], pairs: Vec<(u64, u64)>) -> Option<Vec<u8>> {
             return None;
         };
         let mut device: Option<ID3D12Device> = None;
-        if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() {
+        if crate::no_card::D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() {
             eprintln!("no WARP device: skipped");
             return None;
         }
@@ -138,6 +143,7 @@ fn on_warp(instances: &[[u8; 64]], pairs: Vec<(u64, u64)>) -> Option<Vec<u8>> {
             entries,
             host.GetGPUVirtualAddress(),
             instances.len() as u32,
+            safe,
         );
         list.ResourceBarrier(&[transition(
             &host,
@@ -202,4 +208,43 @@ fn instances_get_host_bottom_levels_on_the_card() {
             "instance {i}: contribution"
         );
     }
+}
+
+/// `VICTORY_NATIVE_BVH_SAFE`: an instance whose transform holds a NaN or an
+/// infinity is never hit; the others are as without it.
+#[test]
+fn instances_with_a_transform_not_finite_are_masked_out_when_safe() {
+    let a = 0xd_1000_0100u64;
+    let mut nan = instance(1, a);
+    nan[12..16].copy_from_slice(&f32::NAN.to_bits().to_le_bytes());
+    let mut inf = instance(2, a);
+    inf[40..44].copy_from_slice(&f32::INFINITY.to_bits().to_le_bytes());
+    let instances = vec![nan, inf, instance(3, a)];
+    let pairs = vec![(a, 0xaaaa_0000)];
+    let host = |out: &[u8], i: usize| u64::from_le_bytes(out[i * 64 + 56..i * 64 + 64].try_into().unwrap());
+    let Some(off) = on_warp_safe(&instances, pairs.clone(), false) else {
+        return;
+    };
+    assert_eq!([host(&off, 0), host(&off, 1), host(&off, 2)], [0xaaaa_0000; 3]);
+    let on = on_warp_safe(&instances, pairs, true).expect("WARP was there a moment ago");
+    assert_eq!([host(&on, 0), host(&on, 1), host(&on, 2)], [0, 0, 0xaaaa_0000]);
+    let mask = u32::from_le_bytes(on[48..52].try_into().unwrap());
+    assert_eq!(mask, 0, "never hit");
+}
+
+/// `VICTORY_NATIVE_BVH_SAFE`: the console's own instance flags are cleared
+/// on the card; the contribution and the standard flags are kept.
+#[test]
+fn console_instance_flags_are_cleared_when_safe() {
+    let a = 0xd_1000_0100u64;
+    let mut one = instance(1, a);
+    one[52..56].copy_from_slice(&0xc5_00_12_34u32.to_le_bytes());
+    let pairs = vec![(a, 0xaaaa_0000)];
+    let word = |out: &[u8]| u32::from_le_bytes(out[52..56].try_into().unwrap());
+    let Some(off) = on_warp_safe(&[one], pairs.clone(), false) else {
+        return;
+    };
+    assert_eq!(word(&off), 0xc5_00_12_34);
+    let on = on_warp_safe(&[one], pairs, true).expect("WARP was there a moment ago");
+    assert_eq!(word(&on), 0x05_00_12_34);
 }
