@@ -281,6 +281,8 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_PIPELINE_OOM_RETRY", "Pipelines refused for lack of memory are asked for again a few seconds later."),
     ("VICTORY_PIPELINE_PIECES", "Builds graphics pipelines the game assembles from separate pieces."),
     ("VICTORY_PIPELINE_PIECES_DIAG", "Logs calls that build pipelines from pieces, without building them."),
+    ("VICTORY_PIPELINE_RECIPES_AHEAD", "Threads making an earlier run's pipelines ahead at boot; 0: off."),
+    ("VICTORY_PIPELINE_RECIPES_FILE", "The recipe book those threads read."),
     ("VICTORY_PIPELINE_SIBLINGS", "Makes other variants of compute programs a run used ahead, at load."),
     ("VICTORY_PIPELINE_TAKEN_CAP", "Caps waits for a pipeline a worker took but has not compiled yet."),
     ("VICTORY_PIPELINE_WAITED_FIRST", "The pipeline a frame waits on goes first; its worker is raised."),

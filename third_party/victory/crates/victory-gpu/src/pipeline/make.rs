@@ -652,6 +652,7 @@ pub(crate) fn warm_recipe(shaders: Vec<Arc<Shader>>, graphics: Option<Box<Graphi
 /// At the title's creation of a pipeline: starts it at once if an earlier
 /// run drew with it (during loading, so the world's first frames find it).
 pub(crate) fn early(p: &Arc<Pending>) {
+    super::recipe::ahead::start();
     if p.left_out.is_some() || p.shaders.is_empty() {
         return;
     }
