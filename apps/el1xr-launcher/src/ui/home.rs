@@ -236,6 +236,7 @@ fn card(title: &'static str) -> Div {
 }
 
 fn pc_card(l: &mut Launcher, cx: &mut Context<Launcher>) -> AnyElement {
+    let alerts = l.pc.as_ref().map(|pc| el1xr_launcher::system::memory_alerts(pc.memory)).unwrap_or_default();
     let (title, line, color) = match &l.pc {
         None => ("Reading this PC".to_string(), String::new(), theme::muted()),
         Some(pc) => {
@@ -267,6 +268,7 @@ fn pc_card(l: &mut Launcher, cx: &mut Context<Launcher>) -> AnyElement {
     .shadow(theme::elevation())
     .child(div().text_size(px(theme::T_SMALL)).font_weight(FontWeight::SEMIBOLD).text_color(theme::faint()).pb(px(S2)).child("This PC"))
     .child(div().text_color(theme::text()).child(title))
-    .child(div().text_size(px(theme::T_SMALL)).text_color(color).child(line));
+    .child(div().text_size(px(theme::T_SMALL)).text_color(color).child(line))
+    .children(alerts.into_iter().map(|a| div().text_size(px(theme::T_SMALL)).text_color(theme::bad()).child(a)));
     hover_fill(l, "pc-card".into(), theme::surface(), theme::raised(), el, cx)
 }
