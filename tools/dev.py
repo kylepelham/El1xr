@@ -2285,6 +2285,7 @@ def prewarm_command(
     game_dir: Path, overrides: dict[str, str], mute: bool, diag: bool, pipelines: bool, jobs: int,
     host_wave: int = dev_prewarm.DEFAULT_HOST_WAVE, view_limit: int = dev_prewarm.DEFAULT_VIEW_LIMIT,
     profile: str = "release", ray_tracing_both: bool = False, skip_build: bool = False,
+    launcher: Path | None = None,
 ) -> list[str]:
     # As `bench` (release) or `capture` (--diag) launch it, so the key is theirs: the same launcher set, the arm's
     # overrides, mute and skip-intro (not in the key, but kept identical).
@@ -2297,6 +2298,7 @@ def prewarm_command(
         extra=dev_prewarm.launcher_extra(pipelines, jobs, ray_tracing_both),
         profile=profile,
         skip_build=skip_build,
+        launcher=launcher,
     )
 
 
@@ -2692,6 +2694,11 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Measure a request at most this long (0: as asked); its answer says measure_capped.")
     p_gpud.add_argument("--no-same-spot", action="store_true",
                         help="Teleport and settle every request, even one placing the player where the last left them.")
+    p_gpud.add_argument("--prewarm", action="store_true",
+                        help="(memcut #190) Before a launch whose build and switches it has not warmed yet, translate "
+                             "every shipped shader into the cache with the launch's overrides (translation only, "
+                             "45-56 s cold, 2-11 s warm), so the game does not translate ~19,200 shaders while it "
+                             "runs after a shader-key change (tools/dev_gpudwarm.py).")
     add_bench_args(p_gpud)
     p_gpud.set_defaults(func=cmd_gpud, save=dev_serve.SERVE_SAVE)
 
