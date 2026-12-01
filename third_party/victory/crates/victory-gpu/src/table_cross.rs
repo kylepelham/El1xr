@@ -46,7 +46,40 @@ pub(crate) fn on() -> bool {
     if FORCED.get() {
         return true;
     }
-    ON.get_bool()
+    ON.get_bool() || keep_frames() > 0
+}
+
+/// (round 19) `VICTORY_TABLE_KEEP_FRAMES=N` (Live; 0, off, by default; N > 0 turns
+/// `VICTORY_TABLE_CROSS_LIST` on too): a table that can be offered is made in slots of its own
+/// ([`alloc_own`]), which the map holds while a list took the table in the last N frames, so
+/// lists of later frames take it instead of making it again. A table no list took for N
+/// frames is let go by the map; its slots go back when the last list that used it has run
+/// (the lists hold them until then, as for any table taken). Stale as before: the counts its
+/// views follow from, each texture's let-go counter, and the title's bytes of its constants.
+/// At most [`KEEP_CAP`] slots are held by the map; past that, tables are made in the list's
+/// slots as before.
+static KEEP: Live = Live::new("VICTORY_TABLE_KEEP_FRAMES", |v| {
+    v.and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0).min(16)
+});
+
+/// The most dynamic slots the map holds for kept tables (of 262,144).
+const KEEP_CAP: u64 = 1 << 16;
+static KEPT_SLOTS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn keep_frames() -> u64 {
+    #[cfg(test)]
+    if FORCED_KEEP.get() > 0 {
+        return FORCED_KEEP.get();
+    }
+    KEEP.get()
+}
+
+fn now() -> u64 {
+    #[cfg(test)]
+    if let Some(f) = TEST_FRAME.get() {
+        return f;
+    }
+    crate::queue::presented()
 }
 
 #[cfg(test)]
@@ -55,6 +88,10 @@ thread_local! {
     static FORCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// `VICTORY_TABLE_CROSS_KINDS` on for this test thread only.
     static FORCED_KINDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// `VICTORY_TABLE_KEEP_FRAMES` for this test thread only.
+    static FORCED_KEEP: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The presented frame as this test thread sees it.
+    static TEST_FRAME: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 /// A list's dynamic slots (as `State::dynamic` holds them), given back when the last list that
@@ -79,11 +116,34 @@ static RELEASED: AtomicU64 = AtomicU64::new(0);
 pub(crate) struct Lists {
     own: Option<Arc<Hold>>,
     taken: Vec<Arc<Hold>>,
+    /// The slots of its own the table being made was given ([`alloc_own`]).
+    pending: Option<(u32, Arc<Hold>)>,
+}
+
+/// (`VICTORY_TABLE_KEEP_FRAMES`) Slots of its own for a table of `n` slots in host heap `host`
+/// (title heap `heap`) that can be kept: `None` when tables are not kept, its shader writes
+/// through it, or the map holds its most. `lists`' list holds them until it has run.
+pub(crate) fn alloc_own(
+    lists: &mut Lists,
+    heap: usize,
+    host: &crate::descriptor::host::HostHeap,
+    n: u32,
+    has_uav: bool,
+) -> Option<u32> {
+    if has_uav || keep_frames() == 0 || KEPT_SLOTS.load(Relaxed) >= KEEP_CAP {
+        return None;
+    }
+    let first = host.dynamic(n)?;
+    let hold = Arc::new(Hold(Mutex::new(vec![(heap, host.id(), first, n)])));
+    lists.taken.push(hold.clone());
+    lists.pending = Some((first, hold));
+    Some(first)
 }
 
 /// The list's submission has run (or it is reset): its slots `dynamic` go back now, or with
 /// the last list that took one of its tables; the tables it took are let go.
 pub(crate) fn release(lists: &mut Lists, dynamic: &[(usize, u64, u32, u32)]) {
+    lists.pending = None;
     lists.taken.clear();
     match lists.own.take() {
         Some(hold) => hold
@@ -117,6 +177,39 @@ struct Entry {
     textures: Box<[(usize, u32)]>,
     constants: Box<[(u64, u32, u64)]>,
     kept: Box<[ID3D12Resource]>,
+    /// (`VICTORY_TABLE_KEEP_FRAMES`) The map's hold of the table's own slots, their count,
+    /// and the frames it was made in and last taken in.
+    strong: Option<Arc<Hold>>,
+    n: u32,
+    made: u64,
+    last: u64,
+}
+
+impl Entry {
+    /// The map lets go of the table's slots.
+    fn unkeep(&mut self) {
+        if self.strong.take().is_some() {
+            KEPT_SLOTS.fetch_sub(u64::from(self.n), Relaxed);
+        }
+    }
+}
+
+/// The frame each shard was last swept in.
+static SWEPT: [AtomicU64; SHARDS] = [const { AtomicU64::new(u64::MAX) }; SHARDS];
+
+/// Lets go of kept tables no list took in the last `keep_frames` frames, and of entries whose
+/// slots are gone, once a frame per shard.
+fn sweep(i: usize, map: &mut HashMap<Key, Entry>, now: u64) {
+    if SWEPT[i].swap(now, Relaxed) == now {
+        return;
+    }
+    let keep = keep_frames();
+    map.retain(|_, e| {
+        if e.strong.is_some() && now.saturating_sub(e.last) > keep {
+            e.unkeep();
+        }
+        e.strong.is_some() || e.hold.strong_count() > 0
+    });
 }
 
 /// (`VICTORY_TABLE_CROSS_KINDS=1`, Live, off by default) A table no buffer view of which it
@@ -144,13 +237,14 @@ const SHARD_CAP: usize = 4096;
 static CACHE: LazyLock<[Mutex<HashMap<Key, Entry>>; SHARDS]> =
     LazyLock::new(|| std::array::from_fn(|_| Mutex::new(HashMap::new())));
 
-fn shard(key: &Key) -> &'static Mutex<HashMap<Key, Entry>> {
+fn shard(key: &Key) -> usize {
     let h = (key.2.2 ^ key.2.0.rotate_left(17) ^ key.0 as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    &CACHE[(h >> 59) as usize % SHARDS]
+    (h >> 59) as usize % SHARDS
 }
 
-/// Taken, offered, refused (not offered), stale (a count moved), gone (its slots given back).
-static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// Taken, offered, refused (not offered), stale (a count moved), gone (its slots given back),
+/// taken in a later frame than made (kept), offered in slots of its own.
+static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 thread_local! {
     /// Resources the table being made on this thread had its list hold
@@ -248,26 +342,52 @@ impl Making {
             COUNTS[2].fetch_add(1, Relaxed);
             return;
         }
-        let hold = lists
-            .own
-            .get_or_insert_with(|| Arc::new(Hold(Mutex::new(Vec::new()))));
+        let own = lists.pending.take().filter(|(f, _)| *f == first).map(|(_, h)| h);
+        let n = own.as_ref().map_or(0, |h| {
+            h.0.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .first()
+                .map_or(0, |r| r.3)
+        });
+        let weak = match &own {
+            Some(h) => Arc::downgrade(h),
+            None => Arc::downgrade(
+                lists
+                    .own
+                    .get_or_insert_with(|| Arc::new(Hold(Mutex::new(Vec::new())))),
+            ),
+        };
+        if own.is_some() {
+            KEPT_SLOTS.fetch_add(u64::from(n), Relaxed);
+            COUNTS[6].fetch_add(1, Relaxed);
+        }
+        let frame = now();
         let entry = Entry {
             first,
-            hold: Arc::downgrade(hold),
+            hold: weak,
+            strong: own,
+            n,
+            made: frame,
+            last: frame,
             at: stamp_for(self.buffers),
             buffers: self.buffers,
             textures: std::mem::take(&mut self.textures).into_boxed_slice(),
             constants: std::mem::take(&mut self.constants).into_boxed_slice(),
             kept: kept.into_boxed_slice(),
         };
-        let mut map = shard(&key).lock().unwrap_or_else(|e| e.into_inner());
+        let i = shard(&key);
+        let mut map = CACHE[i].lock().unwrap_or_else(|e| e.into_inner());
+        sweep(i, &mut map, frame);
         if map.len() >= SHARD_CAP {
-            map.retain(|_, e| e.hold.strong_count() > 0);
+            map.retain(|_, e| e.strong.is_some() || e.hold.strong_count() > 0);
             if map.len() >= SHARD_CAP {
+                map.values_mut().for_each(Entry::unkeep);
                 map.clear();
             }
         }
-        map.insert(key, entry);
+        if let Some(mut old) = map.insert(key, entry) {
+            old.unkeep();
+        }
         COUNTS[1].fetch_add(1, Relaxed);
     }
 }
@@ -283,9 +403,12 @@ impl Drop for Making {
 /// The first slot of table `key` made by another list, if one was offered and what its slots
 /// follow from stands: `lists`' list `list` holds its slots and resources until it has run.
 pub(crate) fn take(lists: &mut Lists, list: &HostList, key: Key) -> Option<(u32, bool)> {
+    let frame = now();
     let (first, hold, kept, constants) = {
-        let mut map = shard(&key).lock().unwrap_or_else(|e| e.into_inner());
-        let e = map.get(&key)?;
+        let i = shard(&key);
+        let mut map = CACHE[i].lock().unwrap_or_else(|e| e.into_inner());
+        sweep(i, &mut map, frame);
+        let e = map.get_mut(&key)?;
         let stands = e.at == stamp_for(e.buffers)
             && e.textures
                 .iter()
@@ -295,10 +418,18 @@ pub(crate) fn take(lists: &mut Lists, list: &HostList, key: Key) -> Option<(u32,
                 .all(|&(a, n, h)| crate::shared_constants::hash(a, n) == h);
         let hold = stands.then(|| e.hold.upgrade()).flatten();
         match hold {
-            Some(hold) => (e.first, hold, e.kept.clone(), !e.constants.is_empty()),
+            Some(hold) => {
+                if e.made < frame {
+                    COUNTS[5].fetch_add(1, Relaxed);
+                }
+                e.last = frame;
+                (e.first, hold, e.kept.clone(), !e.constants.is_empty())
+            }
             None => {
                 COUNTS[if stands { 4 } else { 3 }].fetch_add(1, Relaxed);
-                map.remove(&key);
+                if let Some(mut old) = map.remove(&key) {
+                    old.unkeep();
+                }
                 return None;
             }
         }
@@ -325,12 +456,17 @@ pub(crate) fn line(frames: f64) {
     }
     tracing::info!(
         "tables per frame (VICTORY_TABLE_CROSS_LIST=1): {:.0} taken from another list instead of made, {:.0} offered, \
-         {:.0} made but not offered, {:.0} found stale, {:.0} whose slots were given back",
+         {:.0} made but not offered, {:.0} found stale, {:.0} whose slots were given back; \
+         (VICTORY_TABLE_KEEP_FRAMES={}) {:.0} taken in a later frame than made, {:.0} made in slots of their own, {} slots kept",
         c[0] as f64 / frames,
         c[1] as f64 / frames,
         c[2] as f64 / frames,
         c[3] as f64 / frames,
         c[4] as f64 / frames,
+        keep_frames(),
+        c[5] as f64 / frames,
+        c[6] as f64 / frames,
+        KEPT_SLOTS.load(Relaxed),
     );
 }
 
