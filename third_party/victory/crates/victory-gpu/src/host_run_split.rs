@@ -21,13 +21,12 @@
 //! the preludes' part.
 
 use super::Step;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
 pub(super) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_RUN_SPLIT").is_some_and(|v| v == "1"))
+    static ON: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_RUN_SPLIT");
+    ON.get_bool()
 }
 
 /// The parts, by place in [`NS`] and [`COUNT`].

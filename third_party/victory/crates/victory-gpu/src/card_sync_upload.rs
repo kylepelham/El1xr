@@ -299,7 +299,7 @@ mod tests {
             return;
         };
         let mut device: Option<ID3D12Device> = None;
-        if unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_err() {
+        if unsafe { crate::no_card::D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_err() {
             return;
         }
         let device = device.unwrap();

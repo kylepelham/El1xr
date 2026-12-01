@@ -15,19 +15,16 @@
 //! `VICTORY_BARRIER_GROUP_SKIP=count`: keeps every barrier, counts what
 //! would be skipped and logs the first groups read.
 
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// 0 off (default), 1 skip, 2 count only.
 fn mode() -> u8 {
-    static MODE: OnceLock<u8> = OnceLock::new();
-    *MODE.get_or_init(
-        || match std::env::var("VICTORY_BARRIER_GROUP_SKIP").as_deref() {
-            Ok("1") => 1,
-            Ok("count") => 2,
-            _ => 0,
-        },
-    )
+    static MODE: victory_core::settings::Live = victory_core::settings::Live::new("VICTORY_BARRIER_GROUP_SKIP", |v| match v {
+        Some("1") => 1,
+        Some("count") => 2,
+        _ => 0,
+    });
+    MODE.get() as u8
 }
 
 const GLOBAL: u32 = 0;

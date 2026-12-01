@@ -23,8 +23,9 @@ pub const NATIVE_WEATHER_PREV: u64 = 0x4358_cd16_b414_bd51;
 pub const COUNT_RVA: usize = 0xab4_5e80;
 pub const TYPES_RVA: usize = 0xab4_5eb8;
 pub const TYPE_SIZE: usize = 0x38;
-/// More types than this means the table was not read right.
-pub const MAX_TYPES: u32 = 128;
+/// More types than this means the table was not read right. r39: 1.0.2.1 holds 168 (every Find
+/// weather had stopped at the old cap of 128 with "no weather types", so `weather=` never worked).
+pub const MAX_TYPES: u32 = 512;
 
 /// How a setter takes its arguments.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -43,6 +44,23 @@ pub const SETTERS: &[(u64, Layout)] = &[
     (0x01f6_a4a5_a6e8_b0e5, Layout::Now),
     (0xb271_e5bc_174b_ba1f, Layout::Over),
 ];
+
+/// `SET_WEATHER_TYPE` (hash, now, persist, over time, seconds, flag, flag).
+pub const SET_WEATHER_TYPE: u64 = 0x01f6_a4a5_a6e8_b0e5;
+/// `_SET_WEATHER_TYPE_FROZEN` (bool): the weather cycle stops moving on.
+pub const WEATHER_FROZEN: u64 = 0x247e_eb50_28b5_3208;
+pub const CLEAR_OVERRIDE_WEATHER: u64 = 0x9001_c33c_7f5c_670e;
+pub const HOLD_VAR: &str = "VICTORY_TRAINER_WEATHER_HOLD";
+
+/// `VICTORY_TRAINER_WEATHER_HOLD=1` (Live): a set weather is held: overrides cleared, set now and
+/// persisting, and the cycle frozen there, so launches compared at one spot see one sky.
+pub fn hold() -> bool {
+    victory_core::settings::live_var("VICTORY_TRAINER_WEATHER_HOLD")
+        .is_some_and(|v| v.trim() == "1")
+}
+
+/// Whether a hold froze the cycle (unfrozen by the next set without the hold).
+static FROZEN: AtomicBool = AtomicBool::new(false);
 
 pub fn args(layout: Layout, hash: u32) -> Vec<u64> {
     let h = u64::from(hash);
@@ -314,13 +332,29 @@ pub fn set_script(call: &mut Native, a: &[u64]) -> Option<[u64; 4]> {
             return None;
         }
     };
+    let held = hold();
+    let (setter, layout) = if held {
+        let _ = call(WEATHER_FROZEN, &[0]);
+        let _ = call(CLEAR_OVERRIDE_WEATHER, &[]);
+        (SET_WEATHER_TYPE, Layout::Now)
+    } else {
+        if FROZEN.swap(false, Relaxed) {
+            let _ = call(WEATHER_FROZEN, &[0]);
+        }
+        (setter, layout)
+    };
     call(setter, &args(layout, hash))?;
+    let frozen = held && call(WEATHER_FROZEN, &[1]).is_some();
+    if frozen {
+        FROZEN.store(true, Relaxed);
+    }
     let now = call(NATIVE_WEATHER_NEXT, &[])?[0] as u32;
     note(format!(
-        "weather {} -> {} via {setter:#018x}: reads {}",
+        "weather {} -> {} via {setter:#018x}: reads {}{}",
         name(current),
         name(hash),
-        name(now)
+        name(now),
+        if frozen { "; held (frozen)" } else { "" }
     ));
     Some([u64::from(now), 0, 0, 0])
 }
@@ -665,6 +699,27 @@ mod tests {
             lines.last().unwrap(),
             "weather find: none of 3 setters moved the weather"
         );
+    }
+
+    #[test]
+    fn a_table_of_168_types_is_read() {
+        // r39: count 168 at +0xab45e80 on 1.0.2.1; the table pointer 0x38 bytes after it.
+        let types: Vec<[u8; TYPE_SIZE]> = (0..168u32)
+            .map(|i| {
+                let mut e = [0u8; TYPE_SIZE];
+                e[..4]
+                    .copy_from_slice(&(if i == 5 { joaat("EXTRASUNNY") } else { i }).to_le_bytes());
+                e
+            })
+            .collect();
+        let mut head = [0u64; 8];
+        head[0] = 168;
+        head[7] = types.as_ptr() as u64;
+        let base = (head.as_ptr() as usize).wrapping_sub(COUNT_RVA);
+        assert_eq!(TYPES_RVA - COUNT_RVA, 0x38);
+        let t = unsafe { read_table(base) }.expect("read");
+        assert_eq!(t.len(), 168);
+        assert_eq!(pick("EXTRASUNNY", &t, 0), Ok(joaat("EXTRASUNNY")));
     }
 
     #[test]

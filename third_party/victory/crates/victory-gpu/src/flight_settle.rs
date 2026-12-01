@@ -107,9 +107,13 @@ pub(crate) fn settle_room() -> bool {
 
 /// Maximum host command lists kept in flight before `WHY_MOST` settles them.
 pub(crate) fn late_most() -> usize {
-    static MOST: OnceLock<(bool, usize)> = OnceLock::new();
-    let cfg = *MOST
-        .get_or_init(|| parse_late_lists(std::env::var("VICTORY_LATE_WAIT_LISTS").ok().as_deref()));
+    // The parsed pair in one word: the explicit bit above the count.
+    static MOST: victory_core::settings::Live = victory_core::settings::Live::new("VICTORY_LATE_WAIT_LISTS", |v| {
+        let (explicit, n) = parse_late_lists(v);
+        (u64::from(explicit) << 63) | n as u64
+    });
+    let bits = MOST.get();
+    let cfg = (bits >> 63 != 0, (bits & !(1 << 63)) as usize);
     effective_late_most(cfg, settle_room())
 }
 
