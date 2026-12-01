@@ -54,7 +54,12 @@ pub(crate) fn switches(
     get: impl Fn(&str) -> Option<std::ffi::OsString>,
     on: bool,
 ) {
-    for name in env!("VICTORY_SHADER_SWITCHES").split(',').filter(|n| !n.is_empty()) {
+    // (memcut #190) A switch named only in tests is no part of any translation: left out, so a
+    // test-only edit keeps the key (`source_key`).
+    for name in env!("VICTORY_SHADER_SWITCHES")
+        .split(',')
+        .filter(|n| !n.is_empty() && kind(n) != Some('t'))
+    {
         out.extend_from_slice(name.as_bytes());
         out.push(b'=');
         let value = get(name);
