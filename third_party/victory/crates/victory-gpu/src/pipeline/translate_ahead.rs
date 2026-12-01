@@ -158,10 +158,10 @@ fn run() {
                 q = WORK.wait(q).unwrap_or_else(|e| e.into_inner());
             }
         };
+        crate::boot_offload::place_worker("victory-translate-ahead");
         if shader.translated.get().is_some() {
             continue;
         }
-        crate::boot_offload::place_worker("victory-translate-ahead");
         let began = std::time::Instant::now();
         let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             shader.translated();
