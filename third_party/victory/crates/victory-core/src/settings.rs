@@ -16,6 +16,7 @@
 //! read through a [`Live`] cell, which re-reads its value after [`set`].
 
 mod expert;
+pub mod shell;
 pub mod frame_gen;
 pub mod hot;
 pub mod ray_tracing;
@@ -395,7 +396,7 @@ pub fn launched(name: &str) -> Option<String> {
 /// [`launched`]. For a live setting that is the value in effect; for the
 /// others the one the next start takes.
 pub fn get(name: &str) -> Option<String> {
-    let changed = store().changed.get(name).cloned();
+    let changed = shell::changed(name);
     match changed {
         Some(v) if !v.is_empty() => Some(v),
         _ => launched(name),
@@ -408,7 +409,7 @@ fn live_value(name: &str) -> Option<String> {
     // A change of a setting that is not live waits for the next start, even when another
     // setting's change makes the cells read again.
     let changed = if apply_of(name) == Some(Apply::Live) {
-        store().changed.get(name).cloned()
+        shell::changed(name)
     } else {
         None
     };
@@ -615,7 +616,7 @@ impl Live {
 
     #[inline]
     pub fn get(&self) -> u64 {
-        let generation = GENERATION.load(Ordering::Acquire) + 1;
+        let generation = shell::generation() + 1;
         if self.seen.load(Ordering::Acquire) == generation {
             return self.bits.load(Ordering::Relaxed);
         }
@@ -685,7 +686,7 @@ impl<T: Copy> Derived<T> {
     }
 
     pub fn get(&self) -> T {
-        let generation = GENERATION.load(Ordering::Acquire) + 1;
+        let generation = shell::generation() + 1;
         let mut value = self.value.lock().unwrap_or_else(|e| e.into_inner());
         if self.seen.load(Ordering::Relaxed) == generation
             && let Some(v) = *value
