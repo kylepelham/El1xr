@@ -351,13 +351,16 @@ impl Work for Job {
 enum SendItem {
     Submit(Job),
     Tiles(Vec<crate::tiles::batch_send::Op>),
+    /// (`VICTORY_PRELUDE_SEND=1`) A prelude to record, handed over ahead of
+    /// the submission whose lists include it.
+    Prelude(super::prelude_send::Record),
 }
 
 impl Work for SendItem {
     fn fence(&self) -> Option<u64> {
         match self {
             SendItem::Submit(job) => job.fence(),
-            SendItem::Tiles(_) => None,
+            SendItem::Tiles(_) | SendItem::Prelude(_) => None,
         }
     }
 
@@ -372,6 +375,7 @@ impl Work for SendItem {
                 crate::tiles::batch_send::run_batch(ops);
                 Ok(())
             }
+            SendItem::Prelude(record) => record.run(),
         }
     }
 
@@ -428,6 +432,17 @@ impl Sender<SendItem> {
 }
 
 static SEND: Sender<SendItem> = Sender::new("victory-send");
+
+/// (`VICTORY_PRELUDE_SEND=1`) Hands `record` to the thread, which records it
+/// before anything handed over after it; recorded here if the thread could
+/// not be made. `Err` with the run's failure when that recording failed.
+pub(super) fn record_prelude(record: super::prelude_send::Record) -> Result<(), String> {
+    super::prelude_send::handed(record.list());
+    match SEND.hand_over(SendItem::Prelude(record)) {
+        Ok(()) => Ok(()),
+        Err(mut item) => item.run(),
+    }
+}
 
 /// With the switch, for the host every run has: `note` (what is noted as
 /// submitted at `fence`), then `lists` and `apart` handed to the thread,

@@ -26,6 +26,8 @@ use crate::{HleExport, HleModule};
 mod dualsense;
 mod input_trace;
 mod pad_script;
+mod pc_controls;
+mod pc_glue;
 
 /// The documented errors.
 pub const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
@@ -65,7 +67,18 @@ const DEVICES: usize = PADS + 2;
 
 /// Readings kept per device for next/previous lookups.
 const HISTORY: usize = 256;
-const POLL: Duration = Duration::from_millis(8);
+/// (El1xr, port of trustno1 #2548) How long the polling thread sleeps between reads of the
+/// host's input: 8 ms, or 2 ms with `VICTORY_FAST_INPUT=1` (live), for less delay between a
+/// press and the reading the title gets, at a little more CPU time.
+fn poll_interval(fast: bool) -> Duration {
+    Duration::from_millis(if fast { 2 } else { 8 })
+}
+
+fn fast_input() -> bool {
+    static FAST: victory_core::settings::Live =
+        victory_core::settings::Live::flag("VICTORY_FAST_INPUT");
+    FAST.get_bool()
+}
 
 /// The keyboard's stand-in gamepad (virtual key, button); README lists it.
 /// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C.
@@ -519,7 +532,7 @@ impl Hub {
         hub.poll();
         std::thread::spawn(move || {
             loop {
-                std::thread::sleep(POLL);
+                std::thread::sleep(poll_interval(fast_input()));
                 hub.poll();
             }
         });
@@ -619,11 +632,13 @@ impl State {
         for (slot, pad) in pads.into_iter().enumerate() {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let gta = gta_kbm_enabled();
+        let pc = pc_glue::on();
+        let gta = gta_kbm_enabled() || pc;
         if any_pad && gta {
             #[cfg(windows)]
             host::disarm_gta_mouse_look();
         }
+        let mut keys = keys;
         let fallback = (!any_pad).then(|| {
             let m = if gta {
                 #[cfg(windows)]
@@ -637,7 +652,15 @@ impl State {
             } else {
                 mouse()
             };
-            let mut pad = fallback_with(&keys, m, gta);
+            let mut pad = if pc {
+                #[cfg(windows)]
+                let counts = host::gta_mouse_counts();
+                #[cfg(not(windows))]
+                let counts = (0, 0);
+                pc_glue::pad(&mut keys, m, counts, run.as_secs_f64())
+            } else {
+                fallback_with(&keys, m, gta)
+            };
             pad_script::apply(run, &mut pad);
             Value::Pad(pad)
         });
@@ -777,6 +800,10 @@ extern "system" fn current_reading(
     input_trace::current(kind);
     // (El1xr) The trainer's native calls run here, on the title's thread, before our lock.
     victory_gpu::modmenu::game_tick();
+    victory_gpu::serve::start();
+    if victory_gpu::modmenu::script::exit_requested() {
+        super::lifecycle::end_title("trainer script exit", Box::new(|| {}));
+    }
     let hub = hub(this);
     let state = hub.state();
     let newest = |i: usize| {
@@ -1709,11 +1736,19 @@ mod host {
         release_gta_mouse_look(&mut st);
     }
 
+    /// The mouse counts the last [`gta_mouse`] read (0 when it was not taken).
+    static GTA_COUNTS: Mutex<(i32, i32)> = Mutex::new((0, 0));
+
+    pub(super) fn gta_mouse_counts() -> (i32, i32) {
+        *lock(&GTA_COUNTS)
+    }
+
     pub(super) fn gta_mouse() -> Mouse {
         use windows_sys::Win32::Foundation::POINT;
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             ClipCursor, GetCursorPos, GetWindowInfo, SetCursorPos, WINDOWINFO,
         };
+        *lock(&GTA_COUNTS) = (0, 0);
         let mut st = lock(&GTA_MOUSE);
         if !focused() || victory_gpu::menu::blocked() {
             st.toggle_held = false;
@@ -1789,6 +1824,7 @@ mod host {
                 (0, 0)
             };
             SetCursorPos(cx, cy);
+            *lock(&GTA_COUNTS) = (dx, dy);
             st.prev_x = cx;
             st.prev_y = cy;
             st.has_prev = true;
@@ -2336,6 +2372,12 @@ mod tests {
         ] {
             assert_ne!(pad.buttons & bit, 0, "expected bit {bit:#x} to be set");
         }
+    }
+
+    #[test]
+    fn fast_input_poll_is_opt_in() {
+        assert_eq!(poll_interval(false), Duration::from_millis(8));
+        assert_eq!(poll_interval(true), Duration::from_millis(2));
     }
 
     #[test]
