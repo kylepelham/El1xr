@@ -2024,6 +2024,8 @@ pub(crate) fn translation_fresh() {
     make::translation_fresh();
 }
 #[cfg(windows)]
+mod boot_waits;
+#[cfg(windows)]
 mod eager;
 #[cfg(windows)]
 mod recipe;
@@ -2035,8 +2037,6 @@ pub use recipe::{Warmed as RecipesWarmed, warm as warm_recipes};
 mod translate_ahead;
 #[cfg(windows)]
 mod boot_keep_dxil;
-#[cfg(windows)]
-mod boot_waits;
 
 /// Lets the pipeline library's mapped file go from memory when no pipeline
 /// has loaded for a while (`library::trim`); called by the host's sweep.
