@@ -27,7 +27,7 @@ const BLOCK: u64 = 256 << 20;
 /// Bytes the reserve holds (0 without one).
 static RESERVED: AtomicU64 = AtomicU64::new(0);
 
-fn parse(value: Option<&str>) -> Option<u64> {
+pub(crate) fn parse(value: Option<&str>) -> Option<u64> {
     let mb = value?.trim().parse::<u64>().ok()?;
     (mb >= LEAST_MB).then_some(mb << 20)
 }

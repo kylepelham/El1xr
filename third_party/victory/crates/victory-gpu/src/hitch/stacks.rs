@@ -37,7 +37,7 @@ pub(crate) const SAMPLE_FROM_MS: u64 = 250;
 /// A thread of ours in a span this old is sampled too while a frame is late.
 const OTHER_AFTER_MS: u64 = 40;
 /// Frames unwound per sample.
-const DEPTH: usize = 48;
+pub(super) const DEPTH: usize = 48;
 /// Innermost frames a group is keyed by.
 const KEY_FRAMES: usize = 22;
 /// Samples kept per late frame.
@@ -300,7 +300,7 @@ fn sampler() {
 }
 
 /// The thread's frames, innermost first (zeros past the last).
-fn sample(thread: HANDLE, low: usize, high: usize) -> [u64; DEPTH] {
+pub(super) fn sample(thread: HANDLE, low: usize, high: usize) -> [u64; DEPTH] {
     let mut frames = [0u64; DEPTH];
     // SAFETY: zeroed is a valid CONTEXT.
     let mut context = Aligned(unsafe { std::mem::zeroed() });
@@ -361,12 +361,12 @@ fn unwind(context: &mut CONTEXT, low: usize, high: usize, frames: &mut [u64; DEP
 }
 
 /// Names of code addresses through `dbghelp`, used by the sampler alone.
-struct Symbols {
+pub(super) struct Symbols {
     ready: bool,
 }
 
 impl Symbols {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         // SAFETY: dbghelp is used by this thread alone; the process's
         // modules are loaded (their symbols on first use).
         let ready = unsafe {
@@ -385,7 +385,7 @@ impl Symbols {
     }
 
     /// The function at `address`, or the bare address.
-    fn name(&self, address: u64) -> String {
+    pub(super) fn name(&self, address: u64) -> String {
         const NAME_BYTES: usize = 512;
         if self.ready {
             #[repr(C, align(8))]
@@ -414,7 +414,7 @@ impl Symbols {
 }
 
 /// `module+0xoffset` for code without a name, or the bare address.
-fn module_offset(address: u64) -> String {
+pub(super) fn module_offset(address: u64) -> String {
     use windows_sys::Win32::System::LibraryLoader::{
         GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
         GetModuleFileNameW, GetModuleHandleExW,

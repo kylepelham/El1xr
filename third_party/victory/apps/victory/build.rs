@@ -4,6 +4,12 @@
 fn main() {
     println!("cargo:rerun-if-env-changed=VICTORY_AGILITY_SDK");
     println!("cargo:rustc-check-cfg=cfg(victory_agility_sdk)");
+    // (quickresume #533) The same source as the engine DLL (`apps/victory-engine`) sets it; the
+    // exe exports what the engine finds its shell by.
+    println!("cargo:rustc-check-cfg=cfg(victory_engine)");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        println!("cargo:rustc-link-arg-bins=/EXPORT:victory_shell_abi");
+    }
     if std::env::var_os("CARGO_FEATURE_DIAGNOSTICS").is_some()
         && std::env::var_os("VICTORY_AGILITY_SDK").is_some_and(|v| v == "1")
     {

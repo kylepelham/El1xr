@@ -84,10 +84,12 @@ fn effective_under_writes_runs((explicit, base): (bool, usize), room_on: bool) -
 /// in the log). Explicit `VICTORY_LATE_WAIT_LISTS`, `VICTORY_UNDER_WRITES_RUNS`,
 /// or `VICTORY_MERGE_RUNS` overrides are always respected.
 pub(crate) fn settle_room() -> bool {
-    static MODE: OnceLock<u8> = OnceLock::new();
-    match *MODE
-        .get_or_init(|| parse_settle_room(std::env::var("VICTORY_SETTLE_ROOM").ok().as_deref()))
-    {
+    // (hotswap) a Live cell: with `VICTORY_HOT_SWITCHES=1` a change applies at the next settle
+    fn parse(value: Option<&str>) -> u64 {
+        u64::from(parse_settle_room(value))
+    }
+    static MODE: victory_core::settings::Live = victory_core::settings::Live::new("VICTORY_SETTLE_ROOM", parse);
+    match MODE.get() as u8 {
         MODE_OFF => false,
         MODE_ON => true,
         _ => {
@@ -107,9 +109,13 @@ pub(crate) fn settle_room() -> bool {
 
 /// Maximum host command lists kept in flight before `WHY_MOST` settles them.
 pub(crate) fn late_most() -> usize {
-    static MOST: OnceLock<(bool, usize)> = OnceLock::new();
-    let cfg = *MOST
-        .get_or_init(|| parse_late_lists(std::env::var("VICTORY_LATE_WAIT_LISTS").ok().as_deref()));
+    // The parsed pair in one word: the explicit bit above the count.
+    static MOST: victory_core::settings::Live = victory_core::settings::Live::new("VICTORY_LATE_WAIT_LISTS", |v| {
+        let (explicit, n) = parse_late_lists(v);
+        (u64::from(explicit) << 63) | n as u64
+    });
+    let bits = MOST.get();
+    let cfg = (bits >> 63 != 0, (bits & !(1 << 63)) as usize);
     effective_late_most(cfg, settle_room())
 }
 

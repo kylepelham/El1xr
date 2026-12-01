@@ -29,6 +29,9 @@ use super::{Attr, Bin, Fields, Inst, Lower, Operand, Reg, Term, V, Why, flags, p
 use crate::bvh;
 use crate::resource::BvhNodes;
 
+#[path = "intersect_wide.rs"]
+pub(in crate::emit) mod wide;
+
 #[cfg(test)]
 thread_local! {
     /// The tests' stand-in for title memory ([`Lower::bvh_memory`]): a
@@ -200,13 +203,21 @@ impl<'a> Lower<'a> {
             let mask = self.i32_of(mask)?;
             let tmin = inst.read(Reg::V(regs[1])).ok_or("an unread operand")?;
             let tmin = self.i32_of(tmin)?;
+            let mut raw = [mask; 9];
+            raw[1] = tmin;
             let tmin = self.as_float(tmin);
             let mut x = Vec::with_capacity(7);
-            for &r in &regs[1 + usize::from(wide)..8 + usize::from(wide)] {
+            for (k, &r) in regs[1 + usize::from(wide)..8 + usize::from(wide)].iter().enumerate() {
                 let v = inst.read(Reg::V(r)).ok_or("an unread operand")?;
                 let v = self.i32_of(v)?;
+                raw[2 + k] = v;
                 x.push(self.as_float(v));
             }
+            let key = super::glass_query::RayKey {
+                near: marker.near,
+                ray: raw,
+                lanes: self.x.st.guards[b][i],
+            };
             self.glass_query(
                 inst,
                 dst,
@@ -217,6 +228,7 @@ impl<'a> Lower<'a> {
                 [x[1], x[2], x[3]],
                 [x[4], x[5], x[6]],
                 x[0],
+                key,
             );
             return Ok(());
         }
@@ -257,11 +269,38 @@ impl<'a> Lower<'a> {
             // No structures: a box enters no child, anything else is
             // missed ([`no_hit`]). Nothing is read, and nothing asked of
             // the directory of title memory.
-            let _ = &ray;
             let (k4, k6) = (self.s.m.i32(4), self.s.m.i32(6));
             let pair = self.s.m.bin(c, Bin::And, pointer, k6);
             let is_box = self.s.m.cmp(c, pred::EQ, pair, k4);
             let none = self.s.m.i32(bvh::NONE);
+            if no_hit() && super::super::shadow_blocked::active() {
+                // `VICTORY_SHADOW_RAYS_BLOCKED=1`: a shadow ray program's rays are occluded, as
+                // the title's own structures would have them in shade. A box enters one child,
+                // a triangle that every triangle test hits just short of the ray's end;
+                // instances and procedural nodes are missed. Nothing is read.
+                use super::super::shadow_blocked::{OCCLUDER, OCCLUDER_AT};
+                let k7 = self.s.m.i32(7);
+                let kind = self.s.m.bin(c, Bin::And, pointer, k7);
+                let is_triangle = self.s.m.cmp(c, pred::IULT, kind, k4);
+                let at = self.s.m.f32(OCCLUDER_AT.to_bits());
+                let t = self.s.m.bin(c, Bin::Mul, ray.extent, at);
+                let far = self.s.m.f32(1e38f32.to_bits());
+                let near = self.s.m.cmp(c, pred::OLT, t, far);
+                let t = self.s.m.select(c, near, t, far);
+                let t = self.as_int(t);
+                let hit = [1.0f32, 0.25, 0.25].map(|f| self.s.m.i32(f.to_bits()));
+                let child = self.s.m.i32(OCCLUDER);
+                let boxes = [child, none, none, none];
+                let triangle = [t, hit[0], hit[1], hit[2]];
+                for k in 0..4 {
+                    let miss = self.s.m.i32(bvh::MISS[k].to_bits());
+                    let leaf = self.s.m.select(c, is_triangle, triangle[k], miss);
+                    let r = self.s.m.select(c, is_box, boxes[k], leaf);
+                    self.write(inst, Reg::V(dst + k as u8), r, guard);
+                }
+                return Ok(());
+            }
+            let _ = &ray;
             for (k, miss) in bvh::MISS.into_iter().enumerate() {
                 let miss = self.s.m.i32(miss.to_bits());
                 let r = self.s.m.select(c, is_box, none, miss);
@@ -611,6 +650,9 @@ impl<'a> Lower<'a> {
     /// The box test ([`bvh::boxes`]): four result dwords. Starts in the
     /// current block and leaves `self.cur` at the block it ends in.
     fn bvh_boxes(&mut self, at: NodeAt, kind: V, ray: &Ray, sort: bool, grow: u32) -> [V; 4] {
+        if wide::wide() > 0 {
+            return self.bvh_boxes_wide(at, kind, ray, sort, grow);
+        }
         let head = self.cur;
         let children = self.bvh_node_words(at, None, 0, 4);
         let k5 = self.s.m.i32(5);
@@ -716,6 +758,18 @@ impl<'a> Lower<'a> {
             let on = self.s.m.bin(c, Bin::Xor, off, on);
             let hit = self.s.m.bin(c, Bin::And, through, before);
             let hit = self.s.m.bin(c, Bin::And, hit, on);
+            // An inverted box, missed when asked ([`bvh::inverted_miss`], #3067).
+            let hit = if bvh::inverted_miss() {
+                let mut inverted = self.s.m.cmp(c, pred::OGT, bx[0], bx[3]);
+                for a in 1..3 {
+                    let past = self.s.m.cmp(c, pred::OGT, bx[a], bx[3 + a]);
+                    inverted = self.s.m.bin(c, Bin::Or, inverted, past);
+                }
+                let ordered = self.s.m.bin(c, Bin::Xor, inverted, on);
+                self.s.m.bin(c, Bin::And, hit, ordered)
+            } else {
+                hit
+            };
             let hit = match resident {
                 Some(available) => self.s.m.bin(c, Bin::And, hit, available[n]),
                 None => hit,
@@ -744,7 +798,13 @@ impl<'a> Lower<'a> {
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         // The triangle's byte of the dword at byte 60: which of its
         // vertices barycentric I and J weigh.
-        let id = self.bvh_node_words(at, None, 60, 1)[0];
+        // `VICTORY_BVH_WIDE`: the node's 64 bytes in four loads, the
+        // vertices picked from them ([`wide`]).
+        let node = (wide::wide() > 0).then(|| self.bvh_wide_node(at));
+        let id = match &node {
+            Some(words) => words[15],
+            None => self.bvh_node_words(at, None, 60, 1)[0],
+        };
         let (k2, k3, k12, k15) = (k(self, 2), k(self, 3), k(self, 12), k(self, 15));
         let shift = self.s.m.bin(c, Bin::Shl, kind, k3);
         let id = self.s.m.bin(c, Bin::LShr, id, shift);
@@ -770,8 +830,13 @@ impl<'a> Lower<'a> {
             let nibble = self.s.m.bin(c, Bin::Shl, n, k2);
             let vertex = self.s.m.bin(c, Bin::LShr, map, nibble);
             let vertex = self.s.m.bin(c, Bin::And, vertex, k15);
-            let byte = self.s.m.bin(c, Bin::Mul, vertex, k12);
-            let words = self.bvh_node_words(at, Some(byte), 0, 3);
+            let words = match &node {
+                Some(words) => self.bvh_wide_vertex(words, vertex),
+                None => {
+                    let byte = self.s.m.bin(c, Bin::Mul, vertex, k12);
+                    self.bvh_node_words(at, Some(byte), 0, 3)
+                }
+            };
             // Relative to the ray's origin.
             let r: Vec<V> = (0..3)
                 .map(|a| {

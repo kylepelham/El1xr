@@ -55,7 +55,7 @@ pub(crate) unsafe fn send(
     if check.is_some() {
         APART.fetch_add(1, Ordering::Relaxed);
         // SAFETY: as the caller says.
-        unsafe { queue.ExecuteCommandLists(std::slice::from_ref(check)) };
+        unsafe { crate::submit_gap::execute(queue, std::slice::from_ref(check)) };
     }
 }
 

@@ -26,12 +26,15 @@ pub mod fidelityfx;
 pub mod files;
 pub mod gameinput;
 pub mod kernel;
+mod title_exports;
 #[cfg(windows)]
 pub mod lifecycle;
 #[cfg(windows)]
 pub mod media;
 #[cfg(windows)]
 pub mod net;
+#[cfg(windows)]
+pub mod photo;
 #[cfg(windows)]
 pub mod placement;
 pub mod speech;
@@ -45,6 +48,7 @@ pub mod xg_oracle;
 pub mod xgame;
 pub mod xgameruntime;
 pub mod xgamesave;
+mod xgamesave_files;
 pub mod xgameui;
 #[cfg(windows)]
 pub mod xmem;

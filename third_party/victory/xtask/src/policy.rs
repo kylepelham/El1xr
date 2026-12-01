@@ -111,6 +111,9 @@ fn list_files(root: &Path, staged: bool) -> Result<Vec<String>> {
             "diff",
             "--cached",
             "--name-only",
+            // Paths from `root`, as `ls-files` and `EXCEPTIONS` have them, and only
+            // those under it (auditfix #506).
+            "--relative",
             "--diff-filter=ACMR",
             "-z",
         ])?
@@ -184,6 +187,20 @@ fn longest_encoded_run(content: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::check;
+
+    /// (auditfix #506) Staged files of a workspace inside another repository are listed
+    /// from the workspace, as the exceptions name them; files outside it are not its own.
+    #[test]
+    fn staged_paths_are_the_workspaces() {
+        let top = crate::tests::nested_repo("staged");
+        std::fs::create_dir_all(top.join("inner/crates/x")).unwrap();
+        std::fs::write(top.join("inner/crates/x/a.rs"), "fn a() {}\n").unwrap();
+        std::fs::write(top.join("outside.txt"), "x\n").unwrap();
+        crate::tests::git(&top, &["add", "-A"]);
+        let listed = super::list_files(&top.join("inner"), true).unwrap();
+        assert_eq!(listed, ["crates/x/a.rs"]);
+        let _ = std::fs::remove_dir_all(&top);
+    }
 
     /// Enforces the policy wherever tests run, even in clones without the hook.
     #[test]

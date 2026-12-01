@@ -413,7 +413,7 @@ pub(crate) fn dump_after(list: &crate::host::HostList, pipeline: crate::object::
                     return;
                 }
                 let pitch = f.RowPitch as usize;
-                let rows = std::slice::from_raw_parts(data.cast::<u8>(), pitch * f.Height as usize);
+                let rows = std::slice::from_raw_parts(data.cast::<u8>(), mapped_len(&buffer.0, pitch, f.Height));
                 match to_rgba(f.Format.0 as u32, f.Width as usize, f.Height as usize, pitch, rows) {
                     Some(rgba) => save_as(&name, f.Width, f.Height, f.Width as usize * 4, false, &rgba),
                     None => tracing::info!(format = f.Format.0, name, "texture after a draw not dumped: format"),
@@ -444,6 +444,17 @@ pub(crate) fn wanted(n: u64) -> bool {
 }
 
 /// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n`.
+/// (auditfix #506) The bytes of a readback buffer's rows: `pitch` a row, but the last row has
+/// no padding, so the buffer ends before `pitch * height`.
+fn mapped_len(buffer: &ID3D12Resource, pitch: usize, height: u32) -> usize {
+    // SAFETY: a live buffer.
+    rows_len(pitch, height, unsafe { buffer.GetDesc() }.Width)
+}
+
+fn rows_len(pitch: usize, height: u32, buffer_bytes: u64) -> usize {
+    (pitch * height as usize).min(usize::try_from(buffer_bytes).unwrap_or(usize::MAX))
+}
+
 pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
     save_as(&format!("frame-{n}"), width, height, pitch, bgra, rows);
 }
@@ -630,7 +641,7 @@ pub(crate) fn save_read_back(
         if buffer.Map(0, None, Some(&mut data)).is_err() {
             return;
         }
-        let len = f.RowPitch as usize * f.Height as usize;
+        let len = mapped_len(&buffer, f.RowPitch as usize, f.Height);
         let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
         save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
         buffer.Unmap(0, None);
@@ -732,7 +743,7 @@ fn dump_one(
             return;
         }
         let pitch = f.RowPitch as usize;
-        let rows = std::slice::from_raw_parts(data.cast::<u8>(), pitch * f.Height as usize);
+        let rows = std::slice::from_raw_parts(data.cast::<u8>(), mapped_len(&buffer, pitch, f.Height));
         // A 24-bit depth plane comes back as 32-bit words: which depth values
         // (low 24 bits) and which top bytes it holds, the most common first.
         if matches!(d.Format.0, 44..=47) {
@@ -1134,6 +1145,13 @@ pub(crate) fn recent_levels() -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    /// (auditfix #506) Rows end where the readback buffer does.
+    #[test]
+    fn rows_stop_at_the_buffer() {
+        assert_eq!(super::rows_len(256, 4, 256 * 3 + 40), 256 * 3 + 40);
+        assert_eq!(super::rows_len(256, 4, 4096), 1024);
+    }
+
     /// `VICTORY_DUMP_AFTER` names pipelines by any of their shaders' hashes
     /// (in either case), and numbers each one's draws from 0 in a frame.
     #[test]

@@ -1,0 +1,18 @@
+[package]
+name = "victory-shader-hot"
+description = "The shader translator as a DLL a running title loads anew (VICTORY_HOT_CODE, hotswap #457)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# The same features as the executable's copy, so a translation is the one it would make.
+victory-shader = { workspace = true, features = ["host"] }
+
+[lints]
+workspace = true

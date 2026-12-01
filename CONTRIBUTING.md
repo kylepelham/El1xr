@@ -15,13 +15,13 @@ The `main` branch is protected. **Nobody can push to it directly.** To propose a
 1. Fork the repository.
 2. Create a branch from `main`: `git checkout -b feat/my-feature`.
 3. Add your commits, with messages in the form `type: description` (`feat`, `fix`, `docs`, `test`, `refactor`, `chore`).
-4. Run the tests: `python -m pytest`, then `python -m ruff check --select W605,F,E9 PrototypeScarlett tests tools`. Everything must pass.
+4. Run the tests: `python tools/dev.py gate` (cargo test, pytest and VIctory's asset policy; it fails on any warning), then `python -m ruff check --select W605,F,E9 tests tools`. Everything must pass.
 5. Open a pull request against `main` and fill in the template: the commands you ran and their exact result.
 
 A pull request is merged only after the maintainer's review and approval, and once the CI checks pass:
 
 - `lint` (Linux, ~1 min): ruff and consistency of the READMEs in the 9 languages;
-- `pytest` (Windows): build of the C++ runtime and the Rust code, then the whole suite. It also checks the test count stated in the READMEs: the hundred below, followed by "+" (806 tests → "800+"). Only change it if your PR crosses a hundred.
+- `pytest` (Windows): the pytest suite of the tools. It also checks that the test count stated in the READMEs (the total of `dev.py gate`, cargo test plus pytest, rounded down to a hundred and followed by "+") is not below pytest's own share. Only change it if your PR moves the total across a hundred.
 - `politique VIctory` (Linux): VIctory's asset policy (`cargo xtask policy`) on `third_party/victory`.
 
 ### Good practice
@@ -35,7 +35,7 @@ A pull request is merged only after the maintainer's review and approval, and on
 
 Before writing code, you can open an issue:
 
-- **Bug**: what you ran, what you expected, what happened, the log or the `--rapport` report.
+- **Bug**: what you ran, what you expected, what happened, and the relevant log lines.
 - **Function to emulate**: the exact function name (`dll!Function`), its GDK documentation and the program that calls it.
 - **Idea**: the problem the idea solves.
 
@@ -45,7 +45,7 @@ For a large change, open an issue first to discuss it.
 
 The implementation relies on public sources: AMD's RDNA 2 ISA documentation, Microsoft Learn (GDK, Win32, D3D12), LLVM's tests, and open-source code under a compatible licence, credited in [THIRD_PARTY.md](THIRD_PARTY.md).
 
-You may use your own copy of the game's executable and build: launch it (native, VIctory through `tools/lancer_victory.ps1`, El1xr), measure, debug, analyse it statically and dynamically, and use what you learn to steer your PRs. Measurements and findings drawn from running it (summarised logs, counts, technical identifiers such as shader hashes or pass names, test results) may be cited in PRs and in the docs, with how they were obtained (measured, read statically, assumed). The limit: no file, code or asset of the game or the console in the repository. Three things drawn from the game are allowed, as in VIctory's policy (VIctory's `docs/asset-policy.md`): byte-pattern signatures (short patterns written by us, with masks) that locate functions or data in the executable, the per-build offsets of the functions we hook (under names we choose), and the build identity (hash of the executable, CodeView GUID/age).
+You may use your own copy of the game's executable and build: launch it (through `tools/lancer_victory.ps1`), measure, debug, analyse it statically and dynamically, and use what you learn to steer your PRs. Measurements and findings drawn from running it (summarised logs, counts, technical identifiers such as shader hashes or pass names, test results) may be cited in PRs and in the docs, with how they were obtained (measured, read statically, assumed). The limit: no file, code or asset of the game or the console in the repository. Three things drawn from the game are allowed, as in VIctory's policy (VIctory's `docs/asset-policy.md`): byte-pattern signatures (short patterns written by us, with masks) that locate functions or data in the executable, the per-build offsets of the functions we hook (under names we choose), and the build identity (hash of the executable, CodeView GUID/age).
 
 ## Taking code from another repository
 
@@ -67,8 +67,8 @@ The repository depends on no other repository to build: no new submodule, no pin
 - Game code (sections, routines, decompiled or disassembled code beyond the allowed signatures) or assets copied from the game, even taken from a legitimate copy.
 - Proprietary data tables, unless the maintainer decides an exception: only constant tables without which a format cannot be decoded and that cannot be recomputed (like VIctory's BCPack tables) may be added, each one named in the exceptions register of `THIRD_PARTY.md`, and the repository licence does not cover them.
 - Links to illegal copies of games.
-- Code without a test for a new emulated function.
+- Code without a test for a new emulated function or behaviour.
 
 ## Adding an emulated function
 
-Add a handler decorated with `@hle(...)` in `PrototypeScarlett/emu/hle/` and a test in `tests/test_hle.py`. Quote the function's public signature (Microsoft GDK or Win32 documentation) in a comment.
+Add it to the matching HLE module in `third_party/victory/crates/victory-hle/src/modules/`, behind its own `VICTORY_*` switch when it changes behaviour, with a test in that crate. Quote the function's public signature (Microsoft GDK or Win32 documentation) in a comment.

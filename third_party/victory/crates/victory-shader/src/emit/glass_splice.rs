@@ -50,6 +50,10 @@ pub struct Marker {
     /// The hit part's first dword is the hit's DXR hit kind (0xfe front face, 0xff back face; 0
     /// on a miss) rather than 1 (the instruction's `slc` bit, `VICTORY_NATIVE_VBUFFER_NEAR`).
     pub front: bool,
+    /// The first hit found ends the query (`RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH`): the
+    /// marker's `glc` bit, set by a splice whose results read only whether a lane hit
+    /// (`VICTORY_NATIVE_FIRST_HIT`, `shadow_patch::first_hit_only`).
+    pub any: bool,
 }
 
 /// The marker a node test's descriptor operand `rsrc` makes, if it is one:
@@ -64,6 +68,7 @@ pub(crate) fn marker(rsrc: &Operand) -> Option<Marker> {
         near: k >= 8,
         indices: k % 8 == 4,
         front: false,
+        any: false,
     })
 }
 
@@ -79,7 +84,7 @@ mod tests {
     #[test]
     fn trap_temporaries_name_the_four_markers() {
         let at = |code| marker(&Operand::Scalar { code, dwords: 4 });
-        let m = |near, indices| Some(Marker { near, indices, front: false });
+        let m = |near, indices| Some(Marker { near, indices, front: false, any: false });
         assert_eq!(at(108), m(false, false));
         assert_eq!(at(112), m(false, true));
         assert_eq!(at(116), m(true, false));

@@ -19,8 +19,8 @@ use crate::ambient_cover::Outcome;
 /// title placed in its memory as the resource made for it, as the miss
 /// program's do.
 fn depth_check() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_DEPTH_CHECK").is_some_and(|v| v == "1"))
+    static ON: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_AMBIENT_DEPTH_CHECK");
+    ON.get_bool()
 }
 
 /// The depth the resolve reads: with the check on and the usual place a

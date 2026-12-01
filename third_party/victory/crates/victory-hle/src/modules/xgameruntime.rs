@@ -79,6 +79,11 @@ pub struct Object {
 unsafe impl Sync for Object {}
 
 impl Object {
+    /// The method table.
+    pub(crate) fn vtable(&self) -> *const *const () {
+        self.vtable
+    }
+
     pub const fn new<const N: usize>(area: &'static str, methods: &'static Methods<N>) -> Object {
         Object {
             vtable: methods.0.as_ptr(),
@@ -248,6 +253,7 @@ pub extern "system" fn QueryApiImpl(
     if let Some(&(_, _, object)) = found
         && !out.is_null()
     {
+        victory_core::quickresume::table_handed_out(object.vtable);
         // SAFETY: checked non-null; the title passes room for a pointer.
         unsafe { out.write((object as *const Object).cast_mut().cast()) };
         return S_OK;

@@ -69,6 +69,11 @@ struct Fake {
     /// Finder stages that run but find nothing.
     nothing: Vec<usize>,
     spot: Option<Result<String, String>>,
+    /// `cam=` steps handed to the pin, and the pin's answer.
+    cams: Vec<super::super::campin::Step>,
+    cam_line: Option<Result<String, String>>,
+    /// The spawn reports its outcome once seated (`vehicle_settled`).
+    early: bool,
 }
 
 impl Fake {
@@ -89,6 +94,9 @@ impl Fake {
             spawn_line: None,
             nothing: Vec::new(),
             spot: None,
+            cams: Vec::new(),
+            cam_line: None,
+            early: false,
         }
     }
 
@@ -204,6 +212,19 @@ impl World for Fake {
     fn spot_written(&mut self) -> Option<Result<String, String>> {
         self.spot.take()
     }
+    fn cam(&mut self, step: &super::super::campin::Step) {
+        self.cams.push(step.clone());
+        self.cam_line = match step {
+            super::super::campin::Step::Off => None,
+            _ => Some(Ok("pinned at cam=1".into())),
+        };
+    }
+    fn cam_line(&mut self) -> Option<Result<String, String>> {
+        self.cam_line.take()
+    }
+    fn vehicle_settled(&self, _: &Action) -> bool {
+        self.early && self.seated
+    }
 }
 
 /// Runs `script` for `ticks` game ticks of 0.1 s from world entry; the log and the rows set.
@@ -302,6 +323,8 @@ fn scripts_parse_into_steps_with_their_times() {
         ("state@-3", "want seconds"),
         ("state=1", "takes no value"),
         ("health=half", "want full"),
+        ("exit@every=5", "only state and where repeat"),
+        ("exit=1", "takes no value"),
     ] {
         let e = parse(bad).unwrap_err();
         assert!(e.contains(says), "{bad}: {e}");
@@ -329,6 +352,16 @@ fn every_action_sets_shipped_rows_or_says_what_is_missing() {
         "weapon=pistol",
         "heading=90",
         "teleport=1,2,3,180",
+        "waypoint",
+        "place=dock",
+        "lastvehicle",
+        "gospot=2",
+        "savespot=1",
+        "marker=1,2,3",
+        "direct=god:on",
+        "direct=heal",
+        "direct=wanted:0",
+        "direct=never:off",
     ];
     for a in actions {
         let step = &parse(a).unwrap()[0];
@@ -343,6 +376,9 @@ fn every_action_sets_shipped_rows_or_says_what_is_missing() {
     ] {
         let e = rows(&parse(a).unwrap()[0].action).unwrap_err();
         assert!(e.contains(says), "{a}: {e}");
+    }
+    for a in ["direct=god", "direct=wanted:6", "direct=fly", "place=bridge", "gospot=4"] {
+        assert!(parse(a).is_err(), "{a}");
     }
     for (i, row) in STAGE_ROWS.iter().enumerate() {
         assert!(
@@ -657,6 +693,27 @@ fn without_a_seat_native_the_vehicle_still_spawns_and_says_why_it_is_empty() {
 }
 
 #[test]
+fn a_vehicle_step_ends_once_seated_with_vehicle_early_and_waits_its_settle_without() {
+    let ok_by = |early: bool, ticks: usize| {
+        let mut fake = Fake::new([true; 9]);
+        fake.early = early;
+        let (log, _) = run("vehicle=found@0;state@0", &mut fake, ticks);
+        log.iter()
+            .any(|l| l.contains("vehicle=found ok") && l.contains("seated in Test Car"))
+            && log.iter().any(|l| l.starts_with("trainer state:"))
+    };
+    assert!(
+        ok_by(true, 30),
+        "made and seated: the step and the next end within a few ticks"
+    );
+    assert!(
+        !ok_by(false, 300),
+        "the fixed settle (LOAD_TICKS * 6) still holds without it"
+    );
+    assert!(ok_by(false, 400));
+}
+
+#[test]
 fn probing_finders_run_only_when_allowed() {
     let mut has = [true; 9];
     has[1] = false;
@@ -677,7 +734,7 @@ fn probing_finders_run_only_when_allowed() {
     assert_eq!(sets[0], ("MOD_FIND_STATS".into(), "run".into()));
     assert_eq!(
         PROBING.map(|i| STAGE_NAMES[i]),
-        ["stats", "god", "heading", "weapon", "seat"]
+        ["stats", "vehicle", "god", "heading", "weapon", "seat"]
     );
 }
 
@@ -759,4 +816,92 @@ fn spot_saves_and_spot_lines_go_back_with_the_heading_or_the_camera_yaw() {
     );
     assert!(parse("spot=pos=1,2").is_err(), "a bad line is refused at start");
     assert!(parse("spot=").is_err());
+}
+
+#[test]
+fn exit_runs_after_the_steps_before_it_and_asks_the_title_to_end() {
+    let mut fake = Fake::new([true; 9]);
+    let mut runner = Runner::new(parse("where@1;exit@2").unwrap());
+    let mut rows = Rows::default();
+    let mut log = Vec::new();
+    for t in 0..40 {
+        let now = Now {
+            world: Some(t as f64 * 0.1),
+            launch: 30.0 + t as f64 * 0.1,
+        };
+        assert!(!runner.exit || t as f64 * 0.1 >= 2.0, "exit before its time");
+        let snapshot = Fake::new(fake.has);
+        let mut call = |h: u64, a: &[u64]| snapshot.call(h, a);
+        runner.tick(now, &mut rows, &mut call, &mut fake, &mut |l| log.push(l));
+    }
+    assert!(runner.exit && runner.done());
+    let at = log.iter().position(|l| l.starts_with("trainer script: exit ok")).unwrap();
+    assert!(log[..at].iter().any(|l| l.starts_with("trainer script: where ok")), "{log:?}");
+    assert!(log[at].ends_with("(ending the title)"), "{}", log[at]);
+    assert!(rows.sets.iter().all(|(r, _)| r == "MOD_TP_WHERE"), "exit sets no row");
+}
+
+#[test]
+fn appended_steps_run_after_the_rest_with_times_from_when_they_came() {
+    let mut fake = Fake::new([true; 9]);
+    let mut runner = Runner::new(parse("where@1").unwrap());
+    let mut rows = Rows::default();
+    let mut log = Vec::new();
+    let mut tick = |runner: &mut Runner, fake: &mut Fake, t: f64, log: &mut Vec<String>| {
+        let now = Now {
+            world: Some(t),
+            launch: 30.0 + t,
+        };
+        let snapshot = Fake::new(fake.has);
+        let mut call = |h: u64, a: &[u64]| snapshot.call(h, a);
+        runner.tick(now, &mut rows, &mut call, fake, &mut |l| log.push(l));
+    };
+    for i in 0..30 {
+        tick(&mut runner, &mut fake, i as f64 * 0.1, &mut log);
+    }
+    assert!(runner.done());
+    runner.append(
+        parse("where@2;exit").unwrap(),
+        Now {
+            world: Some(3.0),
+            launch: 33.0,
+        },
+    );
+    assert!(!runner.done());
+    for i in 30..49 {
+        tick(&mut runner, &mut fake, i as f64 * 0.1, &mut log);
+    }
+    assert_eq!(log.iter().filter(|l| l.starts_with("trainer script: where ok")).count(), 1, "@2 is 5 s, not 2 s: {log:?}");
+    for i in 49..60 {
+        tick(&mut runner, &mut fake, i as f64 * 0.1, &mut log);
+    }
+    assert_eq!(log.iter().filter(|l| l.starts_with("trainer script: where ok")).count(), 2, "{log:?}");
+    assert!(runner.exit && runner.done());
+}
+
+#[test]
+fn cam_steps_go_to_the_pin_and_read_its_line_back() {
+    use super::super::campin::{Pose, Step};
+    let mut fake = Fake::new([true; 9]);
+    let (log, sets) = run("cam=1,2,3,-10,0,90,40@0;cam=here@1;cam=off@2", &mut fake, 60);
+    assert!(sets.is_empty(), "the pin sets no trainer row: {sets:?}");
+    assert_eq!(
+        fake.cams,
+        [
+            Step::Pin(Pose { pos: [1.0, 2.0, 3.0], rot: [-10.0, 0.0, 90.0], fov: 40.0 }),
+            Step::Here,
+            Step::Off
+        ]
+    );
+    let ok = |s: &str| log.iter().any(|l| l.starts_with(s) && l.contains(" ok "));
+    assert!(ok("trainer script: cam=1,2,3,-10,0,90,40 ok"), "{log:?}");
+    assert!(ok("trainer script: cam=here ok"), "{log:?}");
+    assert!(ok("trainer script: cam=off ok"), "{log:?}");
+    assert!(parse("cam=1,2,3").is_err());
+}
+
+#[test]
+fn probing_is_live() {
+    assert_eq!(PROBE.name(), PROBE_VAR);
+    victory_core::settings::check_live(PROBE_VAR, "1", probe_wanted, false, true);
 }

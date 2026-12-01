@@ -250,6 +250,7 @@ pub(crate) fn forget(at: usize, len: usize) {
     if len == 0 {
         return;
     }
+    crate::watch::ask_share::share_break();
     let mut held = table();
     let Some(t) = held.as_mut() else {
         return;

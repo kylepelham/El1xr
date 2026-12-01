@@ -83,6 +83,7 @@ impl Op {
     /// serial lock when `VICTORY_TILES_SERIAL=1` so it stays ordered against
     /// `CreateHeap`/`MakeResident` on the texture block and spare heap threads.
     pub(crate) fn run(&self) {
+        crate::submit_gap::op(crate::submit_gap::Op::Tiles);
         let began = super::serial::call(super::serial::on(), || {
             let began = Instant::now();
             // SAFETY: live reserved texture, live heap, and owned slices of

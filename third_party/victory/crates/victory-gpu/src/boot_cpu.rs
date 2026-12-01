@@ -86,6 +86,12 @@ static LAST: Mutex<Option<HashMap<u32, u64>>> = Mutex::new(None);
 /// The threads' CPU since the last call (the first call only sets the start).
 #[cfg(windows)]
 pub(crate) fn take() -> Vec<Used> {
+    take_from(&LAST)
+}
+
+/// [`take`] since the last call with `last` (`crate::thread_top` keeps its own).
+#[cfg(windows)]
+pub(crate) fn take_from(last: &Mutex<Option<HashMap<u32, u64>>>) -> Vec<Used> {
     use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
@@ -143,7 +149,7 @@ pub(crate) fn take() -> Vec<Used> {
         }
         CloseHandle(snap);
     }
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
     let used = last.as_ref().map_or_else(Vec::new, |before| {
         now.iter()
             .map(|(&id, &t)| {

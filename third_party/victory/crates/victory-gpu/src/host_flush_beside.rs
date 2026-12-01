@@ -111,7 +111,7 @@ pub(super) fn run(batch: &mut Batch, preludes: impl FnOnce()) {
                 super::PREPARING[0].fetch_add(us, Ordering::Relaxed);
                 flush::add(F::AskAheadUs, us);
             }
-            flush::refresh(copies, super::wide_refresh());
+            crate::wide_help::offering(|| flush::refresh(copies, super::wide_refresh()));
             if ahead {
                 crate::watch::ask_ahead_done();
             }
@@ -187,6 +187,7 @@ fn thread() -> Option<&'static Mutex<std::sync::mpsc::Sender<(Job, Arc<Done>)>>>
 /// the us waited after it. A panic in `work` goes on here.
 fn overlap<G>(work: Job, beside: impl FnOnce(), waiting: impl FnOnce() -> G) -> (u64, u64) {
     let done = Arc::new(Done::default());
+    let work = crate::staged_prep::carry(work);
     let sent = match thread() {
         Some(tx) => match tx
             .lock()
@@ -206,12 +207,30 @@ fn overlap<G>(work: Job, beside: impl FnOnce(), waiting: impl FnOnce() -> G) -> 
     beside();
     let beside_us = at.elapsed().as_micros() as u64;
     let at = Instant::now();
+    // (`VICTORY_STAGED_PREP`) The next submission's asking while the refreshes run.
+    if done.result.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+        crate::staged_prep::ahead();
+    }
     let result = {
         let _guard = waiting();
         let mut result = done.result.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if let Some(r) = result.take() {
                 break r;
+            }
+            // (`VICTORY_FLUSH_HELP`) Pieces of the refreshes instead of sleeping.
+            if crate::wide_help::on() {
+                drop(result);
+                let ran = crate::wide_help::help_once(&|f| crate::shadow::as_wide_job(f));
+                result = done.result.lock().unwrap_or_else(|e| e.into_inner());
+                if !ran && result.is_none() {
+                    result = done
+                        .cv
+                        .wait_timeout(result, std::time::Duration::from_micros(100))
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                }
+                continue;
             }
             result = done.cv.wait(result).unwrap_or_else(|e| e.into_inner());
         }
@@ -226,6 +245,8 @@ fn overlap<G>(work: Job, beside: impl FnOnce(), waiting: impl FnOnce() -> G) -> 
 /// The line, per frame, when the switch is on.
 pub(super) fn line(frames: f64) {
     let s: Vec<u64> = STATS.iter().map(|a| a.swap(0, Ordering::Relaxed)).collect();
+    crate::wide_help::line(frames);
+    crate::staged_prep::line(frames);
     if !BESIDE.get_bool() {
         return;
     }

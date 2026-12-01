@@ -48,11 +48,8 @@ pub(crate) fn on() -> bool {
 /// rides along the work in flight. One a list run that clamped (49 a frame
 /// in the batch 5 Part AA base runs).
 pub(crate) fn end_no_wait() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_BUDGET_END_NO_WAIT").is_some_and(|v| v == "1")
-            && !barrier_test_drops_waits()
-    })
+    static ON: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_BUDGET_END_NO_WAIT");
+    ON.get_bool() && !barrier_test_drops_waits()
 }
 
 /// (Diagnostics) `VICTORY_BARRIER_TEST=indirect` leaves the clamps' waits
@@ -100,6 +97,17 @@ pub(super) enum State {
 pub(super) struct Slots {
     next: u32,
     of: HashMap<u64, (u32, State)>,
+    /// Clean slots of lists gone (`VICTORY_BUDGET_SLOT_REUSE`).
+    free: Vec<u32>,
+}
+
+/// (auditfix #506) `VICTORY_BUDGET_SLOT_REUSE=1` (restart, off: as before): a list that goes
+/// gives its slot back (clean: to the next list; used or lost: kept out, its words may not be
+/// zero), so a later list whose budget buffer lands at the same address starts clean instead
+/// of inheriting a lost slot, and slots do not run out after 16,384 lists.
+pub(crate) fn slot_reuse() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BUDGET_SLOT_REUSE").is_some_and(|v| v == "1"))
 }
 
 impl Slots {
@@ -108,11 +116,18 @@ impl Slots {
     /// left or the slot was lost.
     pub(super) fn begin(&mut self, mirror: u64) -> Option<u32> {
         if !self.of.contains_key(&mirror) {
-            if self.next >= SLOTS {
+            let slot = if let Some(slot) = self.free.pop() {
+                slot
+            } else if self.next < SLOTS {
+                self.next += 1;
+                self.next - 1
+            } else {
+                if !OUT_TOLD.swap(true, Relaxed) {
+                    tracing::warn!("VICTORY_BUDGET_ON_CARD: all {SLOTS} card slots taken; later lists keep the PC's words");
+                }
                 return None;
-            }
-            self.of.insert(mirror, (self.next, State::Clean));
-            self.next += 1;
+            };
+            self.of.insert(mirror, (slot, State::Clean));
         }
         let e = self.of.get_mut(&mirror)?;
         e.1 = match e.1 {
@@ -133,6 +148,16 @@ impl Slots {
         self.of.get(&mirror).filter(|e| e.1 != State::Lost).map(|e| e.0)
     }
 
+    /// The list whose budget buffer is at `mirror` is gone: a clean slot goes back for another
+    /// list; a used or lost one stays out (its words may not be zero).
+    pub(super) fn forget(&mut self, mirror: u64) {
+        if let Some((slot, state)) = self.of.remove(&mirror)
+            && state == State::Clean
+        {
+            self.free.push(slot);
+        }
+    }
+
     /// The run's end pass is recorded: the slot's words will be zero.
     pub(super) fn end(&mut self, mirror: u64) -> Option<u32> {
         let e = self.of.get_mut(&mirror).filter(|e| e.1 == State::Used)?;
@@ -142,6 +167,17 @@ impl Slots {
 }
 
 static SLOTS_OF: Mutex<Option<Slots>> = Mutex::new(None);
+static OUT_TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A list going ([`Slots::forget`], with `VICTORY_BUDGET_SLOT_REUSE=1`).
+pub(crate) fn list_gone(list: &crate::host::HostList) {
+    if on()
+        && slot_reuse()
+        && let Some(mirror) = list.budget_made()
+    {
+        slots(|s| s.forget(mirror));
+    }
+}
 
 fn slots<R>(f: impl FnOnce(&mut Slots) -> R) -> R {
     f(SLOTS_OF
@@ -172,7 +208,7 @@ fn buffer() -> Option<(&'static ID3D12Resource, u64)> {
 
 /// A committed default-heap buffer of `size` bytes (zeroed by D3D12) that
 /// shaders write, and its GPU address.
-pub(super) fn zeroed_buffer(device: &ID3D12Device, size: u64) -> Option<(ID3D12Resource, u64)> {
+pub(crate) fn zeroed_buffer(device: &ID3D12Device, size: u64) -> Option<(ID3D12Resource, u64)> {
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size,
@@ -241,6 +277,18 @@ pub(crate) fn card(mirror: u64) -> Option<u64> {
     }
     let (_, base) = buffer()?;
     slots(|s| s.used(mirror)).map(|slot| base + u64::from(slot) * SLOT)
+}
+
+/// The card buffer of the slots, if `gpu` (a clamp's budget address) lies
+/// in it.
+pub(super) fn buffer_at(gpu: u64) -> Option<&'static ID3D12Resource> {
+    if !on() {
+        return None;
+    }
+    let (buffer, base) = buffer()?;
+    (base..base + u64::from(SLOTS) * SLOT)
+        .contains(&gpu)
+        .then_some(buffer)
 }
 
 /// Records, at the end of `list` (about to close), the move of the run's

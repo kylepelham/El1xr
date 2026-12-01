@@ -254,8 +254,47 @@ fn lane_core() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LANE_CORE").is_some_and(|v| v == "1"))
 }
 
-/// Threads that asked: a handle of each, and whether it is the submitting one.
-static ASKED: std::sync::Mutex<Vec<(usize, bool)>> = std::sync::Mutex::new(Vec::new());
+/// Threads that asked: a handle of each, whether it is the submitting one, and whether it is a
+/// helper (one a frame's threads share their work with, `VICTORY_FAST_CORES=2`).
+static ASKED: std::sync::Mutex<Vec<(usize, bool, bool)>> = std::sync::Mutex::new(Vec::new());
+
+/// (submitpipe, #480) `VICTORY_HELPERS_ANY_CORE=1` (Live, off by default): the helpers that asked
+/// for the fast cores (the kept threads of the wide refreshes and merges, the heap-sync threads)
+/// drop that ask and may run on any core; the submitting thread and the others a frame waits
+/// for one by one keep theirs. On a 9950X3D the 16 kept threads of the submitting thread's
+/// refreshes (about 150 ms of CPU a frame) otherwise crowd the 16 processors of the cache die
+/// with the title's threads, the submitting thread and the copy-back's 8. Not in any key.
+static HELPERS_ANY_CORE: victory_core::settings::Live =
+    victory_core::settings::Live::flag("VICTORY_HELPERS_ANY_CORE");
+
+/// The value of `VICTORY_HELPERS_ANY_CORE` last applied (`u8::MAX`: none yet).
+static HELPERS_APPLIED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
+
+/// The processors a thread that asked is told: `own` for the submitting thread when it has a
+/// core of its own, none (any) for a helper while `any` holds, else `helpers`.
+fn target_for<'a>(lane: bool, helper: bool, own: Option<&'a [u32]>, helpers: &'a [u32], any: bool) -> &'a [u32] {
+    match own {
+        Some(own) if lane => own,
+        _ if helper && any => &[],
+        _ => helpers,
+    }
+}
+
+/// Applies `VICTORY_HELPERS_ANY_CORE` when it changed since the last call (once per frame line).
+pub(crate) fn helpers_tick() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let now = u8::from(HELPERS_ANY_CORE.get_bool());
+    let last = HELPERS_APPLIED.swap(now, Relaxed);
+    if last == now || (last == u8::MAX && now == 0) {
+        return;
+    }
+    settle();
+    tracing::info!(
+        any = now == 1,
+        "helper threads' processors (VICTORY_HELPERS_ANY_CORE={now}): {}",
+        if now == 1 { "any core" } else { "the fast cores, as asked" }
+    );
+}
 
 /// What the threads of the process, and those that asked, are told now.
 fn settle() {
@@ -288,12 +327,10 @@ fn settle() {
             .collect(),
         None => fast.clone(),
     };
+    let any = HELPERS_ANY_CORE.get_bool();
     let asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
-    for &(thread, lane) in asked.iter() {
-        let target: &[u32] = match &one {
-            Some((own, _)) if lane => own,
-            _ => &helpers,
-        };
+    for &(thread, lane, helper) in asked.iter() {
+        let target = target_for(lane, helper, one.as_ref().map(|o| o.0.as_slice()), &helpers, any);
         let at = if target.is_empty() {
             null
         } else {
@@ -393,7 +430,7 @@ fn ask(from: u32) {
     ASKED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push((thread as usize, what == "victory-submit"));
+        .push((thread as usize, what == "victory-submit", from == 2));
     settle();
     tracing::info!(
         what,
@@ -435,6 +472,19 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    #[test]
+    fn helpers_run_anywhere_only_with_the_switch_and_the_lane_keeps_its_core() {
+        let own = [14u32, 15];
+        let helpers = [0u32, 1, 2, 3];
+        assert_eq!(target_for(false, true, None, &helpers, false), helpers);
+        assert!(target_for(false, true, None, &helpers, true).is_empty());
+        assert!(target_for(false, true, Some(&own), &helpers, true).is_empty());
+        // The threads a frame waits for one by one keep the fast cores.
+        assert_eq!(target_for(false, false, None, &helpers, true), helpers);
+        assert_eq!(target_for(true, false, Some(&own), &helpers, true), own);
+        assert_eq!(target_for(true, false, None, &helpers, true), helpers);
     }
 
     const MB: u32 = 1 << 20;

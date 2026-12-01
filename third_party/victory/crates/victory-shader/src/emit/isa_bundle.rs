@@ -2,9 +2,10 @@
 //!
 //! - `VICTORY_NORM_NEAREST=1` ([`Lower::norm_nearest`]): a UNORM or SNORM field of up to 16
 //!   bits loads as the float nearest its exact quotient, as the reference interpreter's
-//!   `ratio_bits` (`PrototypeScarlett/emu/rdna2_buffer_format.py`) and the console's buffer
-//!   unit give it, built in integers. The host's `fdiv` may be an ulp off, and a title that
-//!   truncates `x * (2^n - 1)` back to the code it stored then reads the code below.
+//!   `ratio_bits` (`PrototypeScarlett/emu/rdna2_buffer_format.py`, removed 2026-11-30, in
+//!   git history) and the console's buffer unit give it, built in integers. The host's `fdiv`
+//!   may be an ulp off, and a title that truncates `x * (2^n - 1)` back to the code it stored
+//!   then reads the code below.
 //! - `VICTORY_TBUFFER_D16=1` ([`Lower::d16_pack`]): a `tbuffer_load_format_d16_*` result packs
 //!   two 16-bit channels a VGPR, as `rdna2_buffer_d16.py` does.
 

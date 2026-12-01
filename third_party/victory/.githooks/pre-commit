@@ -1,3 +1,5 @@
 #!/bin/sh
 # Enforces the asset policy on every commit. Install with: cargo xtask install-hooks
+# Git runs hooks from the repository's top: the workspace is this folder's parent.
+cd "$(dirname "$0")/.." || exit 1
 exec cargo xtask policy --staged

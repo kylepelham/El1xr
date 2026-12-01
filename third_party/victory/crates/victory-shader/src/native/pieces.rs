@@ -1796,6 +1796,10 @@ fn read(part: &[u8]) -> Result<(NativeProgram, &[u8]), ShaderError> {
 }
 
 #[cfg(test)]
+#[path = "pieces_probe.rs"]
+mod probe;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::native::{ResourceType, UsedResource};

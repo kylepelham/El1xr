@@ -22,15 +22,35 @@
 //!    on, pass every thread start and end on to the attached images.
 
 #[cfg(windows)]
+mod alloc_fail;
+mod code_patch;
+#[cfg(windows)]
 mod console_insn;
 mod crash;
+pub mod frame_counts;
 pub mod frame_rate;
 pub mod hud_layout;
 pub mod live_render;
 pub mod no_watchdog;
+pub mod watchdog_s;
 pub mod prepare;
+#[cfg(windows)]
+pub mod door_tables;
+pub mod doors;
+#[cfg(windows)]
+pub mod engine;
+#[cfg(windows)]
+pub mod quickresume_hold;
+#[cfg(windows)]
+pub mod quickresume_piece;
+#[cfg(windows)]
+pub mod quickresume_probe;
 pub mod resolution;
 pub mod resolve;
+pub mod sim_free;
+pub mod sim_step;
+pub mod sim_target;
+pub mod sim_watch;
 pub mod target_pool;
 pub mod title_heap;
 #[cfg(windows)]
@@ -48,6 +68,8 @@ mod windows;
 
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use crash::save_on_crash;
+#[cfg(windows)]
+pub use alloc_fail::{NAMED_FROM as ALLOC_NAMED_FROM, report_alloc_failure};
 #[cfg(windows)]
 pub use crash::{
     locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,

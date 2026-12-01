@@ -96,20 +96,8 @@ pub(super) fn through(
         rows.push((row[0], row[1]));
         at = (at + bytes[0]).next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT));
     }
-    let direct = of_from.Format == of_to.Format
-        || (reinterpret::on() && reinterpret::direct(of_from.Format, of_to.Format));
-    let buffer = if direct {
-        None
-    } else {
-        let buffer = host.uav_buffer(at)?;
-        crate::host::name(&buffer, || {
-            format!(
-                "placed inside copy {}x{} f{} to f{}",
-                of_to.Width, of_to.Height, of_from.Format.0, of_to.Format.0
-            )
-        });
-        Some(buffer)
-    };
+    let same = of_from.Format == of_to.Format;
+    let reinterpret = reinterpret::direct(of_from.Format, of_to.Format);
     tracing::info!(
         view = ?placed,
         texture = ?source,
@@ -120,11 +108,18 @@ pub(super) fn through(
         subresources = ?&parts[..],
         written_as = of_from.Format.0,
         read_as = of_to.Format.0,
-        direct = buffer.is_none(),
+        direct = same || (reinterpret && reinterpret::on()),
         "placed inside: a view placed at a level or layer of a texture the host writes: read from those levels and layers of that texture by a copy on the host (VICTORY_PLACED_INSIDE)"
     );
     let through = Arc::new(Through {
-        buffer,
+        buffer: std::sync::OnceLock::new(),
+        bytes: at,
+        name: format!(
+            "placed inside copy {}x{} f{} to f{}",
+            of_to.Width, of_to.Height, of_from.Format.0, of_to.Format.0
+        ),
+        same,
+        reinterpret,
         parts: rows,
         from_parts: Some(parts.clone()),
     });

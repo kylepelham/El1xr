@@ -31,14 +31,13 @@
 
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
-/// The switch (`VICTORY_LIST_READABLE_ONCE`; on only when `1`).
-pub(crate) fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| switch(std::env::var_os("VICTORY_LIST_READABLE_ONCE").as_deref()))
-}
+static ON: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_LIST_READABLE_ONCE");
 
-fn switch(value: Option<&std::ffi::OsStr>) -> bool {
-    value.is_some_and(|v| v == "1")
+/// The switch (`VICTORY_LIST_READABLE_ONCE`; on only when `1`). Live since tablereuse (#434):
+/// generations are bumped and threads forget at each list whether it is on or off, so what a
+/// thread remembered from an earlier time it was on never outlives a change made while off.
+pub(crate) fn on() -> bool {
+    ON.get_bool()
 }
 
 /// Generations, by a hash of the resource: two resources that share one
@@ -53,9 +52,7 @@ fn bucket(resource: usize) -> usize {
 /// Something that changes how title resource `resource` is made ready
 /// happened: what threads remembered of it is forgotten.
 pub(crate) fn bump(resource: usize) {
-    if on() {
-        bump_always(resource);
-    }
+    bump_always(resource);
 }
 
 fn bump_always(resource: usize) {
@@ -175,12 +172,12 @@ pub(crate) fn made_ready(list: &crate::host::HostList, resource: usize, before: 
 /// A recording thread begins another list or resets its state: nothing it
 /// remembered stays.
 pub(crate) fn forget() {
-    if on() {
-        READY.with_borrow_mut(|r| {
+    READY.with_borrow_mut(|r| {
+        if r.at != (0, 0) || !r.made.is_empty() {
             r.at = (0, 0);
             r.made.clear();
-        });
-    }
+        }
+    });
 }
 
 #[cfg(test)]
@@ -201,10 +198,21 @@ mod tests {
     }
 
     #[test]
-    fn the_switch_is_off_unless_one() {
-        assert!(!switch(None));
-        assert!(!switch(Some(std::ffi::OsStr::new("0"))));
-        assert!(switch(Some(std::ffi::OsStr::new("1"))));
+    fn the_switch_is_live_and_off_by_default() {
+        victory_core::settings::check_live("VICTORY_LIST_READABLE_ONCE", "1", on, false, true);
+    }
+
+    /// (Live) A texture remembered while the switch was on, changed while it was off, is made
+    /// ready again once it is on again: the change bumped its generation all the same.
+    #[test]
+    fn a_change_made_while_off_is_seen_once_on_again() {
+        const OTHER: usize = 0x7f00_0055_0000;
+        let mut r = Ready::default();
+        let before = marks_of(OTHER, 0);
+        r.note((LIST, 3), OTHER, before, before);
+        assert!(r.hit((LIST, 3), OTHER, 0, || marks_of(OTHER, 0)));
+        bump(OTHER);
+        assert!(!r.hit((LIST, 3), OTHER, 0, || marks_of(OTHER, 0)));
     }
 
     /// A null view (`View::Shader(0, _)`) has no marks and reads nothing

@@ -264,7 +264,91 @@ fn without_the_proxy_everything_is_a_no_op() {
     before_present();
     after_present();
     assert!(SESSION.lock().unwrap().is_none());
-    assert_eq!(frames_to_generate().clamp(1, 3), frames_to_generate());
+    assert_eq!(frames_to_generate().clamp(1, MAX_GENERATED), frames_to_generate());
+}
+
+#[test]
+fn the_multiplier_names_generated_frames() {
+    assert_eq!(mult_bits(Some("2")), 1);
+    assert_eq!(mult_bits(Some(" 6 ")), 5);
+    assert_eq!(mult_bits(Some("4")), 3);
+    assert_eq!(mult_bits(Some("auto")), MULT_AUTO);
+    assert_eq!(mult_bits(Some("7")), u64::from(frames_to_generate()));
+    assert_eq!(mult_bits(Some("1")), u64::from(frames_to_generate()));
+    assert_eq!(mult_bits(None), u64::from(frames_to_generate()));
+    assert_eq!(mult_bits(Some("")), u64::from(frames_to_generate()));
+}
+
+#[test]
+fn the_multiplier_never_goes_above_the_device() {
+    let on = sl::DLSSG_MODE_ON;
+    // RTX 40: 2x only, whatever is asked.
+    assert_eq!(pick_frames(Some(5), 1, false), (on, 1));
+    assert_eq!(pick_frames(None, 1, false), (on, 1));
+    // RTX 50: up to 6x.
+    assert_eq!(pick_frames(Some(5), 5, false), (on, 5));
+    assert_eq!(pick_frames(Some(2), 5, false), (on, 2));
+    assert_eq!(pick_frames(Some(9), 7, false), (on, MAX_GENERATED));
+    // Not read yet: 2x until the device says more.
+    assert_eq!(pick_frames(Some(3), 0, false), (on, 1));
+    // Auto: Dynamic MFG where the device has it, else its most.
+    assert_eq!(pick_frames(None, 5, true), (sl::DLSSG_MODE_DYNAMIC, 5));
+    assert_eq!(pick_frames(None, 3, false), (on, 3));
+    assert_eq!(mult_name(on, 3), "4x");
+    assert_eq!(mult_name(sl::DLSSG_MODE_DYNAMIC, 5), "dynamic");
+}
+
+#[test]
+fn the_menu_blur_counts_for_its_frame_and_the_two_after() {
+    assert!(!blur_recent(0, 0));
+    assert!(!blur_recent(0, 5));
+    // Drew in frame 10 (stored 11).
+    assert!(blur_recent(11, 10));
+    assert!(blur_recent(11, 11));
+    assert!(blur_recent(11, 12));
+    assert!(!blur_recent(11, 13));
+}
+
+#[test]
+fn a_deformation_resets_for_its_frame_and_the_frames_after() {
+    assert!(!deform_recent(11, 10, 0), "off");
+    assert!(!deform_recent(0, 10, 8), "never deformed");
+    // Deformed in frame 10 (stored 11), 8 frames.
+    assert!(deform_recent(11, 10, 8));
+    assert!(deform_recent(11, 17, 8));
+    assert!(!deform_recent(11, 19, 8));
+}
+
+#[test]
+fn show_generated_sets_only_its_flag() {
+    let vram = sl::DLSSG_FLAG_REQUEST_VRAM_ESTIMATE;
+    assert_eq!(show_generated_flags(0, true), sl::DLSSG_FLAG_SHOW_ONLY_INTERPOLATED);
+    assert_eq!(show_generated_flags(vram | 1, false), vram);
+    assert_eq!(show_generated_flags(vram, true), vram | 1);
+    victory_core::settings::check_live("VICTORY_FG_SHOW_GENERATED", "1", show_generated_on, false, true);
+}
+
+#[test]
+fn a_long_gap_resets_only_past_its_limit() {
+    assert!(!gap_too_long(500.0, 0), "off");
+    assert!(!gap_too_long(90.0, 100));
+    assert!(gap_too_long(120.0, 100));
+    victory_core::settings::check_live("VICTORY_FG_GAP_RESET_MS", "100", gap_reset_ms, 0, 100);
+}
+
+#[test]
+fn deform_reset_is_live() {
+    victory_core::settings::check_live("VICTORY_FG_DEFORM_RESET", "8", deform_reset_frames, 0, 8);
+}
+
+#[test]
+fn blur_reset_is_live() {
+    victory_core::settings::check_live("VICTORY_FG_BLUR_RESET", "1", blur_reset_on, false, true);
+}
+
+#[test]
+fn the_multiplier_is_live() {
+    victory_core::settings::check_live("VICTORY_FRAME_GEN_MULT", "6", asked_frames, Some(frames_to_generate()), Some(5));
 }
 
 /// The microbenchmark (not the game; take the `gpu` lock): Streamline from
@@ -285,7 +369,7 @@ fn streamline_probe() {
     // SAFETY: plain D3D12/DXGI object creation and Streamline calls with live objects.
     unsafe {
         let mut device: Option<ID3D12Device> = None;
-        D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).unwrap();
+        crate::no_card::D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).unwrap();
         let device = device.unwrap();
         let queue: ID3D12CommandQueue = device
             .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
@@ -446,3 +530,8 @@ fn streamline_probe() {
     }
 }
 
+
+#[test]
+fn the_reflex_sleep_switch_is_live() {
+    victory_core::settings::check_live("VICTORY_DLSSG_SLEEP", "0", sleep_on, true, false);
+}

@@ -38,6 +38,38 @@ fn parse_threads(value: Option<&str>) -> usize {
         .min(8)
 }
 
+/// (loadfast, #501) `VICTORY_TRANSLATE_AHEAD_LOADING=N` (0 to 16; unset or
+/// 0: off): until the world's first frame the translate-ahead threads run
+/// at normal priority and N more join them; at the world's first frame the
+/// extra threads end and the others go back to below normal. On the boot
+/// loading screen the four threads were busy the whole time (gpud_50:
+/// 8,192 warm-cache hits from 8.8 to 24.6 s, 47 s of thread time, 5.7 ms
+/// each beside builds) while the title's recording threads translated what
+/// the queue had not reached yet themselves.
+fn loading_extra() -> Option<usize> {
+    static N: OnceLock<Option<usize>> = OnceLock::new();
+    *N.get_or_init(|| parse_loading_extra(std::env::var("VICTORY_TRANSLATE_AHEAD_LOADING").ok().as_deref()))
+}
+
+fn parse_loading_extra(value: Option<&str>) -> Option<usize> {
+    value
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .map(|n| n.min(16))
+}
+
+/// Before the world's first frame.
+fn loading() -> bool {
+    !victory_core::WORLD_SEEN.load(Relaxed)
+}
+
+/// How a translate-ahead thread runs now: at normal priority (`true`)
+/// while boosted and loading, and whether it keeps running at all (an
+/// extra thread ends once loading is over).
+fn placement(boosted: bool, extra: bool, loading: bool) -> (bool, bool) {
+    (boosted && loading, !extra || loading)
+}
+
 static QUEUE: LazyLock<Mutex<VecDeque<Arc<Shader>>>> = LazyLock::new(|| Mutex::new(VecDeque::new()));
 static WORK: Condvar = Condvar::new();
 
@@ -54,10 +86,13 @@ pub(super) fn ahead(shaders: &[Arc<Shader>]) {
     }
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
-        for i in 0..n {
+        let boost = loading_extra().filter(|_| loading());
+        for i in 0..n + boost.unwrap_or(0) {
+            let extra = i >= n;
+            let boosted = boost.is_some();
             if let Err(e) = std::thread::Builder::new()
                 .name(format!("victory translate ahead {i}"))
-                .spawn(run)
+                .spawn(move || run(boosted, extra))
             {
                 tracing::warn!(error = %e, "a translate-ahead thread could not be started");
             }
@@ -66,6 +101,12 @@ pub(super) fn ahead(shaders: &[Arc<Shader>]) {
             threads = n,
             "shaders are translated on threads of their own when the title creates their pipelines (VICTORY_TRANSLATE_AHEAD)"
         );
+        if let Some(extra) = boost {
+            tracing::info!(
+                extra,
+                "translate ahead while loading: normal priority and more threads until the world's first frame (VICTORY_TRANSLATE_AHEAD_LOADING)"
+            );
+        }
     });
     let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let before = q.len();
@@ -138,17 +179,29 @@ pub(super) fn needed(shader: &Shader) -> bool {
     REFUSED_AHEAD.load(Relaxed) > 0 && REFUSALS.lock().unwrap_or_else(|e| e.into_inner()).needed(&shader.hash)
 }
 
-fn run() {
+fn set_priority(normal: bool) {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
+    };
+    let p = if normal { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL };
+    // SAFETY: a plain call on our own thread.
+    unsafe { SetThreadPriority(GetCurrentThread(), p) };
+}
+
+fn run(boosted: bool, extra: bool) {
     AHEAD.with(|a| a.set(true));
     crate::topology::pin_background("victory-translate-ahead");
-    {
-        use windows_sys::Win32::System::Threading::{
-            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
-        };
-        // SAFETY: a plain call on our own thread.
-        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
-    }
+    let mut normal = placement(boosted, extra, loading()).0;
+    set_priority(normal);
     loop {
+        let (now_normal, stays) = placement(boosted, extra, loading());
+        if !stays {
+            return;
+        }
+        if now_normal != normal {
+            normal = now_normal;
+            set_priority(normal);
+        }
         let shader = {
             let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             loop {
@@ -158,9 +211,11 @@ fn run() {
                 q = WORK.wait(q).unwrap_or_else(|e| e.into_inner());
             }
         };
+        crate::boot_offload::place_worker("victory-translate-ahead");
         if shader.translated.get().is_some() {
             continue;
         }
+        crate::other_die::place("victory-translate-ahead");
         let began = std::time::Instant::now();
         let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             shader.translated();
@@ -191,6 +246,24 @@ mod tests {
     /// it; one never refused ahead is not reported here.
     /// The line `tools/dev_stats.py` reads (`REFUSED_AHEAD_TEXT`), kept
     /// apart from what it counts as a refusal.
+    /// (loadfast) The loading boost: off unless asked, at most 16 more
+    /// threads; boosted threads run at normal priority only while loading,
+    /// extra ones end with it, the base ones never do.
+    #[test]
+    fn the_loading_boost_ends_with_loading() {
+        use super::{parse_loading_extra, placement};
+        assert_eq!(parse_loading_extra(None), None);
+        assert_eq!(parse_loading_extra(Some("0")), None);
+        assert_eq!(parse_loading_extra(Some("x")), None);
+        assert_eq!(parse_loading_extra(Some("4")), Some(4));
+        assert_eq!(parse_loading_extra(Some("99")), Some(16));
+        assert_eq!(placement(true, false, true), (true, true));
+        assert_eq!(placement(true, false, false), (false, true));
+        assert_eq!(placement(true, true, true), (true, true));
+        assert_eq!(placement(true, true, false), (false, false));
+        assert_eq!(placement(false, false, true), (false, true));
+    }
+
     #[test]
     fn the_refused_ahead_line_has_the_shape_dev_py_reads() {
         let line = super::REFUSED_AHEAD_LINE;
