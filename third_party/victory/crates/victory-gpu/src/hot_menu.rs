@@ -13,7 +13,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, RwLock};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use victory_menu_abi::{self as abi, Frame, Input, Out};
 
@@ -25,6 +25,7 @@ pub(crate) fn on() -> bool {
 struct Dll {
     id: String,
     frame: abi::FrameFn,
+    view: Option<abi::ViewFn>,
     free: abi::FreeFn,
 }
 
@@ -45,26 +46,14 @@ pub(crate) fn start() {
             return;
         }
         victory_core::settings::on_change("VICTORY_HOT_MENU_DLL", changed);
-        if let Err(e) = std::thread::Builder::new()
-            .name("victory-hot-menu".into())
-            .spawn(watch)
-        {
-            tracing::warn!(error = %e, "hot menu: the watcher could not be started");
-        }
+        crate::hot_dll::watch("victory-hot-menu", &WATCHED, rebuilt);
         tracing::info!("hot menu: the menu's hot layer can be loaded anew while the title runs (VICTORY_HOT_MENU=1; VICTORY_HOT_MENU_DLL names the DLL)");
         changed("VICTORY_HOT_MENU_DLL");
     });
 }
 
-fn parse(value: Option<&str>) -> Option<PathBuf> {
-    let value = value
-        .map(str::trim)
-        .filter(|v| !v.is_empty() && *v != "0")?;
-    Some(PathBuf::from(value))
-}
-
 fn changed(_: &str) {
-    let path = parse(victory_core::settings::live_var("VICTORY_HOT_MENU_DLL").as_deref());
+    let path = crate::hot_dll::parse(victory_core::settings::live_var("VICTORY_HOT_MENU_DLL").as_deref());
     *WATCHED.lock().unwrap_or_else(|e| e.into_inner()) = path.clone();
     match path {
         None => {
@@ -75,41 +64,9 @@ fn changed(_: &str) {
     }
 }
 
-fn watch() {
-    let mut seen: Option<(PathBuf, SystemTime, u64)> = None;
-    let mut pending: Option<(SystemTime, u64)> = None;
-    loop {
-        std::thread::sleep(Duration::from_millis(250));
-        let Some(path) = WATCHED.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
-            seen = None;
-            continue;
-        };
-        let Ok(meta) = std::fs::metadata(&path) else {
-            continue;
-        };
-        let stamp = (
-            meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
-            meta.len(),
-        );
-        match &seen {
-            Some((p, t, n)) if *p == path && (*t, *n) == stamp => {
-                pending = None;
-                continue;
-            }
-            Some((p, ..)) if *p == path => {}
-            _ => {
-                seen = Some((path, stamp.0, stamp.1));
-                continue;
-            }
-        }
-        if pending != Some(stamp) {
-            pending = Some(stamp);
-            continue;
-        }
-        pending = None;
-        seen = Some((path.clone(), stamp.0, stamp.1));
-        load_and_use(&path, Some(stamp.0));
-    }
+/// The watcher saw a rebuild of the watched DLL (`crate::hot_dll::watch`).
+fn rebuilt(path: &Path, built: SystemTime) {
+    load_and_use(path, Some(built));
 }
 
 fn load_and_use(path: &Path, built: Option<SystemTime>) {
@@ -129,42 +86,18 @@ fn load_and_use(path: &Path, built: Option<SystemTime>) {
 }
 
 fn load(path: &Path) -> Result<&'static Dll, String> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-    let bytes = std::fs::read(path).map_err(|e| format!("read: {e}"))?;
-    let content = blake3::hash(&bytes);
+    let (bytes, content) = crate::hot_dll::content(path)?;
     let mut loaded = LOADED.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, dll)) = loaded.iter().find(|(c, _)| *c == content) {
         return Ok(dll);
     }
-    let dir = path.parent().unwrap_or(Path::new(".")).join("hot_loaded");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let id = content.to_hex()[..16].to_owned();
-    let stem = path
-        .file_stem()
-        .map_or("menu".into(), |s| s.to_string_lossy());
-    let copy = dir.join(format!("{stem}-{id}.dll"));
-    if !copy.is_file() {
-        std::fs::write(&copy, &bytes).map_err(|e| format!("{}: {e}", copy.display()))?;
-    }
-    let wide: Vec<u16> = copy.as_os_str().encode_wide().chain([0]).collect();
-    // SAFETY: a full path; the module is kept loaded for the process.
-    let module = unsafe { LoadLibraryW(wide.as_ptr()) };
-    if module.is_null() {
-        return Err(format!("{} would not load", copy.display()));
-    }
-    let export = |name: &str| {
-        let name: Vec<u8> = name.bytes().chain([0]).collect();
-        // SAFETY: a loaded module and a NUL-terminated name.
-        unsafe { GetProcAddress(module, name.as_ptr()) }
-            .ok_or_else(|| format!("no export {}", name.escape_ascii()))
-    };
+    let module = crate::hot_dll::map(path, &bytes, &content)?;
     // SAFETY: the exports have the signatures of `victory_menu_abi` (checked by its ABI first).
     let (abi_fn, frame, free) = unsafe {
         (
-            std::mem::transmute::<_, abi::AbiFn>(export(abi::EXPORT_ABI)?),
-            std::mem::transmute::<_, abi::FrameFn>(export(abi::EXPORT_FRAME)?),
-            std::mem::transmute::<_, abi::FreeFn>(export(abi::EXPORT_FREE)?),
+            std::mem::transmute::<_, abi::AbiFn>(module.export(abi::EXPORT_ABI)?),
+            std::mem::transmute::<_, abi::FrameFn>(module.export(abi::EXPORT_FRAME)?),
+            std::mem::transmute::<_, abi::FreeFn>(module.export(abi::EXPORT_FREE)?),
         )
     };
     // SAFETY: as above.
@@ -172,7 +105,14 @@ fn load(path: &Path) -> Result<&'static Dll, String> {
     if theirs != abi::ABI {
         return Err(format!("ABI {theirs}, this executable's is {}", abi::ABI));
     }
-    let dll: &'static Dll = Box::leak(Box::new(Dll { id, frame, free }));
+    // An optional export: a layer without views leaves every page as built in.
+    // SAFETY: as above.
+    let view = module
+        .export(abi::EXPORT_VIEW)
+        .ok()
+        .map(|f| unsafe { std::mem::transmute::<_, abi::ViewFn>(f) });
+    let id = content.to_hex()[..16].to_owned();
+    let dll: &'static Dll = Box::leak(Box::new(Dll { id, frame, view, free }));
     loaded.push((content, dll));
     Ok(dll)
 }
@@ -253,16 +193,74 @@ pub(crate) fn frame(title: &str) -> Option<Frame> {
     Some(frame)
 }
 
+/// Whether the current layer lays out pages (`menu::v2::hot_view`).
+pub(crate) fn has_view() -> bool {
+    on() && (*CURRENT.read().unwrap_or_else(|e| e.into_inner())).is_some_and(|d| d.view.is_some())
+}
+
+/// The current layer's layout of a page (`None`: no layer, no view, a page it leaves as built
+/// in, or a layout naming rows the page does not have, logged).
+pub(crate) fn view(input: &abi::ViewIn) -> Option<abi::ViewOut> {
+    let dll = (*CURRENT.read().unwrap_or_else(|e| e.into_inner()))?;
+    let f = dll.view?;
+    let bytes = input.encode();
+    let mut out = Out::EMPTY;
+    // SAFETY: as in `call`.
+    let (code, bytes) = unsafe {
+        let code = f(bytes.as_ptr(), bytes.len(), &mut out);
+        let bytes = out.to_vec();
+        (dll.free)(&mut out);
+        (code, bytes)
+    };
+    let view = match code {
+        0 => abi::ViewOut::decode(&bytes)
+            .filter(|v| {
+                v.rows.iter().all(|r| match r {
+                    abi::RowOut::Keep { index, .. } => (*index as usize) < input.rows.len(),
+                    abi::RowOut::Info { .. } => true,
+                })
+            })
+            .ok_or_else(|| "a view that does not decode or names rows the page lacks".to_owned()),
+        abi::VIEW_BUILT_IN => return None,
+        _ => Err(String::from_utf8_lossy(&bytes).into_owned()),
+    };
+    let mut logged = VIEWS_LOGGED.lock().unwrap_or_else(|e| e.into_inner());
+    let first = !logged.iter().any(|(id, page)| *id == dll.id && *page == input.page);
+    if first {
+        logged.push((dll.id.clone(), input.page.clone()));
+    }
+    match view {
+        Ok(view) => {
+            if first {
+                let labels: Vec<String> = view
+                    .rows
+                    .iter()
+                    .map(|r| match r {
+                        abi::RowOut::Keep { index, label, .. } => {
+                            label.clone().unwrap_or_else(|| input.rows[*index as usize].label.clone())
+                        }
+                        abi::RowOut::Info { label, .. } => label.clone(),
+                    })
+                    .collect();
+                tracing::info!(id = dll.id, page = input.page, ?labels, "hot menu: page laid out by the layer");
+            }
+            Some(view)
+        }
+        Err(e) => {
+            if first {
+                tracing::warn!(id = dll.id, page = input.page, error = %e, "hot menu: the layer's view failed; the page stays as built in");
+            }
+            None
+        }
+    }
+}
+
+/// The (layer, page) pairs whose first layout was logged.
+static VIEWS_LOGGED: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_switch_names_a_dll_or_none() {
-        assert_eq!(parse(None), None);
-        assert_eq!(parse(Some(" 0")), None);
-        assert_eq!(parse(Some("E:/m.dll")), Some(PathBuf::from("E:/m.dll")));
-    }
 
     /// The DLL a build of `victory-menu-hot` left (skipped when there is none): loaded once by its
     /// content, and its state carried from one call to the next.
@@ -304,5 +302,38 @@ mod tests {
             code
         };
         assert_eq!(code, 1);
+        // Its view lays out Teleport (every row once) and leaves other pages as built in.
+        let f = first.view.expect("a view export");
+        let page = |name: &str| abi::ViewIn {
+            page: name.into(),
+            rows: vec![
+                abi::RowIn { label: "Places".into(), value: String::new(), help: String::new(), kind: abi::Kind::Open },
+                abi::RowIn { label: "To map marker".into(), value: String::new(), help: String::new(), kind: abi::Kind::Act },
+            ],
+        };
+        let ask = |input: &abi::ViewIn| {
+            let bytes = input.encode();
+            let mut out = Out::EMPTY;
+            // SAFETY: as in `call`.
+            unsafe {
+                let code = f(bytes.as_ptr(), bytes.len(), &mut out);
+                let bytes = out.to_vec();
+                (first.free)(&mut out);
+                (code, bytes)
+            }
+        };
+        let (code, bytes) = ask(&page("Teleport"));
+        assert_eq!(code, 0);
+        let kept: Vec<u32> = abi::ViewOut::decode(&bytes)
+            .expect("a view")
+            .rows
+            .iter()
+            .filter_map(|r| match r {
+                abi::RowOut::Keep { index, .. } => Some(*index),
+                abi::RowOut::Info { .. } => None,
+            })
+            .collect();
+        assert_eq!(kept, [1, 0]);
+        assert_eq!(ask(&page("Weapons")).0, abi::VIEW_BUILT_IN);
     }
 }

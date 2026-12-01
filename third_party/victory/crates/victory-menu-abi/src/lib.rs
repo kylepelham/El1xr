@@ -20,6 +20,12 @@ pub type AbiFn = unsafe extern "C" fn() -> u32;
 /// `(input, input_len, state, state_len, out) -> 0 | 1`: 0 and an encoded [`Frame`], or 1 and a
 /// message.
 pub type FrameFn = unsafe extern "C" fn(*const u8, usize, *const u8, usize, *mut Out) -> i32;
+/// The optional view export: `(view_in, len, out) -> 0 | 1 | 2`: 0 and an encoded [`ViewOut`]
+/// (the page as the DLL lays it out), 2 for a page the DLL leaves as built in, 1 and a message.
+pub const EXPORT_VIEW: &str = "victory_menu_view";
+pub type ViewFn = unsafe extern "C" fn(*const u8, usize, *mut Out) -> i32;
+/// [`ViewFn`]'s answer for a page the DLL does not lay out.
+pub const VIEW_BUILT_IN: i32 = 2;
 /// Frees what [`FrameFn`] put in an [`Out`].
 pub type FreeFn = unsafe extern "C" fn(*mut Out);
 
@@ -292,6 +298,159 @@ impl Frame {
     }
 }
 
+/// What a built-in row is, for a view to lay out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// Opens a submenu.
+    Open = 0,
+    /// Does something (a trainer entry, a spawn, a place, a word).
+    Act = 1,
+    /// Says something or shows a value.
+    Info = 2,
+}
+
+/// One built-in row of a page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RowIn {
+    pub label: String,
+    pub value: String,
+    pub help: String,
+    pub kind: Kind,
+}
+
+/// A page as the menu built it: the view's raw material. The rows keep their actions in the
+/// shell; a view only orders, relabels, explains and adds text rows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ViewIn {
+    /// The page's title (`Teleport`, `Places`, ...).
+    pub page: String,
+    pub rows: Vec<RowIn>,
+}
+
+/// One row of the DLL's layout of a page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RowOut {
+    /// Built-in row `index` (its action), with any of its texts replaced.
+    Keep {
+        index: u32,
+        label: Option<String>,
+        value: Option<String>,
+        help: Option<String>,
+    },
+    /// A row that only shows text.
+    Info { label: String, value: String, help: String },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ViewOut {
+    pub rows: Vec<RowOut>,
+}
+
+impl ViewIn {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer(Vec::new());
+        w.word(ABI);
+        w.bytes(self.page.as_bytes());
+        w.word(self.rows.len() as u32);
+        for r in &self.rows {
+            w.bytes(r.label.as_bytes());
+            w.bytes(r.value.as_bytes());
+            w.bytes(r.help.as_bytes());
+            w.word(r.kind as u32);
+        }
+        w.0
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<ViewIn> {
+        let mut r = Reader(bytes);
+        if r.word()? != ABI {
+            return None;
+        }
+        let page = r.text()?;
+        let n = r.word()? as usize;
+        let mut rows = Vec::with_capacity(n.min(1024));
+        for _ in 0..n {
+            rows.push(RowIn {
+                label: r.text()?,
+                value: r.text()?,
+                help: r.text()?,
+                kind: match r.word()? {
+                    0 => Kind::Open,
+                    1 => Kind::Act,
+                    2 => Kind::Info,
+                    _ => return None,
+                },
+            });
+        }
+        r.0.is_empty().then_some(ViewIn { page, rows })
+    }
+}
+
+impl ViewOut {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer(Vec::new());
+        w.word(ABI);
+        w.word(self.rows.len() as u32);
+        let maybe = |w: &mut Writer, t: &Option<String>| match t {
+            Some(t) => {
+                w.word(1);
+                w.bytes(t.as_bytes());
+            }
+            None => w.word(0),
+        };
+        for r in &self.rows {
+            match r {
+                RowOut::Keep { index, label, value, help } => {
+                    w.word(0);
+                    w.word(*index);
+                    maybe(&mut w, label);
+                    maybe(&mut w, value);
+                    maybe(&mut w, help);
+                }
+                RowOut::Info { label, value, help } => {
+                    w.word(1);
+                    w.bytes(label.as_bytes());
+                    w.bytes(value.as_bytes());
+                    w.bytes(help.as_bytes());
+                }
+            }
+        }
+        w.0
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<ViewOut> {
+        let mut r = Reader(bytes);
+        if r.word()? != ABI {
+            return None;
+        }
+        let n = r.word()? as usize;
+        let mut rows = Vec::with_capacity(n.min(1024));
+        let maybe = |r: &mut Reader| -> Option<Option<String>> {
+            match r.word()? {
+                0 => Some(None),
+                _ => Some(Some(r.text()?)),
+            }
+        };
+        for _ in 0..n {
+            rows.push(match r.word()? {
+                0 => RowOut::Keep {
+                    index: r.word()?,
+                    label: maybe(&mut r)?,
+                    value: maybe(&mut r)?,
+                    help: maybe(&mut r)?,
+                },
+                1 => RowOut::Info {
+                    label: r.text()?,
+                    value: r.text()?,
+                    help: r.text()?,
+                },
+                _ => return None,
+            });
+        }
+        r.0.is_empty().then_some(ViewOut { rows })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -334,6 +493,24 @@ mod tests {
         assert_eq!(Frame::decode(&other), None);
         assert_eq!(Frame::decode(&bytes[..bytes.len() - 1]), None);
         assert_eq!(Input::decode(&input.encode()[..5]), None);
+    }
+
+    #[test]
+    fn a_view_round_trips() {
+        let input = ViewIn {
+            page: "Teleport".into(),
+            rows: vec![RowIn { label: "To map marker".into(), value: String::new(), help: "h".into(), kind: Kind::Act }],
+        };
+        assert_eq!(ViewIn::decode(&input.encode()), Some(input));
+        let out = ViewOut {
+            rows: vec![
+                RowOut::Info { label: "a".into(), value: "b".into(), help: String::new() },
+                RowOut::Keep { index: 3, label: Some("x".into()), value: None, help: Some(String::new()) },
+            ],
+        };
+        let bytes = out.encode();
+        assert_eq!(ViewOut::decode(&bytes), Some(out));
+        assert_eq!(ViewOut::decode(&bytes[..bytes.len() - 1]), None);
     }
 
     #[test]
