@@ -53,6 +53,8 @@ pub(crate) fn on() -> bool {
 thread_local! {
     /// The switch on for this test thread only.
     static FORCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// `VICTORY_TABLE_CROSS_KINDS` on for this test thread only.
+    static FORCED_KINDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// A list's dynamic slots (as `State::dynamic` holds them), given back when the last list that
@@ -111,8 +113,28 @@ struct Entry {
     first: u32,
     hold: Weak<Hold>,
     at: Stamp,
+    buffers: bool,
     textures: Box<[(usize, u32)]>,
+    constants: Box<[(u64, u32, u64)]>,
     kept: Box<[ID3D12Resource]>,
+}
+
+/// (`VICTORY_TABLE_CROSS_KINDS=1`, Live, off by default) A table no buffer view of which it
+/// shows is not made stale by the buffer counts (`shadow::view_epoch`, `shadow::shape`),
+/// which guard buffer views only (`view_memo::Kind`); its textures are checked one by one
+/// (`view_gen`) besides the texture view epoch.
+pub(crate) static KINDS: Live = Live::flag("VICTORY_TABLE_CROSS_KINDS");
+
+fn stamp_for(buffers: bool) -> Stamp {
+    #[cfg(test)]
+    let kinds = KINDS.get_bool() || FORCED_KINDS.get();
+    #[cfg(not(test))]
+    let kinds = KINDS.get_bool();
+    if !buffers && kinds {
+        (crate::resource::view_epoch(), 0, 0)
+    } else {
+        stamp()
+    }
 }
 
 const SHARDS: usize = 32;
@@ -151,7 +173,10 @@ pub(crate) fn kept(resource: &ID3D12Resource) {
 pub(crate) struct Making {
     ok: bool,
     at: Stamp,
+    buffers: bool,
     textures: Vec<(usize, u32)>,
+    cbvs: usize,
+    constants: Vec<(u64, u32, u64)>,
 }
 
 impl Making {
@@ -164,7 +189,10 @@ impl Making {
         Making {
             ok,
             at: if ok { stamp() } else { (0, 0, 0) },
+            buffers: false,
             textures: Vec::new(),
+            cbvs: 0,
+            constants: Vec::new(),
         }
     }
 
@@ -174,6 +202,7 @@ impl Making {
             return;
         }
         match view {
+            View::Constant(..) if crate::shared_constants::on() => self.cbvs += 1,
             View::Constant(..) | View::Unordered(..) | View::Placed(true, ..) => self.ok = false,
             View::Shader(..) | View::Placed(false, ..) => {
                 if crate::descriptor::host::view_memo::is_empty_tiled(view) {
@@ -192,9 +221,20 @@ impl Making {
                 {
                     self.textures
                         .push((shown, crate::resource::view_gen::of(shown)));
+                } else {
+                    self.buffers = true;
                 }
             }
-            _ => {}
+            _ => self.buffers = true,
+        }
+    }
+
+    /// A constant buffer slot views the shared copy in `buffer` of the `size` bytes at
+    /// `address`, whose hash is `hash` (`shared_constants::place`).
+    pub(crate) fn constant(&mut self, address: u64, size: u32, hash: u64, buffer: &ID3D12Resource) {
+        if self.ok {
+            self.constants.push((address, size, hash));
+            kept(buffer);
         }
     }
 
@@ -204,7 +244,7 @@ impl Making {
             return;
         }
         let kept = KEPT.with_borrow_mut(Option::take).unwrap_or_default();
-        if !self.ok || self.at != stamp() {
+        if !self.ok || self.cbvs != self.constants.len() || self.at != stamp() {
             COUNTS[2].fetch_add(1, Relaxed);
             return;
         }
@@ -214,8 +254,10 @@ impl Making {
         let entry = Entry {
             first,
             hold: Arc::downgrade(hold),
-            at: self.at,
+            at: stamp_for(self.buffers),
+            buffers: self.buffers,
             textures: std::mem::take(&mut self.textures).into_boxed_slice(),
+            constants: std::mem::take(&mut self.constants).into_boxed_slice(),
             kept: kept.into_boxed_slice(),
         };
         let mut map = shard(&key).lock().unwrap_or_else(|e| e.into_inner());
@@ -240,17 +282,20 @@ impl Drop for Making {
 
 /// The first slot of table `key` made by another list, if one was offered and what its slots
 /// follow from stands: `lists`' list `list` holds its slots and resources until it has run.
-pub(crate) fn take(lists: &mut Lists, list: &HostList, key: Key) -> Option<u32> {
-    let (first, hold, kept) = {
+pub(crate) fn take(lists: &mut Lists, list: &HostList, key: Key) -> Option<(u32, bool)> {
+    let (first, hold, kept, constants) = {
         let mut map = shard(&key).lock().unwrap_or_else(|e| e.into_inner());
         let e = map.get(&key)?;
-        let stands = e.at == stamp()
+        let stands = e.at == stamp_for(e.buffers)
             && e.textures
                 .iter()
-                .all(|&(t, g)| crate::resource::view_gen::of(t) == g);
+                .all(|&(t, g)| crate::resource::view_gen::of(t) == g)
+            && e.constants
+                .iter()
+                .all(|&(a, n, h)| crate::shared_constants::hash(a, n) == h);
         let hold = stands.then(|| e.hold.upgrade()).flatten();
         match hold {
-            Some(hold) => (e.first, hold, e.kept.clone()),
+            Some(hold) => (e.first, hold, e.kept.clone(), !e.constants.is_empty()),
             None => {
                 COUNTS[if stands { 4 } else { 3 }].fetch_add(1, Relaxed);
                 map.remove(&key);
@@ -270,7 +315,7 @@ pub(crate) fn take(lists: &mut Lists, list: &HostList, key: Key) -> Option<u32> 
         lists.taken.push(hold);
     }
     COUNTS[0].fetch_add(1, Relaxed);
-    Some(first)
+    Some((first, constants))
 }
 
 pub(crate) fn line(frames: f64) {
