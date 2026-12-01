@@ -2833,11 +2833,21 @@ def test_a_timeline_request_folds_whole_when_the_build_can_restart_its_scripts()
     assert "session" not in f and f["set"] == {"VICTORY_B": "1", "VICTORY_SERVE_PAD": "1", "VICTORY_A": "1"}
     assert f["timeline"] == {"pad": "A@20+1", "drive": "40:open;42:shot root", "seconds": 60.0,
                              "snaps_at": [42.0, 50.0]}
-    for blocked in (_sreq({"VICTORY_R": "1", "VICTORY_PAD_SCRIPT": "A@1+1"}, seconds=30.0),
-                    _sreq({"VICTORY_PAD_SCRIPT": "A@1+1"}, seconds=30.0, save="default_checkpoint"),
-                    _sreq({"VICTORY_PAD_SCRIPT": "A@1+1"}, until="world+20")):
-        assert dev_fold.fold(blocked, kinds) is None, blocked
-    assert dev_fold.fold(_sreq({"VICTORY_PAD_SCRIPT": "A@1+1"}, seconds=30.0), kinds, train=False) is None
+    assert dev_fold.fold(_sreq({"VICTORY_PAD_SCRIPT": "A@1+1"}, until="world+20"), kinds) is None
+    # Round 12: a non-Live switch, another save or another build stays at boot; the request then shares that launch.
+    shared = dev_fold.fold(_sreq({"VICTORY_R": "1", "VICTORY_B": "0", "VICTORY_PAD_SCRIPT": "A@1+1"}, seconds=30.0,
+                                 snaps_at=[5.0]), kinds)
+    assert shared["session"]["restart"] == {"VICTORY_R": "1"} and shared["session"]["seconds"] == 0.0
+    assert shared["session"]["snaps_at"] == [] and shared["set"]["VICTORY_B"] == "0"
+    assert shared["timeline"]["snaps_at"] == [5.0] and shared["timeline"]["pad"] == "A@1+1"
+    train = Path("t")
+    plain = _sreq({"VICTORY_R": "1"}, measure_s=5.0)
+    assert dev_gpud.group_key(shared, train) == dev_gpud.group_key(dev_fold.fold(
+        _sreq({"VICTORY_R": "1", "VICTORY_B": "1"}), kinds) or plain, train), "one launch for R=1"
+    other_save = dev_fold.fold(_sreq({"VICTORY_PAD_SCRIPT": "A@1+1"}, seconds=30.0, save="default_checkpoint"), kinds)
+    assert other_save["session"]["save"] == "default_checkpoint" and other_save["timeline"]["seconds"] == 30.0
+    own = dev_fold.fold(_sreq({"VICTORY_PAD_SCRIPT": "A@1+1"}, seconds=30.0, build="mine"), kinds, train=False)
+    assert own["session"]["build"] == "mine" and own["session"]["restart"] == {}
     back = dev_fold.unfold(f)
     assert back["session"]["restart"]["VICTORY_PAD_SCRIPT"] == "A@20+1" and "timeline" not in back
     assert "VICTORY_SERVE_PAD" not in back["set"]
@@ -2920,3 +2930,95 @@ def test_reload_tools_ends_gpud_at_a_launch_boundary_and_starts_it_again_keeping
     assert dev_gpud.run_reloading(lambda: dev_gpud.RELOAD_RC, [], call=None,
                                   env={dev_gpud.RELOADED_ENV: "1"}) == dev_gpud.RELOAD_RC, "a child hands it back"
     assert dev_gpud.run_reloading(lambda: 0, [], env={}) == 0
+
+
+def test_coordinator_requests_for_a_job_are_capped_per_job_and_shown_by_job(tmp_path, monkeypatch, capsys):
+    dev = load_dev()
+    root = tmp_path / "serve"
+    monkeypatch.setattr(dev, "SERVE_DIR", root)
+    monkeypatch.setattr(dev, "JOB", "coord")
+    for _ in range(dev_serve.QUEUE_FOR_JOB):
+        assert dev.main(["ask", "--teleport=1,2,3", "--for", "heappass", "--submit"]) == 0
+    capsys.readouterr()
+    assert dev.main(["ask", "--teleport=1,2,3", "--for", "heappass", "--submit"]) == 1
+    assert "4 requests for heappass queued already" in capsys.readouterr().out
+    assert dev.main(["ask", "--teleport=1,2,3", "--for", "modux", "--submit"]) == 0
+    assert dev.main(["ask", "--teleport=1,2,3", "--submit"]) == 0, "untagged coordinator requests stay free"
+    q = [r for _, r in dev_gpud.load_queue(root)]
+    assert sum(1 for r in q if r.get("for") == "heappass") == 4 and all(r["job"] == "coord" for r in q)
+    line = dev_gpud.queue_by_job(dev_gpud.etas(root, None, worktree(tmp_path / "train")))
+    assert line.startswith("queue by job: coord for heappass 4 (oldest") and "coord for modux 1" in line
+
+
+def test_a_timeline_request_with_a_restart_only_switch_shares_that_switchs_group_launch(tmp_path, monkeypatch, capsys):
+    """Round 12: a group launch serves every request that can share it, timeline requests too."""
+    import dev_warm
+    reqs, seen = {}, []
+    kinds = {**KINDS, "VICTORY_SERVE_PAD": "Live", "VICTORY_PAD_SCRIPT": "Restart"}
+
+    def script(n, mon, game):
+        root = mon.server.root
+        if n == 1:
+            table = tmp_path / "train" / dev_warm.SETTINGS_TABLE
+            table.parent.mkdir(parents=True, exist_ok=True)
+            table.write_text("".join(f'    Info {{ name: "{k}", group: "G", apply: Apply::{v}, expert: false }},\n'
+                                     for k, v in kinds.items()))
+            reqs["m"] = submit_at(root, time.time(), settle="none", measure=5,
+                                  session={**SESSION, "restart": {"VICTORY_R": "1"}})
+            reqs["t"] = submit_at(root, time.time(), settle="none", snap=False, session={
+                **SESSION, "restart": {"VICTORY_R": "1", "VICTORY_PAD_SCRIPT": "A@1+1"}, "seconds": 4.0})
+            serve_some(mon, game, n=2)
+            return {"boot_s": 20.0}
+        if n == 2:
+            serve_some(mon, game, n=14)
+            seen.extend(game.seen)
+            return {"boot_s": 20.0}
+        (root / "stop").write_text("stop")
+        serve_some(mon, game, n=1)
+        return {"boot_s": 20.0}
+
+    rc, root, launches = daemon(tmp_path, monkeypatch, script)
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert [x["restart"] for x in launches][:3] == [None, "1", None], "both in the one R=1 launch"
+    m, t = (result(root, reqs[k]["id"]) for k in ("m", "t"))
+    assert m["ok"] and t["ok"] and m["log"] == t["log"], out
+    assert any("pad A@1+1" in x for x in seen) and t["phases_s"].get("timeline", 0) >= 4.0
+
+
+def test_each_boot_records_its_dstorage_rate_and_disk_writes_and_status_sums_them(tmp_path, monkeypatch):
+    import dev_gpudstat
+    import dev_throttle
+    from test_dev_serve import server as serve_server
+    io = iter([(0, 0), (40 * 10**6, 2000 * 10**6)])
+    monkeypatch.setattr(dev_gpud, "_disk_io", lambda: next(io))
+    s, _ = serve_server(tmp_path, ready=False)
+    mon = dev_gpud.Monitor(s, None, commit_free=lambda: None)
+    mon.freeze_boot = True
+    events = []
+
+    class Ctx:
+        def __enter__(self):
+            events.append("suspend")
+            return 3
+
+        def __exit__(self, *a):
+            events.append("resume")
+    mon.freeze = dev_throttle.FpsFreeze(None, suspend=Ctx, out=lambda s: None)
+    ds = "INFO victory_hle::modules::dstorage: dstorage: last 1.8 s requests=2511 mb_per_s={} busy_workers=1\n"
+    mon.feed(ds.format(52.0) + ds.format(60.0), 10.0)
+    assert events == ["suspend"], "builds frozen while the game boots (opt-in)"
+    mon.feed(ds.format(66.0) + "INFO x: shaders from the cache and translated before the world's first frame "
+             "cached=1 translated=0\n", 40.0)
+    assert events == ["suspend", "resume"], "resumed at the world"
+    assert mon.boot == {"world_s": 40.0, "dstorage_mbs": 60.0, "disk_write_mbs": 50.0, "disk_read_mbs": 1.0}
+    root = tmp_path / "serve"
+    now = time.time()
+    rows = [{"kind": "boot", "t": now - 60, "world_s": w, "dstorage_mbs": m, "disk_write_mbs": x}
+            for w, m, x in ((20, 240, 30), (21, 210, 25), (19, 230, 40), (65, 52, 400), (150, 0, 600))]
+    (root / "history.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    line = dev_gpudstat.boot_lines(root, now)[0]
+    assert line.startswith("last 6 h boots: 5, world_s p50 21 p90 150; slow (>35 s) 2, 2 of them reading dstorage")
+    assert "fast 230 slow 26" in line and "disk writes MB/s fast 30 slow 500" in line
+    monkeypatch.delenv(dev_throttle.FREEZE_BOOT_ENV, raising=False)
+    assert not dev_throttle.freeze_for_boot()
