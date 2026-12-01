@@ -100,6 +100,8 @@ struct Taken {
 }
 
 fn watch(in_world: fn() -> bool) {
+    // One dbghelp session for the run: a second SymInitialize fails and names nothing.
+    let symbols = Symbols::new();
     let mut stalls = 0;
     while !in_world() && stalls < MOST_STALLS {
         std::thread::sleep(Duration::from_millis(50));
@@ -124,7 +126,7 @@ fn watch(in_world: fn() -> bool) {
         while stuck(now_ms()) >= STALLED {
             std::thread::sleep(Duration::from_millis(10));
         }
-        report(stalls, most, now_ms() - began, &taken);
+        report(&symbols, stalls, most, now_ms() - began, &taken);
     }
 }
 
@@ -249,8 +251,7 @@ pub(crate) fn graphics_module(module: &str) -> bool {
     .any(|k| m.starts_with(k))
 }
 
-fn report(stall: usize, most: usize, ms: u64, taken: &[Taken]) {
-    let symbols = Symbols::new();
+fn report(symbols: &Symbols, stall: usize, most: usize, ms: u64, taken: &[Taken]) {
     let named = |a: u64| {
         let m = module_offset(a);
         let module = m.split('+').next().unwrap_or("").to_owned();
