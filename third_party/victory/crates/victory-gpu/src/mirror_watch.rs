@@ -101,22 +101,18 @@ pub(crate) fn users_line(seen: &BTreeMap<(u64, char, String), u32>) -> String {
     out.join(" ")
 }
 
-/// (mirrorfix, #532) `VICTORY_MIRROR_FIX=1` (live): the passes that put the mirror image onto
-/// the mirror (`PS_ResolveMirrorReprojection`, `CS_ResolveToMirrorGBuffer`) get every
-/// descriptor table made afresh for the draw from the title's records, instead of reading the
-/// title's heap slots in place. In every run watched, the reprojection's second table
-/// (`t267` rgba16f, `t295`, `t377`) showed `null`, `other_view` or `past_the_host_heap` while
-/// the mirror pixel it writes stayed black.
-pub(crate) static FIX: victory_core::settings::Live =
-    victory_core::settings::Live::new("VICTORY_MIRROR_FIX", parse);
-
+/// (mirrorfix, #532) `VICTORY_MIRROR_FIX=1` (restart): the mirror composite
+/// (`PS_ResolvePortalReflection`) gets its pipeline with the stencil test always passing
+/// (`pipeline/host_mirror.rs`).
 pub(crate) fn fix_on() -> bool {
-    FIX.get() > 0
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("VICTORY_MIRROR_FIX").is_ok_and(|v| v.trim() == "1"));
+    *ON
 }
 
-/// The passes `VICTORY_MIRROR_FIX` gives fresh tables.
-pub(crate) fn fresh_tables(kind: &str) -> bool {
-    matches!(kind, "reproject" | "resolve")
+/// Whether the pixel program named `name` is one `VICTORY_MIRROR_FIX` makes unstenciled.
+pub(crate) fn unstenciled(name: &str) -> bool {
+    name.contains("PS_ResolvePortalReflection")
 }
 
 /// The passes whose frame-line entry names every table view they read or write (the passes
@@ -335,8 +331,8 @@ mod tests {
         assert_eq!(pick([Some("other"), Some("reflect")]), Some("reflect"));
         assert_eq!(pick([None, Some("other")]), Some("other"));
         assert_eq!(pick([None, None]), None);
-        assert!(fresh_tables("reproject") && fresh_tables("resolve"));
-        assert!(!fresh_tables("reflect") && !fresh_tables("mark") && !fresh_tables("other"));
+        assert!(unstenciled("PS_ResolvePortalReflection_e7eb57fc_Wrapped"));
+        assert!(!unstenciled("PS_ResolveMirrorReprojection_e7eb57fc_Wrapped"));
         assert!(views_logged("reproject") && views_logged("taa") && !views_logged("reflect"));
     }
 
