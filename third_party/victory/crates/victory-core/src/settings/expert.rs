@@ -211,6 +211,7 @@ pub(super) const EXPERT: &[(&str, Apply)] = &[
     // Not live: list stamps and the round floor are kept only while on; turned on mid-run it
     // would trust a stale floor and skip a heap round a submission needs (stale descriptors).
     ("VICTORY_HEAP_ROUND_SHARE", Apply::Restart),
+    ("VICTORY_HEAP_SAME_BESIDE", Apply::Live),
     ("VICTORY_HEAP_SYNC", Apply::Restart),
     ("VICTORY_HEAP_SYNC_BLOCKS", Apply::Restart),
     ("VICTORY_HEAP_SYNC_BUSY_LATER", Apply::Live),

@@ -1129,9 +1129,11 @@ pub(crate) fn heap_pass_presented() {
         let heap: &crate::descriptor::Heap = unsafe { &*(at as *const crate::descriptor::Heap) };
         let host = heap.host()?;
         let mut spans = Vec::new();
-        let core = heap_pass_core(heap, host, crate::frame::current(), std::time::Instant::now(), kept, &mut |s, f, t| {
+        let began = std::time::Instant::now();
+        let core = heap_pass_core(heap, host, crate::frame::current(), began, kept, &mut |s, f, t| {
             spans.push((s.clone(), f, t))
         });
+        crate::heap_pass_aside::pass_took(began.elapsed().as_micros() as u64);
         Some((core, spans))
     });
 }
@@ -1291,21 +1293,36 @@ fn heap_pass_core(
     // as above, the heap object not being shared with threads.
     use crate::descriptor::host::pass_threads;
     let made_threads = pass_threads::threads_for(slots.len());
-    let beside = if made_threads > 1 && threads <= 1 && same.is_none() {
+    // `VICTORY_HEAP_SAME_BESIDE`: with the slot-same check too, its reuse asked on the threads.
+    use crate::heap_pass_same_beside::{self as same_beside, After};
+    let beside = if made_threads > 1 && threads <= 1 && (same.is_none() || same_beside::on()) {
         let (first, step, count) = (heap.start, heap.slot_stride() as u64, heap.count());
         let handle_of = |index: u32| (step > 0 && index < count).then(|| first + u64::from(index) * step);
+        let kept_looks = same.as_deref();
         pass_threads::make(
             &slots,
             made_threads,
             |index| handle_of(index).is_some_and(|h| host.heap_buffer_alone(h)),
             |index| {
+                let checked = kept_looks.is_some();
                 let Some(handle) = handle_of(index) else {
-                    return (None, Look::Forget);
+                    return (None, Look::Forget, same_beside::after(checked, false, false, false, false));
                 };
                 let record = crate::descriptor::record_at(handle);
+                if let Some(s) = kept_looks
+                    && let Some(look) = crate::descriptor::host::slot_same::reuse(
+                        s, host, index, handle, record, epoch, same_mode,
+                    )
+                {
+                    return (Some(record), look, After::Nothing);
+                }
                 match host.mirror_heap_buffer(index, handle) {
-                    Some((view, resolved)) => (Some(record), heap_buffer_look(&view, resolved)),
-                    None => (Some(record), Look::Forget),
+                    Some((view, resolved)) => {
+                        let (look, own) = heap_buffer_look_own(&view, resolved);
+                        let placed = matches!(view, crate::descriptor::View::Placed(..));
+                        (Some(record), look, same_beside::after(checked, false, true, own, placed))
+                    }
+                    None => (Some(record), Look::Forget, same_beside::after(checked, false, false, false, false)),
                 }
             },
         )
@@ -1323,8 +1340,15 @@ fn heap_pass_core(
         },
         |index| {
             use crate::descriptor::host::slot_same;
-            if let Some((record, look)) = beside.next().flatten() {
+            if let Some((record, look, after)) = beside.next().flatten() {
                 seen.set(record);
+                match (same.as_mut(), after, record) {
+                    (Some(s), After::Clear, _) => s.clear(index),
+                    (Some(s), After::Note { own }, Some(record)) => {
+                        slot_same::note(s, index, record, epoch, &look, own);
+                    }
+                    _ => {}
+                }
                 return look;
             }
             let Some(handle) = heap.handle(index) else {
