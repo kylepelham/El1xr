@@ -225,6 +225,8 @@ pub(super) const EXPERT: &[(&str, Apply)] = &[
     ("VICTORY_HOLES_ONCE", Apply::Restart),
     ("VICTORY_HOST_MAX_WAVE", Apply::Restart),
     ("VICTORY_HOST_WAVE", Apply::Retranslate),
+    ("VICTORY_HOT_CPU", Apply::Restart),
+    ("VICTORY_HOT_CPU_DLL", Apply::Live),
     ("VICTORY_HOT_MENU", Apply::Restart),
     ("VICTORY_HOT_MENU_DLL", Apply::Live),
     ("VICTORY_HOT_SKIP", Apply::Live),

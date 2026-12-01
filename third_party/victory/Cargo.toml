@@ -90,6 +90,17 @@ opt-level = 3
 incremental = false
 codegen-units = 16
 
+# (quickresume #533) The hot CPU kernels DLL (`cargo build --profile hot-cpu -p victory-cpu-hot`,
+# target/hot-cpu/victory_cpu_hot.dll): release optimisation (the kernels run as they would built
+# in), no LTO, many codegen units and incremental, so an edit is a loadable DLL in seconds.
+[profile.hot-cpu]
+inherits = "release"
+opt-level = 3
+lto = false
+debug = false
+incremental = true
+codegen-units = 256
+
 # Release with whole-program optimisation (`cargo build --profile release-lto -p victory`):
 # one codegen unit and fat LTO so the submit/translate hot paths inline across crates.
 # Its own folder (target/release-lto), A/B'd against release by `dev.py bench --profile`.
