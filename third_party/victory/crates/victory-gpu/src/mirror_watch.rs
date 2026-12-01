@@ -25,7 +25,80 @@ fn parse(v: Option<&str>) -> u64 {
 }
 
 pub(crate) fn on() -> bool {
-    ON.get() > 0
+    ON.get() > 0 || !addresses().is_empty()
+}
+
+/// (`VICTORY_MIRROR_WATCH_ADDRS`, restart) Title addresses of resources whose users are logged:
+/// every draw and dispatch that writes one (render target, depth, UAV) or reads one (table SRV).
+pub(crate) fn addresses() -> &'static [u64] {
+    static ADDRS: std::sync::LazyLock<Vec<u64>> = std::sync::LazyLock::new(|| {
+        parse_addresses(std::env::var("VICTORY_MIRROR_WATCH_ADDRS").ok().as_deref())
+    });
+    &ADDRS
+}
+
+/// `0xfd2b30000,0xdbb4c0000` (hex, `0x` optional; separated by commas or semicolons).
+pub(crate) fn parse_addresses(v: Option<&str>) -> Vec<u64> {
+    v.unwrap_or("")
+        .split([',', ';'])
+        .filter_map(|a| {
+            let a = a.trim();
+            u64::from_str_radix(a.strip_prefix("0x").unwrap_or(a), 16).ok()
+        })
+        .filter(|&a| a != 0)
+        .collect()
+}
+
+/// Users of the watched addresses this frame: (address, role, program) -> draws.
+struct Users {
+    frame: u64,
+    frames: u64,
+    seen: BTreeMap<(u64, char, String), u32>,
+}
+
+static USERS: Mutex<Users> = Mutex::new(Users {
+    frame: u64::MAX,
+    frames: 0,
+    seen: BTreeMap::new(),
+});
+
+/// A draw or dispatch of `program` in `frame` used watched resources: (address, role) with role
+/// `w` (written: target, depth, UAV) or `r` (read: SRV).
+pub(crate) fn note_users(frame: u64, program: impl FnOnce() -> String, hits: &[(u64, char)]) {
+    let mut u = USERS.lock().unwrap_or_else(|e| e.into_inner());
+    if u.frame != frame {
+        if u.frame != u64::MAX
+            && !u.seen.is_empty()
+            && logged(u.frames, ON.get().max(30))
+            && LINES.fetch_add(1, Relaxed) < MOST_LINES
+        {
+            tracing::info!(frame = u.frame, users = %users_line(&u.seen), "mirror watch users");
+        }
+        u.frame = frame;
+        u.frames += 1;
+        u.seen.clear();
+    }
+    if hits.is_empty() {
+        return;
+    }
+    let program = program();
+    for &(a, role) in hits {
+        *u.seen.entry((a, role, program.clone())).or_default() += 1;
+    }
+}
+
+/// `0xfd2b30000: w prog x3, r prog x1 | 0x...: ...`, in the order of the watched addresses.
+pub(crate) fn users_line(seen: &BTreeMap<(u64, char, String), u32>) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut last = None;
+    for ((a, role, program), n) in seen {
+        if last != Some(*a) {
+            out.push(format!("| {a:#x}:"));
+            last = Some(*a);
+        }
+        out.push(format!("{role} {program} x{n}"));
+    }
+    out.join(" ")
 }
 
 /// (mirrorfix, #532) `VICTORY_MIRROR_FIX=1` (live): the passes that put the mirror image onto
@@ -260,6 +333,17 @@ mod tests {
         assert!(fresh_tables("reproject") && fresh_tables("resolve"));
         assert!(!fresh_tables("reflect") && !fresh_tables("mark") && !fresh_tables("other"));
         assert!(views_logged("reproject") && views_logged("taa") && !views_logged("reflect"));
+    }
+
+    #[test]
+    fn watched_addresses_parse_and_users_group_by_address() {
+        assert_eq!(parse_addresses(Some("0xfd2b30000, dbb4c0000;x;0")), vec![0xfd2b30000, 0xdbb4c0000]);
+        assert!(parse_addresses(None).is_empty());
+        let mut seen = BTreeMap::new();
+        seen.insert((0x10, 'r', "b(PS_B)".to_owned()), 2);
+        seen.insert((0x10, 'w', "a(PS_A)".to_owned()), 1);
+        seen.insert((0x20, 'r', "c(CS_C)".to_owned()), 1);
+        assert_eq!(users_line(&seen), "| 0x10: r b(PS_B) x2 w a(PS_A) x1 | 0x20: r c(CS_C) x1");
     }
 
     #[test]

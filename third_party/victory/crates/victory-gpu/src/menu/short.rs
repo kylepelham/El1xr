@@ -245,6 +245,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_MIRROR_FIX", "Wall mirrors show their reflection, not black."),
     ("VICTORY_MIRROR_KNOWN", "A texture slot already showing its view skips the second view lookup."),
     ("VICTORY_MIRROR_WATCH", "Logs per frame how the planar mirror passes ran and what they drew into."),
+    ("VICTORY_MIRROR_WATCH_ADDRS", "Logs which passes write or read the resources at these addresses."),
     ("VICTORY_MOD_MENU_PLAYER", "The F8 trainer in large plain text, with its finders under Set up."),
     ("VICTORY_NATIVE_BVH", "Builds native ray tracing structures beside the game's own builder."),
     ("VICTORY_NATIVE_BVH_BATCH", "Runs native ray tracing builds side by side instead of one by one."),
