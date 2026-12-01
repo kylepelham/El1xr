@@ -750,6 +750,9 @@ pub(crate) struct State {
     dyn_chunk: crate::descriptor::host::fast_alloc::DynamicChunk,
     /// (`VICTORY_TABLE_CBV_FAST`) Per-list staging slab for table CBVs.
     cbv_slab: crate::table_cbv_fast::TableCbvSlab,
+    /// (`VICTORY_TABLE_CROSS_LIST`) This list's slots once it offered a table, and the slots of
+    /// tables it took from other lists.
+    cross: crate::table_cross::Lists,
 }
 
 impl Drop for State {
@@ -757,7 +760,7 @@ impl Drop for State {
         crate::descriptor::host::view_memo::forget(self.recording);
         crate::table_cbv_fast::forget(self.recording);
         self.cbv_slab.clear();
-        crate::descriptor::release_dynamic_many(&self.dynamic);
+        crate::table_cross::release(&mut self.cross, &self.dynamic);
         self.commit_pending_shows();
     }
 }
@@ -858,6 +861,7 @@ impl State {
         self.root_bindings.iter_mut().for_each(RootBindings::clear);
         self.commit_pending_shows();
         if self.tables_gone && self.dynamic.is_empty() {
+            crate::table_cross::release(&mut self.cross, &[]);
             return;
         }
         if self.tables_gone {
@@ -869,7 +873,7 @@ impl State {
         crate::table_cbv_fast::forget(self.recording);
         self.dyn_chunk.clear();
         self.cbv_slab.clear();
-        crate::descriptor::release_dynamic_many(&self.dynamic);
+        crate::table_cross::release(&mut self.cross, &self.dynamic);
         self.dynamic.clear();
         self.fresh_tables.clear();
         self.recording = 0;
@@ -1125,9 +1129,11 @@ pub(crate) fn heap_pass_presented() {
         let heap: &crate::descriptor::Heap = unsafe { &*(at as *const crate::descriptor::Heap) };
         let host = heap.host()?;
         let mut spans = Vec::new();
-        let core = heap_pass_core(heap, host, crate::frame::current(), std::time::Instant::now(), kept, &mut |s, f, t| {
+        let began = std::time::Instant::now();
+        let core = heap_pass_core(heap, host, crate::frame::current(), began, kept, &mut |s, f, t| {
             spans.push((s.clone(), f, t))
         });
+        crate::heap_pass_aside::pass_took(began.elapsed().as_micros() as u64);
         Some((core, spans))
     });
 }
@@ -1287,21 +1293,36 @@ fn heap_pass_core(
     // as above, the heap object not being shared with threads.
     use crate::descriptor::host::pass_threads;
     let made_threads = pass_threads::threads_for(slots.len());
-    let beside = if made_threads > 1 && threads <= 1 && same.is_none() {
+    // `VICTORY_HEAP_SAME_BESIDE`: with the slot-same check too, its reuse asked on the threads.
+    use crate::heap_pass_same_beside::{self as same_beside, After};
+    let beside = if made_threads > 1 && threads <= 1 && (same.is_none() || same_beside::on()) {
         let (first, step, count) = (heap.start, heap.slot_stride() as u64, heap.count());
         let handle_of = |index: u32| (step > 0 && index < count).then(|| first + u64::from(index) * step);
+        let kept_looks = same.as_deref();
         pass_threads::make(
             &slots,
             made_threads,
             |index| handle_of(index).is_some_and(|h| host.heap_buffer_alone(h)),
             |index| {
+                let checked = kept_looks.is_some();
                 let Some(handle) = handle_of(index) else {
-                    return (None, Look::Forget);
+                    return (None, Look::Forget, same_beside::after(checked, false, false, false, false));
                 };
                 let record = crate::descriptor::record_at(handle);
+                if let Some(s) = kept_looks
+                    && let Some(look) = crate::descriptor::host::slot_same::reuse(
+                        s, host, index, handle, record, epoch, same_mode,
+                    )
+                {
+                    return (Some(record), look, After::Nothing);
+                }
                 match host.mirror_heap_buffer(index, handle) {
-                    Some((view, resolved)) => (Some(record), heap_buffer_look(&view, resolved)),
-                    None => (Some(record), Look::Forget),
+                    Some((view, resolved)) => {
+                        let (look, own) = heap_buffer_look_own(&view, resolved);
+                        let placed = matches!(view, crate::descriptor::View::Placed(..));
+                        (Some(record), look, same_beside::after(checked, false, true, own, placed))
+                    }
+                    None => (Some(record), Look::Forget, same_beside::after(checked, false, false, false, false)),
                 }
             },
         )
@@ -1319,8 +1340,15 @@ fn heap_pass_core(
         },
         |index| {
             use crate::descriptor::host::slot_same;
-            if let Some((record, look)) = beside.next().flatten() {
+            if let Some((record, look, after)) = beside.next().flatten() {
                 seen.set(record);
+                match (same.as_mut(), after, record) {
+                    (Some(s), After::Clear, _) => s.clear(index),
+                    (Some(s), After::Note { own }, Some(record)) => {
+                        slot_same::note(s, index, record, epoch, &look, own);
+                    }
+                    _ => {}
+                }
                 return look;
             }
             let Some(handle) = heap.handle(index) else {
@@ -1635,6 +1663,8 @@ pub(crate) fn bind_split_line(frames: f64) {
     crate::descriptor::host::mirror_known::line(frames);
     crate::table_unready::line(frames);
     crate::table_named::line(frames);
+    crate::table_cross::line(frames);
+    crate::shared_constants::line(frames);
     crate::buffer_view_memo::line(frames);
     if !bind_split() {
         return;
@@ -1947,7 +1977,7 @@ impl State {
             crate::bake_publish::released(heap, index);
             crate::descriptor::host::requeue_show(heap, index);
         }
-        crate::descriptor::release_dynamic_many(&self.dynamic);
+        crate::table_cross::release(&mut self.cross, &self.dynamic);
         // Exhaustive destructuring ensures every field is reset while reusing
         // heap capacities of per-list containers across frames.
         let Self {
@@ -2020,6 +2050,7 @@ impl State {
             pixel_watch,
             dyn_chunk,
             cbv_slab,
+            cross: _,
             root_bindings,
         } = self;
         *pipeline = new_pipeline as usize;
@@ -5852,6 +5883,15 @@ impl State {
                 // SAFETY: `[table, table + n * 32)` lies inside `heap` (checked above).
                 unsafe { crate::table_miss::look(key, std::ptr::from_ref(list) as usize, table, n) }
             });
+            // (`VICTORY_TABLE_CROSS_LIST`) Made by another list: its slots, made ready below as
+            // a table this list made would be.
+            let cross_key = (std::ptr::from_ref(heap) as usize, host.id(), key);
+            if crate::table_cross::on()
+                && !self.fresh_tables.contains_key(&key)
+                && let Some((first, constants)) = crate::table_cross::take(&mut self.cross, list, cross_key)
+            {
+                self.fresh_tables.insert(key, (first, constants.then_some(cbv_epoch)));
+            }
             if let Some(&(first, epoch)) = self.fresh_tables.get(&key)
                 && epoch.is_none_or(|e| e == cbv_epoch)
             {
@@ -5931,6 +5971,10 @@ impl State {
                     None => 5,
                     Some((at, _, _)) if *at != here => 6,
                     Some((_, changes, _)) if *changes != list_changes => 7,
+                    Some(_) if !covered(&key) => {
+                        crate::table_named::uncovered();
+                        8
+                    }
                     Some(_) => 8,
                 };
                 count_table(1, 1);
@@ -6094,6 +6138,7 @@ impl State {
                 (group.has_uav && !uav_ready).then_some(crate::table_unready::Why::Uav)
             };
             let mut deferred = false;
+            let mut cross = crate::table_cross::Making::new(group.has_uav);
             let mut skipped_cbvs = 0u64;
             textures.clear();
             let views = &mut self.table_views;
@@ -6113,6 +6158,9 @@ impl State {
                 let looked = crate::table_prof::now();
                 let view = views.get(table + u64::from(k) * 32);
                 crate::table_prof::part(crate::table_prof::P::Lookup, looked);
+                if let Some(v) = &view {
+                    cross.view(v);
+                }
                 match view {
                     // (`VICTORY_HEAP_BUFFER_ADDRESS=1`) Read by title address: nothing to copy.
                     // (`VICTORY_HEAP_TABLE_BUFFERS=1`) Buffer SRVs read by title address too.
@@ -6141,6 +6189,15 @@ impl State {
                         host.make_null(index);
                     }
                     Some(View::Constant(address, size)) => {
+                        // (`VICTORY_TABLE_SHARED_CONSTANTS`) A copy every list shares.
+                        if crate::shared_constants::on()
+                            && let Some((buffer, gpu, hash)) = crate::shared_constants::place(address, size)
+                            && host.constant_raw_at(index, &buffer, gpu, size)
+                        {
+                            scratch_epoch = scratch_epoch.or(Some(cbv_epoch));
+                            cross.constant(address, size, hash, &buffer);
+                            continue;
+                        }
                         if cbv_fast_on {
                             crate::table_cbv_fast::bind_table_cbv(
                                 self.recording,
@@ -6406,6 +6463,7 @@ impl State {
             views.clear();
             if !deferred {
                 self.fresh_tables.insert(key, (first, scratch_epoch));
+                cross.offer(&mut self.cross, cross_key, first);
             }
             if plain {
                 let here = std::ptr::from_ref(list) as usize;

@@ -114,7 +114,7 @@ STREAM_IDLE_MBS = 15.0
 STREAM_DROP = 0.5
 STREAM_QUIET_WINDOWS = 2
 # With VICTORY_DSTORAGE_LINE_S=1 (a line a second) the quiet run must also cover this long; 5 s lines cover it in one.
-STREAM_QUIET_S = 4.0
+STREAM_QUIET_S = 3.0
 STREAM_PEAK_S = 5.0
 STREAM_MIN_S = 5.0
 # Some spots stream 25-100 MB/s for good (no quiet window ever: 41 of 372 settles of 2026-11-29/30 waited the whole
@@ -171,6 +171,11 @@ PACING_FULL_RE = re.compile(
     r"frame pacing: (\d+) frames in ([0-9.]+) s \(([0-9.]+) fps\), frame time p50 ([0-9.]+) ms "
     r"p95 ([0-9.]+) ms p99 ([0-9.]+) ms max ([0-9.]+) ms.*?, (\d+) over 100 ms, .*?; ([0-9.]+) draws/frame"
 )
+# Busy lines: dstorage's read rate (group 1) or a shader translated (no group 1).
+BUSY_RE = re.compile(r"dstorage: last [0-9.]+ s requests=\d+ mb_per_s=([0-9.]+)|(?:shader translated) ")
+STREAM_BUSY_MBS = 20.0
+STEADY_QUIET_S = 3.0
+STEADY_MAX_S = 20.0
 # The host's stats line (about once a second): draws dropped without a host pipeline, per frame.
 DROPPED_RE = re.compile(r"draws/frame, dropped ([0-9.]+) without a host pipeline")
 # The game's answer to an --abab segment's mark (sent with the segment's `set`): which value that segment ran.
@@ -213,6 +218,7 @@ def note_state(root: Path, state: str, launch, served, now: float) -> float:
 
 def note_request(root: Path, result: dict, requeued: bool, now: float) -> None:
     _history(root, {"kind": "request", "t": round(now, 1), "id": result.get("id"), "job": result.get("job"),
+                    **({"for": result["for"]} if result.get("for") else {}),
                     "ok": result.get("ok"), "error": result.get("error"), "requeued": requeued,
                     "served_s": result.get("served_s"), "phases_s": result.get("phases_s") or {},
                     "settle_timeout_s": result.get("settle_timeout_s"), "same_spot": bool(result.get("same_spot"))})
@@ -444,11 +450,22 @@ class UnsafeRequest(AskError):
 QUEUE_PER_JOB = 2
 QUEUE_TOTAL = 24
 QUEUE_FREE_JOBS = ("coord",)
+# A free job's requests tagged for another job (`ask --for JOB`: the coordinator asking on a job's behalf) count
+# against that job: at most QUEUE_FOR_JOB queued per tag (2026-12-01: 14 coord requests, all bumped, ahead of jobs
+# that had waited 2-3 h).
+QUEUE_FOR_JOB = 4
 
 
-def queue_full(root: Path, job: str) -> str | None:
-    """Why `job` may not queue another request now, or None when it may."""
+def queue_full(root: Path, job: str, for_job: str | None = None) -> str | None:
+    """Why `job` may not queue another request now, or None when it may. A free job's request `for_job` is capped
+    at QUEUE_FOR_JOB queued with that tag."""
     if job in QUEUE_FREE_JOBS:
+        if not for_job:
+            return None
+        tagged = sum(1 for p in queued(root) if (read_json(p) or {}).get("for") == for_job)
+        if tagged >= QUEUE_FOR_JOB:
+            return (f"{tagged} requests for {for_job} queued already (at most {QUEUE_FOR_JOB} per job via --for): "
+                    "collect a result first")
         return None
     paths = queued(root)
     mine = sum(1 for p in paths if p.stem.split("-", 1)[-1] in (job, *(f"{job}-{n}" for n in range(2, 10))))
@@ -656,9 +673,10 @@ class Trainer:
 class Streaming:
     """Streaming has stopped once DirectStorage reads fell to at most max(STREAM_IDLE_MBS, STREAM_DROP x the peak
     since `started`) for STREAM_QUIET_WINDOWS windows and STREAM_QUIET_S in a row, STREAM_MIN_S or more after
-    `started` (`how` quiet), or held level after the peak (`flat`) from STREAM_FLAT_FROM_S on. The peak is what the
-    last STREAM_PEAK_S of windows read per second and a shorter window's quiet bar is cut in proportion, so a line
-    every second (VICTORY_DSTORAGE_LINE_S=1) is judged as the 5 s lines are, only sooner."""
+    `started` (`how` quiet), or held level after the peak (`flat`) from STREAM_FLAT_FROM_S on. Lines shorter than
+    STREAM_PEAK_S (VICTORY_DSTORAGE_LINE_S=1) are judged by the mean of the last STREAM_PEAK_S of them, as one 5 s
+    line would be, only every second. (r11 compared each 1 s line with a tenth of the peak: the steady 20-50 MB/s
+    between bursts was never quiet, and 44 settles of 2026-11-30/12-01 ran to the flat rule, median 26.6 s.)"""
 
     started: float
     peak: float = 0.0
@@ -678,11 +696,10 @@ class Streaming:
         w = DSTORAGE_SECS_RE.search(line)
         self.mbs.append(v)
         self.secs.append(float(w.group(1)) if w else STREAM_PEAK_S)
-        level = self.level()
-        if level > self.peak:
-            self.peak, self.peak_i = level, len(self.mbs) - 1
-        # A 5 s line averages the tail of a burst with what follows; a shorter one must fall further.
-        quiet = v <= max(STREAM_IDLE_MBS, STREAM_DROP * self.peak * min(1.0, self.secs[-1] / STREAM_PEAK_S))
+        level, full = self.level()
+        if full > self.peak:
+            self.peak, self.peak_i = full, len(self.mbs) - 1
+        quiet = level <= max(STREAM_IDLE_MBS, STREAM_DROP * self.peak)
         self.quiet = self.quiet + 1 if quiet else 0
         self.quiet_s = self.quiet_s + self.secs[-1] if quiet else 0.0
         if elapsed - self.started < STREAM_MIN_S:
@@ -703,10 +720,13 @@ class Streaming:
                 break
         return out[::-1]
 
-    def level(self) -> float:
-        """What the newest STREAM_PEAK_S of windows read, per second of STREAM_PEAK_S (a 5 s line's figure)."""
+    def level(self) -> tuple[float, float]:
+        """MB/s over the newest STREAM_PEAK_S of windows (a 5 s line's figure), and the same per second of the whole
+        STREAM_PEAK_S, for the peak: one early 1 s line does not count as a 5 s burst."""
         idx = self.span(STREAM_PEAK_S)
-        return sum(self.mbs[i] * self.secs[i] for i in idx) / max(sum(self.secs[i] for i in idx), STREAM_PEAK_S)
+        read = sum(self.mbs[i] * self.secs[i] for i in idx)
+        covered = sum(self.secs[i] for i in idx)
+        return read / max(covered, 1e-9), read / max(covered, STREAM_PEAK_S)
 
     def flat(self) -> bool:
         """The windows after the peak over the last STREAM_FLAT_S held level: the later half's mean within
@@ -775,6 +795,9 @@ class Server:
         self.fatal: str | None = None
         self.fatal_at: float | None = None
         self.exiting_at: float | None = None
+        # When the game last streamed (dstorage over STREAM_BUSY_MBS) or translated a shader: a measure starts only
+        # STEADY_QUIET_S after it (at most STEADY_MAX_S later).
+        self.busy_at = float("-inf")
         self.ended: dict | None = None
         self._partial = ""
         self.elapsed = 0.0
@@ -888,15 +911,21 @@ class Server:
             self.hold.line(line)
         if self.world_at is None:
             m = dev_early.PACING_RE.search(line)
-            if m and float(m.group(6)) >= dev_until.dev_stats.WORLD_DRAWS_MIN:
+            if m and float(m.group(6)) >= dev_until.dev_stats.WORLD_DRAWS_MIN or dev_until.WORLD_LINE in line:
                 self.world_at = elapsed
                 self.out(f"DEV serve: world up at {elapsed:.0f}s; checking for free roam from {elapsed + self.ready_s:.0f}s")
         m = SNAP_SAVED_RE.search(line)
         if m and self.ready_asked is not None and not self.ready:
             self.ready_snap = m.group(1).strip()
+        busy = BUSY_RE.search(line)
+        if busy and (busy.group(1) is None or float(busy.group(1)) > STREAM_BUSY_MBS):
+            self.busy_at = elapsed
         job = self.job
         if job is None:
             return
+        if busy and job.phase == "measure" and elapsed >= job.measure_from:
+            c = job.result.setdefault("measure_busy", {"translated": 0, "streaming_lines": 0})
+            c["translated" if busy.group(1) is None else "streaming_lines"] += 1
         flipping = job.flip is not None and job.phase == "abab"
         if job.grep_re is not None and job.grep_re.search(line):
             job.grep.append((job.flip.grep_hit() if flipping else "") + line)
@@ -984,7 +1013,8 @@ class Server:
             self.seq += 1
             self.idle_since = None
             self.job = Job(req, self.seq, elapsed, phase_at=elapsed)
-            self.job.result = {"id": req["id"], "job": req.get("job"), "waited_s": round(self.clock() - float(
+            self.job.result = {"id": req["id"], "job": req.get("job"), **({"for": req["for"]} if req.get("for")
+                                                                          else {}), "waited_s": round(self.clock() - float(
                 req.get("queued_at", self.clock())), 1)}
             if req.get("folded"):
                 self.job.result["folded"] = req["folded"]
@@ -1156,6 +1186,9 @@ class Server:
         if job.phase == "measure" and elapsed - job.phase_at >= float(req.get("measure_s", 0)):
             job.result["measure"] = measure(job.windows)
             self._finish(None)
+        if job.phase == "steady" and (elapsed - self.busy_at >= STEADY_QUIET_S
+                                       or elapsed - job.phase_at >= STEADY_MAX_S):
+            self._measure_or_done(job, elapsed)
         if job.phase == "abab":
             self._abab_step(job, elapsed)
         if job.phase == "timeline":
@@ -1368,6 +1401,16 @@ class Server:
             self._measure_or_done(job, elapsed)
 
     def _measure_or_done(self, job: Job, elapsed: float) -> None:
+        if float(job.req.get("measure_s", 0)) > 0 and job.phase != "steady" and \
+                elapsed - self.busy_at < STEADY_QUIET_S:
+            # Streaming or translating still: the measure waits for the spot to be steady (fps spread 2026-12-01).
+            self._next(job, "steady", elapsed)
+            return
+        if job.phase == "steady":
+            job.result["steady_wait_s"] = round(elapsed - job.phase_at, 1)
+            if elapsed - self.busy_at < STEADY_QUIET_S:
+                job.result.setdefault("notes", []).append(
+                    f"measured while still streaming or translating (not steady after {STEADY_MAX_S:.0f} s)")
         if float(job.req.get("measure_s", 0)) > 0:
             self.seq += 1
             job.seq = self.seq

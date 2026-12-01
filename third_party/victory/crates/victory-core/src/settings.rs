@@ -16,6 +16,7 @@
 //! read through a [`Live`] cell, which re-reads its value after [`set`].
 
 mod expert;
+pub mod shell;
 pub mod frame_gen;
 pub mod hot;
 pub mod ray_tracing;
@@ -435,7 +436,7 @@ pub fn launched(name: &str) -> Option<String> {
 /// [`launched`]. For a live setting that is the value in effect; for the
 /// others the one the next start takes.
 pub fn get(name: &str) -> Option<String> {
-    let changed = store().changed.get(name).cloned();
+    let changed = shell::changed(name);
     match changed {
         Some(v) if !v.is_empty() => Some(v),
         _ => launched(name),
@@ -448,7 +449,7 @@ fn live_value(name: &str) -> Option<String> {
     // A change of a setting that is not live waits for the next start, even when another
     // setting's change makes the cells read again.
     let changed = if apply_of(name) == Some(Apply::Live) {
-        store().changed.get(name).cloned()
+        shell::changed(name)
     } else {
         None
     };
@@ -478,6 +479,7 @@ pub fn apply_of(name: &str) -> Option<Apply> {
         || live_res
         || (hot::listed(name) && hot::on())
         || store().hooks.iter().any(|(n, _)| *n == name)
+        || shell::remote_hooked(name)
     {
         Some(Apply::Live)
     } else {
@@ -506,6 +508,14 @@ pub fn valid(kind: Kind, value: &str) -> bool {
 /// setting takes it within a frame or two (and its hooks run); the others
 /// at the next start ([`pending_restart`]). Kept in the file by [`save`].
 pub fn set(name: &str, value: &str) -> Result<Applied, SetError> {
+    if let Some(done) = shell::forward_set(name, value) {
+        return done;
+    }
+    set_here(name, value)
+}
+
+/// [`set`] in this copy's own store.
+fn set_here(name: &str, value: &str) -> Result<Applied, SetError> {
     let info = info(name).ok_or_else(|| SetError::Unknown(name.to_string()))?;
     if !value.is_empty() && !valid(info.kind, value) {
         return Err(SetError::Invalid {
@@ -531,7 +541,26 @@ pub fn set(name: &str, value: &str) -> Result<Applied, SetError> {
     for hook in hooks {
         hook(&now);
     }
+    shell::run_remote(name, &now);
     Ok(Applied::Now)
+}
+
+/// Runs this copy's hooks for `name` (the shell's `set` of an engine's hooked setting).
+fn run_local_hooks(name: &str, value: &str) {
+    let hooks: Vec<fn(&str)> = store()
+        .hooks
+        .iter()
+        .filter(|(n, _)| *n == name)
+        .map(|&(_, f)| f)
+        .collect();
+    for hook in hooks {
+        hook(value);
+    }
+}
+
+/// Every name this copy has a hook for.
+fn local_hook_names() -> Vec<&'static str> {
+    store().hooks.iter().map(|&(n, _)| n).collect()
 }
 
 /// Settings changed while running that wait for a restart.
@@ -556,6 +585,7 @@ pub fn pending_restart() -> Vec<&'static str> {
 /// such as the DLSS mode).
 pub fn on_change(name: &'static str, f: fn(&str)) {
     store().hooks.push((name, f));
+    shell::forward_hook(name);
 }
 
 /// Writes the settings file: the file's values with this run's changes on
@@ -655,7 +685,7 @@ impl Live {
 
     #[inline]
     pub fn get(&self) -> u64 {
-        let generation = GENERATION.load(Ordering::Acquire) + 1;
+        let generation = shell::generation() + 1;
         if self.seen.load(Ordering::Acquire) == generation {
             return self.bits.load(Ordering::Relaxed);
         }
@@ -738,7 +768,7 @@ impl<T: Copy> Derived<T> {
     }
 
     pub fn get(&self) -> T {
-        let generation = GENERATION.load(Ordering::Acquire) + 1;
+        let generation = shell::generation() + 1;
         let mut value = self.value.lock().unwrap_or_else(|e| e.into_inner());
         if self.seen.load(Ordering::Relaxed) == generation
             && let Some(v) = *value

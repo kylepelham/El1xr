@@ -115,7 +115,8 @@ def read_log_text(path: Path) -> str:
 
 
 def resolve_game_dir(explicit: str | None) -> Path:
-    candidates = [explicit, os.environ.get("VICTORY_GAME_DIR"), "E:/Gta6/Game"]
+    # The game moved to C:/Gta6Game on 2026-12-01 (VICTORY_GAME_DIR); E:/Gta6/Game is the old place.
+    candidates = [explicit, os.environ.get("VICTORY_GAME_DIR"), "C:/Gta6Game", "E:/Gta6/Game"]
     for item in candidates:
         if not item:
             continue
@@ -816,7 +817,9 @@ def parse_victory_log(text: str) -> dict[str, object]:
 def cmd_build(args: argparse.Namespace) -> int:
     rel_step = (
         "cargo build release",
-        ["cargo", "build", "--release", "-p", "victory", "--manifest-path", str(VICTORY_MANIFEST)],
+        # (quickresume #533) victory_engine.dll beside victory.exe: VICTORY_QUICKRESUME_ENGINE=1 runs it.
+        ["cargo", "build", "--release", "-p", "victory", "-p", "victory-engine", "--manifest-path",
+         str(VICTORY_MANIFEST)],
         REPO_ROOT,
     )
     diag_step = (
@@ -1245,11 +1248,18 @@ def cmd_gpud(args: argparse.Namespace) -> int:
         (SERVE_DIR / "stop").write_text("stop\n", encoding="utf-8")
         print("DEV gpud: stop asked: it ends after the request in hand (the game exits cleanly)")
         return 0
+    if args.reload_tools:
+        dev_serve.dirs(SERVE_DIR)
+        (SERVE_DIR / dev_gpud.RELOAD).write_text("reload\n", encoding="utf-8")
+        print("DEV gpud: reload asked: gpud starts again with the tools on disk at the next launch boundary "
+              "(the launch in hand and the queue are kept)")
+        return 0
     if args.bump:
         ok = dev_gpud.bump(SERVE_DIR, args.bump, args.priority)
         print(f"DEV gpud {'PASS' if ok else 'FAIL'} bump {args.bump}" + ("" if ok else " (not queued)"))
         return 0 if ok else 1
-    return dev_gpud.run_daemon(_ThisModule(), args)
+    return dev_gpud.run_reloading(lambda: dev_gpud.run_daemon(_ThisModule(), args), sys.argv,
+                                  out=lambda line: print(line, flush=True))
 
 
 def _ask_session(args: argparse.Namespace) -> dict | None:
@@ -1273,6 +1283,28 @@ def _ask_session(args: argparse.Namespace) -> dict | None:
                 {"snaps_at": times} if times else {}), **({"at_boot": True} if getattr(args, "at_boot", False) else {}),
             **({"clean_exit": True} if getattr(args, "clean_exit", False) else {}),
             **({"profile": profile} if profile != "release" else {})}
+
+
+# Pinned by default for an fps question that places the player (2026-12-01: the same dock spot drew 3.7k-6.9k draws
+# a frame from one launch to the next, 13-19 fps): noon with the clock frozen, and a fixed heading when the teleport
+# gives none. The weather cannot be pinned on this build: `weather=` fails "not found: weather setter".
+PIN_TIME = "time=12:00;freeze=1"
+PIN_HEADING = 0.0
+
+
+def pin_scene(script: str | None) -> str | None:
+    """`script` with noon, a frozen clock and a heading added when it teleports and does not set them."""
+    if not script or not dev_serve.teleports(script):
+        return script
+    steps = [p.partition("@")[0].strip() for p in script.split(";") if p.strip()]
+    names = {s.split("=", 1)[0].strip().lower() for s in steps}
+    add = []
+    if "time" not in names:
+        add.append(PIN_TIME if not names & {"freeze", "pause"} else "time=12:00")
+    tele = [s for s in steps if s.split("=", 1)[0].strip().lower() in ("teleport", "tp")]
+    if "heading" not in names and "spot" not in names and all(len(s.split("=", 1)[1].split(",")) < 4 for s in tele):
+        add.append(f"heading={PIN_HEADING:g}")
+    return dev_trainer.join_scripts(script, ";".join(add)) if add else script
 
 
 def _pair_answer(pair_id: str) -> int:
@@ -1373,6 +1405,9 @@ def cmd_ask(args: argparse.Namespace) -> int:
         if args.spot:
             text = dev_trainer.spots_file().read_text(encoding="utf-8") if dev_trainer.spots_file().is_file() else None
             script = dev_trainer.join_scripts(dev_trainer.spot_script(args.spot, text, at=0.0), script)
+        fps_question = (args.measure > 0 and not args.no_measure) or args.abab or args.pair
+        if fps_question and not args.no_pin:
+            script = pin_scene(script)
         sets = parse_overrides(args.set)
         snap = args.snap or (not args.no_snap and not args.snaps)
         abab = None
@@ -1402,7 +1437,9 @@ def cmd_ask(args: argparse.Namespace) -> int:
         print("error: a session request (--build/--save/--restart/--until/--seconds) needs gpud, not `dev.py serve`")
         print("DEV ask FAIL reason=no_gpud")
         return 1
-    full = dev_serve.queue_full(SERVE_DIR, req["job"])
+    if getattr(args, "for_job", None):
+        req["for"] = args.for_job
+    full = dev_serve.queue_full(SERVE_DIR, req["job"], req.get("for"))
     if full:
         print(f"error: {full}")
         print("DEV ask FAIL reason=queue_full")
@@ -2560,6 +2597,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_ask.add_argument("--no-snap", action="store_true", help="No PNG: every request answers with one as proof unless this is given.")
     p_ask.add_argument("--measure", type=float, default=0.0, metavar="S",
                        help="Measure S s of pacing windows (none unless given: a visual or diag question needs none).")
+    p_ask.add_argument("--no-pin", action="store_true",
+                       help="An fps question (--measure/--abab/--pair) that teleports gets time=12:00;freeze=1 and "
+                            "heading=0 unless its script sets them; this leaves them out.")
     p_ask.add_argument("--no-measure", action="store_true",
                        help="No measure phase, even with --measure (for wrappers that add one; SPEED.md 4).")
     p_ask.add_argument("--timeout", type=float, default=900.0, help="Give up after this long (queue wait included).")
@@ -2582,6 +2622,8 @@ def build_parser() -> argparse.ArgumentParser:
                        help="Session request: a restart-only or shader-key switch for its launch.")
     p_ask.add_argument("--until", metavar="EVENT[+S]", help="Session request: keep the launch until world/steady(+S).")
     p_ask.add_argument("--seconds", type=float, default=0.0, help="Session request: keep the launch at least S s.")
+    p_ask.add_argument("--for", dest="for_job", metavar="JOB",
+                       help="(coordinator) Ask on JOB's behalf: shown in --status and capped at 4 queued per JOB.")
     p_ask.add_argument("--clean-exit", action="store_true",
                        help="Session request: its launch ends by the game's own exit (teardown, ~6 s), not killed once "
                             "the pipeline library is saved; for questions about the exit itself.")
@@ -2611,6 +2653,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_gpud = sub.add_parser("gpud", help="The one GPU owner: serves `dev.py ask` requests (tools/dev_gpud.py).")
     p_gpud.add_argument("--status", action="store_true", help="Session, build, queue with ETAs, last results.")
     p_gpud.add_argument("--stop", action="store_true", help="Ask the running gpud to stop after the request in hand.")
+    p_gpud.add_argument("--reload-tools", action="store_true",
+                        help="Ask the running gpud to start again with the tools on disk at its next launch boundary "
+                             "(a tools-only deploy; no session cut, queue kept).")
     p_gpud.add_argument("--bump", metavar="ID", help="Move a queued request ahead of all (or to --priority).")
     p_gpud.add_argument("--priority", choices=dev_gpud.PRIORITIES, help="With --bump: this class instead.")
     p_gpud.add_argument("--train", default=str(dev_gpud.DEFAULT_TRAIN), help="The train worktree (base session build).")
@@ -2820,7 +2865,16 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _safe_streams() -> None:
+    """Game-log lines (grep, menu hints) carry characters a cp1252 console cannot print: write them
+    as UTF-8 and replace what cannot be encoded rather than crash after the answer is in."""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
+
 def main(argv: list[str] | None = None) -> int:
+    _safe_streams()
     parser = build_parser()
     raw = sys.argv[1:] if argv is None else list(argv)
     args = parser.parse_args(normalize_argv(raw))

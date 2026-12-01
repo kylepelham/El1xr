@@ -15,6 +15,7 @@ waits); and the queue per job.
 from __future__ import annotations
 
 import json
+import statistics
 import time
 from collections import Counter
 from pathlib import Path
@@ -216,3 +217,46 @@ def six_hour_lines(root: Path, status: dict, now: float | None = None, window_s:
             f"last {window_s / 3600:.0f} h served per hour, oldest first: "
             + " ".join(str(n) for n in s["per_h"]) + f" ({s['served']} served, {_min(s['game_s'])} min inside "
             "requests)"]
+
+
+# A boot slower than this is "slow" in the 6 h boot line.
+SLOW_BOOT_S = 35.0
+SLOW_DSTORAGE_MBS = 100.0
+
+
+def boot_lines(root: Path, now: float | None = None, window_s: float = SIX_H_S) -> list[str]:
+    """`last 6 h boots`: world_s p50/p90, how many were slow and how many of those read dstorage slowly or ran beside
+    heavy disk writes (gpud's `boot` history lines, from 2026-12-01)."""
+    now = time.time() if now is None else now
+    boots = [e for e in read_history(root, now - window_s) if e.get("kind") == "boot" and e.get("world_s")]
+    if not boots:
+        return []
+    secs = sorted(float(b["world_s"]) for b in boots)
+    slow = [b for b in boots if float(b["world_s"]) > SLOW_BOOT_S]
+    slow_ds = sum(1 for b in slow if b.get("dstorage_mbs") is not None and b["dstorage_mbs"] < SLOW_DSTORAGE_MBS)
+    fast = [b for b in boots if float(b["world_s"]) <= SLOW_BOOT_S]
+
+    def med(rows, k):
+        v = [float(r[k]) for r in rows if r.get(k) is not None]
+        return f"{statistics.median(v):.0f}" if v else "?"
+    return [f"last {window_s / 3600:.0f} h boots: {len(boots)}, world_s p50 {secs[len(secs) // 2]:.0f} p90 "
+            f"{secs[min(len(secs) - 1, int(len(secs) * 0.9))]:.0f}; slow (>{SLOW_BOOT_S:.0f} s) {len(slow)}, "
+            f"{slow_ds} of them reading dstorage under {SLOW_DSTORAGE_MBS:.0f} MB/s; median dstorage MB/s "
+            f"fast {med(fast, 'dstorage_mbs')} slow {med(slow, 'dstorage_mbs')}, disk writes MB/s fast "
+            f"{med(fast, 'disk_write_mbs')} slow {med(slow, 'disk_write_mbs')}" + _boot_load(fast, slow, med)]
+
+
+def _boot_load(fast: list[dict], slow: list[dict], med) -> str:
+    """The boot line's load part (`boot` lines from 2026-12-01 02:00 on): dstorage's slowest read, other programs'
+    cores, and which program led the others in the slow boots."""
+    if not any(b.get("others_cores") is not None for b in fast + slow):
+        return ""
+    tops: dict[str, int] = {}
+    for b in slow:
+        name = (b.get("top_other") or "").rpartition(" ")[0]
+        if name:
+            tops[name] = tops.get(name, 0) + 1
+    led = ", ".join(f"{k} {n}" for k, n in sorted(tops.items(), key=lambda kv: -kv[1])) or "none"
+    return (f"; slowest read ms fast {med(fast, 'read_slowest_ms')} slow {med(slow, 'read_slowest_ms')}, other "
+            f"programs' cores fast {med(fast, 'others_cores')} slow {med(slow, 'others_cores')}, PC free GB min fast "
+            f"{med(fast, 'free_gb_min')} slow {med(slow, 'free_gb_min')}; slow boots led by: {led}")

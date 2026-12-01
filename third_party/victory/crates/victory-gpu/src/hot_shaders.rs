@@ -271,6 +271,19 @@ static WORK: Condvar = Condvar::new();
 /// The hot threads.
 const THREADS: usize = 4;
 
+/// How many hot threads make variants now (`VICTORY_HOT_THREADS`, Live, 1 to 4; 4 unless set):
+/// fewer spread a generation's pipeline making over a longer time.
+fn threads() -> usize {
+    static N: victory_core::settings::Live = victory_core::settings::Live::new("VICTORY_HOT_THREADS", parse_threads);
+    N.get() as usize
+}
+
+fn parse_threads(value: Option<&str>) -> u64 {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(THREADS as u64, |n| n.clamp(1, THREADS as u64))
+}
+
 fn enqueue(job: Job) {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
@@ -278,7 +291,7 @@ fn enqueue(job: Job) {
             if let Err(e) = std::thread::Builder::new()
                 .name(format!("victory-hot-shaders-{i}"))
                 .stack_size(64 << 20)
-                .spawn(run)
+                .spawn(move || run(i))
             {
                 tracing::warn!(error = %e, "a hot shaders thread could not be started");
             }
@@ -289,7 +302,7 @@ fn enqueue(job: Job) {
     WORK.notify_one();
 }
 
-fn run() {
+fn run(index: usize) {
     crate::topology::pin_background("victory-hot-shaders");
     // SAFETY: a plain call on our own thread.
     unsafe {
@@ -300,10 +313,19 @@ fn run() {
         let job = {
             let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             loop {
-                if let Some(job) = q.pop_front() {
+                if index < threads()
+                    && let Some(job) = q.pop_front()
+                {
                     break job;
                 }
-                q = WORK.wait(q).unwrap_or_else(|e| e.into_inner());
+                q = if index < threads() {
+                    WORK.wait(q).unwrap_or_else(|e| e.into_inner())
+                } else {
+                    // parked by the cap: look again in a while (the cap is Live)
+                    WORK.wait_timeout(q, std::time::Duration::from_millis(500))
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0
+                };
             }
         };
         let began = std::time::Instant::now();

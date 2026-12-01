@@ -407,8 +407,21 @@ impl Painter {
         }
     }
 
-    /// The menu as `menu`, `model` and `l` say, or nothing when it is closed.
+    /// The menu as `menu`, `model` and `l` say, or nothing when it is closed; with
+    /// `VICTORY_HOT_MENU` the hot layer's draw list over it (`super::hot_layer`).
     pub(super) fn paint(
+        &self,
+        l: &Layout,
+        menu: &Menu,
+        model: &dyn MenuModel,
+        hover: Option<usize>,
+    ) -> Option<Bitmap> {
+        let mut bm = self.paint_menu(l, menu, model, hover)?;
+        super::hot_layer::over(&mut bm, &self.text, l, model.title());
+        Some(bm)
+    }
+
+    fn paint_menu(
         &self,
         l: &Layout,
         menu: &Menu,

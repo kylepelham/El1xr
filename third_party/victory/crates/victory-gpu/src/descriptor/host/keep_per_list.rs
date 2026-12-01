@@ -105,6 +105,7 @@ pub(super) fn hold(resource: &ID3D12Resource) -> bool {
         if c.list == 0 {
             return false;
         }
+        crate::table_cross::kept(resource);
         let raw = windows::core::Interface::as_raw(resource) as usize;
         if c.held.insert(raw) {
             // SAFETY: `list` is the `&HostList` `begin` was given; the table being made borrows it

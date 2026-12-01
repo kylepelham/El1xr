@@ -63,12 +63,14 @@ import json
 import os
 import re
 import shutil
+import statistics
 import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
 import dev_abab
+import dev_early
 import dev_fold
 import dev_gpudstat
 import dev_hold
@@ -191,6 +193,9 @@ def stale_build(build: Path, head_time: float, profile: str = "release") -> str 
     rtport, 2026-11-30: a worktree's exe seeded from main on Nov 26 was launched 8 times for native-RT
     requests; it logged no `frame pacing:` line, so gpud never saw the world and served nothing."""
     exe = exe_of(build, profile)
+    for dll in engine_of(exe)[:1]:
+        if dll.stat().st_mtime < head_time:
+            return f"{dll} is older than {build}'s last commit: run `python tools/dev.py build` there first"
     if not exe.is_file():
         return f"{exe} does not exist: run `python tools/dev.py build{_profile_arg(profile)}` in {build} first"
     if exe.stat().st_mtime < head_time:
@@ -515,6 +520,13 @@ def exe_of(build: Path, profile: str = "release") -> Path:
     return build / "third_party" / "victory" / "target" / profile / "victory.exe"
 
 
+def engine_of(exe: Path) -> list[Path]:
+    """(quickresume #533) victory_engine.dll and its pdb beside `exe`, when built: a snapshot carries them, so
+    `VICTORY_QUICKRESUME_ENGINE=1` runs the engine of the same build."""
+    dll = exe.with_name("victory_engine.dll")
+    return [p for p in (dll, dll.with_suffix(".pdb")) if p.is_file()]
+
+
 def stable(exe: Path, now: float | None = None) -> bool:
     """An exe that exists and has not changed for STABLE_S (a build still linking it is not taken)."""
     now = time.time() if now is None else now
@@ -527,7 +539,7 @@ def stable(exe: Path, now: float | None = None) -> bool:
 def signature(build: Path, profile: str = "release") -> str:
     """Hash of the exe and launcher a snapshot of `build` would hold."""
     h = hashlib.sha256()
-    for f in (exe_of(build, profile), build / "tools" / "lancer_victory.ps1"):
+    for f in (exe_of(build, profile), *engine_of(exe_of(build, profile)), build / "tools" / "lancer_victory.ps1"):
         with open(f, "rb") as fh:
             for chunk in iter(lambda: fh.read(1 << 20), b""):
                 h.update(chunk)
@@ -555,6 +567,8 @@ def snapshot(build: Path, bin_root: Path, label: str, profile: str = "release", 
     shutil.copy2(exe, tmp / "target" / profile / "victory.exe")
     if exe.with_suffix(".pdb").is_file():
         shutil.copy2(exe.with_suffix(".pdb"), tmp / "target" / profile / "victory.pdb")
+    for f in engine_of(exe):
+        shutil.copy2(f, tmp / "target" / profile / f.name)
     shutil.copy2(build / "tools" / "lancer_victory.ps1", tmp / "tools" / "lancer_victory.ps1")
     (tmp / "ready").write_text(json.dumps({"from": str(build), "copied": time.time()}), encoding="utf-8")
     shutil.rmtree(dest, ignore_errors=True)
@@ -663,7 +677,7 @@ def etas(root: Path, current_key: tuple | None, train: Path = DEFAULT_TRAIN) -> 
         elif k != key:
             t += BOOT_EST_S
             key = k
-        out.append({"id": r["id"], "job": r.get("job"), "priority": "bumped" if r.get("bumped") else r.get("priority"),
+        out.append({"id": r["id"], "job": (r.get("job") or "?") + (f" for {r['for']}" if r.get("for") else ""), "priority": "bumped" if r.get("bumped") else r.get("priority"),
                     "kind": "session" if k is not None else "live",
                     "waited_s": round(time.time() - float(r.get("queued_at", time.time()))), "eta_s": round(t)})
         t += estimate_s(r)
@@ -686,12 +700,14 @@ def status_lines(root: Path, train: Path = DEFAULT_TRAIN, last: int = 5) -> list
         lines.append(f"train build {st['train_pending']} waiting: taken at the next session boundary")
     lines += dev_gpudstat.throughput_lines(root, st if alive else {}, [r for _, r in load_queue(root)])
     lines += dev_gpudstat.six_hour_lines(root, st if alive else {})
+    lines += dev_gpudstat.boot_lines(root)
     cur = None
     if sess.get("key"):
         cur = tuple(sess["key"][:2]) + (tuple(tuple(x) for x in sess["key"][2]),) + tuple(sess["key"][3:])
     q = etas(root, cur, train)
     oldest = max((e["waited_s"] for e in q), default=0)
     lines.append(f"queue: {len(q)}, oldest waited {oldest / 60:.0f} min (aged past {AGE_S / 60:.0f} min: served first)")
+    lines.append(queue_by_job(q))
     for e in q:
         lines.append(f"  {e['id']} {e['kind']} {e['priority']} waited {e['waited_s']}s eta ~{e['eta_s']}s")
     for k, h in held_groups(root, train).items():
@@ -720,6 +736,15 @@ def write_status(root: Path, state: str, facts: dict) -> None:
     with contextlib.suppress(PermissionError):
         dev_serve.write_whole(root / "status.json", json.dumps({
             "pid": os.getpid(), "state": state, "updated": now, "state_since": since, **facts}, indent=1))
+
+
+def queue_by_job(q: list[dict]) -> str:
+    """`queue by job:` the queued requests per job (and per `--for` tag), with the oldest wait, most first."""
+    by: dict[str, list[int]] = {}
+    for e in q:
+        by.setdefault(e["job"], []).append(e["waited_s"])
+    parts = [f"{j} {len(w)} (oldest {max(w) / 60:.0f} min)" for j, w in sorted(by.items(), key=lambda kv: -len(kv[1]))]
+    return "queue by job: " + (", ".join(parts) or "empty")
 
 
 def bump(root: Path, rid: str, priority: str | None = None) -> bool:
@@ -885,6 +910,26 @@ class Group:
         return ids
 
 
+# A line the game logs only while it presents: the 5 s pacing window, or the host's stats line (about once a second).
+FRAME_LINE_RE = re.compile(r"frame pacing: \d+ frames in|draws/frame, dropped")
+# No frame line this long after the world is up: the game stopped presenting (render watchdog, `Monitor._frozen`).
+FROZEN_S = 20.0
+DSTORAGE_RE = re.compile(r"dstorage: last [0-9.]+ s requests=\d+ mb_per_s=([0-9.]+)(?:.*?slowest_ms=(\d+))?")
+# The game's machine load line: other programs' cores and the biggest of them (`Monitor._boot_watch`).
+LOAD_RE = re.compile(r"machine load: .*?others \d+% = ([0-9.]+) cores.*?others by cores: \[([^\]]*)\]")
+PC_FREE_RE = re.compile(r"ram line: .*?PC free (\d+) MB")
+
+
+def _disk_io() -> tuple[int, int] | None:
+    """(bytes read, bytes written) over every disk so far, or None without psutil."""
+    try:
+        import psutil
+        c = psutil.disk_io_counters()
+        return (c.read_bytes, c.write_bytes) if c else None
+    except Exception:
+        return None
+
+
 def fps_measuring(server) -> bool:
     """An --abab request inside a segment's run, or a --pair launch in its measure phase."""
     job = getattr(server, "job", None)
@@ -910,6 +955,19 @@ class Monitor:
         # ANYXBOXX_FREEZE_BUILDS_FOR_FPS (off by default): builds suspended while an --abab or --pair request
         # measures (`fps_measuring`); `close()` at the launch's end always resumes them.
         self.freeze = None
+        self.freeze_fps = False
+        self.freeze_boot = False
+        # The boot's evidence (`boot_facts`): dstorage read rates and disk writes until the world.
+        self.ds_mbs: list[float] = []
+        self.ds_slowest: list[int] = []
+        self.others: list[float] = []
+        self.other_cores: dict[str, float] = {}
+        self.free_mb: list[int] = []
+        self.io0 = _disk_io()
+        self.boot: dict | None = None
+        # The render watchdog: when the last frame line (pacing window or host stats line) came.
+        self.frame_at: float | None = None
+        self.log_path: Path | None = None
         if commit_free is None:
             import dev_throttle
             commit_free = dev_throttle.commit_free_gb
@@ -932,9 +990,70 @@ class Monitor:
         why = self.server.feed(text, elapsed)
         if self.group is not None:
             self.group.schedule.feed(text, elapsed, self.server)
+        if self.boot is None:
+            self._boot_watch(text, elapsed)
         if self.freeze is not None:
-            self.freeze.want(fps_measuring(self.server))
-        return why or self._fast_exit(text, elapsed, exiting) or self._commit_floor(elapsed)
+            self.freeze.want(self.freeze_fps and fps_measuring(self.server)
+                             or self.freeze_boot and self.server.world_at is None and self.server.ended is None)
+        return (why or self._fast_exit(text, elapsed, exiting) or self._frozen(text, elapsed)
+                or self._commit_floor(elapsed))
+
+    def _frozen(self, text: str, elapsed: float) -> str | None:
+        """The render watchdog (gpud_14, 2026-12-01 01:05: the game stopped presenting, its window Not Responding,
+        and gpud served abab segments into it for 4 minutes): once the world is up, no frame line for FROZEN_S ends
+        the launch; the request in hand fails "the game stopped presenting" and the restart set counts a crash."""
+        s = self.server
+        if FRAME_LINE_RE.search(text):
+            self.frame_at = elapsed
+        if s.world_at is None or s.exiting_at is not None or s.ended is not None:
+            return None
+        last = self.frame_at if self.frame_at is not None else s.world_at
+        if elapsed - last < FROZEN_S:
+            return None
+        why = (f"the game stopped presenting: no frame line for {elapsed - last:.0f} s (last at {last:.0f} s)"
+               + (f"; log {self.log_path}" if self.log_path else ""))
+        s.out(f"DEV gpud: ending the launch: {why}")
+        s.ended = {"how": "frozen", "why": why, "at_s": round(elapsed, 1)}
+        return "frozen"
+
+    def _boot_watch(self, text: str, elapsed: float) -> None:
+        """The boot's facts until the world: dstorage's rate and slowest read, other programs' cores and the biggest
+        of them, the PC's free RAM (the game log is coloured: the ANSI codes go first)."""
+        text = dev_early.ANSI_RE.sub("", text)
+        for m in DSTORAGE_RE.finditer(text):
+            self.ds_mbs.append(float(m.group(1)))
+            if m.group(2) is not None:
+                self.ds_slowest.append(int(m.group(2)))
+        for m in LOAD_RE.finditer(text):
+            self.others.append(float(m.group(1)))
+            for item in m.group(2).split(", "):
+                name, _, cores = item.rpartition(" ")
+                with contextlib.suppress(ValueError):
+                    self.other_cores[name] = self.other_cores.get(name, 0.0) + float(cores)
+        self.free_mb += [int(m.group(1)) for m in PC_FREE_RE.finditer(text)]
+        world = self.server.world_at
+        if world is None:
+            return
+        io = _disk_io()
+        wrote = (io[1] - self.io0[1]) / 1e6 if io and self.io0 else None
+        read = (io[0] - self.io0[0]) / 1e6 if io and self.io0 else None
+        span = max(world, 1.0)
+        self.boot = {"world_s": round(world, 1),
+                     "dstorage_mbs": round(statistics.median(self.ds_mbs), 1) if self.ds_mbs else None,
+                     "disk_write_mbs": round(wrote / span, 1) if wrote is not None else None,
+                     "disk_read_mbs": round(read / span, 1) if read is not None else None,
+                     "read_slowest_ms": statistics.median(self.ds_slowest) if self.ds_slowest else None,
+                     "others_cores": round(statistics.median(self.others), 1) if self.others else None,
+                     "top_other": self._top_other(),
+                     "free_gb_min": round(min(self.free_mb) / 1024, 1) if self.free_mb else None}
+
+    def _top_other(self) -> str | None:
+        """The other program with the most cores over the boot's load lines, as `name cores` (its mean)."""
+        named = {k: v for k, v in self.other_cores.items() if k}
+        if not named or not self.others:
+            return None
+        name = max(named, key=named.get)
+        return f"{name} {named[name] / len(self.others):.1f}"
 
     def close(self) -> None:
         if self.freeze is not None:
@@ -1196,6 +1315,33 @@ def wait_for_ram(root: Path, locks_dir: Path, facts: dict, phys=None, need=None,
         sleep(RAM_POLL_S)
 
 
+# `dev.py gpud --reload-tools` writes this file in the serve dir: gpud ends at the next launch boundary with
+# RELOAD_RC, and `dev.py gpud` starts its newest Python again with the same arguments (`run_reloading`): a tools-only
+# deploy cuts no session and loses no queued request.
+RELOAD = "reload"
+# A base session with nothing in hand this long ends for a tools reload, or for a newer train build that deferred
+# requests wait for.
+SWAP_SOON_S = 5.0
+RELOAD_RC = 75
+RELOADED_ENV = "ANYXBOXX_GPUD_RELOADED"
+
+
+def run_reloading(run, argv: list[str], out=print, call=None, env=None) -> int:
+    """`run()` (the daemon); while it ends with RELOAD_RC, the same command again as a child process with the tools
+    as they are on disk now. A reloaded child hands RELOAD_RC back to the first process, which starts the next."""
+    import subprocess
+    import sys
+    env = dict(os.environ if env is None else env)
+    rc = run()
+    if rc != RELOAD_RC or env.get(RELOADED_ENV):
+        return rc
+    call = call or (lambda cmd, env: subprocess.call(cmd, env=env))
+    while rc == RELOAD_RC:
+        out("DEV gpud: starting again with the tools on disk")
+        rc = call([sys.executable, *argv], {**env, RELOADED_ENV: "1"})
+    return rc
+
+
 # How long a new gpud waits for one asked to stop (the `stop` file) to go before refusing to start.
 START_WAIT_S = 60.0
 
@@ -1269,6 +1415,7 @@ def run_daemon(dev, args) -> int:
     for rid in recover(root):
         out(f"DEV gpud: request {rid} was in hand when gpud last stopped: answered as failed")
     (root / "stop").unlink(missing_ok=True)
+    (root / RELOAD).unlink(missing_ok=True)
     bins = Bins(root / "bin", train)
     ledger = Ledger()
     snap_dir = dev.DEV_DIR / "gpud_snaps"
@@ -1416,6 +1563,11 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
         if (root / "stop").exists():
             rc, reason = stopped("stopped by `dev.py gpud --stop`", 0, launches)
             break
+        if (root / RELOAD).exists():
+            (root / RELOAD).unlink(missing_ok=True)
+            out("DEV gpud: reloading its tools at this launch boundary (`dev.py gpud --reload-tools`); the queue stays")
+            rc, reason = stopped("reloading tools", RELOAD_RC, launches)
+            break
         waiting = tests_waiting(dev)
         if waiting:
             out(f"DEV gpud: card tests of pids {waiting} wait for the card (a gate or test): letting them run")
@@ -1531,8 +1683,12 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
                 return (f"train build {facts['train_pending']} waiting knows the settings of deferred request(s) "
                         f"{', '.join(facts['deferred_known'])}")
             idle = elapsed - (server.idle_since if server.idle_since is not None else server.world_at or 0)
-            if facts.get("train_pending") and idle >= args.swap_idle_s:
+            if facts.get("train_pending") and (idle >= args.swap_idle_s
+                                               or idle >= SWAP_SOON_S and deferred(root)):
+                # Requests waiting for a build that knows their settings: swap once the request in hand is done.
                 return f"train build {facts['train_pending']} waiting, idle {idle:.0f} s"
+            if (root / RELOAD).exists() and idle >= SWAP_SOON_S:
+                return f"tools reload asked, idle {idle:.0f} s"
             if elapsed >= args.recycle_s:
                 return f"recycled after {args.recycle_s:.0f} s"
             return None
@@ -1627,7 +1783,10 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
         old_target = os.environ.get("CARGO_TARGET_DIR")
         os.environ["CARGO_TARGET_DIR"] = str(bin_dir / "target")
         short_of_ram = None
-        if dev_throttle.freeze_for_fps():
+        run.monitor.log_path = log_path
+        run.monitor.freeze_fps = dev_throttle.freeze_for_fps()
+        run.monitor.freeze_boot = dev_throttle.freeze_for_boot()
+        if run.monitor.freeze_fps or run.monitor.freeze_boot:
             run.monitor.freeze = dev_throttle.FpsFreeze(dev.LOCKS_DIR / dev_throttle.SUSPENDED_STATE, out=out)
         try:
             with heartbeat(run.monitor), contextlib.closing(run.monitor):
@@ -1652,6 +1811,8 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
         reset = before is not None and after is not None and after > before
         fatal = (server.ended or {}).get("how") == "fatal"
         kind_end, why = classify_end(reset, server.fatal if fatal else None, stats.get("died_why"))
+        if (server.ended or {}).get("how") == "frozen" and kind_end != "gpu":
+            kind_end, why = "crash", server.ended["why"]
         if reset:
             why = f"driver reset (resets {before} -> {after})"
         culprit = server.job.req["id"] if server.job is not None else None
@@ -1660,6 +1821,9 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
         if group is not None:
             group.finish(session_numbers(stats, log_path, key, bin_dir, server.ended), why, culprit,
                          at_s=float((server.ended or {}).get("at_s") or server.elapsed))
+        if run.monitor.boot is not None:
+            dev_serve._history(root, {"kind": "boot", "t": round(time.time(), 1), "launch": launches,
+                                      "label": bin_dir.name, "group": kind != "base", **run.monitor.boot})
         out(f"DEV gpud: launch {launches} ended: boot_s={float(stats.get('boot_s') or 0):.1f} "
             f"served={len(server.served)} ({(server.ended or {}).get('why') or why or 'cap'})")
         if kind_end == "gpu":

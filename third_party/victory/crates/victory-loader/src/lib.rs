@@ -42,6 +42,8 @@ pub mod engine;
 #[cfg(windows)]
 pub mod quickresume_hold;
 #[cfg(windows)]
+pub mod quickresume_piece;
+#[cfg(windows)]
 pub mod quickresume_probe;
 pub mod resolution;
 pub mod resolve;

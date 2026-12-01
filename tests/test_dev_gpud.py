@@ -28,6 +28,8 @@ from test_dev_train import load_dev  # noqa: E402
 def no_commit_floor(monkeypatch):
     """The commit-free watchdog reads this PC's real commit: off unless a test turns it on."""
     monkeypatch.setenv("ANYXBOXX_COMMIT_FLOOR_GB", "0")
+    # The fake game logs no frame lines between answers: the render watchdog is off unless a test turns it on.
+    monkeypatch.setattr(dev_gpud, "FROZEN_S", float("inf"))
 
 
 # The setting names the tests' live requests use, as a real exe holds its settings table's names.
@@ -174,6 +176,22 @@ def test_a_snapshot_copies_exe_pdb_and_launcher_once_per_build_and_prunes_old_on
     assert first.is_dir() and keep.is_dir() and len(gone) == 4
     job = worktree(tmp_path / "jobwt", exe=b"jobexe")
     assert bins.for_build(job).name.startswith("jobwt-")
+
+
+def test_a_snapshot_carries_the_engine_dll_beside_the_exe_and_a_stale_one_is_named(tmp_path):
+    """(quickresume #533) VICTORY_QUICKRESUME_ENGINE=1 runs victory_engine.dll beside victory.exe."""
+    build = worktree(tmp_path / "wt")
+    plain = dev_gpud.signature(build)
+    dll = dev_gpud.exe_of(build).with_name("victory_engine.dll")
+    dll.write_bytes(b"engine")
+    dll.with_suffix(".pdb").write_bytes(b"engine pdb")
+    assert dev_gpud.signature(build) != plain, "the engine is part of the build"
+    snap = dev_gpud.snapshot(build, tmp_path / "bin", "wt")
+    assert (snap / "target" / "release" / "victory_engine.dll").read_bytes() == b"engine"
+    assert (snap / "target" / "release" / "victory_engine.pdb").read_bytes() == b"engine pdb"
+    old = time.time() - 7200
+    os.utime(dll, (old, old))
+    assert "victory_engine.dll is older" in dev_gpud.stale_build(build, time.time() - 3600)
 
 
 def test_a_train_build_in_progress_at_start_uses_the_newest_snapshot(tmp_path):
@@ -2849,11 +2867,21 @@ def test_a_timeline_request_folds_whole_when_the_build_can_restart_its_scripts()
     assert "session" not in f and f["set"] == {"VICTORY_B": "1", "VICTORY_SERVE_PAD": "1", "VICTORY_A": "1"}
     assert f["timeline"] == {"pad": "A@20+1", "drive": "40:open;42:shot root", "seconds": 60.0,
                              "snaps_at": [42.0, 50.0]}
-    for blocked in (_sreq({"VICTORY_R": "1", "VICTORY_PAD_SCRIPT": "A@1+1"}, seconds=30.0),
-                    _sreq({"VICTORY_PAD_SCRIPT": "A@1+1"}, seconds=30.0, save="default_checkpoint"),
-                    _sreq({"VICTORY_PAD_SCRIPT": "A@1+1"}, until="world+20")):
-        assert dev_fold.fold(blocked, kinds) is None, blocked
-    assert dev_fold.fold(_sreq({"VICTORY_PAD_SCRIPT": "A@1+1"}, seconds=30.0), kinds, train=False) is None
+    assert dev_fold.fold(_sreq({"VICTORY_PAD_SCRIPT": "A@1+1"}, until="world+20"), kinds) is None
+    # Round 12: a non-Live switch, another save or another build stays at boot; the request then shares that launch.
+    shared = dev_fold.fold(_sreq({"VICTORY_R": "1", "VICTORY_B": "0", "VICTORY_PAD_SCRIPT": "A@1+1"}, seconds=30.0,
+                                 snaps_at=[5.0]), kinds)
+    assert shared["session"]["restart"] == {"VICTORY_R": "1"} and shared["session"]["seconds"] == 0.0
+    assert shared["session"]["snaps_at"] == [] and shared["set"]["VICTORY_B"] == "0"
+    assert shared["timeline"]["snaps_at"] == [5.0] and shared["timeline"]["pad"] == "A@1+1"
+    train = Path("t")
+    plain = _sreq({"VICTORY_R": "1"}, measure_s=5.0)
+    assert dev_gpud.group_key(shared, train) == dev_gpud.group_key(dev_fold.fold(
+        _sreq({"VICTORY_R": "1", "VICTORY_B": "1"}), kinds) or plain, train), "one launch for R=1"
+    other_save = dev_fold.fold(_sreq({"VICTORY_PAD_SCRIPT": "A@1+1"}, seconds=30.0, save="default_checkpoint"), kinds)
+    assert other_save["session"]["save"] == "default_checkpoint" and other_save["timeline"]["seconds"] == 30.0
+    own = dev_fold.fold(_sreq({"VICTORY_PAD_SCRIPT": "A@1+1"}, seconds=30.0, build="mine"), kinds, train=False)
+    assert own["session"]["build"] == "mine" and own["session"]["restart"] == {}
     back = dev_fold.unfold(f)
     assert back["session"]["restart"]["VICTORY_PAD_SCRIPT"] == "A@20+1" and "timeline" not in back
     assert "VICTORY_SERVE_PAD" not in back["set"]
@@ -2886,3 +2914,254 @@ def test_a_folded_timeline_request_restarts_its_scripts_and_snaps_from_its_own_s
     res = result(root, r["id"])
     assert res["ok"] and res["session_snaps"][0]["at_s"] == 5.0 and res["session_snaps"][0]["took_at_s"] == 5.5
     assert Path(res["session_snaps"][0]["path"]).name == "session-5s.png"
+
+
+def test_the_world_is_up_at_the_games_first_world_frame_line_not_the_first_pacing_window(tmp_path):
+    import dev_until
+    line = ("2026-11-30T23:26:23.311435Z  INFO victory_gpu::load_rate: shaders from the cache and translated before "
+            "the world's first frame cached=15629 translated=0\n")
+    from test_dev_serve import server as serve_server
+    s, printed = serve_server(tmp_path, ready=False)
+    s.feed("loading\n", 20.0)
+    assert s.world_at is None
+    s.feed("\x1b[2m" + line, 21.5)
+    assert s.world_at == 21.5 and "world up at 22s" in printed[-1]
+    u = dev_until.Until([dev_until.Cond("world", 10.0)])
+    u.feed(line, 21.5)
+    assert u.world_at == 21.5
+
+
+def test_reload_tools_ends_gpud_at_a_launch_boundary_and_starts_it_again_keeping_the_queue(tmp_path, monkeypatch,
+                                                                                           capsys):
+    reqs = {}
+    monkeypatch.setenv(dev_gpud.RELOADED_ENV, "1")  # this process is "a child": no real restart in a test
+
+    def script(n, mon, game):
+        root = mon.server.root
+        if n == 1:
+            reqs["a"] = submit_at(root, time.time(), session=SESSION, settle="none")
+            serve_some(mon, game)
+            return {"boot_s": 28.0}
+        if n == 2:
+            (root / dev_gpud.RELOAD).write_text("reload")
+            serve_some(mon, game)
+            reqs["b"] = submit_at(root, time.time(), session=SESSION, settle="none")
+            return {"boot_s": 28.0}
+        raise AssertionError("no launch after the reload")
+
+    rc, root, launches = daemon(tmp_path, monkeypatch, script)
+    out = capsys.readouterr().out
+    assert rc == dev_gpud.RELOAD_RC and len(launches) == 2, out
+    assert result(root, reqs["a"]["id"])["ok"], "the launch in hand finished"
+    assert (root / "queue" / f"{reqs['b']['id']}.json").exists(), "the queue stays"
+    assert json.loads((root / "status.json").read_text())["state"] == "stopped", "a new gpud may start at once"
+    assert not (root / dev_gpud.RELOAD).exists()
+    calls = []
+    rcs = iter([dev_gpud.RELOAD_RC, 0])
+    got = dev_gpud.run_reloading(lambda: dev_gpud.RELOAD_RC, ["dev.py", "gpud"], out=lambda s: None,
+                                 call=lambda cmd, env: (calls.append(env[dev_gpud.RELOADED_ENV]), next(rcs))[1], env={})
+    assert got == 0 and calls == ["1", "1"], "started again until one ends otherwise"
+    assert dev_gpud.run_reloading(lambda: dev_gpud.RELOAD_RC, [], call=None,
+                                  env={dev_gpud.RELOADED_ENV: "1"}) == dev_gpud.RELOAD_RC, "a child hands it back"
+    assert dev_gpud.run_reloading(lambda: 0, [], env={}) == 0
+
+
+def test_coordinator_requests_for_a_job_are_capped_per_job_and_shown_by_job(tmp_path, monkeypatch, capsys):
+    dev = load_dev()
+    root = tmp_path / "serve"
+    monkeypatch.setattr(dev, "SERVE_DIR", root)
+    monkeypatch.setattr(dev, "JOB", "coord")
+    for _ in range(dev_serve.QUEUE_FOR_JOB):
+        assert dev.main(["ask", "--teleport=1,2,3", "--for", "heappass", "--submit"]) == 0
+    capsys.readouterr()
+    assert dev.main(["ask", "--teleport=1,2,3", "--for", "heappass", "--submit"]) == 1
+    assert "4 requests for heappass queued already" in capsys.readouterr().out
+    assert dev.main(["ask", "--teleport=1,2,3", "--for", "modux", "--submit"]) == 0
+    assert dev.main(["ask", "--teleport=1,2,3", "--submit"]) == 0, "untagged coordinator requests stay free"
+    q = [r for _, r in dev_gpud.load_queue(root)]
+    assert sum(1 for r in q if r.get("for") == "heappass") == 4 and all(r["job"] == "coord" for r in q)
+    line = dev_gpud.queue_by_job(dev_gpud.etas(root, None, worktree(tmp_path / "train")))
+    assert line.startswith("queue by job: coord for heappass 4 (oldest") and "coord for modux 1" in line
+
+
+def test_a_timeline_request_with_a_restart_only_switch_shares_that_switchs_group_launch(tmp_path, monkeypatch, capsys):
+    """Round 12: a group launch serves every request that can share it, timeline requests too."""
+    import dev_warm
+    reqs, seen = {}, []
+    kinds = {**KINDS, "VICTORY_SERVE_PAD": "Live", "VICTORY_PAD_SCRIPT": "Restart"}
+
+    def script(n, mon, game):
+        root = mon.server.root
+        if n == 1:
+            table = tmp_path / "train" / dev_warm.SETTINGS_TABLE
+            table.parent.mkdir(parents=True, exist_ok=True)
+            table.write_text("".join(f'    Info {{ name: "{k}", group: "G", apply: Apply::{v}, expert: false }},\n'
+                                     for k, v in kinds.items()))
+            reqs["m"] = submit_at(root, time.time(), settle="none", measure=5,
+                                  session={**SESSION, "restart": {"VICTORY_R": "1"}})
+            reqs["t"] = submit_at(root, time.time(), settle="none", snap=False, session={
+                **SESSION, "restart": {"VICTORY_R": "1", "VICTORY_PAD_SCRIPT": "A@1+1"}, "seconds": 4.0})
+            serve_some(mon, game, n=2)
+            return {"boot_s": 20.0}
+        if n == 2:
+            serve_some(mon, game, n=14)
+            seen.extend(game.seen)
+            return {"boot_s": 20.0}
+        (root / "stop").write_text("stop")
+        serve_some(mon, game, n=1)
+        return {"boot_s": 20.0}
+
+    rc, root, launches = daemon(tmp_path, monkeypatch, script)
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert [x["restart"] for x in launches][:3] == [None, "1", None], "both in the one R=1 launch"
+    m, t = (result(root, reqs[k]["id"]) for k in ("m", "t"))
+    assert m["ok"] and t["ok"] and m["log"] == t["log"], out
+    assert any("pad A@1+1" in x for x in seen) and t["phases_s"].get("timeline", 0) >= 4.0
+
+
+def test_each_boot_records_its_dstorage_rate_and_disk_writes_and_status_sums_them(tmp_path, monkeypatch):
+    import dev_gpudstat
+    import dev_throttle
+    from test_dev_serve import server as serve_server
+    io = iter([(0, 0), (40 * 10**6, 2000 * 10**6)])
+    monkeypatch.setattr(dev_gpud, "_disk_io", lambda: next(io))
+    s, _ = serve_server(tmp_path, ready=False)
+    mon = dev_gpud.Monitor(s, None, commit_free=lambda: None)
+    mon.freeze_boot = True
+    events = []
+
+    class Ctx:
+        def __enter__(self):
+            events.append("suspend")
+            return 3
+
+        def __exit__(self, *a):
+            events.append("resume")
+    mon.freeze = dev_throttle.FpsFreeze(None, suspend=Ctx, out=lambda s: None)
+    ds = "INFO victory_hle::modules::dstorage: dstorage: last 1.8 s requests=2511 mb_per_s={} busy_workers=1\n"
+    mon.feed(ds.format(52.0) + ds.format(60.0), 10.0)
+    assert events == ["suspend"], "builds frozen while the game boots (opt-in)"
+    mon.feed(ds.format(66.0) + "INFO x: shaders from the cache and translated before the world's first frame "
+             "cached=1 translated=0\n", 40.0)
+    assert events == ["suspend", "resume"], "resumed at the world"
+    assert mon.boot == {"world_s": 40.0, "dstorage_mbs": 60.0, "disk_write_mbs": 50.0, "disk_read_mbs": 1.0,
+                        "read_slowest_ms": None, "others_cores": None, "top_other": None, "free_gb_min": None}
+    root = tmp_path / "serve"
+    now = time.time()
+    rows = [{"kind": "boot", "t": now - 60, "world_s": w, "dstorage_mbs": m, "disk_write_mbs": x}
+            for w, m, x in ((20, 240, 30), (21, 210, 25), (19, 230, 40), (65, 52, 400), (150, 0, 600))]
+    (root / "history.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    line = dev_gpudstat.boot_lines(root, now)[0]
+    assert line.startswith("last 6 h boots: 5, world_s p50 21 p90 150; slow (>35 s) 2, 2 of them reading dstorage")
+    assert "fast 230 slow 26" in line and "disk writes MB/s fast 30 slow 500" in line
+    monkeypatch.delenv(dev_throttle.FREEZE_BOOT_ENV, raising=False)
+    assert not dev_throttle.freeze_for_boot()
+
+
+def test_a_game_that_stops_presenting_ends_the_launch_fails_the_request_and_counts_a_crash(tmp_path, monkeypatch,
+                                                                                         capsys):
+    """gpud_14 (2026-12-01 01:05): per-frame lines stopped, gpud served abab segments into it for 4 minutes."""
+    monkeypatch.setattr(dev_gpud, "FROZEN_S", 20.0)
+    reqs, seen = {}, {}
+
+    def script(n, mon, game):
+        root = mon.server.root
+        if n == 1:
+            reqs["a"] = submit_at(root, time.time(), settle="none", measure=60)
+            mon.feed(window(), 30.0)
+            mon.feed(game.answer(), 31.0)
+            assert mon.server.job is not None
+            for t in (36.0, 41.0):
+                mon.feed(pace(), t)
+            for t in (50.0, 60.0):
+                assert mon.feed("a line that is not a frame\n", t) is None, "under 20 s since the last frame"
+            seen["why"] = mon.feed("", 61.5)
+            return {"boot_s": 28.0}
+        (root / "stop").write_text("stop")
+        serve_some(mon, game, n=1)
+        return {"boot_s": 27.0}
+
+    rc, root, launches = daemon(tmp_path, monkeypatch, script)
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert seen["why"] == "frozen"
+    a = result(root, reqs["a"]["id"])
+    assert not a["ok"] and "the game stopped presenting: no frame line for 20 s (last at 41 s)" in a["error"]
+    assert "gpud_1.log" in a["error"], "with the log path"
+    assert "crashed (the game stopped presenting" in out and "crashed 1x" in out
+    from test_dev_serve import server as serve_server
+    s, _ = serve_server(tmp_path / "boot", ready=False)
+    mon = dev_gpud.Monitor(s, None, commit_free=lambda: None)
+    assert mon.feed("loading\n", 100.0) is None, "before the world: boot and loading are not watched"
+
+
+def test_fps_questions_pin_noon_and_a_heading_and_measure_only_once_the_spot_is_steady(tmp_path, monkeypatch, capsys):
+    dev = load_dev()
+    assert dev.pin_scene("teleport=1,2,3") == "teleport=1,2,3;time=12:00;freeze=1;heading=0"
+    assert dev.pin_scene("teleport=1,2,3,90;time=18:00") == "teleport=1,2,3,90;time=18:00"
+    assert dev.pin_scene("spot=dock;freeze=1") == "spot=dock;freeze=1;time=12:00"
+    assert dev.pin_scene("weapon=x") == "weapon=x" and dev.pin_scene(None) is None
+    root = tmp_path / "serve"
+    monkeypatch.setattr(dev, "SERVE_DIR", root)
+
+    def asked(*argv):
+        assert dev.main(["ask", "--teleport=1,2,3", "--submit", *argv]) == 0
+        rid = capsys.readouterr().out.strip().splitlines()[-1]
+        q = root / "queue" / f"{rid}.json"
+        script = json.loads(q.read_text())["script"]
+        q.unlink()
+        return script
+    assert asked("--measure", "30").endswith("time=12:00;freeze=1;heading=0")
+    assert asked() == "teleport=1,2,3", "a visual question is left as asked"
+    assert asked("--measure", "30", "--no-pin") == "teleport=1,2,3"
+    from test_dev_serve import server as serve_server
+    s, _ = serve_server(tmp_path / "s")
+    game = Game(tmp_path / "s" / "serve")
+    r = submit(tmp_path / "s" / "serve", settle="none", measure=10)
+    s.feed(window(), 30.0)
+    ds = "INFO victory_hle::modules::dstorage: dstorage: last 1.8 s requests=900 mb_per_s={} busy_workers=1\n"
+    s.feed(ds.format(180.0) + game.answer(), 31.0)
+    assert s.job.phase == "steady", "streaming 180 MB/s: not measured yet"
+    s.feed(ds.format(150.0), 33.0)
+    s.feed(ds.format(4.0), 35.0)
+    assert s.job.phase == "steady"
+    s.feed("", 36.1)
+    game.answer()
+    assert s.job.phase == "measure" and s.job.result["steady_wait_s"] == 5.1, "3 s after the last busy line"
+    s.feed("INFO victory_gpu::pipeline: shader translated stage=pixel hash=1\n" + pace(), 41.0)
+    s.feed(pace(), 46.0)
+    s.feed("", 47.0)
+    res = result(tmp_path / "s" / "serve", r["id"])
+    assert res["ok"] and res["measure_busy"] == {"translated": 1, "streaming_lines": 0}
+
+
+def test_the_boot_facts_read_the_coloured_game_log_and_name_what_loaded_the_machine(tmp_path, monkeypatch):
+    """gpud's boot lines said dstorage_mbs null for every boot: the game log's ANSI colours hid the dstorage line.
+    gpud_9 (2026-12-01 00:48, 150 s to the world): a python at 21-23 cores, dstorage's slowest read 4.8 s."""
+    import dev_gpudstat
+    from test_dev_serve import server as serve_server
+    monkeypatch.setattr(dev_gpud, "_disk_io", lambda: None)
+    s, _ = serve_server(tmp_path, ready=False)
+    mon = dev_gpud.Monitor(s, None, commit_free=lambda: None)
+    c = "\x1b[2m2026-12-01T00:48:45Z\x1b[0m \x1b[32m INFO\x1b[0m \x1b[2mvictory_hle::modules::dstorage\x1b[0m\x1b[2m:\x1b[0m "
+    ds = c + "dstorage: last 1.0 s requests=5382 mb_per_s={} busy_workers=4.02 slowest_ms={} arrays_as_enqueued=0\n"
+    load = (c + "machine load: cpu 100% of 32 (ours 2% = 0.8 cores, others 98% = {} cores), clock 116% of nominal; "
+            "others by cores: [python {}, rustc 1.5, msedgewebview2 1.4]\n")
+    ram = c + "ram line: process working set 11766 MB, private 13256 MB; PC free {} MB, free commit 87186 MB; title\n"
+    mon.feed(ds.format(7.7, 4800) + load.format(31.2, 23.5) + ram.format(27703), 10.0)
+    mon.feed(ds.format(11.3, 5036) + load.format(30.0, 21.5) + ram.format(26000) + ds.format(20.0, 4000), 20.0)
+    mon.feed(c + "shaders from the cache and translated before the world's first frame cached=1 translated=0\n", 150.0)
+    assert mon.boot == {"world_s": 150.0, "dstorage_mbs": 11.3, "disk_write_mbs": None, "disk_read_mbs": None,
+                        "read_slowest_ms": 4800, "others_cores": 30.6, "top_other": "python 22.5",
+                        "free_gb_min": 25.4}
+    root = tmp_path / "serve"
+    now = time.time()
+    rows = [{"kind": "boot", "t": now - 60, "world_s": 20.0, "dstorage_mbs": 230.0, "read_slowest_ms": 40,
+             "others_cores": 10.0, "top_other": "rustc 2.0", "free_gb_min": 24.0},
+            {"kind": "boot", "t": now - 50, "world_s": 21.0, "dstorage_mbs": 210.0},
+            {"kind": "boot", "t": now - 30, **mon.boot}]
+    (root / "history.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    line = dev_gpudstat.boot_lines(root, now)[0]
+    assert line.endswith("; slowest read ms fast 40 slow 4800, other programs' cores fast 10 slow 31, PC free GB min "
+                         "fast 24 slow 25; slow boots led by: python 1"), line

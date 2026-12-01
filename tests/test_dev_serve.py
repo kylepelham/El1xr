@@ -214,7 +214,8 @@ def test_dev_py_ask_needs_a_live_server_and_prints_the_answer(tmp_path, monkeypa
     out = capsys.readouterr().out
     assert "DEV ask PASS" in out and "fps=31.5" in out and "settle_s=10" in out and "settle=streaming settled=yes" in out and "snaps=1" in out
     queued = json.loads(next((tmp_path / "serve" / "queue").glob("*.json")).read_text())
-    assert queued["script"] == "teleport=1,2,3" and queued["set"] == {"VICTORY_A": "1"}
+    assert queued["script"] == "teleport=1,2,3;time=12:00;freeze=1;heading=0", "an fps question: the scene pinned"
+    assert queued["set"] == {"VICTORY_A": "1"}
 
 
 def test_dev_py_serve_launches_with_the_serve_dir_and_relaunches_once_after_a_death(tmp_path, monkeypatch, capsys):
@@ -428,16 +429,25 @@ def test_streaming_that_holds_level_after_its_peak_settles_without_the_whole_wai
         st.line(DS.format(mbs=mbs), float(t))
     assert st.done_at == 15.0 and st.how == "quiet"
 
-def test_a_line_a_second_settles_four_quiet_seconds_after_the_burst():
-    # VICTORY_DSTORAGE_LINE_S=1: the same rule over 1 s windows; the peak is the rate over the last 5 s.
+def test_a_line_a_second_is_judged_by_its_last_five_seconds():
+    # VICTORY_DSTORAGE_LINE_S=1: the mean of the last 5 s against half the peak 5 s, three lines in a row.
     one = "2026-11-29T13:00:00Z  INFO victory_hle::modules::dstorage: dstorage: last 1.0 s requests=9 mb_per_s={mbs}\n"
     st = dev_serve.Streaming(0.0)
-    for t, mbs in ((1, 600.0), (2, 500.0), (3, 120.0), (4, 30.0), (5, 12.0), (6, 9.0), (7, 14.0)):
+    for t, mbs in enumerate((600.0, 500.0, 120.0, 30.0, 12.0, 9.0, 14.0, 10.0), 1):
         st.line(one.format(mbs=mbs), float(t))
-    assert st.peak == pytest.approx(252.4), "what 5 s read, per second"
-    assert st.done_at is None, "3 quiet seconds (at most a tenth of the peak for a 1 s line) are not enough"
-    st.line(one.format(mbs=10.0), 8.0)
-    assert st.done_at == 8.0 and st.how == "quiet", "4 quiet seconds: 8 s after the steps, not the 10-15 s of 5 s lines"
+    assert st.peak == pytest.approx(252.4), "what the first full 5 s read, per second"
+    assert st.done_at is None, "two quiet seconds (37 and 15 MB/s over the last 5 s) are not enough"
+    st.line(one.format(mbs=11.0), 9.0)
+    assert st.done_at == 9.0 and st.how == "quiet"
+    # 2026-12-01 001045836-coord-p1: the steady 20-50 MB/s after the burst is quiet (r11's rule: flat at 27 s).
+    st = dev_serve.Streaming(0.0)
+    for t, mbs in enumerate((50, 66, 47, 451, 176, 45, 99, 42, 77, 64, 122, 62, 29, 42, 32), 1):
+        st.line(one.format(mbs=float(mbs)), float(t))
+    assert st.done_at == 12.0 and st.how == "quiet"
+    st = dev_serve.Streaming(0.0)
+    st.line(one.format(mbs=300.0), 1.0)
+    assert st.peak == 60.0, "one early 1 s line is not a 5 s burst"
+
 
 def test_a_teleport_settles_on_streaming_and_a_measure_only_request_does_not_wait(tmp_path):
     s, _ = server(tmp_path)

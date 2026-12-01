@@ -66,7 +66,7 @@ pub(crate) enum Taken<T> {
 /// Since the last line: aside passes begun; taken ready; binds that waited (and us waited);
 /// fallbacks by cause: not asked, timed out, stale; passes skipped (ranges held by a stalled
 /// aside pass).
-static COUNTS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+static COUNTS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
 const BEGUN: usize = 0;
 const READY: usize = 1;
 const WAITED: usize = 2;
@@ -78,6 +78,23 @@ const SKIPPED: usize = 7;
 const STALE_HEAP: usize = 8;
 const LATE_BINDS: usize = 9;
 const LATE_SLOTS: usize = 10;
+const PASSES: usize = 11;
+const PASS_US: usize = 12;
+const PASS_MOST_US: usize = 13;
+const PASS_OVER: usize = 14;
+/// An aside pass over this is counted as long (round 13's goal).
+const LONG_US: u64 = 8000;
+
+/// An aside pass took `us` microseconds: every one (the pass's own line names only those
+/// over 20 ms).
+pub(crate) fn pass_took(us: u64) {
+    COUNTS[PASSES].fetch_add(1, Relaxed);
+    COUNTS[PASS_US].fetch_add(us, Relaxed);
+    COUNTS[PASS_MOST_US].fetch_max(us, Relaxed);
+    if us > LONG_US {
+        COUNTS[PASS_OVER].fetch_add(1, Relaxed);
+    }
+}
 
 /// Taken ready with `slots` title slots whose buffer view was written between the aside pass
 /// and this bind: the views the bind's copies follow are one present old for them (the next
@@ -193,7 +210,8 @@ pub(crate) fn line() {
     let text = format!(
         "heap buffers pass aside (VICTORY_HEAP_PASS_ASIDE=1, wait {} us) in 5 s: {} begun at present, {} taken ready; \
          {} binds waited {:.1} ms in all; inline: {} none asked, {} timed out, {} for another heap, {} stale; {} passes skipped (ranges held); \
-         views written between the aside pass and the bind: {} slots in {} of the ready binds",
+         views written between the aside pass and the bind: {} slots in {} of the ready binds; \
+         aside passes: {} took {:.1} ms on average, {:.1} ms at most, {} over {} ms",
         WAIT_US.get(),
         c[BEGUN],
         c[READY],
@@ -206,6 +224,11 @@ pub(crate) fn line() {
         c[SKIPPED],
         c[LATE_SLOTS],
         c[LATE_BINDS],
+        c[PASSES],
+        c[PASS_US] as f64 / 1000.0 / c[PASSES].max(1) as f64,
+        c[PASS_MOST_US] as f64 / 1000.0,
+        c[PASS_OVER],
+        LONG_US / 1000,
     );
     if c[TIMED_OUT] + c[SKIPPED] > 0 {
         tracing::warn!("{text}");
@@ -329,6 +352,16 @@ mod tests {
         late(5);
         assert_eq!(COUNTS[LATE_SLOTS].load(Relaxed) - slots, 5);
         assert_eq!(COUNTS[LATE_BINDS].load(Relaxed) - binds, 1);
+    }
+
+    #[test]
+    fn aside_pass_times_are_counted_with_the_long_ones() {
+        let [n, over] = [PASSES, PASS_OVER].map(|i| COUNTS[i].load(Relaxed));
+        pass_took(LONG_US);
+        pass_took(LONG_US + 1);
+        assert_eq!(COUNTS[PASSES].load(Relaxed) - n, 2);
+        assert_eq!(COUNTS[PASS_OVER].load(Relaxed) - over, 1);
+        assert!(COUNTS[PASS_MOST_US].load(Relaxed) >= LONG_US + 1);
     }
 
     #[test]

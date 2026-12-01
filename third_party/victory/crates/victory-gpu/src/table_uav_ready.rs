@@ -146,6 +146,20 @@ fn counts() -> (u64, u64) {
     (crate::shadow::shape(), crate::shadow::view_epoch())
 }
 
+/// Notes `take` gives and their slots, taken again while tests on other threads move the
+/// copies' counts between the take and the look.
+#[cfg(test)]
+pub(crate) fn standing(take: impl Fn() -> Notes) -> (Notes, Vec<Slot>) {
+    for _ in 0..1000 {
+        let notes = take();
+        if let Some(slots) = notes.stands() {
+            return (notes, slots);
+        }
+        std::thread::yield_now();
+    }
+    panic!("the copies' counts never stood");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,9 +187,11 @@ mod tests {
         );
         let slot = eligible(&written).expect("a written buffer view");
         let copy = slot.copy.clone().unwrap();
-        let mut notes = Notes::new();
-        notes.push(slot);
-        let again = notes.stands().expect("nothing moved");
+        let (notes, again) = standing(|| {
+            let mut notes = Notes::new();
+            notes.push(eligible(&written).unwrap());
+            notes
+        });
         let found = again[0].copy.as_ref().unwrap();
         assert!(Arc::ptr_eq(&found.0, &copy.0) && (found.1, found.2) == (copy.1, copy.2));
         crate::shadow::bump_view_epoch_for_test();
@@ -204,9 +220,12 @@ mod tests {
         crate::draw::readable_with(&made, ResourceType::Uav, &written, None);
         let hit = host.new_list().unwrap();
         crate::draw::readable_with(&hit, ResourceType::Uav, &written, None);
-        let mut notes = Notes::new();
-        notes.push(eligible(&written).unwrap());
-        for slot in notes.stands().unwrap() {
+        let (_, slots) = standing(|| {
+            let mut notes = Notes::new();
+            notes.push(eligible(&written).unwrap());
+            notes
+        });
+        for slot in slots {
             again(&hit, &slot, false);
         }
         let (a, b) = (made.write_steps_for_test(), hit.write_steps_for_test());
@@ -231,4 +250,4 @@ mod tests {
 
 #[cfg(test)]
 #[path = "table_uav_ready_tests.rs"]
-mod buffer_tests;
+pub(crate) mod buffer_tests;

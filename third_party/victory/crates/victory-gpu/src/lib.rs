@@ -301,6 +301,8 @@ mod heap_span_counts;
 mod heap_pass_time;
 /// (heappass, #481) `VICTORY_HEAP_PASS_ASIDE`: the heap-buffers pass at present, on a thread of ours.
 mod heap_pass_aside;
+/// (heappass, #481) `VICTORY_HEAP_SAME_BESIDE`: the slot-same check on the heap pass's threads.
+mod heap_pass_same_beside;
 pub mod query;
 pub mod queue;
 /// (mandy 6e80eb8648) `VICTORY_ALIAS_LATER=1`: page-mapping copies mapped behind the title's call.
@@ -479,7 +481,11 @@ mod hot_shaders;
 #[cfg(windows)]
 mod hot_code;
 #[cfg(windows)]
+mod hot_dll;
+#[cfg(windows)]
 mod live_console;
+#[cfg(windows)]
+mod hot_menu;
 #[cfg(windows)]
 mod windowup;
 #[cfg(windows)]
@@ -537,6 +543,12 @@ mod table_named;
 /// (cpuhot, #469) `VICTORY_UAV_TABLE_READY=1`: tables with written buffer slots remembered ready.
 #[cfg(windows)]
 mod table_uav_ready;
+/// (cpuhot, #469) `VICTORY_TABLE_CROSS_LIST=1`: tables made in one list taken by others.
+#[cfg(windows)]
+mod table_cross;
+/// (cpuhot, #469) `VICTORY_TABLE_SHARED_CONSTANTS=1`: table constants in copies every list shares.
+#[cfg(windows)]
+mod shared_constants;
 /// (cpuhot, #469) `VICTORY_BUFFER_VIEW_MEMO=1`: table buffer views found again without their look-up.
 #[cfg(windows)]
 mod buffer_view_memo;

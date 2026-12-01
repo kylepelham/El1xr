@@ -61,7 +61,7 @@ pub fn start() {
                 .name("victory-quickresume-hold-watchdog".into())
                 .spawn(watchdog)
                 .ok();
-            let spared = watchdog.map_or(0, |w| thread_id_of(&w));
+            SPARED.store(watchdog.map_or(0, |w| thread_id_of(&w)), Ordering::Release);
             loop {
                 std::thread::sleep(if HOLD_MS.get() == 0 {
                     Duration::from_secs(1)
@@ -71,7 +71,7 @@ pub fn start() {
                 let ms = HOLD_MS.get();
                 victory_core::quickresume::set_parking(ms != 0);
                 if ms != 0 {
-                    hold(ms, spared);
+                    hold(ms);
                 }
             }
         });
@@ -140,8 +140,8 @@ fn walks(
 }
 
 /// What one try found.
-struct Try {
-    present: u64,
+pub(crate) struct Try {
+    pub(crate) present: u64,
     held: usize,
     title: usize,
     parked: usize,
@@ -149,36 +149,57 @@ struct Try {
     dirty: Vec<(u64, u64)>,
     dirty_n: usize,
     sites: Vec<&'static str>,
-    suspend_us: u64,
-    walk_us: u64,
+    pub(crate) suspend_us: u64,
+    pub(crate) walk_us: u64,
     /// Threads whose stacks were walked.
     walked: usize,
     rescued: bool,
 }
 
-fn hold(ms: u64, spared: u32) {
+/// The hold's watchdog thread, never held.
+static SPARED: AtomicU32 = AtomicU32::new(0);
+
+fn hold(ms: u64) {
+    let mut sleep = || std::thread::sleep(Duration::from_millis(ms));
+    match at_clean_boundary(&mut sleep) {
+        Boundary::Held { found, tries } => say(&found, tries, ms, None),
+        Boundary::GaveUp(found) => say(&found, TRIES, 0, Some("gave up")),
+        Boundary::NoPresent => println!("quickresume hold: no present in 2 s, not held"),
+    }
+}
+
+/// How [`at_clean_boundary`] ended.
+pub(crate) enum Boundary {
+    /// The action ran with every other thread held, at the present in `found`.
+    Held { found: Try, tries: u32 },
+    /// No clean boundary in [`TRIES`] presents; the last try.
+    GaveUp(Try),
+    /// No present came in 2 s.
+    NoPresent,
+}
+
+/// Runs `action` once, right after a present, while every thread but this one and the hold's
+/// watchdog is suspended and no title thread is inside our code (or only parked at a
+/// restartable point). `action` must not allocate or take a lock a held thread may hold.
+pub(crate) fn at_clean_boundary(action: &mut dyn FnMut()) -> Boundary {
     let title = crate::threads::image_ranges();
     let Some(ours) = module_range(hold as *const () as usize) else {
-        return;
+        return Boundary::NoPresent;
     };
     let ours = [ours];
+    let spared = SPARED.load(Ordering::Acquire);
     let mut last = None;
     for tries in 1..=TRIES {
         let Some(present) = victory_core::quickresume::next_present(Duration::from_secs(2)) else {
-            println!("quickresume hold: no present in 2 s, not held");
-            return;
+            return Boundary::NoPresent;
         };
-        let found = attempt(present, ms, spared, &title, &ours);
-        let clean = found.dirty_n == 0 && !found.rescued;
-        if clean {
-            say(&found, tries, ms, None);
-            return;
+        let found = attempt(present, &mut *action, spared, &title, &ours);
+        if found.dirty_n == 0 && !found.rescued {
+            return Boundary::Held { found, tries };
         }
         last = Some(found);
     }
-    if let Some(found) = last {
-        say(&found, TRIES, 0, Some("gave up"));
-    }
+    last.map_or(Boundary::NoPresent, Boundary::GaveUp)
 }
 
 fn say(found: &Try, tries: u32, ms: u64, note: Option<&str>) {
@@ -222,10 +243,10 @@ fn say(found: &Try, tries: u32, ms: u64, note: Option<&str>) {
     );
 }
 
-/// One try: hold everything, walk, and either keep holding `ms` (clean) or resume at once.
+/// One try: hold everything, walk, and either run `action` while held (clean) or resume at once.
 fn attempt(
     present: u64,
-    ms: u64,
+    action: &mut dyn FnMut(),
     spared: u32,
     title: &[(usize, usize)],
     ours: &[(usize, usize)],
@@ -337,7 +358,7 @@ fn attempt(
     found.walk_us = started.elapsed().as_micros() as u64 - found.suspend_us;
     found.rescued = !HOLDING.load(Ordering::Acquire);
     if found.dirty_n == 0 && !found.rescued {
-        std::thread::sleep(Duration::from_millis(ms));
+        action();
     }
     release_all();
     for &(_, thread) in &threads {
@@ -386,7 +407,9 @@ mod tests {
     fn a_try_holds_this_process_and_resumes_every_thread() {
         let (tx, rx) = std::sync::mpsc::channel::<()>();
         let parked = std::thread::spawn(move || rx.recv().ok());
-        let found = attempt(1, 20, 0, &[], &[]);
+        let mut ran = false;
+        let found = attempt(1, &mut || ran = true, 0, &[], &[]);
+        assert!(ran);
         assert!(found.held >= 1);
         assert_eq!(found.dirty_n, 0);
         tx.send(()).unwrap();

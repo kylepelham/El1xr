@@ -681,6 +681,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "victory-engine"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "clap",
+ "memchr",
+ "tracing",
+ "victory-core",
+ "victory-game",
+ "victory-gpu",
+ "victory-hle",
+ "victory-loader",
+ "victory-pe",
+ "victory-shader",
+ "walkdir",
+ "windows-sys",
+]
+
+[[package]]
 name = "victory-formats"
 version = "0.1.0"
 
@@ -703,6 +723,7 @@ dependencies = [
  "tracing",
  "victory-core",
  "victory-formats",
+ "victory-menu-abi",
  "victory-pipeline",
  "victory-shader",
  "windows",
@@ -742,6 +763,17 @@ dependencies = [
  "victory-core",
  "victory-pe",
  "windows-sys",
+]
+
+[[package]]
+name = "victory-menu-abi"
+version = "0.1.0"
+
+[[package]]
+name = "victory-menu-hot"
+version = "0.1.0"
+dependencies = [
+ "victory-menu-abi",
 ]
 
 [[package]]

@@ -18,7 +18,7 @@ const LEN: u64 = 1 << 16;
 const ALLOW_UNORDERED_ACCESS: u32 = 4;
 
 /// Title memory of [`LEN`] bytes, 64 KiB aligned; leaked, as title memory outlives a test.
-fn title_memory() -> u64 {
+pub(crate) fn title_memory() -> u64 {
     let layout = std::alloc::Layout::from_size_align(LEN as usize, 1 << 16).unwrap();
     // SAFETY: a non-zero size.
     unsafe { std::alloc::alloc_zeroed(layout) as u64 }
@@ -26,7 +26,7 @@ fn title_memory() -> u64 {
 
 /// A title buffer resource over [`LEN`] bytes at `address` (a buffer made at an address
 /// registers its own copy table entry).
-fn buffer_at(address: u64) -> This {
+pub(crate) fn buffer_at(address: u64) -> This {
     // Buffer; alignment; width; height 1; depth 1 and one mip; no format; one sample; row
     // major; unordered access.
     let words: [u32; 14] = [
@@ -62,19 +62,19 @@ fn buffer_at(address: u64) -> This {
 }
 
 /// An unordered buffer view's words: format, buffer, first element, elements, stride, raw.
-fn uav(format: u32, first: u32, count: u32, stride: u32, raw: bool) -> [u32; 10] {
+pub(crate) fn uav(format: u32, first: u32, count: u32, stride: u32, raw: bool) -> [u32; 10] {
     [format, 1, first, 0, count, stride, 0, 0, u32::from(raw), 0]
 }
 
 /// What `list` recorded: write steps and ranges, states, twins, copy-backs, changes, and the
 /// transitions recorded for it on this thread.
-type Recorded = (
+pub(crate) type Recorded = (
     (Vec<(u8, usize, usize)>, Vec<(usize, usize)>),
     (Vec<(usize, u32, u32)>, usize, usize, u64),
     Vec<(usize, u32, u32)>,
 );
 
-fn recorded(list: &HostList) -> Recorded {
+pub(crate) fn recorded(list: &HostList) -> Recorded {
     let at = std::ptr::from_ref(list) as usize;
     let barriers = crate::list::BARRIERS.with(|b| {
         b.borrow()
@@ -141,20 +141,22 @@ fn a_hit_records_what_a_make_records() {
         for view in table.iter() {
             readable_with(&made, ResourceType::Uav, view, None);
         }
-        let mut notes = Notes::new();
         for view in table.iter() {
             assert!(
                 eligible_with(view, false).is_none() || matches!(view, View::Placed(..)),
                 "table {i}: off"
             );
-            notes.push(eligible_with(view, true).unwrap_or_else(|| panic!("table {i}: eligible")));
         }
+        let (_, slots) = standing(|| {
+            let mut notes = Notes::new();
+            for view in table.iter() {
+                notes.push(eligible_with(view, true).unwrap_or_else(|| panic!("table {i}: eligible")));
+            }
+            notes
+        });
         let hit = host.new_list().unwrap();
         prefix(&hit);
-        for slot in notes
-            .stands()
-            .unwrap_or_else(|| panic!("table {i}: stands"))
-        {
+        for slot in slots {
             again(&hit, &slot, memo);
         }
         let (a, b) = (recorded(&made), recorded(&hit));
@@ -207,9 +209,11 @@ fn a_resource_views_notes_go_with_its_copy() {
     );
     // Its copy made by a first look-up.
     assert!(crate::descriptor::host::buffer_copy(&whole).is_some());
-    let mut notes = Notes::new();
-    notes.push(eligible_with(&whole, true).unwrap());
-    assert!(notes.stands().is_some());
+    let (notes, _) = standing(|| {
+        let mut notes = Notes::new();
+        notes.push(eligible_with(&whole, true).unwrap());
+        notes
+    });
     crate::resource::test_release_texture(buffer);
     assert!(notes.stands().is_none(), "the buffer and its copy are gone");
 }

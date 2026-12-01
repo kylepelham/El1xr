@@ -77,20 +77,25 @@ def timeline(req: dict) -> bool:
 
 
 def fold_timeline(req: dict, kinds: dict[str, str], base_save: str, train: bool) -> dict | None:
-    """A --seconds / --snaps-at request as a live request with its own timeline (tools/dev_timeline.py): only when
-    the build has VICTORY_SERVE_PAD (Live), it runs on train and the base save, and every restart switch is Live or
-    its pad script or menu drive. Otherwise None: it keeps its own launch."""
+    """A --seconds / --snaps-at request with its own timeline (tools/dev_timeline.py) when the build has
+    VICTORY_SERVE_PAD (Live): its Live switches, pad script and menu drive go per request. With nothing left at boot,
+    on train and the base save, it is a live request; otherwise its other switches stay at boot and it shares the
+    launch of every request with that restart set, build and save (2026-12-01 round 12: a group launch serves every
+    request that can share it). Otherwise None: it keeps its own launch."""
     s = req["session"]
     restart = dict(s.get("restart") or {})
     scripts = {k: restart.pop(k) for k in (dev_timeline.PAD, dev_timeline.DRIVE) if k in restart}
-    if kinds.get(dev_timeline.SWITCH) != "Live" or not train or (s.get("save") or base_save) != base_save:
+    if kinds.get(dev_timeline.SWITCH) != "Live":
         return None
-    if any(kinds.get(k) != "Live" for k in restart) or set(restart) & set(req.get("unset") or []):
-        return None
+    live = {k: v for k, v in restart.items() if kinds.get(k) == "Live" and k not in (req.get("unset") or [])}
+    boot = {k: v for k, v in restart.items() if k not in live}
     out = {k: v for k, v in req.items() if k != "session"}
-    out["set"] = {**restart, dev_timeline.SWITCH: "1", **(req.get("set") or {})}
-    out["folded"] = {**restart, **scripts}
-    out["folded_session"] = s
+    out["set"] = {**live, dev_timeline.SWITCH: "1", **(req.get("set") or {})}
+    out["folded"] = {**live, **scripts}
+    if boot or not train or (s.get("save") or base_save) != base_save:
+        out["session"] = {**s, "restart": boot, "seconds": 0.0, "snaps_at": []}
+    else:
+        out["folded_session"] = s
     out["timeline"] = {"pad": scripts.get(dev_timeline.PAD), "drive": scripts.get(dev_timeline.DRIVE),
                        "seconds": float(s.get("seconds") or 0), "snaps_at": list(s.get("snaps_at") or [])}
     return out
