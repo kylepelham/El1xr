@@ -32,6 +32,12 @@ fn keep_ms() -> u64 {
     KEEP.get().saturating_mul(1000)
 }
 
+/// Whether the switch is on: the sweep then lets kept DXIL go even with
+/// `VICTORY_DROP_DXIL_AHEAD` off.
+pub(crate) fn on() -> bool {
+    keep_ms() > 0
+}
+
 /// Read-back time (ns), read-backs within [`BOUNCE_MS`] of their drop, drops the guard refused.
 pub(crate) static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 

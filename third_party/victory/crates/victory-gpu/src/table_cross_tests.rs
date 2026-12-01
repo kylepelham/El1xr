@@ -424,3 +424,160 @@ fn a_texture_table_ignores_the_buffer_counts() {
 fn the_kinds_switch_is_live() {
     victory_core::settings::check_live("VICTORY_TABLE_CROSS_KINDS", "1", || KINDS.get_bool(), false, true);
 }
+
+/// (`VICTORY_TABLE_KEEP_FRAMES`) A table made in slots of its own, by keys only this test uses.
+struct Kept {
+    heap: HostHeap,
+}
+
+impl Kept {
+    fn new() -> Option<Kept> {
+        forced();
+        FORCED_KEEP.set(2);
+        TEST_FRAME.set(Some(1_000_000));
+        Some(Kept {
+            heap: HostHeap::new(false, 64)?,
+        })
+    }
+
+    fn at(frame: u64) {
+        TEST_FRAME.set(Some(1_000_000 + frame));
+    }
+
+    /// Made and offered by a list that has then run; until `offer` stands (other tests move the
+    /// counts), each try made again.
+    fn made(&self, k: Key, views: &[View]) -> u32 {
+        for _ in 0..1000 {
+            let mut a = Lists::default();
+            let first = alloc_own(&mut a, 0x7c05_aaaa, &self.heap, 2, false).expect("slots of its own");
+            offered(&mut a, k, first, views);
+            release(&mut a, &[]);
+            let stood = take(&mut Lists::default(), &crate::host::host().unwrap().new_list().unwrap(), k).is_some();
+            if stood {
+                return first;
+            }
+        }
+        panic!("the counts never stood");
+    }
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        FORCED_KEEP.set(0);
+        TEST_FRAME.set(None);
+    }
+}
+
+#[test]
+fn a_kept_table_is_taken_in_the_next_frame() {
+    let Some(kept) = Kept::new() else {
+        return;
+    };
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let t = texture_at(title_memory(), 28, 0);
+    let k = key(70);
+    let mut first = kept.made(k, &[View::Shader(t as usize, None)]);
+    Kept::at(1);
+    let list = host.new_list().unwrap();
+    let mut b = Lists::default();
+    let mut got = None;
+    for _ in 0..1000 {
+        got = take(&mut b, &list, k);
+        if got.is_some() {
+            break;
+        }
+        // Another test moved a count: made again in this frame, then taken in the next.
+        Kept::at(0);
+        first = kept.made(k, &[View::Shader(t as usize, None)]);
+        Kept::at(1);
+    }
+    assert_eq!(got.map(|g| g.0), Some(first), "the slots made a frame earlier, after their list ran");
+    release(&mut b, &[]);
+    list.close();
+    list.reset();
+    crate::resource::test_release_texture(t);
+}
+
+#[test]
+fn a_kept_tables_slots_go_back_only_after_the_map_and_every_list_let_go() {
+    let Some(kept) = Kept::new() else {
+        return;
+    };
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let k = key(71);
+    let list = host.new_list().unwrap();
+    let mut b = Lists::default();
+    let mut got = None;
+    for _ in 0..1000 {
+        Kept::at(0);
+        kept.made(k, &[]);
+        Kept::at(1);
+        // (Another test may move a count between: made again.)
+        got = take(&mut b, &list, k);
+        if got.is_some() {
+            break;
+        }
+    }
+    assert!(got.is_some(), "taken in the next frame");
+    let slots = Arc::downgrade(b.taken.last().unwrap());
+    // Four frames later the map lets go (kept for 2); list b has not run yet.
+    Kept::at(5);
+    {
+        let i = shard(&k);
+        let mut map = CACHE[i].lock().unwrap();
+        sweep(i, &mut map, now());
+        assert!(map.get(&k).is_none_or(|e| e.strong.is_none()), "the map let go");
+    }
+    assert!(slots.upgrade().is_some(), "held by the list that took it");
+    release(&mut b, &[]);
+    assert!(slots.upgrade().is_none(), "given back once that list has run");
+    assert_eq!(take(&mut Lists::default(), &list, k), None);
+    list.close();
+    list.reset();
+}
+
+#[test]
+fn a_kept_table_goes_stale_when_its_constants_change() {
+    let Some(kept) = Kept::new() else {
+        return;
+    };
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let mut bytes = vec![5u8; 256];
+    let at = bytes.as_ptr() as u64;
+    let k = key(72);
+    let list = host.new_list().unwrap();
+    let mut taken = None;
+    for _ in 0..1000 {
+        let mut a = Lists::default();
+        let first = alloc_own(&mut a, 0x7c05_aaaa, &kept.heap, 2, false).unwrap();
+        let (buffer, _, hash) = crate::shared_constants::place(at, 256).unwrap();
+        let mut making = Making::new(false);
+        making.cbvs = 1;
+        making.constant(at, 256, hash, &buffer);
+        making.offer(&mut a, k, first);
+        release(&mut a, &[]);
+        Kept::at(1);
+        taken = take(&mut Lists::default(), &list, k);
+        Kept::at(0);
+        if taken.is_some() {
+            break;
+        }
+    }
+    assert!(taken.is_some(), "taken in the next frame");
+    bytes[9] = 6;
+    Kept::at(2);
+    assert_eq!(take(&mut Lists::default(), &list, k), None, "the title's bytes changed");
+    list.close();
+    list.reset();
+}
+
+#[test]
+fn the_keep_switch_is_live() {
+    victory_core::settings::check_live("VICTORY_TABLE_KEEP_FRAMES", "2", || KEEP.get(), 0, 2);
+}
