@@ -1406,7 +1406,9 @@ def cmd_ask(args: argparse.Namespace) -> int:
         print("error: a session request (--build/--save/--restart/--until/--seconds) needs gpud, not `dev.py serve`")
         print("DEV ask FAIL reason=no_gpud")
         return 1
-    full = dev_serve.queue_full(SERVE_DIR, req["job"])
+    if getattr(args, "for_job", None):
+        req["for"] = args.for_job
+    full = dev_serve.queue_full(SERVE_DIR, req["job"], req.get("for"))
     if full:
         print(f"error: {full}")
         print("DEV ask FAIL reason=queue_full")
@@ -2571,6 +2573,8 @@ def build_parser() -> argparse.ArgumentParser:
                        help="Session request: a restart-only or shader-key switch for its launch.")
     p_ask.add_argument("--until", metavar="EVENT[+S]", help="Session request: keep the launch until world/steady(+S).")
     p_ask.add_argument("--seconds", type=float, default=0.0, help="Session request: keep the launch at least S s.")
+    p_ask.add_argument("--for", dest="for_job", metavar="JOB",
+                       help="(coordinator) Ask on JOB's behalf: shown in --status and capped at 4 queued per JOB.")
     p_ask.add_argument("--clean-exit", action="store_true",
                        help="Session request: its launch ends by the game's own exit (teardown, ~6 s), not killed once "
                             "the pipeline library is saved; for questions about the exit itself.")

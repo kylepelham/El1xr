@@ -172,6 +172,7 @@ def note_state(root: Path, state: str, launch, served, now: float) -> float:
 
 def note_request(root: Path, result: dict, requeued: bool, now: float) -> None:
     _history(root, {"kind": "request", "t": round(now, 1), "id": result.get("id"), "job": result.get("job"),
+                    **({"for": result["for"]} if result.get("for") else {}),
                     "ok": result.get("ok"), "error": result.get("error"), "requeued": requeued,
                     "served_s": result.get("served_s"), "phases_s": result.get("phases_s") or {},
                     "settle_timeout_s": result.get("settle_timeout_s"), "same_spot": bool(result.get("same_spot"))})
@@ -385,11 +386,22 @@ class UnsafeRequest(AskError):
 QUEUE_PER_JOB = 2
 QUEUE_TOTAL = 24
 QUEUE_FREE_JOBS = ("coord",)
+# A free job's requests tagged for another job (`ask --for JOB`: the coordinator asking on a job's behalf) count
+# against that job: at most QUEUE_FOR_JOB queued per tag (2026-12-01: 14 coord requests, all bumped, ahead of jobs
+# that had waited 2-3 h).
+QUEUE_FOR_JOB = 4
 
 
-def queue_full(root: Path, job: str) -> str | None:
-    """Why `job` may not queue another request now, or None when it may."""
+def queue_full(root: Path, job: str, for_job: str | None = None) -> str | None:
+    """Why `job` may not queue another request now, or None when it may. A free job's request `for_job` is capped
+    at QUEUE_FOR_JOB queued with that tag."""
     if job in QUEUE_FREE_JOBS:
+        if not for_job:
+            return None
+        tagged = sum(1 for p in queued(root) if (read_json(p) or {}).get("for") == for_job)
+        if tagged >= QUEUE_FOR_JOB:
+            return (f"{tagged} requests for {for_job} queued already (at most {QUEUE_FOR_JOB} per job via --for): "
+                    "collect a result first")
         return None
     paths = queued(root)
     mine = sum(1 for p in paths if p.stem.split("-", 1)[-1] in (job, *(f"{job}-{n}" for n in range(2, 10))))
@@ -825,7 +837,8 @@ class Server:
             self.seq += 1
             self.idle_since = None
             self.job = Job(req, self.seq, elapsed, phase_at=elapsed)
-            self.job.result = {"id": req["id"], "job": req.get("job"), "waited_s": round(self.clock() - float(
+            self.job.result = {"id": req["id"], "job": req.get("job"), **({"for": req["for"]} if req.get("for")
+                                                                          else {}), "waited_s": round(self.clock() - float(
                 req.get("queued_at", self.clock())), 1)}
             if req.get("folded"):
                 self.job.result["folded"] = req["folded"]

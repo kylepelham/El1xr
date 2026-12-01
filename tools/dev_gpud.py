@@ -63,6 +63,7 @@ import json
 import os
 import re
 import shutil
+import statistics
 import threading
 import time
 from dataclasses import dataclass
@@ -642,7 +643,7 @@ def etas(root: Path, current_key: tuple | None, train: Path = DEFAULT_TRAIN) -> 
         elif k != key:
             t += BOOT_EST_S
             key = k
-        out.append({"id": r["id"], "job": r.get("job"), "priority": "bumped" if r.get("bumped") else r.get("priority"),
+        out.append({"id": r["id"], "job": (r.get("job") or "?") + (f" for {r['for']}" if r.get("for") else ""), "priority": "bumped" if r.get("bumped") else r.get("priority"),
                     "kind": "session" if k is not None else "live",
                     "waited_s": round(time.time() - float(r.get("queued_at", time.time()))), "eta_s": round(t)})
         t += estimate_s(r)
@@ -665,12 +666,14 @@ def status_lines(root: Path, train: Path = DEFAULT_TRAIN, last: int = 5) -> list
         lines.append(f"train build {st['train_pending']} waiting: taken at the next session boundary")
     lines += dev_gpudstat.throughput_lines(root, st if alive else {}, [r for _, r in load_queue(root)])
     lines += dev_gpudstat.six_hour_lines(root, st if alive else {})
+    lines += dev_gpudstat.boot_lines(root)
     cur = None
     if sess.get("key"):
         cur = tuple(sess["key"][:2]) + (tuple(tuple(x) for x in sess["key"][2]),) + tuple(sess["key"][3:])
     q = etas(root, cur, train)
     oldest = max((e["waited_s"] for e in q), default=0)
     lines.append(f"queue: {len(q)}, oldest waited {oldest / 60:.0f} min (aged past {AGE_S / 60:.0f} min: served first)")
+    lines.append(queue_by_job(q))
     for e in q:
         lines.append(f"  {e['id']} {e['kind']} {e['priority']} waited {e['waited_s']}s eta ~{e['eta_s']}s")
     for k, h in held_groups(root, train).items():
@@ -699,6 +702,15 @@ def write_status(root: Path, state: str, facts: dict) -> None:
     with contextlib.suppress(PermissionError):
         dev_serve.write_whole(root / "status.json", json.dumps({
             "pid": os.getpid(), "state": state, "updated": now, "state_since": since, **facts}, indent=1))
+
+
+def queue_by_job(q: list[dict]) -> str:
+    """`queue by job:` the queued requests per job (and per `--for` tag), with the oldest wait, most first."""
+    by: dict[str, list[int]] = {}
+    for e in q:
+        by.setdefault(e["job"], []).append(e["waited_s"])
+    parts = [f"{j} {len(w)} (oldest {max(w) / 60:.0f} min)" for j, w in sorted(by.items(), key=lambda kv: -len(kv[1]))]
+    return "queue by job: " + (", ".join(parts) or "empty")
 
 
 def bump(root: Path, rid: str, priority: str | None = None) -> bool:
@@ -864,6 +876,19 @@ class Group:
         return ids
 
 
+DSTORAGE_RE = re.compile(r"dstorage: last [0-9.]+ s requests=\d+ mb_per_s=([0-9.]+)")
+
+
+def _disk_io() -> tuple[int, int] | None:
+    """(bytes read, bytes written) over every disk so far, or None without psutil."""
+    try:
+        import psutil
+        c = psutil.disk_io_counters()
+        return (c.read_bytes, c.write_bytes) if c else None
+    except Exception:
+        return None
+
+
 def fps_measuring(server) -> bool:
     """An --abab request inside a segment's run, or a --pair launch in its measure phase."""
     job = getattr(server, "job", None)
@@ -889,6 +914,12 @@ class Monitor:
         # ANYXBOXX_FREEZE_BUILDS_FOR_FPS (off by default): builds suspended while an --abab or --pair request
         # measures (`fps_measuring`); `close()` at the launch's end always resumes them.
         self.freeze = None
+        self.freeze_fps = False
+        self.freeze_boot = False
+        # The boot's evidence (`boot_facts`): dstorage read rates and disk writes until the world.
+        self.ds_mbs: list[float] = []
+        self.io0 = _disk_io()
+        self.boot: dict | None = None
         if commit_free is None:
             import dev_throttle
             commit_free = dev_throttle.commit_free_gb
@@ -911,9 +942,27 @@ class Monitor:
         why = self.server.feed(text, elapsed)
         if self.group is not None:
             self.group.schedule.feed(text, elapsed, self.server)
+        if self.boot is None:
+            self._boot_watch(text, elapsed)
         if self.freeze is not None:
-            self.freeze.want(fps_measuring(self.server))
+            self.freeze.want(self.freeze_fps and fps_measuring(self.server)
+                             or self.freeze_boot and self.server.world_at is None and self.server.ended is None)
         return why or self._fast_exit(text, elapsed, exiting) or self._commit_floor(elapsed)
+
+    def _boot_watch(self, text: str, elapsed: float) -> None:
+        for m in DSTORAGE_RE.finditer(text):
+            self.ds_mbs.append(float(m.group(1)))
+        world = self.server.world_at
+        if world is None:
+            return
+        io = _disk_io()
+        wrote = (io[1] - self.io0[1]) / 1e6 if io and self.io0 else None
+        read = (io[0] - self.io0[0]) / 1e6 if io and self.io0 else None
+        span = max(world, 1.0)
+        self.boot = {"world_s": round(world, 1),
+                     "dstorage_mbs": round(statistics.median(self.ds_mbs), 1) if self.ds_mbs else None,
+                     "disk_write_mbs": round(wrote / span, 1) if wrote is not None else None,
+                     "disk_read_mbs": round(read / span, 1) if read is not None else None}
 
     def close(self) -> None:
         if self.freeze is not None:
@@ -1643,7 +1692,9 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
         old_target = os.environ.get("CARGO_TARGET_DIR")
         os.environ["CARGO_TARGET_DIR"] = str(bin_dir / "target")
         short_of_ram = None
-        if dev_throttle.freeze_for_fps():
+        run.monitor.freeze_fps = dev_throttle.freeze_for_fps()
+        run.monitor.freeze_boot = dev_throttle.freeze_for_boot()
+        if run.monitor.freeze_fps or run.monitor.freeze_boot:
             run.monitor.freeze = dev_throttle.FpsFreeze(dev.LOCKS_DIR / dev_throttle.SUSPENDED_STATE, out=out)
         try:
             with heartbeat(run.monitor), contextlib.closing(run.monitor):
@@ -1676,6 +1727,9 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
         if group is not None:
             group.finish(session_numbers(stats, log_path, key, bin_dir, server.ended), why, culprit,
                          at_s=float((server.ended or {}).get("at_s") or server.elapsed))
+        if run.monitor.boot is not None:
+            dev_serve._history(root, {"kind": "boot", "t": round(time.time(), 1), "launch": launches,
+                                      "label": bin_dir.name, "group": kind != "base", **run.monitor.boot})
         out(f"DEV gpud: launch {launches} ended: boot_s={float(stats.get('boot_s') or 0):.1f} "
             f"served={len(server.served)} ({(server.ended or {}).get('why') or why or 'cap'})")
         if kind_end == "gpu":
