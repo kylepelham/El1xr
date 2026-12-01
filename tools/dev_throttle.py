@@ -808,6 +808,16 @@ def freeze_for_fps() -> bool:
     return os.environ.get(FREEZE_ENV, "").strip() == "1"
 
 
+# ANYXBOXX_FREEZE_BUILDS_FOR_BOOT=1 (off by default): gpud suspends builds and worktree tools from a launch's start
+# to its world (or FREEZE_MAX_S). Slow boots (45-150 s against 19-21 s) read the same 4.7 GB through dstorage at
+# 50-66 MB/s instead of 200-245 (2026-12-01), on E: shared with cargo's targets.
+FREEZE_BOOT_ENV = "ANYXBOXX_FREEZE_BUILDS_FOR_BOOT"
+
+
+def freeze_for_boot() -> bool:
+    return os.environ.get(FREEZE_BOOT_ENV, "").strip() == "1"
+
+
 def l3_groups() -> list[tuple[int, tuple[int, ...]]]:
     """(L3 bytes, logical CPUs) per L3 cache, from GetLogicalProcessorInformationEx; empty off Windows or on error."""
     if os.name != "nt":
