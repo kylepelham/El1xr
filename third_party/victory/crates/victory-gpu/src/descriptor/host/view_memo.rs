@@ -209,7 +209,7 @@ pub(super) fn kind_of(view: &View) -> Option<Kind> {
 
 /// Whether `view` is a shader view of a tiled texture with no level uploaded yet
 /// (kept out of the memo so `flicker::made_view` fires and uploads show at once).
-fn is_empty_tiled(view: &View) -> bool {
+pub(crate) fn is_empty_tiled(view: &View) -> bool {
     let placed;
     let shown = match view {
         View::Shader(..) => view,

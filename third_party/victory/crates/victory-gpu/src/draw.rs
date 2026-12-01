@@ -750,6 +750,9 @@ pub(crate) struct State {
     dyn_chunk: crate::descriptor::host::fast_alloc::DynamicChunk,
     /// (`VICTORY_TABLE_CBV_FAST`) Per-list staging slab for table CBVs.
     cbv_slab: crate::table_cbv_fast::TableCbvSlab,
+    /// (`VICTORY_TABLE_CROSS_LIST`) This list's slots once it offered a table, and the slots of
+    /// tables it took from other lists.
+    cross: crate::table_cross::Lists,
 }
 
 impl Drop for State {
@@ -757,7 +760,7 @@ impl Drop for State {
         crate::descriptor::host::view_memo::forget(self.recording);
         crate::table_cbv_fast::forget(self.recording);
         self.cbv_slab.clear();
-        crate::descriptor::release_dynamic_many(&self.dynamic);
+        crate::table_cross::release(&mut self.cross, &self.dynamic);
         self.commit_pending_shows();
     }
 }
@@ -858,6 +861,7 @@ impl State {
         self.root_bindings.iter_mut().for_each(RootBindings::clear);
         self.commit_pending_shows();
         if self.tables_gone && self.dynamic.is_empty() {
+            crate::table_cross::release(&mut self.cross, &[]);
             return;
         }
         if self.tables_gone {
@@ -869,7 +873,7 @@ impl State {
         crate::table_cbv_fast::forget(self.recording);
         self.dyn_chunk.clear();
         self.cbv_slab.clear();
-        crate::descriptor::release_dynamic_many(&self.dynamic);
+        crate::table_cross::release(&mut self.cross, &self.dynamic);
         self.dynamic.clear();
         self.fresh_tables.clear();
         self.recording = 0;
@@ -1635,6 +1639,7 @@ pub(crate) fn bind_split_line(frames: f64) {
     crate::descriptor::host::mirror_known::line(frames);
     crate::table_unready::line(frames);
     crate::table_named::line(frames);
+    crate::table_cross::line(frames);
     crate::buffer_view_memo::line(frames);
     if !bind_split() {
         return;
@@ -1947,7 +1952,7 @@ impl State {
             crate::bake_publish::released(heap, index);
             crate::descriptor::host::requeue_show(heap, index);
         }
-        crate::descriptor::release_dynamic_many(&self.dynamic);
+        crate::table_cross::release(&mut self.cross, &self.dynamic);
         // Exhaustive destructuring ensures every field is reset while reusing
         // heap capacities of per-list containers across frames.
         let Self {
@@ -2020,6 +2025,7 @@ impl State {
             pixel_watch,
             dyn_chunk,
             cbv_slab,
+            cross: _,
             root_bindings,
         } = self;
         *pipeline = new_pipeline as usize;
@@ -5852,6 +5858,15 @@ impl State {
                 // SAFETY: `[table, table + n * 32)` lies inside `heap` (checked above).
                 unsafe { crate::table_miss::look(key, std::ptr::from_ref(list) as usize, table, n) }
             });
+            // (`VICTORY_TABLE_CROSS_LIST`) Made by another list: its slots, made ready below as
+            // a table this list made would be.
+            let cross_key = (std::ptr::from_ref(heap) as usize, host.id(), key);
+            if crate::table_cross::on()
+                && !self.fresh_tables.contains_key(&key)
+                && let Some(first) = crate::table_cross::take(&mut self.cross, list, cross_key)
+            {
+                self.fresh_tables.insert(key, (first, None));
+            }
             if let Some(&(first, epoch)) = self.fresh_tables.get(&key)
                 && epoch.is_none_or(|e| e == cbv_epoch)
             {
@@ -6098,6 +6113,7 @@ impl State {
                 (group.has_uav && !uav_ready).then_some(crate::table_unready::Why::Uav)
             };
             let mut deferred = false;
+            let mut cross = crate::table_cross::Making::new(group.has_uav);
             let mut skipped_cbvs = 0u64;
             textures.clear();
             let views = &mut self.table_views;
@@ -6117,6 +6133,9 @@ impl State {
                 let looked = crate::table_prof::now();
                 let view = views.get(table + u64::from(k) * 32);
                 crate::table_prof::part(crate::table_prof::P::Lookup, looked);
+                if let Some(v) = &view {
+                    cross.view(v);
+                }
                 match view {
                     // (`VICTORY_HEAP_BUFFER_ADDRESS=1`) Read by title address: nothing to copy.
                     // (`VICTORY_HEAP_TABLE_BUFFERS=1`) Buffer SRVs read by title address too.
@@ -6410,6 +6429,9 @@ impl State {
             views.clear();
             if !deferred {
                 self.fresh_tables.insert(key, (first, scratch_epoch));
+                if scratch_epoch.is_none() {
+                    cross.offer(&mut self.cross, cross_key, first);
+                }
             }
             if plain {
                 let here = std::ptr::from_ref(list) as usize;
