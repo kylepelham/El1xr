@@ -633,11 +633,13 @@ pub(crate) fn wait_fetch() {
 }
 
 /// (pacing #427, `VICTORY_PRESENT_PROBE`) Jobs handed to `victory-send` and not finished yet;
-/// the host queue's fence: the value the card has reached and the last one signalled.
+/// the host queue's fence: the value the card has reached and the last one signalled. The jobs
+/// are `u64::MAX` when the queue's lock is held (the probe's watchdog must not wait on it).
 pub(crate) fn probe() -> (u64, u64, u64) {
-    let outstanding = {
-        let state = SEND.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.handed.saturating_sub(state.done)
+    let outstanding = match SEND.state.try_lock() {
+        Ok(state) => state.handed.saturating_sub(state.done),
+        Err(std::sync::TryLockError::Poisoned(e)) => e.get_ref().handed.saturating_sub(e.get_ref().done),
+        Err(std::sync::TryLockError::WouldBlock) => u64::MAX,
     };
     let Some(host) = super::host() else {
         return (outstanding, 0, 0);

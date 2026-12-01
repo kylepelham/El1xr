@@ -328,6 +328,7 @@ fn present_paced(swap_chain: &IDXGISwapChain3, ready: Instant, ticket: Option<u6
     part(Part::DlssgBefore, (sent - waited).as_micros() as u64);
     let probed = crate::present_probe::on().then(|| crate::present_probe::around::before(swap_chain, sync));
     // `VICTORY_PRESENT_WAITABLE`: skipped when the swap chain still holds its latency's presents.
+    crate::present_probe::entering_present();
     let hr = if crate::present_waitable::ready(swap_chain, CHAIN_FLAGS.load(Ordering::Relaxed)) {
         // SAFETY: our swap chain; its buffer was written and moved to the present state.
         unsafe { swap_chain.Present(sync, flags) }
