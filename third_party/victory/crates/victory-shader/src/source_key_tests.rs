@@ -2,30 +2,36 @@
 
 use super::*;
 
+/// The switch prefix, spelt so that the tree's own switch scans do not take these test names
+/// for switches; the texts below write `ZZTORY_` for it.
+fn prefix() -> String {
+    ["VICTORY", "_"].concat()
+}
+
 fn files(list: &[(&str, &str)]) -> Vec<(String, String)> {
     list.iter()
-        .map(|(r, t)| (r.to_string(), t.to_string()))
+        .map(|(r, t)| (r.to_string(), t.replace("ZZTORY_", &prefix())))
         .collect()
 }
 
 const LIB: &str = r#"//! The crate.
 /// Reads the switch.
 pub fn on() -> bool {
-    std::env::var_os("VICTORY_FOO").is_some_and(|v| v == "1") // on for "1"
+    std::env::var_os("ZZTORY_FOO").is_some_and(|v| v == "1") // on for "1"
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
     fn it_reads() {
-        assert!(std::env::var("VICTORY_TEST_ONLY").is_err());
+        assert!(std::env::var("ZZTORY_TEST_ONLY").is_err());
     }
 }
 "#;
 
 const TESTS: &str = r#"#[test]
 fn more() {
-    let _ = std::env::var("VICTORY_IN_TESTS");
+    let _ = std::env::var("ZZTORY_IN_TESTS");
 }
 "#;
 
@@ -48,7 +54,7 @@ fn comment_and_whitespace_edits_keep_the_key() {
     for edited in [
         LIB.replace(
             "/// Reads the switch.",
-            "/// Reads the switch, \"VICTORY_IN_A_COMMENT\" too.",
+            "/// Reads the switch, \"ZZTORY_IN_A_COMMENT\" too.",
         ),
         LIB.replace("// on for \"1\"", "/* on for \"1\" /* nested */ */"),
         LIB.replace("//! The crate.", "//! The crate.\n//! More words."),
@@ -68,10 +74,10 @@ fn comment_and_whitespace_edits_keep_the_key() {
 fn test_only_edits_keep_the_key() {
     let b = base();
     let inline = LIB.replace(
-        "VICTORY_TEST_ONLY\").is_err());",
-        "VICTORY_OTHER\").is_err());\n        let x = 2;",
+        "ZZTORY_TEST_ONLY\").is_err());",
+        "ZZTORY_OTHER\").is_err());\n        let x = 2;",
     );
-    let file = TESTS.replace("VICTORY_IN_TESTS", "VICTORY_NEW_IN_TESTS");
+    let file = TESTS.replace("ZZTORY_IN_TESTS", "ZZTORY_NEW_IN_TESTS");
     for set in [
         files(&[("emit/a.rs", &inline), ("emit/a_tests.rs", TESTS)]),
         files(&[("emit/a.rs", LIB), ("emit/a_tests.rs", &file)]),
@@ -90,8 +96,9 @@ fn test_only_edits_keep_the_key() {
         assert_eq!(k.hash, b.hash);
         assert_eq!(keyed(&k), keyed(&b));
     }
-    assert_eq!(keyed(&b), ["VICTORY_FOO"]);
-    assert_eq!(b.reads["VICTORY_FOO"], ['1']);
+    let foo = format!("{}FOO", prefix());
+    assert_eq!(keyed(&b), [foo.clone()]);
+    assert_eq!(b.reads[&foo], ['1']);
 }
 
 #[test]
@@ -104,8 +111,8 @@ fn code_edits_change_the_key() {
             .replace("is_some_and", "is_none_or"),
         LIB.replace("// on for \"1\"", "; // on for \"1\""),
         LIB.replace("#[cfg(test)]", "#[cfg(any(test, windows))]"),
-        LIB.replace("\"VICTORY_FOO\"", "\"VICTORY_FOO \""),
-        LIB.replace("\"VICTORY_FOO\"", "\"VICTORY_FOO  \""),
+        LIB.replace("\"ZZTORY_FOO\"", "\"ZZTORY_FOO \""),
+        LIB.replace("\"ZZTORY_FOO\"", "\"ZZTORY_FOO  \""),
     ] {
         let k = source_key(&files(&[
             ("emit/a.rs", &edited),
