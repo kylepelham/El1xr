@@ -360,7 +360,7 @@ impl State {
             } else {
                 self.mirror_watch_bound(how)
             };
-            if kind == "composite" {
+            if kind == "composite" || kind == "light" {
                 bound.map(|b| {
                     format!(
                         "{b} views=[{}] cpu=[{}]",
