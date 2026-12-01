@@ -11,7 +11,7 @@ El1xr ejecuta la versión de Xbox Series de Grand Theft Auto VI (build 1.0.2.1) 
 ## Estado
 
 > [!NOTE]
-> **A 29 de noviembre de 2026, GTA VI (Xbox Series, build 1.0.2.1) arranca, llega a los menús y es jugable en el mundo abierto en Windows.** Jugando en el mundo abierto en una RTX 5090 + Ryzen 9 9950X3D a 2560x1440 (1440p), el juego va a **unos 24 fps durante una sesión de 30 minutos, estable, sin cierres inesperados y sin reinicios del controlador de la GPU**. El agua del océano, los exteriores e interiores sombreados, el escalado del HUD a 1440p y la estabilidad de la iluminación interior están corregidos en el perfil por defecto del lanzador, con **0 pipelines de GPU rechazados**. La pareja de pruebas anterior del lote 5 en la escena del diner sin carga (28 de noviembre, antes de las correcciones del 29 de noviembre) midió 15,5-17,0 fps con salida a 3840x2160 renderizada a 2560x1440. El siguiente objetivo son 30 fps estables, seguidos del pulido visual restante (como espejos y reflejos con el ray tracing desactivado).
+> **A 29 de noviembre de 2026, GTA VI (Xbox Series, build 1.0.2.1) arranca, llega a los menús y es jugable en el mundo abierto en Windows.** Jugando en el mundo abierto en una RTX 5090 + Ryzen 9 9950X3D a 2560x1440 (1440p), el juego va a **unos 24 fps durante una sesión de 30 minutos, estable, sin cierres inesperados y sin reinicios del controlador de la GPU**. El agua del océano, los exteriores e interiores sombreados, el escalado del HUD a 1440p y la estabilidad de la iluminación interior están corregidos en el perfil por defecto del lanzador, con **0 pipelines de GPU rechazados**. La pareja de pruebas anterior del lote 5 en la escena del diner sin carga (28 de noviembre, antes de las correcciones del 29 de noviembre) midió 15,5-17,0 fps con salida a 3840x2160 renderizada a 2560x1440. El siguiente objetivo son 30 fps estables, seguidos del pulido visual restante (como los espejos).
 
 ![Hitos: arranque, menú principal y partida a 24 de noviembre de 2026; jugable el 27 de noviembre de 2026, ahora unos 24 fps a 1440p durante 30 minutos sin cierres inesperados; después 30 fps; estabilidad en curso](../images/milestones.svg)
 
@@ -80,7 +80,7 @@ El 29 de noviembre de 2026 llegó una ronda de correcciones de renderizado y est
 - **Escalado del HUD y menús a 1440p corregido** (`VICTORY_HUD_LAYOUT_4K=1`): por debajo de salida 4K, el juego maqueta el HUD, el minimapa y el mapa de pausa a 3840x2160 y reduce la escala, manteniendo las proporciones de 4K en lugar de una interfaz 1,5x sobredimensionada.
 - **Más cambios conservados del lote 5AF**: `VICTORY_LAND_BEFORE_REMAP=1`, `VICTORY_BUDGET_END_NO_WAIT=1`, `VICTORY_SUBPAGES_SKIP=1`, `VICTORY_HEAP_KEEP_BATCH=1`, `VICTORY_HEAP_NET_SPREAD=1` (tirones de 7 a 1), `VICTORY_AMBIENT_TILED=1`, `VICTORY_SCRUB_KEEP_INT=1`, `VICTORY_FIXED_TRIPS_CHAIN=1` (iluminación interior más rica), además del menú F9 compacto para jugadores (`VICTORY_MENU_PLAYER=1`), el modo sin bordes/ventana en vivo (`VICTORY_WINDOW_MODE`) y el trainer F8 (`VICTORY_MOD_MENU=1`).
 
-El escalado a una salida de 3840x2160 ya no provoca cierres: tres arranques con escalado se completaron sin división por cero (0xc0000094). El escalado DLSS se ve nítido, pero no aumenta la tasa de fotogramas respecto al escalador del propio juego, que renderiza los mismos 2560x1440. La generación de fotogramas DLSS (`-FrameGen`, o Frame generation = dlss en el menú F9) muestra unos dos fotogramas por cada fotograma real; sigue desactivada por defecto hasta que los fotogramas generados se hayan revisado a simple vista. El lote 5 también descartó switches que rompían algo, entre ellos `PIPELINE_PIECES` (pantalla negra), `GUARD_PUBLISH_TRY` (un cierre inesperado) y `SPLIT_RAW` (cuelgue). El constructor de trazado de rayos del juego funciona si se activa, pero va a 0,6-1,1 fps, así que sigue desactivado.
+El escalado a una salida de 3840x2160 ya no provoca cierres: tres arranques con escalado se completaron sin división por cero (0xc0000094). El escalado DLSS se ve nítido, pero no aumenta la tasa de fotogramas respecto al escalador del propio juego, que renderiza los mismos 2560x1440. La generación de fotogramas DLSS (`-FrameGen`, o Frame generation = dlss en el menú F9) muestra unos dos fotogramas por cada fotograma real; sigue desactivada por defecto hasta que los fotogramas generados se hayan revisado a simple vista. El lote 5 también descartó switches que rompían algo, entre ellos `PIPELINE_PIECES` (pantalla negra), `GUARD_PUBLISH_TRY` (un cierre inesperado) y `SPLIT_RAW` (cuelgue). El ray tracing (Ray tracing = on en el menú F9, o `VICTORY_RAY_TRACING=on`) ahora va a aproximadamente la misma tasa de fotogramas que sin él, frente a los 0,6-1,1 fps de antes: 19,7 fps con él y 17,6 fps sin él en pasadas consecutivas en la casa (29 de noviembre). Necesita mucha memoria de vídeo (unos 20 GB de los 32 GB de la RTX 5090 en las pruebas), así que sigue desactivado por defecto.
 
 ### Prueba larga
 
@@ -136,7 +136,7 @@ tools\lancer_victory.ps1 -GameDir <carpeta del juego> -Precompile -Warm   # prim
 tools\lancer_victory.ps1 -GameDir <carpeta del juego>                     # después
 ```
 
-El primer arranque compila El1xr y traduce los shaders del juego antes de iniciar el juego. El [inicio rápido](../running-gta6.md#quick-start-el1xr-november-2026) (en inglés) recoge todos los pasos, incluido el archivo de paginación de 64 GB.
+El primer arranque compila El1xr y traduce los shaders del juego antes de iniciar el juego. Los [primeros pasos](../running-gta6.md#getting-started) (en inglés) recogen todos los pasos, incluido el ajuste del archivo de paginación.
 
 La guía completa (instalación, ajustes, solución de problemas) está en [docs/running-gta6.md](../running-gta6.md).
 
@@ -157,7 +157,7 @@ python tools/dev.py gate       # todos los tests, falla ante cualquier aviso
 
 ## Problemas conocidos
 
-- **Espejos y reflejos brillantes con el ray tracing desactivado.** Como el ray tracing está desactivado por defecto (`VICTORY_BVH_NO_HIT=1`), los espejos de los baños y los retrovisores de los vehículos se renderizan en negro y los reflejos son limitados hasta que lleguen las rutas de reflejos SSR/sondas o RT por hardware.
+- **Espejos.** Los espejos de los baños y los retrovisores de los vehículos se renderizan en negro con el ray tracing activado o desactivado: la pasada del espejo lee una textura a través de un índice de descriptor más allá del límite de 1.000.000 de vistas por heap de la RTX 5090 (el heap del juego tiene 1.245.184 posiciones). Hay una corrección en curso.
 - **La piel puede volverse negra.** En algunas pruebas, la piel de un personaje, casi siempre en el diner, se vuelve negra por completo durante unos segundos y después vuelve a la normalidad ([#35](https://github.com/kylepelham/El1xr/issues/35)).
 - **Cuadrados oscuros sobre una ventana.** En la cinemática inicial, hacia el segundo 44, unos cuadrados oscuros escalonados cubren la ventana detrás de Jason. El lote 5 descartó dos causas sospechosas; la búsqueda continúa.
 - **Límite del heap de descriptores.** El juego direcciona hasta 1.245.184 ranuras de descriptores, pero el heap del sistema anfitrión en la RTX 5090 admite aproximadamente 1.000.000. En las pruebas del lote 5, entre 313.000 y 504.000 de las vistas activas del juego quedaban más allá de la parte que cabe en el heap del sistema anfitrión. Todavía no se ha conservado ninguna forma de hacerlas caber.
@@ -167,7 +167,7 @@ python tools/dev.py gate       # todos los tests, falla ante cualquier aviso
 - **El renderizado a 4K nativo se queda sin memoria.** Renderizar los 3840x2160 completos (escala 1.0), en lugar del escalado del propio juego desde 2560x1440, agota hoy la memoria del juego. Se está trabajando en ello ([#317](https://github.com/kylepelham/El1xr/issues/317)).
 - **Streaming lento.** Tras entrar en el mundo, todos los recursos tardan unos 72 s en llegar, con elementos que aparecen de golpe mientras tanto.
 - **El fotograma espera a la CPU.** Preparar y enviar un fotograma cuesta 15,7-21,2 ms de tiempo de CPU.
-- **La iluminación con ray tracing está desactivada.** El juego construye sus estructuras de ray tracing por software; ese constructor funciona, pero va a 0,6-1,1 fps, así que sigue desactivado.
+- **El ray tracing está desactivado por defecto.** Ahora va a aproximadamente la misma tasa de fotogramas que sin él, pero necesita unos 20 GB de memoria de vídeo, así que solo es práctico en tarjetas con mucha memoria de vídeo, como la RTX 5090.
 - **Un único equipo de referencia.** Las cifras actuales proceden de la RTX 5090 indicada arriba. Las demás GPU no se han medido con la build actual.
 
 ## Próximos pasos
@@ -177,14 +177,14 @@ El objetivo son 30 fps estables con salida a 3840x2160 (renderizada a 2560x1440 
 - **Menos tiempo de CPU por fotograma**: el fotograma está limitado por la CPU, así que los próximos lotes seguirán sacando del hilo del fotograma el trabajo de envío y de comprobación de texturas.
 - **Los cuadrados de la ventana**, **la piel que se vuelve negra** ([#35](https://github.com/kylepelham/El1xr/issues/35)) y **la inspección de la foto en negro** ([#337](https://github.com/kylepelham/El1xr/issues/337)).
 - **El heap de descriptores**: hacer caber las 1.245.184 ranuras del juego en el heap del sistema anfitrión.
-- **Ray tracing por hardware en los núcleos RT**, que permitiría recuperar la iluminación con ray tracing.
+- **Ray tracing por hardware en los núcleos RT**, que reduciría la memoria de vídeo que necesita el ray tracing y lo haría utilizable en tarjetas más pequeñas.
 - **Generación de fotogramas DLSS por defecto**, cuando se hayan revisado a ojo sus fotogramas generados.
 
 ## El proyecto en cifras
 
 | Cifra | Qué |
 |---|---|
-| 4700+ pruebas superadas | crates de Rust (`cargo test`) y herramientas de Python (`pytest`), ejecutadas por `dev.py gate` (4.712 superadas, 0 avisos) |
+| 3700+ pruebas superadas | crates de Rust (`cargo test`) y herramientas de Python (`pytest`), ejecutadas por `dev.py gate` (3.795 superadas, 0 avisos) |
 | 26.148 programas de shaders | traducidos de RDNA 2 a DXIL y en caché en disco; 6 todavía no se traducen |
 | 25.751 pipelines de GPU | construidos antes de jugar por `dev.py prewarm` |
 | 0 pipelines rechazados | en la RTX 5090, en pruebas precalentadas con el perfil por defecto del lanzador |
@@ -203,4 +203,4 @@ Las issues y las pull requests son bienvenidas. Ejecuta `python tools/dev.py gat
 
 ## Licencia
 
-El1xr se distribuye bajo la [GNU GPL 3.0 o posterior](../../LICENSE). Las partes de terceros conservan su propia licencia: el módulo `Task` de libHttpClient (MIT, `runtime/third_party/libhttpclient-task`) y las tablas RDNA 2 generadas a partir de las pruebas públicas de codificación de LLVM (Apache 2.0 con excepción LLVM, `PrototypeScarlett/emu/rdna2_ops.py` y `rdna2_shapes.py`).
+El1xr se distribuye bajo la [GNU GPL 3.0 o posterior](../../LICENSE). Las partes de terceros conservan su propia licencia, indicada en [THIRD_PARTY.md](../../THIRD_PARTY.md).

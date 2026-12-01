@@ -345,13 +345,14 @@ pub fn tp_set(v: &str) {
 
 /// One lock at a time: the menu thread and the game thread both set and tick the finders.
 fn refresh() {
-    let tp = lock(&TP).is_some();
-    let get = lock(&GET).is_some();
-    let pairs = !lock(&PAIRS).is_empty();
-    let weather = lock(&WEATHER).is_some();
-    let vehicle = lock(&VEHICLE).is_some();
-    let clock = lock(&CLOCK).is_some();
-    let god = lock(&GOD).is_some();
+    // Only unfinished finders keep the tick awake: a finished one stays for its status line.
+    let tp = lock(&TP).as_ref().is_some_and(|f| !f.done);
+    let get = lock(&GET).as_ref().is_some_and(|f| !f.done);
+    let pairs = lock(&PAIRS).iter().any(|p| !p.done);
+    let weather = lock(&WEATHER).as_ref().is_some_and(|f| !f.done);
+    let vehicle = lock(&VEHICLE).as_ref().is_some_and(|f| !f.done);
+    let clock = lock(&CLOCK).as_ref().is_some_and(|f| !f.done);
+    let god = lock(&GOD).as_ref().is_some_and(|f| !f.done);
     let all = lock(&ALL).is_some();
     ACTIVE.store(
         tp || get || pairs || weather || vehicle || clock || god || all,
@@ -558,6 +559,7 @@ pub fn tick(call: &mut Native) {
         }
     }
     all_step(&mut log, found::save);
+    refresh();
 }
 
 #[cfg(test)]

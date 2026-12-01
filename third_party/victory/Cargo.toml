@@ -87,3 +87,18 @@ codegen-units = 1
 # kept in its own folder so it does not evict the plain release build.
 [profile.diag]
 inherits = "release"
+
+# The fast-iteration build (`dev.py build --profile release-dev`): release code generation, but
+# incremental with 256 codegen units for the workspace crates, so a one-line change recompiles only
+# what it touched. Dependencies keep release's 16 units (they are never rebuilt). Its own folder.
+# lto = "off" (buildfast #534, -Z time-passes): the crate-local ThinLTO across 256 units was 28-50 s of
+# a one-line victory-gpu rebuild (the changed unit's own LLVM passes 2-17 s); off, the rebuild is 24-37 s.
+[profile.release-dev]
+inherits = "release"
+incremental = true
+codegen-units = 256
+lto = "off"
+
+[profile.release-dev.package."*"]
+incremental = false
+codegen-units = 16

@@ -27,14 +27,15 @@ pub(super) fn twins(a: u32, b: u32) -> bool {
 
 /// Whether the switch is on (`VICTORY_SRGB_CAST=1`).
 fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var_os("VICTORY_SRGB_CAST").is_some_and(|v| v == "1");
-        if on {
-            tracing::info!("VICTORY_SRGB_CAST: sRGB and linear views of typed textures keep their own format where the host casts");
-        }
-        on
-    })
+    static ON: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_SRGB_CAST");
+    let on = ON.get_bool();
+    if on {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!("VICTORY_SRGB_CAST: sRGB and linear views of typed textures keep their own format where the host casts")
+        });
+    }
+    on
 }
 
 /// Whether the host lets a view of a typed texture name another format of

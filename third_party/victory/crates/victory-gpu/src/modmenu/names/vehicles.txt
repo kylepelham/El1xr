@@ -1,0 +1,327 @@
+216cstreamer	Streamer 216-C
+airbus	Whiffler Airport Bus
+airgator	Airgator Airboat 09
+airmule	Airmule
+airtug	HVY Airtug
+akane	Declasse Akane
+aleutian	Vapid Aleutian
+allander	Karin Allander
+alvinov1	Security
+ambulance	Declasse Ambulance
+ambulance2	everyone
+animus	Lowriders
+apc	Hauners APC
+aphid	Bravado Aphid
+arcturus	'93 Dundreary Arcturus
+asterope2	Karin Asterope GZ
+astron	Pfister Astron
+avarus	LCC Avarus
+azure	Seashark Azure
+baletrailer	Bale Trailer
+baller2	Gallivanter Baller
+baller8	Gallivanter Baller ST-D
+bandito	'77 BF Bandito
+banshee	Bravado Banshee
+benson	Hide
+bfinjection4	'73 Injection
+biff	@trix_or_it_didnt_happen
+bison	Bravado Bison
+bison1800	Bravado Bison 1800
+bison3800	Bravado Bison 3800
+bison4	Turkey Creek
+bison900	'95 Bravado Bison 900
+blade500	Blade 500
+blast	Mer-Can Blast
+blazer4	Nagasaki Street Blazer
+blista2	'85 Dinka Blista
+bmx	Tuff BMX
+bobcatxl	'84 Declasse Bobcat XL
+bogan	Bravado Bogan
+bombora	Bombora S23 CCS
+boxville	Brute Boxville
+brigade	Hauners Brigade
+buccaneer	'65 Albany Buccaneer
+buffalo	'07 Bravado Buffalo
+buffalo6	'19 Bravado Buffalo
+bulldozer	HVY Bulldozer
+burrito	Vivanite
+bus2	@BitchItchX
+bus2_dmg	
+bus2_frag	
+buzzard	Bottcher Buzzard
+caddy	Maibatsu Caddy
+caddy2	'82 Maibatsu Caddy
+calder	Vela Rota Dr
+caracara4x4	Vapid Caracara 4x4
+carbonizzare	Grotti Carbonizzare
+carbonrs	@PhillipeFland370
+cargobob	Hauners Cargobob
+cavalcade3	Albany Cavalcade XL
+chavosxs	Dinka Chavos XS
+cheetah2	'95 Grotti Cheetah
+chino	'65 Dundreary Chino
+clarion	Clarion
+cliffhanger	'72 Western Cliffhanger
+coach	@BrianPells66
+coastguard	Dingus Garda
+comet7	Pfister Comet S2
+cometretro	'88 Pfister Comet
+contender	@stockyardspeedshop
+coquette	Invetero Coquette
+coquette2	'64 Invetero Coquette
+coquette4	Invetero Coquette D10
+crake	Decker Crake
+crane	MTL CR5013
+crawler	'82 Canis Crawler
+cretacean	Rugger Cretacean
+cruiser	Walter Cruiser
+crusher	Walter Crusher
+cypher	Unique Pegassi Vitello with a custom finish, discovered at Dante Fresh's mansion on Starfish Island.
+declasse500	'55 Declasse Bobcat 500
+devanity	'59 Albany Devanity
+deviant	'72 Schyster Deviant
+dibnah	Calder Dibnah
+digger	B3000 Excavator
+dinghy	Dingus Como
+dodo	Mammoth Dodo
+dominator	Vapid Dominator
+dominator7	Vapid Dominator ASP
+dominator9	Vapid Dominator GT
+dominatorbuggy	'67 Dominator Buggy
+dominatorclassic	'65 Vapid Dominator
+dorado	HVY
+double	Dinka Double-T
+drafter	Obey 8F Drafter
+dubsta	Ambergris Torlan
+dump	Dump
+duster	Bottcher Duster
+duster2	Lapwing 300-H
+dzy200	DZY 200
+dzy80	DZY 80
+eboost	Shift-E FAN-E
+elegy	'90 Annis Elegy
+emerus	Progen Emerus
+emperor	'85 Albany Emperor
+enduro	'72 Dinka Enduro
+erode	Del Perro Erode
+esskey	Principe Esskey
+fcr	Übermacht FCR 1000
+feroci	'98 Karin Feroci
+firetruk2	MTL Pumper
+flatdeck	@windelisinhell
+forklift	Lifta
+fortune	Rugger Fortune
+fr36	Fathom FR36
+freight	Freight '86
+freightcar	Freight Car
+freightgrain	Freight Grain
+freighttrailer	Freight Trailer
+furia	Piccia Furia
+furrowtc2350	Furrow TC 2350
+futo	'85 Karin Futo
+ganado	'70 Vapid Ganado
+gauntlet4	@WerkGibs74
+gauntlet5	'69 Bravado Gauntlet Custom
+golfcarthotrod	'32 Vapid Golfer
+graintrailer	Grain Trailer
+granger	Declasse Granger
+granger3600lx	Declasse Granger 3600LX
+gresleyxt	Bravado Gresley XT
+greta	BF Greta
+grouse	'92 Willard Grouse
+growler	Pfister Growler
+guardiantx2	Ambrosia
+hauler	Cartright Hauler
+hellion	'95 Annis Hellion
+hemming	Rugger Hemming
+hermes	'50 Albany Hermes
+hustler	'32 Vapid Hustler
+impaler5	'95 Declasse Impaler SZ
+impaler6	'80 Declasse Impaler
+infernus2	'96 Pegassi Infernus
+inflatableflamingo	Inflatable Flamingo
+inflatabletowring	Inflatable Towring
+intruder	BF
+iota	Maibatsu Iota
+italirsx	Grotti Itali RSX
+jet	Bottcher 020
+jet2	Bottcher 015A
+journey	'78 Osprey Journey
+jubilee	@Richarddd990
+jugular	Ocelot Jugular
+kamacho	Canis Kamacho
+kayak	Crest Kayak
+landstalker2	Dundreary Landstalker XL
+lasso	'90 Willard Lasso
+lazer	Hauners P-996 LAZER
+lectro	Principe Lectro
+lombike	Walter Lombike
+lowline	Vapid Lowline
+lurepredator	L35P
+mallard	Lapwing Mallard
+mambagt	'64 Declasse Mamba GT
+mammatus	Lapwing Mammatus
+manana	'77 Albany Manana
+manchez	Maibatsu Manchez
+marquis	Calder Marquis
+marshall	Rainy Weather Density
+maverick	Buckingham Maverick
+mb210	JoBuilt MB2-10
+meritlx	'20 Declasse Impaler
+mesa	Canis Mesa
+metromule	Metromule
+metrotrain2	Metrotrain
+minivan	Bravado Sojourn
+mobilityscooter	Boomazoom
+montagne	Vapid Montagne
+montagnepu	Vapid Montagne Pickup
+montagnexl	Vapid Montagne XL
+moocher	'83 Willard Moocher
+muckspreader	Mucker
+mule	Maibatsu Mule
+neon	Pfister Neon
+nepa	'85 Dinka Blista with a glamorous makeover. Found parked outside a beauty supply store in Port Gellhorn.
+nightblade2	Western Nightblade
+nimbe	Nagasaki Nimbe
+nimbus	Continue to Story+ to be returned to the ~b~pre-finale~b~, with an opportunity to ~b~wrap up loose ends~b~ and progress toward ~b~100% completion~b~.
+outlaw	Mer-Can Outlaw
+packer	MTL Packer
+paragon	Ascot Paragon
+parkland	'71 Declasse Parkland
+patriot3	'92 Mammoth Patriot
+penumbra	Maibatsu Penumbra
+penumbraff	'97 Maibatsu Penumbra FF
+phantom3	Burnished Alvino
+phoenix	'77 Imponte Phoenix
+picador	Place
+pmp700	Schyster PMP 700
+polmav	Enus
+pontoon	Hulls Pontoon
+primo	Albany Primo
+pulsebike	Pulsebike
+quadtrailer	Quad Trailer
+ragno	Taci Ragno
+raiden	Coil Raiden
+rancher	'86 Declasse Rancher
+rebel	'84 Karin Rebel
+reblagts	Übermacht Rebla GTS
+reclaimer	Vapid Reclaimer
+reclaimerclassic	Body Condition
+rentalbus	Brute Rental Bus
+rhino	Hauners Rhino Tank
+rhode	Rugger Rhode
+riata	Vapid Riata
+riataclassic	'70 Vapid Riata
+ridgway	Hauners Ridgway
+riot	Brute Police Riot
+ripley	Brute Ripley
+rubble	JoBuilt Rubble
+ruiner	'82 Imponte Ruiner
+rumpo	Vapid Rumpo
+sanchez	Maibatsu Sanchez
+sandking_4dr	Vapid Sandking XL
+sandkingxt	Vapid Sandking XT
+schafter3	Benefactor Schafter V12
+schafters	Benefactor Schafter S
+schutzen	Benefactor Schutzen
+scorcher	Del Perro Scorcher
+seacab	Hulls Seacab
+seaenchantress	Sea Enchantress
+seashark	Hydroblast
+seasparrow	Nagasaki Sea Sparrow
+sedna	Seashark Sedna
+sentinelclassic2	'85 Übermacht Sentinel
+sfb1000	Nagasaki SFB 1000
+shamal	Buckingham Shamal
+shasa	Calder Shasa
+shifter	Vapid Shifter
+shuttle	Progen Emerus stashed on Waxman Island by some car thieves. Comes with custom mods and a pearlescent finish.
+skivvy	Lure Predator L20S
+slamvan	Glitterbomb APOC
+sovereign107	@DaryaMets667
+speeder700gt	Speeder 700 GT
+speedo	Vapid Speedo
+sprayer	Sprayer
+spreader	Spreader
+spritz	Benefactor Spritz
+squalo	Shitzu Squalo
+stallion	'68 Classique Stallion
+stanier	'98 Vapid Stanier
+stanier55	'55 Vapid Stanier
+stanierg2	Vapid Stanier G2
+stockade	'99 Interstate Stockade
+sugoi	Dinka Sugoi
+sultan	Emperor Sultan
+sungrazer	'61 Sirius Sungrazer
+supervolito	SuperVolito
+swamp	@money_mane
+swift	Buckingham Swift
+taco	Brute Taco Van
+tailgater2	Obey Tailgater S
+tankercar	Tanker
+tao	Nagasaki Tao
+telehandler	TH42 Telehandler
+tempesta	Pegassi Tempesta
+thrax	Truffade Thrax
+tiptruck	@realestkingvc
+torlan	@Conn0r_McCall
+toros	Pegassi Toros
+towtruck	'80 Interstate Yankee
+tractor2	'99 Jack Sheepe Fieldmaster
+traileradvert	Advert Trailer
+trailerbaggage1	Baggage Trailer
+trailerbaggage2	Baggage Trailer
+trailerboats1	Boat Trailer
+trailerboats2	Boat Trailer
+trailerboats3	Boat Trailer
+trailerboats4	Boat Trailer
+trailerboats5	Boat Trailer
+trailerbox	Trailer
+trailercar	Trailer
+trailerfood	Trailer
+trailerfuel	Trailer
+trailergenerator	Trailer
+trailergooseneck	Gooseneck Trailer
+trailerjetfuel	Trailer
+trailerlivestock	Trailer
+trailermotorbike	Trailer
+trailers	Trailers
+trailersmall	Trailer
+trailersmoker	Trailer
+trailertip	Trailer
+traileruld1	Trailer
+traileruld2	Trailer
+trailerwyman	Wyman Trailer
+train	AML 205
+traincar2	AML C2
+transgressor	'67 Transgressor
+tribike	Endurex Aerobike
+trotter	'95 Willard Trotter
+tulip	'72 Declasse Tulip
+tulip2	'78 Declasse Tulip M-100
+valkyrie	Buckingham Valkyrie
+vamos	'74 Declasse Vamos
+vectre	Emperor Vectre
+verus	Dinka Verus
+vigero3	Declasse Vigero ZX Convertible
+vitello	Pegassi Vitello
+vivanite	Karin Vivanite
+volatus	Buckingham Volatus
+voyager	Voyager
+vstr	Albany V-STR
+walton	'81 Declasse Walton
+wastelander	HVY Wastelander
+wheelchair	Wheelchair
+willard	Transient
+windsor2	@Highsteppa_rolls
+woodland	'85 Schyster Woodland
+wymankitcar	Reynolds Kit Car
+xls	Benefactor XLS
+yakuruna	Calder Yakuruna
+yosemite	'67 Declasse Yosemite
+yosemite1500	Interstate Ambulance
+youga2	'74 Bravado Youga
+yougaxl	'79 Bravado Youga XL
+zion2	Übermacht APOC
+zombieb	Western Zombie Bobber
+zorrusso	Granforma Zorrusso
