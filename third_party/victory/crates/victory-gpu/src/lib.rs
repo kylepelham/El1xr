@@ -483,6 +483,8 @@ mod hot_shaders;
 #[cfg(windows)]
 mod hot_code;
 #[cfg(windows)]
+mod hot_cpu;
+#[cfg(windows)]
 mod hot_dll;
 #[cfg(windows)]
 mod live_console;
@@ -521,6 +523,8 @@ mod split_ccd;
 #[cfg(windows)]
 mod other_die;
 #[cfg(windows)]
+mod boot_offload;
+#[cfg(windows)]
 pub mod topology;
 #[cfg(windows)]
 pub mod priority;
@@ -551,6 +555,9 @@ mod table_cross;
 /// (cpuhot, #469) `VICTORY_TABLE_SHARED_CONSTANTS=1`: table constants in copies every list shares.
 #[cfg(windows)]
 mod shared_constants;
+/// (cpuhot, #469) `VICTORY_THREAD_TOP=1`: every thread by CPU a frame.
+#[cfg(windows)]
+mod thread_top;
 /// (cpuhot, #469) `VICTORY_BUFFER_VIEW_MEMO=1`: table buffer views found again without their look-up.
 #[cfg(windows)]
 mod buffer_view_memo;
@@ -579,6 +586,7 @@ mod held_wake;
 #[cfg(windows)]
 pub fn place_process() {
     ccd_place::place_process();
+    boot_offload::start();
 }
 
 #[cfg(windows)]

@@ -18,6 +18,7 @@ victory-pipeline.workspace = true
 victory-shader.workspace = true
 victory-core.workspace = true
 victory-menu-abi = { path = "../victory-menu-abi" }
+victory-cpu-kernels = { path = "../victory-cpu-kernels" }
 
 [dev-dependencies]
 tempfile.workspace = true

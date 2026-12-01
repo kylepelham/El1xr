@@ -139,6 +139,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_DSTORAGE_WORLD_BOOST", "Disk reads run at normal priority for a while after world entry."),
     ("VICTORY_DS_MARK", "Streamed writes are noted without opening the guards."),
     ("VICTORY_DUE_INDEX", "Indexes due texture slots by frame and orders them outside the queue lock."),
+    ("VICTORY_DXIL_KEEP_S", "Keeps shader DXIL a pipeline used this many seconds ago in RAM."),
     ("VICTORY_DYNAMIC_SLOTS", "More per-draw descriptor slots; ray tracing needs them for its builder."),
     ("VICTORY_EARLY_TEXTURES_MS", "Time budget per frame for early placed textures, in ms."),
     ("VICTORY_ENHANCED_BARRIER_GROUP", "Merges title enhanced barrier groups into one narrowed global barrier."),

@@ -485,8 +485,11 @@ impl HostPipeline {
                 shaders,
             );
         }
-        for (s, _) in &stages {
-            s.translated()?;
+        {
+            let _part = super::boot_waits::part(super::boot_waits::TRANSLATE);
+            for (s, _) in &stages {
+                s.translated()?;
+            }
         }
         let host = host()?;
 
@@ -663,10 +666,12 @@ impl HostPipeline {
                 }
             };
         // Held until the pipeline is made: the descriptions point into them.
+        let dxil_part = super::boot_waits::part(super::boot_waits::DXIL);
         let mut dxils: Vec<Arc<Vec<u8>>> = stages
             .iter()
             .map(|(s, _)| s.dxil())
             .collect::<Option<_>>()?;
+        drop(dxil_part);
         // `VICTORY_MESH_LINK=1`: a mesh program past 32 KiB of outputs, linked to its pixel program.
         if mesh.is_some()
             && let [(ms, _), (ps, _)] = &stages[..]

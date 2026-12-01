@@ -357,6 +357,8 @@ pub(crate) struct Translated {
     /// `VICTORY_DROP_DXIL=1` it is let go after each pipeline and translated
     /// again (the disk cache) when another needs it ([`Shader::dxil`]).
     dxil: Mutex<Option<Arc<Vec<u8>>>>,
+    /// When the DXIL was last used and let go (`VICTORY_DXIL_KEEP_S`, [`dxil_keep`]).
+    keep: dxil_keep::Stamp,
 }
 
 /// `VICTORY_DROP_DXIL=1` (off by default): shaders' host DXIL is let go once their pipeline is
@@ -407,7 +409,10 @@ pub(crate) fn library_is_mapped() -> bool {
 #[cfg(windows)]
 pub(crate) fn sweep_dxil_ahead() -> u64 {
     use std::sync::atomic::Ordering::Relaxed;
-    if !drop_dxil_ahead()
+    // (bootfast) `VICTORY_BOOT_KEEP_DXIL=1`: nothing before the world; after it, what was kept
+    // goes here even with `VICTORY_DROP_DXIL_AHEAD` off.
+    if boot_keep_dxil::keeping()
+        || !(drop_dxil_ahead() || (drop_dxil() && (boot_keep_dxil::on() || dxil_keep::on())))
         || crate::shader_cache::cache().is_none()
         || KEPT[3].load(Relaxed) == 0
     {
@@ -526,8 +531,11 @@ impl Shader {
         use std::sync::atomic::Ordering::Relaxed;
         let t = self.translated()?;
         let mut held = t.dxil.lock().unwrap_or_else(|e| e.into_inner());
+        t.keep.used();
         if held.is_none() {
+            let since = std::time::Instant::now();
             let again = reload(&self.container)?;
+            t.keep.read_back(since);
             DXIL_DROPS[1].fetch_add(1, Relaxed);
             DXIL_DROPS[2].fetch_add(again.len() as u64, Relaxed);
             KEPT[3].fetch_add(again.len() as u64, Relaxed);
@@ -542,7 +550,11 @@ impl Shader {
         let Some(Some(t)) = self.translated.get() else {
             return 0;
         };
-        if let Some(d) = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let mut held = t.dxil.lock().unwrap_or_else(|e| e.into_inner());
+        if held.is_some() && !t.keep.may_drop() {
+            return 0;
+        }
+        if let Some(d) = held.take() {
             let bytes = d.len() as u64;
             KEPT[3].fetch_sub(bytes, Relaxed);
             DXIL_DROPS[0].fetch_add(bytes, Relaxed);
@@ -554,7 +566,7 @@ impl Shader {
     /// With `VICTORY_DROP_DXIL=1`: lets the host DXIL go (a pipeline being made holds its own
     /// `Arc` until it is done).
     pub(crate) fn release_dxil(&self) {
-        if !drop_dxil() {
+        if !drop_dxil() || boot_keep_dxil::keeping() {
             return;
         }
         self.release_dxil_inner();
@@ -564,7 +576,7 @@ impl Shader {
     /// after translate-ahead or a refused pipeline so it does not stay resident in RAM.
     pub(crate) fn release_dxil_ahead(&self) {
         use std::sync::atomic::Ordering::Relaxed;
-        if !drop_dxil_ahead() || crate::shader_cache::cache().is_none() {
+        if !drop_dxil_ahead() || crate::shader_cache::cache().is_none() || boot_keep_dxil::keeping() {
             return;
         }
         let n = self.release_dxil_inner();
@@ -733,6 +745,7 @@ fn translate(
         memory_stores,
         raw_memory,
         dxil,
+        keep: Default::default(),
     })
 }
 
@@ -2061,6 +2074,8 @@ pub(crate) fn translation_fresh() {
     make::translation_fresh();
 }
 #[cfg(windows)]
+mod boot_waits;
+#[cfg(windows)]
 mod eager;
 #[cfg(windows)]
 mod recipe;
@@ -2070,6 +2085,11 @@ mod pso_canon;
 pub use recipe::{Warmed as RecipesWarmed, warm as warm_recipes};
 #[cfg(windows)]
 mod translate_ahead;
+#[cfg(windows)]
+mod boot_keep_dxil;
+/// (memcut #190) `VICTORY_DXIL_KEEP_S`: DXIL used lately is not let go.
+#[cfg(windows)]
+pub(crate) mod dxil_keep;
 
 /// Lets the pipeline library's mapped file go from memory when no pipeline
 /// has loaded for a while (`library::trim`); called by the host's sweep.
@@ -2381,6 +2401,7 @@ mod tests {
             memory_stores: false,
             raw_memory: false,
             dxil: Mutex::new(Some(Arc::new(dxil))),
+            keep: Default::default(),
         }));
         let shader = Shader {
             stage: "compute",
