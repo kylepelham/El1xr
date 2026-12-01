@@ -115,7 +115,8 @@ def read_log_text(path: Path) -> str:
 
 
 def resolve_game_dir(explicit: str | None) -> Path:
-    candidates = [explicit, os.environ.get("VICTORY_GAME_DIR"), "E:/Gta6/Game"]
+    # The game moved to C:/Gta6Game on 2026-12-01 (VICTORY_GAME_DIR); E:/Gta6/Game is the old place.
+    candidates = [explicit, os.environ.get("VICTORY_GAME_DIR"), "C:/Gta6Game", "E:/Gta6/Game"]
     for item in candidates:
         if not item:
             continue
@@ -1282,6 +1283,28 @@ def _ask_session(args: argparse.Namespace) -> dict | None:
             **({"profile": profile} if profile != "release" else {})}
 
 
+# Pinned by default for an fps question that places the player (2026-12-01: the same dock spot drew 3.7k-6.9k draws
+# a frame from one launch to the next, 13-19 fps): noon with the clock frozen, and a fixed heading when the teleport
+# gives none. The weather cannot be pinned on this build: `weather=` fails "not found: weather setter".
+PIN_TIME = "time=12:00;freeze=1"
+PIN_HEADING = 0.0
+
+
+def pin_scene(script: str | None) -> str | None:
+    """`script` with noon, a frozen clock and a heading added when it teleports and does not set them."""
+    if not script or not dev_serve.teleports(script):
+        return script
+    steps = [p.partition("@")[0].strip() for p in script.split(";") if p.strip()]
+    names = {s.split("=", 1)[0].strip().lower() for s in steps}
+    add = []
+    if "time" not in names:
+        add.append(PIN_TIME if not names & {"freeze", "pause"} else "time=12:00")
+    tele = [s for s in steps if s.split("=", 1)[0].strip().lower() in ("teleport", "tp")]
+    if "heading" not in names and "spot" not in names and all(len(s.split("=", 1)[1].split(",")) < 4 for s in tele):
+        add.append(f"heading={PIN_HEADING:g}")
+    return dev_trainer.join_scripts(script, ";".join(add)) if add else script
+
+
 def _pair_answer(pair_id: str) -> int:
     """`ask --pair-result ID`: the pair's launches so far and its verdict (exit 2 while any is pending)."""
     manifest = dev_pair.read_manifest(SERVE_DIR, pair_id)
@@ -1380,6 +1403,9 @@ def cmd_ask(args: argparse.Namespace) -> int:
         if args.spot:
             text = dev_trainer.spots_file().read_text(encoding="utf-8") if dev_trainer.spots_file().is_file() else None
             script = dev_trainer.join_scripts(dev_trainer.spot_script(args.spot, text, at=0.0), script)
+        fps_question = (args.measure > 0 and not args.no_measure) or args.abab or args.pair
+        if fps_question and not args.no_pin:
+            script = pin_scene(script)
         sets = parse_overrides(args.set)
         snap = args.snap or (not args.no_snap and not args.snaps)
         abab = None
@@ -2569,6 +2595,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_ask.add_argument("--no-snap", action="store_true", help="No PNG: every request answers with one as proof unless this is given.")
     p_ask.add_argument("--measure", type=float, default=0.0, metavar="S",
                        help="Measure S s of pacing windows (none unless given: a visual or diag question needs none).")
+    p_ask.add_argument("--no-pin", action="store_true",
+                       help="An fps question (--measure/--abab/--pair) that teleports gets time=12:00;freeze=1 and "
+                            "heading=0 unless its script sets them; this leaves them out.")
     p_ask.add_argument("--no-measure", action="store_true",
                        help="No measure phase, even with --measure (for wrappers that add one; SPEED.md 4).")
     p_ask.add_argument("--timeout", type=float, default=900.0, help="Give up after this long (queue wait included).")

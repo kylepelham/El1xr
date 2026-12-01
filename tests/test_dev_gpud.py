@@ -3061,3 +3061,43 @@ def test_a_game_that_stops_presenting_ends_the_launch_fails_the_request_and_coun
     s, _ = serve_server(tmp_path / "boot", ready=False)
     mon = dev_gpud.Monitor(s, None, commit_free=lambda: None)
     assert mon.feed("loading\n", 100.0) is None, "before the world: boot and loading are not watched"
+
+
+def test_fps_questions_pin_noon_and_a_heading_and_measure_only_once_the_spot_is_steady(tmp_path, monkeypatch, capsys):
+    dev = load_dev()
+    assert dev.pin_scene("teleport=1,2,3") == "teleport=1,2,3;time=12:00;freeze=1;heading=0"
+    assert dev.pin_scene("teleport=1,2,3,90;time=18:00") == "teleport=1,2,3,90;time=18:00"
+    assert dev.pin_scene("spot=dock;freeze=1") == "spot=dock;freeze=1;time=12:00"
+    assert dev.pin_scene("weapon=x") == "weapon=x" and dev.pin_scene(None) is None
+    root = tmp_path / "serve"
+    monkeypatch.setattr(dev, "SERVE_DIR", root)
+
+    def asked(*argv):
+        assert dev.main(["ask", "--teleport=1,2,3", "--submit", *argv]) == 0
+        rid = capsys.readouterr().out.strip().splitlines()[-1]
+        q = root / "queue" / f"{rid}.json"
+        script = json.loads(q.read_text())["script"]
+        q.unlink()
+        return script
+    assert asked("--measure", "30").endswith("time=12:00;freeze=1;heading=0")
+    assert asked() == "teleport=1,2,3", "a visual question is left as asked"
+    assert asked("--measure", "30", "--no-pin") == "teleport=1,2,3"
+    from test_dev_serve import server as serve_server
+    s, _ = serve_server(tmp_path / "s")
+    game = Game(tmp_path / "s" / "serve")
+    r = submit(tmp_path / "s" / "serve", settle="none", measure=10)
+    s.feed(window(), 30.0)
+    ds = "INFO victory_hle::modules::dstorage: dstorage: last 1.8 s requests=900 mb_per_s={} busy_workers=1\n"
+    s.feed(ds.format(180.0) + game.answer(), 31.0)
+    assert s.job.phase == "steady", "streaming 180 MB/s: not measured yet"
+    s.feed(ds.format(150.0), 33.0)
+    s.feed(ds.format(4.0), 35.0)
+    assert s.job.phase == "steady"
+    s.feed("", 36.1)
+    game.answer()
+    assert s.job.phase == "measure" and s.job.result["steady_wait_s"] == 5.1, "3 s after the last busy line"
+    s.feed("INFO victory_gpu::pipeline: shader translated stage=pixel hash=1\n" + pace(), 41.0)
+    s.feed(pace(), 46.0)
+    s.feed("", 47.0)
+    res = result(tmp_path / "s" / "serve", r["id"])
+    assert res["ok"] and res["measure_busy"] == {"translated": 1, "streaming_lines": 0}
