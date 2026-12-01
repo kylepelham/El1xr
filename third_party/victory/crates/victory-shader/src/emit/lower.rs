@@ -96,6 +96,8 @@ pub(super) mod halves;
 pub(super) mod f16_round;
 #[path = "fma16.rs"]
 pub(super) mod fma16;
+#[path = "interp16.rs"]
+pub(super) mod interp16;
 
 /// Infinities held at ±65504 by the NaN scrub, colours held to the HDR range
 /// (`VICTORY_NAN_SCRUB_INF=1`, `VICTORY_HDR_CLAMP`).
@@ -1148,7 +1150,8 @@ impl<'a> Lower<'a> {
             // threads in a row; the caller has checked that the console's waves are full
             let waves = cs.threads.iter().product::<u32>().div_ceil(64);
             s.threads = Some([32 * waves, 1, 1]);
-            lds_dwords = cs.lds_bytes() / 4;
+            // (`VICTORY_LDS_BOUNDS_EXEMPT`: a face program's grows.)
+            lds_dwords = super::face_lds::dwords(cs.lds_bytes() / 4);
             s.lds_dwords = lds_dwords;
             if waves > 1 {
                 // `wave_base`'s counter: a dword past the program's LDS, or the program's
@@ -1161,7 +1164,8 @@ impl<'a> Lower<'a> {
             s.wave_size = Some(32);
         } else if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
-            lds_dwords = cs.lds_bytes() / 4;
+            // (`VICTORY_LDS_BOUNDS_EXEMPT`: a face program's grows.)
+            lds_dwords = super::face_lds::dwords(cs.lds_bytes() / 4);
             s.lds_dwords = lds_dwords;
             // Code reading other lanes needs the console's wave size and
             // lane order; so do lane masks read as numbers, and LDS shared
@@ -8002,8 +8006,13 @@ impl<'a> Lower<'a> {
                     self.as_int(f)
                 } else if f16 {
                     let f = half(self, h)?.ok_or("a packed input half no element holds")?;
-                    let lo = to_f16(self, f);
-                    self.low_half(inst, reg, lo)
+                    if interp16::on() {
+                        // `VICTORY_INTERP_F16_OPSEL`: op_sel[3], omod and clamp.
+                        self.interp_half(inst, reg, f)
+                    } else {
+                        let lo = to_f16(self, f);
+                        self.low_half(inst, reg, lo)
+                    }
                 } else if matches!(eval, Eval::Mode(1)) {
                     // The whole dword of a flat input: both halves.
                     let h = 2 * attribute.channel;

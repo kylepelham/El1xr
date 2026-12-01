@@ -266,6 +266,7 @@ pub extern "system" fn CreateFileW(
     template: Handle,
 ) -> Handle {
     let p = wide(path);
+    note_write(p.1.as_deref(), access);
     host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
         p.ptr(),
         access,
@@ -307,6 +308,7 @@ pub extern "system" fn CreateFileA(
 ) -> Handle {
     match narrow(path) {
         Some(p) => {
+            note_write(Some(&p), access);
             host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
                 p.as_ptr(),
                 access,
@@ -331,6 +333,20 @@ pub extern "system" fn CreateFileA(
     }
 }
 
+/// (photomode #502) An open for writing of a title file on a virtual drive (`host`, with its
+/// NUL) goes to [`super::photo`], which looks for photos in it with `VICTORY_PHOTO_SAVE=1`.
+fn note_write(host: Option<&[u16]>, access: u32) {
+    const WRITES: u32 = 0x4000_0000 | 0x1000_0000 | 0x2 | 0x4; // GENERIC_WRITE, GENERIC_ALL, FILE_WRITE_DATA, FILE_APPEND_DATA
+    if let Some(host) = host
+        && access & WRITES != 0
+        && super::photo::enabled()
+    {
+        use std::os::windows::ffi::OsStringExt;
+        let host = host.strip_suffix(&[0]).unwrap_or(host);
+        super::photo::note_file_write(Path::new(&std::ffi::OsString::from_wide(host)));
+    }
+}
+
 /// Used by Bink.
 pub extern "system" fn CreateFile2(
     path: *const u16,
@@ -340,6 +356,7 @@ pub extern "system" fn CreateFile2(
     params: *const c_void,
 ) -> Handle {
     let p = wide(path);
+    note_write(p.1.as_deref(), access);
     host!("kernel32.dll", "CreateFile2": extern "system" fn(*const u16, u32, u32, u32, *const c_void) -> Handle)(
         p.ptr(),
         access,

@@ -233,7 +233,7 @@ impl super::HostHeap {
     /// `VICTORY_FLICKER_KEEP` it forgets its view but keeps showing it for a
     /// while (true: the caller leaves it); else false and the caller makes
     /// it null.
-    pub(super) fn stale_kept(&self, made: &mut [u64], index: u32) -> bool {
+    pub(super) fn stale_kept(&self, made: &mut super::made_stripes::MadeLock<'_>, index: u32) -> bool {
         let Some(&key) = made.get(index as usize) else {
             return false;
         };
@@ -262,7 +262,7 @@ impl super::HostHeap {
 
     /// [`super::HostHeap::stale_kept`] with the switch on: slot `index`
     /// keeps its view until frame and time `(frame, ms)` and submission `after`.
-    fn hold_stale(&self, made: &mut [u64], index: u32, (frame, ms): (u64, u64), after: u64) -> bool {
+    fn hold_stale(&self, made: &mut super::made_stripes::MadeLock<'_>, index: u32, (frame, ms): (u64, u64), after: u64) -> bool {
         let key = made[index as usize];
         let raw = self.kept.get(index as usize).and_then(|k| {
             k.lock()
@@ -472,7 +472,8 @@ mod tests {
         let (a, _) = host.upload_buffer(256).unwrap();
         let (b, _) = host.upload_buffer(256).unwrap();
         let key = 7u64 << 32 | 9;
-        let mut made = vec![0u64; 8];
+        let records = crate::descriptor::host::made_stripes::Made::one(8);
+        let mut made = records.lock().unwrap();
         for i in [1, 2] {
             made[i] = key;
             heap.keep(i as u32, Some(if i == 1 { a.clone() } else { b.clone() }));
