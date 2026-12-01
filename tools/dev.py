@@ -43,6 +43,7 @@ import dev_stats
 import dev_throttle
 import dev_train
 import dev_gpud
+import dev_lanes
 import dev_seed
 import dev_serve
 import dev_session
@@ -643,12 +644,13 @@ class RoomRefused(ValueError):
 def _room(what: str) -> Iterator[None]:
     """Commit headroom for a game launch (`dev_throttle.make_room`), inside the gpu lock; refuses
     (`RoomRefused`) with under `game_phys_gb()` of physical RAM free (`ANYXBOXX_GAME_PHYS_GB=0` forces)."""
-    room = None if builds_free() else dev_throttle.make_room(LOCKS_DIR, what, out=lambda line: print(line, flush=True))
+    room = None if builds_free() or dev_lanes.this_lane() == 2 else dev_throttle.make_room(LOCKS_DIR, what, out=lambda line: print(line, flush=True))
     if room is not None and room.free_gb is not None:
         short = f" SHORT of {room.need_gb:g} GB" if room.free_gb < room.need_gb else ""
         print(f"DEV {what}: commit free {room.free_gb:.1f} GB before launch (waited {room.waited_s:.0f}s, "
               f"preempted {room.preempted} builds){short}", flush=True)
-    phys, need = dev_throttle.phys_free_gb(), dev_throttle.game_phys_gb()
+    phys, need = dev_throttle.phys_free_gb(), (dev_lanes.lane2_phys_gb() if dev_lanes.this_lane() == 2
+                                               else dev_throttle.game_phys_gb())
     if phys is not None:
         print(f"DEV {what}: ram line: PC free {phys:.1f} GB before launch (need {need:g} GB)", flush=True)
         if phys < need:
@@ -1434,6 +1436,8 @@ def cmd_ask(args: argparse.Namespace) -> int:
         return 1
     if getattr(args, "for_job", None):
         req["for"] = args.for_job
+    if getattr(args, "lane", None):
+        req["lane"] = args.lane
     full = dev_serve.queue_full(SERVE_DIR, req["job"], req.get("for"))
     if full:
         print(f"error: {full}")
@@ -1554,6 +1558,14 @@ def _quiet(args: argparse.Namespace, what: str) -> Iterator[None]:
     the builds already going at idle priority, until the run ends."""
     quiet = getattr(args, "quiet", False)
     tag = f"{JOB or 'main'}:{'quiet' if quiet else 'run'}-{what}"
+    if dev_lanes.this_lane() == 2:
+        # The second game (dev_lanes): lane 1 owns the build slots and moves builds aside; this game on the CCD
+        # lane 1's game leaves (ANYXBOXX_SPLIT_CCD), at normal priority.
+        with dev_throttle.game_on_vcache(cpus=dev_throttle.ccd_cpus()[1]) as mine:
+            print(f"DEV {what}: lane 2: the game on CPUs {mine[0]}-{mine[-1]}" if mine else
+                  f"DEV {what}: lane 2: the game on every CPU", flush=True)
+            yield
+        return
     dev_throttle.resume_stale_builds(LOCKS_DIR, check_gpu_lock=False, out=lambda line: print(line, flush=True))
     if dev_throttle.split_ccd() and not quiet:
         # Opt-in (ANYXBOXX_SPLIT_CCD=1): the game on the V-cache CCD, builds and tools on the other at their own
@@ -2604,6 +2616,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_ask.add_argument("--seconds", type=float, default=0.0, help="Session request: keep the launch at least S s.")
     p_ask.add_argument("--for", dest="for_job", metavar="JOB",
                        help="(coordinator) Ask on JOB's behalf: shown in --status and capped at 4 queued per JOB.")
+    p_ask.add_argument("--lane", type=int, choices=(1, 2),
+                       help="With two games on the card (ANYXBOXX_LANES=2): 2 lets the second game serve this request "
+                            "(it measures nothing), 1 keeps it on the first. Default: gpud decides (dev_lanes.lane2_ok).")
     p_ask.add_argument("--clean-exit", action="store_true",
                        help="Session request: its launch ends by the game's own exit (teardown, ~6 s), not killed once "
                             "the pipeline library is saved; for questions about the exit itself.")
@@ -2632,6 +2647,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_gpud = sub.add_parser("gpud", help="The one GPU owner: serves `dev.py ask` requests (tools/dev_gpud.py).")
     p_gpud.add_argument("--status", action="store_true", help="Session, build, queue with ETAs, last results.")
+    p_gpud.add_argument("--lane", type=int, choices=(1, 2), default=1,
+                        help="2: the second game's gpud (started by gpud itself under ANYXBOXX_LANES=2).")
     p_gpud.add_argument("--stop", action="store_true", help="Ask the running gpud to stop after the request in hand.")
     p_gpud.add_argument("--reload-tools", action="store_true",
                         help="Ask the running gpud to start again with the tools on disk at its next launch boundary "

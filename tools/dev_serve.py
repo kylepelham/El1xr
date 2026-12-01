@@ -651,6 +651,8 @@ class Server:
         # whose answer waits for the end of its launch (`defer(result, req) -> bool`: True when it took it); and a
         # failed request put back in the queue instead of answered (`requeue(result, req) -> bool`: True when it did).
         self.pick = None
+        # Called with a request's id once this server took it (lane 2 marks what it holds: dev_lanes).
+        self.claimed = None
         self.should_end = None
         self.defer = None
         self.requeue = None
@@ -846,6 +848,8 @@ class Server:
                 req = json.loads(taken.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 continue
+            if self.claimed is not None:
+                self.claimed(req["id"])
             for old in self.d["inbox"].glob("*.out"):
                 old.unlink(missing_ok=True)
             self.seq += 1

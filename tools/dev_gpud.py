@@ -74,6 +74,7 @@ import dev_early
 import dev_fold
 import dev_gpudstat
 import dev_hold
+import dev_lanes
 import dev_serve
 import dev_session
 import dev_throttle
@@ -238,14 +239,54 @@ def rank(req: dict, now: float | None = None) -> tuple:
 
 
 def load_queue(root: Path, now: float | None = None) -> list[tuple[Path, dict]]:
-    """The queued (not taken) requests, in serving order; deferred ones (`deferred`) are left out."""
+    """The queued (not taken) requests, in serving order; deferred ones (`deferred`) are left out, and with two
+    lanes those that are the other lane's (`lane_view`)."""
     now = time.time() if now is None else now
     out = []
     for path in dev_serve.queued(root):
         req = dev_serve.read_json(path)
         if req is not None and not req.get("deferred"):
             out.append((path, req))
-    return sorted(out, key=lambda pr: rank(pr[1], now))
+    return lane_view(root, sorted(out, key=lambda pr: rank(pr[1], now)), now)
+
+
+# The train worktree of this gpud (`run_daemon`): group keys in `lane_view`.
+_TRAIN: list[Path] = [DEFAULT_TRAIN]
+
+
+def _key_list(key: tuple) -> list:
+    """A group key as status.json writes it (`session.key`)."""
+    return json.loads(json.dumps([key[0], key[1], [list(x) for x in key[2]], *key[3:]]))
+
+
+def lane_view(root: Path, q: list[tuple[Path, dict]], now: float | None = None) -> list[tuple[Path, dict]]:
+    """The queue as this lane sees it (dev_lanes). Lane 2: only `lane2_ok` requests, not of the group lane 1's launch
+    serves. Lane 1 with ANYXBOXX_LANES=2 while lane 2 takes requests: not the group lane 2 serves, and lane 2's
+    requests only when nothing else is queued. Otherwise everything."""
+    lane = dev_lanes.this_lane()
+    if lane == 1 and dev_lanes.lanes() < 2:
+        return q
+    if lane == 2:
+        other = dev_lanes.session_key(dev_serve.read_json(dev_lanes.main_root(root) / "status.json"))
+        mine = [(p, r) for p, r in q if dev_lanes.lane2_ok(r)]
+    else:
+        st = dev_lanes.lane2_taking(root, now)
+        if st is None:
+            return q
+        other = dev_lanes.session_key(st)
+        own = [(p, r) for p, r in q if not dev_lanes.lane2_ok(r)]
+        mine = own or q
+    if other is None:
+        return mine
+
+    def theirs(r: dict) -> bool:
+        if not is_session(r):
+            return False
+        try:
+            return _key_list(group_key(r, _TRAIN[0])) == other
+        except GpudError:
+            return False
+    return [(p, r) for p, r in mine if not theirs(r)]
 
 
 def pick_live(root: Path, paths: list[Path]) -> list[Path]:
@@ -665,6 +706,9 @@ def status_lines(root: Path, train: Path = DEFAULT_TRAIN, last: int = 5) -> list
     ]
     if st.get("train_pending"):
         lines.append(f"train build {st['train_pending']} waiting: taken at the next session boundary")
+    lane2 = dev_lanes.status_line(root)
+    if lane2:
+        lines.append(lane2)
     lines += dev_gpudstat.throughput_lines(root, st if alive else {}, [r for _, r in load_queue(root)])
     lines += dev_gpudstat.six_hour_lines(root, st if alive else {})
     lines += dev_gpudstat.boot_lines(root)
@@ -730,13 +774,15 @@ def bump(root: Path, rid: str, priority: str | None = None) -> bool:
     return True
 
 
-def recover(root: Path) -> list[str]:
+def recover(root: Path, skip: set[str] | frozenset = frozenset(), only: set[str] | None = None) -> list[str]:
     """Answers the requests a stopped daemon left in hand (`queue/*.taken`); their ids. One a group launch had
     already served (its whole live answer in `results/<id>/partial.json`, waiting for the launch's numbers) keeps
     that answer, ok or not, with a note (19:51: glassfix served ok, then marked failed when gpud stopped mid-group);
     only the one actually in hand is failed, keeping any live part."""
     out = []
     for taken in sorted((root / "queue").glob("*.taken")):
+        if taken.stem in skip or (only is not None and taken.stem not in only):
+            continue
         req = dev_serve.read_json(taken) or {"id": taken.stem}
         partial = dev_serve.read_json(root / "results" / req["id"] / "partial.json") or {}
         if (root / "results" / f"{req['id']}.json").exists():
@@ -959,6 +1005,10 @@ class Monitor:
             self.group.schedule.feed(text, elapsed, self.server)
         if self.boot is None:
             self._boot_watch(text, elapsed)
+        if getattr(self, "lane2_watch", False) and self.server.job is not None and fps_measuring(self.server):
+            res = self.server.job.result
+            res["lane2_game_while_measuring"] = bool(res.get("lane2_game_while_measuring")) or dev_lanes.lane2_has_game(
+                dev_lanes.main_root(self.server.root))
         if self.freeze is not None:
             self.freeze.want(self.freeze_fps and fps_measuring(self.server)
                              or self.freeze_boot and self.server.world_at is None and self.server.ended is None)
@@ -1360,13 +1410,68 @@ def start_blocker(root: Path, out=print, wait_s: float = START_WAIT_S, clock=tim
         sleep(1.0)
 
 
+# Lane 1's starter of lane 2 (dev_lanes.Spawner), kept across hand-overs to card tests.
+_SPAWNER: list = [None]
+# Lane 2 refused for RAM looks again after this long.
+LANE2_RAM_S = 30.0
+
+
+def _lane1_pid(main: Path):
+    """Lane 1's gpud pid: its status.json's while alive, else this process's parent (it started lane 2)."""
+    st = dev_serve.server_alive(main) or {}
+    return st.get("pid") or os.getppid()
+
+
+def _lane1_gone(main: Path, pid) -> str | None:
+    """Why lane 2 stops: lane 1 ended, or started again (`--reload-tools`; the new one starts a new lane 2)."""
+    st = dev_serve.read_json(main / "status.json") or {}
+    if st.get("pid") not in (None, pid) and time.time() - float(st.get("updated") or 0) <= dev_serve.ALIVE_S:
+        return f"lane 1 started again (gpud pid {pid} -> {st.get('pid')})"
+    if not pid_running(pid):
+        return f"lane 1 (gpud pid {pid}) ended"
+    return None
+
+
+def _lane2_hold(root: Path, main: Path, pid, facts: dict, launches: int, sleep=time.sleep) -> str | None:
+    """Lane 2 between launches: waits while lane 1 paused it or nothing is queued for it. Why it stops, or None to
+    launch."""
+    while True:
+        if (root / "stop").exists() or (main / "stop").exists():
+            return "stopped by a stop file"
+        why = _lane1_gone(main, pid)
+        if why:
+            return why
+        if dev_lanes.paused(root):
+            state = "lane 2 paused: lane 1 hands the card to card tests"
+        elif not load_queue(root):
+            state = "lane 2 idle: nothing queued for lane 2"
+        else:
+            return None
+        write_status(root, state, {**facts, "launch": launches})
+        sleep(dev_lanes.LOOK_S)
+
+
 def run_daemon(dev, args) -> int:
     """`dev.py gpud`: serve the queue until `--stop`, a fatal end or a driver reset. `dev` is tools/dev.py (its
     run_bench, gpu lock and paths)."""
+    lane2 = int(getattr(args, "lane", 1) or 1) == 2
     root = dev.SERVE_DIR
+    if lane2:
+        # The lane-2 gpud (dev_lanes): its own serve folder, logs and snaps; the game it starts knows it too.
+        os.environ[dev_lanes.LANE_ENV] = "2"
+        root = dev_lanes.setup_lane2(root)
+        dev.SERVE_DIR = root
+        dev.DEV_DIR = Path(dev.DEV_DIR) / dev_lanes.LANE2
+        Path(dev.DEV_DIR).mkdir(parents=True, exist_ok=True)
     d = dev_serve.dirs(root)
     train = Path(args.train)
+    _TRAIN[0] = train
     out = getattr(args, "out", None) or (lambda line: print(line, flush=True))
+    if lane2:
+        out0 = out
+
+        def out(line: str, out0=out0) -> None:
+            out0(line.replace("DEV gpud", "DEV gpud lane 2", 1))
     st = start_blocker(root, out)
     if st is not None:
         out(f"error: a server or gpud is alive already (pid {st.get('pid')}, {st.get('state')}): `dev.py gpud --status`")
@@ -1374,13 +1479,17 @@ def run_daemon(dev, args) -> int:
         return 1
     try:
         cli = dev.parse_overrides(args.override)
-        read_base_env(root / "base.env")
+        read_base_env(dev_lanes.main_root(root) / "base.env")
     except ValueError as exc:
         out(f"error: {exc}")
         out("DEV gpud FAIL reason=setup")
         return 1
-    for rid in recover(root):
+    held = (dict(only=set(dev_lanes.clear_held(root))) if lane2
+            else dict(skip=dev_lanes.held_by_lane2(root)))
+    for rid in recover(root, **held):
         out(f"DEV gpud: request {rid} was in hand when gpud last stopped: answered as failed")
+        if lane2:
+            (root / dev_lanes.HELD / rid).unlink(missing_ok=True)
     (root / "stop").unlink(missing_ok=True)
     (root / RELOAD).unlink(missing_ok=True)
     bins = Bins(root / "bin", train)
@@ -1395,7 +1504,12 @@ def run_daemon(dev, args) -> int:
         write_status(root, "stopped", {**base_facts, "stopped": why, "launch": launches})
         return code, why
 
-    while True:
+    if lane2:
+        # Lane 1 holds the gpu lock and hands the card to card tests (it pauses lane 2 first).
+        dev.GPU_LOCK_HELD = True
+        launches, rc, reason, bin_dir, _ = _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches,
+                                                  base_facts, stopped, ledger)
+    while not lane2:
         out(f"DEV gpud: waiting for the gpu file lock ({dev.LOCKS_DIR / 'gpu.lock'})")
         write_status(root, "waiting for the gpu lock", {**base_facts, "launch": launches})
         yield_tests = False
@@ -1410,10 +1524,11 @@ def run_daemon(dev, args) -> int:
         if not yield_tests:
             break
         _let_tests_run(dev, root, base_facts, launches, out)
+        dev_lanes.resume_lane2(root)
     if bin_dir is not None:
         prune(bins.root, {bin_dir})
     out(f"DEV gpud {'PASS' if rc == 0 else 'FAIL'} launches={launches} {reason}")
-    return rc
+    return rc if not (lane2 and rc == RELOAD_RC) else 0
 
 
 TESTS_CHECK_S = 10.0
@@ -1510,6 +1625,11 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
     known = getattr(bins, "known", None) or Known()
     bins.known = known
     kinds, seen = dev_fold.Kinds(), set()
+    lane2 = dev_lanes.this_lane() == 2
+    main = dev_lanes.main_root(root)
+    lane1_pid = _lane1_pid(main) if lane2 else None
+    if not lane2 and dev_lanes.lanes() == 2 and _SPAWNER[0] is None:
+        _SPAWNER[0] = dev_lanes.Spawner(main, Path(dev.DEV_DIR) / dev_lanes.LANE2 / "gpud_lane2.out", out=out)
 
     def fold_now() -> None:
         """Live restart switches of new session requests become per-request sets (dev_fold), unless --no-fold."""
@@ -1530,24 +1650,33 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
         if (root / "stop").exists():
             rc, reason = stopped("stopped by `dev.py gpud --stop`", 0, launches)
             break
+        if lane2:
+            dev_lanes.clear_held(root)
+            why_stop = _lane2_hold(root, main, lane1_pid, base_facts, launches)
+            if why_stop:
+                rc, reason = stopped(why_stop, 0, launches)
+                break
+        elif _SPAWNER[0] is not None:
+            _SPAWNER[0].ensure()
         if (root / RELOAD).exists():
             (root / RELOAD).unlink(missing_ok=True)
             out("DEV gpud: reloading its tools at this launch boundary (`dev.py gpud --reload-tools`); the queue stays")
             rc, reason = stopped("reloading tools", RELOAD_RC, launches)
             break
-        waiting = tests_waiting(dev)
+        waiting = [] if lane2 else tests_waiting(dev)
         if waiting:
             out(f"DEV gpud: card tests of pids {waiting} wait for the card (a gate or test): letting them run")
+            dev_lanes.pause_lane2(root, out)
             return launches, 0, "", bin_dir, True
-        for p, r, why in bad_requests(root, train):
+        for p, r, why in [] if lane2 else bad_requests(root, train):
             fail_request(root, r, why)
             p.unlink(missing_ok=True)
-        for p, r in too_long(root, args.recycle_s + 300):
+        for p, r in [] if lane2 else too_long(root, args.recycle_s + 300):
             fail_request(root, r, f"it could take {worst_s(r):.0f} s, longer than a base launch ({args.recycle_s:.0f} s): "
                                   "measure less, or send it as a session request (--seconds)")
             p.unlink(missing_ok=True)
         nxt = bins.next_train()
-        if nxt is not None:
+        if nxt is not None and not lane2:
             released, failed = release_deferred(root, nxt[0], nxt[1], known)
             for rid in released:
                 out(f"DEV gpud: deferred request {rid} queued again: {nxt[1]} knows its settings")
@@ -1562,7 +1691,7 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
             bin_dir = bins.for_build(Path(key[0]))
             # Each build adds a snapshot (exe + pdb): keep the newest KEEP_BINS at every boundary, not only at exit.
             prune(bins.root, {bin_dir} | ({bins.current_train} if bins.current_train else set()))
-            base_env = read_base_env(root / "base.env")
+            base_env = read_base_env(dev_lanes.main_root(root) / "base.env")
         except (GpudError, OSError) as exc:
             if kind == "group":
                 for p in pick_group(root, key, train):
@@ -1607,6 +1736,12 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
             "VICTORY_TRAINER_SCRIPT": overrides.get("VICTORY_TRAINER_SCRIPT") or dev_serve.BASE_SCRIPT,
             "VICTORY_PAD_SCRIPT": ";".join(p for p in pads if p),
         })
+        if lane2:
+            try:
+                overrides.setdefault("VICTORY_CACHE_DIR", str(dev_lanes.lane2_cache()))
+            except OSError as exc:
+                rc, reason = stopped(f"lane 2's cache folder cannot be made: {exc}", 1, launches)
+                break
         group = Group.of(root, key, train) if kind == "group" else None
         launches += 1
         log_path = dev.DEV_DIR / f"gpud_{launches}.log"
@@ -1629,7 +1764,7 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
             asks still hands over: it takes no request, then `base_end` ends it)."""
             if elapsed - checked.get("tests", -1e9) >= TESTS_CHECK_S:
                 checked["tests"] = elapsed
-                facts["tests_waiting"] = tests_waiting(dev)
+                facts["tests_waiting"] = [] if lane2 else tests_waiting(dev)
             up = elapsed - (server.world_at or elapsed)
             return bool(facts.get("tests_waiting")) and (up >= TESTS_MIN_UP_S or not load_queue(root))
 
@@ -1656,6 +1791,13 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
                 return f"train build {facts['train_pending']} waiting, idle {idle:.0f} s"
             if (root / RELOAD).exists() and idle >= SWAP_SOON_S:
                 return f"tools reload asked, idle {idle:.0f} s"
+            if lane2:
+                why2 = (("lane 1 paused lane 2" if dev_lanes.paused(root) else None)
+                        or _lane1_gone(main, lane1_pid)
+                        or (f"nothing queued for lane 2 for {idle:.0f} s"
+                            if idle >= dev_lanes.IDLE_S and not load_queue(root) else None))
+                if why2:
+                    return why2
             if elapsed >= args.recycle_s:
                 return f"recycled after {args.recycle_s:.0f} s"
             return None
@@ -1676,6 +1818,8 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
 
             def pick_in_group(paths, key=key, fit=fit, group=group) -> list[Path]:
                 fold_now()
+                if lane2 and dev_lanes.paused(root):
+                    return []
                 return [] if group.schedule.asked or (root / "stop").exists() else [
                     p for p in pick_group(root, key, train) if fit(dev_serve.read_json(p) or {})]
 
@@ -1684,6 +1828,8 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
             def group_end(el, group=group, fit=fit, stop_seen=stop_seen) -> str | None:
                 """A stop takes no new request but lets the served ones' --seconds, --snaps-at and --until run out
                 (at most STOP_GRACE_S): a stop is not a reason to answer a cut script ok."""
+                if lane2 and not group.owed(el) and (dev_lanes.paused(root) or _lane1_gone(main, lane1_pid)):
+                    return "lane 2 pauses (lane 1 paused it or went)"
                 if not (root / "stop").exists():
                     return "group served" if group.done(el, fit) else None
                 owed = group.owed(el)
@@ -1740,6 +1886,8 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
             server.requeue = requeue
             server.should_end = base_end
             server.idle_label = base_idle
+        if lane2:
+            server.claimed = lambda rid: dev_lanes.mark_held(root, rid)
         run = argparse.Namespace(**vars(args))
         run.save, run.seconds, run.monitor = key[1], int(cap), Monitor(server, group)
         run.launcher = Path(key[0]) / "tools" / "lancer_victory.ps1"
@@ -1751,8 +1899,9 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
         os.environ["CARGO_TARGET_DIR"] = str(bin_dir / "target")
         short_of_ram = None
         run.monitor.log_path = log_path
-        run.monitor.freeze_fps = dev_throttle.freeze_for_fps()
-        run.monitor.freeze_boot = dev_throttle.freeze_for_boot()
+        run.monitor.freeze_fps = dev_throttle.freeze_for_fps() and not lane2
+        run.monitor.freeze_boot = dev_throttle.freeze_for_boot() and not lane2
+        run.monitor.lane2_watch = not lane2 and dev_lanes.lanes() == 2
         if run.monitor.freeze_fps or run.monitor.freeze_boot:
             run.monitor.freeze = dev_throttle.FpsFreeze(dev.LOCKS_DIR / dev_throttle.SUSPENDED_STATE, out=out)
         try:
@@ -1767,6 +1916,12 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
                 os.environ.pop("CARGO_TARGET_DIR", None)
             else:
                 os.environ["CARGO_TARGET_DIR"] = old_target
+        if short_of_ram is not None and lane2:
+            # Lane 2 holds no build back for RAM (`wait_for_ram`): it looks again later.
+            out(f"DEV gpud: launch {launches} not started ({short_of_ram}); looking again in {LANE2_RAM_S:.0f} s")
+            write_status(root, "lane 2 waiting for RAM", {**base_facts, "launch": launches, "why": short_of_ram})
+            time.sleep(LANE2_RAM_S)
+            continue
         if short_of_ram is not None:
             # Not a crash: nothing started. No crash or empty-launch count; the same pick is tried again.
             out(f"DEV gpud: launch {launches} not started ({short_of_ram}); trying again once RAM is free "
