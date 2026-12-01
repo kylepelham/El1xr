@@ -1,6 +1,7 @@
 //! (hotswap #457) Lays the hot menu layer's draw list (`crate::hot_menu`, `VICTORY_HOT_MENU`) over
 //! the painted menu: positions in the panel's 1080-line units, a negative `y` from its foot, a
-//! width past the panel cut to it.
+//! width past the panel cut to it; a header item right-aligned in the header row, before the
+//! close button.
 
 use victory_menu_abi::Item;
 
@@ -30,6 +31,12 @@ pub(super) fn over(bm: &mut Bitmap, text: &Text, l: &Layout, title: &str) {
                 let (x0, y0) = at(*x, *y);
                 let font = usize::from(*font).min(super::draw::FONTS.len() - 1);
                 text.draw(bm, font, line, x0, y0, *rgb);
+            }
+            Item::Header { font, rgb, text: line } => {
+                let font = usize::from(*font).min(super::draw::FONTS.len() - 1);
+                let w = text.measure(font, line).0;
+                let x = (l.close.x - l.px(16.0) - w).max(p.x);
+                text.mid(bm, font, line, x, l.header, *rgb);
             }
         }
     }

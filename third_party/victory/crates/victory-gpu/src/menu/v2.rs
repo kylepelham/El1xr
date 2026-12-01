@@ -792,6 +792,15 @@ impl Nav {
                 if n == 0 {
                     return false;
                 }
+                #[cfg(windows)]
+                if let Some(i) = hot_view::cursor(self, &rows, menu.selected, action == Action::Up) {
+                    if i == menu.selected {
+                        return false;
+                    }
+                    menu.selected = i;
+                    self.fix_cursor(menu, model);
+                    return true;
+                }
                 let step = if action == Action::Up { n - 1 } else { 1 };
                 let mut i = menu.selected;
                 for _ in 0..n {

@@ -26,6 +26,7 @@ struct Dll {
     id: String,
     frame: abi::FrameFn,
     view: Option<abi::ViewFn>,
+    key: Option<abi::KeyFn>,
     free: abi::FreeFn,
 }
 
@@ -112,7 +113,18 @@ fn load(path: &Path) -> Result<&'static Dll, String> {
         .ok()
         .map(|f| unsafe { std::mem::transmute::<_, abi::ViewFn>(f) });
     let id = content.to_hex()[..16].to_owned();
-    let dll: &'static Dll = Box::leak(Box::new(Dll { id, frame, view, free }));
+    // SAFETY: as above.
+    let key = module
+        .export(abi::EXPORT_KEY)
+        .ok()
+        .map(|f| unsafe { std::mem::transmute::<_, abi::KeyFn>(f) });
+    let dll: &'static Dll = Box::leak(Box::new(Dll {
+        id,
+        frame,
+        view,
+        key,
+        free,
+    }));
     loaded.push((content, dll));
     Ok(dll)
 }
@@ -172,7 +184,7 @@ pub(crate) fn frame(title: &str) -> Option<Frame> {
             .items
             .iter()
             .filter_map(|i| match i {
-                abi::Item::Text { text, .. } => Some(text.as_str()),
+                abi::Item::Text { text, .. } | abi::Item::Header { text, .. } => Some(text.as_str()),
                 abi::Item::Fill { .. } => None,
             })
             .collect();
@@ -255,6 +267,40 @@ pub(crate) fn view(input: &abi::ViewIn) -> Option<abi::ViewOut> {
     }
 }
 
+/// The current layer's answer to a menu key (`None`: no layer, no key export, a key it leaves to
+/// the built-in menu, or an answer naming a row the cursor may not rest on, logged).
+pub(crate) fn key(input: &abi::KeyIn) -> Option<abi::KeyOut> {
+    if !on() {
+        return None;
+    }
+    let dll = (*CURRENT.read().unwrap_or_else(|e| e.into_inner()))?;
+    let f = dll.key?;
+    let bytes = input.encode();
+    let mut out = Out::EMPTY;
+    // SAFETY: as in `call`.
+    let (code, bytes) = unsafe {
+        let code = f(bytes.as_ptr(), bytes.len(), &mut out);
+        let bytes = out.to_vec();
+        (dll.free)(&mut out);
+        (code, bytes)
+    };
+    let answer = match code {
+        0 => abi::KeyOut::decode(&bytes).filter(|o| match o {
+            abi::KeyOut::Cursor(i) => input.selectable.get(*i as usize) == Some(&true),
+        }),
+        abi::KEY_BUILT_IN => return None,
+        _ => {
+            tracing::warn!(id = dll.id, error = %String::from_utf8_lossy(&bytes), "hot menu: the layer's key failed; the built-in menu handles it");
+            return None;
+        }
+    };
+    match &answer {
+        Some(abi::KeyOut::Cursor(i)) => tracing::info!(id = dll.id, page = input.page, key = ?input.key, from = input.cursor, to = i, "hot menu: cursor moved by the layer"),
+        None => tracing::warn!(id = dll.id, page = input.page, "hot menu: the layer's key answer is not a selectable row; the built-in menu handles it"),
+    }
+    answer
+}
+
 /// The (layer, page) pairs whose first layout was logged.
 static VIEWS_LOGGED: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 
@@ -334,6 +380,28 @@ mod tests {
             })
             .collect();
         assert_eq!(kept, [1, 0]);
-        assert_eq!(ask(&page("Weapons")).0, abi::VIEW_BUILT_IN);
+        assert_eq!(ask(&page("Settings")).0, abi::VIEW_BUILT_IN);
+        // Its key export moves the cursor over selectable rows and leaves Enter built in.
+        let k = first.key.expect("a key export");
+        let press = |key| {
+            let bytes = abi::KeyIn {
+                key,
+                page: "Weapons".into(),
+                depth: 1,
+                cursor: 0,
+                selectable: vec![true, false, true],
+            }
+            .encode();
+            let mut out = Out::EMPTY;
+            // SAFETY: as in `call`.
+            unsafe {
+                let code = k(bytes.as_ptr(), bytes.len(), &mut out);
+                let bytes = out.to_vec();
+                (first.free)(&mut out);
+                (code, abi::KeyOut::decode(&bytes))
+            }
+        };
+        assert_eq!(press(abi::Key::Down), (0, Some(abi::KeyOut::Cursor(2))));
+        assert_eq!(press(abi::Key::Enter).0, abi::KEY_BUILT_IN);
     }
 }

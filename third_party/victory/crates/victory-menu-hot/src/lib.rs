@@ -3,12 +3,15 @@
 //! unloaded) and calls [`victory_menu_frame`] each time the menu paints; each rebuild is loaded the
 //! same way. The ABI is `victory_menu_abi`'s: input and state in, a draw list, native calls and the
 //! new state out. This layer draws a strip at the foot of the menu with its label and how many
-//! paints it has seen in total (its state, kept across reloads), a row above the key hints, and
-//! lays out the menu pages in [`views`] (the menu v2's built-in rows in, their layout out).
+//! paints it has seen in total (its state, kept across reloads) in the header row, lays out the
+//! menu pages in [`views`] (the menu v2's built-in rows in, their layout out) and moves the
+//! cursor ([`keys`]: keys in, an action out).
 //!
 //! Build: `cargo build --profile hot-dll -p victory-menu-hot` (target/hot-dll/victory_menu_hot.dll).
 
-use victory_menu_abi::{self as abi, Frame, Input, Item, Out, ViewIn};
+use victory_menu_abi::{self as abi, Frame, Input, Item, KeyIn, Out, ViewIn};
+
+pub mod keys;
 
 pub mod views;
 
@@ -26,28 +29,13 @@ fn paints(state: &[u8]) -> u64 {
 /// One paint's answer.
 pub fn frame(input: &Input, state: &[u8]) -> Frame {
     let seen = paints(state) + 1;
-    let line = format!(
-        "{LABEL}  |  load {}  |  {seen} paints  |  natives: {}",
-        input.loads, input.natives
-    );
+    let line = format!("{LABEL}  \u{b7}  load {}  \u{b7}  {seen} paints", input.loads);
     Frame {
-        items: vec![
-            Item::Fill {
-                x: 0.0,
-                y: -70.0,
-                w: 1.0e6,
-                h: 34.0,
-                rgb: [0x1f, 0x14, 0x38],
-                alpha: 235,
-            },
-            Item::Text {
-                x: 28.0,
-                y: -64.0,
-                font: 3,
-                rgb: [0xd2, 0xca, 0xe2],
-                text: line,
-            },
-        ],
+        items: vec![Item::Header {
+            font: 6,
+            rgb: [0x9a, 0x90, 0xb0],
+            text: line,
+        }],
         calls: Vec::new(),
         state: seen.to_le_bytes().to_vec(),
     }
@@ -122,7 +110,28 @@ pub unsafe extern "C" fn victory_menu_view(input: *const u8, input_len: usize, o
 }
 
 /// # Safety
-/// `out` was filled by [`victory_menu_frame`] or [`victory_menu_view`].
+/// `input` names `input_len` bytes; `out` is writable; free it with [`victory_menu_free`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn victory_menu_key(input: *const u8, input_len: usize, out: *mut Out) -> i32 {
+    // SAFETY: the caller's.
+    let input = unsafe { bytes(input, input_len) };
+    let (code, bytes) = std::panic::catch_unwind(|| match KeyIn::decode(input) {
+        Some(input) => match keys::key(&input) {
+            Some(out) => (0, out.encode()),
+            None => (abi::KEY_BUILT_IN, Vec::new()),
+        },
+        None => (1, format!("hot menu: a key input of another ABI (this DLL: {})", abi::ABI).into_bytes()),
+    })
+    .unwrap_or_else(|_| (1, b"hot menu: the key panicked".to_vec()));
+    // SAFETY: the caller's.
+    if let Some(out) = unsafe { out.as_mut() } {
+        *out = Out::from_vec(bytes);
+    }
+    code
+}
+
+/// # Safety
+/// `out` was filled by [`victory_menu_frame`], [`victory_menu_view`] or [`victory_menu_key`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn victory_menu_free(out: *mut Out) {
     // SAFETY: the caller's.
@@ -145,8 +154,8 @@ mod tests {
         assert_eq!(paints(&first.state), 1);
         let second = frame(&input, &first.state);
         assert_eq!(paints(&second.state), 2);
-        let Item::Text { text, .. } = &second.items[1] else {
-            panic!("a text item")
+        let Item::Header { text, .. } = &second.items[0] else {
+            panic!("a header item")
         };
         assert!(
             text.starts_with(LABEL) && text.contains("2 paints") && text.contains("load 2"),
