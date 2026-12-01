@@ -150,6 +150,13 @@ impl State {
                                 u.lower_bound,
                                 floats(a, (n as usize).min(1024))
                             )),
+                            Some(View::Placed(false, res, view)) => {
+                                let (w, h, _, _) = crate::resource::find_facts::words_brief(&res);
+                                let m = u64::from(view[10]) | u64::from(view[11]) << 32;
+                                if h <= 1 && w <= 2048 && m != 0 {
+                                    out.push(format!("t{}@{m:#x}: {}", u.lower_bound, floats(m, w as usize)));
+                                }
+                            }
                             Some(View::Shader(r, _)) => {
                                 if let Some((m, w, h, _, _)) = object_brief(r as This)
                                     && h <= 1
