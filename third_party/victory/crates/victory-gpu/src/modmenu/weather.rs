@@ -55,7 +55,8 @@ pub const HOLD_VAR: &str = "VICTORY_TRAINER_WEATHER_HOLD";
 /// `VICTORY_TRAINER_WEATHER_HOLD=1` (Live): a set weather is held: overrides cleared, set now and
 /// persisting, and the cycle frozen there, so launches compared at one spot see one sky.
 pub fn hold() -> bool {
-    victory_core::settings::live_var(HOLD_VAR).is_some_and(|v| v.trim() == "1")
+    victory_core::settings::live_var("VICTORY_TRAINER_WEATHER_HOLD")
+        .is_some_and(|v| v.trim() == "1")
 }
 
 /// Whether a hold froze the cycle (unfrozen by the next set without the hold).
