@@ -194,25 +194,52 @@ pub fn windows(pid: u32) -> (usize, usize) {
 mod tests {
     use super::*;
 
+    /// The child's first line: it has started and goes on to wait at `pause`.
+    const READY: &str = "freezeguard-child-ready";
+    /// ERROR_PARTIAL_COPY: a read of a process still starting (or changing) came back short.
+    const PARTIAL_COPY: &str = "(os error 299)";
+
+    /// A dump of `pid`, again on a short read for at most 60 s: a loaded machine (the train
+    /// gate beside builds) slows the child's start and its memory moves under the reads.
+    fn dump_when_settled(pid: u32, path: &Path) -> Result<String, String> {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            match minidump(pid, path) {
+                Err(e) if e.contains(PARTIAL_COPY) && std::time::Instant::now() < until => {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+                said => return said,
+            }
+        }
+    }
+
     #[test]
     fn a_live_process_is_dumped_with_its_threads_and_ended() {
+        use std::io::BufRead;
         let mut child = std::process::Command::new("cmd")
-            .args(["/c", "pause"])
+            .args(["/c", &format!("echo {READY}& pause")])
             .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
             .spawn()
             .unwrap();
+        // Readiness from the child itself rather than a time: its first line comes once it runs.
+        let mut first = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut first)
+            .unwrap();
+        assert_eq!(first.trim(), READY);
         let pid = child.id();
         assert!(alive(pid));
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("game.dmp");
-        let said = minidump(pid, &path).unwrap();
+        let said = dump_when_settled(pid, &path).unwrap();
         assert!(said.contains("MB"), "{said}");
         let bytes = std::fs::read(&path).unwrap();
         assert_eq!(&bytes[..4], b"MDMP");
         assert!(memory(pid).contains(&format!("game {pid}: working set")));
         kill(pid).unwrap();
         child.wait().unwrap();
+        // `child` keeps its handle open to the end, so the id cannot go to another process.
         assert!(!alive(pid));
         assert!(minidump(pid, &path).is_err());
     }
