@@ -2988,7 +2988,8 @@ def test_each_boot_records_its_dstorage_rate_and_disk_writes_and_status_sums_the
     mon.feed(ds.format(66.0) + "INFO x: shaders from the cache and translated before the world's first frame "
              "cached=1 translated=0\n", 40.0)
     assert events == ["suspend", "resume"], "resumed at the world"
-    assert mon.boot == {"world_s": 40.0, "dstorage_mbs": 60.0, "disk_write_mbs": 50.0, "disk_read_mbs": 1.0}
+    assert mon.boot == {"world_s": 40.0, "dstorage_mbs": 60.0, "disk_write_mbs": 50.0, "disk_read_mbs": 1.0,
+                        "read_slowest_ms": None, "others_cores": None, "top_other": None, "free_gb_min": None}
     root = tmp_path / "serve"
     now = time.time()
     rows = [{"kind": "boot", "t": now - 60, "world_s": w, "dstorage_mbs": m, "disk_write_mbs": x}
@@ -3076,3 +3077,34 @@ def test_fps_questions_pin_noon_and_a_heading_and_measure_only_once_the_spot_is_
     s.feed("", 47.0)
     res = result(tmp_path / "s" / "serve", r["id"])
     assert res["ok"] and res["measure_busy"] == {"translated": 1, "streaming_lines": 0}
+
+
+def test_the_boot_facts_read_the_coloured_game_log_and_name_what_loaded_the_machine(tmp_path, monkeypatch):
+    """gpud's boot lines said dstorage_mbs null for every boot: the game log's ANSI colours hid the dstorage line.
+    gpud_9 (2026-12-01 00:48, 150 s to the world): a python at 21-23 cores, dstorage's slowest read 4.8 s."""
+    import dev_gpudstat
+    from test_dev_serve import server as serve_server
+    monkeypatch.setattr(dev_gpud, "_disk_io", lambda: None)
+    s, _ = serve_server(tmp_path, ready=False)
+    mon = dev_gpud.Monitor(s, None, commit_free=lambda: None)
+    c = "\x1b[2m2026-12-01T00:48:45Z\x1b[0m \x1b[32m INFO\x1b[0m \x1b[2mvictory_hle::modules::dstorage\x1b[0m\x1b[2m:\x1b[0m "
+    ds = c + "dstorage: last 1.0 s requests=5382 mb_per_s={} busy_workers=4.02 slowest_ms={} arrays_as_enqueued=0\n"
+    load = (c + "machine load: cpu 100% of 32 (ours 2% = 0.8 cores, others 98% = {} cores), clock 116% of nominal; "
+            "others by cores: [python {}, rustc 1.5, msedgewebview2 1.4]\n")
+    ram = c + "ram line: process working set 11766 MB, private 13256 MB; PC free {} MB, free commit 87186 MB; title\n"
+    mon.feed(ds.format(7.7, 4800) + load.format(31.2, 23.5) + ram.format(27703), 10.0)
+    mon.feed(ds.format(11.3, 5036) + load.format(30.0, 21.5) + ram.format(26000) + ds.format(20.0, 4000), 20.0)
+    mon.feed(c + "shaders from the cache and translated before the world's first frame cached=1 translated=0\n", 150.0)
+    assert mon.boot == {"world_s": 150.0, "dstorage_mbs": 11.3, "disk_write_mbs": None, "disk_read_mbs": None,
+                        "read_slowest_ms": 4800, "others_cores": 30.6, "top_other": "python 22.5",
+                        "free_gb_min": 25.4}
+    root = tmp_path / "serve"
+    now = time.time()
+    rows = [{"kind": "boot", "t": now - 60, "world_s": 20.0, "dstorage_mbs": 230.0, "read_slowest_ms": 40,
+             "others_cores": 10.0, "top_other": "rustc 2.0", "free_gb_min": 24.0},
+            {"kind": "boot", "t": now - 50, "world_s": 21.0, "dstorage_mbs": 210.0},
+            {"kind": "boot", "t": now - 30, **mon.boot}]
+    (root / "history.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    line = dev_gpudstat.boot_lines(root, now)[0]
+    assert line.endswith("; slowest read ms fast 40 slow 4800, other programs' cores fast 10 slow 31, PC free GB min "
+                         "fast 24 slow 25; slow boots led by: python 1"), line

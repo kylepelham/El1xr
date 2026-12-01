@@ -372,6 +372,9 @@ class _AsideProc(_SuspendProc):
             return self.prio
         self.prio = value
 
+    def cwd(self):
+        return self.info.get("cwd") or ""
+
 
 class _AsidePsutil(_SuspendPsutil):
     IDLE_PRIORITY_CLASS = "idle"
@@ -591,3 +594,24 @@ def test_stale_suspended_builds_recovery_and_cli_resume_builds(tmp_path, monkeyp
         assert dev.main(["resume-builds", "--force"]) == 0
         assert "DEV resume-builds PASS resumed=1 pids=801" in capsys.readouterr().out
         assert cargo.state == "running"
+
+
+def test_a_writers_python_goes_to_the_second_ccd_but_kyles_and_the_venvs_stay(monkeypatch):
+    """gpud_9 (2026-12-01 00:48): a python at 21-23 cores beside a boot on the V-cache CCD, 150 s to the world."""
+    monkeypatch.setenv("LOCALAPPDATA", r"C:\Users\Kyle\AppData\Local")
+    job = _AsideProc(601, "python.exe", r"C:\Python312\python.exe")
+    job.info["cwd"] = r"E:\Gta6\AnyXboxX-wt\hotswap"
+    script = _AsideProc(602, "python3.12.exe", r"C:\Python312\python3.12.exe")
+    script.info["cwd"] = r"E:\Gta6\AnyXboxX-coord\rtlight\dev"
+    coord = _AsideProc(603, "python.exe", r"E:\Gta6\AnyXboxX-coord\venv\Scripts\python.exe")
+    coord.info["cwd"] = "E:\\Gta6\\AnyXboxX-coord"
+    kyle = _AsideProc(604, "python.exe", r"C:\Python312\python.exe")
+    kyle.info["cwd"] = r"E:\Gta6\AnyXboxX"
+    hidden = _AsideProc(605, "python.exe", r"C:\Python312\python.exe")
+    ps = _AsidePsutil([job, script, coord, kyle, hidden])
+    with dev_throttle.builds_aside(ps, rescan_s=0, lower=False) as moved:
+        assert moved == 2
+        assert job.cpus == script.cpus == list(range(16, 32))
+        assert coord.cpus == kyle.cpus == hidden.cpus == list(range(32))
+        assert job.prio == "normal" and job.state == "running", "moved, never lowered or suspended"
+    assert job.cpus == script.cpus == list(range(32))

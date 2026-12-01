@@ -243,4 +243,20 @@ def boot_lines(root: Path, now: float | None = None, window_s: float = SIX_H_S) 
             f"{secs[min(len(secs) - 1, int(len(secs) * 0.9))]:.0f}; slow (>{SLOW_BOOT_S:.0f} s) {len(slow)}, "
             f"{slow_ds} of them reading dstorage under {SLOW_DSTORAGE_MBS:.0f} MB/s; median dstorage MB/s "
             f"fast {med(fast, 'dstorage_mbs')} slow {med(slow, 'dstorage_mbs')}, disk writes MB/s fast "
-            f"{med(fast, 'disk_write_mbs')} slow {med(slow, 'disk_write_mbs')}"]
+            f"{med(fast, 'disk_write_mbs')} slow {med(slow, 'disk_write_mbs')}" + _boot_load(fast, slow, med)]
+
+
+def _boot_load(fast: list[dict], slow: list[dict], med) -> str:
+    """The boot line's load part (`boot` lines from 2026-12-01 02:00 on): dstorage's slowest read, other programs'
+    cores, and which program led the others in the slow boots."""
+    if not any(b.get("others_cores") is not None for b in fast + slow):
+        return ""
+    tops: dict[str, int] = {}
+    for b in slow:
+        name = (b.get("top_other") or "").rpartition(" ")[0]
+        if name:
+            tops[name] = tops.get(name, 0) + 1
+    led = ", ".join(f"{k} {n}" for k, n in sorted(tops.items(), key=lambda kv: -kv[1])) or "none"
+    return (f"; slowest read ms fast {med(fast, 'read_slowest_ms')} slow {med(slow, 'read_slowest_ms')}, other "
+            f"programs' cores fast {med(fast, 'others_cores')} slow {med(slow, 'others_cores')}, PC free GB min fast "
+            f"{med(fast, 'free_gb_min')} slow {med(slow, 'free_gb_min')}; slow boots led by: {led}")

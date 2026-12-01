@@ -70,6 +70,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import dev_abab
+import dev_early
 import dev_fold
 import dev_gpudstat
 import dev_hold
@@ -880,7 +881,10 @@ class Group:
 FRAME_LINE_RE = re.compile(r"frame pacing: \d+ frames in|draws/frame, dropped")
 # No frame line this long after the world is up: the game stopped presenting (render watchdog, `Monitor._frozen`).
 FROZEN_S = 20.0
-DSTORAGE_RE = re.compile(r"dstorage: last [0-9.]+ s requests=\d+ mb_per_s=([0-9.]+)")
+DSTORAGE_RE = re.compile(r"dstorage: last [0-9.]+ s requests=\d+ mb_per_s=([0-9.]+)(?:.*?slowest_ms=(\d+))?")
+# The game's machine load line: other programs' cores and the biggest of them (`Monitor._boot_watch`).
+LOAD_RE = re.compile(r"machine load: .*?others \d+% = ([0-9.]+) cores.*?others by cores: \[([^\]]*)\]")
+PC_FREE_RE = re.compile(r"ram line: .*?PC free (\d+) MB")
 
 
 def _disk_io() -> tuple[int, int] | None:
@@ -922,6 +926,10 @@ class Monitor:
         self.freeze_boot = False
         # The boot's evidence (`boot_facts`): dstorage read rates and disk writes until the world.
         self.ds_mbs: list[float] = []
+        self.ds_slowest: list[int] = []
+        self.others: list[float] = []
+        self.other_cores: dict[str, float] = {}
+        self.free_mb: list[int] = []
         self.io0 = _disk_io()
         self.boot: dict | None = None
         # The render watchdog: when the last frame line (pacing window or host stats line) came.
@@ -976,8 +984,20 @@ class Monitor:
         return "frozen"
 
     def _boot_watch(self, text: str, elapsed: float) -> None:
+        """The boot's facts until the world: dstorage's rate and slowest read, other programs' cores and the biggest
+        of them, the PC's free RAM (the game log is coloured: the ANSI codes go first)."""
+        text = dev_early.ANSI_RE.sub("", text)
         for m in DSTORAGE_RE.finditer(text):
             self.ds_mbs.append(float(m.group(1)))
+            if m.group(2) is not None:
+                self.ds_slowest.append(int(m.group(2)))
+        for m in LOAD_RE.finditer(text):
+            self.others.append(float(m.group(1)))
+            for item in m.group(2).split(", "):
+                name, _, cores = item.rpartition(" ")
+                with contextlib.suppress(ValueError):
+                    self.other_cores[name] = self.other_cores.get(name, 0.0) + float(cores)
+        self.free_mb += [int(m.group(1)) for m in PC_FREE_RE.finditer(text)]
         world = self.server.world_at
         if world is None:
             return
@@ -988,7 +1008,19 @@ class Monitor:
         self.boot = {"world_s": round(world, 1),
                      "dstorage_mbs": round(statistics.median(self.ds_mbs), 1) if self.ds_mbs else None,
                      "disk_write_mbs": round(wrote / span, 1) if wrote is not None else None,
-                     "disk_read_mbs": round(read / span, 1) if read is not None else None}
+                     "disk_read_mbs": round(read / span, 1) if read is not None else None,
+                     "read_slowest_ms": statistics.median(self.ds_slowest) if self.ds_slowest else None,
+                     "others_cores": round(statistics.median(self.others), 1) if self.others else None,
+                     "top_other": self._top_other(),
+                     "free_gb_min": round(min(self.free_mb) / 1024, 1) if self.free_mb else None}
+
+    def _top_other(self) -> str | None:
+        """The other program with the most cores over the boot's load lines, as `name cores` (its mean)."""
+        named = {k: v for k, v in self.other_cores.items() if k}
+        if not named or not self.others:
+            return None
+        name = max(named, key=named.get)
+        return f"{name} {named[name] / len(self.others):.1f}"
 
     def close(self) -> None:
         if self.freeze is not None:
