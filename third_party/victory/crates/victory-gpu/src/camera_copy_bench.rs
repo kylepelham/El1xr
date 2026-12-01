@@ -15,7 +15,7 @@ fn hardware() -> Option<ID3D12Device> {
             .EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
             .ok()?;
         let mut device: Option<ID3D12Device> = None;
-        windows::Win32::Graphics::Direct3D12::D3D12CreateDevice(
+        crate::no_card::D3D12CreateDevice(
             &adapter,
             windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0,
             &mut device,
