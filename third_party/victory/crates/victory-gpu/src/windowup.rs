@@ -123,6 +123,10 @@ pub(crate) fn alloc(n: u64) -> Option<Chunk> {
             return Some(Chunk { slab, offset });
         }
     }
+    // (lowmem #463, `VICTORY_WINDOW_OVERFLOW_FLOOR_MB`) Short of commit: wait for the pool.
+    if crate::windowup_floor::holds_overflow() {
+        return None;
+    }
     let said = OVERFLOWS.fetch_add(1, Ordering::Relaxed) + 1;
     if said <= 16 || said.is_power_of_two() {
         tracing::warn!(
