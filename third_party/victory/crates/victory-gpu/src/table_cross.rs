@@ -62,6 +62,42 @@ static KEEP: Live = Live::new("VICTORY_TABLE_KEEP_FRAMES", |v| {
     v.and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0).min(16)
 });
 
+/// (round 20) `VICTORY_TABLE_KEEP_SEEN=1` (Live, off by default; with
+/// `VICTORY_TABLE_KEEP_FRAMES`): a table is made in slots of its own only when its key was made
+/// in an earlier frame too, so the kept slots go to tables bound frame after frame rather than
+/// to every new key (at the canal pier the cap of 65,536 slots stood full with ~3k new tables a
+/// frame).
+static SEEN_ON: Live = Live::flag("VICTORY_TABLE_KEEP_SEEN");
+
+/// Keys made and the last frame each was, per shard; cleared past [`SEEN_CAP`].
+static SEEN: LazyLock<[Mutex<HashMap<Key, u64>>; SHARDS]> =
+    LazyLock::new(|| std::array::from_fn(|_| Mutex::new(HashMap::new())));
+const SEEN_CAP: usize = 16384;
+
+fn seen_on() -> bool {
+    #[cfg(test)]
+    if FORCED_SEEN.get() {
+        return true;
+    }
+    SEEN_ON.get_bool()
+}
+
+/// Whether `key` was made in an earlier frame; notes it made in this one.
+fn seen_before(key: &Key) -> bool {
+    let frame = now();
+    let mut seen = SEEN[shard(key)].lock().unwrap_or_else(|e| e.into_inner());
+    if seen.len() >= SEEN_CAP {
+        seen.retain(|_, f| frame.saturating_sub(*f) <= keep_frames().max(1));
+        if seen.len() >= SEEN_CAP {
+            seen.clear();
+        }
+    }
+    match seen.insert(*key, frame) {
+        Some(f) => f < frame,
+        None => false,
+    }
+}
+
 /// The most dynamic slots the map holds for kept tables (of 262,144).
 const KEEP_CAP: u64 = 1 << 16;
 static KEPT_SLOTS: AtomicU64 = AtomicU64::new(0);
@@ -90,6 +126,8 @@ thread_local! {
     static FORCED_KINDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// `VICTORY_TABLE_KEEP_FRAMES` for this test thread only.
     static FORCED_KEEP: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// `VICTORY_TABLE_KEEP_SEEN` for this test thread only.
+    static FORCED_SEEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The presented frame as this test thread sees it.
     static TEST_FRAME: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
@@ -129,8 +167,12 @@ pub(crate) fn alloc_own(
     host: &crate::descriptor::host::HostHeap,
     n: u32,
     has_uav: bool,
+    key: &Key,
 ) -> Option<u32> {
     if has_uav || keep_frames() == 0 || KEPT_SLOTS.load(Relaxed) >= KEEP_CAP {
+        return None;
+    }
+    if seen_on() && !seen_before(key) {
         return None;
     }
     let first = host.dynamic(n)?;
