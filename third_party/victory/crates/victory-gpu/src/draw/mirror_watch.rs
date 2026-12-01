@@ -191,7 +191,7 @@ impl State {
     /// The composite's buffer views of title memory (its per-view constants and view record) as
     /// the GPU reads them: their host copies' bytes copied into a read-back buffer at this place
     /// in the list, logged once the list has run beside what the CPU held at record time.
-    fn mirror_watch_gpu_bytes(&self, list: &HostList, compute: bool) {
+    fn mirror_watch_gpu_bytes(&self, list: &HostList, compute: bool, light: bool) {
         use crate::descriptor::View;
         use victory_shader::{ResourceType, RootType};
         const SLOT: u64 = 2048;
@@ -212,14 +212,25 @@ impl State {
                 let Some(&Root::Table(table)) = roots.get(usize::from(u.slot)) else {
                     continue;
                 };
-                if let Some(View::Placed(false, res, view)) =
-                    crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)
-                {
-                    let (w, h, _, _) = crate::resource::find_facts::words_brief(&res);
-                    let m = u64::from(view[10]) | u64::from(view[11]) << 32;
-                    if h <= 1 && (64..=SLOT).contains(&w) && m != 0 {
-                        reads.push((u.lower_bound, m, w));
+                match crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4) {
+                    Some(View::Placed(false, res, view)) => {
+                        let (w, h, _, _) = crate::resource::find_facts::words_brief(&res);
+                        let m = u64::from(view[10]) | u64::from(view[11]) << 32;
+                        if h <= 1 && (64..=SLOT).contains(&w) && m != 0 {
+                            reads.push((u.lower_bound, m, w));
+                        }
                     }
+                    // The mirror lighting's small buffers (its exposure, 16 bytes).
+                    Some(View::Shader(r, _)) if light => {
+                        if let Some((m, w, h, _, _)) = crate::resource::find_facts::object_brief(r as This)
+                            && h <= 1
+                            && (16..=64).contains(&w)
+                            && m != 0
+                        {
+                            reads.push((u.lower_bound, m, w));
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -357,8 +368,11 @@ impl State {
         let Some((kind, compute)) = self.mirror_watch_kind() else {
             return;
         };
-        if ran && kind == "composite" && crate::mirror_watch::gpu_bytes_due(crate::frame::current()) {
-            self.mirror_watch_gpu_bytes(list, compute);
+        if ran
+            && (kind == "composite" || kind == "light")
+            && crate::mirror_watch::gpu_bytes_due(crate::frame::current())
+        {
+            self.mirror_watch_gpu_bytes(list, compute, kind == "light");
         }
         let why = crate::drop_why::why_now();
         crate::mirror_watch::note(crate::frame::current(), kind, ran, why, || {
