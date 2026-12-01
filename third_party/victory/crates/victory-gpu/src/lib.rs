@@ -72,6 +72,8 @@ mod refusal_relief;
 #[cfg(windows)]
 mod upload_survive;
 #[cfg(windows)]
+mod windowup_floor;
+#[cfg(windows)]
 mod stack_commit;
 #[cfg(windows)]
 mod buffer_ahead;
@@ -126,6 +128,8 @@ mod indirect_prof;
 mod table_miss;
 #[cfg(windows)]
 mod bake_watch;
+#[cfg(windows)]
+mod bake_whole;
 #[cfg(windows)]
 mod bake_why;
 #[cfg(windows)]
@@ -332,6 +336,8 @@ mod tile_args_watch;
 mod material_demand;
 #[cfg(windows)]
 mod char_keep;
+#[cfg(windows)]
+mod full_card_char;
 #[cfg(windows)]
 mod memory;
 #[cfg(windows)]

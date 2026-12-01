@@ -472,6 +472,8 @@ def build_launcher_command(
         # A controller switched on mid-batch hides the stand-in pad the Enter taps reach: tap A on it too
         # (b4c arm 15 sat 75 s on the title screen). -Override can still set it to 0.
         "$env:VICTORY_AUTO_A_PADS = '1';",
+        # (lowmem #463) The launcher's pre-start guard is for players: runs here end their own games.
+        "$env:EL1XR_GUARD = 'off';",
         "&",
         _ps_quote(str(launcher or LAUNCHER_PS1)),
         "-GameDir",

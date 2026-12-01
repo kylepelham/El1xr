@@ -266,7 +266,9 @@ def test_play_cmd_warms_once_per_version_then_starts_the_game(tmp_path, faux_vic
     for nom in ("game_scarlett_master.exe", "common.rpf", *lanceur.FICHIERS_PRECOMPILATION):
         (jeu / nom).write_bytes(b"")
     journal = tmp_path / "appels.log"
-    env = {**os.environ, "LOCALAPPDATA": str(tmp_path / "local"), "FAKE_TOOL_LOG": str(journal),
+    # The launcher's pre-start guard sees a free PC (no victory.exe left running, memory free).
+    env = {**os.environ, "EL1XR_TEST_RUNNING": "none", "EL1XR_TEST_FREE_COMMIT_MB": "204800",
+           "LOCALAPPDATA": str(tmp_path / "local"), "FAKE_TOOL_LOG": str(journal),
            "VICTORY_SETTINGS_FILE": "none"}
     for _ in range(2):
         fini = subprocess.run(["cmd", "/c", str(package / "play.cmd"), str(jeu) + "\\"], env=env,
