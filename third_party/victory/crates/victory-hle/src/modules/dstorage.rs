@@ -633,6 +633,22 @@ fn walls_request(request: &Request, result: &Result<(), HRESULT>, started: std::
     );
 }
 
+/// (bootfast) `VICTORY_DSTORAGE_LINE_S=<1..5>` (live): the `dstorage: last` line sums up
+/// this many seconds instead of 5, so gpud's streaming settle after a teleport sees the
+/// reads stop within a second or two rather than a 5 s window later.
+fn line_secs() -> u64 {
+    static SECS: victory_core::settings::Live =
+        victory_core::settings::Live::new("VICTORY_DSTORAGE_LINE_S", line_secs_of);
+    SECS.get()
+}
+
+fn line_secs_of(value: Option<&str>) -> u64 {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|s| (1..=5).contains(s))
+        .unwrap_or(5)
+}
+
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
     let mut lanes = scheduler.lock();
@@ -663,7 +679,7 @@ fn work(scheduler: &'static Scheduler) {
 }
 
 impl Lanes {
-    /// Counts a finished request; every 5 s a debug line sums them up.
+    /// Counts a finished request; every 5 s (or [`line_secs`]) a line sums them up.
     fn count(&mut self, job: &Job, started: std::time::Instant) {
         let (requests, bytes, busy) = &mut self.done;
         *requests += 1;
@@ -676,7 +692,7 @@ impl Lanes {
         }
         let since = *self.since.get_or_insert(started);
         let elapsed = since.elapsed();
-        if elapsed.as_secs() >= 5 {
+        if elapsed.as_secs() >= line_secs() {
             let waiting: usize = self.lanes.values().map(|l| l.reads.len()).sum();
             let reading = READING.swap(0, Ordering::Relaxed) as f64 / 1e9;
             // (Neptune) Said at info: whether loading waits for the disk, for zlib, for
@@ -1759,6 +1775,18 @@ mod tests {
 
     use super::*;
     use crate::modules::xgameruntime::method;
+
+    /// (bootfast) The line's window: 5 s unless set to 1-5 s, and live.
+    #[test]
+    fn the_line_window_is_five_seconds_unless_set_live() {
+        assert_eq!(line_secs_of(None), 5);
+        assert_eq!(line_secs_of(Some("1")), 1);
+        assert_eq!(line_secs_of(Some(" 2 ")), 2);
+        assert_eq!(line_secs_of(Some("0")), 5, "0 would sum up every read");
+        assert_eq!(line_secs_of(Some("9")), 5);
+        assert_eq!(line_secs_of(Some("x")), 5);
+        victory_core::settings::check_live("VICTORY_DSTORAGE_LINE_S", "1", line_secs, 5, 1);
+    }
 
     /// (bootfast) One worker woken per read a Submit added, none for none.
     #[test]
