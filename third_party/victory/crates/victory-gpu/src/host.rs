@@ -1051,6 +1051,8 @@ pub(crate) struct HostList {
     /// draw's table that was made ready when the count stood where it stands now needs
     /// nothing again (`crate::draw`, the tables made afresh).
     pub(crate) changes: std::sync::atomic::AtomicU64,
+    /// (`VICTORY_TABLE_FILL_BESIDE`) Slots of its tables made on the pool, waited for at submission.
+    pub(crate) fill: std::sync::Arc<crate::table_fill::Queue>,
     pub(crate) card_constants: crate::card_constants::PerList,
     pub(crate) memory_ready: crate::memory::ListReady,
     /// Work for submission time, in recorded order.
@@ -3853,6 +3855,7 @@ impl Host {
                 allocator,
                 list,
                 changes: std::sync::atomic::AtomicU64::new(1),
+                fill: Default::default(),
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
                 states: Mutex::default(),
@@ -4627,6 +4630,7 @@ impl Host {
         if !PINNED.with(|pinned| pinned.replace(true)) {
             crate::cores::keep_on_fast_cores();
         }
+        crate::table_fill::wait_all(runs);
         crate::timeline::prep_begins(runs);
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();

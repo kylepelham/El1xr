@@ -461,6 +461,9 @@ mod shared_constants;
 /// (cpuhot, #469) `VICTORY_THREAD_TOP=1`: every thread by CPU a frame.
 #[cfg(windows)]
 mod thread_top;
+/// (cpuhot, #469) `VICTORY_TABLE_FILL_BESIDE=1`: table views made on a pool beside the recording threads.
+#[cfg(windows)]
+mod table_fill;
 /// (cpuhot, #469) `VICTORY_BUFFER_VIEW_MEMO=1`: table buffer views found again without their look-up.
 #[cfg(windows)]
 mod buffer_view_memo;
