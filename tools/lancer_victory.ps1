@@ -105,19 +105,15 @@
   Optional. Isolated data directory for saves and persistent local storage (VICTORY_DATA_DIR). Set before -Override so
   -Override @{ VICTORY_DATA_DIR = '...' } still wins.
 
-.PARAMETER VictoryExe
-  Optional. Runs this victory.exe (a release package, or a build made elsewhere) instead of building the copy of this
-  repository: no cargo, and no third_party/victory needed beside the script (the El1xr launcher app passes it).
-
-.PARAMETER PrintEnv
-  Optional. Prints every VICTORY_* variable the game would get, one NAME=value line each, sorted by name, then stops:
-  no build, no warm, no game. The El1xr launcher app and its tests read the launcher's choices this way.
-
-.PARAMETER KillOld
-  Optional. Ends a victory.exe still running (a game left over from a crash holds its memory) instead of stopping.
-
-.PARAMETER IgnoreMemory
-  Optional. Starts the game even with less free memory (RAM + page file) than it needs (about 30 GB).
+.PARAMETER FreezeGuard
+  Optional. Turns on the freeze guard (freezeguard #514): VICTORY_FREEZE_GUARD=1, VICTORY_FREEZE_GUARD_KEY=ctrl+alt+end
+  and VICTORY_FREEZE_GUARD_RESUME=1, each also settable on its own (settings file, -Override). A watcher
+  (`victory guard`) runs beside the game: when no frame and no shader or pipeline work came for 30 s
+  (VICTORY_FREEZE_GUARD_S) it saves a minidump, the log's last lines and the memory figures in
+  %LOCALAPPDATA%\victory\freezeguard\freeze-<time> (VICTORY_FREEZE_GUARD_DIR), then asks: start the game
+  again, end it, or wait (VICTORY_FREEZE_GUARD_RESTART_S=<s>: starts again by itself). Ctrl+Alt+End ends a
+  frozen game at once. After a restart it offers to go back where the player was. The game's log is also
+  written to game.log in that folder.
 
 .PARAMETER TitleArgs
   Optional. Arguments forwarded to the title executable after `--` (e.g. -TitleArgs @('-skipToIIS')).
@@ -143,6 +139,15 @@
   the display refresh where the card and driver have it. Live: the menu's Frame generation multiplier changes it in game.
   Set before -Override, so -Override @{ VICTORY_FRAME_GEN_MULT = '2' } still wins.
 
+.PARAMETER Fps60
+  Optional. The card-time preset for 60 fps (job upscale60): the title's 3D scene drawn at half the output's width and
+  height and NVIDIA DLSS restoring the picture (VICTORY_UPSCALE=dlss, VICTORY_UPSCALE_QUALITY=performance: 1920x1080
+  at 4K output instead of the title's 2560x1440), DLSS model K (VICTORY_DLSS_PRESET=k) and NIS sharpening after DLSS
+  (VICTORY_SHARPEN=0.3), and the title's own 30 fps cap lifted to 60 with game time kept at real speed
+  (VICTORY_SIM_TARGET_FPS=60, physdetach; without it nothing passes 30). The CPU side still limits the frame rate.
+  Set after the settings file and before -Override, so -Override @{ VICTORY_UPSCALE_QUALITY = 'ultra_performance' }
+  goes lower and still wins.
+
 .PARAMETER StreamlineDir
   Optional. Folder with the Streamline DLLs (sl.interposer.dll); default: a vendor\streamline\bin\x64 folder next to
   this copy of El1xr or one of its parent folders.
@@ -166,7 +171,7 @@ param(
     [switch]$AutoA,
     [switch]$FrametimeDump,
     [switch]$Diag,
-    [ValidateSet('release', 'release-lto')][string]$CargoProfile = 'release',
+    [ValidateSet('release', 'release-lto', 'release-dev')][string]$CargoProfile = 'release',
     [switch]$SkipBuild,
     [string]$SkipPipelines,
     [switch]$NoTunedSettings,
@@ -176,16 +181,14 @@ param(
     [switch]$BatchCardRehash,
     [switch]$Quality,
     [switch]$Mute,
+    [switch]$Fps60,
     [switch]$SkipIntro,
     [ValidateSet('windowed', 'borderless')][string]$WindowMode,
     [switch]$FrameGen,
     [ValidateSet('2', '3', '4', '5', '6', 'auto')][string]$FrameGenMult,
     [string]$StreamlineDir,
     [string]$DataDir,
-    [string]$VictoryExe,
-    [switch]$PrintEnv,
-    [switch]$KillOld,
-    [switch]$IgnoreMemory,
+    [switch]$FreezeGuard,
     [string[]]$TitleArgs = @(),
     [hashtable]$Override = @{}
 )
@@ -196,45 +199,13 @@ $repo = Split-Path -Parent $PSScriptRoot
 $victory = Join-Path $repo 'third_party\victory'
 $manifest = Join-Path $victory 'Cargo.toml'
 
-if (-not $VictoryExe -and -not (Test-Path -LiteralPath $manifest)) {
+if (-not (Test-Path -LiteralPath $manifest)) {
     throw "third_party/victory/Cargo.toml is missing: this copy of El1xr is incomplete."
 }
 
 $gameExe = Join-Path $GameDir 'game_scarlett_master.exe'
 if (-not (Test-Path -LiteralPath $gameExe)) {
     throw "game_scarlett_master.exe not found in '$GameDir'."
-}
-
-# (lowmem #463) Pre-start guard. A game left over from a crash keeps its memory (Joe, 2026-11-30: 33 GB held by
-# something else at start, commit spent 77 s in) and locks victory.exe for the build. EL1XR_TEST_* stand in for the PC
-# in tests: EL1XR_TEST_RUNNING ('none' or pids, comma separated), EL1XR_TEST_FREE_COMMIT_MB, EL1XR_TEST_TOP
-# ('name=MB;...'). EL1XR_GUARD = 'off' skips it (dev.py and gpud, which run one game at a time themselves).
-$exitOldGame = 20
-$exitLowMemory = 21
-$guardOn = $env:EL1XR_GUARD -ne 'off'
-function Get-OldGames {
-    if ($null -ne $env:EL1XR_TEST_RUNNING) {
-        if ($env:EL1XR_TEST_RUNNING -eq 'none') { return @() }
-        return @($env:EL1XR_TEST_RUNNING -split ',' | ForEach-Object { [pscustomobject]@{ Id = [int]$_; PrivateMemorySize64 = 0 } })
-    }
-    return @(Get-Process -Name 'victory' -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne $PID })
-}
-if ($guardOn -and -not $PrintEnv) {
-    $oldGames = @(Get-OldGames)
-    if ($oldGames.Count -gt 0) {
-        $held = [math]::Round((($oldGames | Measure-Object -Property PrivateMemorySize64 -Sum).Sum) / 1GB, 1)
-        $pids = ($oldGames | ForEach-Object { $_.Id }) -join ', '
-        if (-not $KillOld) {
-            Write-Host "victory.exe is still running (pid $pids, $held GB): a game left over from an earlier run holds its memory."
-            Write-Host "Close it in Task Manager, or start again with -KillOld to end it."
-            exit $exitOldGame
-        }
-        if ($null -eq $env:EL1XR_TEST_RUNNING) {
-            $oldGames | Stop-Process -Force -ErrorAction SilentlyContinue
-            $oldGames | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue
-        }
-        Write-Host "Ended the victory.exe left running (pid $pids, $held GB)."
-    }
 }
 
 # VIctory is its own Cargo workspace: its target folder is third_party\victory\target
@@ -251,31 +222,10 @@ if ($useDiag) {
     $profileArgs = @('--release', '-p', 'victory')
     $exe = Join-Path $target 'release\victory.exe'
 }
-if ($VictoryExe) {
-    if (-not (Test-Path -LiteralPath $VictoryExe -PathType Leaf)) {
-        throw "-VictoryExe '$VictoryExe' does not exist."
-    }
-    $exe = $VictoryExe
-}
 
 # Always ask cargo unless -SkipBuild is passed: cargo does nothing when victory.exe is current, and rebuilds it after
 # a pull that changes third_party/victory (an old victory.exe would ignore the settings the new tree reads).
-# The version: the VERSION file of a release package (tools/package_release.py), else git describe of this checkout.
-$versionFile = Join-Path $repo 'VERSION'
-$el1xrVersion = if (Test-Path -LiteralPath $versionFile -PathType Leaf) { (Get-Content -LiteralPath $versionFile -TotalCount 1).Trim() } else { '' }
-if (-not $el1xrVersion -and (Get-Command git -ErrorAction SilentlyContinue)) {
-    $prevErrorAction = $ErrorActionPreference
-    try {
-        $ErrorActionPreference = 'Continue'
-        $el1xrVersion = (& git -C $repo describe --tags --match 'v[0-9]*' --always --dirty 2>$null | Select-Object -First 1)
-    } catch {
-        $el1xrVersion = ''
-    } finally {
-        $ErrorActionPreference = $prevErrorAction
-    }
-}
-if (-not $el1xrVersion) { $el1xrVersion = 'dev' }
-Write-Host "El1xr $el1xrVersion by Bone/Nevaa, running on VIctory (Marvisak and contributors)."
+Write-Host 'El1xr by Bone/Nevaa, running on VIctory (Marvisak and contributors).'
 # Windows resets the GPU after 2 s without a response (TDR); some of the title's GPU work (shader warm-up, the BVH
 # builder, long compute chains) can run longer on the first frames, which ends the run with DXGI_ERROR_DEVICE_HUNG
 # (0x887A0006). 10 s is what the maintainers run with.
@@ -287,9 +237,7 @@ if ($null -eq $tdr -or $tdr -lt 10) {
         'administrator PowerShell, then reboot: ' +
         "Set-ItemProperty '$tdrKey' TdrDelay 10 -Type DWord; Set-ItemProperty '$tdrKey' TdrDdiDelay 10 -Type DWord")
 }
-if ($VictoryExe -or $PrintEnv) {
-    # A given victory.exe is run as it is; -PrintEnv runs nothing.
-} elseif ($SkipBuild) {
+if ($SkipBuild) {
     if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
         throw "-SkipBuild requested but '$exe' does not exist (build it first with dev.py build or cargo build)."
     }
@@ -322,6 +270,9 @@ $env:VICTORY_DISCORD = '0'
 # our copy (texback.rs); without it they read memory nothing wrote and boats sit on the sea bed. Linear layouts only
 # (VICTORY_TEXTURE_BACK_MODES left unset): the height maps are linear, XOR modes turned the water to foam.
 $env:VICTORY_OCEAN_READBACK = '1'
+# The six one-wave scene kernels' wave-wide form (emit/mod.rs is_scene_kernel) was the code default from
+# 05769baa until the second audit (#5) made it opt-in; every run, tuned or not, keeps it as it was.
+$env:VICTORY_SCENE_KERNEL_WIDE = '1'
 if (-not $NoTunedSettings) {
     # Neptune (VIctory Edit.) 2026-11-25c, play.ps1, Series X path. Its VICTORY_WAVE_OWN_LDS_GROUPS is left out: no code
     # of this tree reads it (Neptune's shader translator, from soldsawn/victory-nvidia-8gb, dropped that wave rule).
@@ -366,7 +317,6 @@ if (-not $NoTunedSettings) {
         VICTORY_CARD_BUFFERS_MB          = '1536'
         VICTORY_CARD_WINDOW_UPLOAD       = '1'
         VICTORY_DROP_DXIL                = '1'
-        VICTORY_DESC_DATA                = '1'         # shaders that read a descriptor as data translate
         VICTORY_VRAM_IDLE_MS             = '8000,2000,1000'    # an unused texture is kept 8 s while the card has room
         VICTORY_TEXTURE_ROOM_PERCENT     = '93'        # textures use up to 93 % of the card's room
         VICTORY_HEAP_PASS_DIRTY          = '1'         # the heap pass looks only at slots marked since its last pass
@@ -554,15 +504,6 @@ if (-not $NoTunedSettings) {
         VICTORY_PRIORITY_LIVE            = '1'         # base.env KEEP: thread priorities follow the switches while running
         VICTORY_SHADOW_FAST              = '1'         # base.env KEEP (ABAB in STATE 2026-11-30)
         VICTORY_KEEP_PER_LIST            = '1'         # base.env KEEP (ABAB in STATE 2026-11-30)
-        VICTORY_HOT_SWITCHES             = '1'         # hotswap #457: 30 restart switches follow the menu live; base.env since train 872618f9, every gpud request ran with it
-        VICTORY_HOT_SHADERS              = '1'         # hotswap #457: five translator switches live, pipelines swap at a draw; base.env since train 872618f9
-        VICTORY_PC_CONTROLS              = '1'         # pcinput #438: keyboard and mouse play (walk, drive, enter/exit), proven in game 2026-11-30
-        VICTORY_PC_MENU_GUARD            = '1'         # pcinput #438: keys held as a menu closes do not reach the game
-        VICTORY_DROP_SPLIT               = '1'         # dropdraws #489: log only, ray work left out on purpose counted apart from real drops; base.env since train 870a8986
-        VICTORY_CLOSE_DROP               = '1'         # heapcap #492: a host list that will not close is left out instead of ending the run (ABAB 181757674: fps same, picture clean)
-        VICTORY_ASK_OUTSIDE              = '1'         # watchcut #448: write-watch asking's kernel calls outside the journal lock (ABAB 145233779: fps same, p99 86 -> 75 ms)
-        VICTORY_HEAP_MADE_STRIPES        = '64'        # heappass #484: made records in 64 lock stripes, with PASS_THREADS (pairs 155632377, 185321425/185731237: 23.2 -> 28.1 fps, made-lock wait 7x lower)
-        VICTORY_HEAP_PASS_THREADS        = '4'         # heappass #484: heap-buffers pass views made on 4 threads; pays off only with MADE_STRIPES (ABAB 140144475 alone: neutral)
         VICTORY_REAL_OCCLUSION_STRICT    = '1'         # auditfix r6: overlapping occlusion queries no longer cut short (320-394 per segment -> 0), visible objects no longer culled; fps same
         VICTORY_REFUSAL_RELIEF           = '1'         # lowmem r26: on an out-of-memory refusal, pools free their empty blocks (no-op until memory runs out)
         VICTORY_UPLOAD_REFUSAL_SURVIVE   = '1'         # lowmem r28: a refused upload steps down and retries within 150 ms a frame (2 s cool-down) instead of ending the run; no-op in play (ABAB 190138500)
@@ -570,46 +511,6 @@ if (-not $NoTunedSettings) {
     foreach ($name in $tuned.Keys) {
         Set-Item -Path "Env:$name" -Value $tuned[$name]
     }
-}
-# (lowmem #463) Low-memory profile: on a PC with under 48 GB of RAM or a commit limit (RAM + page file) under 96 GB,
-# the pools and caches that hold the PC's commit are kept small, so the run does not end when commit runs out (Joe's
-# 31 GB PC: 32 GB private, commit spent 2-3 min in). VICTORY_LOW_MEMORY = '1' forces it on, '0' off; unset: detected.
-# Before the settings file and -Override, so both still win over each of its values.
-$lowMemoryRamMb = 0
-$lowMemoryCommitMb = 0
-if ($env:VICTORY_LOW_MEMORY -ne '0' -and $env:VICTORY_LOW_MEMORY -ne '1') {
-    $os = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue
-    if ($os) {
-        $lowMemoryRamMb = [math]::Floor($os.TotalVisibleMemorySize / 1024)
-        $lowMemoryCommitMb = [math]::Floor($os.TotalVirtualMemorySize / 1024)
-    }
-    if ($env:EL1XR_TEST_RAM_MB) { $lowMemoryRamMb = [int64]$env:EL1XR_TEST_RAM_MB }
-    if ($env:EL1XR_TEST_COMMIT_MB) { $lowMemoryCommitMb = [int64]$env:EL1XR_TEST_COMMIT_MB }
-}
-$lowMemoryWhy = if ($env:VICTORY_LOW_MEMORY -eq '1') {
-    'forced on (VICTORY_LOW_MEMORY=1)'
-} elseif ($env:VICTORY_LOW_MEMORY -eq '0') {
-    ''
-} elseif ($lowMemoryRamMb -gt 0 -and $lowMemoryRamMb -lt 49152) {
-    "RAM $lowMemoryRamMb MB is under 48 GB (commit limit $lowMemoryCommitMb MB)"
-} elseif ($lowMemoryCommitMb -gt 0 -and $lowMemoryCommitMb -lt 98304) {
-    "commit limit $lowMemoryCommitMb MB (RAM + page file) is under 96 GB (RAM $lowMemoryRamMb MB)"
-} else {
-    ''
-}
-if ($lowMemoryWhy) {
-    # Kept to what measured safe (r29 5090 pair: the wider set cost fps and saved nothing; idle evict let nothing go).
-    $lowMemory = [ordered]@{
-        VICTORY_LIBRARY_CAP_MB        = '1024'      # pipeline library and its save buffer bounded; above Joe's 698 MB so starts stay warm
-        VICTORY_POOL_SLACK_MB         = '8192'      # under 8 GB free commit every pool keeps 1 empty 64 MB block (Joe: 12 kept, 768 MB)
-        VICTORY_REFUSAL_RELIEF        = '1'         # pools give empty blocks back on a refusal
-        VICTORY_WINDOW_OVERFLOW_FLOOR_MB = '4096'   # under 4 GB free commit window copies wait for the upload pool, no 1 MB slabs (loads)
-    }
-    foreach ($name in $lowMemory.Keys) {
-        Set-Item -Path "Env:$name" -Value $lowMemory[$name]
-    }
-    $env:VICTORY_LOW_MEMORY_PROFILE = $lowMemoryWhy
-    Write-Host "Low-memory profile on: $lowMemoryWhy. VICTORY_LOW_MEMORY=0 turns it off."
 }
 if ($Quality) {
     # Picture first: windows and buffers are read fresh each frame instead of kept as card copies (0 = no windows),
@@ -645,8 +546,20 @@ if ($settingsFile -and $settingsFile -ne 'none' -and (Test-Path -LiteralPath $se
         Set-Item -Path "Env:$name" -Value $value
     }
 }
+# rtbudget (#460): VICTORY_RAYMISS_LEAVE_OUT is for ray tracing off (sky grain under BVH_NO_HIT); with ray tracing on
+# it would leave traced metal and glass black (trustno1 #3058) should the builder stop. -Override still wins.
+if ($env:VICTORY_RAY_TRACING -in @('on', 'native')) {
+    Remove-Item -Path Env:VICTORY_RAYMISS_LEAVE_OUT -ErrorAction SilentlyContinue
+}
 if ($Mute) {
     $env:VICTORY_MUTE = '1'
+}
+if ($Fps60) {
+    $env:VICTORY_UPSCALE = 'dlss'
+    $env:VICTORY_UPSCALE_QUALITY = 'performance'
+    $env:VICTORY_DLSS_PRESET = 'k'
+    $env:VICTORY_SHARPEN = '0.3'
+    $env:VICTORY_SIM_TARGET_FPS = '60'
 }
 if ($FrameGenMult) {
     $FrameGen = $true
@@ -684,6 +597,11 @@ if ($WindowMode) {
 if ($PSBoundParameters.ContainsKey('DataDir') -and $DataDir) {
     $env:VICTORY_DATA_DIR = $DataDir
 }
+if ($FreezeGuard) {
+    $env:VICTORY_FREEZE_GUARD = '1'
+    if (-not $env:VICTORY_FREEZE_GUARD_KEY) { $env:VICTORY_FREEZE_GUARD_KEY = 'ctrl+alt+end' }
+    $env:VICTORY_FREEZE_GUARD_RESUME = '1'
+}
 foreach ($name in $Override.Keys) {
     if ($name -notlike 'VICTORY_*') { throw "-Override takes VICTORY_* names only: '$name'." }
     Set-Item -Path "Env:$name" -Value ([string]$Override[$name])
@@ -713,12 +631,6 @@ if ($PSBoundParameters.ContainsKey('XgDll') -and $XgDll) {
     }
     $env:VICTORY_XG_DLL = (Resolve-Path -LiteralPath $XgDll).Path
     $env:VICTORY_XG_MODE = $XgMode
-}
-
-if ($PrintEnv) {
-    Get-ChildItem Env: | Where-Object { $_.Name -like 'VICTORY_*' } | Sort-Object Name |
-        ForEach-Object { Write-Output "$($_.Name)=$($_.Value)" }
-    exit 0
 }
 
 $warmArgs = @()
@@ -790,44 +702,60 @@ if ($NoGame) {
     exit 0
 }
 
-# (lowmem #463) Memory check before the game: the page file, and the commit free now.
-$pageFileAdviceMb = 73728
-$gameNeedsMb = 30720
-$os = if ($guardOn -and $null -eq $env:EL1XR_TEST_FREE_COMMIT_MB) { Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue }
-$commitLimitMb = if ($env:EL1XR_TEST_COMMIT_MB) { [int64]$env:EL1XR_TEST_COMMIT_MB } elseif ($os) { [int64][math]::Floor($os.TotalVirtualMemorySize / 1024) } else { 0 }
-$commitFreeMb = if ($env:EL1XR_TEST_FREE_COMMIT_MB) { [int64]$env:EL1XR_TEST_FREE_COMMIT_MB } elseif ($os) { [int64][math]::Floor($os.FreeVirtualMemory / 1024) } else { 0 }
-if ($guardOn -and $commitLimitMb -gt 0 -and $commitLimitMb -lt $pageFileAdviceMb) {
-    Write-Host "Memory: RAM + page file is $([math]::Round($commitLimitMb / 1024)) GB; the game needs about 72 GB. Set a fixed page file:"
-    Write-Host "  Win+R, SystemPropertiesAdvanced, Performance Settings, Advanced, Virtual memory, Change."
-    Write-Host "  Untick 'Automatically manage', pick a drive with 60 GB free, Custom size: Initial 49152, Maximum 49152, Set, OK. Restart the PC."
-}
-if ($guardOn -and $commitFreeMb -gt 0 -and $commitFreeMb -lt $gameNeedsMb -and -not $IgnoreMemory) {
-    Write-Host "Not enough free memory: $([math]::Round($commitFreeMb / 1024, 1)) GB free (RAM + page file), the game needs about 30 GB."
-    Write-Host "Programs holding the most:"
-    $top = if ($null -ne $env:EL1XR_TEST_TOP) {
-        @($env:EL1XR_TEST_TOP -split ';' | ForEach-Object { $n, $mb = $_ -split '='; [pscustomobject]@{ Name = $n; Mb = [int64]$mb } })
-    } else {
-        @(Get-Process | Sort-Object PrivateMemorySize64 -Descending | Select-Object -First 5 |
-            ForEach-Object { [pscustomobject]@{ Name = $_.ProcessName; Mb = [int64]($_.PrivateMemorySize64 / 1MB) } })
+$titleTail = @()
+if ($TitleArgs.Count -gt 0) { $titleTail = @('--') + $TitleArgs }
+
+# (freezeguard #514) The freeze guard's watcher beside the game: a separate process, since a frozen game
+# cannot save itself. Off unless VICTORY_FREEZE_GUARD=1 or VICTORY_FREEZE_GUARD_KEY is set.
+$guard = $null
+$guardKey = $env:VICTORY_FREEZE_GUARD_KEY -and $env:VICTORY_FREEZE_GUARD_KEY -ne '0'
+if ($env:VICTORY_FREEZE_GUARD -eq '1' -or $guardKey) {
+    if (-not $env:VICTORY_FREEZE_GUARD_DIR) {
+        $env:VICTORY_FREEZE_GUARD_DIR = Join-Path $env:LOCALAPPDATA 'victory\freezeguard'
     }
-    foreach ($p in $top) { Write-Host ("  {0,-28} {1,6:N1} GB" -f $p.Name, ($p.Mb / 1024)) }
-    Write-Host "Close some of them (or restart the PC), or start again with -IgnoreMemory to play anyway."
-    exit $exitLowMemory
+    $guardDir = $env:VICTORY_FREEZE_GUARD_DIR
+    New-Item -ItemType Directory -Force -Path $guardDir | Out-Null
+    $gameLog = Join-Path $guardDir 'game.log'
+    $guard = Start-Process -FilePath $exe -PassThru -WindowStyle Minimized `
+        -ArgumentList @('guard', '--launcher', $PID, '--log', "`"$gameLog`"", '--dir', "`"$guardDir`"")
+    Write-Host "Freeze guard: watching (window 'victory guard', folder $guardDir)$(if ($guardKey) { "; $($env:VICTORY_FREEZE_GUARD_KEY) ends the game at once" })"
 }
 
 $prevErrorAction = $ErrorActionPreference
 try {
     $ErrorActionPreference = 'Continue'
-    if ($TitleArgs.Count -gt 0) {
-        $titleTail = @('--') + $TitleArgs
-        & $exe run $gameExe --execute @titleTail
-    } else {
-        & $exe run $gameExe --execute
-    }
+    do {
+        $again = $false
+        if ($guard) {
+            Remove-Item -LiteralPath (Join-Path $guardDir 'relaunch') -ErrorAction SilentlyContinue
+            # The game's log goes on to the console (or the caller's file) and into game.log for the evidence.
+            $logWriter = New-Object System.IO.StreamWriter($gameLog, $false, (New-Object System.Text.UTF8Encoding($false)))
+            $logWriter.AutoFlush = $true
+            try {
+                & $exe run $gameExe --execute @titleTail 2>&1 | ForEach-Object { $line = "$_"; $logWriter.WriteLine($line); $line }
+                $code = $LASTEXITCODE
+            } finally {
+                $logWriter.Dispose()
+            }
+            if (Test-Path -LiteralPath (Join-Path $guardDir 'relaunch')) {
+                $again = $true
+                $position = Join-Path $guardDir 'position.txt'
+                if ($env:VICTORY_FREEZE_GUARD_RESUME -eq '1' -and (Test-Path -LiteralPath $position)) {
+                    Copy-Item -LiteralPath $position -Destination (Join-Path $guardDir 'resume.txt') -Force
+                }
+                Copy-Item -LiteralPath $gameLog -Destination (Join-Path $guardDir 'game.before-freeze.log') -Force
+                Write-Host 'Freeze guard: the game froze and was ended; starting it again...'
+            }
+        } else {
+            & $exe run $gameExe --execute @titleTail
+            $code = $LASTEXITCODE
+        }
+    } while ($again)
 } finally {
     $ErrorActionPreference = $prevErrorAction
+    if ($guard -and -not $guard.HasExited) { Stop-Process -Id $guard.Id -ErrorAction SilentlyContinue }
 }
-$launcherExit = $LASTEXITCODE
+$launcherExit = $code
 } finally {
     Get-ChildItem Env: | Where-Object { -not $envBefore.ContainsKey($_.Name) } |
         ForEach-Object { Remove-Item -LiteralPath "Env:$($_.Name)" -ErrorAction SilentlyContinue }

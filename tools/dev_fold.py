@@ -7,7 +7,9 @@ moves X from the launch's restart set to the request's `set` (the serve loop set
 puts it back after), so both arms go to one launch, or to the running base session.
 
 A request is folded only when it brings numbers of its own (`measure_s` or `abab`: the launch-wide session numbers
-would mix both arms) and has no launch timeline (`until`, `seconds`, `snaps_at`); never with `session.at_boot`
+would mix both arms), is judged by its own PNG (snaps) or its own --grep window (2026-11-30 22:10, SPEED: a folded
+request gets no whole-launch `session_grep`, which would mix the arms; a line its switch prints only at boot needs
+`--at-boot`), and has no launch timeline (`until`, `seconds`, `snaps_at`); never with `session.at_boot`
 (`ask --at-boot`) or gpud `--no-fold`. Kinds come from the request build's settings table (`dev_warm.apply_kinds`);
 a build without one folds nothing. A folded switch the game refuses as not Live is put back at boot (`unfold`).
 The request keeps `folded` ({name: value}), and its answer carries it.
@@ -19,6 +21,7 @@ import json
 from pathlib import Path
 
 import dev_serve
+import dev_timeline
 import dev_warm
 
 NOT_LIVE = ("not Live", "Restart", "Retranslate", "restart", "retranslate")
@@ -51,20 +54,61 @@ def why_not(req: dict) -> str | None:
         return "no restart switches"
     if s.get("at_boot"):
         return "asked at boot"
-    if s.get("until") or float(s.get("seconds") or 0) > 0 or s.get("snaps_at"):
-        return "a launch timeline (until, seconds or snaps-at)"
-    if not dev_serve.measures(req):
-        return "no numbers of its own (it is judged by the launch's)"
+    if s.get("clean_exit"):
+        return "asks a clean exit"
+    if s.get("until"):
+        return "a launch timeline (until)"
+    if req.get("folded") is not None:
+        return "folded already"
+    if timeline(req):
+        return None
+    if not dev_serve.measures(req) and not dev_serve.snap_count(req) and not req.get("grep"):
+        # A snap or --grep request is judged by its PNG or its own window's lines, which a Live switch set per request
+        # gives the same; one with nothing of its own is judged by the whole launch's numbers.
+        return "no numbers, PNG or --grep of its own (it is judged by the launch's)"
     if req.get("folded") is not None:
         return "folded already"
     return None
 
 
+def timeline(req: dict) -> bool:
+    s = req.get("session") or {}
+    return float(s.get("seconds") or 0) > 0 or bool(s.get("snaps_at"))
+
+
+def fold_timeline(req: dict, kinds: dict[str, str], base_save: str, train: bool) -> dict | None:
+    """A --seconds / --snaps-at request with its own timeline (tools/dev_timeline.py) when the build has
+    VICTORY_SERVE_PAD (Live): its Live switches, pad script and menu drive go per request. With nothing left at boot,
+    on train and the base save, it is a live request; otherwise its other switches stay at boot and it shares the
+    launch of every request with that restart set, build and save (2026-12-01 round 12: a group launch serves every
+    request that can share it). Otherwise None: it keeps its own launch."""
+    s = req["session"]
+    restart = dict(s.get("restart") or {})
+    scripts = {k: restart.pop(k) for k in (dev_timeline.PAD, dev_timeline.DRIVE) if k in restart}
+    if kinds.get(dev_timeline.SWITCH) != "Live":
+        return None
+    live = {k: v for k, v in restart.items() if kinds.get(k) == "Live" and k not in (req.get("unset") or [])}
+    boot = {k: v for k, v in restart.items() if k not in live}
+    out = {k: v for k, v in req.items() if k != "session"}
+    out["set"] = {**live, dev_timeline.SWITCH: "1", **(req.get("set") or {})}
+    out["folded"] = {**live, **scripts}
+    if boot or not train or (s.get("save") or base_save) != base_save:
+        out["session"] = {**s, "restart": boot, "seconds": 0.0, "snaps_at": []}
+    else:
+        out["folded_session"] = s
+    out["timeline"] = {"pad": scripts.get(dev_timeline.PAD), "drive": scripts.get(dev_timeline.DRIVE),
+                       "seconds": float(s.get("seconds") or 0), "snaps_at": list(s.get("snaps_at") or [])}
+    return out
+
+
 def fold(req: dict, kinds: dict[str, str], base_save: str = dev_serve.SERVE_SAVE, train: bool = True) -> dict | None:
     """The request with its Live restart switches moved to `set`, or None when nothing moves. With nothing left at
-    boot, on train and the base save, it is a live request (no `session`; `folded_session` keeps the old one)."""
+    boot, on train and the base save, it is a live request (no `session`; `folded_session` keeps the old one). A
+    timeline request folds whole or not at all (`fold_timeline`)."""
     if why_not(req) is not None:
         return None
+    if timeline(req):
+        return fold_timeline(req, kinds, base_save, train)
     s = dict(req["session"])
     restart = dict(s.get("restart") or {})
     live = {k: v for k, v in restart.items() if kinds.get(k) == "Live" and k not in (req.get("unset") or [])}
@@ -84,12 +128,13 @@ def fold(req: dict, kinds: dict[str, str], base_save: str = dev_serve.SERVE_SAVE
 
 def unfold(req: dict) -> dict:
     """A folded request as it was asked, kept at boot from now on (the game refused a folded switch)."""
-    out = {k: v for k, v in req.items() if k not in ("folded", "folded_session", "session")}
+    out = {k: v for k, v in req.items() if k not in ("folded", "folded_session", "session", "timeline")}
     s = dict(req.get("session") or req.get("folded_session") or {})
     s["restart"] = {**(s.get("restart") or {}), **(req.get("folded") or {})}
     s["at_boot"] = True
     out["session"] = s
-    out["set"] = {k: v for k, v in (req.get("set") or {}).items() if k not in (req.get("folded") or {})}
+    gone = set(req.get("folded") or {}) | ({dev_timeline.SWITCH} if req.get("timeline") else set())
+    out["set"] = {k: v for k, v in (req.get("set") or {}).items() if k not in gone}
     return out
 
 
