@@ -452,13 +452,13 @@ fn tables_by_content() -> bool {
 
 /// (Neptune) `VICTORY_INDIRECT_RAW=2`: see `State::execute_indirect`.
 fn raw_all() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_RAW").is_some_and(|v| v == "2"))
+    static ON: victory_core::settings::Live = victory_core::settings::Live::new("VICTORY_INDIRECT_RAW", |v| u64::from(v == Some("2")));
+    ON.get_bool()
 }
 
 fn raw_indirect() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_RAW").is_some_and(|v| v == "1"))
+    static ON: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_INDIRECT_RAW");
+    ON.get_bool()
 }
 
 fn windows() -> bool {
@@ -926,14 +926,490 @@ type PickedRanges = crate::heap_pass::Picked<std::sync::Arc<crate::shadow::Shado
 static RANGES: std::sync::Mutex<Option<std::collections::HashMap<u64, PickedRanges>>> =
     std::sync::Mutex::new(None);
 
+/// What a heap-buffers pass did, for the bind's lines.
+#[derive(Default)]
+struct HeapPassCore {
+    views: u32,
+    slots: usize,
+    copies: usize,
+    bytes: u64,
+}
+
+type RangesGuard = std::sync::MutexGuard<'static, Option<std::collections::HashMap<u64, PickedRanges>>>;
+
+/// A copy's span the pass found due: refreshed into the bind's list.
+type DueSpan = (std::sync::Arc<crate::shadow::Shadow>, u64, u64);
+
+/// (heappass, #481) `VICTORY_HEAP_PASS_ASIDE`: the pass done at present, kept for the bind.
+static ASIDE: crate::heap_pass_aside::Aside<(HeapPassCore, Vec<DueSpan>)> = crate::heap_pass_aside::Aside::new();
+/// Title heaps (address, host heap id; 0: none): the last pass's, and the next pass's as
+/// `heap_pass_aside::predict` takes it. Entries of a destroyed heap are cleared under the
+/// ranges lock (`forget_heap_ranges`), and the aside pass looks again under that lock before
+/// it touches the heap.
+#[derive(Default, Clone, Copy)]
+struct AsideHeaps {
+    last: (u64, u64),
+    next: (u64, u64),
+}
+static ASIDE_HEAPS: std::sync::Mutex<AsideHeaps> =
+    std::sync::Mutex::new(AsideHeaps { last: (0, 0), next: (0, 0) });
+
+fn aside_heaps() -> std::sync::MutexGuard<'static, AsideHeaps> {
+    ASIDE_HEAPS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The heap-buffers pass at a frame's first heap bind: the aside pass's copies when one is
+/// ready, else the pass inline (`sink` records each due copy's span).
+fn heap_pass_bind(
+    heap: &crate::descriptor::Heap,
+    host: &crate::descriptor::host::HostHeap,
+    frame: u64,
+    started: std::time::Instant,
+    sink: &mut dyn FnMut(&std::sync::Arc<crate::shadow::Shadow>, u64, u64),
+) -> HeapPassCore {
+    use crate::heap_pass_aside::{self as aside, Taken};
+    if !aside::on() {
+        *aside_heaps() = AsideHeaps::default();
+        let kept = RANGES.lock().unwrap_or_else(|e| e.into_inner());
+        return heap_pass_core(heap, host, frame, started, kept, sink);
+    }
+    let core = match ASIDE.take(host.id(), aside::wait_bound()) {
+        Taken::Ready((core, spans)) => {
+            aside::late(host.buffer_changes_waiting());
+            for (shadow, from, to) in &spans {
+                sink(shadow, *from, *to);
+            }
+            core
+        }
+        // Inline; the ranges only tried: a stalled aside pass may hold them.
+        Taken::TimedOut | Taken::NotAsked | Taken::Stale => match RANGES.try_lock() {
+            Ok(kept) => heap_pass_core(heap, host, frame, started, kept, sink),
+            Err(std::sync::TryLockError::Poisoned(e)) => heap_pass_core(heap, host, frame, started, e.into_inner(), sink),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                aside::skipped();
+                HeapPassCore::default()
+            }
+        },
+    };
+    // After the take: an aside pass still running keeps the heap it was begun for.
+    {
+        let mut h = aside_heaps();
+        let now = (std::ptr::from_ref(heap) as u64, host.id());
+        h.next = aside::predict(h.last, now);
+        h.last = now;
+    }
+    aside::line();
+    core
+}
+
+/// At the title's present: the next frame's heap-buffers pass begun on a thread of ours, for
+/// the title heap the next frame is taken to bind (`VICTORY_HEAP_PASS_ASIDE`).
+pub(crate) fn heap_pass_presented() {
+    let (at, host_id) = aside_heaps().next;
+    if at == 0 || !crate::heap_pass_aside::on() {
+        return;
+    }
+    ASIDE.begin(host_id, move || {
+        // A heap destroyed since the bind is cleared from `ASIDE_HEAPS` under this lock, and
+        // its destruction waits for it while this pass runs.
+        let kept = RANGES.lock().unwrap_or_else(|e| e.into_inner());
+        if aside_heaps().next != (at, host_id) {
+            return None;
+        }
+        // SAFETY: a title view heap bound lately, not destroyed (above).
+        let heap: &crate::descriptor::Heap = unsafe { &*(at as *const crate::descriptor::Heap) };
+        let host = heap.host()?;
+        let mut spans = Vec::new();
+        let began = std::time::Instant::now();
+        let core = heap_pass_core(heap, host, crate::frame::current(), began, kept, &mut |s, f, t| {
+            spans.push((s.clone(), f, t))
+        });
+        crate::heap_pass_aside::pass_took(began.elapsed().as_micros() as u64);
+        Some((core, spans))
+    });
+}
+
+/// The heap-buffers pass but for its copies, which go to `sink`: which slots, their views
+/// made and kept, and each host copy's span. With the ranges locked, `kept`.
+#[allow(clippy::too_many_lines)]
+fn heap_pass_core(
+    heap: &crate::descriptor::Heap,
+    host: &crate::descriptor::host::HostHeap,
+    frame: u64,
+    started: std::time::Instant,
+    kept: RangesGuard,
+    sink: &mut dyn FnMut(&std::sync::Arc<crate::shadow::Shadow>, u64, u64),
+) -> HeapPassCore {
+    // `VICTORY_HEAP_SLOT_SAME`: the copy tables as this pass begins, before any lookup of it.
+    let same_mode = crate::descriptor::host::slot_same::mode();
+    let epoch = crate::shadow::view_epoch();
+    // Per host heap: the host copy and range each slot's buffer view
+    // reads, kept from pass to pass. Only the slots written since the
+    // last pass are looked at again (83,000 slots a pass otherwise, 0.1 s
+    // at best); all of them every 16 passes, because a view of a
+    // released resource goes stale without a write, and a slot written
+    // before its memory had a host copy is only made then.
+    // Which slots are looked at is `crate::heap_pass` (the full sweep every
+    // 16 passes unless `VICTORY_HEAP_PASS_DIRTY=1`).
+    let mut kept = kept;
+    let heaps = kept.get_or_insert_with(Default::default);
+    let forgotten = crate::descriptor::take_forgotten();
+    for picked in heaps.values_mut() {
+        picked.note_forgotten(forgotten.as_deref());
+    }
+    let ranges = heaps
+        .entry(host.id())
+        .or_insert_with(|| PickedRanges::new(crate::heap_pass::full_pass()));
+    // `VICTORY_HEAP_NET_IN_PLACE`: a look at every slot keeps what is known.
+    ranges.set_net_in_place(crate::heap_pass_split::net_in_place());
+    // `VICTORY_HEAP_NET_SPREAD`: that look spread over the passes after it.
+    ranges.set_net_spread(crate::heap_pass::net_spread());
+    // `VICTORY_HEAP_PASS_TABLED`: the slots of tables a draw bound lately left to their draws.
+    use crate::descriptor::host::pass_tabled;
+    let (tabled_on, tabled) = (pass_tabled::on(), host.table_lately_now());
+    let changed = pass_tabled::changed(tabled_on, host.buffer_changes(), &tabled, |s| ranges.forget(s));
+    let record = |index: u32| heap.handle(index).map(crate::descriptor::record_at);
+    // Always take dirty pages (including on pass 0) so `buffer_written`
+    // records its baseline stamps before pass 0 reads every slot.
+    // `VICTORY_HEAP_PASS_SPREAD`: every pass (`heap_pass::spread`).
+    let dirty_slots: Option<Vec<(u32, u32)>> = if ranges.will_scan() || crate::heap_pass::spread::mode() > 0 {
+        heap.dirty_buffer_pages()
+    } else {
+        None
+    }
+    .and_then(|byte_ranges| {
+        let stride = heap.slot_stride();
+        if stride == 0 {
+            return None;
+        }
+        let start = heap.start as usize;
+        let count = heap.count() as usize;
+        let mut slot_ranges = Vec::with_capacity(byte_ranges.len());
+        for (a, b) in byte_ranges {
+            let lo = if a > start {
+                let off = a - start;
+                let base = off / stride;
+                if off % stride != 0 {
+                    base.saturating_sub(1)
+                } else {
+                    base
+                }
+            } else {
+                0
+            };
+            let hi = b.saturating_sub(start).div_ceil(stride).min(count);
+            if lo < hi {
+                slot_ranges.push((lo as u32, hi as u32));
+            }
+        }
+        Some(slot_ranges)
+    });
+    // `VICTORY_HEAP_NET_LEFT_OUT`: a spread net's part leaves slots left to draws out.
+    let slots = ranges.plan_net_left(
+        changed,
+        || pass_tabled::all(tabled_on, host.buffer_slots(), &tabled),
+        record,
+        crate::descriptor::record_entry,
+        dirty_slots.as_deref(),
+        &|i| host.left_to_draws_now(i),
+    );
+    // `VICTORY_HEAP_PASS_CAP`: at most N due slots this pass, the rest the next.
+    let cut_began = std::time::Instant::now();
+    let slots = crate::heap_pass_cap::cut(ranges, slots, |i| host.left_to_draws_now(i));
+    let cut_us = cut_began.elapsed().as_micros() as u64;
+    // `VICTORY_HEAP_PASS_CAP_US`: what the slots taken in cost, for the next passes' budget.
+    let taking_began = std::time::Instant::now();
+    // Whether the device was there before the pass: a view that removes
+    // it is named below.
+    static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let mut alive =
+        !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
+    HEAP_PASS_PARTS[1].fetch_add(slots.len() as u64, Ordering::Relaxed);
+    let mut times = crate::heap_pass_split::Times {
+        plan: started.elapsed().as_micros() as u64,
+        cut: cut_us,
+        ..Default::default()
+    };
+    let all = ranges.last_all();
+    let net = ranges.net_part();
+    use crate::heap_pass_split::Look;
+    // `VICTORY_HEAP_PASS_SPLIT`: the slots that show their view already are
+    // looked at on helper threads first (`heap_pass_split`), and taken in
+    // below, in order, as the others are made.
+    let looking = std::time::Instant::now();
+    let threads = crate::heap_pass_split::threads_for(slots.len());
+    let pre = if threads > 1 {
+        // `heap.handle`, as the heap object is not shared with threads.
+        let (first, step, count) = (heap.start, heap.slot_stride() as u64, heap.count());
+        crate::heap_pass_split::pre_look(&slots, threads, |index| {
+            let handle = (step > 0 && index < count).then(|| first + u64::from(index) * step)?;
+            let (key, view) = host.shown_already(index, handle)?;
+            Some((key, heap_buffer_look(&view, None)))
+        })
+    } else {
+        Vec::new()
+    };
+    times.look = looking.elapsed().as_micros() as u64;
+    let ahead = std::time::Instant::now();
+    let left = |n: usize| pre.get(n).is_none_or(Option::is_none);
+    if (0..slots.len()).filter(|&n| left(n)).count() >= crate::buffer_ahead::LEAST
+        && crate::buffer_ahead::on()
+    {
+        crate::buffer_ahead::make(
+            slots
+                .iter()
+                .enumerate()
+                .filter(|&(n, _)| left(n))
+                .filter_map(|(_, &i)| crate::descriptor::view(heap.handle(i)?))
+                .collect(),
+        );
+    }
+    times.ahead = ahead.elapsed().as_micros() as u64;
+    let keeping = std::time::Instant::now();
+    // The record each slot's look went by: read before the view is made
+    // (or when a look beside is found still shown), so that a write
+    // racing the pass leaves the slot's record changed for the next one.
+    let seen = std::cell::Cell::new(None);
+    let mut same_heaps = (same_mode > 0).then(crate::descriptor::host::slot_same::lock);
+    let mut same = same_heaps
+        .as_mut()
+        .map(|h| h.get_or_insert_with(Default::default).entry(host.id()).or_default());
+    if same.is_some() {
+        crate::descriptor::host::slot_same::pass(slots.len(), epoch);
+    }
+    // `VICTORY_HEAP_KEEP_BATCH`: what each slot's look found, applied after the makes.
+    let mut ops = crate::heap_pass::batch::Ops::new(crate::heap_pass::batch::on(), slots.len());
+    // `VICTORY_HEAP_PASS_THREADS`: the views made on threads first (`pass_threads`), but
+    // those that make others stale, which are made below at their place. `heap.handle`
+    // as above, the heap object not being shared with threads.
+    use crate::descriptor::host::pass_threads;
+    let made_threads = pass_threads::threads_for(slots.len());
+    // `VICTORY_HEAP_SAME_BESIDE`: with the slot-same check too, its reuse asked on the threads.
+    use crate::heap_pass_same_beside::{self as same_beside, After};
+    let beside = if made_threads > 1 && threads <= 1 && (same.is_none() || same_beside::on()) {
+        let (first, step, count) = (heap.start, heap.slot_stride() as u64, heap.count());
+        let handle_of = |index: u32| (step > 0 && index < count).then(|| first + u64::from(index) * step);
+        let kept_looks = same.as_deref();
+        pass_threads::make(
+            &slots,
+            made_threads,
+            |index| handle_of(index).is_some_and(|h| host.heap_buffer_alone(h)),
+            |index| {
+                let checked = kept_looks.is_some();
+                let Some(handle) = handle_of(index) else {
+                    return (None, Look::Forget, same_beside::after(checked, false, false, false, false));
+                };
+                let record = crate::descriptor::record_at(handle);
+                if let Some(s) = kept_looks
+                    && let Some(look) = crate::descriptor::host::slot_same::reuse(
+                        s, host, index, handle, record, epoch, same_mode,
+                    )
+                {
+                    return (Some(record), look, After::Nothing);
+                }
+                match host.mirror_heap_buffer(index, handle) {
+                    Some((view, resolved)) => {
+                        let (look, own) = heap_buffer_look_own(&view, resolved);
+                        let placed = matches!(view, crate::descriptor::View::Placed(..));
+                        (Some(record), look, same_beside::after(checked, false, true, own, placed))
+                    }
+                    None => (Some(record), Look::Forget, same_beside::after(checked, false, false, false, false)),
+                }
+            },
+        )
+    } else {
+        Vec::new()
+    };
+    let threaded = !beside.is_empty();
+    let mut beside = beside.into_iter();
+    let counts = crate::heap_pass_split::run(
+        &slots,
+        pre,
+        |index, key| {
+            seen.set(heap.handle(index).and_then(|h| host.shows_key(index, h, key)));
+            seen.get().is_some()
+        },
+        |index| {
+            use crate::descriptor::host::slot_same;
+            if let Some((record, look, after)) = beside.next().flatten() {
+                seen.set(record);
+                match (same.as_mut(), after, record) {
+                    (Some(s), After::Clear, _) => s.clear(index),
+                    (Some(s), After::Note { own }, Some(record)) => {
+                        slot_same::note(s, index, record, epoch, &look, own);
+                    }
+                    _ => {}
+                }
+                return look;
+            }
+            let Some(handle) = heap.handle(index) else {
+                seen.set(None);
+                if let Some(s) = same.as_mut() {
+                    s.clear(index);
+                }
+                return Look::Forget;
+            };
+            let record = crate::descriptor::record_at(handle);
+            seen.set(Some(record));
+            if let Some(s) = same.as_deref()
+                && let Some(look) =
+                    slot_same::reuse(s, host, index, handle, record, epoch, same_mode)
+            {
+                return look;
+            }
+            let Some((view, resolved)) = host.mirror_heap_buffer(index, handle) else {
+                if let Some(s) = same.as_mut() {
+                    s.clear(index);
+                }
+                return Look::Forget;
+            };
+            // The copy the slot shows (`buffer_copy`), not the one the
+            // view's range alone would find: the one making the view just
+            // resolved, when it did, and only otherwise looked up again.
+            match same.as_mut() {
+                None => heap_buffer_look(&view, resolved),
+                Some(s) => {
+                    let (look, own) = heap_buffer_look_own(&view, resolved);
+                    // Only placed views: their range is in the view; others read the
+                    // resource table, which `view_epoch` does not cover.
+                    let placed = matches!(view, crate::descriptor::View::Placed(..));
+                    slot_same::note(s, index, record, epoch, &look, own || !placed);
+                    look
+                }
+            }
+        },
+        |n, index, look| {
+            // Every 64 views while the device lives (a cheap query).
+            if alive
+                && n % 64 == 63
+                && let Some(why) = crate::descriptor::host::device_removed()
+            {
+                alive = false;
+                GONE.store(true, Ordering::Relaxed);
+                let last: Vec<String> = slots[n - 63..=n]
+                    .iter()
+                    .filter_map(|&i| {
+                        crate::descriptor::view(heap.handle(i)?).map(|v| format!("{i}: {v:?}"))
+                    })
+                    .map(|s| s.chars().take(200).collect())
+                    .collect();
+                tracing::error!(
+                    why,
+                    slot = index,
+                    "the host device went while buffer views of the heap were made; one of: {last:#?}"
+                );
+                crate::host::log_removal_context();
+            }
+            use crate::heap_pass::batch::Op;
+            let Some(record) = seen.take() else {
+                ops.note(Op::Forget(index), ranges);
+                return;
+            };
+            let entry = crate::descriptor::record_entry(record);
+            match look {
+                Look::Forget => ops.note(Op::Forget(index), ranges),
+                Look::Orphan => ops.note(Op::Orphan(index, record, entry), ranges),
+                Look::Keep { copy: (copy, stride), from, to, made } => {
+                    // Whether making the view just resolved the copy the
+                    // slot reads: the slot then shows that copy.
+                    #[cfg(feature = "diagnostics")]
+                    if !made && host.shows(index, &copy.buffer) == Some(false) {
+                        HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
+                    }
+                    #[cfg(not(feature = "diagnostics"))]
+                    let _ = made;
+                    if victory_shader::emit::heap_buffer_address() {
+                        host.write_buffer_range_shadow(index, &copy, from, to - from, stride);
+                    }
+                    let key = std::sync::Arc::as_ptr(&copy) as usize;
+                    let range = [from, to];
+                    ops.note(Op::Keep { slot: index, key, copy, range, record, entry }, ranges);
+                }
+            }
+        },
+    );
+    ops.finish(ranges);
+    times.keep = keeping.elapsed().as_micros() as u64;
+    if same.is_some() {
+        crate::descriptor::host::slot_same::taken(counts[1]);
+    }
+    drop(same);
+    drop(same_heaps);
+    let views = ranges.views() as u32;
+    // Memory that is not write-watched is copied whole by every refresh.
+    // It was once refreshed only every 120 frames (unmapped pages read
+    // one by one cost 14 GB a frame in run 11, before they were
+    // remembered): streamed geometry then drew from stale buffers, and
+    // the garbage ended runs (the card stopped answering 14-90 frames
+    // into the opening cutscene; with every frame it ran on). The pass
+    // costs some 30 ms a frame this way.
+    static WHOLE: std::sync::Mutex<Option<std::collections::HashMap<usize, u64>>> =
+        std::sync::Mutex::new(None);
+    // `VICTORY_UNWATCHED_FRAMES` sets the interval (1: every frame).
+    static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let every = *EVERY.get_or_init(|| {
+        std::env::var("VICTORY_UNWATCHED_FRAMES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1)
+    });
+    let mut copies = 0usize;
+    let mut bytes = 0u64;
+    let spanning = std::time::Instant::now();
+    {
+        let mut whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
+        let whole = whole.get_or_insert_with(Default::default);
+        // Per host copy, the span its picked views cover (visited in place,
+        // without allocating a Vec or cloning Arc<Shadow> per copy).
+        ranges.for_each_span(|shadow, from, to| {
+            copies += 1;
+            bytes += to - from;
+            if shadow.unwatched() {
+                // By the copy's number: a copy made where one let go was
+                // (`shadow::let_go_idle`) has never been refreshed.
+                let key = shadow.id() as usize;
+                match whole.get(&key) {
+                    Some(&last) if frame < last + every => return,
+                    _ => {
+                        whole.insert(key, frame);
+                    }
+                }
+            }
+            sink(shadow, from, to);
+        });
+    }
+    let spread_pending = ranges.spread_pending();
+    drop(kept);
+    times.spans = spanning.elapsed().as_micros() as u64;
+    crate::heap_pass_time::note(slots.len(), taking_began.elapsed().as_micros() as u64);
+    crate::heap_pass_split::line(slots.len(), all, net, threads, counts, copies, times);
+    pass_tabled::line();
+    crate::heap_span_counts::line();
+    crate::heap_pass::net_left_out_line();
+    if crate::heap_pass::spread::mode() > 0 {
+        crate::heap_pass::spread::line(spread_pending);
+    }
+    if threaded {
+        pass_threads::line(made_threads);
+    }
+    HeapPassCore { views, slots: slots.len(), copies, bytes }
+}
+
 /// Called when the title heap is destroyed, after the shader-heap registry
 /// lock is released. Drop cached resource references outside the cache lock.
 pub(crate) fn forget_heap_ranges(id: u64) {
-    let ranges = RANGES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_mut()
-        .and_then(|heaps| heaps.remove(&id));
+    let mut kept = RANGES.lock().unwrap_or_else(|e| e.into_inner());
+    // `VICTORY_HEAP_PASS_ASIDE`: no pass aside on a heap destroyed.
+    {
+        let h = &mut *aside_heaps();
+        for e in [&mut h.last, &mut h.next] {
+            if e.1 == id {
+                *e = (0, 0);
+            }
+        }
+    }
+    let ranges = kept.as_mut().and_then(|heaps| heaps.remove(&id));
+    drop(kept);
     drop(ranges);
     crate::descriptor::host::slot_same::forget_heap(id);
 }
@@ -1047,6 +1523,9 @@ impl Drop for BindLap {
             BIND_NS[part].fetch_add(ns, Ordering::Relaxed);
             if part == 0 {
                 BIND_NS[4].fetch_add(1, Ordering::Relaxed);
+                if crate::indirect_prof::on() {
+                    crate::indirect_prof::bound(ns);
+                }
             }
             crate::hitch_bind::lap(part, ns);
         }
@@ -1056,6 +1535,9 @@ impl Drop for BindLap {
 /// With the frame line: [`BIND_NS`] per frame over `frames`, taken.
 pub(crate) fn bind_split_line(frames: f64) {
     crate::table_prof::line(frames);
+    crate::table_miss::line(frames);
+    crate::indirect_prof::line(frames);
+    crate::descriptor::host::null_copy::line(frames);
     crate::root_memo::stats::line(frames);
     crate::descriptor::host::mirror_known::line(frames);
     if !bind_split() {
@@ -1172,6 +1654,42 @@ fn full_card_pass() -> bool {
 fn reupload_when_full() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_REUPLOAD_WHEN_FULL").is_none_or(|v| v != "0"))
+}
+
+/// Slots held for lack of card room whose `mapped_bytes` `VirtualQuery` walk
+/// was skipped (`VICTORY_HELD_SKIP_WALK=1`, port of `trustno1-coder` PR #1877).
+#[allow(dead_code)]
+pub(crate) static HEAP_TEXTURES_HELD_SKIP: AtomicU64 = AtomicU64::new(0);
+
+/// `VICTORY_HELD_SKIP_WALK=1`: check card room / held state before walking
+/// `mapped_bytes` (`VirtualQuery`) for placed texture slots (default off).
+fn held_skip_walk() -> bool {
+    static SET: victory_core::settings::Live =
+        victory_core::settings::Live::flag("VICTORY_HELD_SKIP_WALK");
+    SET.get_bool()
+}
+
+/// True when the card has no room for new textures and nothing about this slot
+/// lets it go up anyway (`!room`, not an existing texture with reupload-when-full,
+/// not already prepared, and not allowed by bake room).
+#[inline]
+/// (lowmem #463, `VICTORY_FILL_FREE_PIECES`) Whether a texture the full card holds back is a
+/// placed one that fits in a free piece of the texture blocks (`crate::texpool::fill_free_fits`).
+fn fills_a_free_piece(view: &Option<View>) -> bool {
+    crate::texpool::fill_free_on()
+        && matches!(view, Some(View::Placed(false, resource, desc))
+            if crate::resource::placed_bytes_from(resource, crate::resource::first_mip(desc))
+                .is_some_and(crate::texpool::fill_free_fits))
+}
+
+const fn held_and_nothing_goes_up(
+    room: bool,
+    made: bool,
+    reupload: bool,
+    prepared: bool,
+    bake_room: bool,
+) -> bool {
+    !room && !(reupload && made) && !prepared && !bake_room
 }
 /// Times a placed texture's slot was passed over because its memory is not
 /// mapped.
@@ -3026,280 +3544,12 @@ impl State {
             return Some(gpu);
         }
         let started = std::time::Instant::now();
-        // `VICTORY_HEAP_SLOT_SAME`: the copy tables as this pass begins, before any lookup of it.
-        let same_mode = crate::descriptor::host::slot_same::mode();
-        let epoch = crate::shadow::view_epoch();
-        // Per host heap: the host copy and range each slot's buffer view
-        // reads, kept from pass to pass. Only the slots written since the
-        // last pass are looked at again (83,000 slots a pass otherwise, 0.1 s
-        // at best); all of them every 16 passes, because a view of a
-        // released resource goes stale without a write, and a slot written
-        // before its memory had a host copy is only made then.
-        // Which slots are looked at is `crate::heap_pass` (the full sweep every
-        // 16 passes unless `VICTORY_HEAP_PASS_DIRTY=1`).
-        let mut kept = RANGES.lock().unwrap_or_else(|e| e.into_inner());
-        let heaps = kept.get_or_insert_with(Default::default);
-        let forgotten = crate::descriptor::take_forgotten();
-        for picked in heaps.values_mut() {
-            picked.note_forgotten(forgotten.as_deref());
-        }
-        let ranges = heaps
-            .entry(host.id())
-            .or_insert_with(|| PickedRanges::new(crate::heap_pass::full_pass()));
-        // `VICTORY_HEAP_NET_IN_PLACE`: a look at every slot keeps what is known.
-        ranges.set_net_in_place(crate::heap_pass_split::net_in_place());
-        // `VICTORY_HEAP_NET_SPREAD`: that look spread over the passes after it.
-        ranges.set_net_spread(crate::heap_pass::net_spread());
-        let changed = host.buffer_changes();
-        let record = |index: u32| heap.handle(index).map(crate::descriptor::record_at);
-        // Always take dirty pages (including on pass 0) so `buffer_written`
-        // records its baseline stamps before pass 0 reads every slot.
-        let dirty_slots: Option<Vec<(u32, u32)>> = if ranges.will_scan() {
-            heap.dirty_buffer_pages()
-        } else {
-            None
-        }
-        .and_then(|byte_ranges| {
-            let stride = heap.slot_stride();
-            if stride == 0 {
-                return None;
-            }
-            let start = heap.start as usize;
-            let count = heap.count() as usize;
-            let mut slot_ranges = Vec::with_capacity(byte_ranges.len());
-            for (a, b) in byte_ranges {
-                let lo = if a > start {
-                    let off = a - start;
-                    let base = off / stride;
-                    if off % stride != 0 {
-                        base.saturating_sub(1)
-                    } else {
-                        base
-                    }
-                } else {
-                    0
-                };
-                let hi = b.saturating_sub(start).div_ceil(stride).min(count);
-                if lo < hi {
-                    slot_ranges.push((lo as u32, hi as u32));
-                }
-            }
-            Some(slot_ranges)
+        // `VICTORY_HEAP_PASS_ASIDE`: the pass's plan and makes done at present on a thread of
+        // ours (`heap_pass_aside`); here only its copies, or the pass inline after a bounded wait.
+        let core = heap_pass_bind(heap, host, frame, started, &mut |shadow, from, to| {
+            shadow.refresh(list, from, to - from)
         });
-        let slots = ranges.plan_in_ranges(
-            changed,
-            || host.buffer_slots(),
-            record,
-            crate::descriptor::record_entry,
-            dirty_slots.as_deref(),
-        );
-        // Whether the device was there before the pass: a view that removes
-        // it is named below.
-        static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        let mut alive =
-            !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
-        HEAP_PASS_PARTS[1].fetch_add(slots.len() as u64, Ordering::Relaxed);
-        let mut times = crate::heap_pass_split::Times {
-            plan: started.elapsed().as_micros() as u64,
-            ..Default::default()
-        };
-        let all = ranges.last_all();
-        let net = ranges.net_part();
-        use crate::heap_pass_split::Look;
-        // `VICTORY_HEAP_PASS_SPLIT`: the slots that show their view already are
-        // looked at on helper threads first (`heap_pass_split`), and taken in
-        // below, in order, as the others are made.
-        let looking = std::time::Instant::now();
-        let threads = crate::heap_pass_split::threads_for(slots.len());
-        let pre = if threads > 1 {
-            // `heap.handle`, as the heap object is not shared with threads.
-            let (first, step, count) = (heap.start, heap.slot_stride() as u64, heap.count());
-            crate::heap_pass_split::pre_look(&slots, threads, |index| {
-                let handle = (step > 0 && index < count).then(|| first + u64::from(index) * step)?;
-                let (key, view) = host.shown_already(index, handle)?;
-                Some((key, heap_buffer_look(&view, None)))
-            })
-        } else {
-            Vec::new()
-        };
-        times.look = looking.elapsed().as_micros() as u64;
-        let ahead = std::time::Instant::now();
-        let left = |n: usize| pre.get(n).is_none_or(Option::is_none);
-        if (0..slots.len()).filter(|&n| left(n)).count() >= crate::buffer_ahead::LEAST
-            && crate::buffer_ahead::on()
-        {
-            crate::buffer_ahead::make(
-                slots
-                    .iter()
-                    .enumerate()
-                    .filter(|&(n, _)| left(n))
-                    .filter_map(|(_, &i)| crate::descriptor::view(heap.handle(i)?))
-                    .collect(),
-            );
-        }
-        times.ahead = ahead.elapsed().as_micros() as u64;
-        let keeping = std::time::Instant::now();
-        // The record each slot's look went by: read before the view is made
-        // (or when a look beside is found still shown), so that a write
-        // racing the pass leaves the slot's record changed for the next one.
-        let seen = std::cell::Cell::new(None);
-        let mut same_heaps = (same_mode > 0).then(crate::descriptor::host::slot_same::lock);
-        let mut same = same_heaps
-            .as_mut()
-            .map(|h| h.get_or_insert_with(Default::default).entry(host.id()).or_default());
-        if same.is_some() {
-            crate::descriptor::host::slot_same::pass(slots.len(), epoch);
-        }
-        // `VICTORY_HEAP_KEEP_BATCH`: what each slot's look found, applied after the makes.
-        let mut ops = crate::heap_pass::batch::Ops::new(crate::heap_pass::batch::on(), slots.len());
-        let counts = crate::heap_pass_split::run(
-            &slots,
-            pre,
-            |index, key| {
-                seen.set(heap.handle(index).and_then(|h| host.shows_key(index, h, key)));
-                seen.get().is_some()
-            },
-            |index| {
-                use crate::descriptor::host::slot_same;
-                let Some(handle) = heap.handle(index) else {
-                    seen.set(None);
-                    if let Some(s) = same.as_mut() {
-                        s.clear(index);
-                    }
-                    return Look::Forget;
-                };
-                let record = crate::descriptor::record_at(handle);
-                seen.set(Some(record));
-                if let Some(s) = same.as_deref()
-                    && let Some(look) =
-                        slot_same::reuse(s, host, index, handle, record, epoch, same_mode)
-                {
-                    return look;
-                }
-                let Some((view, resolved)) = host.mirror_heap_buffer(index, handle) else {
-                    if let Some(s) = same.as_mut() {
-                        s.clear(index);
-                    }
-                    return Look::Forget;
-                };
-                // The copy the slot shows (`buffer_copy`), not the one the
-                // view's range alone would find: the one making the view just
-                // resolved, when it did, and only otherwise looked up again.
-                match same.as_mut() {
-                    None => heap_buffer_look(&view, resolved),
-                    Some(s) => {
-                        let (look, own) = heap_buffer_look_own(&view, resolved);
-                        // Only placed views: their range is in the view; others read the
-                        // resource table, which `view_epoch` does not cover.
-                        let placed = matches!(view, crate::descriptor::View::Placed(..));
-                        slot_same::note(s, index, record, epoch, &look, own || !placed);
-                        look
-                    }
-                }
-            },
-            |n, index, look| {
-                // Every 64 views while the device lives (a cheap query).
-                if alive
-                    && n % 64 == 63
-                    && let Some(why) = crate::descriptor::host::device_removed()
-                {
-                    alive = false;
-                    GONE.store(true, Ordering::Relaxed);
-                    let last: Vec<String> = slots[n - 63..=n]
-                        .iter()
-                        .filter_map(|&i| {
-                            crate::descriptor::view(heap.handle(i)?).map(|v| format!("{i}: {v:?}"))
-                        })
-                        .map(|s| s.chars().take(200).collect())
-                        .collect();
-                    tracing::error!(
-                        why,
-                        slot = index,
-                        "the host device went while buffer views of the heap were made; one of: {last:#?}"
-                    );
-                    crate::host::log_removal_context();
-                }
-                use crate::heap_pass::batch::Op;
-                let Some(record) = seen.take() else {
-                    ops.note(Op::Forget(index), ranges);
-                    return;
-                };
-                let entry = crate::descriptor::record_entry(record);
-                match look {
-                    Look::Forget => ops.note(Op::Forget(index), ranges),
-                    Look::Orphan => ops.note(Op::Orphan(index, record, entry), ranges),
-                    Look::Keep { copy: (copy, stride), from, to, made } => {
-                        // Whether making the view just resolved the copy the
-                        // slot reads: the slot then shows that copy.
-                        #[cfg(feature = "diagnostics")]
-                        if !made && host.shows(index, &copy.buffer) == Some(false) {
-                            HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
-                        }
-                        #[cfg(not(feature = "diagnostics"))]
-                        let _ = made;
-                        if victory_shader::emit::heap_buffer_address() {
-                            host.write_buffer_range_shadow(index, &copy, from, to - from, stride);
-                        }
-                        let key = std::sync::Arc::as_ptr(&copy) as usize;
-                        let range = [from, to];
-                        ops.note(Op::Keep { slot: index, key, copy, range, record, entry }, ranges);
-                    }
-                }
-            },
-        );
-        ops.finish(ranges);
-        times.keep = keeping.elapsed().as_micros() as u64;
-        if same.is_some() {
-            crate::descriptor::host::slot_same::taken(counts[1]);
-        }
-        drop(same);
-        drop(same_heaps);
-        let views = ranges.views() as u32;
-        // Memory that is not write-watched is copied whole by every refresh.
-        // It was once refreshed only every 120 frames (unmapped pages read
-        // one by one cost 14 GB a frame in run 11, before they were
-        // remembered): streamed geometry then drew from stale buffers, and
-        // the garbage ended runs (the card stopped answering 14-90 frames
-        // into the opening cutscene; with every frame it ran on). The pass
-        // costs some 30 ms a frame this way.
-        static WHOLE: std::sync::Mutex<Option<std::collections::HashMap<usize, u64>>> =
-            std::sync::Mutex::new(None);
-        // `VICTORY_UNWATCHED_FRAMES` sets the interval (1: every frame).
-        static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        let every = *EVERY.get_or_init(|| {
-            std::env::var("VICTORY_UNWATCHED_FRAMES")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(1)
-        });
-        let mut copies = 0usize;
-        let mut bytes = 0u64;
-        let spanning = std::time::Instant::now();
-        {
-            let mut whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
-            let whole = whole.get_or_insert_with(Default::default);
-            // Per host copy, the span its picked views cover (visited in place,
-            // without allocating a Vec or cloning Arc<Shadow> per copy).
-            ranges.for_each_span(|shadow, from, to| {
-                copies += 1;
-                bytes += to - from;
-                if shadow.unwatched() {
-                    // By the copy's number: a copy made where one let go was
-                    // (`shadow::let_go_idle`) has never been refreshed.
-                    let key = shadow.id() as usize;
-                    match whole.get(&key) {
-                        Some(&last) if frame < last + every => return,
-                        _ => {
-                            whole.insert(key, frame);
-                        }
-                    }
-                }
-                shadow.refresh(list, from, to - from);
-            });
-        }
-        drop(kept);
-        times.spans = spanning.elapsed().as_micros() as u64;
-        crate::heap_pass_split::line(slots.len(), all, net, threads, counts, copies, times);
+        let HeapPassCore { views, slots, copies, bytes } = core;
         let textures_began = std::time::Instant::now();
         {
             let _hitch = crate::hitch::span(crate::hitch::Phase::HeapTextures);
@@ -3324,7 +3574,7 @@ impl State {
         if u64::from(views) > seen + seen / 2 {
             LOGGED.store(u64::from(views), Ordering::Relaxed);
             tracing::info!(
-                slots = slots.len(),
+                slots,
                 views,
                 copies,
                 mb = bytes >> 20,
@@ -3354,13 +3604,15 @@ impl State {
             }
         }
         // `VICTORY_MATERIAL_TEXTURE_DEMAND=1`: a character draw's textures go first next pass.
-        if !compute && (crate::material_demand::on() || crate::char_keep::on()) {
+        if !compute
+            && (crate::material_demand::on() || crate::char_keep::on() || crate::full_card_char::on())
+        {
             self.material_textures(p);
         }
         // `VICTORY_CHAR_KEEP_STRICT=1`: a bake draw's input slots are a character's too.
         if p.is_bake
             && !compute
-            && crate::char_keep::on()
+            && (crate::char_keep::on() || crate::full_card_char::on())
             && let Some(slots) = self.bake_input_slots(p)
         {
             crate::char_keep::note(&slots);
@@ -3673,8 +3925,8 @@ impl State {
         let mut refused = 0;
         // Room again: the slots held back while the card was full are due
         // now (`full_card_pass`).
-        if room {
-            host.texture_slots_room(frame);
+        if room && crate::held_wake::may_wake() {
+            crate::held_wake::woke(host.texture_slots_room(frame));
         }
         // Slots whose texture's memory the runtime mapped, unmapped or
         // wrote since the last pass are due again.
@@ -3684,7 +3936,7 @@ impl State {
         host.texture_views_remade();
         // And with room, the textures whose upload left a held level
         // without the card's memory are uploaded again.
-        if room {
+        if room && crate::tiles::shrink::grown() {
             host.texture_slots_waiting(frame);
         }
         host.texture_sweep(heap, frame);
@@ -3913,9 +4165,12 @@ impl State {
             (usize, u32),
             Option<((u64, u64), u64, bool)>,
         > = crate::bind_hash::Map::default();
+        // `VICTORY_BAKE_SOURCES_WHOLE=1`: a bake draw's own textures (`pinned`) made whole.
+        let whole = crate::bake_whole::Pass::new();
         for (i, (index, write)) in due.into_iter().enumerate() {
             // The time since the last lap: the end of the slot before.
             laps.lap(Laps::REST);
+            whole.slot(i < pinned);
             let is_ready = prepare && i >= pinned && i - pinned < ready_count;
             // All ready-prepared textures sit at `0..ready_count`; once the
             // prepare budget is full there is nothing more to hand out.
@@ -3954,51 +4209,57 @@ impl State {
             // page alone, one whose first page is the one missing counted
             // as not there.)
             let mut partly = None;
-            if let Some(View::Placed(false, resource, desc)) =
-                heap.handle(index).and_then(crate::descriptor::view)
-            {
-                let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-                // Of the mips the view shows: what lies behind them is
-                // another texture's.
-                let len = crate::resource::placed_bytes_from(
-                    &resource,
-                    crate::resource::first_mip(&desc),
-                )
-                .unwrap_or(1);
-                let mapped = crate::texture::mapped_bytes(address as *const u8, len as usize);
-                if mapped == 0 {
-                    HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
-                    // Streamed out: what the slot showed is let go. (`VICTORY_BAKE_KEEP_GONE=1`:
-                    // not a bake draw's own input, which would read the null view.)
-                    // (`VICTORY_AWAY_GRACE`: its own view's slot keeps its last upload a while.)
-                    if !crate::bake_publish::keeps_gone(i < pinned)
-                        && !host.texture_slot_keeps_away(index, heap.handle(index), frame)
-                    {
-                        host.texture_slot_gone(index);
-                    }
-                    host.texture_slot_later(index, write, frame, most);
-                    continue;
-                }
-                if mapped < len {
-                    if mapped <= host.texture_slot_mapped(index) {
-                        HEAP_TEXTURES_PARTLY[0].fetch_add(1, Ordering::Relaxed);
+            let seen_handle = heap.handle(index);
+            let seen_view = seen_handle.and_then(crate::descriptor::view);
+            let skip_walk = held_skip_walk();
+            let check_placed_mapped = |seen: &Option<View>, partly: &mut Option<u64>| -> bool {
+                if let Some(View::Placed(false, resource, desc)) = seen {
+                    let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                    // Of the mips the view shows: what lies behind them is
+                    // another texture's.
+                    let len = crate::resource::placed_bytes_from(
+                        resource,
+                        crate::resource::first_mip(desc),
+                    )
+                    .unwrap_or(1);
+                    let mapped = crate::texture::mapped_bytes(address as *const u8, len as usize);
+                    if mapped == 0 {
+                        HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
+                        // Streamed out: what the slot showed is let go. (`VICTORY_BAKE_KEEP_GONE=1`:
+                        // not a bake draw's own input, which would read the null view.)
+                        // (`VICTORY_AWAY_GRACE`: its own view's slot keeps its last upload a while.)
+                        if !crate::bake_publish::keeps_gone(i < pinned)
+                            && !host.texture_slot_keeps_away(index, seen_handle, frame)
+                        {
+                            host.texture_slot_gone(index);
+                        }
                         host.texture_slot_later(index, write, frame, most);
-                        continue;
+                        return true;
                     }
-                    if !crate::texture::committed(address as *const u8, 1) {
-                        HEAP_TEXTURES_PARTLY[2].fetch_add(1, Ordering::Relaxed);
+                    if mapped < len {
+                        if mapped <= host.texture_slot_mapped(index) {
+                            HEAP_TEXTURES_PARTLY[0].fetch_add(1, Ordering::Relaxed);
+                            host.texture_slot_later(index, write, frame, most);
+                            return true;
+                        }
+                        if !crate::texture::committed(address as *const u8, 1) {
+                            HEAP_TEXTURES_PARTLY[2].fetch_add(1, Ordering::Relaxed);
+                        }
+                        *partly = Some(mapped);
                     }
-                    partly = Some(mapped);
                 }
+                false
+            };
+            if !skip_walk && check_placed_mapped(&seen_view, &mut partly) {
+                continue;
             }
             // A texture object the host renders to or writes holds the
             // host's own contents: nothing to bring up to date, and this
             // pass is no use of it (its host copy is made when something
             // uses it, and its slots then: `descriptor::make_waiting`).
-            if let Some(View::Shader(object, _)) =
-                heap.handle(index).and_then(crate::descriptor::view)
-                && crate::resource::buffer_bytes(object as This).is_none()
-                && !crate::resource::title_fills(object as This)
+            if let Some(View::Shader(object, _)) = &seen_view
+                && crate::resource::buffer_bytes(*object as This).is_none()
+                && !crate::resource::title_fills(*object as This)
             {
                 host.texture_slot_done(index, write, None);
                 continue;
@@ -4016,16 +4277,31 @@ impl State {
             // had its colour only in the launches that entered the world
             // under the line. `VICTORY_REUPLOAD_WHEN_FULL=0`: refused, as
             // before.
+            // (`VICTORY_FILL_FREE_PIECES`) Held while this slot's texture is made only in a
+            // free piece of the texture blocks: it is that, or not made and held back.
+            let mut gap: Option<crate::texpool::FillFree> = None;
             if !room {
-                let has_its_texture = reupload_when_full()
-                    && heap
-                        .handle(index)
+                let reupload = reupload_when_full();
+                let made = reupload
+                    && seen_handle
                         .is_some_and(|handle| host.texture_slot_made_from(index, handle));
+                let has_its_texture = reupload && made;
                 // (Neptune) Nor a slot whose texture a prepare thread made
                 // ready (its host copy made while the card had room).
                 let prepared = is_ready;
                 // (`VICTORY_BAKE_ROOM=1`: a bake draw's own input is made all the same.)
-                if !has_its_texture && !prepared && !crate::bake_fresh::room_lets(i < pinned) {
+                // (`VICTORY_FULL_CARD_CHAR=1`: so is a slot a character draw read lately.)
+                let bake_room = crate::bake_fresh::room_lets(i < pinned)
+                    || crate::full_card_char::lets(index, frame);
+                let held = held_and_nothing_goes_up(room, made, reupload, prepared, bake_room);
+                if held && fills_a_free_piece(&seen_view) {
+                    gap = Some(crate::texpool::FillFree::new());
+                }
+                // (`VICTORY_TEXTURE_SHRINK=1`: made anyway, with card memory for its small levels.)
+                if held && gap.is_none() && !crate::tiles::shrink::lets_new() {
+                    if skip_walk {
+                        HEAP_TEXTURES_HELD_SKIP.fetch_add(1, Ordering::Relaxed);
+                    }
                     refused += 1;
                     if full_card_pass() {
                         // Held back for the frames of about four seconds
@@ -4050,6 +4326,9 @@ impl State {
                         );
                     }
                 }
+            }
+            if skip_walk && check_placed_mapped(&seen_view, &mut partly) {
+                continue;
             }
             // (Neptune) With prepare threads: a texture whose host copy or
             // staging buffer would be made here is handed to them instead,
@@ -4156,6 +4435,17 @@ impl State {
                 }
             }
             laps.lap(Laps::STAGE);
+            if let Some(gap) = gap.take() {
+                let made = crate::resource::host_copy_made(resource);
+                gap.outcome(made);
+                if !made {
+                    refused += 1;
+                    if full_card_pass() {
+                        host.texture_slot_held(index, write, frame + most);
+                    }
+                    continue;
+                }
+            }
             // A texture view the host refuses removes the device: name it.
             static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !GONE.load(Ordering::Relaxed)
@@ -4341,8 +4631,8 @@ impl State {
     /// transparent surfaces so missed reflection rays under `BVH_NO_HIT=1` keep screen-space
     /// reflections instead of injecting sky white grain indoors. Water's layer is kept.
     fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
-        crate::ambient_day::raymiss_leave_out()
-            && !crate::ambient::reflections_traced()
+        (crate::ambient_day::raymiss_leave_out() && !crate::ambient::reflections_traced()
+            || crate::rt_frost::miss_left_out())
             && p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
             && matches!(self.miss_layer(p), crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
     }
@@ -4434,6 +4724,7 @@ impl State {
             crate::rt_diag::builder(false);
             crate::drop_why::set("ray-tracing structure builder off");
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::drop_split::dispatch_left_out();
             crate::drop_why::count_of("dispatch", self.pipeline);
             #[cfg(feature = "diagnostics")]
             {
@@ -4472,6 +4763,7 @@ impl State {
             once!("reflections' miss program left out for opaque and transparent surfaces (VICTORY_RAYMISS_LEAVE_OUT=1)");
             return;
         }
+        self.dispatch_views(p);
         if self.zero_out(list, p) {
             return;
         }
@@ -5261,6 +5553,10 @@ impl State {
             };
             let cbv_epoch = *cbv_epoch.get_or_insert_with(|| list.cbv_epoch());
             let here = (table, n, key.2);
+            let miss_seen = crate::table_miss::on().then(|| {
+                // SAFETY: `[table, table + n * 32)` lies inside `heap` (checked above).
+                unsafe { crate::table_miss::look(key, std::ptr::from_ref(list) as usize, table, n) }
+            });
             if let Some(&(first, epoch)) = self.fresh_tables.get(&key)
                 && epoch.is_none_or(|e| e == cbv_epoch)
             {
@@ -5404,6 +5700,10 @@ impl State {
                 crate::table_prof::done(crate::table_prof::P::Again, prof);
                 made.push((slot, first * 32));
                 continue;
+            }
+            if let Some(seen) = &miss_seen {
+                // SAFETY: as for `look`.
+                unsafe { crate::table_miss::made(seen, self.fresh_tables.contains_key(&key), table, n) };
             }
             let Some(first) = self.alloc_dynamic(std::ptr::from_ref(heap) as usize, host, n)
             else {
@@ -6159,11 +6459,13 @@ impl State {
             );
             RT_SKIN_SKIPPED.fetch_add(1, Ordering::Relaxed);
             crate::drop_why::set("ray-only pass left out");
+            crate::drop_split::indirect_left_out();
             return false;
         }
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             crate::rt_diag::builder(false);
             crate::drop_why::set("ray-tracing structure builder off");
+            crate::drop_split::indirect_left_out();
             return false;
         }
         const DRAW: u32 = 0;
@@ -6224,6 +6526,9 @@ impl State {
         if kind == DISPATCH && self.sky_miss_left_out(p) {
             once!("reflections' miss program left out for opaque and transparent surfaces (VICTORY_RAYMISS_LEAVE_OUT=1)");
             return true;
+        }
+        if kind == DISPATCH {
+            self.dispatch_views(p);
         }
         if kind == DISPATCH && self.zero_out(list, p) {
             crate::flicker_catch::path(self.pipeline, crate::flicker_catch::Path::Zeroed);
@@ -6904,6 +7209,7 @@ mod skin_views;
 mod skin_watch;
 mod tile_args_watch;
 mod zero_views;
+mod dispatch_views;
 mod hdr_views;
 
 /// The host command signature for one argument of `kind` with records
@@ -7662,6 +7968,25 @@ mod loading_drain_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn held_skip_walk_holds_only_when_no_room_and_nothing_goes_up() {
+        for made in [false, true] {
+            for reupload in [false, true] {
+                for prepared in [false, true] {
+                    for bake in [false, true] {
+                        assert!(!held_and_nothing_goes_up(true, made, reupload, prepared, bake));
+                    }
+                }
+            }
+        }
+        assert!(held_and_nothing_goes_up(false, false, false, false, false));
+        assert!(held_and_nothing_goes_up(false, true, false, false, false));
+        assert!(held_and_nothing_goes_up(false, false, true, false, false));
+        assert!(!held_and_nothing_goes_up(false, true, true, false, false));
+        assert!(!held_and_nothing_goes_up(false, false, false, true, false));
+        assert!(!held_and_nothing_goes_up(false, false, false, false, true));
+    }
 
     #[test]
     fn fixed_function_state_comparators_are_bit_exact() {

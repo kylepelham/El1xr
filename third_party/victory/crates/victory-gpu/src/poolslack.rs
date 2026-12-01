@@ -54,7 +54,8 @@ fn under(free: u64, floor: Option<u64>) -> bool {
 /// Set, and the system's free commit is under it.
 pub(crate) fn pressed() -> bool {
     let floor = slack();
-    floor.is_some() && under(crate::commitline::free_commit(), floor)
+    // (lowmem #463) Or the host refused memory lately (`VICTORY_REFUSAL_RELIEF`).
+    floor.is_some() && under(crate::commitline::free_commit(), floor) || crate::refusal_relief::held()
 }
 
 /// Empty blocks a pool that keeps `n` keeps now: at most [`KEEP`] while [`pressed`].

@@ -1,0 +1,130 @@
+name: release
+# The player package: victory.exe (release), the El1xr launcher app when its crate is in the tree, the launcher
+# script, play.cmd, a player README, LICENSE and THIRD_PARTY.md, zipped with its SHA-256 by
+# tools/package_release.py. A pushed tag v* publishes it on the GitHub release of that tag; a manual run only
+# keeps it as a workflow artifact. Nothing of the game, and no NVIDIA, GDK or Microsoft runtime binary, ships.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: never
+  # Both executables link the C runtime statically: players need no Visual C++ Redistributable.
+  # Only this workflow sets it; development builds (python tools/dev.py build) are unchanged.
+  RUSTFLAGS: "-C target-feature=+crt-static"
+
+jobs:
+  package:
+    name: package
+    runs-on: windows-latest
+    timeout-minutes: 150
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # git describe needs the history and the v* tags (version of a manual run).
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Version (tag v1.2.3 -> 1.2.3, else dev-<git describe>)
+        id: version
+        shell: pwsh
+        run: |
+          $version = python tools/package_release.py --print-version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          "EL1XR_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "El1xr $version"
+      - name: Rust toolchain (third_party/victory/rust-toolchain.toml)
+        working-directory: third_party/victory
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: third_party/victory -> target
+          shared-key: release-victory
+          cache-on-failure: true
+      - name: Build victory.exe (release, only the crates it needs)
+        run: cargo build --release --locked -p victory --manifest-path third_party/victory/Cargo.toml
+      - name: Rust cache of the El1xr launcher app
+        if: hashFiles('apps/el1xr-launcher/Cargo.toml') != ''
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: apps/el1xr-launcher -> target
+          shared-key: release-launcher
+          cache-on-failure: true
+      - name: Build the El1xr launcher app (El1xr.exe)
+        if: hashFiles('apps/el1xr-launcher/Cargo.toml') != ''
+        working-directory: apps/el1xr-launcher
+        run: cargo build --release --locked
+      - name: No Visual C++ runtime import (static CRT)
+        shell: pwsh
+        run: python tools/package_release.py --check-imports third_party/victory/target/release/victory.exe apps/el1xr-launcher/target/release/El1xr.exe
+      - name: Package (file list and forbidden files checked)
+        run: python tools/package_release.py --crate-list --notices --out dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: El1xr-${{ steps.version.outputs.version }}-win64
+          path: |
+            dist/*.zip
+            dist/*.zip.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    name: publish
+    needs: package
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: El1xr-${{ needs.package.outputs.version }}-win64
+          path: dist
+      - name: Publish to the GitHub release of the tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.package.outputs.version }}
+        run: |
+          set -euo pipefail
+          zip="El1xr-${VERSION}-win64.zip"
+          test -f "dist/$zip" && test -f "dist/$zip.sha256"
+          {
+            echo "Download **$zip**, extract it to a folder of its own and read README.txt inside."
+            echo "You need your own copy of the game (Xbox Series build 1.0.2.1); it is not included."
+            echo
+            echo "SHA-256: \`$(cut -d' ' -f1 "dist/$zip.sha256")\`"
+          } > notes.md
+          prerelease=()
+          case "$TAG" in *-*) prerelease=(--prerelease) ;; esac
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            # A re-run never replaces a published file: it adds only what is missing, else fails.
+            have=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets -q '.assets[].name')
+            missing=()
+            for f in "$zip" "$zip.sha256"; do
+              grep -qxF "$f" <<< "$have" || missing+=("dist/$f")
+            done
+            if [ ${#missing[@]} -eq 0 ]; then
+              echo "::error::$TAG already has $zip; delete it on the release page to publish again" >&2
+              exit 1
+            fi
+            gh release upload "$TAG" "${missing[@]}" --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" "dist/$zip" "dist/$zip.sha256" --repo "$GITHUB_REPOSITORY" --verify-tag \
+              --title "El1xr $VERSION" --notes-file notes.md --generate-notes "${prerelease[@]}"
+          fi

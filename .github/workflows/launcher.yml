@@ -1,0 +1,56 @@
+name: launcher
+# CI check of the El1xr launcher app (tests and a release build). Releases ship from release.yml.
+on:
+  push:
+    branches: [main, stage]
+    paths:
+      - "apps/el1xr-launcher/**"
+      - "tools/lancer_victory.ps1"
+      - "third_party/victory/crates/victory-core/**"
+      - "third_party/victory/crates/victory-gpu/src/menu/short.rs"
+      - ".github/workflows/launcher.yml"
+  pull_request:
+    paths:
+      - "apps/el1xr-launcher/**"
+      - "tools/lancer_victory.ps1"
+      - "third_party/victory/crates/victory-core/**"
+      - "third_party/victory/crates/victory-gpu/src/menu/short.rs"
+      - ".github/workflows/launcher.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: launcher-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: El1xr launcher
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: apps/el1xr-launcher
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust toolchain (apps/el1xr-launcher/rust-toolchain.toml)
+        run: rustup toolchain install
+      # Keyed by OS, toolchain and Cargo.lock, with fallbacks to older caches of the same job.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: apps/el1xr-launcher -> target
+          shared-key: launcher-ci
+          cache-on-failure: true
+      - name: tests (logic and the launcher script's -PrintEnv)
+        run: cargo test --locked --lib --no-default-features
+      - name: release build
+        run: cargo build --locked --release
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: El1xr-launcher
+          path: apps/el1xr-launcher/target/release/El1xr.exe
+          retention-days: 14

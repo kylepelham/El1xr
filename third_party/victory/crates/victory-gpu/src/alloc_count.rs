@@ -112,7 +112,7 @@ pub(crate) fn counts() -> (u64, u64, u64) {
 mod tests {
     use super::*;
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
-    use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12CreateDevice, ID3D12Device};
+    use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE_DIRECT, ID3D12Device};
 
     /// On the software adapter: an allocator holds its tracker while it
     /// lives and lets it go when it is destroyed.
@@ -126,7 +126,7 @@ mod tests {
                 return;
             };
             let mut device: Option<ID3D12Device> = None;
-            if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() {
+            if crate::no_card::D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() {
                 eprintln!("no WARP device: skipped");
                 return;
             }

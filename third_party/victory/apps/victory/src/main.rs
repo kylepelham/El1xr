@@ -30,7 +30,9 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
         let at = unsafe { INNER.alloc(layout) };
-        if !at.is_null() {
+        if at.is_null() {
+            refused(layout.size(), layout.align());
+        } else {
             victory_core::heapcount::grow(layout.size());
         }
         at
@@ -39,7 +41,9 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
     unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
         let at = unsafe { INNER.alloc_zeroed(layout) };
-        if !at.is_null() {
+        if at.is_null() {
+            refused(layout.size(), layout.align());
+        } else {
             victory_core::heapcount::grow(layout.size());
         }
         at
@@ -54,15 +58,25 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
     unsafe fn realloc(&self, at: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
         let moved = unsafe { INNER.realloc(at, layout, size) };
-        if !moved.is_null() {
-            if size > layout.size() {
-                victory_core::heapcount::grow(size - layout.size());
-            } else {
-                victory_core::heapcount::shrink(layout.size() - size);
-            }
+        if moved.is_null() {
+            refused(size, layout.align());
+        } else if size > layout.size() {
+            victory_core::heapcount::grow(size - layout.size());
+        } else {
+            victory_core::heapcount::shrink(layout.size() - size);
         }
         moved
     }
+}
+
+/// The heap refused a block: said with its callers (`victory_loader::report_alloc_failure`)
+/// before the standard library's `memory allocation of N bytes failed` ends the process.
+#[cfg(not(feature = "diagnostics"))]
+fn refused(size: usize, align: usize) {
+    #[cfg(windows)]
+    victory_loader::report_alloc_failure(size, align);
+    #[cfg(not(windows))]
+    let _ = (size, align);
 }
 
 #[cfg(not(feature = "diagnostics"))]
@@ -74,10 +88,17 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
+/// (El1xr) The release's version: `EL1XR_VERSION` at build time (the release workflow sets
+/// it from the tag), else `dev`.
+const EL1XR_VERSION: &str = match option_env!("EL1XR_VERSION") {
+    Some(v) => v,
+    None => "dev",
+};
+
 #[derive(Parser)]
 #[command(
     name = "victory",
-    version,
+    version = EL1XR_VERSION,
     about = "Run an Xbox Series title natively on Windows"
 )]
 struct Cli {
@@ -240,6 +261,7 @@ fn main() -> Result<()> {
         discord::start();
     }
     victory_core::logging::init("info");
+    tracing::info!("El1xr {EL1XR_VERSION}");
     for line in settings.lines().into_iter().chain(render_plan.lines()) {
         tracing::info!("{line}");
     }
@@ -395,4 +417,14 @@ fn victory_console_env_overrides_flag_only_when_explicit() {
     assert_eq!(resolve_console(Console::SeriesX, None), Console::SeriesX);
     assert_eq!(resolve_console(Console::SeriesS, Some("")), Console::SeriesS);
     assert_eq!(resolve_console(Console::SeriesX, Some("unknown")), Console::SeriesX);
+}
+
+/// (lowmem #463) A block the heap refuses is reported (with its callers) and handed back as
+/// a failure: a caller that can do without it goes on.
+#[cfg(all(test, windows, not(feature = "diagnostics")))]
+#[test]
+fn a_refused_block_is_reported_and_the_caller_goes_on() {
+    let mut huge: Vec<u8> = Vec::new();
+    assert!(huge.try_reserve_exact(1 << 46).is_err());
+    assert!(huge.try_reserve_exact(16).is_ok());
 }
