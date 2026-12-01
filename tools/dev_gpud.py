@@ -73,6 +73,7 @@ import dev_abab
 import dev_early
 import dev_fold
 import dev_gpudstat
+import dev_gpudwarm
 import dev_hold
 import dev_serve
 import dev_session
@@ -1542,6 +1543,8 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
     ledger = ledger if ledger is not None else Ledger()
     known = getattr(bins, "known", None) or Known()
     bins.known = known
+    warmed = getattr(bins, "warmed", None) or dev_gpudwarm.Warmed()
+    bins.warmed = warmed
     kinds, seen = dev_fold.Kinds(), set()
 
     def fold_now() -> None:
@@ -1789,6 +1792,11 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
         if run.monitor.freeze_fps or run.monitor.freeze_boot:
             run.monitor.freeze = dev_throttle.FpsFreeze(dev.LOCKS_DIR / dev_throttle.SUSPENDED_STATE, out=out)
         try:
+            if getattr(args, "prewarm", False):
+                write_status(root, "prewarming", {**base_facts, "launch": launches, "session": session})
+                facts["prewarm"] = dev_gpudwarm.before_launch(
+                    dev, warmed, launches, bin_dir.name, run.launcher, bins.profile, overrides,
+                    getattr(run, "game_dir", None), bool(getattr(run, "unmute", False)), out, time.monotonic)
             with heartbeat(run.monitor), contextlib.closing(run.monitor):
                 stats, before, after, _ = dev.run_bench(run, overrides, log_path, snap_dir, "gpud")
         except dev.RoomRefused as exc:
