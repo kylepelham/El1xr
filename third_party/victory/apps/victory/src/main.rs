@@ -10,6 +10,8 @@ mod inspect;
 #[cfg(windows)]
 mod live_hooks;
 mod live_res;
+#[cfg(all(windows, not(victory_engine)))]
+mod engine_shell;
 mod run;
 mod shader;
 mod translate;
@@ -23,10 +25,13 @@ mod exit_code;
 #[cfg(not(feature = "diagnostics"))]
 struct Counting;
 
-#[cfg(all(not(feature = "diagnostics"), not(feature = "mimalloc")))]
+#[cfg(all(not(feature = "diagnostics"), not(feature = "mimalloc"), not(victory_engine)))]
 const INNER: std::alloc::System = std::alloc::System;
-#[cfg(all(not(feature = "diagnostics"), feature = "mimalloc"))]
+#[cfg(all(not(feature = "diagnostics"), feature = "mimalloc", not(victory_engine)))]
 const INNER: victory_gpu::heap::Chosen = victory_gpu::heap::Chosen;
+/// (quickresume #533) The engine DLL's blocks come from the shell exe's heap.
+#[cfg(all(not(feature = "diagnostics"), victory_engine))]
+const INNER: victory_core::engine_abi::ShellAlloc = victory_core::engine_abi::ShellAlloc;
 
 // SAFETY: every call goes to the inner allocator unchanged; only counters are kept beside it.
 #[cfg(not(feature = "diagnostics"))]
@@ -256,7 +261,28 @@ unsafe impl Sync for SdkPath {}
 #[used]
 pub static D3D12SDKPath: SdkPath = SdkPath(b".\\D3D12\\\0".as_ptr());
 
+/// (quickresume #533, P1b step d) `victory_engine.dll` (`apps/victory-engine`, this source as a
+/// DLL): victory.exe runs it instead of its own code when `VICTORY_QUICKRESUME_ENGINE` asks
+/// (`engine_shell.rs`); the process's own command line; the exit code.
+#[cfg(victory_engine)]
+#[unsafe(no_mangle)]
+pub extern "C" fn victory_engine_main() -> i32 {
+    match main() {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("Error: {e:?}");
+            1
+        }
+    }
+}
+
 fn main() -> Result<()> {
+    // (quickresume #533) `VICTORY_QUICKRESUME_ENGINE` (environment only): the engine DLL does
+    // all the rest, the settings file included.
+    #[cfg(all(windows, not(victory_engine)))]
+    if let Some(dll) = engine_shell::asked() {
+        std::process::exit(engine_shell::run(&dll)?);
+    }
     // The user's settings file (`VICTORY_SETTINGS_FILE`), into the environment before any
     // thread starts or reads it; nothing without a file.
     let settings = victory_core::settings::init_with(victory_gpu::rt_budget::card_budget_mb);

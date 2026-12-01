@@ -192,6 +192,9 @@ def stale_build(build: Path, head_time: float, profile: str = "release") -> str 
     rtport, 2026-11-30: a worktree's exe seeded from main on Nov 26 was launched 8 times for native-RT
     requests; it logged no `frame pacing:` line, so gpud never saw the world and served nothing."""
     exe = exe_of(build, profile)
+    for dll in engine_of(exe)[:1]:
+        if dll.stat().st_mtime < head_time:
+            return f"{dll} is older than {build}'s last commit: run `python tools/dev.py build` there first"
     if not exe.is_file():
         return f"{exe} does not exist: run `python tools/dev.py build{_profile_arg(profile)}` in {build} first"
     if exe.stat().st_mtime < head_time:
@@ -516,6 +519,13 @@ def exe_of(build: Path, profile: str = "release") -> Path:
     return build / "third_party" / "victory" / "target" / profile / "victory.exe"
 
 
+def engine_of(exe: Path) -> list[Path]:
+    """(quickresume #533) victory_engine.dll and its pdb beside `exe`, when built: a snapshot carries them, so
+    `VICTORY_QUICKRESUME_ENGINE=1` runs the engine of the same build."""
+    dll = exe.with_name("victory_engine.dll")
+    return [p for p in (dll, dll.with_suffix(".pdb")) if p.is_file()]
+
+
 def stable(exe: Path, now: float | None = None) -> bool:
     """An exe that exists and has not changed for STABLE_S (a build still linking it is not taken)."""
     now = time.time() if now is None else now
@@ -528,7 +538,7 @@ def stable(exe: Path, now: float | None = None) -> bool:
 def signature(build: Path, profile: str = "release") -> str:
     """Hash of the exe and launcher a snapshot of `build` would hold."""
     h = hashlib.sha256()
-    for f in (exe_of(build, profile), build / "tools" / "lancer_victory.ps1"):
+    for f in (exe_of(build, profile), *engine_of(exe_of(build, profile)), build / "tools" / "lancer_victory.ps1"):
         with open(f, "rb") as fh:
             for chunk in iter(lambda: fh.read(1 << 20), b""):
                 h.update(chunk)
@@ -556,6 +566,8 @@ def snapshot(build: Path, bin_root: Path, label: str, profile: str = "release", 
     shutil.copy2(exe, tmp / "target" / profile / "victory.exe")
     if exe.with_suffix(".pdb").is_file():
         shutil.copy2(exe.with_suffix(".pdb"), tmp / "target" / profile / "victory.pdb")
+    for f in engine_of(exe):
+        shutil.copy2(f, tmp / "target" / profile / f.name)
     shutil.copy2(build / "tools" / "lancer_victory.ps1", tmp / "tools" / "lancer_victory.ps1")
     (tmp / "ready").write_text(json.dumps({"from": str(build), "copied": time.time()}), encoding="utf-8")
     shutil.rmtree(dest, ignore_errors=True)

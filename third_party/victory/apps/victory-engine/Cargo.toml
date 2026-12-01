@@ -1,0 +1,47 @@
+[package]
+name = "victory-engine"
+description = "victory_engine.dll: the whole of victory's code as a DLL the victory.exe shell runs (VICTORY_QUICKRESUME_ENGINE) and can reload."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# The source of `apps/victory` as the crate root, so its `crate::` paths are the same.
+[lib]
+name = "victory_engine"
+path = "../victory/src/main.rs"
+crate-type = ["cdylib"]
+# The app's own tests run in `apps/victory`; this is the same source.
+test = false
+doctest = false
+
+[dependencies]
+victory-core.workspace = true
+victory-pe.workspace = true
+victory-loader.workspace = true
+victory-hle.workspace = true
+victory-gpu.workspace = true
+victory-shader = { workspace = true, features = ["host"] }
+victory-game.workspace = true
+anyhow.workspace = true
+blake3.workspace = true
+memchr.workspace = true
+clap.workspace = true
+walkdir.workspace = true
+tracing.workspace = true
+
+[features]
+default = ["mimalloc"]
+# As `apps/victory`'s. With `diagnostics` the engine's blocks come from victory-gpu's counting
+# allocator, not the shell's heap: a reload of a diagnostics engine is not supported.
+diagnostics = [
+    "victory-core/diagnostics",
+    "victory-hle/diagnostics",
+    "victory-loader/diagnostics",
+    "victory-shader/diagnostics",
+]
+mimalloc = ["victory-hle/mimalloc"]
+
+[lints]
+workspace = true
