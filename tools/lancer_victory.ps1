@@ -219,7 +219,8 @@ if ($useDiag) {
     $profileArgs = @('--profile', $CargoProfile, '-p', 'victory')
     $exe = Join-Path $target "$CargoProfile\victory.exe"
 } else {
-    $profileArgs = @('--release', '-p', 'victory')
+    # (quickresume #533) victory_engine.dll beside victory.exe, for VICTORY_QUICKRESUME_ENGINE=1.
+    $profileArgs = @('--release', '-p', 'victory', '-p', 'victory-engine')
     $exe = Join-Path $target 'release\victory.exe'
 }
 

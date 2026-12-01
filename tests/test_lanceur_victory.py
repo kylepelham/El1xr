@@ -306,7 +306,7 @@ def test_every_variable_the_launcher_sets_is_read_by_victory():
 def test_launcher_keeps_its_parameters_and_builds_release_or_diag():
     texte = _lanceur()
     assert "$GameDir" in texte and "$SkipPipelines" in texte and "[switch]$Diag" in texte
-    assert "@('--release', '-p', 'victory')" in texte
+    assert "@('--release', '-p', 'victory', '-p', 'victory-engine')" in texte
     assert "@('--profile', 'diag', '-p', 'victory', '--features', 'diagnostics')" in texte
 
 
@@ -439,7 +439,7 @@ def test_launcher_rebuilds_release_and_runs_with_discord_off(tmp_path, faux_outi
     # Après une mise à jour de third_party/victory, l'ancien victory.exe ignorait les nouveaux réglages : cargo décide.
     fini, appels, manifeste, jeu = _lancer(tmp_path, faux_outil)
     assert [a.split()[0] for a in appels] == ["cargo", "victory"], (appels, fini.stderr)
-    assert appels[0] == f"cargo build --release -p victory --manifest-path {manifeste}"
+    assert appels[0] == f"cargo build --release -p victory -p victory-engine --manifest-path {manifeste}"
     assert appels[1] == f"victory run {jeu / 'game_scarlett_master.exe'} --execute"
     assert fini.returncode == CODE_SORTIE_VICTORY
     sortie = fini.stdout.splitlines()
