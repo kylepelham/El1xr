@@ -41,15 +41,46 @@ const TOP: usize = 15;
 /// `VICTORY_GPU_COST`: 0 (or unset) off; 1 the coarse split (the title's
 /// passes as one label, our own work by kind, the idle gaps between timed
 /// lists), few stamps so the card runs as without them; 2 also every
-/// title command by kind and shader hashes.
+/// title command by kind and shader hashes. Live: a list begun after a
+/// change is timed (or not) by the new level; see [`turned_on`].
+static LEVEL: victory_core::settings::Live =
+    victory_core::settings::Live::new("VICTORY_GPU_COST", level_bits);
+
+fn level_bits(value: Option<&str>) -> u64 {
+    value
+        .and_then(|v| v.trim().parse::<u8>().ok())
+        .map_or(0, u64::from)
+}
+
 fn level() -> u8 {
-    static LEVEL: OnceLock<u8> = OnceLock::new();
-    *LEVEL.get_or_init(|| {
-        std::env::var("VICTORY_GPU_COST")
-            .ok()
-            .and_then(|v| v.parse::<u8>().ok())
-            .unwrap_or(0)
-    })
+    LEVEL.get() as u8
+}
+
+/// Whether the breakdown was on at the last [`turned_on`] check.
+static WAS_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// True once each time the breakdown goes from off to on (a live change):
+/// what was half-recorded or summed before it went off is let go then, so
+/// the first line after is of runs begun since. The query heaps are kept
+/// (a list in flight may still write them).
+fn turned_on(lists: &mut HashMap<usize, Stamps>) -> bool {
+    let on = on();
+    if WAS_ON.swap(on, std::sync::atomic::Ordering::AcqRel) || !on {
+        return false;
+    }
+    for s in lists.values_mut() {
+        s.labels.clear();
+        s.calls.clear();
+        s.closed = false;
+        fill_unwritten(&s.back, STAMPS as usize);
+    }
+    TOTALS.lock().unwrap_or_else(|e| e.into_inner()).take();
+    INTERVALS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    SKIPS.lock().unwrap_or_else(|e| e.into_inner()).take();
+    for r in &RUNS {
+        r.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+    true
 }
 
 /// Whether the breakdown is on (or the table by pipeline).
@@ -315,10 +346,12 @@ pub(crate) fn begin(list: &ID3D12GraphicsCommandList, label: impl Into<Label>) {
 /// are said under (`crate::gpucost_slow`).
 pub(crate) fn begin_as(list: &ID3D12GraphicsCommandList, label: impl Into<Label>, id: u64) {
     if !on() {
+        WAS_ON.store(false, std::sync::atomic::Ordering::Release);
         return;
     }
     let mut lists = LISTS.lock().unwrap_or_else(|e| e.into_inner());
     let lists = lists.get_or_insert_with(HashMap::new);
+    turned_on(lists);
     let s = match lists.entry(key(list)) {
         std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
         std::collections::hash_map::Entry::Vacant(e) => match make() {
@@ -573,4 +606,42 @@ fn gaps() -> (HashMap<Label, (u64, u64, u64)>, u64, u64, u64) {
         }
     }
     (out, long, span, busy)
+}
+
+/// Held by the tests that change the level (live) and those that need it off throughout.
+#[cfg(test)]
+pub(crate) static TEST_LEVEL: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_level_takes_effect_when_set_while_running_and_a_turn_on_starts_clean() {
+        if std::env::var_os("VICTORY_GPU_PASS_TIMES").is_some() {
+            return;
+        }
+        let _level = TEST_LEVEL.lock().unwrap_or_else(|e| e.into_inner());
+        victory_core::settings::check_live("VICTORY_GPU_COST", "2", level, 0, 2);
+        victory_core::settings::check_live("VICTORY_GPU_COST", "1", on, false, true);
+        assert_eq!(level_bits(Some(" 1 ")), 1);
+        assert_eq!(level_bits(Some("x")), 0);
+        let mut lists = HashMap::new();
+        assert!(!turned_on(&mut lists), "off: nothing to start");
+        if std::env::var_os("VICTORY_GPU_COST").is_none() {
+            victory_core::settings::set("VICTORY_GPU_COST", "1").unwrap();
+            TOTALS
+                .lock()
+                .unwrap()
+                .get_or_insert_with(HashMap::new)
+                .insert(Cow::Borrowed(TITLE), (1, 2, 3));
+            RUNS[0].store(5, std::sync::atomic::Ordering::Relaxed);
+            assert!(turned_on(&mut lists), "off to on: the sums are let go");
+            assert!(!turned_on(&mut lists), "once");
+            assert!(TOTALS.lock().unwrap().is_none());
+            assert_eq!(RUNS[0].load(std::sync::atomic::Ordering::Relaxed), 0);
+            victory_core::settings::set("VICTORY_GPU_COST", "").unwrap();
+            assert!(!turned_on(&mut lists));
+        }
+    }
 }

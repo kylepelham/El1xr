@@ -25,6 +25,7 @@ fn fresh_open_lists_record_and_run_after_each_way_out() {
     use crate::fresh_open::{NO, OPEN, leave_open, title_reset, touched};
     use std::sync::atomic::Ordering::Relaxed;
     let Some(host) = host() else { return };
+    let _level = crate::gpucost::TEST_LEVEL.lock().unwrap_or_else(|e| e.into_inner());
     if crate::gpucost::on() {
         return;
     }
@@ -1258,6 +1259,48 @@ fn preludes_reset_ahead_record_and_run() {
         assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok(), "on={on}");
     }
     run_wait::FORCED.with(|f| f.set(None));
+}
+
+/// (submitprep #436) `VICTORY_PRELUDE_SEND`: a prelude without uploads is
+/// planned here and recorded on `victory-send` (made slow, so the submission
+/// reaches the queue first and must wait for it); the same transitions are
+/// planned in both settings, the card runs it, and the texture's state ends
+/// as the list leaves it.
+#[test]
+fn preludes_recorded_on_the_send_thread_run_as_planned() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(host) = host() else { return };
+    let mut planned = Vec::new();
+    for on in [false, true] {
+        let copy = test_texture(host);
+        prelude_send::FORCED.with(|f| f.set(Some(on)));
+        prelude_send::SLOW_MS.store(if on { 30 } else { 0 }, Relaxed);
+        let list = host.new_list().unwrap();
+        let (handed, sent) = prelude_send::sent_counts();
+        let _ = barrier_log::issued();
+        for _ in 0..3 {
+            list.settle(&copy, COPY_DEST);
+            list.settle(&copy, COPY_SOURCE);
+            list.close();
+            host.execute(&[&list]);
+            assert_eq!(copy.state.load(Relaxed), COPY_SOURCE, "on={on}");
+            list.reset();
+        }
+        planned.push(barrier_log::issued());
+        let (handed_now, sent_now) = prelude_send::sent_counts();
+        // Other tests' preludes are recorded where they are planned (the
+        // switch is this thread's): only these are counted here.
+        assert_eq!(handed_now - handed, if on { 3 } else { 0 }, "on={on}");
+        assert_eq!(sent_now - sent, if on { 3 } else { 0 }, "on={on}: recorded before execute returned");
+        // SAFETY: a plain device query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok(), "on={on}");
+        list.close();
+    }
+    prelude_send::SLOW_MS.store(0, Relaxed);
+    prelude_send::FORCED.with(|f| f.set(None));
+    let shape = |issued: &[(usize, u32, u32)]| issued.iter().map(|&(_, b, a)| (b, a)).collect::<Vec<_>>();
+    assert!(!planned[0].is_empty());
+    assert_eq!(shape(&planned[0]), shape(&planned[1]), "the same transitions planned in both settings");
 }
 
 /// (critpath #88) `VICTORY_RESET_ASIDE`: a list reset on another thread (as

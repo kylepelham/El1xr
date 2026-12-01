@@ -21,7 +21,6 @@
 //! hold duplicates. Line (both modes, at powers of two of such calls):
 //! `title barriers: duplicate transitions`.
 
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use super::Barrier;
@@ -33,17 +32,21 @@ const UAV: u32 = 2;
 
 /// 0 off (default), 1 collapse, 2 count only.
 fn mode() -> u8 {
-    static MODE: OnceLock<u8> = OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("VICTORY_BARRIER_DEDUP").as_deref() {
-        Ok("1") => {
+    static MODE: victory_core::settings::Live = victory_core::settings::Live::new("VICTORY_BARRIER_DEDUP", |v| match v {
+        Some("1") => 1,
+        Some("count") => 2,
+        _ => 0,
+    });
+    let mode = MODE.get() as u8;
+    if mode == 1 {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
             tracing::info!(
                 "duplicate transitions of one texture in a title barrier call are collapsed (VICTORY_BARRIER_DEDUP; LooperSalty 75296ed)"
-            );
-            1
-        }
-        Ok("count") => 2,
-        _ => 0,
-    })
+            )
+        });
+    }
+    mode
 }
 
 /// What a collapse did: transitions merged into an earlier one, round

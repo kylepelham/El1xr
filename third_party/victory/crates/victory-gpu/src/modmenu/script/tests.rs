@@ -302,6 +302,8 @@ fn scripts_parse_into_steps_with_their_times() {
         ("state@-3", "want seconds"),
         ("state=1", "takes no value"),
         ("health=half", "want full"),
+        ("exit@every=5", "only state and where repeat"),
+        ("exit=1", "takes no value"),
     ] {
         let e = parse(bad).unwrap_err();
         assert!(e.contains(says), "{bad}: {e}");
@@ -329,6 +331,16 @@ fn every_action_sets_shipped_rows_or_says_what_is_missing() {
         "weapon=pistol",
         "heading=90",
         "teleport=1,2,3,180",
+        "waypoint",
+        "place=dock",
+        "lastvehicle",
+        "gospot=2",
+        "savespot=1",
+        "marker=1,2,3",
+        "direct=god:on",
+        "direct=heal",
+        "direct=wanted:0",
+        "direct=never:off",
     ];
     for a in actions {
         let step = &parse(a).unwrap()[0];
@@ -343,6 +355,9 @@ fn every_action_sets_shipped_rows_or_says_what_is_missing() {
     ] {
         let e = rows(&parse(a).unwrap()[0].action).unwrap_err();
         assert!(e.contains(says), "{a}: {e}");
+    }
+    for a in ["direct=god", "direct=wanted:6", "direct=fly", "place=bridge", "gospot=4"] {
+        assert!(parse(a).is_err(), "{a}");
     }
     for (i, row) in STAGE_ROWS.iter().enumerate() {
         assert!(
@@ -677,7 +692,7 @@ fn probing_finders_run_only_when_allowed() {
     assert_eq!(sets[0], ("MOD_FIND_STATS".into(), "run".into()));
     assert_eq!(
         PROBING.map(|i| STAGE_NAMES[i]),
-        ["stats", "god", "heading", "weapon", "seat"]
+        ["stats", "vehicle", "god", "heading", "weapon", "seat"]
     );
 }
 
@@ -759,4 +774,71 @@ fn spot_saves_and_spot_lines_go_back_with_the_heading_or_the_camera_yaw() {
     );
     assert!(parse("spot=pos=1,2").is_err(), "a bad line is refused at start");
     assert!(parse("spot=").is_err());
+}
+
+#[test]
+fn exit_runs_after_the_steps_before_it_and_asks_the_title_to_end() {
+    let mut fake = Fake::new([true; 9]);
+    let mut runner = Runner::new(parse("where@1;exit@2").unwrap());
+    let mut rows = Rows::default();
+    let mut log = Vec::new();
+    for t in 0..40 {
+        let now = Now {
+            world: Some(t as f64 * 0.1),
+            launch: 30.0 + t as f64 * 0.1,
+        };
+        assert!(!runner.exit || t as f64 * 0.1 >= 2.0, "exit before its time");
+        let snapshot = Fake::new(fake.has);
+        let mut call = |h: u64, a: &[u64]| snapshot.call(h, a);
+        runner.tick(now, &mut rows, &mut call, &mut fake, &mut |l| log.push(l));
+    }
+    assert!(runner.exit && runner.done());
+    let at = log.iter().position(|l| l.starts_with("trainer script: exit ok")).unwrap();
+    assert!(log[..at].iter().any(|l| l.starts_with("trainer script: where ok")), "{log:?}");
+    assert!(log[at].ends_with("(ending the title)"), "{}", log[at]);
+    assert!(rows.sets.iter().all(|(r, _)| r == "MOD_TP_WHERE"), "exit sets no row");
+}
+
+#[test]
+fn appended_steps_run_after_the_rest_with_times_from_when_they_came() {
+    let mut fake = Fake::new([true; 9]);
+    let mut runner = Runner::new(parse("where@1").unwrap());
+    let mut rows = Rows::default();
+    let mut log = Vec::new();
+    let mut tick = |runner: &mut Runner, fake: &mut Fake, t: f64, log: &mut Vec<String>| {
+        let now = Now {
+            world: Some(t),
+            launch: 30.0 + t,
+        };
+        let snapshot = Fake::new(fake.has);
+        let mut call = |h: u64, a: &[u64]| snapshot.call(h, a);
+        runner.tick(now, &mut rows, &mut call, fake, &mut |l| log.push(l));
+    };
+    for i in 0..30 {
+        tick(&mut runner, &mut fake, i as f64 * 0.1, &mut log);
+    }
+    assert!(runner.done());
+    runner.append(
+        parse("where@2;exit").unwrap(),
+        Now {
+            world: Some(3.0),
+            launch: 33.0,
+        },
+    );
+    assert!(!runner.done());
+    for i in 30..49 {
+        tick(&mut runner, &mut fake, i as f64 * 0.1, &mut log);
+    }
+    assert_eq!(log.iter().filter(|l| l.starts_with("trainer script: where ok")).count(), 1, "@2 is 5 s, not 2 s: {log:?}");
+    for i in 49..60 {
+        tick(&mut runner, &mut fake, i as f64 * 0.1, &mut log);
+    }
+    assert_eq!(log.iter().filter(|l| l.starts_with("trainer script: where ok")).count(), 2, "{log:?}");
+    assert!(runner.exit && runner.done());
+}
+
+#[test]
+fn probing_is_live() {
+    assert_eq!(PROBE.name(), PROBE_VAR);
+    victory_core::settings::check_live(PROBE_VAR, "1", probe_wanted, false, true);
 }

@@ -17,6 +17,11 @@
 //! `spot` saves the spot ([`super::spot`]: position, heading, the renderer's camera) to the spots
 //! file; `spot=<number, last or a spot line>` goes back: a teleport with the spot's heading (else
 //! its camera yaw). The camera itself is not set.
+//! The Teleport tab's jumps ([`super::jump`], `VICTORY_TRAINER_TELEPORT=1`): `waypoint`,
+//! `place=<name>`, `lastvehicle`, `gospot=<1..3>`; `savespot=<1..3>` saves a spot and
+//! `marker=<x>,<y>,<z>` puts the map marker there. `direct=god:on|god:off|heal|wanted:<0..5>|
+//! never:on|never:off` sets the Player tab's direct rows ([`super::direct`]); their calls log
+//! `mod menu: direct ...`.
 //! Heading, weapons and the seat come from [`super::ped`]'s finders.
 //!
 //! Before the first step the script runs the finders its actions need that the finds cache
@@ -60,6 +65,8 @@ pub enum Action {
     Weather(String),
     Weapon(String),
     Vehicle(String),
+    /// `ped=find` runs Find ped; `ped=spawn` spawns one ([`super::pedspawn`]).
+    Ped(bool),
     Invincible(bool),
     Wanted(u8),
     HealthFull,
@@ -67,8 +74,27 @@ pub enum Action {
     Camera(String),
     /// Save this spot.
     SpotSave,
+    /// A jump from the Teleport tab: the rows it sets.
+    Jump(Vec<(&'static str, String)>),
+    /// Puts the map marker at x, y, z; the check reads it back.
+    Marker([f32; 3]),
+    /// Save spot 1..3 of the Teleport tab.
+    SaveSpot(usize),
+    /// A direct Player row and its value.
+    Direct(&'static str, String),
     Where,
     State,
+    /// End the title cleanly (suspend, keep the pipeline cache, end the process), as a window close does.
+    Exit,
+    /// `call=<hash>:<args>` and `dump` ([`super::rawcall`], with its switch on).
+    Call(String),
+    Dump,
+    /// `models`: the model table's keys sorted into vehicles and peds ([`super::rawcall`]).
+    Models,
+    /// `types`: the built-in Task type table ([`super::rawcall`]).
+    Types,
+    /// `extra=<word>`: repair, never wanted, fast run, next weather ([`super::cheat::extra`]).
+    Extra(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -116,8 +142,18 @@ const STAGE_WHAT: [&str; 9] = [
 /// heading, weapon, seat): one of the stats setters corrupted the game in part AF box 6. The script
 /// runs them only with [`PROBE_VAR`]`=1`; what they find is cached, so one probing launch serves the
 /// later ones, and a crash leaves its candidate in the trying marker (`found::take_trying`).
-pub const PROBING: [usize; 5] = [1, 5, 6, 7, 8];
+/// Stage 3 (vehicle) calls unknown create natives: one faulted and the game died after it
+/// (heapcap run 20261130T040554493).
+pub const PROBING: [usize; 6] = [1, 3, 5, 6, 7, 8];
 pub const PROBE_VAR: &str = "VICTORY_TRAINER_PROBE";
+/// [`PROBE_VAR`], live: the game thread takes a change at its next step ([`tick`]), so a step
+/// given after it is set may run a probing finder held back before.
+static PROBE: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_TRAINER_PROBE");
+
+/// Whether the probing finders may run now ([`PROBE`]).
+pub fn probe_wanted() -> bool {
+    PROBE.get_bool()
+}
 
 /// A finder gets this long before the script gives up on it and goes on.
 pub const FINDER_TIMEOUT_S: f64 = 300.0;
@@ -219,6 +255,11 @@ fn action(name: &str, value: Option<&str>) -> Result<Action, String> {
         }
         "weapon" | "weapons" => Action::Weapon(need()?.to_string()),
         "vehicle" | "car" => Action::Vehicle(need()?.to_string()),
+        "ped" => match need()? {
+            "find" => Action::Ped(true),
+            "spawn" => Action::Ped(false),
+            v => return Err(format!("{v}: want find or spawn")),
+        },
         "invincible" | "god" => Action::Invincible(flag(need()?)?),
         "wanted" => {
             let v = need()?;
@@ -247,7 +288,61 @@ fn action(name: &str, value: Option<&str>) -> Result<Action, String> {
             }
         },
         "where" => none(Action::Where)?,
+        "waypoint" => none(Action::Jump(vec![("MOD_TP_WAYPOINT", "go".into())]))?,
+        "lastvehicle" => none(Action::Jump(vec![("MOD_TP_VEHICLE", "go".into())]))?,
+        "place" => {
+            let v = need()?;
+            let p = places::find(v)
+                .filter(|p| p.at.is_some())
+                .ok_or_else(|| format!("{v}: no place with coordinates by that name"))?;
+            Action::Jump(vec![
+                ("MOD_TP_PLACE", p.name.into()),
+                ("MOD_TP_PLACE_GO", "go".into()),
+            ])
+        }
+        "gospot" | "savespot" => {
+            let v = need()?;
+            let n = v
+                .parse::<usize>()
+                .ok()
+                .filter(|n| (1..=teleport::SPOTS).contains(n))
+                .ok_or(format!("{v}: want 1 to {}", teleport::SPOTS))?;
+            if name == "gospot" {
+                let row = ["MOD_TP_GOTO_1", "MOD_TP_GOTO_2", "MOD_TP_GOTO_3"][n - 1];
+                Action::Jump(vec![(row, "go".into())])
+            } else {
+                Action::SaveSpot(n)
+            }
+        }
+        "direct" => {
+            let v = need()?;
+            let (what, arg) = v.split_once(':').unwrap_or((v, ""));
+            let ok_flag = matches!(arg, "on" | "off");
+            match what {
+                "god" if ok_flag => Action::Direct("MOD_DIRECT_GOD", arg.into()),
+                "never" if ok_flag => Action::Direct("MOD_DIRECT_NEVER", arg.into()),
+                "heal" => Action::Direct("MOD_DIRECT_HEAL", "refill".into()),
+                "wanted" if arg.parse::<u8>().is_ok_and(|n| n <= 5) => {
+                    Action::Direct("MOD_DIRECT_WANTED", arg.into())
+                }
+                _ => return Err(format!("{v}: want god:on|off, heal, wanted:0-5, never:on|off")),
+            }
+        }
+        "marker" => {
+            let v = need()?;
+            Action::Marker(parse_xyz(v).ok_or(format!("{v}: want x,y,z"))?)
+        }
+        "call" => {
+            let v = need()?;
+            super::rawcall::parse(v)?;
+            Action::Call(v.to_string())
+        }
+        "dump" => none(Action::Dump)?,
+        "models" => none(Action::Models)?,
+        "extra" => Action::Extra(need()?.to_string()),
+        "types" => none(Action::Types)?,
         "state" => none(Action::State)?,
+        "exit" | "quit" => none(Action::Exit)?,
         _ => return Err(format!("{name}: no such action")),
     })
 }
@@ -304,28 +399,68 @@ pub fn rows(action: &Action) -> Result<Vec<(&'static str, String)>, String> {
         ],
         Action::Freeze(b) => vec![("MOD_CLOCK_FREEZE", onoff(*b))],
         Action::Weather(w) => vec![("MOD_WEATHER", w.clone())],
+        Action::Vehicle(v) if v.starts_with('#') => vec![
+            ("MOD_VEHICLE_NAME", v.clone()),
+            ("MOD_VEHICLE_SPAWN", "spawn".into()),
+        ],
         Action::Vehicle(v) => vec![
             ("MOD_VEHICLE_NAME", v.clone()),
             ("MOD_VEHICLE_SPAWN", "spawn".into()),
             ("MOD_SEAT", "seat".into()),
         ],
+        Action::Ped(true) => vec![("MOD_PED_FIND", "run".into())],
+        Action::Ped(false) => vec![("MOD_PED_SPAWN", "spawn".into())],
+        Action::Call(v) => vec![("MOD_RAW_CALL", v.clone())],
+        Action::Dump => vec![("MOD_RAW_CALL", "dump".into())],
+        Action::Models => vec![("MOD_RAW_CALL", "models".into())],
+        Action::Extra(_) => Vec::new(),
+        Action::Types => vec![("MOD_RAW_CALL", "types".into())],
         Action::Invincible(b) => vec![("MOD_GOD_MODE", onoff(*b))],
         Action::Wanted(n) => vec![("MOD_WANTED_LEVEL", n.to_string())],
         Action::HealthFull => vec![("MOD_HEALTH_REFILL", "refill".into())],
         Action::Where => vec![("MOD_TP_WHERE", "log".into())],
-        Action::State => Vec::new(),
+        Action::State | Action::Exit => Vec::new(),
         Action::Weapon(w) => vec![("MOD_WEAPON_GIVE", w.clone())],
         Action::Heading(h) => vec![("MOD_HEADING", h.to_string())],
         Action::Camera(_) => return Err(NO_CAMERA.into()),
         Action::SpotSave => vec![("MOD_SPOT_SAVE", "save".into())],
+        Action::Jump(rows) => rows.clone(),
+        Action::Marker([x, y, z]) => vec![("MOD_TP_MARKER", format!("{x},{y},{z}"))],
+        Action::Direct(row, v) => vec![(*row, v.clone())],
+        Action::SaveSpot(n) => vec![(
+            ["MOD_TP_SAVE_1", "MOD_TP_SAVE_2", "MOD_TP_SAVE_3"][n - 1],
+            "save".into(),
+        )],
     })
+}
+
+/// Actions [`super::cheat`] runs when `VICTORY_TRAINER_DIRECT=1`: no finder stage needed, and
+/// checked by its own outcome.
+fn direct(action: &Action) -> bool {
+    super::cheat::enabled()
+        && matches!(
+            action,
+            Action::Vehicle(_)
+                | Action::Extra(_)
+                | Action::Weapon(_)
+                | Action::Invincible(_)
+                | Action::Wanted(_)
+                | Action::HealthFull
+        )
 }
 
 /// The finder stages ([`finder::STAGES`]) an action needs.
 pub fn needs(action: &Action) -> &'static [usize] {
+    if direct(action)
+        || matches!(action, Action::Extra(_))
+        || (matches!(action, Action::Vehicle(_)) && super::vmcall::installed())
+    {
+        return &[];
+    }
     match action {
         Action::Teleport { heading: None, .. } => &[0],
         Action::Teleport { .. } => &[0, 6],
+        Action::Jump(_) => &[0],
         Action::Invincible(true) => &[0, 1, 5],
         Action::Wanted(_) | Action::HealthFull => &[1],
         Action::Weather(_) => &[2],
@@ -349,10 +484,18 @@ fn soft(action: &Action, stage: usize) -> bool {
 fn settle(action: &Action) -> u32 {
     match action {
         Action::Vehicle(_) => vehicle::LOAD_TICKS * 6,
+        Action::Ped(false) if super::vmcall::installed() => vehicle::LOAD_TICKS * 2,
+        Action::Ped(true) => {
+            super::pedspawn::WAIT + 4 * (super::pedspawn::TRY + super::pedspawn::LOADED_TRY) as u32 + 20
+        }
         Action::Weapon(_) | Action::Heading(_) => 10,
         Action::Teleport { .. } => 10,
         Action::Invincible(_) => 15,
         Action::SpotSave => spot::WAIT_TICKS + 5,
+        Action::Jump(_) => super::jump::SCRIPT_TICKS,
+        Action::Direct(..) => 10,
+        // A survey asks [`super::survey::PER_TICK`] names a tick: about 15 ticks for the lists.
+        Action::Extra(v) if v.trim().starts_with("survey") => 60,
         _ => 5,
     }
 }
@@ -385,6 +528,13 @@ pub trait World {
     /// The line the last Save this spot wrote, or why it did not (taken).
     fn spot_written(&mut self) -> Option<Result<String, String>> {
         None
+    }
+    /// Whether a jump is asked for or in progress, and what the last one said.
+    fn jumping(&self) -> bool {
+        false
+    }
+    fn jump_said(&self) -> String {
+        String::new()
     }
 }
 
@@ -429,6 +579,12 @@ impl World for Live {
     }
     fn spot_written(&mut self) -> Option<Result<String, String>> {
         spot::take_written()
+    }
+    fn jumping(&self) -> bool {
+        super::jump::busy()
+    }
+    fn jump_said(&self) -> String {
+        super::jump::said()
     }
     fn save_finds(&mut self) -> String {
         let line = found::format();
@@ -653,6 +809,8 @@ pub struct Runner {
     /// Whether the probing finders ([`PROBING`]) may run ([`PROBE_VAR`]).
     pub probe: bool,
     job: Option<Job>,
+    /// Set once an `exit` step ran: the title should end ([`exit_requested`]).
+    pub exit: bool,
 }
 
 impl Runner {
@@ -677,12 +835,32 @@ impl Runner {
             tried: Vec::new(),
             probe: false,
             job: None,
+            exit: false,
         }
     }
 
     /// Whether every one-off step has run.
     pub fn done(&self) -> bool {
         self.next >= self.steps.len() && self.job.is_none()
+    }
+
+    /// (serve) `steps` run after the ones left, their times counted from `now` (`@5`: five
+    /// seconds after it; repeating ones first due a period after it).
+    pub fn append(&mut self, steps: Vec<Step>, now: Now) {
+        let w = now.world.unwrap_or(0.0);
+        for mut s in steps {
+            match s.when {
+                When::Every(e) => self.every.push((s, w + e)),
+                When::World(t) => {
+                    s.when = When::World(w + t);
+                    self.steps.push(s);
+                }
+                When::Launch(t) => {
+                    s.when = When::Launch(now.launch + t);
+                    self.steps.push(s);
+                }
+            }
+        }
     }
 
     /// One game tick.
@@ -721,7 +899,7 @@ impl Runner {
                 }
                 return;
             }
-            if job.settle > 0 {
+            if job.settle > 0 && !(matches!(step.action, Action::Jump(_)) && !world.jumping()) {
                 job.settle -= 1;
                 return;
             }
@@ -750,6 +928,16 @@ impl Runner {
             self.next += 1;
             return;
         }
+        if matches!(step.action, Action::Exit) {
+            log(format!(
+                "trainer script: {} ok {} (ending the title)",
+                step.text,
+                now.at()
+            ));
+            self.exit = true;
+            self.next += 1;
+            return;
+        }
         let missing: Vec<String> = needs(&step.action)
             .iter()
             .filter(|&&i| !world.has(i) && !soft(&step.action, i))
@@ -761,11 +949,14 @@ impl Runner {
         };
         match rows {
             Ok(rows) => {
-                if matches!(step.action, Action::Teleport { .. }) {
+                if matches!(step.action, Action::Teleport { .. } | Action::Jump(_)) {
                     world.landed();
                 }
                 if matches!(step.action, Action::Vehicle(_)) {
                     world.spawn_line();
+                }
+                if let Action::Extra(v) = &step.action {
+                    super::cheat::extra(v);
                 }
                 self.job = Some(Job {
                     step: self.next,
@@ -956,6 +1147,15 @@ pub fn near_deg(a: f32, b: f32) -> bool {
 
 /// Reads back what an action set: what it reads, or why it failed.
 fn check(action: &Action, call: &mut Native, world: &mut dyn World) -> Result<String, String> {
+    if direct(action) {
+        return super::cheat::take_result().unwrap_or_else(|| Err("no direct result in time".into()));
+    }
+    if matches!(action, Action::Extra(_)) {
+        return super::cheat::take_result().unwrap_or_else(|| Err("no result in time".into()));
+    }
+    if matches!(action, Action::Ped(false) | Action::Vehicle(_)) && super::vmcall::installed() {
+        return super::spawn::take_result().unwrap_or_else(|| Err("no spawn result in time".into()));
+    }
     match action {
         Action::Teleport { heading, .. } => {
             let (aim, now) = world.landed().ok_or(
@@ -991,6 +1191,30 @@ fn check(action: &Action, call: &mut Native, world: &mut dyn World) -> Result<St
                 Err(format!("landed {}, {off:.2} m from {}", xyz(now), xyz(aim)))
             }
         }
+        Action::Jump(_) => {
+            let said = world.jump_said();
+            let (aim, now) = world
+                .landed()
+                .ok_or_else(|| format!("no landing read back: {said}"))?;
+            let off = dist(now, aim);
+            if off <= TP_NEAR {
+                Ok(format!("landed {}, {off:.2} m off; {said}", xyz(now)))
+            } else {
+                Err(format!("landed {}, {off:.2} m from {}; {said}", xyz(now), xyz(aim)))
+            }
+        }
+        Action::Marker(_) => match super::jump::waypoint(call) {
+            Some(at) => Ok(format!("marker reads {}", xyz(at))),
+            None => Err(format!("no marker reads back; {}", world.jump_said())),
+        },
+        Action::Direct(row, v) => match super::cheat::ready() {
+            Some(true) => Ok(format!("{row}={v}; {}", super::cheat::note())),
+            Some(false) => Err(format!("{row}: not in this build")),
+            None => Err(format!("{row}: the image check has not run")),
+        },
+        Action::SaveSpot(n) => teleport::saved(*n)
+            .map(|at| format!("spot {n} at {}", xyz(at)))
+            .ok_or_else(|| format!("spot {n} still empty")),
         Action::Time(h, m) => {
             let t = clock::now(call).ok_or("clock not readable")?;
             let want = i64::from(*h) * 60 + i64::from(*m);
@@ -1019,6 +1243,11 @@ fn check(action: &Action, call: &mut Native, world: &mut dyn World) -> Result<St
                 Err(format!("reads {name}"))
             }
         }
+        Action::Vehicle(v) if v.starts_with('#') => match world.spawn_line() {
+            Some(l) if l.starts_with("vehicle spawned") => Ok(l),
+            Some(l) => Err(l),
+            None => Err("no spawn yet".into()),
+        },
         Action::Vehicle(_) => match world.spawn_line() {
             Some(l) if l.starts_with("vehicle spawned") => {
                 let seat = world
@@ -1076,12 +1305,28 @@ fn check(action: &Action, call: &mut Native, world: &mut dyn World) -> Result<St
                 .ok_or("no player position")?;
             Ok(format!("pos={}", xyz(at)))
         }
+        Action::Call(_) | Action::Dump | Action::Models | Action::Types => match super::rawcall::take_line() {
+            Some(l) if l.contains("no call") || l.contains("no value") => Err(l),
+            Some(l) => Ok(l),
+            None if !super::rawcall::allowed() => Err(format!("runs only with {}=1", super::rawcall::VAR)),
+            None => Err("not run yet".into()),
+        },
+        Action::Ped(true) => match super::pedspawn::found() {
+            Some(f) => Ok(format!("found {:#018x} with {:#010x}", f.create, f.model)),
+            None => Err(super::pedspawn::find_get()),
+        },
+        Action::Ped(false) => match super::pedspawn::take_spawn_line() {
+            Some(l) if l.starts_with("ped spawned") => Ok(l),
+            Some(l) => Err(l),
+            None => Err(super::pedspawn::spawn_get()),
+        },
         Action::SpotSave => match world.spot_written() {
             Some(Ok(line)) => Ok(line),
             Some(Err(e)) => Err(e),
             None => Err("no spot written in time".into()),
         },
-        Action::State | Action::Placeholder(_) | Action::Camera(_) => {
+        Action::Extra(_) => super::cheat::take_result().unwrap_or_else(|| Err("no result in time".into())),
+        Action::State | Action::Exit | Action::Placeholder(_) | Action::Camera(_) => {
             Err("nothing to check".into())
         }
     }
@@ -1089,6 +1334,29 @@ fn check(action: &Action, call: &mut Native, world: &mut dyn World) -> Result<St
 
 static RUNNER: LazyLock<Mutex<Option<(Runner, super::model::Trainer)>>> =
     LazyLock::new(|| Mutex::new(None));
+
+static EXIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// (serve) Steps given while the script runs, for the game thread to take in ([`Runner::append`]).
+static PUSHED: Mutex<Vec<Step>> = Mutex::new(Vec::new());
+
+/// (serve, `crate::serve`) Adds `script`'s steps to the running script; the number of steps.
+pub fn push(script: &str) -> Result<usize, String> {
+    let steps = parse(script)?;
+    let n = steps.len();
+    PUSHED.lock().unwrap_or_else(|e| e.into_inner()).extend(steps);
+    Ok(n)
+}
+
+/// (serve) Ends the title as an `exit` step does.
+pub fn request_exit() {
+    EXIT.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the script reached an `exit` step: the input module ends the title on its next call.
+pub fn exit_requested() -> bool {
+    EXIT.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Parses the script at start and logs it (or why it was refused).
 pub fn init() {
@@ -1109,7 +1377,7 @@ pub fn init() {
             }
             let t = super::model::Trainer::new(super::model::OPTIONS, &super::QUEUE);
             let mut runner = Runner::new(steps);
-            runner.probe = std::env::var(PROBE_VAR).is_ok_and(|v| v.trim() == "1");
+            runner.probe = probe_wanted();
             *RUNNER.lock().unwrap_or_else(|e| e.into_inner()) = Some((runner, t));
         }
         Err(e) => tracing::warn!("trainer script: {VAR} refused ({e}); nothing runs"),
@@ -1132,9 +1400,17 @@ pub fn tick(call: &mut Native) {
         world: crate::load_rate::world_ms().map(|w| ms.saturating_sub(w) as f64 / 1000.0),
         launch: ms as f64 / 1000.0,
     };
+    runner.probe = probe_wanted();
+    let pushed = std::mem::take(&mut *PUSHED.lock().unwrap_or_else(|e| e.into_inner()));
+    if !pushed.is_empty() {
+        runner.append(pushed, now);
+    }
     runner.tick(now, trainer, call, &mut Live, &mut |l| {
         tracing::info!("{l}")
     });
+    if runner.exit {
+        EXIT.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 #[cfg(test)]

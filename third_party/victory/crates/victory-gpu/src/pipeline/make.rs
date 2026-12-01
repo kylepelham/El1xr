@@ -33,7 +33,9 @@ use std::time::{Duration, Instant};
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
+mod compile_wait;
 mod compute_wait;
+mod wait_once;
 mod exposure_early;
 #[cfg(windows)]
 mod rescue;
@@ -41,6 +43,8 @@ mod head_map;
 mod scene_said;
 mod screen_wait;
 mod siblings;
+
+pub(super) use compile_wait::{Translating, compile_begins, translating, translation_fresh};
 
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
@@ -81,6 +85,12 @@ pub(crate) struct Pending {
     screen: bool,
     /// The head blend-shape map's ([`head_map`]).
     head_map: bool,
+    /// Its build went past the library to a compile, and when that began
+    /// (`crate::host::now_ms`) ([`compile_wait`]).
+    compiling: AtomicBool,
+    compile_at: AtomicU64,
+    /// A frame waited for it and it was not made by the wait's end ([`wait_once`]).
+    waited_out: AtomicBool,
 }
 
 /// Why a pipeline with these shaders is not made, if it is not.
@@ -283,6 +293,11 @@ impl Pending {
                 key.update(b"masked");
                 key.update(&mask.position_row.map_or(u64::MAX, u64::from).to_le_bytes());
             }
+            // (hotswap) A variant under hot translator switches is a pipeline of its own.
+            if let Some((hot, _)) = &s.hot {
+                key.update(b"hot");
+                key.update(&hot.to_le_bytes());
+            }
         }
         // (bootfast) `VICTORY_PSO_CANON=1`: of its canonical form.
         let state = graphics
@@ -293,7 +308,7 @@ impl Pending {
         let left_out = left_out(&shaders);
         let head_map = head_map::is_head_map(shaders.iter().map(|s| (s.stage, s.hash.as_str())));
         let scene_input = left_out.is_none()
-            && head_map::scene_input(scene_input(&shaders), head_map, head_map::wait_on());
+            && head_map::scene_input(scene_input(&shaders), head_map, head_map::wait_on() || compile_wait::on());
         Pending {
             head_map,
             screen: graphics.as_ref().is_some_and(|g| g.screen_pass()),
@@ -313,6 +328,9 @@ impl Pending {
             building: AtomicBool::new(false),
             maker: Mutex::new(0),
             rescued: AtomicBool::new(false),
+            compiling: AtomicBool::new(false),
+            compile_at: AtomicU64::new(0),
+            waited_out: AtomicBool::new(false),
         }
     }
 
@@ -341,6 +359,7 @@ impl Pending {
 
     fn make_with(&self, build: impl FnOnce() -> Option<HostPipeline>) {
         let _ = self.begun.set(Instant::now());
+        let _building = compile_wait::Building::begin(self);
         #[cfg(windows)]
         if rescue::on() {
             rescue::make_with(self, build);
@@ -533,6 +552,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let scene_first = scene_said::first(p, first_use);
     if p.made.get().is_none() {
         start(p, REQUESTED, 0);
+        compile_wait::first_ask(p);
         // `VICTORY_LIBRARY_BESIDE`: while the library opens, made here.
         if super::library_beside::on() && super::library::opening() {
             super::library_beside::needed(true, || p.make());
@@ -556,6 +576,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     p.made.get()?.as_ref()
 }
 
+/// (hotswap) `p`'s host pipeline if it is made, without starting or waiting for it.
+pub(crate) fn made(p: &Pending) -> Option<&HostPipeline> {
+    p.made.get()?.as_ref()
+}
+
 /// A draw of `p` was dropped ([`screen_wait::dropped`]).
 pub(crate) fn note_dropped(p: &Pending) {
     screen_wait::dropped(p);
@@ -564,6 +589,8 @@ pub(crate) fn note_dropped(p: &Pending) {
 /// At present `frame` ([`screen_wait::presented`]).
 pub(crate) fn presented(frame: u64) {
     screen_wait::presented(frame);
+    compile_wait::presented(frame);
+    wait_once::presented(frame);
 }
 
 /// How `p` came to be queued, at its first draw or dispatch
@@ -843,17 +870,20 @@ fn wait_scene_input(p: &Pending, frame: u64) {
 fn wait(p: &Pending, frame: u64) {
     let compute = p.computes();
     let base = wait_budget(compute);
-    if base.is_zero() || p.slow() {
+    let grace = compile_wait::grace_for(p);
+    if base.is_zero() || p.slow() || compile_wait::over(p, grace) || wait_once::skip(p) {
         return;
     }
     // What was waited past the base budget since the start, in
     // milliseconds, by kind (others, compute).
     static PAST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
     let past = &PAST[usize::from(compute)];
+    // (`VICTORY_PIPELINE_COMPILE_NO_WAIT`) In the world, no loading allowance.
+    let allowance = if grace.is_some() { Duration::ZERO } else { loading_allowance() };
     let budget = frame_budget(
         base,
         compute,
-        loading_allowance(),
+        allowance,
         Duration::from_millis(past.load(Ordering::Relaxed)),
     );
     // The frame the budget belongs to, and what was waited of it (or is
@@ -878,13 +908,18 @@ fn wait(p: &Pending, frame: u64) {
             break;
         }
         // Woken now and then to see whether it has become a slow one.
-        let rest = rest.min(Duration::from_millis(250));
+        let rest = compile_wait::cut(p, grace, rest.min(Duration::from_millis(250)), started);
+        if rest.is_zero() {
+            break;
+        }
         held = done
             .wait_timeout(held, rest)
             .unwrap_or_else(|e| e.into_inner())
             .0;
     }
     drop(held);
+    compile_wait::after_wait(p, grace);
+    wait_once::after(p);
     let waited = started.elapsed().min(left);
     past.fetch_add(
         waited.saturating_sub(base).as_millis() as u64,
