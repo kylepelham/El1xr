@@ -52,6 +52,7 @@ import dev_until
 import dev_verdict
 import dev_window
 import dev_visual
+import dev_buildprofile
 import dev_warm
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -834,10 +835,12 @@ def cmd_build(args: argparse.Namespace) -> int:
         profile, steps = "both", [rel_step, diag_step]
     elif args.diag:
         profile, steps = "diag", [diag_step]
-    elif args.profile and args.profile != "release":
-        profile, steps = args.profile, [(
-            f"cargo build {args.profile}",
-            ["cargo", "build", "--profile", args.profile, "-p", "victory", "--manifest-path", str(VICTORY_MANIFEST)],
+    elif (chosen := args.profile or ("release" if args.release else dev_buildprofile.default_profile(REPO_ROOT))) != "release":
+        # (buildfast #534) a job worktree's default: release-dev (dev_buildprofile); victory_engine.dll as for release.
+        profile, steps = chosen, [(
+            f"cargo build {chosen}",
+            ["cargo", "build", "--profile", chosen, "-p", "victory", "-p", "victory-engine", "--manifest-path",
+             str(VICTORY_MANIFEST)],
             REPO_ROOT,
         )]
     else:
@@ -1262,6 +1265,18 @@ def cmd_gpud(args: argparse.Namespace) -> int:
                                   out=lambda line: print(line, flush=True))
 
 
+def ask_profile(build: Path, head_time: float, asked: str | None) -> tuple[str, str | None]:
+    """(profile, why it cannot run) for `ask --build WORKTREE`: the asked one; without --profile the worktree's
+    `dev.py build` default (dev_buildprofile), else release when only that exe is up to date (buildfast #534)."""
+    if asked:
+        return asked, dev_gpud.stale_build(build, head_time, asked)
+    first = dev_buildprofile.default_profile(build)
+    why = dev_gpud.stale_build(build, head_time, first)
+    if why and first != "release" and dev_gpud.stale_build(build, head_time, "release") is None:
+        return "release", None
+    return first, why
+
+
 def _ask_session(args: argparse.Namespace) -> dict | None:
     times = dev_session.parse_times(args.snaps_at)
     if not (args.build or args.save or args.restart or args.until or args.seconds or times or args.pair
@@ -1274,7 +1289,7 @@ def _ask_session(args: argparse.Namespace) -> dict | None:
         build = dev_gpud.build_dir(args.build)
         head = subprocess.run(["git", "-C", str(build), "log", "-1", "--format=%ct"], capture_output=True,
                               text=True).stdout.strip()
-        why = dev_gpud.stale_build(build, float(head) if head.isdigit() else 0.0, profile)
+        profile, why = ask_profile(build, float(head) if head.isdigit() else 0.0, getattr(args, "profile", None))
         if why:
             raise dev_gpud.GpudError(f"--build {args.build}: {why}")
     return {"build": args.build or "train", "save": args.save or dev_serve.SERVE_SAVE,
@@ -2497,7 +2512,7 @@ def build_parser() -> argparse.ArgumentParser:
     grp.add_argument("--both", action="store_true", help="Build both release and diag profiles.")
     grp.add_argument(
         "--profile", choices=dev_warm.RELEASE_PROFILES,
-        help="Build this release-family profile (release-lto: fat LTO, one codegen unit; release-dev: incremental, 256 codegen units, rebuilds a one-line change in seconds; target/<profile>).",
+        help="Build this release-family profile (release-lto: fat LTO, one codegen unit; release-dev: incremental, 256 codegen units, lto off, rebuilds a one-line change in seconds; target/<profile>). Default: release-dev in a job worktree, release in train/next/stage and Kyle's checkout (tools/dev_buildprofile.py); --release forces release.",
     )
     p_build.set_defaults(func=cmd_build)
 
@@ -2615,8 +2630,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_ask.add_argument("--build", metavar="train|WORKTREE",
                        help="Session request: launch this build (train, or a worktree path, built first).")
     p_ask.add_argument("--profile", choices=dev_warm.RELEASE_PROFILES,
-                       help="With --build WORKTREE: launch its target/<profile>/victory.exe (release-dev: "
-                            "`dev.py build --profile release-dev`, a one-line change rebuilt in seconds).")
+                       help="With --build WORKTREE: launch its target/<profile>/victory.exe (default: the "
+                            "worktree's `dev.py build` default, release-dev in a job worktree, or release when "
+                            "only that exe is up to date).")
     p_ask.add_argument("--save", help="Session request: launch on this save (AnyXboxX-coord/saves/<name>).")
     p_ask.add_argument("--restart", action="append", default=[], metavar="K=V",
                        help="Session request: a restart-only or shader-key switch for its launch.")

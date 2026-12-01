@@ -581,7 +581,12 @@ def test_build_and_bench_take_a_release_family_profile(tmp_path, monkeypatch, ca
     assert steps[-1][0][1][:4] == ["cargo", "build", "--profile", "release-lto"]
     assert "--features" not in steps[-1][0][1]
     assert "DEV build PASS profile=release-lto" in capsys.readouterr().out
+    monkeypatch.setattr(dev.dev_buildprofile, "default_profile", lambda root: "release")
     assert dev.main(["build"]) == 0 and steps[-1][0][1][:3] == ["cargo", "build", "--release"]
+    monkeypatch.setattr(dev.dev_buildprofile, "default_profile", lambda root: "release-dev")
+    assert dev.main(["build"]) == 0 and steps[-1][0][1][:4] == ["cargo", "build", "--profile", "release-dev"]
+    assert "victory-engine" in steps[-1][0][1], "victory_engine.dll beside victory.exe, as for release"
+    assert dev.main(["build", "--release"]) == 0 and steps[-1][0][1][:3] == ["cargo", "build", "--release"]
     assert dev.main(["build", "--profile", "release"]) == 0 and steps[-1][0][1][:3] == ["cargo", "build", "--release"]
     with pytest.raises(SystemExit):
         dev.main(["build", "--profile", "release-lto", "--diag"])

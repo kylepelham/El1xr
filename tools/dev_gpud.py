@@ -70,6 +70,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import dev_abab
+import dev_buildprofile
 import dev_early
 import dev_fold
 import dev_gpudstat
@@ -597,6 +598,9 @@ class Bins:
     train: Path = DEFAULT_TRAIN
     profile: str = "release"
     current_train: Path | None = None
+    # The profile whose exe train builds and gpud runs for base launches (dev_buildprofile.TRAIN_PROFILE); its
+    # snapshot holds it where `profile`'s exe would be, so the launch is unchanged.
+    train_profile: str = dev_buildprofile.TRAIN_PROFILE
 
     def for_build(self, build: Path, profile: str | None = None) -> Path:
         """The snapshot to launch `build` from; for train, a newer stable build replaces the one in use (callers
@@ -609,16 +613,21 @@ class Bins:
         if label_of(build, self.train) != "train":
             return snapshot(build, self.root, label_of(build, self.train), self.profile)
         if self.current_train is None:
-            if stable(exe_of(self.train, self.profile)):
-                self.current_train = snapshot(self.train, self.root, "train", self.profile)
+            if stable(exe_of(self.train, self.train_profile)):
+                self.current_train = self._train_snapshot()
             else:
                 old = sorted(self.root.glob("train-*/ready"), key=lambda p: p.stat().st_mtime)
                 if not old:
-                    raise GpudError(f"{exe_of(self.train, self.profile)} is being built and no train snapshot exists")
+                    raise GpudError(f"{exe_of(self.train, self.train_profile)} is being built and no train snapshot "
+                                    "exists")
                 self.current_train = old[-1].parent
         elif self.pending() is not None:
-            self.current_train = snapshot(self.train, self.root, "train", self.profile)
+            self.current_train = self._train_snapshot()
         return self.current_train
+
+    def _train_snapshot(self) -> Path:
+        source = None if self.train_profile == self.profile else self.train_profile
+        return snapshot(self.train, self.root, "train", self.profile, source=source)
 
     def next_train(self) -> tuple[Path, str] | None:
         """(exe, snapshot name) the next base launch runs: a waiting train build, else the one in use; None before
@@ -627,16 +636,16 @@ class Bins:
             return None
         sig = self.pending()
         if sig is not None:
-            return exe_of(self.train, self.profile), f"train-{sig}"
+            return exe_of(self.train, self.train_profile), f"train-{sig}"
         return self.current_train / "target" / self.profile / "victory.exe", self.current_train.name
 
     def pending(self) -> str | None:
         """The newer train build's hash when train's exe differs from the snapshot in use and is stable."""
-        exe = exe_of(self.train, self.profile)
+        exe = exe_of(self.train, self.train_profile)
         if self.current_train is None or not stable(exe):
             return None
         try:
-            sig = signature(self.train, self.profile)
+            sig = signature(self.train, self.train_profile)
         except OSError:
             return None
         return None if self.current_train.name.endswith(sig) else sig
@@ -1677,7 +1686,7 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
             if elapsed - checked["at"] >= 30:
                 checked["at"] = elapsed
                 facts["train_pending"] = bins.pending()
-                facts["deferred_known"] = (waiting_knows(root, exe_of(train, bins.profile), known)
+                facts["deferred_known"] = (waiting_knows(root, exe_of(train, bins.train_profile), known)
                                            if facts["train_pending"] else [])
             if facts.get("deferred_known"):
                 return (f"train build {facts['train_pending']} waiting knows the settings of deferred request(s) "

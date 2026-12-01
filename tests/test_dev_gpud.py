@@ -194,6 +194,39 @@ def test_a_snapshot_carries_the_engine_dll_beside_the_exe_and_a_stale_one_is_nam
     assert "victory_engine.dll is older" in dev_gpud.stale_build(build, time.time() - 3600)
 
 
+def test_train_flipped_to_release_dev_runs_its_release_dev_exe(tmp_path):
+    train = worktree(tmp_path / "train")
+    dev_exe = dev_gpud.exe_of(train, "release-dev")
+    dev_exe.parent.mkdir(parents=True)
+    dev_exe.write_bytes(b"dev" + NAMES)
+    old = time.time() - 3600
+    os.utime(dev_exe, (old, old))
+    bins = dev_gpud.Bins(tmp_path / "bin", train, train_profile="release-dev")
+    snap = bins.for_build(train)
+    assert (snap / "target" / "release" / "victory.exe").read_bytes() == b"dev" + NAMES
+    assert bins.pending() is None
+    assert dev_gpud.Bins(tmp_path / "bin2", train).for_build(train) != snap, "release stays the default"
+
+
+def test_job_worktrees_build_and_ask_release_dev_and_shared_trees_release(tmp_path, monkeypatch):
+    import dev_buildprofile
+    wt = tmp_path / "AnyXboxX-wt"
+    assert dev_buildprofile.default_profile(wt / "somejob") == "release-dev"
+    for shared in ("train", "next", "stage"):
+        assert dev_buildprofile.default_profile(wt / shared) == "release"
+    assert dev_buildprofile.default_profile(tmp_path / "AnyXboxX") == "release"
+    dev = load_dev()
+    job = worktree(wt / "job")
+    head = time.time() - 7200
+    assert dev.ask_profile(job, head, None) == ("release", None), "only release is up to date: release"
+    dev_exe = dev_gpud.exe_of(job, "release-dev")
+    dev_exe.parent.mkdir(parents=True)
+    dev_exe.write_bytes(b"dev")
+    assert dev.ask_profile(job, head, None) == ("release-dev", None)
+    assert dev.ask_profile(job, head, "release") == ("release", None)
+    assert dev.ask_profile(job, time.time() + 60, None)[1], "neither up to date: refused"
+
+
 def test_a_train_build_in_progress_at_start_uses_the_newest_snapshot(tmp_path):
     train = worktree(tmp_path / "train", age_s=5)
     with pytest.raises(dev_gpud.GpudError, match="being built"):
