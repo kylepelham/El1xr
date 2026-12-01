@@ -271,6 +271,8 @@ mod heap_span_counts;
 mod heap_pass_time;
 /// (heappass, #481) `VICTORY_HEAP_PASS_ASIDE`: the heap-buffers pass at present, on a thread of ours.
 mod heap_pass_aside;
+/// (heappass, #481) `VICTORY_HEAP_SAME_BESIDE`: the slot-same check on the heap pass's threads.
+mod heap_pass_same_beside;
 pub mod query;
 pub mod queue;
 /// (mandy 6e80eb8648) `VICTORY_ALIAS_LATER=1`: page-mapping copies mapped behind the title's call.
