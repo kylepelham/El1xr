@@ -1210,7 +1210,7 @@ DS = "2026-11-29T13:00:00Z  INFO victory_hle::modules::dstorage: dstorage: last 
 def test_abab_specs_live_switches_only_and_its_worst_case():
     import dev_abab
     spec = dev_abab.parse_spec("VICTORY_A=0,1")
-    assert spec == {"name": "VICTORY_A", "values": ["0", "1"], "segments": 8, "segment_s": 15.0, "drop_s": 5.0}
+    assert spec == {"name": "VICTORY_A", "values": ["0", "1"], "segments": 6, "segment_s": 12.0, "drop_s": 5.0}
     assert dev_abab.parse_spec("VICTORY_PIN=1,2,3|4,5,6", 6, 30)["values"] == ["1,2,3", "4,5,6"]
     assert dev_abab.parse_spec("VICTORY_A=,1")["values"] == ["", "1"], "an empty A is the launch's own value"
     for text, seg, seg_s, why in (("VICTORY_A=1", 4, 20, "two different"), ("VICTORY_A=1,1", 4, 20, "two different"),
@@ -1229,8 +1229,8 @@ def test_abab_specs_live_switches_only_and_its_worst_case():
         dev_abab.check_live("VICTORY_S", [kinds])
     req = {"measure_s": 0, "settle": "none", "snap": True, "abab": spec}
     assert dev_gpud.worst_s(req) == (dev_serve.SEND_WAIT_S + 10 + dev_serve.SNAP_WAIT_S
-                                     + 9 * (20 + dev_serve.SNAP_WAIT_S)), "8 segments and a warm-up"
-    assert dev_gpud.estimate_s(req) > 8 * 15
+                                     + 9 * (20 + dev_serve.SNAP_WAIT_S)), "6 segments, a warm-up and 2 more"
+    assert dev_gpud.estimate_s(req) > 6 * 12
     with pytest.raises(dev_serve.AskError, match="leave out --measure"):
         dev_serve.make_request("j", None, {}, 0, True, 20, 600, abab=spec)
     with pytest.raises(dev_serve.AskError, match="--set, --unset or --restart"):
@@ -1290,7 +1290,8 @@ def test_an_abab_request_settles_once_then_flips_the_switch_each_segment(tmp_pat
     grep = (root / "results" / r["id"] / "grep.txt").read_text().splitlines()
     assert grep[0].startswith("[segment 1 A VICTORY_A=0] ") and grep[1].startswith("[segment 2 B VICTORY_A=1] ")
     line = dev_serve.result_fields(res)
-    assert "abab=VICTORY_A segments=4 verdict=KEEP paired=+28.8%[+28.8,+28.8] A_fps=30.0 B_fps=40.0 dfps=+10.0" in line
+    assert ("abab=VICTORY_A segments=4 verdict=KEEP paired=+28.8%[+28.8,+28.8] se=0.0% A_fps=30.0 B_fps=40.0 "
+            "dfps=+10.0") in line
     assert "verdict: KEEP paired +28.8%" in table
 
 
@@ -1415,7 +1416,7 @@ def test_ask_abab_queues_one_request_and_refuses_restart_switches_and_old_server
     assert dev.main(["ask", "--abab", "VICTORY_A=0,1", "--teleport=1,2,3", "--segment-s", "15", "--submit"]) == 0
     rid = capsys.readouterr().out.strip().splitlines()[-1]
     q = json.loads((tmp_path / "serve" / "queue" / f"{rid}.json").read_text())
-    assert q["abab"] == {"name": "VICTORY_A", "values": ["0", "1"], "segments": 8, "segment_s": 15.0, "drop_s": 5.0}
+    assert q["abab"] == {"name": "VICTORY_A", "values": ["0", "1"], "segments": 6, "segment_s": 15.0, "drop_s": 5.0}
     assert q["set"] == {"VICTORY_A": "0"} and q["snap"] and q["settle"] == "streaming"
     for argv, why in ((["--abab", "VICTORY_R=0,1"], "Apply::Restart"),
                       (["--abab", "VICTORY_S=0,1"], "shader/pipeline"),
@@ -3165,3 +3166,104 @@ def test_the_boot_facts_read_the_coloured_game_log_and_name_what_loaded_the_mach
     line = dev_gpudstat.boot_lines(root, now)[0]
     assert line.endswith("; slowest read ms fast 40 slow 4800, other programs' cores fast 10 slow 31, PC free GB min "
                          "fast 24 slow 25; slow boots led by: python 1"), line
+
+
+CARD = ("INFO victory_gpu::host: the card's clock per frame: nothing of ours queued {} ms (the card about {}% busy by "
+        "this count), 0.1 ms of that while the submitting thread was working\n")
+
+
+def _card_flip(fps_per_segment, segments=None):
+    """A Flip whose segments ran at these card-clock fps (idle ms at 70% busy), no pacing windows."""
+    import dev_abab
+    f = dev_abab.Flip(dev_abab.parse_spec("VICTORY_A=0,1", segments or len(fps_per_segment), 12))
+    t = 0.0
+    for fps in fps_per_segment:
+        f.start(t, 1)
+        f.card_line(CARD.format(1.0, 10), t + 1.0)
+        for k in range(3, 12):
+            f.card_line(CARD.format(round(1000.0 / fps * 0.3, 4), 70), t + k)
+        f.card_line(CARD.format(0.0, 100), t + 11.5)
+        f.state = "snap"
+        t += 13.0
+    return f
+
+
+def test_abab_judges_each_segment_by_the_card_clock_from_2_s_after_its_change():
+    import dev_abab
+    f = _card_flip([30, 40, 30, 40])
+    res = f.result()
+    assert [s["card_fps"] for s in res["segments"]] == [30.0, 40.0, 30.0, 40.0], "the 1 s line and 100% busy left out"
+    assert [s["card_n"] for s in res["segments"]] == [9] * 4
+    v = res["verdict"]
+    assert v["verdict"] == "KEEP" and v["n"] == 2 and v["card_segments"] == 4 and v["se_pct"] == 0.0
+    assert "card clock in 4 segments" in res["table"][-1] and "se 0.0%" in res["table"][-1]
+    assert not f.extend(), "decided: no more segments"
+    # Without card lines a segment falls back on its pacing windows.
+    seg = {"side": "A", "measure": {"fps": 31.0}, "card_fps": None}
+    assert dev_abab.seg_fps(seg) == 31.0 and dev_abab.seg_fps({**seg, "card_fps": 30.0}) == 30.0
+
+
+def test_an_abab_undecided_by_noise_gets_two_more_segments_once():
+    import dev_abab
+    noisy = _card_flip([30, 33, 30, 27])
+    assert noisy.extend() and noisy.spec["segments"] == 6 and noisy.more
+    assert not noisy.extend(), "once"
+    res = _card_flip([30, 33, 30, 27, 30, 33], segments=4)
+    res.spec.update(extended=2, segments=6)
+    out = res.result()
+    assert out["segments_asked"] == 4 and out["extended"] == 2
+    assert any("extended by 2 segments" in w for w in out["verdict"]["why"])
+    small = _card_flip([30, 30.3, 30, 30.3])
+    assert small.result()["verdict"]["verdict"] == "INCONCLUSIVE" and not small.extend(), "within the floor: decided"
+    blank = dev_abab.Flip(dev_abab.parse_spec("VICTORY_A=0,1", 2, 12))
+    blank.start(0.0, 1)
+    blank.start(13.0, 2)
+    assert blank.result()["verdict"]["verdict"] == "INVALID" and blank.extend()
+    full = _card_flip([30, 33, 30, 27], segments=dev_abab.MAX_SEGMENTS - 1)
+    assert not full.extend(), "never past MAX_SEGMENTS"
+    assert dev_abab.EXTEND_SE_PCT == 2.75 and (dev_abab.SEGMENTS, dev_abab.SEGMENT_S) == (6, 12.0)
+
+
+def test_a_serve_abab_extends_by_two_segments_and_reads_the_card_clock(tmp_path):
+    root = tmp_path / "serve"
+    s = server(tmp_path, root)
+    game = Game(root)
+    r = abab_req(root, segments=2, segment_s=10.0, settle="none")
+    s.feed(window(), 30.0)
+    s.feed(game.answer(), 31.0)
+    t, n = 31.0, 0
+    while s.job is not None and t < 120:
+        t += 1
+        s.feed(game.answer(), t)
+        if game.seen and game.seen[-1] == ["snap"]:
+            n += 1
+            s.feed(saved(png(tmp_path / "snaps" / f"snap-{n}.png")), t + 0.5)
+    assert s.job is None
+    marks = [x[0] for x in game.seen if x[0].startswith(f"mark request {r['id']} segment")]
+    assert len(marks) == 5, "a warm-up and 2 segments, INVALID (nothing measured): 2 more, then done"
+    assert marks[-2:] == [f"mark request {r['id']} segment 4 VICTORY_A=0", f"mark request {r['id']} segment 5 VICTORY_A=1"]
+    ab = result(root, r["id"])["abab"]
+    assert ab["extended"] == 2 and ab["segments_asked"] == 2 and len(ab["segments"]) == 5
+
+
+def test_a_quiet_settled_fps_request_measures_without_the_second_gate(tmp_path, monkeypatch):
+    from test_dev_serve import server as serve_server
+    ds = "INFO victory_hle::modules::dstorage: dstorage: last 1.8 s requests=900 mb_per_s={} busy_workers=1\n"
+
+    def run(sub):
+        s, _ = serve_server(tmp_path / sub)
+        root = tmp_path / sub / "serve"
+        game = Game(root)
+        submit(root, script="teleport=1,2,3", measure=10)
+        s.feed(window(), 30.0)
+        s.feed(game.answer(), 31.0)
+        s.feed(TRAINER_OK, 32.0)
+        for t, mbs in ((34.0, 180.0), (36.0, 60.0), (38.0, 50.0), (40.0, 40.0)):
+            s.feed(ds.format(mbs), t)
+        assert s.job.result.get("settled"), s.job.result
+        return s.job
+    job = run("a")
+    assert job.phase in ("snap", "measure") and "steady_wait_s" not in job.result, "40 MB/s, quiet by the settle"
+    monkeypatch.setenv("ANYXBOXX_GATE_AFTER_QUIET", "1")
+    job = run("b")
+    assert job.phase in ("snap", "steady"), job.phase

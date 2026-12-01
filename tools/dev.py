@@ -2636,9 +2636,9 @@ def build_parser() -> argparse.ArgumentParser:
                        help="One-request ABAB of a Live switch: one teleport and settle, then --segments segments of "
                             "--segment-s s, the switch A, B, A, B, ...; each segment measured and snapped "
                             "(tools/dev_abab.py). A|B when a value holds commas.")
-    p_ask.add_argument("--segments", type=int, default=dev_abab.SEGMENTS, help="With --abab: how many segments (8, plus a warm-up when not settled).")
+    p_ask.add_argument("--segments", type=int, default=dev_abab.SEGMENTS, help="With --abab: how many segments (6, plus a warm-up when not settled, plus 2 when the verdict is undecided by noise).")
     p_ask.add_argument("--segment-s", type=float, default=dev_abab.SEGMENT_S,
-                       help="With --abab: each segment's seconds (15; the first 5 s after a change are not measured).")
+                       help="With --abab: each segment's seconds (12; fps from the card clock 2 s after a change, pacing windows from 5 s).")
     p_ask.add_argument("--train", default=str(dev_gpud.DEFAULT_TRAIN),
                        help="With --abab: the train worktree whose settings table also tells Live switches.")
     p_ask.add_argument("--pair", metavar="VICTORY_X=A,B",
