@@ -34,6 +34,9 @@ PLATFORM = "win64"
 MAX_PACKAGE_MB = 150
 VERSION_CHARS = re.compile(r"^[0-9A-Za-z][0-9A-Za-z.+-]*$")
 
+# (quickresume #533) The engine DLL victory.exe runs with VICTORY_QUICKRESUME_ENGINE=1: shipped when built beside it.
+ENGINE_FILE = "victory_engine.dll"
+
 # Destination in the package -> where it comes from (None: written by this script).
 BASE_FILES = {
     "victory.exe": None,
@@ -288,6 +291,8 @@ def plan(repo: Path, victory: Path, launcher: Path | None, version: str, crates:
         if source is not None:
             files[dest] = (repo / source).read_bytes()
     files["victory.exe"] = victory.read_bytes()
+    if victory.with_name(ENGINE_FILE).is_file():
+        files[ENGINE_FILE] = victory.with_name(ENGINE_FILE).read_bytes()
     template = (repo / RELEASE_DIR / "README.txt").read_bytes().decode("utf-8")
     files["README.txt"] = render_readme(template, version, launcher is not None).encode("utf-8")
     files["VERSION"] = f"{version}\r\n".encode("ascii")
@@ -306,7 +311,7 @@ def plan(repo: Path, victory: Path, launcher: Path | None, version: str, crates:
 
 def check(files: dict) -> None:
     """Refuses any file outside the allowlist, any forbidden name or type, any key or token, an oversized package."""
-    allowed = set(BASE_FILES) | {LAUNCHER_FILE, CRATES_FILE, NOTICES_FILE}
+    allowed = set(BASE_FILES) | {LAUNCHER_FILE, CRATES_FILE, NOTICES_FILE, ENGINE_FILE}
     problems = []
     for dest, data in sorted(files.items()):
         name = dest.rsplit("/", 1)[-1].lower()

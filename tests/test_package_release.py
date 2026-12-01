@@ -91,6 +91,15 @@ def test_package_holds_exactly_the_player_files(tmp_path):
     assert sorted(p.relative_to(folder).as_posix() for p in folder.rglob("*") if p.is_file()) == sorted(BASE)
 
 
+def test_package_ships_the_engine_dll_built_beside_victory_exe(tmp_path):
+    """(quickresume #533) VICTORY_QUICKRESUME_ENGINE=1 runs victory_engine.dll beside victory.exe."""
+    depot, victory = _depot(tmp_path)
+    victory.with_name("victory_engine.dll").write_bytes(b"MZ fake engine")
+    archive, _ = pr.build(depot, victory, None, "0.4.0", tmp_path / "dist")
+    with zipfile.ZipFile(archive) as zf:
+        assert zf.read("El1xr-0.4.0-win64/victory_engine.dll") == b"MZ fake engine"
+
+
 def test_package_ships_the_launcher_app_and_the_crate_list_when_given(tmp_path):
     depot, victory = _depot(tmp_path)
     app = tmp_path / "El1xr.exe"
@@ -214,6 +223,7 @@ def test_release_workflow_builds_packages_and_publishes_only_tags():
     assert "python tools/package_release.py --print-version" in runs
     assert "python tools/package_release.py --crate-list --notices --out dist" in runs
     assert "--check-imports" in runs
+    assert "-p victory-engine" in runs and "victory_engine.dll" in runs
     assert _workflow()["env"]["RUSTFLAGS"] == "-C target-feature=+crt-static"
     assert any("rust-cache" in step.get("uses", "") for step in package["steps"])
     launcher = [step for step in package["steps"] if "el1xr-launcher" in str(step.get("if", ""))]

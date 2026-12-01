@@ -56,7 +56,7 @@ jobs:
           shared-key: release-victory
           cache-on-failure: true
       - name: Build victory.exe (release, only the crates it needs)
-        run: cargo build --release --locked -p victory --manifest-path third_party/victory/Cargo.toml
+        run: cargo build --release --locked -p victory -p victory-engine --manifest-path third_party/victory/Cargo.toml
       - name: Rust cache of the El1xr launcher app
         if: hashFiles('apps/el1xr-launcher/Cargo.toml') != ''
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -70,7 +70,7 @@ jobs:
         run: cargo build --release --locked
       - name: No Visual C++ runtime import (static CRT)
         shell: pwsh
-        run: python tools/package_release.py --check-imports third_party/victory/target/release/victory.exe apps/el1xr-launcher/target/release/El1xr.exe
+        run: python tools/package_release.py --check-imports third_party/victory/target/release/victory.exe third_party/victory/target/release/victory_engine.dll apps/el1xr-launcher/target/release/El1xr.exe
       - name: Package (file list and forbidden files checked)
         run: python tools/package_release.py --crate-list --notices --out dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
