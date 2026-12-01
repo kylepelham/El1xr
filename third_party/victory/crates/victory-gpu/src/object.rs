@@ -55,6 +55,11 @@ impl Object {
         self.functions
     }
 
+    /// The references the object has now.
+    pub(crate) fn refs(&self) -> u32 {
+        self.refs.load(Ordering::Relaxed)
+    }
+
     pub(crate) const fn new<const N: usize>(table: &'static Table<N>) -> Self {
         Object {
             functions: table.0.as_ptr(),

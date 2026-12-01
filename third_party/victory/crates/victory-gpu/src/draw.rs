@@ -753,6 +753,8 @@ pub(crate) struct State {
     /// (`VICTORY_TABLE_CROSS_LIST`) This list's slots once it offered a table, and the slots of
     /// tables it took from other lists.
     cross: crate::table_cross::Lists,
+    /// (`VICTORY_TABLE_FILL_BESIDE`) The host list's queue of slots made beside, once it had one.
+    fill: Option<std::sync::Arc<crate::table_fill::Queue>>,
 }
 
 impl Drop for State {
@@ -760,6 +762,7 @@ impl Drop for State {
         crate::descriptor::host::view_memo::forget(self.recording);
         crate::table_cbv_fast::forget(self.recording);
         self.cbv_slab.clear();
+        crate::table_fill::wait_kept(&self.fill);
         crate::table_cross::release(&mut self.cross, &self.dynamic);
         self.commit_pending_shows();
     }
@@ -861,6 +864,7 @@ impl State {
         self.root_bindings.iter_mut().for_each(RootBindings::clear);
         self.commit_pending_shows();
         if self.tables_gone && self.dynamic.is_empty() {
+            crate::table_fill::wait_kept(&self.fill);
             crate::table_cross::release(&mut self.cross, &[]);
             return;
         }
@@ -873,6 +877,7 @@ impl State {
         crate::table_cbv_fast::forget(self.recording);
         self.dyn_chunk.clear();
         self.cbv_slab.clear();
+        crate::table_fill::wait_kept(&self.fill);
         crate::table_cross::release(&mut self.cross, &self.dynamic);
         self.dynamic.clear();
         self.fresh_tables.clear();
@@ -1665,6 +1670,7 @@ pub(crate) fn bind_split_line(frames: f64) {
     crate::table_named::line(frames);
     crate::table_cross::line(frames);
     crate::shared_constants::line(frames);
+    crate::table_fill::line(frames);
     crate::buffer_view_memo::line(frames);
     if !bind_split() {
         return;
@@ -1977,6 +1983,7 @@ impl State {
             crate::bake_publish::released(heap, index);
             crate::descriptor::host::requeue_show(heap, index);
         }
+        crate::table_fill::wait_kept(&self.fill);
         crate::table_cross::release(&mut self.cross, &self.dynamic);
         // Exhaustive destructuring ensures every field is reset while reusing
         // heap capacities of per-list containers across frames.
@@ -2051,6 +2058,7 @@ impl State {
             dyn_chunk,
             cbv_slab,
             cross: _,
+            fill: _,
             root_bindings,
         } = self;
         *pipeline = new_pipeline as usize;
@@ -6127,6 +6135,9 @@ impl State {
                 self.recording = NEXT.fetch_add(1, Ordering::Relaxed);
             }
             let mut copy_batch = crate::descriptor::host::view_memo::CopyBatch::new();
+            // (`VICTORY_TABLE_FILL_BESIDE`) Slots made on the pool.
+            let fill_on = crate::table_fill::on();
+            let mut fill_jobs = Vec::new();
             let mut pending_cbv_fills = crate::table_cbv_fast::PendingCbvFills::new();
             let mut cbv_copied_unshadowed = 0u64;
             let mut null_run_start = 0u32;
@@ -6341,22 +6352,22 @@ impl State {
                             // (`VICTORY_TABLE_VIEW_CACHE`) Made once, copied across lists.
                             None => {
                                 let record = crate::descriptor::record_at(table + u64::from(k) * 32);
-                                let listed = if memo_on {
-                                    host.make_memoized(
+                                match &view {
+                                    View::Shader(resource, _)
+                                        if fill_on
+                                            && let Some(held) = crate::table_fill::Held::new(*resource) =>
+                                    {
+                                        fill_jobs.push(crate::table_fill::Job::new(index, record, view.clone(), held));
+                                    }
+                                    _ => crate::table_fill::make_slot(
+                                        host,
                                         self.recording,
                                         record,
                                         &view,
                                         index,
                                         &mut copy_batch,
-                                    )
-                                } else {
-                                    (crate::descriptor::host::view_cache::any_on()
-                                        && host.make_cached(record, index))
-                                        || (crate::descriptor::host::list_views()
-                                            && host.make_listed(self.recording, record, index))
-                                };
-                                if !listed {
-                                    host.make_at(index, &view);
+                                        memo_on,
+                                    ),
                                 }
                             }
                         }
@@ -6468,6 +6479,7 @@ impl State {
                 copy_batch.flush(host);
                 crate::table_prof::part(crate::table_prof::P::Make, making);
             }
+            crate::table_fill::send(host, list, self.recording, memo_on, fill_jobs, &mut self.fill);
             views.clear();
             if !deferred {
                 self.fresh_tables.insert(key, (first, scratch_epoch));

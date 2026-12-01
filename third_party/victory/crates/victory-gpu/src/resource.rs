@@ -1376,6 +1376,11 @@ impl Held {
     pub(crate) fn get(&self) -> This {
         self.0
     }
+
+    /// (`crate::table_fill`) A reference to resource `this`, unless it is on its last release.
+    pub(crate) fn new(this: This) -> Option<Held> {
+        (!this.is_null() && crate::object::add_ref_alive(this)).then(|| Held(this))
+    }
 }
 
 #[cfg(windows)]
