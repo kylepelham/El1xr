@@ -74,6 +74,22 @@ opt-level = 2
 [profile.release]
 debug = "line-tables-only"
 
+# (hotswap #457) The hot translator DLL (`cargo build --profile hot-dll -p victory-shader-hot`,
+# target/hot-dll/victory_shader_hot.dll): unoptimised, incremental, no debug info, so a translator
+# edit is a loadable DLL in about 5 s instead of 30-40 s. The translations are the same; only
+# their making is slower (on the idle hot threads). Dependencies stay optimised.
+[profile.hot-dll]
+inherits = "release"
+opt-level = 0
+debug = false
+incremental = true
+codegen-units = 256
+
+[profile.hot-dll.package."*"]
+opt-level = 3
+incremental = false
+codegen-units = 16
+
 # Release with whole-program optimisation (`cargo build --profile release-lto -p victory`):
 # one codegen unit and fat LTO so the submit/translate hot paths inline across crates.
 # Its own folder (target/release-lto), A/B'd against release by `dev.py bench --profile`.

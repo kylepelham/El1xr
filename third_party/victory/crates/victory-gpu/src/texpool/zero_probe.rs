@@ -266,7 +266,7 @@ fn zero_probe_card() {
     for size in sizes {
         let mut device: Option<ID3D12Device> = None;
         // SAFETY: the default adapter.
-        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.unwrap();
+        unsafe { crate::no_card::D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.unwrap();
         say("card", size, &probe(device.unwrap(), size));
     }
 }
@@ -279,6 +279,6 @@ fn zero_probe_warp() {
     };
     let mut device: Option<ID3D12Device> = None;
     // SAFETY: the software adapter.
-    unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device) }.unwrap();
+    unsafe { crate::no_card::D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device) }.unwrap();
     say("warp", 4 << 20, &probe(device.unwrap(), 4 << 20));
 }

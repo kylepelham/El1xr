@@ -53,8 +53,15 @@ fn parse_layers(set: &str) -> Option<bool> {
 
 /// `VICTORY_SKIN_LAYERS=first|all|off` (`off` when unset).
 pub(crate) fn layers() -> Option<bool> {
-    static SET: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    *SET.get_or_init(|| parse_layers(&std::env::var("VICTORY_SKIN_LAYERS").unwrap_or_default()))
+    static SET: victory_core::settings::Live = victory_core::settings::Live::new("VICTORY_SKIN_LAYERS", |v| match parse_layers(v.unwrap_or_default()) {
+        None => 0,
+        Some(true) => 1,
+        Some(false) => 2,
+    });
+    match SET.get() {
+        0 => None,
+        bits => Some(bits == 1),
+    }
 }
 
 /// Whether a container is a skin lighting program (by its name).

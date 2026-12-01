@@ -7,8 +7,11 @@
 //! since input started; inputs: `LT`, `RT` (full pull), `A`, `B`, `X`, `Y`,
 //! `LB`, `RB`, `LS`, `RS`, `MENU`, `VIEW`, `UP`, `DOWN`, `LEFT`, `RIGHT`, and
 //! the sticks pushed full one way: `LX+`, `LX-`, `LY+` (up), `LY-`, `RX+`,
-//! `RX-`, `RY+`, `RY-`. Example: `LT@110+6;RT@113+2`. Each span logs
-//! `pad script: down` when it starts and `pad script: up` when it ends.
+//! `RX-`, `RY+`, `RY-`; or a stick pushed part way, `LX=<v>` .. `RY=<v>` with
+//! `v` from -1 to 1 (itspeed #423: `dev.py serve` nudges the camera with
+//! `RX=0.35` then `RX=-0.35` so the title's idle camera never starts).
+//! Example: `LT@110+6;RT@113+2`. Each span logs `pad script: down` when it
+//! starts and `pad script: up` when it ends.
 
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
@@ -36,6 +39,16 @@ struct Span {
 
 fn input(name: &str) -> Option<Input> {
     use super::*;
+    if let Some((stick, v)) = name.split_once('=') {
+        let v: f32 = v.trim().parse().ok().filter(|v: &f32| (-1.0..=1.0).contains(v))?;
+        return Some(match stick.trim() {
+            "LX" => Input::LeftX(v),
+            "LY" => Input::LeftY(v),
+            "RX" => Input::RightX(v),
+            "RY" => Input::RightY(v),
+            _ => return None,
+        });
+    }
     Some(match name {
         "LT" => Input::LeftTrigger,
         "RT" => Input::RightTrigger,
@@ -82,7 +95,8 @@ fn parse(script: &str) -> Vec<Span> {
                     input: input(&name)?,
                     name,
                     start,
-                    end: start + hold,
+                    // A huge start+hold ("A@1e19+1e19") would overflow and panic on the input path: left out.
+                    end: start.checked_add(hold)?,
                 })
             })();
             if span.is_none() {
@@ -169,6 +183,29 @@ mod tests {
 
     fn s(secs: f64) -> Duration {
         Duration::from_secs_f64(secs)
+    }
+
+    #[test]
+    fn a_start_and_hold_past_the_duration_range_is_left_out_not_a_panic() {
+        let spans = parse("A@1e19+1e19;B@1+2");
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].name, "B");
+        assert!(parse(&format!("A@{}+1", u64::MAX as f64)).is_empty());
+    }
+
+    #[test]
+    fn a_stick_may_be_pushed_part_way() {
+        let spans = parse("RX=0.35@20+0.1;rx=-0.35@20.1+0.1;LY=-1@0+1;RX=1.5@0+1;RT=0.5@0+1");
+        assert_eq!(spans.len(), 3);
+        let at = |secs| {
+            let mut pad = PadState::default();
+            press(&spans, s(secs), &mut pad);
+            pad
+        };
+        assert_eq!(at(20.05).right_x, 0.35);
+        assert_eq!(at(20.15).right_x, -0.35);
+        assert_eq!(at(20.25), PadState::default());
+        assert_eq!(at(0.5).left_y, -1.0);
     }
 
     #[test]

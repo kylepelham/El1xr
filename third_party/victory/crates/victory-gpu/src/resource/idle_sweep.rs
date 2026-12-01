@@ -152,7 +152,7 @@ fn take(
             crate::texture::unstage(at as This);
             let gone = made.take();
             r.host.made_gen.store(super::host_side_fast::next_gen(), std::sync::atomic::Ordering::Release);
-            super::bump_view_epoch();
+            super::view_gen::let_go(at);
             gone
         } else {
             None

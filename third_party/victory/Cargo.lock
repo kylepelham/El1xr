@@ -701,6 +701,7 @@ dependencies = [
  "tracing",
  "victory-core",
  "victory-formats",
+ "victory-menu-abi",
  "victory-pipeline",
  "victory-shader",
  "windows",
@@ -743,6 +744,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "victory-menu-abi"
+version = "0.1.0"
+
+[[package]]
+name = "victory-menu-hot"
+version = "0.1.0"
+dependencies = [
+ "victory-menu-abi",
+]
+
+[[package]]
 name = "victory-pe"
 version = "0.1.0"
 dependencies = [
@@ -770,6 +782,13 @@ dependencies = [
  "windows",
  "windows-sys",
  "zlib-rs",
+]
+
+[[package]]
+name = "victory-shader-hot"
+version = "0.1.0"
+dependencies = [
+ "victory-shader",
 ]
 
 [[package]]
