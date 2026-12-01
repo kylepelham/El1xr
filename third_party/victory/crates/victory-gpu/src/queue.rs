@@ -1318,8 +1318,12 @@ extern "system" fn present(
             let turn = std::time::Instant::now();
             let mut later = lock(&LATER.0);
             let began = std::time::Instant::now();
+            let watched = later.pending && crate::present_probe::turn_wait_begin();
             while later.pending && !crate::presents_ahead::room(later.behind.len()) {
                 later = LATER.1.wait(later).unwrap_or_else(|e| e.into_inner());
+            }
+            if watched {
+                crate::present_probe::turn_wait_end();
             }
             crate::presents_ahead::waited(began, later.pending);
             crate::pace_waits::turn(turn.elapsed().as_micros() as u64);

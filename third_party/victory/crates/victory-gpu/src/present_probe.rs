@@ -110,6 +110,53 @@ static IN_FLIGHT: AtomicU64 = AtomicU64::new(0);
 static STAGE: AtomicU64 = AtomicU64::new(0);
 const IN_PRESENT: u64 = u64::MAX;
 
+/// The thread that owns the swap chain's window (the title's window thread; 0 until known).
+/// DXGI may send that window a message from inside `Present` and wait for the answer; if the
+/// window's thread is itself waiting for our present (its present turn), neither moves.
+static WINDOW_THREAD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// When the window's thread began waiting for its present turn (µs since [`epoch`] plus one; 0:
+/// not waiting); its waits and µs since the last [`line`].
+static OWNER_WAITING: AtomicU64 = AtomicU64::new(0);
+static OWNER_WAITS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+#[cfg(windows)]
+fn on_window_thread() -> bool {
+    let window = WINDOW_THREAD.load(Ordering::Relaxed);
+    // SAFETY: a plain query.
+    window != 0 && window == unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }
+}
+
+/// The title's present begins waiting for its turn (`queue.rs`); `true` when the thread is the
+/// window's and the wait is being watched ([`turn_wait_end`] then).
+#[cfg(windows)]
+pub(crate) fn turn_wait_begin() -> bool {
+    if !on() || !on_window_thread() {
+        return false;
+    }
+    OWNER_WAITING.store(epoch().elapsed().as_micros() as u64 + 1, Ordering::Relaxed);
+    true
+}
+
+#[cfg(windows)]
+pub(crate) fn turn_wait_end() {
+    let since = OWNER_WAITING.swap(0, Ordering::Relaxed);
+    if since != 0 {
+        OWNER_WAITS[0].fetch_add(1, Ordering::Relaxed);
+        OWNER_WAITS[1].fetch_add((epoch().elapsed().as_micros() as u64).saturating_sub(since - 1), Ordering::Relaxed);
+    }
+}
+
+fn owner_text() -> String {
+    match OWNER_WAITING.load(Ordering::Relaxed) {
+        0 => format!("window thread {} not waiting for its present turn", WINDOW_THREAD.load(Ordering::Relaxed)),
+        since => format!(
+            "window thread {} waiting for its present turn for {:.1} ms",
+            WINDOW_THREAD.load(Ordering::Relaxed),
+            (epoch().elapsed().as_micros() as u64).saturating_sub(since - 1) as f64 / 1000.0
+        ),
+    }
+}
+
 /// The swap chain's `Present` is called now.
 pub(crate) fn entering_present() {
     if on() {
@@ -150,8 +197,9 @@ fn watchdog() {
                 #[cfg(not(windows))]
                 let (jobs, reached, signalled) = (0, 0, 0);
                 tracing::info!(
-                    "{}",
-                    in_flight_line(MS.get(), us, STAGE.load(Ordering::Relaxed), send_in_job_ms(), jobs, reached, signalled)
+                    "{}; {}",
+                    in_flight_line(MS.get(), us, STAGE.load(Ordering::Relaxed), send_in_job_ms(), jobs, reached, signalled),
+                    owner_text()
                 );
             }
         });
@@ -326,12 +374,15 @@ pub(crate) fn line() {
     }
     let (us, taken) = w.longest.unwrap_or_default();
     tracing::info!(
-        "present probe (VICTORY_PRESENT_PROBE={}): {} presents, {} slow; longest {:.1} ms: {}",
+        "present probe (VICTORY_PRESENT_PROBE={}): {} presents, {} slow; longest {:.1} ms: {}; the window's thread {} waited for its present turn {} times, {:.1} ms",
         MS.get(),
         w.presents,
         w.slow,
         us as f64 / 1000.0,
-        parts_text(us, &taken)
+        parts_text(us, &taken),
+        WINDOW_THREAD.load(Ordering::Relaxed),
+        OWNER_WAITS[0].swap(0, Ordering::Relaxed),
+        OWNER_WAITS[1].swap(0, Ordering::Relaxed) as f64 / 1000.0
     );
 }
 
@@ -343,6 +394,18 @@ pub(crate) mod around {
 
     /// Before `Present`: the present count, the card, `victory-send`.
     pub(crate) fn before(swap_chain: &IDXGISwapChain3, sync: u32) -> Chain {
+        if super::WINDOW_THREAD.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            // SAFETY: our swap chain; a plain query of its window's thread (no message).
+            if let Ok(hwnd) = unsafe { swap_chain.GetHwnd() } {
+                let tid = unsafe {
+                    windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(
+                        hwnd.0 as windows_sys::Win32::Foundation::HWND,
+                        std::ptr::null_mut(),
+                    )
+                };
+                super::WINDOW_THREAD.store(tid, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         let (send_jobs, reached, signalled) = crate::host::send_thread::probe();
         Chain {
             // SAFETY: our swap chain.
