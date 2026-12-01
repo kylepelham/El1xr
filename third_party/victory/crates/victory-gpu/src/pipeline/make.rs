@@ -296,6 +296,11 @@ impl Pending {
                 key.update(b"masked");
                 key.update(&mask.position_row.map_or(u64::MAX, u64::from).to_le_bytes());
             }
+            // (hotswap) A variant under hot translator switches is a pipeline of its own.
+            if let Some((hot, _)) = &s.hot {
+                key.update(b"hot");
+                key.update(&hot.to_le_bytes());
+            }
         }
         // (bootfast) `VICTORY_PSO_CANON=1`: of its canonical form.
         let state = graphics
@@ -573,6 +578,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if let Some(first) = scene_first {
         scene_said::said(p, first);
     }
+    p.made.get()?.as_ref()
+}
+
+/// (hotswap) `p`'s host pipeline if it is made, without starting or waiting for it.
+pub(crate) fn made(p: &Pending) -> Option<&HostPipeline> {
     p.made.get()?.as_ref()
 }
 

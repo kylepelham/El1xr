@@ -2,7 +2,7 @@
 //! the trainer's never wanted on): the component's "ignore crimes" flag set, the level cleared with
 //! the game's clear-for-player and the cap held at 0, applied again with the trainer's hold (about
 //! twice a second, reading the player ped each time, so a new ped after a death or a switch is
-//! covered). Off: the flag cleared and the cap back to 6.
+//! covered). Off: the flag cleared and the cap back to the trainer's 5.
 //!
 //! Addresses and offsets for Xbox `game_scarlett_master.exe` 1.0.2.1 from VIper's map
 //! (Ancient-Souzou/Whiplash-Contribution `3776744b22`, LGPL-2.1) as cold-project-vi `a3142a4b`
@@ -20,7 +20,8 @@ pub const MAX_LEVEL: usize = 0xa02_06cc;
 pub const FLAGS: usize = 0x14;
 pub const IGNORE_CRIMES: u32 = 0x20;
 pub const LEVEL: usize = 0x5f2c;
-pub const MAX: u64 = 6;
+/// The cap put back when never wanted lets go: the trainer's own ([`super::cheat::MAX_WANTED`]).
+pub const MAX: u64 = super::cheat::MAX_WANTED;
 
 pub const PROLOGUES: [(usize, &[u8]); 3] = [
     (

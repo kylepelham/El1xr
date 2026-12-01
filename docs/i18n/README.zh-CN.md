@@ -136,7 +136,7 @@ tools\lancer_victory.ps1 -GameDir <游戏文件夹> -Precompile -Warm   # 首次
 tools\lancer_victory.ps1 -GameDir <游戏文件夹>                     # 之后
 ```
 
-首次启动会在游戏开始前构建 El1xr 并转换游戏的着色器。包括 64 GB 页面文件在内的所有步骤见[快速开始](../running-gta6.md#quick-start-el1xr-november-2026)（英文）。
+首次启动会在游戏开始前构建 El1xr 并转换游戏的着色器。包括页面文件设置在内的所有步骤见[入门](../running-gta6.md#getting-started)（英文）。
 
 完整指南（安装、设置、故障排除）见 [docs/running-gta6.md](../running-gta6.md)。
 

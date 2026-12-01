@@ -75,6 +75,9 @@ pub enum Item {
     Sound,
     Trainer,
     ReportKey,
+    PcControls,
+    MouseSpeed,
+    InvertLook,
     OpenAdvanced,
 }
 
@@ -101,6 +104,9 @@ impl Item {
             Item::Sound => "Game sound",
             Item::Trainer => "Trainer (F8)",
             Item::ReportKey => "Problem report key",
+            Item::PcControls => "Keyboard and mouse",
+            Item::MouseSpeed => "Mouse look speed",
+            Item::InvertLook => "Invert mouse look",
             Item::OpenAdvanced => "Open advanced settings",
         }
     }
@@ -112,6 +118,10 @@ impl Item {
             Item::VariableRefresh => Some("For G-SYNC and FreeSync screens."),
             Item::Trainer => Some("F8 opens the trainer: time, weather, vehicles and more."),
             Item::ReportKey => Some("Hold F11 (or View + RS) to save a report of the last few seconds."),
+            // The keys, one line a row (the full list is the setting's help under Advanced).
+            Item::PcControls => Some("WASD move, Space jump, Shift sprint, F vehicle, Esc pause"),
+            Item::MouseSpeed => Some("LMB fire, RMB aim, R reload, Q cover, C crouch, Tab weapons"),
+            Item::InvertLook => Some("Driving: W gas, S brake, A D steer, Space handbrake, F get out"),
             Item::OpenAdvanced => Some("Every setting, for testing and troubleshooting. Esc comes back here."),
             _ => None,
         }
@@ -135,6 +145,9 @@ impl Item {
             Item::Sound => &["VICTORY_MUTE"],
             Item::Trainer => &["VICTORY_MOD_MENU"],
             Item::ReportKey => &["VICTORY_REPORT_KEY"],
+            Item::PcControls => &["VICTORY_PC_CONTROLS"],
+            Item::MouseSpeed => &["VICTORY_PC_MOUSE_SENS"],
+            Item::InvertLook => &["VICTORY_PC_INVERT_Y"],
             Item::OpenAdvanced => &[],
         }
     }
@@ -167,7 +180,13 @@ pub fn rows(tab: u8, get: &dyn Fn(&str) -> Option<String>) -> Vec<Item> {
             v
         }
         2 => vec![Item::FrameCap, Item::Vsync, Item::VariableRefresh, Item::Overlay],
-        3 => vec![Item::SkipIntro, Item::Sound, Item::Trainer, Item::ReportKey],
+        3 => {
+            let mut v = vec![Item::SkipIntro, Item::Sound, Item::Trainer, Item::ReportKey, Item::PcControls];
+            if is_on(get("VICTORY_PC_CONTROLS"), "1") {
+                v.extend([Item::MouseSpeed, Item::InvertLook]);
+            }
+            v
+        }
         _ => vec![Item::OpenAdvanced],
     }
 }
@@ -197,6 +216,19 @@ fn size_text((w, h): (u32, u32)) -> String {
 }
 
 const CAPS: [u32; 6] = [0, 30, 60, 90, 120, 144];
+
+/// Mouse look speeds offered (`VICTORY_PC_MOUSE_SENS`).
+const SPEEDS: [(&str, &str); 9] = [
+    ("0.25", "0.25x"),
+    ("0.5", "0.5x"),
+    ("0.75", "0.75x"),
+    ("1", "1x"),
+    ("1.5", "1.5x"),
+    ("2", "2x"),
+    ("3", "3x"),
+    ("4", "4x"),
+    ("6", "6x"),
+];
 
 /// The row's choices as (value of its first setting, shown text); the Overlay's value is its
 /// own key (`off`, `fps`, `graph`).
@@ -248,7 +280,14 @@ fn choices(item: Item, native: Option<(u32, u32)>) -> Vec<(String, String)> {
                 )
             })
             .collect(),
-        Item::Vsync | Item::ReportKey | Item::VariableRefresh | Item::SkipIntro | Item::Trainer => {
+        Item::MouseSpeed => SPEEDS.iter().map(|&(v, t)| pair(v, t)).collect(),
+        Item::Vsync
+        | Item::ReportKey
+        | Item::VariableRefresh
+        | Item::SkipIntro
+        | Item::Trainer
+        | Item::PcControls
+        | Item::InvertLook => {
             vec![pair("0", "Off"), pair("1", "On")]
         }
         Item::Sound => vec![pair("0", "On"), pair("1", "Muted")],
@@ -324,6 +363,18 @@ fn current(item: Item, get: &dyn Fn(&str) -> Option<String>, list: &[(String, St
         Item::ReportKey => usize::from(is_on(get("VICTORY_REPORT_KEY"), "1")),
         Item::VariableRefresh => usize::from(is_on(get("VICTORY_PRESENT_TEARING"), "1")),
         Item::Trainer => usize::from(is_on(get("VICTORY_MOD_MENU"), "1")),
+        Item::PcControls => usize::from(is_on(get("VICTORY_PC_CONTROLS"), "1")),
+        Item::InvertLook => usize::from(is_on(get("VICTORY_PC_INVERT_Y"), "1")),
+        // The nearest speed offered at or below the value (1x when unset).
+        Item::MouseSpeed => {
+            let v = value("VICTORY_PC_MOUSE_SENS")
+                .and_then(|v| v.parse::<f64>().ok())
+                .unwrap_or(1.0);
+            SPEEDS
+                .iter()
+                .rposition(|&(k, _)| k.parse::<f64>().is_ok_and(|k| k <= v + 1e-9))
+                .unwrap_or(0)
+        }
         // As the game reads them at start: `1`, `true` (and for the intro `yes`, `on`).
         Item::SkipIntro => usize::from(value("VICTORY_SKIP_INTRO").is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))),
         Item::Sound => usize::from(value("VICTORY_MUTE").is_some_and(|v| matches!(v.as_str(), "1" | "true"))),
@@ -448,7 +499,10 @@ pub fn readout(
 
 /// The player label of a setting that waits for a restart, or `None` for advanced settings.
 fn label_of(name: &str) -> Option<&'static str> {
-    const ITEMS: [Item; 15] = [
+    const ITEMS: [Item; 18] = [
+        Item::PcControls,
+        Item::MouseSpeed,
+        Item::InvertLook,
         Item::VariableRefresh,
         Item::SkipIntro,
         Item::Sound,
@@ -665,7 +719,10 @@ mod tests {
         move |n: &str| map.get(n).cloned()
     }
 
-    const ALL: [Item; 16] = [
+    const ALL: [Item; 19] = [
+        Item::PcControls,
+        Item::MouseSpeed,
+        Item::InvertLook,
         Item::VariableRefresh,
         Item::SkipIntro,
         Item::Sound,
@@ -1088,8 +1145,15 @@ mod tests {
     fn game_tab_rows_read_as_the_game_reads_them() {
         assert_eq!(
             rows(3, &with(&[])),
-            [Item::SkipIntro, Item::Sound, Item::Trainer, Item::ReportKey]
+            [Item::SkipIntro, Item::Sound, Item::Trainer, Item::ReportKey, Item::PcControls]
         );
+        let pc = with(&[("VICTORY_PC_CONTROLS", "1"), ("VICTORY_PC_MOUSE_SENS", "1.7")]);
+        assert_eq!(rows(3, &pc)[4..], [Item::PcControls, Item::MouseSpeed, Item::InvertLook]);
+        assert_eq!(value_text(Item::PcControls, &pc, None), "On");
+        assert_eq!(value_text(Item::MouseSpeed, &pc, None), "1.5x");
+        assert_eq!(value_text(Item::MouseSpeed, &with(&[]), None), "1x");
+        assert_eq!(step(Item::MouseSpeed, &pc, 1), [("VICTORY_PC_MOUSE_SENS", "2".to_string())]);
+        assert_eq!(step(Item::InvertLook, &pc, 1), [("VICTORY_PC_INVERT_Y", "1".to_string())]);
         assert_eq!(rows(2, &with(&[])), [Item::FrameCap, Item::Vsync, Item::VariableRefresh, Item::Overlay]);
         assert_eq!(value_text(Item::SkipIntro, &with(&[("VICTORY_SKIP_INTRO", "true")]), None), "On");
         assert_eq!(value_text(Item::Sound, &with(&[]), None), "On");

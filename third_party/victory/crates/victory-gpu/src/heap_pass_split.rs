@@ -92,16 +92,17 @@ pub(crate) enum Look<C> {
 pub(crate) type Pre<C> = Option<(u64, Look<C>)>;
 
 /// Looks at `slots` on `threads` threads (this one among them) with
-/// `look`, which only reads; the results in the order of `slots`.
-pub(crate) fn pre_look<C: Send>(
+/// `look`, which only reads; the results in the order of `slots`. (Also
+/// `descriptor::host::pass_threads`, whose `look` makes views.)
+pub(crate) fn pre_look<T: Send>(
     slots: &[u32],
     threads: usize,
-    look: impl Fn(u32) -> Pre<C> + Sync,
-) -> Vec<Pre<C>> {
+    look: impl Fn(u32) -> T + Sync,
+) -> Vec<T> {
     let n = slots.len();
     let next = AtomicUsize::new(0);
     let work = || {
-        let mut mine: Vec<(usize, Vec<Pre<C>>)> = Vec::new();
+        let mut mine: Vec<(usize, Vec<T>)> = Vec::new();
         loop {
             let piece = next.fetch_add(1, Ordering::Relaxed);
             let from = piece * CHUNK;

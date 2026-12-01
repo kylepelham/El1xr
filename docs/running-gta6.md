@@ -1,39 +1,210 @@
 > Français : [lancer-gta6.md](fr/lancer-gta6.md)
 
-# Running GTA VI (Xbox Series 1.0.2.1 build) with El1xr
+# Playing GTA VI (Xbox Series 1.0.2.1 build) with El1xr
 
-This guide installs and starts the project, and lists everything you need to repeat our tests on the Xbox Series 1.0.2.1 build of GTA VI, up to where we are today: the first cutscene. It does not provide the game and does not explain how to get it: you bring your own copy. Never put game files in this repository or attach them to an issue.
+This page is for players. It covers four things: getting the game running, the settings that matter, fixing problems by symptom, and the F8 mod menu. You bring your own copy of the game. This page does not provide it or explain how to get it. Never put game files in this repository or attach them to an issue.
 
-The launch goes through [VIctory](https://github.com/Marvisak/VIctory) (Marvisak, GPL-3.0 or later), copied into this repository under `third_party/victory`, where it is our own code: nothing is synced or pinned. The copy started from the branch `anyxboxx/fork-7b0-lot9-murs` of the maintainer's fork [LooperSalty/victory](https://github.com/LooperSalty/victory), then took 57 commits for Proton and AMD cards (see below). That branch assembles the fork [fxceless/victory-fork](https://github.com/fxceless/victory-fork) (GPL-3.0) at `7b0f736`, eight earlier pull requests of it, seven new ones, the port of the offline precompilation of #282 and commits of ours (`xg_xs.dll` layout answered like Microsoft's library, see below), at commit `80d58f8`. The script `tools/lancer_victory.ps1` builds it and starts it on your game folder.
+Everything after [Developer reference and history](#developer-reference-and-history) is for developers. You do not need it to play.
 
-## Quick start (El1xr, November 2026)
+A simpler launcher with a window and buttons is being built ([#521](https://github.com/kylepelham/El1xr/issues/521)). Until it is ready, El1xr starts from PowerShell, as described below.
 
-1. Install [Git](https://git-scm.com/), Rust through [rustup](https://rustup.rs/) (the pinned toolchain installs itself on the first build), and Visual Studio 2022 or 2026 Build Tools with the "Desktop development with C++" workload, keeping its Windows 11 SDK (10.0.26100): El1xr validates the shaders it translates with the SDK's `dxil.dll`.
-2. Set the Windows page file to a fixed 64 GB on a drive with room for it. The game commits 33-35 GB; with too small a page file it stops with Windows error 1455 in `crashes.log`.
-3. Get the code:
+## Getting started
+
+Do these steps in order. You only do steps 1 to 5 once.
+
+1. **Check your PC.**
+   - Windows 10 or 11, 64-bit.
+   - An NVIDIA RTX 20 series card or newer, with 12 GB of video memory or more. A 16 GB card used about 12-13 GB in a tester's run with ray tracing off. Other cards have not been tested with the current build.
+   - 32 GB of RAM or more.
+   - Disk space. The build takes several GB in the El1xr folder. The shader caches on C: grow to tens of GB over time: El1xr's own cache and the graphics driver's.
+   - Your own copy of the game: the folder that holds `game_scarlett_master.exe`. Keep it outside the El1xr folder.
+2. **Install three tools.** Use the default options unless a step says otherwise.
+   - [Git for Windows](https://git-scm.com/).
+   - Rust, through [rustup](https://rustup.rs/). The right Rust version installs itself the first time El1xr is built.
+   - [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) 2022 or 2026. In the installer, tick "Desktop development with C++" and keep the Windows 11 SDK it selects.
+3. **Set the page file.** The game needs more memory than most PCs have as RAM, and Windows covers the rest with the page file.
+   1. Press Win+R, type `SystemPropertiesAdvanced` and press Enter.
+   2. Under Performance, click Settings. Open the Advanced tab. Under Virtual memory, click Change.
+   3. Untick "Automatically manage paging file size for all drives".
+   4. Pick a drive with at least 60 GB free. Choose Custom size and type 49152 for both Initial size and Maximum size. That is 48 GB.
+   5. Click Set, then OK.
+4. **Give the graphics card more time.** By default, Windows resets the card after 2 seconds without an answer, which ends the game. Open PowerShell as administrator (right-click Start, then "Terminal (Admin)" or "Windows PowerShell (Admin)") and paste:
+
+   ```powershell
+   Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers' TdrDelay 10 -Type DWord
+   Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers' TdrDdiDelay 10 -Type DWord
+   ```
+
+   Then restart Windows (Start, Power, Restart). This restart also applies the page file.
+5. **Get El1xr.** Open PowerShell (not as administrator), go to where you want the El1xr folder, and run:
 
    ```powershell
    git clone https://github.com/kylepelham/El1xr.git
    cd El1xr
+   Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
    ```
 
-4. First launch: builds El1xr (several minutes the first time), translates the game's shaders and makes its compute pipelines ahead, then starts the game. Translating the shaders alone took about 8 minutes on the test PC with 12 threads while other work ran, and wrote about 1 GB to `%LOCALAPPDATA%\victory\cache`; the compute pipelines add to that, and the GPU driver keeps a cache of its own (on the test PC, after many runs, NVIDIA's had grown to 12 GB plus 26 GB). Graphics pipelines are made while the game plays, the first time each one is needed.
+   The last line lets PowerShell run the launcher script. Answer Y if asked.
+6. **First launch.** In the El1xr folder, run the line below. Put your own game folder in the quotes.
 
    ```powershell
-   .\tools\lancer_victory.ps1 -GameDir <game folder> -Precompile -Warm
+   .\tools\lancer_victory.ps1 -GameDir "D:\Games\GTA6" -Precompile -Warm
    ```
 
-5. After that, start it with `.\tools\lancer_victory.ps1 -GameDir <game folder>`. In the game, F9 opens the settings menu, F8 opens the mod menu (see [the F8 menu](#the-f8-menu)) and F12 saves a screenshot.
+   The first launch takes 15 to 30 minutes before the game appears. El1xr builds itself, then translates the game's shaders. Leave the window open; it is working even when the text stops moving.
+7. **Through the start screens.** Press Enter on the profile screen and on each first-run settings screen. On the legal notices, move down to "Next", wait for the countdown of the photosensitivity warning to end, tick the two boxes, then choose "Confirm". The game window must have the focus.
+8. **Every later time,** run the same line without `-Precompile -Warm`:
 
-The game folder is your own copy of the Xbox Series 1.0.2.1 build (the folder that holds `game_scarlett_master.exe`); it is not provided and must stay outside the repository. Every setting the launcher turns on has been measured on one machine, an RTX 5090 with a Ryzen 9 9950X3D; other GPUs have not been measured with the current build. The rest of this page is the project's history and reference.
+   ```powershell
+   .\tools\lancer_victory.ps1 -GameDir "D:\Games\GTA6"
+   ```
 
-## Playing on `el1xr` (30 November)
+To update El1xr, run `git pull` in the El1xr folder, then start the game as in step 8. The first start after an update can take a few extra minutes while El1xr rebuilds itself.
 
-### The F8 menu
+### Keys
 
-F8 on the keyboard, or LS + RS held together on a pad, opens and closes the menu. The game ignores your input while it is open. The launcher turns it on (`VICTORY_MOD_MENU`, `VICTORY_MENU_V2` and the `VICTORY_TRAINER_*` switches); no setup step is needed.
+| Key | What it does |
+| --- | --- |
+| F9 | Settings menu (see [Settings that matter](#settings-that-matter)) |
+| F8 | Mod menu (see [Mod menu](#mod-menu-f8)) |
+| F10 | Hides or shows the frame rate in the corner |
+| F12 | Saves a screenshot to `Pictures\Neptune` |
+| Escape | The game's pause menu |
 
-| Key | Keyboard | Pad |
+Without a pad, the keyboard acts as one while the game window has the focus:
+
+| Keys | Pad |
+| --- | --- |
+| Enter, Backspace, X, Y | A, B, X, Y |
+| Arrows | D-pad |
+| W A S D / I J K L | left stick / right stick |
+| Q / E, Z / C | shoulder buttons, triggers |
+| F / H | stick clicks |
+| Escape | Menu |
+| Tab | View |
+
+Hold each key for a moment: the game reads input 30 times a second, so a very short tap can be missed.
+
+Photo mode works: in the pause menu choose Photo Studio, frame the shot, then hold A. The photo is saved as a PNG in `Pictures\GTA VI`, at the game's output resolution and without the menus (`VICTORY_PHOTO_SAVE`, on in the launcher).
+
+## Settings that matter
+
+F9 opens the settings menu. Most changes apply the next time you start the game; the menu says "applies on restart" when that is the case. Your choices are kept for later launches.
+
+| Tab | Setting | What to choose |
+| --- | --- | --- |
+| Display | Window mode | Borderless fills the screen without a frame. |
+| Display | Resolution | Native follows your monitor. |
+| Display | Upscaling | Off: the game's own upscaling. DLSS: NVIDIA's upscaler (see below). |
+| Display | Upscaling quality | Only with DLSS. See below. |
+| Graphics | Ray tracing | Off on cards with less than 24 GB of video memory. See below. |
+| Graphics | Frame generation | See below. |
+| Performance | Frame-rate limit, V-sync, Variable refresh | Personal choice. Variable refresh is for G-SYNC and FreeSync screens. |
+| Performance | Performance overlay | "FPS and graph" shows each frame's time; hitches show in red. |
+| Game | Problem report key | Turn it on before you report a problem (see [What to send](#what-to-send)). |
+
+**Ray tracing.** It is off by default. With it on, the game needs about 20 GB of video memory, so leave it off on 12 and 16 GB cards. The first start after turning it on or off takes longer, because the shaders are translated again.
+
+**DLSS upscaling.** The game draws a smaller picture and DLSS sharpens it up to your screen size. It does not need any download. The Upscaling quality setting picks how much smaller:
+
+| Upscaling quality | Picture drawn at | Effect |
+| --- | --- | --- |
+| DLAA | full size | Sharpest, slowest. Do not use it at 4K: it runs out of memory today. |
+| Quality | 0.67 of each side | A good first choice. |
+| Balanced | 0.58 | Faster. |
+| Performance | 0.5 | Faster again, a little softer. |
+| Ultra performance | 0.33 | Fastest, visibly soft. |
+
+DLSS helps when the graphics card is the slow part. On many PCs the processor limits the frame rate instead, and DLSS then changes little.
+
+**Frame generation** (NVIDIA RTX 40 and 50 only). The card adds generated frames between real ones, so the game looks smoother. The controls still respond at the real frame rate. An RTX 40 card does 2x; an RTX 50 card can do more. It uses some video memory (several hundred MB to about 1 GB), and it only works while the game window has the focus. It needs NVIDIA files that we are not allowed to ship, so set it up once:
+
+1. Download `streamline-sdk-v2.14.16.zip` from NVIDIA's [Streamline v2.14.16 release](https://github.com/NVIDIA-RTX/Streamline/releases/tag/v2.14.16).
+2. Unzip it into a folder named `vendor\streamline` beside your El1xr folder, so that this file exists: `vendor\streamline\bin\x64\sl.interposer.dll`. For example, with El1xr in `D:\GTA6\El1xr`, the file is `D:\GTA6\vendor\streamline\bin\x64\sl.interposer.dll`.
+3. In the game, F9, Graphics: set Frame generation to On, then start the game again.
+
+### PCs with 32 GB of RAM or less
+
+On these PCs the crashes seen so far come from Windows running out of memory: RAM plus the page file. The graphics card is not the problem.
+
+- Set the page file to a fixed 49152 MB on a drive with 60 GB free ([Getting started](#getting-started), step 3). A page file that Windows manages cannot grow when its drive is nearly full.
+- Close other programs before you play: browsers, game launchers, overlays and downloads all use the same memory.
+- To load a save, quit the game and start it again. Loading a save from the pause menu can crash the game; a fix is being worked on ([#519](https://github.com/kylepelham/El1xr/issues/519)).
+- After a crash, restart Windows (Start, Power, Restart) before you play again.
+
+The launcher already turns on two safety measures for when memory runs out. They do nothing until then, and you do not need to set anything. A low-memory mode that the launcher would pick by itself on such PCs is being tested ([#463](https://github.com/kylepelham/El1xr/issues/463)).
+
+## If something goes wrong
+
+Find your symptom below. If the fix does not help, send us the files listed in [What to send](#what-to-send).
+
+### Save a log every time you play
+
+The game's log only appears in the PowerShell window, and it is gone when you close the window. To keep it in a file on your desktop, start the game with this line instead:
+
+```powershell
+.\tools\lancer_victory.ps1 -GameDir "D:\Games\GTA6" 2>&1 | Tee-Object -FilePath "$env:USERPROFILE\Desktop\victory.log"
+```
+
+Each launch replaces the file, so copy it somewhere else before you start again after a problem.
+
+### The whole PC freezes
+
+The picture stops, Task Manager will not open, and only the power button helps.
+
+1. Hold the power button to turn the PC off, then start it again.
+2. Delete the folder `%LOCALAPPDATA%\victory\cache` (paste that into the File Explorer address bar). This is El1xr's shader cache. The next start rebuilds it, which takes several minutes.
+3. Close other large programs before you start the game.
+4. If it freezes again, note the minute and what was on screen, and send the log. Its last lines show what the game was doing when it froze.
+
+### The game closes or crashes
+
+Open the log and search it (Ctrl+F) for these codes.
+
+- **`0x8007000E`, or "out of memory".** Windows ran out of memory. Follow [PCs with 32 GB of RAM or less](#pcs-with-32-gb-of-ram-or-less). Before the next start, open Task Manager, go to Details, and end any `victory.exe` still listed: a crashed game can stay behind and keep its memory.
+- **`DXGI_ERROR_DEVICE_HUNG` (`0x887A0006`) or `device removed` (`0x887A0005`).** The graphics card stopped answering. If `0x8007000E` lines come just before, it is the memory problem above. Otherwise:
+  - Check that step 4 of [Getting started](#getting-started) was done. The launcher prints a warning at start when it was not.
+  - Restart Windows: after this error the driver may need a restart.
+  - Turn frame generation off and see if it happens again.
+  - Send the log.
+- **`did not close (0x80070057)`.** A known crash on 16 GB cards with frame generation on, often at the chapter 2 load or 10 to 15 minutes into play. A fix is being tested. Until then, turn frame generation off, start the game again and carry on from your last save. Send the log.
+- **The game will not start after a crash.** End any `victory.exe` in Task Manager, Details, then restart Windows. If the launcher says "cargo build failed" right after a `git pull`, an old `victory.exe` is still running: end it and try again.
+
+### Crash after loading a save
+
+Loading a save from the pause menu can crash the game; it is being worked on ([#519](https://github.com/kylepelham/El1xr/issues/519)). Until it is fixed, quit the game and start it again instead.
+
+### Stutter
+
+- **Right after you enter the world**, the game streams in the area for about a minute. Short pauses and objects appearing late are normal then.
+- **The first time you see something new**, El1xr prepares it for your card, which can cause a short pause. These pauses get rarer the more you play, because the work is kept for later launches. They come back for a while after an update.
+- **Memory.** On PCs with 32 GB of RAM or less, Windows moving memory to the page file causes stutter. Follow [PCs with 32 GB of RAM or less](#pcs-with-32-gb-of-ram-or-less).
+- **Background programs.** Close browsers playing video, downloads and game launchers.
+- To show us a stutter, turn on the Problem report key and hold F11 right after it happens (see [What to send](#what-to-send)).
+
+### Black or white patches, flicker
+
+- **Objects or clothes black for a moment** while the game streams their textures: known, and they come back by themselves.
+- **A character's skin black for a few seconds**, most often in the diner: known ([#35](https://github.com/kylepelham/El1xr/issues/35)).
+- **Bathroom and car side mirrors black**: known; a fix is in progress.
+- **Textures stay black or blurry on a 12-16 GB card**: the card may be out of video memory. Turn frame generation off first, then check that ray tracing is off, then try DLSS with a lower Upscaling quality.
+- Anything else: press F12 for a screenshot, hold F11 for a report, and send both with the log.
+
+### What to send
+
+1. **The log**: `victory.log` on your desktop, if you started the game as in [Save a log every time you play](#save-a-log-every-time-you-play).
+2. **The crash file**: `crashes.log`, in a numbered folder under `%LOCALAPPDATA%\victory\data`.
+3. **A report**, when the game is still running: turn on F9, Game, Problem report key (it applies on the next start). Then hold F11, or View + RS on a pad, right after the problem. It saves the last few seconds of pictures and frame times in `%LOCALAPPDATA%\victory\data\reports`. Zip that report's folder.
+4. **Your PC and settings**: graphics card and its memory, RAM, page file size, and your Ray tracing, Upscaling and Frame generation settings.
+5. **What happened**: what you were doing, and how many minutes into play.
+
+Send them in a [GitHub issue](https://github.com/kylepelham/El1xr/issues) or to Bone/Nevaa on Discord (**bonemeld**). Never attach game files.
+
+## Mod menu (F8)
+
+F8 on the keyboard, or LS + RS held together on a pad, opens and closes the menu. The game ignores your input while it is open. The launcher turns it on; there is nothing to set up.
+
+| Action | Keyboard | Pad |
 | --- | --- | --- |
 | Move, change a value | Arrows | D-pad |
 | Select | Enter | A |
@@ -42,38 +213,36 @@ F8 on the keyboard, or LS + RS held together on a pad, opens and closes the menu
 | Mark a vehicle as favourite | F | X |
 | Search vehicles | `/`, then type | |
 
-The footer names what Select does on the current row. Every action answers in orange at the bottom right.
+The footer says what Select does on the current row. Every action answers in orange at the bottom right.
 
-- **Player**: god mode, refill health, wanted level, clear wanted level, never wanted, fast run. With never wanted on, the police do not come after you and stars that appear are cleared.
-- **Vehicles**: search by name, favourites, the last ten spawned, then each class with the most popular models first. Spawn options: spawn inside (on by default), replace the previous spawn, engine on, and place on land, which puts a new vehicle on dry ground beside you or on the nearest road, wheels down. Get in vehicle and repair vehicle are here too.
-- **Weapons**: Carrying shows how many weapons you hold, "N of 9"; open it to put one in your hands (not from inside a vehicle). Then pick a type and a weapon: Select gives it and puts it in your hands. Refill ammo and infinite ammo are at the top.
-- **Teleport**: to the map marker (set one first), nearest road (the nearest dry road), places (named spots on the map), into the last vehicle, saved spots, and your position. Saved spots holds three slots: save where you stand, go back later; they are kept across launches.
-- **World**: time of day, freeze time, weather.
-- **Peds**: spawn a person next to you.
-- **Settings**: the controls, and the full trainer of earlier builds.
+| Category | What is in it |
+| --- | --- |
+| Player | God mode, refill health, wanted level, clear wanted level, never wanted (the police leave you alone and stars are cleared), fast run. |
+| Vehicles | Search by name, favourites, the last ten spawned, then each class with the most popular models first. Get in vehicle, repair vehicle. Spawn options: spawn inside (on by default), replace the previous spawn, engine on, and place on land (puts a new vehicle on dry ground beside you or on the nearest road, wheels down). |
+| Weapons | Carrying, refill ammo, infinite ammo, then weapons by type. Select gives a weapon and puts it in your hands. |
+| Teleport | Map marker (set one first), nearest road, named places, into the last vehicle, three saved spots (kept across launches), your position. |
+| World | Time of day, freeze time, weather. |
+| Peds | Spawn a person next to you. |
+| Settings | The controls, and the full trainer of earlier builds. |
 
-The game lets you carry 9 items, and Unarmed and tools count. With 9 carried, picking a new weapon asks first: "Replace one" drops a weapon of the same kind (otherwise the last one the menu gave you) and gives the new one; "Keep what I carry" goes back. The game refuses weapons in some places, such as Jason's neighbourhood at the start; the menu then says "No room for the ... (full, or not allowed here)".
+**Weapon limits.** The game, not the menu, sets these:
+
+- You carry at most 9 items, and Unarmed and tools count. Carrying shows "N of 9". Open it to put a carried weapon in your hands (not from inside a vehicle).
+- Each kind of weapon has its own limit. You can carry two sidearms, and SMGs count as sidearms: with two pistols, the game refuses a third pistol or an SMG.
+- When the game refuses a weapon, the menu says "No room for the ... (full, or not allowed here)". The game also refuses weapons in some places, such as Jason's neighbourhood at the start.
+- With all 9 slots full, picking a new weapon asks first. "Replace one" drops a weapon of the same kind (or else the last one the menu gave you) and gives you the new one. "Keep what I carry" goes back.
 
 Favourites, recent spawns and spawn options are kept in `%LOCALAPPDATA%\victory\trainer_menu.txt`.
 
-### Cards with 12-16 GB and PCs with 32 GB of RAM
+# Developer reference and history
 
-On these machines the crash seen so far is Windows running out of commit (RAM plus page file), not the card running out: the log shows `0x8007000E` lines, then the device is lost. In order:
+Everything below is the project's developer reference and its history, kept as it was written at each step. Some of it is out of date. Players do not need it.
 
-1. **Page file**: Win+R, `SystemPropertiesAdvanced`, Performance Settings, Advanced, Virtual memory, Change. Untick "Automatically manage", pick a drive with at least 60 GB free, Custom size: initial 49152 and maximum 49152 (48 GB), Set, OK, then restart Windows. With 32 GB of RAM that gives about 80 GB of commit; the crashed run peaked at 65-68 GB. A system-managed page file cannot grow when its drive is nearly full.
-2. **Restart Windows after a crash** (Start, Power, Restart, not a shutdown). A crashed `victory.exe` can stay behind holding its memory, and the driver may need a restart after a lost device. If the game still will not start, end any leftover `victory.exe` in Task Manager, Details.
-3. **Close other programs** before you play: browsers, launchers and overlays take from the same commit.
+## About this copy of VIctory
 
-Two switches help when memory does run out. The launcher turns both on; they do nothing until Windows refuses memory.
+The launch goes through [VIctory](https://github.com/Marvisak/VIctory) (Marvisak, GPL-3.0 or later), copied into this repository under `third_party/victory`, where it is our own code: nothing is synced or pinned. The copy started from the branch `anyxboxx/fork-7b0-lot9-murs` of the maintainer's fork [LooperSalty/victory](https://github.com/LooperSalty/victory), then took 57 commits for Proton and AMD cards (see below). That branch assembles the fork [fxceless/victory-fork](https://github.com/fxceless/victory-fork) (GPL-3.0) at `7b0f736`, eight earlier pull requests of it, seven new ones, the port of the offline precompilation of #282 and commits of ours (`xg_xs.dll` layout answered like Microsoft's library, see below), at commit `80d58f8`. The script `tools/lancer_victory.ps1` builds it and starts it on your game folder.
 
-- `VICTORY_REFUSAL_RELIEF`: on the first refusal, the memory pools give back their empty blocks at once, and for 10 seconds keep no spare blocks.
-- `VICTORY_UPLOAD_REFUSAL_SURVIVE`: a refused upload is cut into smaller pieces and retried instead of ending the run, within 150 ms a frame across all threads; after one give-up it waits no more for 2 seconds. On by default.
-
-Crashes after loading a save from the pause menu are being worked on. Until they are fixed, quit and restart the game instead of loading a save from the pause menu.
-
-### Photo mode
-
-Pause menu, Photo Studio, then hold A to take a photo. Saving the photo to `Pictures\GTA VI` needs `VICTORY_PHOTO_SAVE=1`. That switch is not on by default yet and is not in the `el1xr` build of 30 November; until it lands, the game reports that the photo was not taken. F12 still saves a screenshot to Pictures.
+Every setting the launcher turns on has been measured on one machine, an RTX 5090 with a Ryzen 9 9950X3D; other GPUs have not been measured with the current build.
 
 ## Neptune base (25 November, evening)
 

@@ -15,6 +15,7 @@ The earlier prototype (the Python and Unicorn emulator `PrototypeScarlett/`, the
 | Path | Content |
 | --- | --- |
 | `third_party/victory/` | Copy of [VIctory](https://github.com/Marvisak/VIctory) (GPL-3.0-or-later) on the Neptune (VIctory Edit.) 2026-11-25c base, as assembled for GTA VI (see [THIRD_PARTY.md](THIRD_PARTY.md)), built and launched by `tools/lancer_victory.ps1`. Its own Cargo workspace; its `docs/asset-policy.md` applies too. Our own code now, with no upstream: nothing is synced or pinned, and it builds even if every repository it came from is gone. See rule 10 for taking changes from elsewhere. |
+| `apps/el1xr-launcher/` | The El1xr launcher app (Rust, GPUI): a window that sets up the PC, picks a preset, ray tracing, DLSS and frame generation, and starts the game through `tools/lancer_victory.ps1`. Its own Cargo workspace (not in the gate); CI-checked by `.github/workflows/launcher.yml`; shipped by `.github/workflows/release.yml`. |
 | `tools/` | The VIctory launcher `lancer_victory.ps1`; the developer tool `dev.py` and its `dev_*.py` modules (build, test, gate, gpud, measured runs, prewarm, reports); the VIctory log summary `resume_journal_victory.py`; the Xbox compiler probe `sonde_compilateur_xbox.py`; the fork watcher `scout_ecosystem.py` |
 | `site/` | GitHub Pages site, published as is by `.github/workflows/pages.yml` |
 | `tests/` | pytest suite for the tools (the README table holds the gate's test count, cargo test plus pytest) |

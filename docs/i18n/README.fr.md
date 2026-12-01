@@ -136,7 +136,7 @@ tools\lancer_victory.ps1 -GameDir <dossier du jeu> -Precompile -Warm   # premier
 tools\lancer_victory.ps1 -GameDir <dossier du jeu>                     # ensuite
 ```
 
-Le premier lancement compile El1xr et traduit les shaders du jeu avant de démarrer le jeu. Le [démarrage rapide](../running-gta6.md#quick-start-el1xr-november-2026) (en anglais) donne toutes les étapes, fichier d'échange de 64 Go compris.
+Le premier lancement compile El1xr et traduit les shaders du jeu avant de démarrer le jeu. Les [premiers pas](../fr/lancer-gta6.md#premiers-pas) donnent toutes les étapes, réglage du fichier d'échange compris.
 
 Le guide complet (installation, réglages, dépannage) se trouve dans [docs/fr/lancer-gta6.md](../fr/lancer-gta6.md).
 

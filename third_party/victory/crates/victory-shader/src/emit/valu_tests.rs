@@ -2695,6 +2695,34 @@ fn lds_out_of_bounds_reads_zero_and_drops_writes_and_atomics() {
     );
 }
 
+/// `VICTORY_LDS_BOUNDS_EXEMPT`: a named program's shared memory runs on past its header (512
+/// bytes here) up to `face_lds::EXEMPT_DWORDS`: a write there is read back; past that a read
+/// still gives 0.
+#[test]
+fn an_exempt_program_keeps_shared_memory_past_its_header() {
+    let ds = |op: u32, addr: u32, data0: u32, vdst: u32| -> [u32; 2] {
+        [0xD800_0000 | (op << 18), (vdst << 24) | (data0 << 8) | addr]
+    };
+    let mut body = Vec::new();
+    body.extend_from_slice(&ds(0x0D, 1, 2, 0)); // ds_write_b32 v1, v2
+    body.extend_from_slice(&ds(0x36, 1, 0, 0)); // ds_read_b32 v0, v1
+    let shader = super::face_lds::with_here_for_test(|| build_cs(&body, 64, 512));
+    let end = super::face_lds::EXEMPT_DWORDS * 4;
+    run_cases(
+        &shader,
+        &[
+            [4, 0x1234_5678, 0, 0],
+            [512, 0xDEAD_BEEF, 0, 0],
+            [end - 4, 0x0BAD_F00D, 0, 0],
+            [end, 0xDEAD_BEEF, 0, 0],
+        ],
+        |backend, i, _, got| {
+            let want = [0x1234_5678, 0xDEAD_BEEF, 0x0BAD_F00D, 0][i];
+            assert_eq!(got, want, "{backend}: exempt LDS case {i} = {got:#x}, want {want:#x}");
+        },
+    );
+}
+
 /// A 32-bit literal in a signed 64-bit operand is sign-extended (an
 /// unsigned one's is zero-extended): -100 compared with `v[1:2]`, and
 /// shifted by `s_ashr_i64`.
