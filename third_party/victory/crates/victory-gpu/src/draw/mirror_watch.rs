@@ -105,6 +105,74 @@ impl State {
         out.join(",")
     }
 
+    /// What the composite's small inputs hold in title memory as the CPU sees it (GPU-written
+    /// values are not there): its table constant buffers and small buffers (up to 64 bytes
+    /// each, as floats), its root views (64 bytes) and its root constants.
+    fn mirror_watch_cpu_bytes(&self, compute: bool) -> String {
+        use crate::descriptor::View;
+        use crate::resource::find_facts::object_brief;
+        use victory_shader::{ResourceType, RootType};
+        let floats = |at: u64, len: usize| {
+            crate::modmenu::vehicle::live_read(at as usize, len).map_or_else(
+                || "unreadable".to_owned(),
+                |b| {
+                    b.chunks_exact(4)
+                        .map(|w| {
+                            let v = f32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+                            let u = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+                            if v.is_finite() && (v == 0.0 || v.abs() > 1e-6) {
+                                format!("{v}")
+                            } else {
+                                format!("{u:#x}")
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                },
+            )
+        };
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            return String::new();
+        };
+        let roots = self.roots_ref(compute);
+        let mut out = Vec::new();
+        for stage in p.stages.iter().filter(|s| compute || s.shader.stage != "vertex") {
+            for u in &stage.translated().used {
+                let root = roots.get(usize::from(u.slot));
+                match (u.root, root) {
+                    (RootType::Table, Some(&Root::Table(table)))
+                        if matches!(u.kind, ResourceType::Srv | ResourceType::Cbv) =>
+                    {
+                        match crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4) {
+                            Some(View::Constant(a, n)) => out.push(format!(
+                                "cb{}@{a:#x}: {}",
+                                u.lower_bound,
+                                floats(a, (n as usize).min(256))
+                            )),
+                            Some(View::Shader(r, _)) => {
+                                if let Some((m, w, h, _, _)) = object_brief(r as This)
+                                    && h <= 1
+                                    && w <= 64
+                                {
+                                    out.push(format!("t{}@{m:#x}: {}", u.lower_bound, floats(m, w as usize)));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    (RootType::Descriptor, Some(&Root::View(a))) => {
+                        out.push(format!("root{}@{a:#x}: {}", u.slot, floats(a, 64)));
+                    }
+                    (RootType::Constants, Some(Root::Constants(c))) => {
+                        out.push(format!("const{}: {c:x?}", u.slot));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out.join("; ")
+    }
+
     /// (`VICTORY_MIRROR_WATCH_ADDRS`) Notes the watched resources the bound pipeline writes
     /// (targets, depth, UAVs) or reads (table SRVs).
     fn mirror_watch_users(&self) {
@@ -117,6 +185,10 @@ impl State {
         };
         let compute = p.compute;
         let memory = |t: usize| object_brief(t as This).map(|(m, ..)| m);
+        let depth_memory = (self.depth != 0).then(|| memory(self.depth)).flatten();
+        let stencil = (!compute && depth_memory.is_some_and(|m| watched.contains(&m)))
+            .then(|| crate::mirror_watch::stencil_writes(&p.state, self.stencil))
+            .flatten();
         let mut hits: Vec<(u64, char)> = Vec::new();
         let mut hit = |m: Option<u64>, role: char| {
             if let Some(m) = m
@@ -161,10 +233,14 @@ impl State {
                     .iter()
                     .find(|s| compute || s.shader.stage != "vertex")
                     .or(p.stages.first());
-                s.map_or_else(String::new, |s| {
+                let program = s.map_or_else(String::new, |s| {
                     let name: String = s.shader.camera_name().chars().take(40).collect();
                     format!("{}({name})", s.shader.hash.get(..8).unwrap_or(&s.shader.hash))
-                })
+                });
+                match stencil {
+                    Some(st) => format!("{program}[{st}]"),
+                    None => program,
+                }
             },
             &hits,
         );
@@ -189,7 +265,15 @@ impl State {
             } else {
                 self.mirror_watch_bound(how)
             };
-            if crate::mirror_watch::views_logged(kind) {
+            if kind == "composite" {
+                bound.map(|b| {
+                    format!(
+                        "{b} views=[{}] cpu=[{}]",
+                        self.mirror_watch_views(compute),
+                        self.mirror_watch_cpu_bytes(compute)
+                    )
+                })
+            } else if crate::mirror_watch::views_logged(kind) {
                 bound.map(|b| format!("{b} views=[{}]", self.mirror_watch_views(compute)))
             } else {
                 bound
