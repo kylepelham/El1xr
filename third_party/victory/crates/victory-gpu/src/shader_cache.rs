@@ -30,6 +30,9 @@ pub fn use_shader_cache(dir: PathBuf) {
             if let Some(cache) = CACHE.get() {
                 crate::shader_prefetch::opened(cache);
             }
+            // (hotswap) `VICTORY_HOT_SHADERS`: its switches made live before anything sets them.
+            #[cfg(windows)]
+            crate::hot_shaders::start();
         }
         Err(e) => tracing::warn!(error = %e, "no shader cache"),
     }
@@ -164,6 +167,13 @@ fn build(wave_wide: bool, wave_pairs: bool, wave_pairs_vt: bool, strict: bool) -
     }
     if victory_shader::emit::f16_fma_once() {
         h.update(b"VICTORY_F16_FMA_ONCE=1");
+    }
+    if victory_shader::emit::lds_bounds_exempt() {
+        h.update(b"VICTORY_LDS_BOUNDS_EXEMPT=");
+        h.update(victory_shader::emit::lds_bounds_exempt_key().as_bytes());
+    }
+    if victory_shader::emit::interp_f16_opsel() {
+        h.update(b"VICTORY_INTERP_F16_OPSEL=1");
     }
     if victory_shader::emit::select_arms() {
         h.update(b"VICTORY_SELECT_ARMS=1");
@@ -697,7 +707,7 @@ fn root_type(code: u32) -> RootType {
 }
 
 /// Little-endian words and length-prefixed lists.
-fn encode(s: &HostShader) -> Vec<u8> {
+pub(crate) fn encode(s: &HostShader) -> Vec<u8> {
     let mut out = MAGIC.to_vec();
     let word = |out: &mut Vec<u8>, v: u32| out.extend(v.to_le_bytes());
     let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u32;

@@ -29,6 +29,10 @@ mod list_views;
 mod next_start_fix;
 mod null_neutral;
 pub(crate) mod mirror_known;
+/// (heappass, #481) `VICTORY_HEAP_PASS_THREADS`: the heap-buffers pass's views made on threads.
+pub(crate) mod pass_threads;
+/// (heappass, #481) `VICTORY_HEAP_MADE_STRIPES`: `made` in stripes, each under its own lock.
+pub(crate) mod made_stripes;
 /// (feedcard, #88) `VICTORY_HEAP_SLOT_SAME`: heap-buffers pass slots found as they were.
 pub(crate) mod slot_same;
 #[cfg(test)]
@@ -214,7 +218,7 @@ pub(crate) struct HostHeap {
     dynamic: u32,
     sampler: bool,
     /// The record (view index and generation) each slot was last made from.
-    made: Mutex<Vec<u64>>,
+    made: made_stripes::Made,
     /// (Neptune) `made` again, read without its lock: a draw's tables name slots that
     /// nearly all show their view already, and the title records on several threads, which
     /// stood in line at that lock for every slot (two fifths of their working time in a
@@ -380,8 +384,8 @@ static VIEWS_REMADE: [std::sync::atomic::AtomicU64; 3] =
 /// #1219, whose author lost the device with slots rewritten under lists
 /// already sent.
 fn views_remade_quiet() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_VIEWS_REMADE_QUIET").is_some_and(|v| v == "1"))
+    static ON: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_VIEWS_REMADE_QUIET");
+    ON.get_bool()
 }
 
 /// Whether a title slot shows a texture that is new to it only once the
@@ -2122,7 +2126,7 @@ impl HostHeap {
             count,
             dynamic: extra,
             sampler,
-            made: Mutex::new(vec![0; count as usize]),
+            made: made_stripes::Made::new(count),
             copied: Mutex::new(Vec::new()),
             copied_shadow: Mutex::new(Vec::new()),
             made_too: (0..count)
@@ -2907,7 +2911,7 @@ impl HostHeap {
         // texture is held by no slot, may have been let go, and would be
         // made anew here, with the card full. `made` first, then `kept`,
         // as `mirror` takes them.
-        let made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        let made = self.made.lock_of(index).unwrap_or_else(|e| e.into_inner());
         made.get(index as usize)
             .is_some_and(|&made| made != 0 && made == key)
             && self
@@ -3254,7 +3258,7 @@ impl HostHeap {
     /// Slot `index` made again from `key` if it still shows it
     /// ([`slot_wait`]); true if it was.
     fn remake_slot(&self, index: u32, key: u64) -> bool {
-        let made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        let made = self.made.lock_of(index).unwrap_or_else(|e| e.into_inner());
         if key == 0 || made.get(index as usize) != Some(&key) {
             return false;
         }
@@ -3273,7 +3277,7 @@ impl HostHeap {
     /// the host copy can be let go (`crate::resource::let_go_idle`; a slot
     /// keeps what it views). True if the slot was made.
     pub(crate) fn texture_slot_gone(&self, index: u32) -> bool {
-        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        let mut made = self.made.lock_of(index).unwrap_or_else(|e| e.into_inner());
         if made.get(index as usize).is_none_or(|&key| key == 0) {
             return false;
         }
@@ -3417,7 +3421,17 @@ impl HostHeap {
 
     /// Makes host slot `index` null again, as it is before its view is
     /// made: a null view of the kind it held.
-    fn unmake(&self, made: &mut [u64], index: u32) {
+    /// Slot `stale` was found stale by a make of another: made null unless held as it is.
+    fn unmake_stale(&self, made: &mut made_stripes::MadeLock<'_>, stale: u32) {
+        if !self.stale_kept(made, stale) {
+            if made.get(stale as usize).copied().unwrap_or(0) != 0 {
+                stale_packed::note_stale_nulled();
+            }
+            self.unmake(made, stale);
+        }
+    }
+
+    fn unmake(&self, made: &mut made_stripes::MadeLock<'_>, index: u32) {
         let Some(key) = made.get_mut(index as usize).map(std::mem::take) else {
             return;
         };
@@ -4523,8 +4537,16 @@ impl HostHeap {
         {
             copy_first::make_copy(&view);
         }
-        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
-        self.mirror_with_made(&mut made, index, handle, for_draw, record_change, None)
+        // `VICTORY_HEAP_MADE_STRIPES`: the slot's stripe alone; stale slots of others after it.
+        let mut made = self.made.lock_of(index).unwrap_or_else(|e| e.into_inner());
+        let out = self.mirror_with_made(&mut made, index, handle, for_draw, record_change, None);
+        let elsewhere = made.take_deferred();
+        drop(made);
+        for stale in elsewhere {
+            let mut made = self.made.lock_of(stale).unwrap_or_else(|e| e.into_inner());
+            self.unmake_stale(&mut made, stale);
+        }
+        out
     }
 
     /// [`HostHeap::mirror_inner`] with the records already locked, for a
@@ -4533,7 +4555,7 @@ impl HostHeap {
     /// [`HostHeap::changed`].
     fn mirror_with_made(
         &self,
-        made: &mut [u64],
+        made: &mut made_stripes::MadeLock<'_>,
         index: u32,
         handle: u64,
         for_draw: bool,
@@ -4580,11 +4602,11 @@ impl HostHeap {
                 batch.as_mut().map(|b| &mut **b),
             );
             for stale in stale {
-                if stale != index && !self.stale_kept(made, stale) {
-                    if made.get(stale as usize).copied().unwrap_or(0) != 0 {
-                        stale_packed::note_stale_nulled();
-                    }
-                    self.unmake(made, stale);
+                if stale == index {
+                } else if made.holds(stale) {
+                    self.unmake_stale(made, stale);
+                } else {
+                    made.defer(stale);
                 }
             }
             // A view of a texture object that has no host copy yet waits
@@ -4778,7 +4800,7 @@ impl HostHeap {
     #[cfg(test)]
     pub(crate) fn made(&self, index: u32) -> bool {
         self.made
-            .lock()
+            .lock_of(index)
             .unwrap_or_else(|e| e.into_inner())
             .get(index as usize)
             .is_some_and(|&key| key != 0)
@@ -4803,7 +4825,7 @@ impl HostHeap {
     pub(crate) fn slot_check(&self, index: u32, frame: u64) -> (u64, Option<bool>) {
         let made = self
             .made
-            .lock()
+            .lock_of(index)
             .unwrap_or_else(|e| e.into_inner())
             .get(index as usize)
             .copied()
@@ -4871,7 +4893,7 @@ impl HostHeap {
     pub(crate) fn describe_slot(&self, index: u32) -> Option<String> {
         let key = *self
             .made
-            .lock()
+            .lock_of(index)
             .unwrap_or_else(|e| e.into_inner())
             .get(index as usize)?;
         if key == 0 {
@@ -6359,8 +6381,9 @@ pub(crate) static KEPT_OTHER_VIEWS: std::sync::atomic::AtomicU64 =
 /// (Neptune) Whether a slot written with a view of another texture keeps showing the one it
 /// showed until the new one is made (`VICTORY_KEEP_OTHER_VIEWS=0`: null at once, as before).
 fn keep_other_views() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_KEEP_OTHER_VIEWS").is_none_or(|v| v != "0"))
+    static ON: victory_core::settings::Live =
+        victory_core::settings::Live::new("VICTORY_KEEP_OTHER_VIEWS", |v| u64::from(v != Some("0")));
+    ON.get_bool()
 }
 
 /// (Neptune) Whether the view is a shader's view of a texture: one the title placed in
