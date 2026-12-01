@@ -137,10 +137,17 @@ impl State {
         };
         let roots = self.roots_ref(compute);
         let mut out = Vec::new();
-        for stage in p.stages.iter().filter(|s| compute || s.shader.stage != "vertex") {
+        for stage in &p.stages {
+            // The vertex stage's root constants only (the mirror lighting's full-screen
+            // triangle takes its depth, the material it lights, from one).
+            let vertex = !compute && stage.shader.stage == "vertex";
             for u in &stage.translated().used {
                 let root = roots.get(usize::from(u.slot));
                 match (u.root, root) {
+                    (RootType::Constants, Some(Root::Constants(c))) if vertex => {
+                        out.push(format!("vconst{}: {c:x?}", u.slot));
+                    }
+                    _ if vertex => {}
                     (RootType::Table, Some(&Root::Table(table)))
                         if matches!(u.kind, ResourceType::Srv | ResourceType::Cbv) =>
                     {
