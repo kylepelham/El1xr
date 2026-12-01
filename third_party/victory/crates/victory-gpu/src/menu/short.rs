@@ -272,6 +272,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_PARTIAL_WRITE_REREAD", "Partly mapped textures re-read at once when guards see a write."),
     ("VICTORY_PC_CONTROLS", "Keyboard and mouse as PC controls: bindings per context, linear mouse look."),
     ("VICTORY_PC_INVERT_Y", "PC controls: mouse up looks down."),
+    ("VICTORY_PC_MENU_GUARD", "PC controls: a key held as a menu closes waits for release."),
     ("VICTORY_PC_MOUSE_SENS", "PC controls: how fast the camera turns for a mouse move."),
     ("VICTORY_PENDING_SHARED", "Read-only looks at pending shader writes share the lock across threads."),
     ("VICTORY_PHOTO_SAVE", "Photo Studio photos (hold A) are saved to Pictures\\GTA VI."),
