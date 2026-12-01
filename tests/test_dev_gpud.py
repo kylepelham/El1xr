@@ -28,6 +28,8 @@ from test_dev_train import load_dev  # noqa: E402
 def no_commit_floor(monkeypatch):
     """The commit-free watchdog reads this PC's real commit: off unless a test turns it on."""
     monkeypatch.setenv("ANYXBOXX_COMMIT_FLOOR_GB", "0")
+    # The fake game logs no frame lines between answers: the render watchdog is off unless a test turns it on.
+    monkeypatch.setattr(dev_gpud, "FROZEN_S", float("inf"))
 
 
 # The setting names the tests' live requests use, as a real exe holds its settings table's names.
@@ -3022,3 +3024,40 @@ def test_each_boot_records_its_dstorage_rate_and_disk_writes_and_status_sums_the
     assert "fast 230 slow 26" in line and "disk writes MB/s fast 30 slow 500" in line
     monkeypatch.delenv(dev_throttle.FREEZE_BOOT_ENV, raising=False)
     assert not dev_throttle.freeze_for_boot()
+
+
+def test_a_game_that_stops_presenting_ends_the_launch_fails_the_request_and_counts_a_crash(tmp_path, monkeypatch,
+                                                                                         capsys):
+    """gpud_14 (2026-12-01 01:05): per-frame lines stopped, gpud served abab segments into it for 4 minutes."""
+    monkeypatch.setattr(dev_gpud, "FROZEN_S", 20.0)
+    reqs, seen = {}, {}
+
+    def script(n, mon, game):
+        root = mon.server.root
+        if n == 1:
+            reqs["a"] = submit_at(root, time.time(), settle="none", measure=60)
+            mon.feed(window(), 30.0)
+            mon.feed(game.answer(), 31.0)
+            assert mon.server.job is not None
+            for t in (36.0, 41.0):
+                mon.feed(pace(), t)
+            for t in (50.0, 60.0):
+                assert mon.feed("a line that is not a frame\n", t) is None, "under 20 s since the last frame"
+            seen["why"] = mon.feed("", 61.5)
+            return {"boot_s": 28.0}
+        (root / "stop").write_text("stop")
+        serve_some(mon, game, n=1)
+        return {"boot_s": 27.0}
+
+    rc, root, launches = daemon(tmp_path, monkeypatch, script)
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert seen["why"] == "frozen"
+    a = result(root, reqs["a"]["id"])
+    assert not a["ok"] and "the game stopped presenting: no frame line for 20 s (last at 41 s)" in a["error"]
+    assert "gpud_1.log" in a["error"], "with the log path"
+    assert "crashed (the game stopped presenting" in out and "crashed 1x" in out
+    from test_dev_serve import server as serve_server
+    s, _ = serve_server(tmp_path / "boot", ready=False)
+    mon = dev_gpud.Monitor(s, None, commit_free=lambda: None)
+    assert mon.feed("loading\n", 100.0) is None, "before the world: boot and loading are not watched"
