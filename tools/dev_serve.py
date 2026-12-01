@@ -132,6 +132,11 @@ PACING_FULL_RE = re.compile(
     r"frame pacing: (\d+) frames in ([0-9.]+) s \(([0-9.]+) fps\), frame time p50 ([0-9.]+) ms "
     r"p95 ([0-9.]+) ms p99 ([0-9.]+) ms max ([0-9.]+) ms.*?, (\d+) over 100 ms, .*?; ([0-9.]+) draws/frame"
 )
+# Busy lines: dstorage's read rate (group 1) or a shader translated (no group 1).
+BUSY_RE = re.compile(r"dstorage: last [0-9.]+ s requests=\d+ mb_per_s=([0-9.]+)|(?:shader translated) ")
+STREAM_BUSY_MBS = 20.0
+STEADY_QUIET_S = 3.0
+STEADY_MAX_S = 20.0
 # The host's stats line (about once a second): draws dropped without a host pipeline, per frame.
 DROPPED_RE = re.compile(r"draws/frame, dropped ([0-9.]+) without a host pipeline")
 # The game's answer to an --abab segment's mark (sent with the segment's `set`): which value that segment ran.
@@ -635,6 +640,9 @@ class Server:
         self.fatal: str | None = None
         self.fatal_at: float | None = None
         self.exiting_at: float | None = None
+        # When the game last streamed (dstorage over STREAM_BUSY_MBS) or translated a shader: a measure starts only
+        # STEADY_QUIET_S after it (at most STEADY_MAX_S later).
+        self.busy_at = float("-inf")
         self.ended: dict | None = None
         self._partial = ""
         self.elapsed = 0.0
@@ -752,9 +760,15 @@ class Server:
         m = SNAP_SAVED_RE.search(line)
         if m and self.ready_asked is not None and not self.ready:
             self.ready_snap = m.group(1).strip()
+        busy = BUSY_RE.search(line)
+        if busy and (busy.group(1) is None or float(busy.group(1)) > STREAM_BUSY_MBS):
+            self.busy_at = elapsed
         job = self.job
         if job is None:
             return
+        if busy and job.phase == "measure" and elapsed >= job.measure_from:
+            c = job.result.setdefault("measure_busy", {"translated": 0, "streaming_lines": 0})
+            c["translated" if busy.group(1) is None else "streaming_lines"] += 1
         flipping = job.flip is not None and job.phase == "abab"
         if job.grep_re is not None and job.grep_re.search(line):
             job.grep.append((job.flip.grep_hit() if flipping else "") + line)
@@ -997,6 +1011,9 @@ class Server:
         if job.phase == "measure" and elapsed - job.phase_at >= float(req.get("measure_s", 0)):
             job.result["measure"] = measure(job.windows)
             self._finish(None)
+        if job.phase == "steady" and (elapsed - self.busy_at >= STEADY_QUIET_S
+                                       or elapsed - job.phase_at >= STEADY_MAX_S):
+            self._measure_or_done(job, elapsed)
         if job.phase == "abab":
             self._abab_step(job, elapsed)
         if job.phase == "timeline":
@@ -1125,6 +1142,16 @@ class Server:
             self._measure_or_done(job, elapsed)
 
     def _measure_or_done(self, job: Job, elapsed: float) -> None:
+        if float(job.req.get("measure_s", 0)) > 0 and job.phase != "steady" and \
+                elapsed - self.busy_at < STEADY_QUIET_S:
+            # Streaming or translating still: the measure waits for the spot to be steady (fps spread 2026-12-01).
+            self._next(job, "steady", elapsed)
+            return
+        if job.phase == "steady":
+            job.result["steady_wait_s"] = round(elapsed - job.phase_at, 1)
+            if elapsed - self.busy_at < STEADY_QUIET_S:
+                job.result.setdefault("notes", []).append(
+                    f"measured while still streaming or translating (not steady after {STEADY_MAX_S:.0f} s)")
         if float(job.req.get("measure_s", 0)) > 0:
             self.seq += 1
             job.seq = self.seq
