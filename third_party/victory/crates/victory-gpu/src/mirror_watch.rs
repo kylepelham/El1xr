@@ -232,7 +232,10 @@ pub(crate) fn unstenciled(name: &str) -> bool {
 /// The passes whose frame-line entry names every table view they read or write (the passes
 /// between the mirror G-buffer and the picture; the mirrored scene's draws read materials).
 pub(crate) fn views_logged(kind: &str) -> bool {
-    matches!(kind, "reproject" | "resolve" | "taa" | "volumetric" | "composite" | "other")
+    matches!(
+        kind,
+        "reproject" | "resolve" | "taa" | "volumetric" | "composite" | "other" | "material_mask" | "light" | "sss"
+    )
 }
 
 /// Frame lines of a run at most.
@@ -242,8 +245,11 @@ pub(crate) const OTHER_BINDINGS: usize = 4;
 
 /// Program names (as their containers spell them) of the passes watched, and their short name.
 /// The first match wins, so the specific names come before `Mirror`.
-const PASSES: [(&str, &str); 10] = [
+const PASSES: [(&str, &str); 13] = [
     ("PS_ModifyGBufferMirror", "mark"),
+    ("ps_generate_material_mask", "material_mask"),
+    ("PS_MIRROR_PBR_MATERIAL", "light"),
+    ("PS_SSSResolve", "sss"),
     ("PS_ResolvePortalReflection", "composite"),
     ("PS_ResolveMirrorReprojection", "reproject"),
     ("CS_ResolveToMirrorGBuffer", "resolve"),
@@ -470,6 +476,9 @@ mod tests {
             Some("other")
         );
         assert_eq!(pass_of("TL_PS_PBR_MATERIAL_SKIN_42ad1e50_Wrapped"), None);
+        assert_eq!(pass_of("PS_MIRROR_PBR_MATERIAL_STANDARD_5f34c83e_Wrapped"), Some("light"));
+        assert_eq!(pass_of("ps_generate_material_mask_e3b05401_Wrapped"), Some("material_mask"));
+        assert_eq!(pass_of("PS_SSSResolve_bd146321_Wrapped"), Some("sss"));
         assert_eq!(pick([Some("other"), Some("reflect")]), Some("reflect"));
         assert_eq!(pick([None, Some("other")]), Some("other"));
         assert_eq!(pick([None, None]), None);
