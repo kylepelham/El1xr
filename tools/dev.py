@@ -808,7 +808,9 @@ def parse_victory_log(text: str) -> dict[str, object]:
 def cmd_build(args: argparse.Namespace) -> int:
     rel_step = (
         "cargo build release",
-        ["cargo", "build", "--release", "-p", "victory", "--manifest-path", str(VICTORY_MANIFEST)],
+        # (quickresume #533) victory_engine.dll beside victory.exe: VICTORY_QUICKRESUME_ENGINE=1 runs it.
+        ["cargo", "build", "--release", "-p", "victory", "-p", "victory-engine", "--manifest-path",
+         str(VICTORY_MANIFEST)],
         REPO_ROOT,
     )
     diag_step = (

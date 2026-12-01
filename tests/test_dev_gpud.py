@@ -143,6 +143,22 @@ def test_a_snapshot_copies_exe_pdb_and_launcher_once_per_build_and_prunes_old_on
     assert bins.for_build(job).name.startswith("jobwt-")
 
 
+def test_a_snapshot_carries_the_engine_dll_beside_the_exe_and_a_stale_one_is_named(tmp_path):
+    """(quickresume #533) VICTORY_QUICKRESUME_ENGINE=1 runs victory_engine.dll beside victory.exe."""
+    build = worktree(tmp_path / "wt")
+    plain = dev_gpud.signature(build)
+    dll = dev_gpud.exe_of(build).with_name("victory_engine.dll")
+    dll.write_bytes(b"engine")
+    dll.with_suffix(".pdb").write_bytes(b"engine pdb")
+    assert dev_gpud.signature(build) != plain, "the engine is part of the build"
+    snap = dev_gpud.snapshot(build, tmp_path / "bin", "wt")
+    assert (snap / "target" / "release" / "victory_engine.dll").read_bytes() == b"engine"
+    assert (snap / "target" / "release" / "victory_engine.pdb").read_bytes() == b"engine pdb"
+    old = time.time() - 7200
+    os.utime(dll, (old, old))
+    assert "victory_engine.dll is older" in dev_gpud.stale_build(build, time.time() - 3600)
+
+
 def test_a_train_build_in_progress_at_start_uses_the_newest_snapshot(tmp_path):
     train = worktree(tmp_path / "train", age_s=5)
     with pytest.raises(dev_gpud.GpudError, match="being built"):
