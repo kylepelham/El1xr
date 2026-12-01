@@ -587,6 +587,16 @@ class Streaming:
             self.done_at = elapsed
 
 
+def quiet_settled(job) -> bool:
+    """An fps request whose streaming settle ended by its quiet rule measures at once (round 17): the steady gate's
+    stricter rule (no read over STREAM_BUSY_MBS for STEADY_QUIET_S) after it ran to its STEADY_MAX_S cap in 14 of 21
+    such requests of 2026-12-01 (p50 20.1 s) and measured while streaming anyway. ANYXBOXX_GATE_AFTER_QUIET=1 keeps
+    the gate; a flat-ended, steady or no settle keeps it too."""
+    s = job.streaming
+    return (os.environ.get("ANYXBOXX_GATE_AFTER_QUIET", "") != "1" and s is not None and s.done_at is not None
+            and getattr(s, "how", "quiet") == "quiet")
+
+
 @dataclass
 class Job:
     req: dict
@@ -799,11 +809,13 @@ class Server:
             mk = SEGMENT_MARK_RE.search(line)
             if mk and mk.group(1) == job.req["id"] and mk.group(3) == job.flip.spec["name"]:
                 job.flip.marked(int(mk.group(2)), mk.group(4))
-        if m and job.phase == "timeline":
-            job.timeline.saved(m.group(1).strip(), elapsed)
+            job.flip.card_line(line, elapsed)
+            # (Until round 17 this sat under the timeline's snap line below, so no segment was ever marked noisy.)
             load = dev_window.LOAD_RE.search(line)
             if load:
                 job.flip.load(float(load.group(1)), elapsed)
+        if m and job.phase == "timeline":
+            job.timeline.saved(m.group(1).strip(), elapsed)
 
     def _ready_step(self, elapsed: float) -> None:
         """Free roam yet? A snap every READY_RETRY_S from world + ready_s until one is clear."""
@@ -1085,6 +1097,9 @@ class Server:
             self._abab_snaps(job, seg)
         else:
             return
+        if not f.more and f.extend():
+            self.out(f"DEV serve: request {job.req['id']} abab not decided after {len(f.segments)} segments: "
+                     f"{dev_abab.EXTEND} more")
         if f.more:
             self._abab_segment(job, elapsed)
         else:
@@ -1147,7 +1162,7 @@ class Server:
 
     def _measure_or_done(self, job: Job, elapsed: float) -> None:
         if float(job.req.get("measure_s", 0)) > 0 and job.phase != "steady" and \
-                elapsed - self.busy_at < STEADY_QUIET_S:
+                elapsed - self.busy_at < STEADY_QUIET_S and not quiet_settled(job):
             # Streaming or translating still: the measure waits for the spot to be steady (fps spread 2026-12-01).
             self._next(job, "steady", elapsed)
             return
