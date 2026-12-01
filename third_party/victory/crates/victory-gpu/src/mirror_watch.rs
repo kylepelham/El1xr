@@ -117,6 +117,48 @@ pub(crate) fn packet_stencil_value(masks: u32, ops: u32) {
     }
 }
 
+/// Whether the composite's GPU-side buffer bytes are read in `frame`: once every 60 frames, at
+/// most 40 times a run.
+pub(crate) fn gpu_bytes_due(frame: u64) -> bool {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static TIMES: AtomicU32 = AtomicU32::new(0);
+    let last = LAST.load(Relaxed);
+    if last != 0 && frame < last + 60 {
+        return false;
+    }
+    LAST.store(frame.max(1), Relaxed);
+    TIMES.fetch_add(1, Relaxed) < 40
+}
+
+/// `bytes` as little-endian floats (words that are no plausible float in hex).
+pub(crate) fn floats_of(bytes: &[u8]) -> String {
+    bytes
+        .chunks_exact(4)
+        .map(|w| {
+            let v = f32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+            if v.is_finite() && (v == 0.0 || v.abs() > 1e-6) {
+                format!("{v}")
+            } else {
+                format!("{:#x}", u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The word indexes where `a` and `b` differ, `i:a/b` (at most 24).
+pub(crate) fn differing_words(a: &[u8], b: &[u8]) -> String {
+    let fa = |x: &[u8]| floats_of(x);
+    a.chunks_exact(4)
+        .zip(b.chunks_exact(4))
+        .enumerate()
+        .filter(|(_, (x, y))| x != y)
+        .take(24)
+        .map(|(i, (x, y))| format!("{i}:{}/{}", fa(x), fa(y)))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 /// A clear or copy (`what`) wrote the watched resource at `memory`, in `frame`.
 pub(crate) fn note_write(frame: u64, memory: u64, what: impl FnOnce() -> String) {
     if addresses().contains(&memory) {
@@ -463,6 +505,14 @@ mod tests {
             depth_stencil(state),
             "depth true write 0 func 3; stencil true read 0xff write 0x0 front [3 1 1 1] back [3 1 1 1]; clip true"
         );
+    }
+
+    #[test]
+    fn differing_words_name_index_and_both_values() {
+        let a = [0u8, 0, 128, 63, 0, 0, 0, 64];
+        let b = [0u8, 0, 128, 63, 0, 0, 64, 64];
+        assert_eq!(differing_words(&a, &b), "1:2/3");
+        assert_eq!(floats_of(&a), "1 2");
     }
 
     #[test]

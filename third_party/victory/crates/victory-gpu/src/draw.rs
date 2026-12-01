@@ -4951,7 +4951,7 @@ impl State {
             self.skin_watch_plain(true, ran);
         }
         if crate::mirror_watch::on() {
-            self.mirror_watch(ran, "dispatch");
+            self.mirror_watch(list, ran, "dispatch");
         }
         if ran && crate::tile_args_watch::on() {
             self.tile_args_producer(list);
@@ -5479,7 +5479,7 @@ impl State {
             self.pixel_watch_draw(list);
         }
         if crate::mirror_watch::on() {
-            self.mirror_watch(ran, "mesh");
+            self.mirror_watch(list, ran, "mesh");
         }
         if crate::bake_replay::mode() > 0 {
             self.bake_replay_drawn(ran, bake_replay::Again::Mesh(x));
@@ -6629,7 +6629,7 @@ impl State {
             self.skin_watch_plain(false, ran);
         }
         if crate::mirror_watch::on() {
-            self.mirror_watch(ran, "draw");
+            self.mirror_watch(list, ran, "draw");
         }
         if ran && crate::pixel_watch::on() {
             self.pixel_watch_draw(list);
@@ -6764,7 +6764,7 @@ impl State {
             self.skin_watch_plain(false, ran);
         }
         if crate::mirror_watch::on() {
-            self.mirror_watch(ran, "draw");
+            self.mirror_watch(list, ran, "draw");
         }
         if ran && crate::pixel_watch::on() {
             self.pixel_watch_draw(list);
@@ -6816,7 +6816,7 @@ impl State {
                 .get(kind as usize)
                 .copied()
                 .unwrap_or("indirect_mesh");
-            self.mirror_watch(ran, how);
+            self.mirror_watch(list, ran, how);
         }
         if ran && kind == 2 && crate::tile_args_watch::on() {
             self.tile_args_producer(list);
