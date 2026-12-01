@@ -523,6 +523,7 @@ static HOOKED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new())
 
 #[test]
 fn a_hook_makes_a_setting_live() {
+    let _one = super::shell::tests::SWAP.lock().unwrap_or_else(|e| e.into_inner());
     assert_eq!(apply_of("VICTORY_DLSS_SHARPNESS"), Some(Apply::Restart));
     on_change("VICTORY_DLSS_SHARPNESS", |v| {
         HOOKED.lock().unwrap().push(v.to_string())

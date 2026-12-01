@@ -225,7 +225,7 @@ extern "C" fn own_hook(name: *const u8, len: usize, hook: HookFn) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     const ONLY_IN_SHELL: &str = "QUICKRESUME_SHELL_TEST";
@@ -258,8 +258,9 @@ mod tests {
         hook: own_hook,
     };
 
-    /// Tests that swap the shell run one at a time.
-    static SWAP: Mutex<()> = Mutex::new(());
+    /// Tests that swap the shell run one at a time (and the hook test in `settings::tests`, which a
+    /// swapped-in test shell would make run its hook twice).
+    pub(in crate::settings) static SWAP: Mutex<()> = Mutex::new(());
 
     #[test]
     fn an_engine_reads_the_shells_changes_once_told_to() {
