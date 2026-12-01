@@ -283,6 +283,7 @@ const RETRY_DESTROYED: std::time::Duration = std::time::Duration::from_secs(2);
 /// once all are destroyed). A free over no in-place heap is never retried.
 pub fn free_with_eviction(at: usize, len: usize, free_type: u32, free: impl Fn() -> i32) -> i32 {
     use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, GetLastError};
+    crate::gpu_ro::title_memory_freeing(at, len);
     if !free_hook_on() || at == 0 {
         return free();
     }

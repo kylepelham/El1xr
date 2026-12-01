@@ -28,6 +28,10 @@ impl Lower<'_> {
         // Pixel quads read through quad reads too (`VICTORY_QUAD_HELPERS=1`): they reach
         // helper lanes, which wave reads and ballots leave out.
         let by_quad = mesh_quad || self.helpers_read(quad);
+        let perm = match dpp {
+            Dpp::Row { ctrl, .. } if quad => u8::try_from(ctrl).ok(),
+            _ => None,
+        };
         let c = self.cur;
         let lane = self.lane_index();
         let k = |l: &mut Self, n: u32| l.s.m.i32(n);
@@ -109,7 +113,7 @@ impl Lower<'_> {
             None => src,
         };
         let mut r = if by_quad {
-            self.quad_pick_value(x, safe_src)
+            self.quad_pick_value(x, safe_src, perm)
         } else {
             self.read_lane(x, safe_src)
         };
@@ -120,7 +124,7 @@ impl Lower<'_> {
         } else if by_quad {
             guard.map(|g| {
                 let g32 = self.s.m.cast(c, Cast::ZExt, g, self.s.t.i32);
-                let picked = self.quad_pick(g32, safe_src);
+                let picked = self.quad_pick_by(g32, safe_src, perm);
                 let z = k(self, 0);
                 self.s.m.cmp(c, pred::NE, picked, z)
             })

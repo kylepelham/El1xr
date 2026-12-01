@@ -37,15 +37,21 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 mod buffers;
 mod fence_rest;
 mod maker;
+pub(crate) mod trim_later;
 mod pool_classes;
 mod pool_trim;
+mod shared_split;
+mod fill_free;
+pub(crate) use fill_free::{Guard as FillFree, fits as fill_free_fits, on as fill_free_on, only as fill_free_only};
+mod resident_async;
+pub(crate) use shared_split::as_window as shared_as_window;
 mod reuse;
 pub(crate) use pool_trim::{Frag, Trimmed};
 #[cfg(test)]
 mod unmap_costs;
 #[cfg(test)]
 mod zero_probe;
-pub(crate) use buffers::{buffer_desc, card_buffer, shared_buffer, upload_buffer};
+pub(crate) use buffers::{buffer_desc, card_buffer, shared_buffer, shared_split_tick, upload_buffer};
 
 /// Bytes of a block. Pieces of more than half of one are not cut (with
 /// blocks made ahead, [`ahead`]: of more than one).
@@ -119,13 +125,9 @@ fn wait_resident() -> bool {
 /// (`VICTORY_RIPE_BLOCKS`, 12; 0: none, a new block is cut at once). Never
 /// more than are kept ([`SPARES`]).
 fn ahead() -> usize {
-    static AHEAD: OnceLock<usize> = OnceLock::new();
-    *AHEAD.get_or_init(|| {
-        std::env::var("VICTORY_RIPE_BLOCKS")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(12)
-    })
+    static AHEAD: victory_core::settings::Live =
+        victory_core::settings::Live::new("VICTORY_RIPE_BLOCKS", |v| v.and_then(|v| v.trim().parse().ok()).unwrap_or(12));
+    AHEAD.get() as usize
 }
 
 /// Submissions begun and finished, and how many blocks to make ahead.
@@ -440,7 +442,7 @@ impl<B: Clone> Pool<B> {
         freed.extend(self.reclaim_at(now, started, finished, self.spares()));
         let mut found = None;
         let fresh = self.only_unused();
-        let class = if self.classed { pool_classes::class_of(len) } else { 0 };
+        let class = if self.classed { shared_split::class_for(len) } else { 0 };
         if class != 0 {
             found = self.cut_classed(len, align, ripe, class);
         }
@@ -871,7 +873,7 @@ fn take_from<B: Clone + 'static>(
         let mut p = lock(pool);
         time(which, T_WAIT_US, us(waited));
         if let Some(taken) = p.cut(len, align, at, ripe, &mut freed) {
-            let ahead = p.wants_ahead(ripe) && !p.making && !p.held_back(at);
+            let ahead = p.wants_ahead(ripe) && !p.making && !p.held_back(at) && !fill_free::only();
             let aside = p.aside;
             // With a thread of its own the pool's blocks ahead are its (it sets `making`).
             p.making |= ahead && aside.is_none();
@@ -952,7 +954,10 @@ pub(crate) fn trim_slack(keep: usize) -> [u64; 5] {
     let mut n = [0u64; 5];
     let freed = lock(&TEXTURES).slack_trim(at, finished, keep);
     n[0] = freed.len() as u64;
-    let_go(Which::Texture, freed);
+    // (`VICTORY_TRIM_ON_BLOCK_THREAD`) Released on the block thread.
+    if let Some(freed) = trim_later::route(freed) {
+        let_go(Which::Texture, freed);
+    }
     let freed = lock(&STAGING).slack_trim(at, finished, keep);
     n[1] = freed.len() as u64;
     let_go(Which::Staging, freed);
@@ -974,7 +979,9 @@ pub(crate) fn heap_pool_trim(idle_ms: u64, reserve: [usize; 5], drain: bool) -> 
         p.idle_trim(at, finished, spares, idle_ms, reserve[0], drain)
     };
     done[0] = d;
-    let_go(Which::Texture, freed);
+    if let Some(freed) = trim_later::route(freed) {
+        let_go(Which::Texture, freed);
+    }
     let (freed, d) = {
         let mut p = lock(&STAGING);
         let spares = p.spares();
@@ -1074,10 +1081,14 @@ impl Drop for StagingPiece {
 /// the piece, the block's buffer, where in it the piece starts (a multiple
 /// of 512, as copies from a buffer want) and the piece's mapping. `None`:
 /// switched off, too large, or the host refused a block.
+///
+/// `lazy` (`VICTORY_STAGING_ZERO_SKIP`, `crate::texture::zero_skip`): a piece used before is
+/// left unzeroed, and the last value says so.
 pub(crate) fn staging(
     host: &crate::host::Host,
     bytes: u64,
-) -> Option<(StagingPiece, ID3D12Resource, u64, *mut u8)> {
+    lazy: bool,
+) -> Option<(StagingPiece, ID3D12Resource, u64, *mut u8, bool)> {
     if !staging_blocks() {
         return None;
     }
@@ -1092,16 +1103,20 @@ pub(crate) fn staging(
     let owned = StagingPiece(piece);
     // SAFETY: the piece lies in the block's mapping.
     let data = unsafe { memory.1.add(piece.start as usize) };
+    if again && lazy {
+        crate::texture::zero_skip::skipped(bytes);
+        return Some((owned, memory.0, piece.start, data, true));
+    }
     if again {
         // What is not detiled into it (memory not there yet) uploads zeros,
         // as from a buffer of its own.
         let began = std::time::Instant::now();
         // SAFETY: the piece is ours alone.
-        unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
+        unsafe { crate::texture::zero_skip::zero(data, bytes as usize, false) };
         time(Which::Staging, T_ZERO_BYTES, bytes);
         time(Which::Staging, T_ZERO_US, us(began));
     }
-    Some((owned, memory.0, piece.start, data))
+    Some((owned, memory.0, piece.start, data, false))
 }
 
 /// An object the host texture holds and releases when it goes: its piece
@@ -1280,6 +1295,10 @@ fn texture_block(device: &ID3D12Device) -> Option<ID3D12Heap> {
 /// card has it mapped ([`mapped`]).
 fn made_resident(device: &ID3D12Device, heap: &ID3D12Heap) -> windows::core::Result<()> {
     let pageable: ID3D12Pageable = heap.cast()?;
+    if resident_async::on() {
+        resident_async::make(device, &pageable)?;
+        return mapped(device);
+    }
     // SAFETY: a live heap of the device's.
     crate::tiles::serial::call(crate::tiles::serial::on(), || unsafe { device.MakeResident(&[Some(pageable)]) })?;
     mapped(device)
@@ -1415,7 +1434,10 @@ pub(crate) unsafe fn texture(
         return None;
     }
     // `VICTORY_TEXTURE_BLOCK_THREAD=1`: blocks made and let go on a thread of their own.
-    let taken = if maker::on() {
+    // (`VICTORY_FILL_FREE_PIECES`) Free pieces only: no block made here or by the block thread.
+    let taken = if fill_free::only() {
+        take_from(&TEXTURES, Which::Texture, info.SizeInBytes, info.Alignment.max(1), Ripe::now(), || None)
+    } else if maker::on() {
         maker::take(info.SizeInBytes, info.Alignment.max(1), Ripe::now())
     } else {
         take_from(
@@ -1464,13 +1486,15 @@ pub(crate) unsafe fn texture(
 fn log_stats(placed: u64) {
     let s = STATS.each_ref().map(|s| s.load(Ordering::Relaxed));
     tracing::info!(
-        "texture heaps: {placed} textures placed, {:.1} us each, {} texture blocks made, {} alive, {} MB free in them, {} cut from unripe blocks, {} not placed; staging: {} pieces, {} blocks made, {} alive",
+        "texture heaps: {placed} textures placed, {:.1} us each, {} texture blocks made, {} alive, {} MB free in them, {} cut from unripe blocks, {} not placed, made in free pieces on a full card {} ({} found none); staging: {} pieces, {} blocks made, {} alive",
         s[1] as f64 / placed.max(1) as f64,
         s[2],
         TEXTURE_BLOCKS.load(Ordering::Relaxed),
         free_texture_bytes() >> 20,
         s[3],
         s[6],
+        fill_free::MADE[0].load(Ordering::Relaxed),
+        fill_free::MADE[1].load(Ordering::Relaxed),
         s[4],
         s[5],
         STAGING_BLOCKS.load(Ordering::Relaxed),
@@ -1786,13 +1810,21 @@ mod tests {
         assert_eq!(resting(), before + 1);
         // SAFETY: the piece's mapping, 4096 bytes of it ours.
         unsafe {
-            let (piece, _, at, data) = staging(host, 4096).unwrap();
+            let (piece, _, at, data, _) = staging(host, 4096, false).unwrap();
             assert!(at.is_multiple_of(512));
             std::ptr::write_bytes(data, 0xAB, 4096);
             drop(piece);
             lock(&STAGING).reclaim(u64::MAX / 2, 0, SPARE);
-            let (_piece, _, _, data) = staging(host, 4096).unwrap();
+            let (piece, _, _, data, unzeroed) = staging(host, 4096, false).unwrap();
             assert!((0..4096).all(|i| *data.add(i) == 0));
+            assert!(!unzeroed);
+            // `VICTORY_STAGING_ZERO_SKIP`: taken lazily, it is left as it was, and says so.
+            std::ptr::write_bytes(data, 0xCD, 4096);
+            drop(piece);
+            lock(&STAGING).reclaim(u64::MAX / 2, 0, SPARE);
+            let (_piece, _, _, data, unzeroed) = staging(host, 4096, true).unwrap();
+            assert!(unzeroed);
+            assert!((0..4096).all(|i| *data.add(i) == 0xCD));
             assert!(host.device.GetDeviceRemovedReason().is_ok());
         }
     }

@@ -338,6 +338,10 @@ pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
     /// The root parameter of its user data, and its size in dwords.
     pub(crate) user_data: Option<(u32, u32)>,
+    /// (`VICTORY_TABLE_CBV_APART=1`) That parameter is a root constant buffer, not root
+    /// constants: the root signature would not fit in 64 dwords otherwise
+    /// (`super::fit_user_data`).
+    pub(crate) user_view: bool,
     /// Root parameters of its root views: (title root parameter, ours).
     pub(crate) root_cbvs: Vec<(u8, u32)>,
     pub(crate) root_srvs: Vec<(u8, u32)>,
@@ -497,6 +501,7 @@ impl HostPipeline {
             let mut stage = Stage {
                 shader: shader.clone(),
                 user_data: None,
+                user_view: false,
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
@@ -546,6 +551,7 @@ impl HostPipeline {
                     } else {
                         slot == victory_shader::emit::SLOT_STRIDES
                             || slot == victory_shader::emit::SLOT_REMAP
+                            || slot == victory_shader::emit::SLOT_MIRROR
                             || slot == victory_shader::emit::SLOT_VIEW_ADDRESSES
                             || slot == victory_shader::emit::SLOT_BUFFER_RANGES
                             || slot == victory_shader::emit::SLOT_MEMORY
@@ -632,6 +638,7 @@ impl HostPipeline {
                     crate::draw::BAKE_PIXEL_SHADERS.contains(&s.shader.hash.as_str())
                         || crate::bake_name::extra(&s.shader)
                 });
+        super::fit_user_data::fit(&mut params, &mut bound);
         // (fxceless/victory-fork b1d777a) The launch stage's parameters after the
         // translated stages' (five root words); without them if over the limit.
         let mut launch_roots = (mesh.is_some() && crate::launch::on()).then(|| launch::add_params(&mut params));
@@ -679,13 +686,16 @@ impl HostPipeline {
                 ..Default::default()
             };
             let name = super::library::name("compute", &root_blob, &[&code_bytes(&code(0))], "");
-            let made = super::library::pipeline(
-                &name,
-                // SAFETY: the description points at live data.
-                |library, name| unsafe { library.LoadComputePipeline(name, &desc) },
-                // SAFETY: as above.
-                || unsafe { host.device.CreateComputePipelineState(&desc) },
-            );
+            let make = || {
+                super::library::pipeline(
+                    &name,
+                    // SAFETY: the description points at live data.
+                    |library, name| unsafe { library.LoadComputePipeline(name, &desc) },
+                    // SAFETY: as above.
+                    || unsafe { host.device.CreateComputePipelineState(&desc) },
+                )
+            };
+            let made = super::oom_retry::retry(make(), make);
             let pso = match made {
                 Ok(pso) => pso,
                 Err(e) => {
@@ -755,15 +765,8 @@ impl HostPipeline {
                 &[&code_bytes(&code(0)), &code_bytes(&code(1))],
                 &state,
             );
-            let pso = match mesh_pipeline(
-                &host.device,
-                &root,
-                code(0),
-                code(1),
-                g,
-                depth_bounds,
-                &name,
-            ) {
+            let make = || mesh_pipeline(&host.device, &root, code(0), code(1), g, depth_bounds, &name);
+            let pso = match super::oom_retry::retry(make(), make) {
                 Ok(pso) => pso,
                 Err(e) => {
                     // The state too: the shaders alone make a pipeline
@@ -887,6 +890,7 @@ impl HostPipeline {
             library_key = name(None);
             made = make(&desc, &library_key);
         }
+        let made = super::oom_retry::retry(made, || make(&desc, &library_key));
         let pso = match made {
             Ok(pso) => pso,
             Err(e) => {

@@ -180,6 +180,7 @@ pub(crate) fn title_null_of(null: u32, dynamic: u32, uncapped_null: u32) -> Opti
 /// the view heap's null slot: called wherever that is set
 /// (`probe_view_limit`, `host_facts::assume_host_facts`).
 pub(crate) fn tell_translator(null: u32) {
+    crate::heap_mirror::tell_translator();
     let slot = if on() {
         title_null_of(
             null,

@@ -255,10 +255,11 @@ fn log_capped(host: &Host) {
         };
         crate::host::send_thread::wait_idle();
         host.queue.ExecuteCommandLists(&[Some(list)]);
+        // (El1xr #425, audit r3) The list was sent: waited for even when the signal fails
+        // (device lost), so the allocator is never reset under it.
         let next = read.sent + 1;
-        if host.queue.Signal(&read.fence, next).is_ok() {
-            read.sent = next;
-        }
+        let _ = host.queue.Signal(&read.fence, next);
+        read.sent = next;
     }
 }
 

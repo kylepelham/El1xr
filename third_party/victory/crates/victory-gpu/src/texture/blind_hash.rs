@@ -202,6 +202,8 @@ pub(crate) fn log(frames: f64) {
         tracing::info!("{line}");
     }
     super::hash_behind::log(frames);
+    super::hash_backoff::log(frames);
+    super::zero_skip::log(frames);
 }
 
 #[cfg(test)]

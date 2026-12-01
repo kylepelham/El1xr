@@ -29,6 +29,7 @@ pub(crate) mod blind_hash;
 pub(crate) mod card_mips;
 mod detile_fixed;
 mod gpu_detile;
+mod hash_backoff;
 mod hash_behind;
 mod inside_copy;
 mod mapped_holes;
@@ -36,22 +37,30 @@ pub(crate) mod own_copy;
 mod partial_grown;
 mod partial_write_reread;
 #[cfg(all(test, windows))]
+mod alias_live_tests;
+#[cfg(all(test, windows))]
 mod inside_copy_tests;
 pub(crate) mod prepare;
 pub(crate) mod prepare_fenced;
 #[cfg(all(test, windows))]
 mod read_marks_tests;
 mod recheck_mips;
-mod reinterpret;
+pub(crate) mod reinterpret;
 pub(crate) mod settle_reread;
 mod short_remap;
 mod slice_len;
 mod stage_unlocked;
 pub(crate) mod staged_ask;
+pub(crate) mod stage_first;
+pub(crate) mod detile_retry;
 mod stale_audit;
 mod staging_flight;
 pub(crate) mod stream_ahead;
 pub(crate) mod take_by_table;
+pub(crate) mod written_shared;
+mod through_fits;
+mod through_unlocked;
+pub(crate) mod zero_skip;
 
 macro_rules! once {
     ($($arg:tt)*) => {{
@@ -108,6 +117,9 @@ pub(crate) struct Staging {
     /// buffer of its own), given back with this.
     base: u64,
     piece: Option<crate::texpool::StagingPiece>,
+    /// Its own buffer was taken again and left unzeroed
+    /// (`VICTORY_STAGING_ZERO_SKIP`, [`zero_skip`]).
+    unzeroed: zero_skip::Mark,
     /// Detiled on the card (`VICTORY_GPU_DETILE=1`, [`gpu_detile`]): the
     /// buffer then holds the title's bytes as laid out, and the prelude
     /// detiles them into this one's buffer, which its copies read.
@@ -138,6 +150,8 @@ struct Last {
     /// Its look for an unseen write taken behind the submitting thread
     /// (`VICTORY_TEXTURE_HASH_BEHIND`, [`hash_behind`]).
     behind: hash_behind::Behind,
+    /// Its record of quiet looks (`VICTORY_TEXTURE_HASH_BACKOFF`, [`hash_backoff`]).
+    quiet: hash_backoff::Quiet,
 }
 
 // SAFETY: the staging mapping is written only at submission, under
@@ -155,7 +169,16 @@ static STAGING: Mutex<Option<HashMap<usize, Arc<Staging>>>> = Mutex::new(None);
 /// texture's layout first. No buffer when the formats copy texture to
 /// texture (`reinterpret::direct`).
 struct Through {
-    buffer: Option<ID3D12Resource>,
+    /// The buffer, made at the first copy through it ([`Through::buffer`]).
+    buffer: std::sync::OnceLock<ID3D12Resource>,
+    /// Its size and name.
+    bytes: u64,
+    name: String,
+    /// The formats are one: always texture to texture.
+    same: bool,
+    /// The formats copy texture to texture with `VICTORY_ALIAS_DIRECT`
+    /// (`reinterpret::direct`), read at each copy (the switch is Live).
+    reinterpret: bool,
     parts: Vec<(
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
@@ -166,6 +189,22 @@ struct Through {
 }
 
 impl Through {
+    /// Whether this copy goes texture to texture.
+    fn direct(&self) -> bool {
+        self.same || (self.reinterpret && reinterpret::on())
+    }
+
+    /// The buffer to copy through, made now if this is its first copy.
+    /// `None`: none could be made (the caller fills from title memory).
+    fn buffer(&self, host: &crate::host::Host) -> Option<&ID3D12Resource> {
+        if let Some(buffer) = self.buffer.get() {
+            return Some(buffer);
+        }
+        let buffer = host.uav_buffer(self.bytes)?;
+        crate::host::name(&buffer, || self.name.clone());
+        Some(self.buffer.get_or_init(|| buffer))
+    }
+
     /// The written texture's subresource that part `index` is copied from.
     fn from(&self, index: usize) -> usize {
         self.from_parts.as_ref().map_or(index, |p| p[index] as usize)
@@ -186,8 +225,8 @@ const ALIAS_PARTS: u32 = 54;
 /// `VICTORY_ALIAS_AFTER_UPLOAD=1`: an alias copy is due the first time in a
 /// list from each source (off: only at the view's first use, as before).
 fn alias_after_upload() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_AFTER_UPLOAD").is_some_and(|v| v == "1"))
+    static ON: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_ALIAS_AFTER_UPLOAD");
+    ON.get_bool()
 }
 
 /// The list's key for "the copy from `source` into the view `placed` was
@@ -224,6 +263,19 @@ unsafe impl Sync for Through {}
 
 /// The copy buffers of [`alias`], by the placed view's texture.
 static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
+
+/// (`VICTORY_ALIAS_REFIT`) Drops the layouts kept for `view` if they were made for other textures
+/// than `from` and `to` are now (trustno1 #3776).
+fn through_fits_or_drop(map: &mut HashMap<usize, Arc<Through>>, view: usize, from: &ID3D12Resource, to: &ID3D12Resource) {
+    let Some(through) = map.get(&view) else { return };
+    // SAFETY: live textures.
+    let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
+    let direct = reinterpret::on() && reinterpret::direct(of_from.Format, of_to.Format);
+    if !through_fits::fits(&through.parts, !through.direct(), &of_from, &of_to, direct) {
+        through_fits::stale(view, &through.parts, &of_from, &of_to);
+        map.remove(&view);
+    }
+}
 
 /// Brings `placed`, the texture of a view the title placed in the memory
 /// of `source` in another format (`crate::resource::alias_of`), up to date
@@ -287,10 +339,19 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         through
     } else {
         let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
-        let map = map.get_or_insert_with(HashMap::new);
-        match map.get(&(placed as usize)) {
+        if through_fits::on() {
+            through_fits_or_drop(map.get_or_insert_with(HashMap::new), placed as usize, from, to);
+        }
+        match map.get_or_insert_with(HashMap::new).get(&(placed as usize)) {
             Some(through) => through.clone(),
             None => {
+                // `VICTORY_THROUGH_UNLOCKED=1`: the copy buffer is made with the table unlocked.
+                let held = if through_unlocked::on() {
+                    drop(map);
+                    None
+                } else {
+                    Some(map)
+                };
                 // SAFETY: live textures.
                 let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
                 // Levels times layers (a volume's slices are one part).
@@ -342,21 +403,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 if bytes[0] == 0 || bytes[0] != bytes[1] || !alike {
                     return false;
                 }
-                let direct = reinterpret::on() && reinterpret::direct(of_from.Format, of_to.Format);
-                let buffer = if direct {
-                    None
-                } else {
-                    let Some(buffer) = host.uav_buffer(bytes[0]) else {
-                        return false;
-                    };
-                    crate::host::name(&buffer, || {
-                        format!(
-                            "alias copy {}x{} f{} to f{}",
-                            of_from.Width, of_from.Height, of_from.Format.0, of_to.Format.0
-                        )
-                    });
-                    Some(buffer)
-                };
+                let reinterpret = reinterpret::direct(of_from.Format, of_to.Format);
                 tracing::info!(
                     view = ?placed,
                     texture = ?source,
@@ -365,20 +412,34 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                     parts,
                     written_as = of_from.Format.0,
                     read_as = of_to.Format.0,
-                    direct = buffer.is_none(),
+                    reinterpret,
+                    direct = reinterpret && reinterpret::on(),
                     "a view placed in the memory of a texture the host writes, in another format: read from that texture by a copy on the host"
                 );
                 let [of_written, of_read] = rows;
                 let through = Arc::new(Through {
-                    buffer,
+                    buffer: std::sync::OnceLock::new(),
+                    bytes: bytes[0],
+                    name: format!(
+                        "alias copy {}x{} f{} to f{}",
+                        of_from.Width, of_from.Height, of_from.Format.0, of_to.Format.0
+                    ),
+                    same: false,
+                    reinterpret,
                     parts: of_written.into_iter().zip(of_read).collect(),
                     from_parts: None,
                 });
-                map.insert(placed as usize, through.clone());
-                through
+                let mut map = held.unwrap_or_else(|| THROUGH.lock().unwrap_or_else(|e| e.into_inner()));
+                through_unlocked::keep(map.get_or_insert_with(HashMap::new), placed as usize, through)
             }
         }
     };
+    // (`VICTORY_ALIAS_DIRECT` is Live: the path is picked at each copy.)
+    let direct = through.direct();
+    let buffer = if direct { None } else { through.buffer(host) };
+    if !direct && buffer.is_none() {
+        return false;
+    }
     let first = alias_copy_due(list, placed as usize, source as usize);
     // The source's first use in the list records nothing (its prelude
     // brings it to the state); a use in another way since the last copy
@@ -422,7 +483,8 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     crate::gpucost::mark(&list.list, || "ours: alias copy");
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("alias copy of {source:?} into {placed:?}"));
-    let Some(buffer) = &through.buffer else {
+    reinterpret::count(direct);
+    let Some(buffer) = buffer else {
         alias_skip::under(&list.list, predicate.as_ref(), || match &through.from_parts {
             Some(parts) => inside_copy::record_direct(&list.list, from, to, parts),
             None => reinterpret::record(&list.list, from, to, through.parts.len()),
@@ -484,8 +546,8 @@ pub(crate) fn alias_pins() -> bool {
     if let Some(on) = TEST_ALIAS_PINS.get() {
         return on;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_PINS").is_some_and(|v| v == "1"))
+    static ON: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_ALIAS_PINS");
+    ON.get_bool()
 }
 
 #[cfg(test)]
@@ -709,10 +771,12 @@ fn stage_class(bytes: u64) -> (usize, u64) {
 
 /// An upload buffer for a staging buffer of `bytes` bytes, mapped: one of the pool's of its
 /// class, or a new one of the class's size.
-fn stage_buffer(host: &crate::host::Host, bytes: u64) -> Option<(ID3D12Resource, *mut u8)> {
+/// `lazy`: one of the pool's is left unzeroed (`VICTORY_STAGING_ZERO_SKIP`, [`zero_skip`]),
+/// and the third value says so.
+fn stage_buffer(host: &crate::host::Host, bytes: u64, lazy: bool) -> Option<(ID3D12Resource, *mut u8, bool)> {
     use std::sync::atomic::Ordering::Relaxed;
     if stage_pool_most() == 0 {
-        return host.upload_buffer(bytes);
+        return host.upload_buffer(bytes).map(|(b, d)| (b, d, false));
     }
     let (class, size) = stage_class(bytes);
     let pooled = {
@@ -731,9 +795,13 @@ fn stage_buffer(host: &crate::host::Host, bytes: u64) -> Option<(ID3D12Resource,
             // moment, or its read left for the next refresh). From a new buffer that was a
             // black texture for some frames; from one of the pool's it was the texture the
             // buffer held before, as coloured noise on a character's arms or face.
+            if lazy {
+                zero_skip::skipped(size);
+                return Some((buffer, data as *mut u8, true));
+            }
             // SAFETY: the buffer's mapping, `size` bytes, which nothing else names now.
-            unsafe { std::ptr::write_bytes(data as *mut u8, 0, size as usize) };
-            Some((buffer, data as *mut u8))
+            unsafe { zero_skip::zero(data as *mut u8, size as usize, false) };
+            Some((buffer, data as *mut u8, false))
         }
         None => {
             STAGE_POOLED[1].fetch_add(1, Relaxed);
@@ -746,7 +814,7 @@ fn stage_buffer(host: &crate::host::Host, bytes: u64) -> Option<(ID3D12Resource,
                 now[3] += us;
                 s.set(now);
             });
-            made
+            made.map(|(b, d)| (b, d, false))
         }
     }
 }
@@ -809,8 +877,8 @@ pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
     stale_audit::tick();
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(map) = map.as_mut() else {
+    let mut staging_guard = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = staging_guard.as_mut() else {
         return;
     };
     if map.is_empty() {
@@ -824,7 +892,12 @@ pub(crate) fn let_go_idle() {
     // A list that recorded an upload or a check holds the staging until it
     // is reset: one only the table holds is named by no list, recorded or
     // running.
+    let async_sweep = crate::host_sweep_async::on();
+    let mut to_retire = Vec::new();
     let (mut went, mut bytes) = (0u64, 0u64);
+    // (`VICTORY_REAP_IDLE`) Held past the removal, then dropped on the reaper.
+    let reap = crate::reap_idle::on();
+    let mut held = Vec::new();
     map.retain(|&resource, s| {
         let used = s.used.load(Relaxed);
         let keep = Arc::strong_count(s) > 1 || !crate::host::long_ago(used, hold_ms, hold_frames);
@@ -840,9 +913,23 @@ pub(crate) fn let_go_idle() {
             LET_GO[1].fetch_add(s.bytes, Relaxed);
             went += 1;
             bytes += s.bytes;
+            if async_sweep {
+                to_retire.push(Arc::clone(s));
+            } else if reap {
+                held.push(s.clone());
+            }
         }
         keep
     });
+    if async_sweep {
+        drop(staging_guard);
+        for s in to_retire {
+            crate::host::retire(s);
+        }
+    }
+    if !held.is_empty() {
+        crate::reap_idle::hand(held);
+    }
     if went > 0 {
         crate::flicker_catch::periodic::ran(crate::flicker_catch::periodic::Task::StagingGone);
         crate::host::trail(|| {
@@ -856,7 +943,8 @@ pub(crate) fn let_go_idle() {
 
 /// Textures the host GPU wrote by a copy or resolve: their contents are on
 /// the host, not in title memory, which stays as it was.
-static HOST_WRITTEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+/// Behind a `RwLock`: `VICTORY_HOST_WRITTEN_SHARED` ([`written_shared`]).
+static HOST_WRITTEN: std::sync::RwLock<written_shared::Set> = std::sync::RwLock::new(None);
 
 /// A host copy or resolve writes `resource`.
 pub(crate) fn host_written(resource: This) {
@@ -875,7 +963,7 @@ pub(crate) fn host_written_in(resource: This, sub: Option<u32>, list: usize) {
     own_copy::wrote(resource as usize, list);
     card_mips::wrote(resource as usize, sub);
     let new = {
-        let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+        let mut set = written_shared::write(&HOST_WRITTEN);
         set.get_or_insert_with(Default::default)
             .insert(resource as usize)
     };
@@ -958,7 +1046,7 @@ pub(crate) fn mark_adopted(resource: This, mips: Option<Arc<[u64]>>) {
     unstage(resource);
     card_mips::restore(resource as usize, mips);
     {
-        let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+        let mut set = written_shared::write(&HOST_WRITTEN);
         set.get_or_insert_with(Default::default)
             .insert(resource as usize);
     }
@@ -1027,11 +1115,9 @@ pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14], resource: u
 /// ([`host_written`]): its host copy cannot be made again from title
 /// memory.
 pub(crate) fn host_wrote(resource: usize) -> bool {
-    HOST_WRITTEN
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_some_and(|set| set.contains(&resource))
+    written_shared::read(&HOST_WRITTEN, |set| {
+        set.as_ref().is_some_and(|set| set.contains(&resource))
+    })
 }
 
 /// The title released a resource.
@@ -1047,7 +1133,7 @@ pub(crate) fn forget(resource: usize) {
     crate::idle_evict::forget(resource);
     card_mips::forget(resource);
     own_copy::forget(resource);
-    let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut set = written_shared::write(&HOST_WRITTEN);
     if let Some(set) = set.as_mut() {
         set.remove(&resource);
     }
@@ -1266,8 +1352,8 @@ pub(crate) struct PreludeUpload {
 /// submission for a host write made after its list was recorded (off: not
 /// checked, as before).
 fn prelude_recheck() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PRELUDE_RECHECK").is_some_and(|v| v == "1"))
+    static ON: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_PRELUDE_RECHECK");
+    ON.get_bool()
 }
 
 impl PreludeUpload {
@@ -1343,10 +1429,18 @@ impl PreludeUpload {
             }
             return None;
         };
+        if self.staging.unzeroed.is_set() {
+            // `VICTORY_STAGING_ZERO_SKIP`: nothing detiled whole into it yet; zeros, as when taken.
+            let _last = self.staging.last.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: its own buffer's mapping of `bytes`; detilings write it under `last`, and
+            // no copy read it while marked.
+            unsafe { self.staging.unzeroed.before_upload(self.staging.data, self.staging.bytes as usize) };
+        }
         // (texflicker) The host copy holds the title's texture from here on.
         self.copy
             .uploaded_from
             .fetch_min(self.staging.first, std::sync::atomic::Ordering::AcqRel);
+        self.copy.note_sent();
         if crate::bake_watch::on() {
             let (at, len) = self.staging.memory();
             if let Some((baked_at, baked)) = in_host_written(at as u64, len as u64, self.resource) {
@@ -1495,8 +1589,8 @@ enum Prefilled {
 /// `VICTORY_PREFILL_RETRY=1`: cached levels a prelude had no upload memory
 /// for go back for the next list (off: dropped, as before).
 fn prefill_retry() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PREFILL_RETRY").is_some_and(|v| v == "1"))
+    static ON: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_PREFILL_RETRY");
+    ON.get_bool()
 }
 
 /// Cached levels a prelude took but could not record go back to the host
@@ -1554,7 +1648,7 @@ fn prefill_levels(
     if total as usize > bytes.len() {
         return Prefilled::Never;
     }
-    let Some((buffer, data)) = host.upload_buffer(total) else {
+    let Some((buffer, data)) = crate::resalloc::within("prefill", || host.upload_buffer(total)) else {
         return Prefilled::NoRoom;
     };
     // SAFETY: the mapping holds `total` bytes.
@@ -1639,7 +1733,7 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
     if bytes == 0 || bytes == u64::MAX {
         return;
     }
-    let Some((buffer, data)) = list.upload(host, bytes) else {
+    let Some((buffer, data)) = crate::resalloc::within("zeros", || list.upload(host, bytes)) else {
         return;
     };
     // SAFETY: a mapped buffer of `bytes` bytes, just made.
@@ -1730,7 +1824,7 @@ pub(crate) fn card_writes(
                     Some(&mut bytes),
                 );
             }
-            let Some((buffer, data)) = list.upload(host, bytes) else {
+            let Some((buffer, data)) = crate::resalloc::within("zeros for new levels", || list.upload(host, bytes)) else {
                 // (With the levels that share its tiles, if it is one of
                 // the small ones.)
                 unzeroed |= tiled.with_level(level);
@@ -1947,7 +2041,7 @@ impl Staging {
         let read = self.refresh_timed(&mut blind, &mut behind);
         if let Some(expect) = behind {
             let staging = Arc::clone(self);
-            hash_behind::queue(move || staging.look_behind(expect));
+            hash_behind::queue(move || hash_behind::guarded(|| staging.look_behind(expect), || staging.look_failed(expect)));
         }
         let us = whole.elapsed().as_micros() as u64;
         REFRESH_WAITS[3].fetch_add(us, std::sync::atomic::Ordering::Relaxed);
@@ -1978,7 +2072,16 @@ impl Staging {
         };
         let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
         let last = &mut *last;
-        hash_behind::landed(&mut last.behind, last.hash, expect, seen);
+        let stood = hash_behind::landed(&mut last.behind, last.hash, expect, seen);
+        hash_backoff::landed(&mut last.quiet, stood, seen);
+    }
+
+    /// A look behind against `expect` that panicked (`VICTORY_HASH_BEHIND_CATCH`): taken as one
+    /// that could not read the memory, so the next check reads the texture whole.
+    fn look_failed(&self, expect: blake3::Hash) {
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        let last = &mut *last;
+        hash_behind::landed(&mut last.behind, last.hash, expect, hash_behind::Seen::Unread);
     }
 
     /// `blind` says whether the texture was read although no write to it was
@@ -1993,6 +2096,7 @@ impl Staging {
         let start = self.memory as usize;
         let mut last = waited(0, || self.last.lock().unwrap_or_else(|e| e.into_inner()));
         let last = &mut *last;
+        detile_retry::forget(self.resource, &mut last.hash, &mut last.asked);
         let asked_before = last.asked;
         if let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, false))
         {
@@ -2056,7 +2160,9 @@ impl Staging {
             // way) skips exactly when unwritten, not the turn, not a film
             // and past its window.
             let can_behind = blind_hash::full_every().is_none() && !through_copy();
-            match hash_behind::look(
+            match hash_backoff::look(
+                &mut last.quiet,
+                hash_backoff::backoff(),
                 &mut last.behind,
                 hash_behind::on(),
                 unwritten,
@@ -2064,6 +2170,7 @@ impl Staging {
                 film || frame < last.unguarded,
                 can_behind,
                 last.hash,
+                size,
             ) {
                 hash_behind::Look::Skip => return 0,
                 hash_behind::Look::Behind(expect) => {
@@ -2289,7 +2396,7 @@ impl Staging {
         staging_flight::detiled(self.resource, &self.flight, tiled.len());
         // `VICTORY_STAGING_FLIGHT_WAIT`: a spare when a copy may still read it.
         let (slot, data) = self.flight.target(self.data, || {
-            let (buffer, data) = stage_buffer(host()?, self.bytes)?;
+            let (buffer, data, _) = crate::resalloc::within("staging", || stage_buffer(host()?, self.bytes, false))?;
             if let Some(gpu) = &self.gpu {
                 // SAFETY: a new spare's mapping of `raw.bytes`, ours alone.
                 unsafe { gpu_detile::prepare(gpu, &self.layout, data) };
@@ -2355,11 +2462,21 @@ impl Staging {
                     .detile(tiled, mip, slice, linear, pitch, pitch * rows as usize)
             {
                 tracing::warn!(?e, mip, slice, "texture not detiled");
+                // (`VICTORY_DETILE_RETRY`) Read and detiled again at the next refresh.
+                detile_retry::failed(self.resource, detile_retry::on());
+                if data == self.data {
+                    // SAFETY: our own buffer's mapping of `bytes`, under `last`.
+                    unsafe { self.unzeroed.detiled(data, self.bytes as usize, Some(footprint.Offset as usize)) };
+                }
                 return;
             }
         }
         if let Some(started) = started {
             gpu_detile::detiled_on_pc(started.elapsed().as_micros() as u64);
+        }
+        if data == self.data {
+            // SAFETY: as above.
+            unsafe { self.unzeroed.detiled(data, self.bytes as usize, None) };
         }
         self.written(slot);
     }
@@ -2379,9 +2496,10 @@ impl Staging {
 pub(crate) fn unstage(resource: This) {
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(map) = map.as_mut()
-        && map.remove(&(resource as usize)).is_some()
+        && let Some(gone) = map.remove(&(resource as usize))
     {
         crate::resource::set_staged_first(resource, u32::MAX);
+        crate::reap_idle::hand(gone);
     }
 }
 
@@ -3009,26 +3127,40 @@ fn build_staging_untimed(
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
     let (first, size) = staged_part(&layout, u32::from(d.MipLevels), first);
-    let count = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
-        u32::from(d.MipLevels)
-    } else {
-        u32::from(d.MipLevels) * u32::from(d.DepthOrArraySize) - first
-    };
+    let three_d = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    stage_first::note(three_d, u32::from(d.DepthOrArraySize), first);
+    // (`VICTORY_STAGE_FIRST_FIX`) The runs of subresources the parts are, laid out in a row.
+    let runs = stage_first::runs(
+        three_d,
+        u32::from(d.MipLevels),
+        u32::from(d.DepthOrArraySize),
+        first,
+        stage_first::on(),
+    );
+    let count: u32 = runs.iter().map(|r| r.1).sum();
     let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); count as usize];
     let mut rows = vec![0u32; count as usize];
-    let mut total = 0;
-    // SAFETY: outputs for `count` subresources.
-    unsafe {
-        host.device.GetCopyableFootprints(
-            &d,
-            first,
-            count,
-            0,
-            Some(footprints.as_mut_ptr()),
-            Some(rows.as_mut_ptr()),
-            None,
-            Some(&mut total),
-        );
+    let mut row_bytes = vec![0u64; count as usize];
+    let mut total = 0u64;
+    let mut at = 0usize;
+    for (from, n) in runs {
+        let base = total.next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT));
+        let mut run_total = 0;
+        // SAFETY: outputs for `n` subresources, inside the vectors of `count`.
+        unsafe {
+            host.device.GetCopyableFootprints(
+                &d,
+                from,
+                n,
+                base,
+                Some(footprints.as_mut_ptr().add(at)),
+                Some(rows.as_mut_ptr().add(at)),
+                Some(row_bytes.as_mut_ptr().add(at)),
+                Some(&mut run_total),
+            );
+        }
+        total = if at == 0 { run_total } else { base + run_total };
+        at += n as usize;
     }
     // On the card's way (`VICTORY_GPU_DETILE=1`): its dispatches and buffer,
     // and the staging buffer holds the bytes as laid out, the mask and tables.
@@ -3044,17 +3176,23 @@ fn build_staging_untimed(
         total,
     );
     let total = gpu.as_ref().map_or(total, |g| g.raw.bytes);
-    let (piece, buffer, base, data) = match crate::texpool::staging(host, total) {
-        Some((piece, buffer, base, data)) => (Some(piece), buffer, base, data),
+    let lazy = zero_skip::on()
+        && gpu.is_none()
+        && zero_skip::covered(&layout, &footprints, &rows, &row_bytes, |i| {
+            let mips = u32::from(d.MipLevels) - first;
+            (first + i as u32 % mips, i as u32 / mips)
+        });
+    let (piece, buffer, base, data, unzeroed) = match crate::texpool::staging(host, total, lazy) {
+        Some((piece, buffer, base, data, unzeroed)) => (Some(piece), buffer, base, data, unzeroed),
         None => {
-            let (buffer, data) = stage_buffer(host, total)?;
+            let (buffer, data, unzeroed) = crate::resalloc::within("staging", || stage_buffer(host, total, lazy))?;
             crate::host::name(&buffer, || {
                 format!(
                     "staging of {resource:?} {}x{}x{} f{}",
                     d.Width, d.Height, d.DepthOrArraySize, d.Format.0
                 )
             });
-            (None, buffer, 0, data)
+            (None, buffer, 0, data, unzeroed)
         }
     };
     if let Some(gpu) = &gpu {
@@ -3087,6 +3225,7 @@ fn build_staging_untimed(
         waiting: std::sync::atomic::AtomicU64::new(0),
         base,
         piece,
+        unzeroed: zero_skip::Mark::new(unzeroed),
         gpu,
         flight: staging_flight::Flight::new(),
     });

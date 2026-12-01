@@ -174,6 +174,26 @@ pub(crate) fn windows_most(switch_mb: Option<u64>, unset: u64, set: Option<Set>)
     }
 }
 
+/// (El1xr) `windows_most` with `VICTORY_CARD_WINDOWS_CAP_MB` (`cap_mb`; unset,
+/// the default, changes nothing): where no `VICTORY_CARD_WINDOWS_MB` says the
+/// total (`switch_mb`), the total by the card (the tree's 4,096 MB on a card
+/// with 14 GB of budget or more, the set's 3,072 MB on a 32 GB card) is at
+/// most the cap. Measured on the RTX 5090 at the dock (gpufast, GPU timings
+/// on): windows and buffers of 1,536 MB ran 23.1 and 23.7 fps, 4,096 MB 11.5
+/// and 11.9 fps; the buffers' copies were the same 3,410 (980 MB) in both,
+/// the windows on the card went from 762 to 930 MB of what draws read and the
+/// copies on the card from 2,709 to 4,189 MB, with 3.5 times the window
+/// upload pool's overflow allocations and the card's checks from 1.0 to 2.3
+/// ms a frame. The windows past 1,536 MB are those made in the world, which
+/// the CPU writes again: on the card each change goes up before the draws
+/// that read it, where in the PC's memory draws read it as written.
+pub(crate) fn windows_capped(total: u64, switch_mb: Option<u64>, cap_mb: Option<u64>) -> u64 {
+    match (switch_mb, cap_mb) {
+        (None, Some(cap)) => total.min(cap << 20),
+        _ => total,
+    }
+}
+
 /// The card's use, in bytes of its `budget`, up to which a window goes to
 /// the card: eight tenths, a fifth kept free; with the placement and the
 /// texture queue keeping the windows' room (`room_kept`) 97 hundredths, as
@@ -275,6 +295,16 @@ mod tests {
         assert_eq!(windows_most(None, 0, set), 3072 * MIB);
         assert_eq!(windows_most(Some(0), 4096 * MIB, set), 0);
         assert_eq!(windows_most(Some(1280), 0, set), 1280 * MIB);
+    }
+
+    /// The cap lowers only a total no switch of its own gave.
+    #[test]
+    fn the_windows_cap_lowers_only_the_total_by_the_card() {
+        assert_eq!(windows_capped(4096 * MIB, None, None), 4096 * MIB);
+        assert_eq!(windows_capped(4096 * MIB, None, Some(1536)), 1536 * MIB);
+        assert_eq!(windows_capped(1024 * MIB, None, Some(1536)), 1024 * MIB);
+        assert_eq!(windows_capped(4096 * MIB, Some(4096), Some(1536)), 4096 * MIB);
+        assert_eq!(windows_capped(0, None, Some(1536)), 0);
     }
 
     /// The room kept: as before without the set; with it the windows' room

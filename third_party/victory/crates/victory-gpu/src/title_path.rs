@@ -232,6 +232,17 @@ pub(crate) fn chosen(mut all: Vec<Taken>) -> Vec<Taken> {
     out
 }
 
+/// The threads that ran most (the title's workers that record lists), busiest first: the
+/// frame waits on the slowest of them before the closer can submit. `BUSIEST` of them.
+pub(crate) fn busiest(all: &[Taken]) -> Vec<Taken> {
+    let mut by_cpu: Vec<Taken> = all.iter().filter(|t| t.cpu_us > 0).cloned().collect();
+    by_cpu.sort_by(|a, b| b.cpu_us.cmp(&a.cpu_us).then(a.tid.cmp(&b.tid)));
+    by_cpu.truncate(BUSIEST);
+    by_cpu
+}
+
+const BUSIEST: usize = 6;
+
 /// One thread's part of the line, per frame over `frames` frames of `frame_us` each.
 pub(crate) fn part(t: &Taken, frames: f64, frame_us: f64) -> String {
     let ms = |us: u64| us as f64 / 1000.0 / frames;
@@ -328,6 +339,10 @@ pub(crate) fn line(frames: f64, frame_ms: f64) {
     }
     let [other_faults, other_us] = [0, 1].map(|i| OTHER_FAULTS[i].swap(0, Relaxed));
     let busy = all.iter().filter(|t| t.cpu_us > 0).count();
+    let workers: Vec<String> = busiest(&all)
+        .iter()
+        .map(|t| part(t, frames, frame_ms * 1000.0))
+        .collect();
     let threads: Vec<String> = chosen(all)
         .iter()
         .map(|t| part(t, frames, frame_ms * 1000.0))
@@ -348,6 +363,30 @@ pub(crate) fn line(frames: f64, frame_ms: f64) {
         other_faults as f64 / frames,
         ms(other_us),
         threads.join("; "),
+    );
+    tracing::info!(
+        "title path busiest threads per frame (VICTORY_TITLE_PATH=1): frame {:.1} ms; {}",
+        frame_ms,
+        workers.join("; "),
+    );
+    // Taken here: their own line (watch.rs) prints only off the launcher's VICTORY_WATCH_RESERVATION=1.
+    let a = crate::fence::asked_taken();
+    let w = crate::frame::waits_taken();
+    tracing::info!(
+        "title path waits per frame (VICTORY_TITLE_PATH=1): fence events {:.2} asked for a value already reached, {:.2} for one not yet reached, \
+         set {:.1} ms after asked (summed); frame waits on a tick {:.2} origin ({:.1} ms slept) and {:.2} other ({:.1} ms), timed out {:.2} origin \
+         ({:.1} ms) and {:.2} other ({:.1} ms)",
+        a[0] as f64 / frames,
+        a[1] as f64 / frames,
+        ms(a[2]),
+        w[0] as f64 / frames,
+        ms(w[4]),
+        w[1] as f64 / frames,
+        ms(w[5]),
+        w[2] as f64 / frames,
+        ms(w[6]),
+        w[3] as f64 / frames,
+        ms(w[7]),
     );
 }
 

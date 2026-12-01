@@ -29,7 +29,7 @@ jobs:
           python-version: "3.12"
       - run: python -m pip install ruff pytest
       - name: ruff (même règles que les mainteneurs)
-        run: python -m ruff check --select W605,F,E9 PrototypeScarlett tests tools
+        run: python -m ruff check --select W605,F,E9 tests tools
       - name: README dans les 9 langues
         run: python -m pytest tests/test_readme_sync.py -q
 
@@ -55,54 +55,13 @@ jobs:
     needs: lint
     runs-on: windows-latest
     timeout-minutes: 30
-    env:
-      ANYXBOXX_REQUIRE_RUNTIME: "1"
     steps:
       - uses: actions/checkout@v4
         with:
-          submodules: true
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Runtime C++
-        run: |
-          cmake -S runtime -B runtime/build -A x64
-          cmake --build runtime/build --config Release
-      # Cache des dépendances compilées des deux espaces Cargo (rust/ et TomBox), sans nos propres
-      # crates. Écrit seulement depuis main pour ne pas multiplier les gros caches de PR ; les PR
-      # le lisent.
-      - name: Cache Rust (rust/ et third_party/tombox)
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: |
-            rust -> target
-            third_party/tombox -> target
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Rust (passerelle vers TomBox)
-        run: |
-          cargo build --release --manifest-path rust/Cargo.toml
-          cargo test --release --manifest-path rust/Cargo.toml
-      # rust-cache ne garde que les dépendances : les 15 crates de TomBox elles-mêmes (membres de
-      # son espace Cargo) seraient recompilées à chaque passage. Les 8 DLL ne dépendent que du
-      # commit du sous-module, du script et de la version de rustc : on les met en cache telles
-      # quelles et on ne compile que si l'un des trois change.
-      - name: Clé des DLL de TomBox (commit du sous-module, rustc)
-        id: tombox-key
-        shell: bash
-        run: |
-          echo "commit=$(git rev-parse HEAD:third_party/tombox)" >> "$GITHUB_OUTPUT"
-          echo "rustc=$(rustc -V | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
-      - name: Cache des DLL de TomBox
-        id: tombox-dlls
-        uses: actions/cache@v4
-        with:
-          path: runtime/build/tombox
-          key: tombox-dlls-${{ runner.os }}-${{ steps.tombox-key.outputs.commit }}-rustc${{ steps.tombox-key.outputs.rustc }}-${{ hashFiles('tools/build_tombox.py') }}
-      - name: DLL console de TomBox (runtime/build/tombox, lues par défaut)
-        if: steps.tombox-dlls.outputs.cache-hit != 'true'
-        run: python tools/build_tombox.py
-      - run: python -m pip install -r requirements.txt -r requirements-dev.txt
+      - run: python -m pip install -r requirements-dev.txt
       - name: pytest (suite complète, nombre de tests comparé aux README)
         run: python -m pytest

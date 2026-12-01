@@ -10,7 +10,9 @@
 //! dwords apart itself, rounding as IEEE does with float denormals kept, so a conversion alone
 //! asks no double support of the host.
 
-use super::{Attr, Bin, Cast, Fields, Inst, Lower, MaskData, Operand, Reg, V, Value, Why, flags, need, pred};
+use super::{
+    Attr, Bin, Cast, Fields, Inst, Lower, MaskData, Operand, Reg, V, Value, Why, flags, hi_v, need, pred,
+};
 use crate::gfx10::NULL;
 
 impl Lower<'_> {
@@ -69,8 +71,7 @@ impl Lower<'_> {
             }
             let (rl, rh) = self.split_double(r);
             let c = self.cur;
-            let (lower_lo, upper_lo) = self.exchange_halves(c, rl);
-            let (lower_hi, upper_hi) = self.exchange_halves(c, rh);
+            let ((lower_lo, upper_lo), (lower_hi, upper_hi)) = self.exchange_halves_two(c, rl, rh);
             let lower = self.make_double(lower_lo, lower_hi);
             let upper = self.make_double(upper_lo, upper_hi);
             self.s.m.bin(self.cur, Bin::Add, lower, upper)
@@ -163,7 +164,7 @@ impl Lower<'_> {
             Ok((lo, hi))
         };
         let (lo, mut hi) = match op {
-            Operand::Vector { reg, .. } => pair(self, Reg::V(reg), Reg::V(reg + 1))?,
+            Operand::Vector { reg, .. } => pair(self, Reg::V(reg), hi_v(reg)?)?,
             Operand::Scalar { code, .. } if code != NULL => {
                 pair(self, Reg::S(code), Reg::S(code + 1))?
             }
@@ -314,7 +315,7 @@ impl Lower<'_> {
         };
         let (lo, hi) = self.split_double(d);
         self.write(inst, Reg::V(reg), lo, guard);
-        self.write(inst, Reg::V(reg + 1), hi, guard);
+        self.write(inst, hi_v(reg)?, hi, guard);
         Ok(())
     }
 }

@@ -412,6 +412,7 @@ pub(super) fn make_test_shadow(h: &crate::host::Host, addr: u64, len: u64, carde
             has_dirty: AtomicBool::new(false),
             sent: Mutex::default(),
             has_sent: AtomicBool::new(false),
+            sent_reach: std::sync::atomic::AtomicUsize::new(0),
             side: [const { Mutex::new(()) }; 64],
             size,
         };
@@ -2444,6 +2445,7 @@ fn lazy_copyback_never_defers_window_rebar_or_transient_shadows() {
             has_dirty: AtomicBool::new(false),
             sent: Mutex::default(),
             has_sent: AtomicBool::new(false),
+            sent_reach: std::sync::atomic::AtomicUsize::new(0),
             side: [const { Mutex::new(()) }; 64],
             size: 0,
         });
@@ -2951,5 +2953,78 @@ fn warm_fill_brings_in_what_update_would() {
         writing_in_submission(h, &warmed, block.addr(), LEN);
         assert_eq!(warm::fill(&warmed, block.addr(), LEN), None);
         warmed.copy_back_done(&[(block.addr(), block.addr() + LEN)]);
+    }
+}
+
+/// End-to-end parity test for `VICTORY_UNDER_SLOTS=1` (`shadow_under.rs`):
+/// exercises 12 stale pages (hitting the parallel `for_each_page` worker path)
+/// and verifies identical merged bytes, `runs_left`, and `LAZY_RESYNC` settle
+/// behavior compared to baseline.
+#[test]
+fn under_slots_merge_under_writes_matches_baseline_across_twelve_pages() {
+    let Some(h) = host() else {
+        return;
+    };
+    const PAGES: usize = 12;
+    const LEN: usize = PAGES * PAGE;
+
+    let run = |use_slots: bool, carded: bool| -> (bool, usize, Vec<u8>, Vec<(usize, usize)>) {
+        crate::shadow_under::FORCE_IN_TEST.set(Some(use_slots));
+        let block = VirtualBlock::new(LEN, true);
+        // SAFETY: fresh allocation owned by this test.
+        unsafe { std::ptr::write_bytes(block.ptr, 0x22, LEN) };
+        let shadow = make_test_shadow(h, block.addr() as u64, LEN as u64, carded).expect("shadow");
+        let _ = shadow.update(block.addr(), LEN);
+        if let Some(card) = &shadow.card {
+            card.dirty.lock().unwrap().clear();
+        }
+        writing_in_submission(h, &shadow, block.addr(), LEN);
+        assert!(shadow.writes_pending());
+        // Write distinct words into 10 of the 12 pages.
+        for p in 0..PAGES {
+            if p == 3 || p == 9 {
+                continue;
+            }
+            let off = p * PAGE + (p * 16) + 4;
+            // SAFETY: inside `block`.
+            unsafe {
+                block.ptr.add(off).write(0xA0 + p as u8);
+                block.ptr.add(off + 1).write(0x50 + p as u8);
+            }
+        }
+        let mut runs_left = 1024;
+        let settle = shadow.merge_under_writes(block.addr(), LEN, &mut runs_left);
+        // SAFETY: `shadow.data` is valid for `LEN` bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(shadow.data, LEN) }.to_vec();
+        let dirty = shadow
+            .card
+            .as_ref()
+            .map(|c| c.dirty.lock().unwrap().clone())
+            .unwrap_or_default();
+        crate::shadow_under::FORCE_IN_TEST.set(None);
+        (settle, runs_left, bytes, dirty)
+    };
+
+    for carded in [false, true] {
+        let (settle_off, left_off, bytes_off, dirty_off) = run(false, carded);
+        let (settle_on, left_on, bytes_on, dirty_on) = run(true, carded);
+        assert_eq!(settle_off, settle_on, "carded={carded}");
+        assert_eq!(left_off, left_on, "carded={carded}");
+        assert_eq!(bytes_off, bytes_on, "carded={carded}");
+        assert_eq!(dirty_off, dirty_on, "carded={carded}");
+        assert!(!settle_on, "carded={carded}");
+        for p in 0..PAGES {
+            let off = p * PAGE + (p * 16) + 4;
+            if p == 3 || p == 9 {
+                assert_eq!(bytes_on[off], 0x22);
+            } else {
+                assert_eq!(bytes_on[off], 0xA0 + p as u8);
+                assert_eq!(bytes_on[off + 1], 0x50 + p as u8);
+            }
+        }
+        if carded {
+            assert_eq!(left_on, 1024 - 10, "expected 10 changed word runs on carded copy");
+            assert_eq!(dirty_on.len(), 10, "expected 10 batched dirty runs");
+        }
     }
 }

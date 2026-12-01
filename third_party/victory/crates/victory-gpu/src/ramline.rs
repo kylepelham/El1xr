@@ -161,6 +161,9 @@ fn sampler() {
     ONCE.call_once(|| {
         let _ = std::thread::Builder::new().name("resident-line".into()).spawn(|| loop {
             std::thread::sleep(std::time::Duration::from_secs(30));
+            if walk_skipped() {
+                continue;
+            }
             let started = std::time::Instant::now();
             let mb = |v: u64| v >> 20;
             let total = |r: &[(usize, usize)]| r.iter().map(|r| r.1 as u64).sum::<u64>();
@@ -249,12 +252,72 @@ fn sampler() {
                 mb(s.1),
                 mb(c.WorkingSetSize as u64),
                 started.elapsed().as_millis(),
-                mb(victory_core::heapcount::RUST_HEAP[0].load(Relaxed)),
-                mb(victory_core::heapcount::RUST_HEAP[1].load(Relaxed)),
+                mb(victory_core::heapcount::live()),
+                mb(victory_core::heapcount::peak()),
             );
             crate::commit_rest::log(&regions, c.PagefileUsage as u64, by_kind[3].0);
         });
     });
+}
+
+/// `VICTORY_RESIDENT_LINE_SKIP=1` (live): the 30 s sampler leaves out its walk of the whole address
+/// space (`VirtualQuery` over every region, then `K32QueryWorkingSetEx` over up to 2M pages), and
+/// with it the `resident line` and `commit rest` lines. The walk took 0.7-1.55 s a run in our
+/// captures; others measured it holding the address-space lock against `VirtualProtect` and
+/// write-watch resets the title's threads wait on: 222-272 ms p99 frame spikes every 5 s
+/// (trustno1 #2783, VIctory-MA `6d2e7f98`). The 5 s `ram line` stays.
+fn walk_skipped() -> bool {
+    static SKIP: victory_core::settings::Live = victory_core::settings::Live::new("VICTORY_RESIDENT_LINE_SKIP", |v| u64::from(v.is_some_and(|v| v.trim() == "1")));
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let skip = SKIP.get_bool();
+    if skip && !SAID.swap(true, Relaxed) {
+        tracing::info!("resident line: the 30 s walk of the address space is left out (VICTORY_RESIDENT_LINE_SKIP=1)");
+    }
+    skip
+}
+
+/// `VICTORY_RAMLINE_BESIDE=1` (live): the five-second lines ([`log`]) run on a thread of their
+/// own (`victory-ramline`) instead of on the presenting thread inside the present. They take in
+/// the heap pool trim (`VICTORY_HEAP_POOL_TRIM`: freeing 64 MiB blocks, `DestroyAllocation`) and,
+/// with `VICTORY_MACHINE_LOAD`, performance-counter queries: the perfaudit r4 present spikes
+/// (present 236 ms at the prison, gpud_22 f9242; 315 ms f5030: 30-43 of 42-51 stack samples of
+/// the presenting thread in `texpool::let_go` <- `heap_pool_trim` <- `commitline::log`; f5182:
+/// 17 of 44 in `machine_load::log`'s PDH calls). A run still going when the next is due is
+/// skipped.
+pub(crate) fn log_beside() {
+    static BESIDE: victory_core::settings::Live =
+        victory_core::settings::Live::new("VICTORY_RAMLINE_BESIDE", |v| u64::from(v.is_some_and(|v| v.trim() == "1")));
+    if !BESIDE.get_bool() {
+        log();
+        return;
+    }
+    static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static WAKE: std::sync::OnceLock<std::sync::mpsc::SyncSender<()>> = std::sync::OnceLock::new();
+    if BUSY.swap(true, Relaxed) {
+        let skipped = SKIPPED.fetch_add(1, Relaxed) + 1;
+        if skipped.is_power_of_two() {
+            tracing::info!(skipped, "ram line: the last run is still going; this one skipped (VICTORY_RAMLINE_BESIDE)");
+        }
+        return;
+    }
+    let wake = WAKE.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let spawned = std::thread::Builder::new().name("victory-ramline".into()).spawn(move || {
+            while rx.recv().is_ok() {
+                log();
+                BUSY.store(false, Relaxed);
+            }
+        });
+        if spawned.is_ok() {
+            tracing::info!("ram line: the five-second lines run beside the present (VICTORY_RAMLINE_BESIDE=1)");
+        }
+        tx
+    });
+    if wake.try_send(()).is_err() {
+        BUSY.store(false, Relaxed);
+        log();
+    }
 }
 
 /// Logs one line, called every five seconds from the host's frame stats.
@@ -304,7 +367,7 @@ pub(crate) fn log() {
         idle,
         mb(idle_bytes),
         crate::list::TRIMMED_LISTS.load(Relaxed),
-        mb(victory_core::heapcount::RUST_HEAP[0].load(Relaxed)),
+        mb(victory_core::heapcount::live()),
         mb(crate::watch::NOTIFIED.swap(0, Relaxed)),
         allocators.0,
         allocators.2,
@@ -422,4 +485,17 @@ fn upload_line() -> String {
         TRANSIENT[1].load(Relaxed),
         TRANSIENT[2].load(Relaxed),
     )
+}
+
+#[cfg(test)]
+mod skip_tests {
+    #[test]
+    fn the_beside_switch_is_registered() {
+        assert!(victory_core::settings::info("VICTORY_RAMLINE_BESIDE").is_some());
+    }
+
+    #[test]
+    fn the_skip_switch_is_live() {
+        victory_core::settings::check_live("VICTORY_RESIDENT_LINE_SKIP", "1", super::walk_skipped, false, true);
+    }
 }

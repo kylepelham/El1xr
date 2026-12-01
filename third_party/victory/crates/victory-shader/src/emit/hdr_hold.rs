@@ -10,6 +10,9 @@
 //! scrub made 0 of a computed one: the brightest pixels (sun disc, glints on water and glass,
 //! bright sky) came out black.
 //!
+//! `VICTORY_NAN_SCRUB_BITS` ([`scrub_bits`]): the scrub's test on the bits (trustno1 #2432,
+//! qlfu), and infinities kept (RedLightDOWN/VIvidia `17303cae`), GPL-3.0.
+//!
 //! Ported from ProjectLeonida/mandy `9c31718bc2` (after felicienradio/cold-project-vi
 //! `ec62312`) and `1411b6ca38` part 1 (after aki-gta6/aki-runtime `01f6f31`), GPL-3.0.
 
@@ -40,6 +43,42 @@ pub(super) fn scrub_holds_infinity() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_NAN_SCRUB_INF").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `VICTORY_NAN_SCRUB_BITS` (off by default): how [`Lower::scrub_nan`] tests its value.
+/// Unset or `0`: `|f| >= inf` as a float compare (unordered), which NVIDIA's fast math may
+/// fold away. `1`: the same NaN-or-infinity test on the bits (trustno1 #2432), both made 0.
+/// `nan`: only a NaN is made 0, an infinity passes (RedLightDOWN/VIvidia `17303cae`: shadow
+/// masks write infinities that mean something; made 0 the masks' edges moved in whole texels,
+/// staircase edges on characters and their cast shadows). `VICTORY_NAN_SCRUB_INF=1` wins.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(in crate::emit) enum ScrubBits {
+    Off,
+    Bits,
+    NanOnly,
+}
+
+fn parse_scrub_bits(value: Option<&str>) -> ScrubBits {
+    match value.map(str::trim) {
+        Some("1") => ScrubBits::Bits,
+        Some("nan") => ScrubBits::NanOnly,
+        _ => ScrubBits::Off,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`scrub_bits`], for its thread only.
+    pub(in crate::emit) static TEST_SCRUB_BITS: std::cell::Cell<Option<ScrubBits>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn scrub_bits() -> ScrubBits {
+    #[cfg(test)]
+    if let Some(set) = TEST_SCRUB_BITS.get() {
+        return set;
+    }
+    static SET: std::sync::OnceLock<ScrubBits> = std::sync::OnceLock::new();
+    *SET.get_or_init(|| parse_scrub_bits(std::env::var("VICTORY_NAN_SCRUB_BITS").ok().as_deref()))
 }
 
 /// `VICTORY_HDR_CLAMP=1` (off by default): pixel colour outputs are held to ±[`HDR_MAX`]. Meant
@@ -79,6 +118,21 @@ impl<'a> Lower<'a> {
         let r = self.s.m.select(c, inf, held, bits);
         let r = self.s.m.select(c, nan, zero, r);
         self.as_float(r)
+    }
+
+    /// [`Lower::scrub_nan`] under [`scrub_bits`] (`1` or `nan`): tested on the bits, so no
+    /// driver folds the test away. A NaN (any pattern) is 0; an infinity is 0 with `1` and
+    /// passes with `nan`.
+    pub(super) fn scrub_on_bits(&mut self, f: V, set: ScrubBits) -> V {
+        let c = self.cur;
+        let bits = self.as_int(f);
+        let mag = self.s.m.i32(0x7FFF_FFFF);
+        let abs = self.s.m.bin(c, Bin::And, bits, mag);
+        let inf_bits = self.s.m.i32(0x7F80_0000);
+        let pred = if set == ScrubBits::NanOnly { super::pred::IUGT } else { super::pred::IUGE };
+        let bad = self.s.m.cmp(c, pred, abs, inf_bits);
+        let zero = self.s.m.f32(0);
+        self.s.m.select(c, bad, zero, f)
     }
 
     /// A colour a pixel program writes, held to [-65024, 65024] when [`hdr_clamp`] says so,
@@ -122,4 +176,14 @@ impl<'a> Lower<'a> {
         }
         any
     }
+}
+
+#[cfg(test)]
+#[test]
+fn scrub_bits_values() {
+    assert_eq!(parse_scrub_bits(None), ScrubBits::Off);
+    assert_eq!(parse_scrub_bits(Some("0")), ScrubBits::Off);
+    assert_eq!(parse_scrub_bits(Some(" 1 ")), ScrubBits::Bits);
+    assert_eq!(parse_scrub_bits(Some("nan")), ScrubBits::NanOnly);
+    assert_eq!(parse_scrub_bits(Some("NAN")), ScrubBits::Off);
 }

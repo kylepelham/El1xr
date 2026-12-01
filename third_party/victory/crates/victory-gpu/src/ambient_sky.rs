@@ -12,6 +12,15 @@
 //!   did not run. Needs `VICTORY_AMBIENT` (the picture's light is kept by its
 //!   pass); works with or without `VICTORY_AMBIENT_SPECULAR`, and with it the
 //!   alpha layer is bounded instead of estimated (#393). Live.
+//! - `VICTORY_AMBIENT_SKY_BOUND_WATER=<multiple>` (ours, #425): the same bound on the water
+//!   layer's `CS_RayMiss` (its first root constant 2), which the bound above never takes. With
+//!   every ray a miss (`VICTORY_BVH_NO_HIT=1`) and `VICTORY_WATER_VBUFFER_MISS=1`, each water
+//!   texel the screen-space pre-pass did not hit gets the sky along the reflected direction:
+//!   facing the sun across a canal that is the bright sky near the sun, where the console's
+//!   trace finds the far bank. Water then shows a dark band (the screen-space hits on the far
+//!   wall), a ragged edge where they end, and flat blown-out white nearer. Bounded at a multiple
+//!   of the picture's light, that sky is no brighter than the scene around it. Needs
+//!   `VICTORY_AMBIENT` (the picture's light is kept by its pass), as the bound above. Live.
 //! - `VICTORY_AMBIENT_ONCE=1` (readmet3xt-lab 8cf0a75): the estimate is one
 //!   bounce of the title's own light. Without it the stand-in's raised light
 //!   comes back to it through the next frame's keep and settles at
@@ -62,15 +71,28 @@ pub(crate) fn sky_bound_opaque() -> bool {
     SET.get_bool()
 }
 
-/// The multiple the miss program's rays of `layer` are bounded by.
-pub(crate) fn bound_for(layer: u32) -> Option<f32> {
-    bound_of(layer, sky_bound(), sky_bound_opaque())
+/// `VICTORY_AMBIENT_SKY_BOUND_WATER=<multiple>`; `None`: off.
+pub(crate) fn sky_bound_water() -> Option<f32> {
+    static SET: Live = Live::new("VICTORY_AMBIENT_SKY_BOUND_WATER", parse_multiple);
+    let multiple = f32::from_bits(SET.get() as u32);
+    (multiple > 0.0).then_some(multiple)
 }
 
-fn bound_of(layer: u32, multiple: Option<f32>, opaque: bool) -> Option<f32> {
+/// Whether any layer's miss rays may be bounded.
+pub(crate) fn any_bound() -> bool {
+    sky_bound().is_some() || sky_bound_water().is_some()
+}
+
+/// The multiple the miss program's rays of `layer` are bounded by.
+pub(crate) fn bound_for(layer: u32) -> Option<f32> {
+    bound_of(layer, sky_bound(), sky_bound_opaque(), sky_bound_water())
+}
+
+fn bound_of(layer: u32, multiple: Option<f32>, opaque: bool, water: Option<f32>) -> Option<f32> {
     match layer {
         crate::ambient::MISS_ALPHA => multiple,
         crate::ambient::MISS_OPAQUE if opaque => multiple,
+        crate::ambient::MISS_WATER => water,
         _ => None,
     }
 }
@@ -126,9 +148,9 @@ pub(crate) fn chroma() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_AMBIENT_CHROMA_SCRUB").is_ok_and(|v| v.trim() == "1"))
 }
 
-/// Dispatches of the miss program bounded, by layer (opaque, alpha), and
+/// Dispatches of the miss program bounded, by layer (opaque, alpha, water), and
 /// those the bound was asked for that recorded nothing.
-static BOUNDED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+static BOUNDED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static MISSED: AtomicU64 = AtomicU64::new(0);
 
 /// Counts what came of a dispatch the bound was asked for; every ten
@@ -136,6 +158,7 @@ static MISSED: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn note(ran: bool, layer: u32) {
     match (ran, layer) {
         (true, crate::ambient::MISS_OPAQUE) => BOUNDED[0].fetch_add(1, Relaxed),
+        (true, crate::ambient::MISS_WATER) => BOUNDED[2].fetch_add(1, Relaxed),
         (true, _) => BOUNDED[1].fetch_add(1, Relaxed),
         (false, _) => MISSED.fetch_add(1, Relaxed),
     };
@@ -152,13 +175,15 @@ pub(crate) fn note(ran: bool, layer: u32) {
     }
     *last = Some(now);
     tracing::info!(
-        "reflections: the title's sky bounded by the picture's light (VICTORY_AMBIENT_SKY_BOUND={:?}, _OPAQUE={}) \
-         in the last {seconds:.0} s: {} dispatches of CS_RayMiss of the alpha layer, {} of the opaque layer, \
+        "reflections: the title's sky bounded by the picture's light (VICTORY_AMBIENT_SKY_BOUND={:?}, _OPAQUE={}, _WATER={:?}) \
+         in the last {seconds:.0} s: {} dispatches of CS_RayMiss of the alpha layer, {} of the opaque layer, {} of the water layer, \
          {} not bounded (no frame's light kept yet, or the rays' image not found)",
         sky_bound(),
         u8::from(sky_bound_opaque()),
+        sky_bound_water(),
         BOUNDED[1].swap(0, Relaxed),
         BOUNDED[0].swap(0, Relaxed),
+        BOUNDED[2].swap(0, Relaxed),
         MISSED.swap(0, Relaxed),
     );
 }
@@ -185,6 +210,7 @@ mod tests {
             false,
             true,
         );
+        check_live("VICTORY_AMBIENT_SKY_BOUND_WATER", "0.5", sky_bound_water, None, Some(0.5));
         check_live("VICTORY_AMBIENT_ONCE", "1", once, false, true);
         check_live("VICTORY_AMBIENT_ONCE_DIRECT", "1", once_direct, false, true);
         check_live("VICTORY_AMBIENT_ONCE_SUB", "1", once_sub, false, true);
@@ -212,19 +238,23 @@ mod tests {
     }
 
     /// Off (no multiple), no layer is bounded; on, the alpha layer always,
-    /// the opaque one only with `_OPAQUE`, water and the others never.
+    /// the opaque one only with `_OPAQUE`, water only with `_WATER` (its own multiple), the
+    /// others never.
     #[test]
     fn layers_bounded() {
-        use crate::ambient::{MISS_ALPHA, MISS_OPAQUE};
-        for layer in [MISS_OPAQUE, MISS_ALPHA, 2, u32::MAX] {
-            assert_eq!(bound_of(layer, None, true), None);
-            assert_eq!(bound_of(layer, None, false), None);
+        use crate::ambient::{MISS_ALPHA, MISS_OPAQUE, MISS_WATER};
+        for layer in [MISS_OPAQUE, MISS_ALPHA, MISS_WATER, u32::MAX] {
+            assert_eq!(bound_of(layer, None, true, None), None);
+            assert_eq!(bound_of(layer, None, false, None), None);
         }
-        assert_eq!(bound_of(MISS_ALPHA, Some(1.0), false), Some(1.0));
-        assert_eq!(bound_of(MISS_OPAQUE, Some(1.0), false), None);
-        assert_eq!(bound_of(MISS_OPAQUE, Some(2.0), true), Some(2.0));
-        assert_eq!(bound_of(2, Some(1.0), true), None);
-        assert_eq!(bound_of(u32::MAX, Some(1.0), true), None);
+        assert_eq!(bound_of(MISS_ALPHA, Some(1.0), false, None), Some(1.0));
+        assert_eq!(bound_of(MISS_OPAQUE, Some(1.0), false, None), None);
+        assert_eq!(bound_of(MISS_OPAQUE, Some(2.0), true, None), Some(2.0));
+        assert_eq!(bound_of(MISS_WATER, Some(1.0), true, None), None);
+        assert_eq!(bound_of(MISS_WATER, None, false, Some(0.5)), Some(0.5));
+        assert_eq!(bound_of(MISS_WATER, Some(1.0), true, Some(2.0)), Some(2.0));
+        assert_eq!(bound_of(MISS_ALPHA, None, false, Some(2.0)), None);
+        assert_eq!(bound_of(u32::MAX, Some(1.0), true, Some(1.0)), None);
     }
 
     /// (readmet3xt-lab 8cf0a75) The keep and raise as they act on the light,

@@ -124,6 +124,15 @@ fn take_own(
                 }
             }
         }
+        // (`VICTORY_SEND_OWN_COPIED`) Not written by a title buffer copy lately: sent straight
+        // from its CPU side.
+        if crate::send_own_copied::on() {
+            let mut touched: Vec<(usize, usize)> = copies.to_vec();
+            touched.extend(blocks.iter().map(|&x| (x, x + BLOCK)));
+            if !crate::send_own_copied::wanted(item.shadow.span().0 as usize, &touched) {
+                continue;
+            }
+        }
         let (block_at, range_at, bytes) = layout(blocks.len(), copies);
         if bytes == 0 {
             continue;

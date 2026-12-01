@@ -32,6 +32,42 @@ const HOLD_MS: u64 = 10_000;
 const MOST_MS: u64 = 600_000;
 /// The interval of the title's playing 30 frames a second.
 const PLAYING: Duration = Duration::from_micros(33_333);
+/// (physdetach) The interval the title asks for at a rate above 30 on our
+/// display (60 Hz, no 120 Hz mode): every 60th of a second, its own limiter
+/// keeping the rate.
+const ABOVE_30: Duration = Duration::from_micros(16_667);
+
+/// (physdetach) The interval of the title's playing rate: its 30's, or for
+/// `VICTORY_SIM_TARGET_FPS` above 30 (the loader's `sim_target`) a 60th.
+fn playing(target: &str) -> Duration {
+    match target.trim().parse::<u32>() {
+        Ok(r) if r > 30 && r <= 120 => ABOVE_30,
+        _ => PLAYING,
+    }
+}
+
+fn playing_now() -> Duration {
+    playing(&victory_core::settings::get("VICTORY_SIM_TARGET_FPS").unwrap_or_default())
+}
+
+/// (physdetach) `VICTORY_SIM_TARGET_FPS` changed live: our clock at its
+/// interval from now (the title asked for its interval when it applied its
+/// settings and will not ask again); while `VICTORY_LOAD_FPS` holds the
+/// rate, loading's end does it.
+fn target_changed(v: &str) {
+    if on() && !victory_core::LOADING_OVER.load(Ordering::Relaxed) {
+        return;
+    }
+    let interval = playing(v);
+    crate::frame::restart(interval);
+    tracing::info!(?interval, "frame interval: our clock follows VICTORY_SIM_TARGET_FPS");
+}
+
+/// Hooks [`target_changed`] once (the first interval the title sets).
+pub(crate) fn hook_target() {
+    static HOOKED: std::sync::Once = std::sync::Once::new();
+    HOOKED.call_once(|| victory_core::settings::on_change("VICTORY_SIM_TARGET_FPS", target_changed));
+}
 
 fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -80,7 +116,12 @@ pub(crate) fn world_frame() {
     victory_core::WORLD_SEEN.store(true, Ordering::Relaxed);
     if !WORLD.load(Ordering::Relaxed) {
         let at = crate::host::now_ms() + 1;
-        let _ = WORLD_AT.compare_exchange(0, at, Ordering::Relaxed, Ordering::Relaxed);
+        if WORLD_AT.compare_exchange(0, at, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            // (hitchfree) Whether this run's translations came from the cache: a new translator
+            // fingerprint (`shader_cache::build`) translates every shader again.
+            let (cached, translated) = crate::shader_cache::counts();
+            tracing::info!(cached, translated, "shaders from the cache and translated before the world's first frame");
+        }
     }
     if !WORLD.swap(true, Ordering::Relaxed) && (end_at_world() || unpaced_loading()) {
         if unpaced_loading() {
@@ -118,6 +159,7 @@ static LAST_BAKE: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn bake_seen() {
     if on() {
         LAST_BAKE.store(since_start_ms() + 1, Ordering::Relaxed);
+        victory_core::BAKE_SEEN.store(true, Ordering::Relaxed);
     }
 }
 
@@ -154,7 +196,7 @@ pub(crate) fn gate(origin: bool) {
     }
     // The title asked for its loading rate's interval and will not ask
     // again: ours is the playing one from now.
-    crate::frame::restart(PLAYING);
+    crate::frame::restart(playing_now());
     victory_core::LOADING_OVER.store(true, Ordering::Relaxed);
     tracing::info!(
         at_ms = now,
@@ -166,7 +208,7 @@ pub(crate) fn gate(origin: bool) {
 /// The interval our clock keeps once loading is over, whatever the title
 /// asks for (it may still ask for its loading rate's).
 pub(crate) fn playing_interval() -> Option<Duration> {
-    (on() && victory_core::LOADING_OVER.load(Ordering::Relaxed)).then_some(PLAYING)
+    (on() && victory_core::LOADING_OVER.load(Ordering::Relaxed)).then(playing_now)
 }
 
 #[cfg(test)]
@@ -202,6 +244,18 @@ mod tests {
         if std::env::var_os("VICTORY_LOAD_UNPACED").is_none() {
             assert!(paced_now());
         }
+    }
+
+    /// (physdetach) Above 30 the title's interval is a 60th; 30, empty or
+    /// out of range, its 30's.
+    #[test]
+    fn the_target_rates_interval() {
+        assert_eq!(playing("60"), ABOVE_30);
+        assert_eq!(playing(" 40 "), ABOVE_30);
+        assert_eq!(playing("120"), ABOVE_30);
+        assert_eq!(playing("30"), PLAYING);
+        assert_eq!(playing(""), PLAYING);
+        assert_eq!(playing("500"), PLAYING);
     }
 
     /// Without the switch nothing changes the interval.
