@@ -482,6 +482,7 @@ pub(super) const EXPERT: &[(&str, Apply)] = &[
     ("VICTORY_TABLE_CROSS_KINDS", Apply::Live),
     ("VICTORY_TABLE_CROSS_LIST", Apply::Live),
     ("VICTORY_TABLE_DEFER", Apply::Restart),
+    ("VICTORY_TABLE_KEEP_FRAMES", Apply::Live),
     ("VICTORY_TABLE_NAMED_READY", Apply::Live),
     ("VICTORY_TABLE_SHARED_CONSTANTS", Apply::Live),
     ("VICTORY_TEST_D3D12_DEBUG", Apply::Restart),
