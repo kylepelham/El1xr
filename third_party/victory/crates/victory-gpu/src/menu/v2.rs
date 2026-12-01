@@ -757,6 +757,11 @@ impl Nav {
         if n > 0 && menu.selected >= n {
             menu.selected = n - 1;
         }
+        #[cfg(windows)]
+        let action = match hot_view::key(self, menu, model, &rows, action) {
+            hot_view::Hot::Done(changed) => return changed,
+            hot_view::Hot::As(action) => action,
+        };
         let selectable = |i: usize| line(&rows[i]).selectable();
         match action {
             Action::Toggle => menu.open = false,
@@ -791,15 +796,6 @@ impl Nav {
             Action::Up | Action::Down => {
                 if n == 0 {
                     return false;
-                }
-                #[cfg(windows)]
-                if let Some(i) = hot_view::cursor(self, &rows, menu.selected, action == Action::Up) {
-                    if i == menu.selected {
-                        return false;
-                    }
-                    menu.selected = i;
-                    self.fix_cursor(menu, model);
-                    return true;
                 }
                 let step = if action == Action::Up { n - 1 } else { 1 };
                 let mut i = menu.selected;

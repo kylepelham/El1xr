@@ -210,6 +210,11 @@ pub(crate) fn has_view() -> bool {
     on() && (*CURRENT.read().unwrap_or_else(|e| e.into_inner())).is_some_and(|d| d.view.is_some())
 }
 
+/// Whether the current layer takes the menu's keys (`menu::v2::hot_view::key`).
+pub(crate) fn has_key() -> bool {
+    on() && (*CURRENT.read().unwrap_or_else(|e| e.into_inner())).is_some_and(|d| d.key.is_some())
+}
+
 /// The current layer's layout of a page (`None`: no layer, no view, a page it leaves as built
 /// in, or a layout naming rows the page does not have, logged).
 pub(crate) fn view(input: &abi::ViewIn) -> Option<abi::ViewOut> {
@@ -267,14 +272,38 @@ pub(crate) fn view(input: &abi::ViewIn) -> Option<abi::ViewOut> {
     }
 }
 
+/// The layer's key state (its page memory), handed to each key and replaced by each answer the
+/// shell applies; it survives a reload, as the frame state does.
+static KEY_STATE: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
+/// Whether an answer fits the page `input` describes (rows that exist, are selectable, open a
+/// page or act; a search only while typing).
+fn fits(input: &abi::KeyIn, action: &abi::Action) -> bool {
+    let row = |i: u32, kind: Option<abi::Kind>| {
+        input
+            .rows
+            .get(i as usize)
+            .is_some_and(|&(selectable, k)| selectable && kind.is_none_or(|want| k == want))
+    };
+    match action {
+        abi::Action::Cursor(i) => row(*i, None),
+        abi::Action::Open { row: i, .. } => row(*i, Some(abi::Kind::Open)),
+        abi::Action::Act(i) => row(*i, Some(abi::Kind::Act)),
+        abi::Action::Back { .. } => true,
+        abi::Action::Search(_) => input.typing,
+    }
+}
+
 /// The current layer's answer to a menu key (`None`: no layer, no key export, a key it leaves to
-/// the built-in menu, or an answer naming a row the cursor may not rest on, logged).
-pub(crate) fn key(input: &abi::KeyIn) -> Option<abi::KeyOut> {
+/// the built-in menu, or an answer that does not fit the page, logged). The key state goes in
+/// here; `applied` stores the answer's.
+pub(crate) fn key(input: &mut abi::KeyIn) -> Option<abi::KeyOut> {
     if !on() {
         return None;
     }
     let dll = (*CURRENT.read().unwrap_or_else(|e| e.into_inner()))?;
     let f = dll.key?;
+    input.state = KEY_STATE.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let bytes = input.encode();
     let mut out = Out::EMPTY;
     // SAFETY: as in `call`.
@@ -284,21 +313,25 @@ pub(crate) fn key(input: &abi::KeyIn) -> Option<abi::KeyOut> {
         (dll.free)(&mut out);
         (code, bytes)
     };
-    let answer = match code {
-        0 => abi::KeyOut::decode(&bytes).filter(|o| match o {
-            abi::KeyOut::Cursor(i) => input.selectable.get(*i as usize) == Some(&true),
-        }),
+    match code {
+        0 => {}
         abi::KEY_BUILT_IN => return None,
         _ => {
             tracing::warn!(id = dll.id, error = %String::from_utf8_lossy(&bytes), "hot menu: the layer's key failed; the built-in menu handles it");
             return None;
         }
-    };
+    }
+    let answer = abi::KeyOut::decode(&bytes).filter(|o| fits(input, &o.action));
     match &answer {
-        Some(abi::KeyOut::Cursor(i)) => tracing::info!(id = dll.id, page = input.page, key = ?input.key, from = input.cursor, to = i, "hot menu: cursor moved by the layer"),
-        None => tracing::warn!(id = dll.id, page = input.page, "hot menu: the layer's key answer is not a selectable row; the built-in menu handles it"),
+        Some(o) => tracing::info!(id = dll.id, page = input.page, key = ?input.key, from = input.cursor, action = ?o.action, "hot menu: key handled by the layer"),
+        None => tracing::warn!(id = dll.id, page = input.page, key = ?input.key, "hot menu: the layer's key answer does not fit the page; the built-in menu handles it"),
     }
     answer
+}
+
+/// The shell applied `answer`: its key state is the layer's from now on.
+pub(crate) fn applied(answer: abi::KeyOut) {
+    *KEY_STATE.lock().unwrap_or_else(|e| e.into_inner()) = answer.state;
 }
 
 /// The (layer, page) pairs whose first layout was logged.
@@ -310,6 +343,23 @@ mod tests {
 
     /// The DLL a build of `victory-menu-hot` left (skipped when there is none): loaded once by its
     /// content, and its state carried from one call to the next.
+    #[test]
+    fn an_answer_must_fit_the_page() {
+        let input = abi::KeyIn {
+            rows: vec![(true, abi::Kind::Open), (false, abi::Kind::Info), (true, abi::Kind::Act)],
+            ..abi::KeyIn::default()
+        };
+        assert!(fits(&input, &abi::Action::Cursor(2)));
+        assert!(!fits(&input, &abi::Action::Cursor(1)), "a readout");
+        assert!(!fits(&input, &abi::Action::Cursor(9)));
+        assert!(fits(&input, &abi::Action::Open { row: 0, cursor: None }));
+        assert!(!fits(&input, &abi::Action::Open { row: 2, cursor: None }), "an action row opens nothing");
+        assert!(fits(&input, &abi::Action::Act(2)));
+        assert!(!fits(&input, &abi::Action::Act(0)));
+        assert!(!fits(&input, &abi::Action::Search("a".into())), "not typing");
+        assert!(fits(&input, &abi::Action::Back { cursor: None }));
+    }
+
     #[test]
     fn a_built_menu_dll_answers_and_keeps_its_state() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
@@ -385,11 +435,14 @@ mod tests {
         let k = first.key.expect("a key export");
         let press = |key| {
             let bytes = abi::KeyIn {
-                key,
+                key: Some(key),
                 page: "Weapons".into(),
+                path: "Weapons".into(),
                 depth: 1,
                 cursor: 0,
-                selectable: vec![true, false, true],
+                rows: vec![(true, abi::Kind::Open), (false, abi::Kind::Info), (true, abi::Kind::Act)],
+                names: vec!["Carrying".into(), String::new(), "Refill ammo".into()],
+                ..abi::KeyIn::default()
             }
             .encode();
             let mut out = Out::EMPTY;
@@ -401,7 +454,9 @@ mod tests {
                 (code, abi::KeyOut::decode(&bytes))
             }
         };
-        assert_eq!(press(abi::Key::Down), (0, Some(abi::KeyOut::Cursor(2))));
-        assert_eq!(press(abi::Key::Enter).0, abi::KEY_BUILT_IN);
+        let action = |(code, out): (i32, Option<abi::KeyOut>)| (code, out.map(|o| o.action));
+        assert_eq!(action(press(abi::Key::Down)), (0, Some(abi::Action::Cursor(2))));
+        assert_eq!(action(press(abi::Key::Enter)), (0, Some(abi::Action::Open { row: 0, cursor: None })));
+        assert_eq!(press(abi::Key::Left).0, abi::KEY_BUILT_IN);
     }
 }
