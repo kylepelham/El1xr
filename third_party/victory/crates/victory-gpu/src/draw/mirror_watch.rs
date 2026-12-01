@@ -106,8 +106,9 @@ impl State {
     }
 
     /// What the composite's small inputs hold in title memory as the CPU sees it (GPU-written
-    /// values are not there): its table constant buffers and small buffers (up to 64 bytes
-    /// each, as floats), its root views (64 bytes) and its root constants.
+    /// values are not there): its table constant buffers (up to 1 KiB) and buffers (up to
+    /// 2 KiB: its per-view constants and portal record), as floats; its root views (64 bytes)
+    /// and its root constants.
     fn mirror_watch_cpu_bytes(&self, compute: bool) -> String {
         use crate::descriptor::View;
         use crate::resource::find_facts::object_brief;
@@ -147,12 +148,12 @@ impl State {
                             Some(View::Constant(a, n)) => out.push(format!(
                                 "cb{}@{a:#x}: {}",
                                 u.lower_bound,
-                                floats(a, (n as usize).min(256))
+                                floats(a, (n as usize).min(1024))
                             )),
                             Some(View::Shader(r, _)) => {
                                 if let Some((m, w, h, _, _)) = object_brief(r as This)
                                     && h <= 1
-                                    && w <= 64
+                                    && w <= 2048
                                 {
                                     out.push(format!("t{}@{m:#x}: {}", u.lower_bound, floats(m, w as usize)));
                                 }
