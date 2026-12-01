@@ -399,6 +399,10 @@ def _poser_outil(faux_outil, cible):
         shutil.copy(faux_outil, cible)
 
 
+# Le garde d'avant le jeu voit un PC libre : aucun victory.exe resté ouvert, de la mémoire libre.
+GARDE_LIBRE = {"EL1XR_TEST_RUNNING": "none", "EL1XR_TEST_FREE_COMMIT_MB": "204800"}
+
+
 def _lancer(tmp_path, faux_outil, code_cargo=0, options=(), code_victory=CODE_SORTIE_VICTORY, echo=(), commande=None,
             reglages=None, memoire=None):
     """Lance une copie du vrai lanceur : faux dépôt, faux jeu, faux cargo sur le PATH, victory.exe déjà compilé.
@@ -430,6 +434,8 @@ def _lancer(tmp_path, faux_outil, code_cargo=0, options=(), code_victory=CODE_SO
     for nom in ("VICTORY_CARD_REHASH_RUNS", "VICTORY_DISCORD", "VICTORY_LOW_MEMORY", *echo):
         env.pop(nom, None)
     # La mémoire du PC vue par le lanceur : un grand PC (profil mémoire basse éteint), sauf si le test en donne une.
+    # Le garde d'avant le jeu : aucun victory.exe resté ouvert et de la mémoire libre, sauf si le test en dit autre chose.
+    env.update(GARDE_LIBRE)
     env.update(memoire if memoire is not None else {"EL1XR_TEST_RAM_MB": "131072", "EL1XR_TEST_COMMIT_MB": "262144"})
     # Jamais le fichier de réglages de l'utilisateur : un fichier absent, ou celui du test.
     env["VICTORY_SETTINGS_FILE"] = str(reglages if reglages is not None else tmp_path / "aucun-reglage.toml")
@@ -596,6 +602,7 @@ def test_launcher_survives_stderr_redirection_in_windows_powershell_51(tmp_path,
             "FAKE_TOOL_EXIT_VICTORY": str(code_victory),
             "FAKE_TOOL_STDERR_CARGO": "warning: use of deprecated method fetch_update",
             "FAKE_TOOL_STDERR_VICTORY": "victory diagnostic stderr line",
+            **GARDE_LIBRE,
         }
         opts = (" " + " ".join(options)) if options else ""
         cmd = f"& '{script}' -GameDir '{jeu}'{opts} 2> '{errlog}'; exit $LASTEXITCODE"
@@ -850,7 +857,7 @@ def test_dev_runs_ignore_the_users_settings_file():
     sys.path.insert(0, str(RACINE / "tools"))
     import dev
     cmd = dev.build_launcher_command(game_dir=Path("G:/jeu"), diag=False, overrides={})
-    assert cmd[-1].startswith("$env:VICTORY_SETTINGS_FILE = 'none'; $env:VICTORY_AUTO_A_PADS = '1'; & ")
+    assert cmd[-1].startswith("$env:VICTORY_SETTINGS_FILE = 'none'; $env:VICTORY_AUTO_A_PADS = '1'; $env:EL1XR_GUARD = 'off'; & ")
 
 
 def test_skip_build_runs_existing_victory_without_invoking_cargo(tmp_path, faux_outil):
@@ -899,6 +906,7 @@ def test_skip_build_fails_clearly_when_victory_exe_is_missing(tmp_path, faux_out
         "CARGO_TARGET_DIR": str(cible),
         "FAKE_TOOL_LOG": str(journal),
         "VICTORY_SETTINGS_FILE": "none",
+        **GARDE_LIBRE,
     }
     fini = subprocess.run(
         ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script),
@@ -998,3 +1006,52 @@ def test_print_env_lists_the_games_variables_and_runs_nothing(tmp_path, faux_out
     assert valeurs["VICTORY_CARD_WINDOWS_MB"] == "0"
     assert valeurs["VICTORY_RAY_TRACING"] == "on"
     assert valeurs["VICTORY_WAVE_PAIRS"] == "0" and valeurs["VICTORY_THREAD_TICKET"] == "0"
+
+
+# Le garde d'avant le jeu (lowmem #463, le crash de Joe : 33 GB tenus par autre chose au départ).
+JOE = {"EL1XR_TEST_RAM_MB": "31744", "EL1XR_TEST_COMMIT_MB": "49664"}
+
+
+def test_a_victory_exe_left_running_stops_the_launch_unless_kill_old(tmp_path, faux_outil):
+    fini, appels, _, _ = _lancer(tmp_path / "arret", faux_outil, memoire={"EL1XR_TEST_RUNNING": "4242"})
+    assert fini.returncode == 20, fini.stdout
+    assert "victory.exe is still running (pid 4242" in fini.stdout and "-KillOld" in fini.stdout
+    assert appels == [], "nothing built, nothing run"
+    fini, appels, _, _ = _lancer(tmp_path / "tue", faux_outil, options=("-KillOld",),
+                                 memoire={"EL1XR_TEST_RUNNING": "4242"})
+    assert fini.returncode == CODE_SORTIE_VICTORY, fini.stdout
+    assert "Ended the victory.exe left running (pid 4242" in fini.stdout
+
+
+def test_print_env_is_never_stopped_by_the_guard(tmp_path, faux_outil):
+    fini, _, _, _ = _lancer(tmp_path, faux_outil, options=("-PrintEnv",),
+                            memoire={"EL1XR_TEST_RUNNING": "4242", "EL1XR_TEST_FREE_COMMIT_MB": "1024"})
+    assert fini.returncode == 0, fini.stdout
+
+
+def test_too_little_free_memory_stops_with_the_top_programs_unless_ignore_memory(tmp_path, faux_outil):
+    memoire = {**JOE, "EL1XR_TEST_FREE_COMMIT_MB": "3174", "EL1XR_TEST_TOP": "victory=33280;chrome=2100;Discord=900"}
+    fini, appels, _, _ = _lancer(tmp_path / "arret", faux_outil, memoire=memoire)
+    assert fini.returncode == 21, fini.stdout
+    assert "Not enough free memory: 3.1 GB free" in fini.stdout
+    assert "victory" in fini.stdout and "32.5 GB" in fini.stdout and "chrome" in fini.stdout
+    assert "-IgnoreMemory" in fini.stdout
+    assert "Initial 49152, Maximum 49152" in fini.stdout, "the page file steps come with it"
+    assert not any(a.startswith("victory run") for a in appels)
+    fini, appels, _, _ = _lancer(tmp_path / "quand-meme", faux_outil, options=("-IgnoreMemory",), memoire=memoire)
+    assert fini.returncode == CODE_SORTIE_VICTORY, fini.stdout
+
+
+def test_a_small_page_file_gets_the_steps_but_still_plays(tmp_path, faux_outil):
+    fini, _, _, _ = _lancer(tmp_path, faux_outil, memoire={**JOE, "EL1XR_TEST_FREE_COMMIT_MB": "40960"})
+    assert fini.returncode == CODE_SORTIE_VICTORY, fini.stdout
+    assert fini.stdout.count("Initial 49152, Maximum 49152") == 1
+    fini, _, _, _ = _lancer(tmp_path / "grand", faux_outil)
+    assert "page file" not in fini.stdout and "free memory" not in fini.stdout
+
+
+def test_the_guard_is_off_for_the_dev_tools(tmp_path, faux_outil):
+    fini, _, _, _ = _lancer(tmp_path, faux_outil, memoire={**JOE, "EL1XR_TEST_RUNNING": "4242",
+                                                          "EL1XR_TEST_FREE_COMMIT_MB": "1024", "EL1XR_GUARD": "off"})
+    assert fini.returncode == CODE_SORTIE_VICTORY, fini.stdout
+    assert "still running" not in fini.stdout and "page file" not in fini.stdout
