@@ -3,11 +3,14 @@
 //! unloaded) and calls [`victory_menu_frame`] each time the menu paints; each rebuild is loaded the
 //! same way. The ABI is `victory_menu_abi`'s: input and state in, a draw list, native calls and the
 //! new state out. This layer draws a strip at the foot of the menu with its label and how many
-//! paints it has seen in total (its state, kept across reloads).
+//! paints it has seen in total (its state, kept across reloads), a row above the key hints, and
+//! lays out the menu pages in [`views`] (the menu v2's built-in rows in, their layout out).
 //!
 //! Build: `cargo build --profile hot-dll -p victory-menu-hot` (target/hot-dll/victory_menu_hot.dll).
 
-use victory_menu_abi::{self as abi, Frame, Input, Item, Out};
+use victory_menu_abi::{self as abi, Frame, Input, Item, Out, ViewIn};
+
+pub mod views;
 
 /// The strip's label: edit it, rebuild, and the running menu shows the new one.
 pub const LABEL: &str = "Hot menu layer";
@@ -31,7 +34,7 @@ pub fn frame(input: &Input, state: &[u8]) -> Frame {
         items: vec![
             Item::Fill {
                 x: 0.0,
-                y: -34.0,
+                y: -70.0,
                 w: 1.0e6,
                 h: 34.0,
                 rgb: [0x1f, 0x14, 0x38],
@@ -39,7 +42,7 @@ pub fn frame(input: &Input, state: &[u8]) -> Frame {
             },
             Item::Text {
                 x: 28.0,
-                y: -28.0,
+                y: -64.0,
                 font: 3,
                 rgb: [0xd2, 0xca, 0xe2],
                 text: line,
@@ -98,7 +101,28 @@ pub unsafe extern "C" fn victory_menu_frame(
 }
 
 /// # Safety
-/// `out` was filled by [`victory_menu_frame`].
+/// `input` names `input_len` bytes; `out` is writable; free it with [`victory_menu_free`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn victory_menu_view(input: *const u8, input_len: usize, out: *mut Out) -> i32 {
+    // SAFETY: the caller's.
+    let input = unsafe { bytes(input, input_len) };
+    let (code, bytes) = std::panic::catch_unwind(|| match ViewIn::decode(input) {
+        Some(input) => match views::view(&input) {
+            Some(view) => (0, view.encode()),
+            None => (abi::VIEW_BUILT_IN, Vec::new()),
+        },
+        None => (1, format!("hot menu: a view input of another ABI (this DLL: {})", abi::ABI).into_bytes()),
+    })
+    .unwrap_or_else(|_| (1, b"hot menu: the view panicked".to_vec()));
+    // SAFETY: the caller's.
+    if let Some(out) = unsafe { out.as_mut() } {
+        *out = Out::from_vec(bytes);
+    }
+    code
+}
+
+/// # Safety
+/// `out` was filled by [`victory_menu_frame`] or [`victory_menu_view`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn victory_menu_free(out: *mut Out) {
     // SAFETY: the caller's.

@@ -406,6 +406,8 @@ mod hot_shaders;
 #[cfg(windows)]
 mod hot_code;
 #[cfg(windows)]
+mod hot_dll;
+#[cfg(windows)]
 mod live_console;
 #[cfg(windows)]
 mod hot_menu;

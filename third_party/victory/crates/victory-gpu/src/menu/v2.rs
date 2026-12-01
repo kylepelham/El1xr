@@ -627,6 +627,8 @@ pub fn rows(model: &dyn MenuModel, page: Page, search: &str) -> Vec<Row> {
             Act::Say(NOT_YET.into()),
         ));
     }
+    #[cfg(windows)]
+    let out = hot_view::lay_out(page, out);
     out
 }
 
@@ -995,5 +997,7 @@ fn equip(game: &str, name: &str) -> String {
     if name == "Unarmed" { "Putting your weapon away".into() } else { format!("Taking out the {name}") }
 }
 
+#[cfg(windows)]
+mod hot_view;
 #[cfg(test)]
 mod tests;
