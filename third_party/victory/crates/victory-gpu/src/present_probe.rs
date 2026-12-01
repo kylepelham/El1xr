@@ -146,7 +146,43 @@ pub(crate) fn turn_wait_end() {
     }
 }
 
+/// The swap chain's window (0 until known).
+static WINDOW_HWND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether the window's thread answers a message now: `WM_NULL` sent with a 100 ms timeout (from
+/// the watchdog, never from the presenting thread). DXGI's waits on that thread show here.
+#[cfg(windows)]
+fn window_answers() -> String {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsHungAppWindow, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_NULL};
+    let hwnd = WINDOW_HWND.load(Ordering::Relaxed);
+    if hwnd == 0 {
+        return "window unknown".to_string();
+    }
+    let h = hwnd as windows_sys::Win32::Foundation::HWND;
+    let began = Instant::now();
+    let mut result = 0usize;
+    // SAFETY: a bounded message to our swap chain's window.
+    let ok = unsafe { SendMessageTimeoutW(h, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 100, &mut result) } != 0;
+    // SAFETY: a plain query.
+    let hung = unsafe { IsHungAppWindow(h) } != 0;
+    if ok {
+        format!("window answers in {:.1} ms (hung {hung})", began.elapsed().as_secs_f64() * 1000.0)
+    } else {
+        format!("window does not answer within 100 ms (hung {hung})")
+    }
+}
+
+#[cfg(not(windows))]
+fn window_answers() -> String {
+    String::new()
+}
+
 fn owner_text() -> String {
+    let text = owner_turn_text();
+    format!("{text}; {}", window_answers())
+}
+
+fn owner_turn_text() -> String {
     match OWNER_WAITING.load(Ordering::Relaxed) {
         0 => format!("window thread {} not waiting for its present turn", WINDOW_THREAD.load(Ordering::Relaxed)),
         since => format!(
@@ -404,6 +440,7 @@ pub(crate) mod around {
                     )
                 };
                 super::WINDOW_THREAD.store(tid, std::sync::atomic::Ordering::Relaxed);
+                super::WINDOW_HWND.store(hwnd.0 as usize, std::sync::atomic::Ordering::Relaxed);
             }
         }
         let (send_jobs, reached, signalled) = crate::host::send_thread::probe();
