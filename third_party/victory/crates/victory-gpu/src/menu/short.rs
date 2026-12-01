@@ -127,6 +127,7 @@ pub const SHORT: &[(&str, &str)] = &[
     ("VICTORY_DIV_INF_ZERO", "Divisions by infinity give 0 with its sign, as on the console."),
     ("VICTORY_DOT2_ACC_NEG", "Fixes a dot product instruction negating its accumulator twice."),
     ("VICTORY_DROP_DXIL_AHEAD", "Drops translated-ahead shader DXIL from RAM; reloads from disk on miss."),
+    ("VICTORY_DXIL_KEEP_S", "Keeps shader DXIL a pipeline used this many seconds ago in RAM."),
     ("VICTORY_DROP_REASONS", "Logs per frame why draws and dispatches were dropped."),
     ("VICTORY_DROP_SPLIT", "Frame line drop counts leave out ray work skipped with rays off."),
     ("VICTORY_DSP_CONVOLVE", "Runs XDSP audio convolution (fixes silent phone calls and TVs)."),
