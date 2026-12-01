@@ -380,7 +380,10 @@ pub(crate) fn library_is_mapped() -> bool {
 #[cfg(windows)]
 pub(crate) fn sweep_dxil_ahead() -> u64 {
     use std::sync::atomic::Ordering::Relaxed;
-    if !drop_dxil_ahead()
+    // (bootfast) `VICTORY_BOOT_KEEP_DXIL=1`: nothing before the world; after it, what was kept
+    // goes here even with `VICTORY_DROP_DXIL_AHEAD` off.
+    if boot_keep_dxil::keeping()
+        || !(drop_dxil_ahead() || (drop_dxil() && boot_keep_dxil::on()))
         || crate::shader_cache::cache().is_none()
         || KEPT[3].load(Relaxed) == 0
     {
@@ -527,7 +530,7 @@ impl Shader {
     /// With `VICTORY_DROP_DXIL=1`: lets the host DXIL go (a pipeline being made holds its own
     /// `Arc` until it is done).
     pub(crate) fn release_dxil(&self) {
-        if !drop_dxil() {
+        if !drop_dxil() || boot_keep_dxil::keeping() {
             return;
         }
         self.release_dxil_inner();
@@ -537,7 +540,7 @@ impl Shader {
     /// after translate-ahead or a refused pipeline so it does not stay resident in RAM.
     pub(crate) fn release_dxil_ahead(&self) {
         use std::sync::atomic::Ordering::Relaxed;
-        if !drop_dxil_ahead() || crate::shader_cache::cache().is_none() {
+        if !drop_dxil_ahead() || crate::shader_cache::cache().is_none() || boot_keep_dxil::keeping() {
             return;
         }
         let n = self.release_dxil_inner();
@@ -2030,6 +2033,8 @@ mod pso_canon;
 pub use recipe::{Warmed as RecipesWarmed, warm as warm_recipes};
 #[cfg(windows)]
 mod translate_ahead;
+#[cfg(windows)]
+mod boot_keep_dxil;
 
 /// Lets the pipeline library's mapped file go from memory when no pipeline
 /// has loaded for a while (`library::trim`); called by the host's sweep.
