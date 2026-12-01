@@ -88,7 +88,7 @@ fn a_table_is_taken_while_a_list_holds_its_slots() {
     let mut first = None;
     for _ in 0..1000 {
         offered(&mut a, k, 5, &views);
-        first = take(&mut b, &list, k);
+        first = take(&mut b, &list, k).map(|t| t.0);
         if first.is_some() {
             break;
         }
@@ -211,7 +211,7 @@ fn the_taker_holds_what_the_maker_held() {
         kept(&kept_buffer);
         making.offer(&mut a, k, 7);
         let before = taker.kept_len();
-        taken = take(&mut Lists::default(), &taker, k).map(|f| (f, taker.kept_len() - before));
+        taken = take(&mut Lists::default(), &taker, k).map(|f| (f.0, taker.kept_len() - before));
         if taken.is_some() {
             break;
         }
@@ -309,7 +309,7 @@ fn a_taken_table_records_what_a_made_one_records() {
         let mut first = None;
         for _ in 0..1000 {
             let made = make(&maker, &mut a, k);
-            first = take(&mut t, &taker, k).map(|f| (f, made));
+            first = take(&mut t, &taker, k).map(|f| (f.0, made));
             if first.is_some() {
                 break;
             }
@@ -344,4 +344,83 @@ fn a_taken_table_records_what_a_made_one_records() {
 #[test]
 fn the_switch_is_live() {
     victory_core::settings::check_live("VICTORY_TABLE_CROSS_LIST", "1", || ON.get_bool(), false, true);
+}
+
+/// A table whose constant buffer slot views a shared copy is offered; it is taken while the
+/// title's bytes stand, and goes stale once they change.
+#[test]
+fn a_table_with_shared_constants_goes_stale_with_its_bytes() {
+    forced();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let mut bytes = vec![7u8; 256];
+    let at = bytes.as_ptr() as u64;
+    let list = host.new_list().unwrap();
+    let mut a = Lists::default();
+    let k = key(50);
+    let mut taken = None;
+    for _ in 0..1000 {
+        let (buffer, _, hash) = crate::shared_constants::place(at, 256).unwrap();
+        let mut making = Making::new(false);
+        making.cbvs = 1;
+        making.constant(at, 256, hash, &buffer);
+        making.offer(&mut a, k, 11);
+        taken = take(&mut Lists::default(), &list, k);
+        if taken.is_some() {
+            break;
+        }
+    }
+    assert_eq!(taken, Some((11, true)), "taken, with constants");
+    bytes[0] = 8;
+    assert_eq!(take(&mut Lists::default(), &list, k), None, "the title's bytes changed");
+    // A constant slot not given a shared copy: not offered.
+    let mut making = Making::new(false);
+    making.cbvs = 1;
+    making.offer(&mut a, key(51), 12);
+    assert_eq!(take(&mut Lists::default(), &list, key(51)), None);
+    release(&mut a, &[]);
+    list.close();
+    list.reset();
+}
+
+/// (`VICTORY_TABLE_CROSS_KINDS`) A table of textures only does not go stale on a buffer count;
+/// one with a buffer view does.
+#[test]
+fn a_texture_table_ignores_the_buffer_counts() {
+    forced();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    FORCED_KINDS.set(true);
+    let t = texture_at(title_memory(), 28, 0);
+    let b = buffer_at(title_memory());
+    let tex = [View::Shader(t as usize, None)];
+    let buf = [View::Shader(b as usize, Some([39, 1, 0x1688, 0, 0, 0, 64, 0, 1, 0]))];
+    let list = host.new_list().unwrap();
+    let mut a = Lists::default();
+    let mut seen = false;
+    for _ in 0..1000 {
+        offered(&mut a, key(60), 1, &tex);
+        offered(&mut a, key(61), 2, &buf);
+        crate::shadow::bump_view_epoch_for_test();
+        let (x, y) = (take(&mut Lists::default(), &list, key(60)), take(&mut Lists::default(), &list, key(61)));
+        assert!(y.is_none(), "a buffer table goes stale on the buffer count");
+        if x.is_some() {
+            seen = true;
+            break;
+        }
+    }
+    assert!(seen, "a texture table stands across a buffer count");
+    FORCED_KINDS.set(false);
+    release(&mut a, &[]);
+    list.close();
+    list.reset();
+    crate::resource::test_release_texture(t);
+    crate::resource::test_release_texture(b);
+}
+
+#[test]
+fn the_kinds_switch_is_live() {
+    victory_core::settings::check_live("VICTORY_TABLE_CROSS_KINDS", "1", || KINDS.get_bool(), false, true);
 }

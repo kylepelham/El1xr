@@ -1178,6 +1178,7 @@ pub(crate) fn bind_split_line(frames: f64) {
     crate::table_unready::line(frames);
     crate::table_named::line(frames);
     crate::table_cross::line(frames);
+    crate::shared_constants::line(frames);
     crate::buffer_view_memo::line(frames);
     if !bind_split() {
         return;
@@ -5590,9 +5591,9 @@ impl State {
             let cross_key = (std::ptr::from_ref(heap) as usize, host.id(), key);
             if crate::table_cross::on()
                 && !self.fresh_tables.contains_key(&key)
-                && let Some(first) = crate::table_cross::take(&mut self.cross, list, cross_key)
+                && let Some((first, constants)) = crate::table_cross::take(&mut self.cross, list, cross_key)
             {
-                self.fresh_tables.insert(key, (first, None));
+                self.fresh_tables.insert(key, (first, constants.then_some(cbv_epoch)));
             }
             if let Some(&(first, epoch)) = self.fresh_tables.get(&key)
                 && epoch.is_none_or(|e| e == cbv_epoch)
@@ -5891,6 +5892,15 @@ impl State {
                         host.make_null(index);
                     }
                     Some(View::Constant(address, size)) => {
+                        // (`VICTORY_TABLE_SHARED_CONSTANTS`) A copy every list shares.
+                        if crate::shared_constants::on()
+                            && let Some((buffer, gpu, hash)) = crate::shared_constants::place(address, size)
+                            && host.constant_raw_at(index, &buffer, gpu, size)
+                        {
+                            scratch_epoch = scratch_epoch.or(Some(cbv_epoch));
+                            cross.constant(address, size, hash, &buffer);
+                            continue;
+                        }
                         if cbv_fast_on {
                             crate::table_cbv_fast::bind_table_cbv(
                                 self.recording,
@@ -6156,9 +6166,7 @@ impl State {
             views.clear();
             if !deferred {
                 self.fresh_tables.insert(key, (first, scratch_epoch));
-                if scratch_epoch.is_none() {
-                    cross.offer(&mut self.cross, cross_key, first);
-                }
+                cross.offer(&mut self.cross, cross_key, first);
             }
             if plain {
                 let here = std::ptr::from_ref(list) as usize;

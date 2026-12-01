@@ -455,6 +455,9 @@ mod table_uav_ready;
 /// (cpuhot, #469) `VICTORY_TABLE_CROSS_LIST=1`: tables made in one list taken by others.
 #[cfg(windows)]
 mod table_cross;
+/// (cpuhot, #469) `VICTORY_TABLE_SHARED_CONSTANTS=1`: table constants in copies every list shares.
+#[cfg(windows)]
+mod shared_constants;
 /// (cpuhot, #469) `VICTORY_BUFFER_VIEW_MEMO=1`: table buffer views found again without their look-up.
 #[cfg(windows)]
 mod buffer_view_memo;
