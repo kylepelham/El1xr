@@ -3254,16 +3254,18 @@ def test_a_quiet_settled_fps_request_measures_without_the_second_gate(tmp_path, 
         s, _ = serve_server(tmp_path / sub)
         root = tmp_path / sub / "serve"
         game = Game(root)
-        submit(root, script="teleport=1,2,3", measure=10)
+        submit(root, settle="streaming", measure=10)
         s.feed(window(), 30.0)
-        s.feed(game.answer(), 31.0)
-        s.feed(TRAINER_OK, 32.0)
-        for t, mbs in ((34.0, 180.0), (36.0, 60.0), (38.0, 50.0), (40.0, 40.0)):
-            s.feed(ds.format(mbs), t)
+        t = 30.0
+        for mbs in [180.0] * 3 + [60.0] * 12:
+            t += 1.8
+            s.feed(game.answer() + ds.format(mbs), t)
+            if s.job.phase not in ("send", "trainer", "settle"):
+                break
         assert s.job.result.get("settled"), s.job.result
         return s.job
     job = run("a")
-    assert job.phase in ("snap", "measure") and "steady_wait_s" not in job.result, "40 MB/s, quiet by the settle"
+    assert job.phase in ("snap", "measure") and "steady_wait_s" not in job.result, "60 MB/s, quiet by the settle"
     monkeypatch.setenv("ANYXBOXX_GATE_AFTER_QUIET", "1")
     job = run("b")
     assert job.phase in ("snap", "steady"), job.phase
