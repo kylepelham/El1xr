@@ -34,7 +34,9 @@ fn finding(level: Level, what: impl Into<String>, fix: impl Into<String>) -> Fin
 /// or 96 GB of commit (running-gta6.md).
 const RAM_LOW_MB: u64 = 48 * 1024;
 const COMMIT_LOW_MB: u64 = 96 * 1024;
-const COMMIT_NEEDED_MB: u64 = 70 * 1024;
+const COMMIT_NEEDED_MB: u64 = 72 * 1024;
+/// Free commit the game needs to start (Joe, 2026-11-30: 3 GB free at start, a crash 77 s in).
+const FREE_NEEDED_MB: u64 = 30 * 1024;
 const CARD_LOW_MB: u64 = 12 * 1024;
 const DISK_NEEDED_MB: u64 = 30 * 1024;
 const TDR_SECONDS: u32 = 10;
@@ -81,6 +83,13 @@ pub fn findings(pc: &Pc) -> Vec<Finding> {
     } else {
         out.push(finding(Level::Ok, ram, ""));
     }
+    if m.commit_free_mb > 0 && m.commit_free_mb < FREE_NEEDED_MB {
+        out.push(finding(
+            Level::Bad,
+            format!("{} GB of memory free", m.commit_free_mb / 1024),
+            "The game needs about 30 GB free. Close other programs, or end a victory.exe left running in Task Manager.",
+        ));
+    }
 
     match pc.cache_free_mb {
         Some(free) if free < DISK_NEEDED_MB => out.push(finding(
@@ -107,6 +116,19 @@ pub fn findings(pc: &Pc) -> Vec<Finding> {
             "Shader validator (dxil.dll) not found",
             "Only the source's shader tests use it: install the Windows 11 SDK to run them.",
         ));
+    }
+    out
+}
+
+/// The short lines the "This PC" card shows under the card's name: page file too small, not
+/// enough free memory.
+pub fn memory_alerts(m: Memory) -> Vec<String> {
+    let mut out = Vec::new();
+    if m.ram_mb > 0 && m.commit_limit_mb < COMMIT_NEEDED_MB {
+        out.push("Page file too small".to_string());
+    }
+    if m.commit_free_mb > 0 && m.commit_free_mb < FREE_NEEDED_MB {
+        out.push(format!("Only {} GB memory free", m.commit_free_mb / 1024));
     }
     out
 }
@@ -150,6 +172,21 @@ mod tests {
         assert!(f[1].fix.contains("page file"));
         let f = findings(&pc(Some(&card), 32, 80));
         assert_eq!(f[1].level, Level::Warn);
+    }
+
+    /// Joe at start (2026-11-30): 31 GB RAM, a 48.5 GB limit, 3.1 GB free.
+    #[test]
+    fn little_free_memory_and_a_small_page_file_each_get_one_short_line() {
+        let joe = Memory { ram_mb: 31744, commit_limit_mb: 49664, commit_free_mb: 3174 };
+        assert_eq!(memory_alerts(joe), ["Page file too small", "Only 3 GB memory free"]);
+        let card = Adapter { name: "NVIDIA GeForce RTX 4070 Ti SUPER".into(), vendor: VENDOR_NVIDIA, vram_mb: 16376, ..Adapter::default() };
+        let mut p = pc(Some(&card), 31, 48);
+        p.memory = joe;
+        let f = findings(&p);
+        assert!(f.iter().any(|x| x.level == Level::Bad && x.what == "3 GB of memory free"));
+        let fixed = Memory { ram_mb: 31744, commit_limit_mb: 80896, commit_free_mb: 60000 };
+        assert!(memory_alerts(fixed).is_empty());
+        assert!(memory_alerts(Memory::default()).is_empty(), "unread memory says nothing");
     }
 
     #[test]
