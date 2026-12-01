@@ -191,7 +191,7 @@ fn wake() {
 }
 
 /// Blocks the pool let go of, released on the thread.
-fn later(gone: Vec<ID3D12Heap>) {
+pub(super) fn later(gone: Vec<ID3D12Heap>) {
     start();
     let mut mail = lock(&MAIL);
     mail.gone.extend(gone);

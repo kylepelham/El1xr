@@ -1,4 +1,4 @@
-//! `VICTORY_TABLE_PROF=1` (restart; diag, off unless `1`): where the binds' descriptor tables
+//! `VICTORY_TABLE_PROF=1` (live; diag, off unless `1`): where the binds' descriptor tables
 //! time goes (`State::tables`, 72-75 ms of ~100 ms bind CPU a frame summed over the title's
 //! threads in batch 5). One line a second beside the binding line:
 //! `descriptor tables split per frame (VICTORY_TABLE_PROF=1): ...` with
@@ -23,10 +23,11 @@
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
-/// The switch, read once.
+/// The switch (live: a change takes effect at the next table).
+static ON: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_TABLE_PROF");
+
 pub(crate) fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_PROF").is_some_and(|v| v == "1"))
+    ON.get_bool()
 }
 
 #[derive(Clone, Copy)]
@@ -166,7 +167,12 @@ fn text(ms: &[f64; PARTS], n: &[f64; 4], slow: &[f64; 2], floor: f64) -> String 
 
 /// With the frame line (`draw::bind_split_line`).
 pub(crate) fn line(frames: f64) {
-    if !on() || frames <= 0.0 {
+    if !on() {
+        // What was summed before the switch went off is let go, so a later line starts clean.
+        take(1.0);
+        return;
+    }
+    if frames <= 0.0 {
         return;
     }
     LOCAL.with(|cell| {
@@ -209,10 +215,13 @@ mod tests {
     }
 
     #[test]
-    fn off_nothing_is_timed() {
-        // The switch is unset in tests: no clock read, nothing counted.
+    fn off_nothing_is_timed_and_the_switch_takes_effect_when_set_while_running() {
+        // The switch is unset in tests: no clock read, nothing counted. (One test: the live
+        // change below would race the off checks in another.)
         assert!(now().is_none());
         done(P::Made, None);
         assert_eq!(timed_read(|| 7), 7);
+        victory_core::settings::check_live("VICTORY_TABLE_PROF", "1", on, false, true);
+        victory_core::settings::check_live("VICTORY_TABLE_PROF", "1", || now().is_some(), false, true);
     }
 }

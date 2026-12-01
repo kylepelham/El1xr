@@ -77,6 +77,18 @@ pub(super) trait Work: Send + 'static {
     fn run(&mut self) -> Result<(), String>;
     /// After a panic in `run`: signals what it reserved if `run` did not.
     fn rescue(&mut self);
+    /// (`VICTORY_SEND_COALESCE`) Takes `next`, handed over right behind it,
+    /// into this item's run; `Err(next)` when the two cannot go together.
+    fn absorb(&mut self, next: Self) -> Result<(), Self>
+    where
+        Self: Sized,
+    {
+        Err(next)
+    }
+    /// Items `absorb` took into this one.
+    fn absorbed(&self) -> u64 {
+        0
+    }
     /// Ends the run (after the job was booked as done).
     fn failed(what: &str);
 }
@@ -88,7 +100,8 @@ struct State<W> {
     handed: u64,
     /// Jobs the thread is finished with (sent, or failed and signalled).
     done: u64,
-    /// Threads currently waiting in `wait_idle`.
+    /// Threads currently waiting in `wait_idle` (and `wait_done`, with
+    /// `VICTORY_SEND_WAIT_COUNTED`).
     waiters: usize,
 }
 
@@ -100,6 +113,32 @@ const WAITS: usize = 2;
 const WAIT_NS: usize = 3;
 const DISORDER: usize = 4;
 const FAILED: usize = 5;
+
+/// (submitpipe, #480; second audit #7) `VICTORY_SEND_WAIT_COUNTED=1` (Live, off by default):
+/// a wait for a ticket ([`Sender::wait_done`], the Present under `VICTORY_PRESENT_BESIDE`)
+/// counts as a waiter as [`Sender::wait_until`] does. Without it, tile mappings handed over
+/// while a Present waits may join the queued Tiles job it waits for, so the Present also waits
+/// for mappings handed over after it.
+static WAIT_COUNTED: victory_core::settings::Live =
+    victory_core::settings::Live::flag("VICTORY_SEND_WAIT_COUNTED");
+
+/// (submitpipe, #480; speed audit round 5 #15) `VICTORY_PRESENT_TICKET=1` (Live, off by
+/// default): the inline Present (no `VICTORY_PRESENT_BESIDE`) waits for the jobs handed over
+/// before it ([`wait_present`]), not until the queue is empty however much is handed over
+/// during the wait (the next submission's sends, card recordings, relay fetches). Everything
+/// handed over before the Present still goes to the queue ahead of it.
+static PRESENT_TICKET: victory_core::settings::Live =
+    victory_core::settings::Live::flag("VICTORY_PRESENT_TICKET");
+
+/// (submitpipe, #480; speed audit round 5 #5, its safe part) `VICTORY_FETCH_TICKET=1` (Live, off
+/// by default): the relay's fetch of pieces, under `QUEUE_ORDER`, waits for the jobs handed
+/// over before it ([`wait_fetch`]), not for those handed over during the wait. The sends
+/// `QUEUE_ORDER` counts are handed over under that lock (`Host::card_before` holds it until
+/// its lists are handed over), so all of them were handed over before the fetch took it: the
+/// fetch still runs behind sends 1..N and, now always, ahead of every later job. The fetch
+/// holds `QUEUE_ORDER` for less time, which `card_before` waits on.
+static FETCH_TICKET: victory_core::settings::Live =
+    victory_core::settings::Live::flag("VICTORY_FETCH_TICKET");
 
 /// A queue of jobs and the one thread that runs them.
 pub(super) struct Sender<W> {
@@ -165,6 +204,11 @@ impl<W: Work> Sender<W> {
         self.wait_until(crate::tiles::batch_send::on());
     }
 
+    /// [`Sender::wait_idle`], or, with `ticket` on, the jobs handed over before the call only.
+    pub(super) fn wait_before(&self, ticket: &victory_core::settings::Live) {
+        self.wait_until(ticket.get_bool() || crate::tiles::batch_send::on());
+    }
+
     /// Waits for the jobs handed over before the call (`handed_before`, as
     /// `VICTORY_TILES_BATCH_SEND=1` does), or until the queue is empty however
     /// much is handed over meanwhile (without the switch).
@@ -200,9 +244,14 @@ impl<W: Work> Sender<W> {
             return;
         }
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        // (`VICTORY_SEND_WAIT_COUNTED`) Counted, so tile mappings handed over meanwhile do not
+        // join a Tiles job this wait waits for (`hand_over_tiles`).
+        let counted = state.done < ticket && WAIT_COUNTED.get_bool();
+        state.waiters += usize::from(counted);
         while state.done < ticket {
             state = self.idle.wait(state).unwrap_or_else(|e| e.into_inner());
         }
+        state.waiters -= usize::from(counted);
     }
 
     fn worker(&'static self) {
@@ -212,12 +261,19 @@ impl<W: Work> Sender<W> {
         loop {
             let mut job = {
                 let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                loop {
+                let mut job = loop {
                     if let Some(job) = state.jobs.pop_front() {
                         break job;
                     }
                     state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
+                };
+                while let Some(next) = state.jobs.pop_front() {
+                    if let Err(next) = job.absorb(next) {
+                        state.jobs.push_front(next);
+                        break;
+                    }
                 }
+                job
             };
             // Out of order is counted and said, then run anyway: holding it
             // back would leave its fence value unsignalled.
@@ -233,7 +289,12 @@ impl<W: Work> Sender<W> {
                 }
             }
             let count_job = job.is_job();
+            let items = 1 + job.absorbed();
             let began = Instant::now();
+            let probed = crate::present_probe::on();
+            if probed {
+                crate::present_probe::send_began(self.name);
+            }
             let failure = match std::panic::catch_unwind(AssertUnwindSafe(|| job.run())) {
                 Ok(Ok(())) => None,
                 Ok(Err(e)) => Some(e),
@@ -243,11 +304,14 @@ impl<W: Work> Sender<W> {
                 }
             };
             drop(job);
+            if probed {
+                crate::present_probe::send_ended(self.name);
+            }
             if count_job {
-                self.stats[JOBS].fetch_add(1, Ordering::Relaxed);
+                self.stats[JOBS].fetch_add(items, Ordering::Relaxed);
                 self.stats[BUSY_NS].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
-            self.state.lock().unwrap_or_else(|e| e.into_inner()).done += 1;
+            self.state.lock().unwrap_or_else(|e| e.into_inner()).done += items;
             self.idle.notify_all();
             if let Some(what) = failure {
                 self.stats[FAILED].fetch_add(1, Ordering::Relaxed);
@@ -278,6 +342,12 @@ pub(super) struct Job {
     apart: Option<ID3D12CommandList>,
     fence: u64,
     signalled: bool,
+    /// The preparing thread's idle-split marks (`VICTORY_FENCE_TIMELINE`).
+    timeline: Option<crate::timeline::Handed>,
+    /// (`VICTORY_SEND_COALESCE`) Jobs taken along: their lists, sent in the
+    /// same call behind this job's, and their fence values, signalled after
+    /// this job's in order.
+    more: Vec<(Vec<Option<ID3D12CommandList>>, u64)>,
 }
 
 /// A job's steps in order: `record` (the card's lists), then `send` (lists,
@@ -316,11 +386,17 @@ impl Work for Job {
             || {
                 // SAFETY: closed lists (the card's recorded just now); the fence is ours.
                 let sent = unsafe {
-                    host.queue.ExecuteCommandLists(&self.lists);
+                    if self.more.is_empty() {
+                        crate::submit_gap::execute(&host.queue, &self.lists);
+                    } else {
+                        let all = crate::send_coalesce::lists(&self.lists, &self.more);
+                        crate::submit_gap::execute(&host.queue, &all);
+                    }
                     crate::compare_apart::send(&host.queue, &self.apart);
-                    host.queue.Signal(&host.fence, fence)
+                    crate::send_coalesce::signal(&host.queue, &host.fence, fence, &self.more)
                 };
                 signalled.set(true);
+                crate::timeline::adopt(self.timeline.take());
                 host.card_sent();
                 sent.map_err(|e| format!("a submission sent ahead could not be followed by a signal ({e})"))
             },
@@ -336,9 +412,31 @@ impl Work for Job {
 
     fn rescue(&mut self) {
         if !self.signalled {
-            // SAFETY: our queue and fence; the value was reserved for this job.
-            let _ = unsafe { self.host.queue.Signal(&self.host.fence, self.fence) };
+            // SAFETY: our queue and fence; the values were reserved for these jobs.
+            let _ = unsafe { crate::send_coalesce::signal(&self.host.queue, &self.host.fence, self.fence, &self.more) };
         }
+    }
+
+    fn absorb(&mut self, next: Self) -> Result<(), Self> {
+        let last = self.more.last().map_or(self.fence, |m| m.1);
+        let lists = self.lists.len() + self.more.iter().map(|m| m.0.len()).sum::<usize>();
+        let alone = |j: &Job| j.card.is_none() && j.apart.is_none() && j.more.is_empty();
+        if !crate::send_coalesce::may(self.more.len(), lists + next.lists.len())
+            || !alone(&next)
+            || self.card.is_some()
+            || self.apart.is_some()
+            || next.fence <= last
+            || !std::ptr::eq(self.host, next.host)
+        {
+            return Err(next);
+        }
+        crate::send_coalesce::taken();
+        self.more.push((next.lists, next.fence));
+        Ok(())
+    }
+
+    fn absorbed(&self) -> u64 {
+        self.more.len() as u64
     }
 
     fn failed(what: &str) {
@@ -351,13 +449,16 @@ impl Work for Job {
 enum SendItem {
     Submit(Job),
     Tiles(Vec<crate::tiles::batch_send::Op>),
+    /// (`VICTORY_PRELUDE_SEND=1`) A prelude to record, handed over ahead of
+    /// the submission whose lists include it.
+    Prelude(super::prelude_send::Record),
 }
 
 impl Work for SendItem {
     fn fence(&self) -> Option<u64> {
         match self {
             SendItem::Submit(job) => job.fence(),
-            SendItem::Tiles(_) => None,
+            SendItem::Tiles(_) | SendItem::Prelude(_) => None,
         }
     }
 
@@ -372,12 +473,27 @@ impl Work for SendItem {
                 crate::tiles::batch_send::run_batch(ops);
                 Ok(())
             }
+            SendItem::Prelude(record) => record.run(),
         }
     }
 
     fn rescue(&mut self) {
         if let SendItem::Submit(job) = self {
             job.rescue();
+        }
+    }
+
+    fn absorb(&mut self, next: Self) -> Result<(), Self> {
+        match (self, next) {
+            (SendItem::Submit(job), SendItem::Submit(next)) => job.absorb(next).map_err(SendItem::Submit),
+            (_, next) => Err(next),
+        }
+    }
+
+    fn absorbed(&self) -> u64 {
+        match self {
+            SendItem::Submit(job) => job.absorbed(),
+            SendItem::Tiles(_) | SendItem::Prelude(_) => 0,
         }
     }
 
@@ -429,6 +545,17 @@ impl Sender<SendItem> {
 
 static SEND: Sender<SendItem> = Sender::new("victory-send");
 
+/// (`VICTORY_PRELUDE_SEND=1`) Hands `record` to the thread, which records it
+/// before anything handed over after it; recorded here if the thread could
+/// not be made. `Err` with the run's failure when that recording failed.
+pub(super) fn record_prelude(record: super::prelude_send::Record) -> Result<(), String> {
+    super::prelude_send::handed(record.list());
+    match SEND.hand_over(SendItem::Prelude(record)) {
+        Ok(()) => Ok(()),
+        Err(mut item) => item.run(),
+    }
+}
+
 /// With the switch, for the host every run has: `note` (what is noted as
 /// submitted at `fence`), then `lists` and `apart` handed to the thread,
 /// which sends them and signals `fence`; true. False with nothing done
@@ -455,6 +582,8 @@ pub(super) fn send_ahead(
         apart: apart.take(),
         fence,
         signalled: false,
+        timeline: crate::timeline::hand(),
+        more: Vec::new(),
     };
     let carded = job.card.is_some();
     match SEND.hand_over(SendItem::Submit(job)) {
@@ -493,6 +622,33 @@ pub(crate) fn wait_idle() {
     SEND.wait_idle();
 }
 
+/// [`wait_idle`] for the inline Present (`VICTORY_PRESENT_TICKET`).
+pub(crate) fn wait_present() {
+    SEND.wait_before(&PRESENT_TICKET);
+}
+
+/// [`wait_idle`] for the relay's fetch under `QUEUE_ORDER` (`VICTORY_FETCH_TICKET`).
+pub(crate) fn wait_fetch() {
+    SEND.wait_before(&FETCH_TICKET);
+}
+
+/// (pacing #427, `VICTORY_PRESENT_PROBE`) Jobs handed to `victory-send` and not finished yet;
+/// the host queue's fence: the value the card has reached and the last one signalled. The jobs
+/// are `u64::MAX` when the queue's lock is held (the probe's watchdog must not wait on it).
+pub(crate) fn probe() -> (u64, u64, u64) {
+    let outstanding = match SEND.state.try_lock() {
+        Ok(state) => state.handed.saturating_sub(state.done),
+        Err(std::sync::TryLockError::Poisoned(e)) => e.get_ref().handed.saturating_sub(e.get_ref().done),
+        Err(std::sync::TryLockError::WouldBlock) => u64::MAX,
+    };
+    let Some(host) = super::host() else {
+        return (outstanding, 0, 0);
+    };
+    // SAFETY: our fence.
+    let reached = unsafe { host.fence.GetCompletedValue() };
+    (outstanding, reached, host.submitted_fence.load(Ordering::Acquire))
+}
+
 /// (`VICTORY_PRESENT_BESIDE`) The jobs handed over so far, for [`wait_ticket`].
 pub(crate) fn ticket() -> u64 {
     SEND.handed()
@@ -520,6 +676,7 @@ pub(super) fn line(frames: f64) {
         return;
     }
     let frames = frames.max(1.0);
+    crate::send_coalesce::line(frames);
     tracing::info!(
         "submissions sent by a thread of their own per frame (VICTORY_SEND_THREAD=1): {:.1} jobs, {:.2} ms in the sends on it, \
          {:.2} ms waited for it in {:.1} waits before other work went to the queue, {} out of order, {} failed",

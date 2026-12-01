@@ -1,5 +1,5 @@
-//! `VICTORY_BIND_FAST_HASH=1` (restart; off unless `1`): the hash maps a bind touches use a
-//! multiply-rotate hash of their keys instead of SipHash.
+//! `VICTORY_BIND_FAST_HASH` (restart; on unless `0`): the hash maps a bind touches use a
+//! multiply-rotate hash of their keys instead of SipHash. `=0` puts SipHash back.
 //!
 //! The title's recording threads spend ~100 ms a frame (summed) binding ~9,300 draws
 //! (`binding draws and dispatches per frame`), 72-75 ms of it in descriptor tables. In the
@@ -16,6 +16,14 @@
 //! it), so what is bound and recorded is the same. The hash is rustc-hash 2's (add, multiply,
 //! and a rotation at the end so the low bits a map indexes by come from the well-mixed high
 //! bits of the product: aligned addresses would otherwise share their low bits).
+//!
+//! (quickresume #533, round 8) On by default: in the house_spawn profile after the settings
+//! fix, hashing was 4.6% of the CPU samples of our threads, most of it these maps with SipHash
+//! (`Deferred::refresh_key`, `State::tables`, `shadow::lookup`) and the view cache's shards.
+//! No map here is iterated into output: `fresh_tables` is only `retain`ed, `San::ranges` takes
+//! up to 8 keys for a log line, tests sort what they read. SipHash's random keys made every
+//! iteration order differ per process already. Not resistant to chosen collisions: the keys
+//! are addresses and counts of a local title, with nobody to choose them.
 
 use std::collections::hash_map::{DefaultHasher, RandomState};
 use std::hash::{BuildHasher, Hasher};
@@ -24,9 +32,9 @@ use std::hash::{BuildHasher, Hasher};
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("VICTORY_BIND_FAST_HASH").is_some_and(|v| v == "1");
-        if on {
-            tracing::info!("the maps a bind asks hash their keys with a multiply-rotate hash, not SipHash (VICTORY_BIND_FAST_HASH=1)");
+        let on = std::env::var_os("VICTORY_BIND_FAST_HASH").is_none_or(|v| v != "0");
+        if !on {
+            tracing::info!("the maps a bind asks hash their keys with SipHash (VICTORY_BIND_FAST_HASH=0)");
         }
         on
     })

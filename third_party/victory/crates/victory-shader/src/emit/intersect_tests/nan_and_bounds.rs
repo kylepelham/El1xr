@@ -55,7 +55,7 @@ fn build_words(words: &[u32]) -> Result<(HostShader, resource::Resources), Shade
 }
 
 #[test]
-fn nan_inactive_lanes_miss_boxes_and_triangles_without_clamping_nan_inverse() {
+pub(super) fn nan_inactive_lanes_miss_boxes_and_triangles_without_clamping_nan_inverse() {
     let _one = crate::emit::valu_tests::ONE_AT_A_TIME
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -206,7 +206,7 @@ fn nan_inactive_lanes_miss_boxes_and_triangles_without_clamping_nan_inverse() {
 }
 
 #[test]
-fn descriptor_box_grow_and_size_bounds_match_reference_on_gpu_and_warp() {
+pub(super) fn descriptor_box_grow_and_size_bounds_match_reference_on_gpu_and_warp() {
     let _one = crate::emit::valu_tests::ONE_AT_A_TIME
         .lock()
         .unwrap_or_else(|e| e.into_inner());

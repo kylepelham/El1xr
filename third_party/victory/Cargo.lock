@@ -654,6 +654,7 @@ dependencies = [
  "blake3",
  "clap",
  "memchr",
+ "tempfile",
  "tracing",
  "victory-core",
  "victory-game",
@@ -663,6 +664,7 @@ dependencies = [
  "victory-pe",
  "victory-shader",
  "walkdir",
+ "windows-sys",
 ]
 
 [[package]]
@@ -676,6 +678,37 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "victory-cpu-hot"
+version = "0.1.0"
+dependencies = [
+ "victory-cpu-kernels",
+]
+
+[[package]]
+name = "victory-cpu-kernels"
+version = "0.1.0"
+
+[[package]]
+name = "victory-engine"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "clap",
+ "memchr",
+ "tracing",
+ "victory-core",
+ "victory-game",
+ "victory-gpu",
+ "victory-hle",
+ "victory-loader",
+ "victory-pe",
+ "victory-shader",
+ "walkdir",
+ "windows-sys",
 ]
 
 [[package]]
@@ -700,7 +733,9 @@ dependencies = [
  "tempfile",
  "tracing",
  "victory-core",
+ "victory-cpu-kernels",
  "victory-formats",
+ "victory-menu-abi",
  "victory-pipeline",
  "victory-shader",
  "windows",
@@ -743,6 +778,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "victory-menu-abi"
+version = "0.1.0"
+
+[[package]]
+name = "victory-menu-hot"
+version = "0.1.0"
+dependencies = [
+ "victory-menu-abi",
+]
+
+[[package]]
 name = "victory-pe"
 version = "0.1.0"
 dependencies = [
@@ -770,6 +816,13 @@ dependencies = [
  "windows",
  "windows-sys",
  "zlib-rs",
+]
+
+[[package]]
+name = "victory-shader-hot"
+version = "0.1.0"
+dependencies = [
+ "victory-shader",
 ]
 
 [[package]]

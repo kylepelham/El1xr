@@ -504,6 +504,12 @@ fn all_untimed(ops: Vec<Op>) -> Vec<(Op, u8)> {
         over = batch.over.1.wait(over).unwrap_or_else(|e| e.into_inner());
     }
     drop(over);
+    // (auditfix #506) Off the line: with no worker to drop it (none started), every
+    // batch would stay there for good.
+    pool.batches
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|b| !Arc::ptr_eq(b, &batch));
     // Every op is done; a worker may still hold the batch for a moment, so
     // the ops are taken out of it rather than unwrapped.
     batch
@@ -517,4 +523,20 @@ fn all_untimed(ops: Vec<Op>) -> Vec<(Op, u8)> {
             (op, how.load(Ordering::Acquire))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod line_tests {
+    use super::*;
+
+    /// (auditfix #506) A batch is off the line once its caller has it back.
+    #[test]
+    fn a_done_batch_leaves_the_line() {
+        super::super::tests::THREADS.with(|t| t.set(Some(4)));
+        let before = pool().batches.lock().unwrap().len();
+        let done = all_untimed(vec![Op::Unmap(0, 0), Op::Unmap(0, 0), Op::Unmap(0, 0)]);
+        super::super::tests::THREADS.with(|t| t.set(None));
+        assert_eq!(done.len(), 3);
+        assert!(pool().batches.lock().unwrap().len() <= before);
+    }
 }

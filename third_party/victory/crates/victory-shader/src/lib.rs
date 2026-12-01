@@ -10,7 +10,9 @@ pub mod bvh;
 pub mod dxbc;
 pub mod dxil;
 pub mod emit;
+mod empty_loop_guard;
 pub mod gfx10;
+pub mod hot;
 pub mod io;
 pub mod ir;
 mod lane_split;
@@ -19,6 +21,9 @@ pub mod native;
 pub mod resource;
 pub mod spill;
 pub mod structure;
+/// (memcut #190) The source fingerprint `build.rs` works out (tested here).
+#[cfg(test)]
+mod source_key;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};

@@ -96,6 +96,25 @@ fn max_copies_for(hba: bool) -> u32 {
     }
 }
 
+/// Numbered copies whose start is not on 16 bytes: `VICTORY_BVH_WIDE=2`'s
+/// 16-byte node loads assume there are none.
+static UNALIGNED: AtomicU64 = AtomicU64::new(0);
+
+/// Says a numbered copy that starts off 16 bytes (the first four, then
+/// every 64th).
+fn note_unaligned(start: u64, len: u64) {
+    if start.is_multiple_of(16) {
+        return;
+    }
+    let n = UNALIGNED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 4 || n.is_multiple_of(64) {
+        tracing::warn!(
+            "title memory by address: copy {n} not on 16 bytes at {start:#x} ({len} bytes); \
+             VICTORY_BVH_WIDE=2 would read its nodes misaligned (bvh wide align)"
+        );
+    }
+}
+
 /// Cached GPU addresses for lock-free [`ready_buffers`] fast path.
 static DIR_GPU: AtomicU64 = AtomicU64::new(0);
 static FAULTS_GPU: AtomicU64 = AtomicU64::new(0);
@@ -147,6 +166,9 @@ struct Memory {
     per_list_flag: Vec<bool>,
     /// Last frame on which all non-`per_list` copies were refreshed.
     per_frame_refreshed: u64,
+    /// Parallel to `copies`: the frame each was last refreshed for a list's
+    /// first draw (`crate::bvh_refresh_once`).
+    refreshed_frame: Vec<u64>,
     /// Last frame on which the `VICTORY_HEAP_BUFFER_ADDRESS=1` summary logged.
     hba_last_log: u64,
     /// Per host view heap (by address): the first slot of its run, and how
@@ -211,6 +233,7 @@ impl Memory {
             per_list: Vec::new(),
             per_list_flag: Vec::new(),
             per_frame_refreshed: u64::MAX,
+            refreshed_frame: Vec::new(),
             hba_last_log: 0,
             heaps: HashMap::new(),
             frame: u64::MAX,
@@ -283,11 +306,13 @@ impl Memory {
         self.copies.push(shadow.clone());
         let n = self.copies.len() - 1;
         self.added_frame.push(frame);
+        self.refreshed_frame.push(u64::MAX);
         self.per_list_flag.push(per_list);
         if per_list {
             self.per_list.push(n);
         }
         let (s, l) = shadow.span();
+        note_unaligned(s, l);
         let written = crate::bvh_declare::on() && crate::bvh_declare::cells().span_written(s, l);
         self.generation += u64::from(written);
         self.written_at.push(if written { self.generation } else { 0 });
@@ -585,6 +610,28 @@ pub(crate) fn premap(addresses: &[u64]) {
     }
 }
 
+/// (`VICTORY_BVH_GEOMETRY`, `crate::bvh_issue66`) The pages of `ranges`
+/// (address, bytes) get their copies now, brought up to date by the next
+/// draw that reads title memory by address.
+pub(crate) fn premap_ranges(ranges: &[(u64, u64)]) {
+    let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        *guard = Memory::new();
+    }
+    let Some(m) = guard.as_mut() else {
+        return;
+    };
+    let before = m.copies.len();
+    for &(at, len) in ranges.iter().filter(|r| r.0 != 0 && r.1 != 0) {
+        for page in at / PAGE..=at.saturating_add(len - 1) / PAGE {
+            m.map(page * PAGE);
+        }
+    }
+    if m.copies.len() > before {
+        m.premapped = m.premapped.min(before);
+    }
+}
+
 /// (`VICTORY_BVH_DECLARE_OUTPUTS`, `crate::bvh_declare`) The builder hook
 /// names every range of a build (`named`) and which of them it writes
 /// (`outputs`: destination, scratch); copies already numbered around an
@@ -677,7 +724,7 @@ pub(crate) fn ready(
     constants: &[u32],
     writes: bool,
 ) -> Option<Ready> {
-    let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = crate::lock_waits::lock(&MEMORY, crate::lock_waits::Which::Memory);
     if guard.is_none() {
         *guard = Memory::new();
     }
@@ -689,6 +736,9 @@ pub(crate) fn ready(
         m.take_faults();
         if crate::bvh_declare::on() && frame.is_multiple_of(SAY_EVERY) {
             say(m);
+        }
+        if crate::bvh_refresh_once::on() && frame.is_multiple_of(SAY_EVERY) {
+            crate::bvh_refresh_once::say(SAY_EVERY);
         }
         m.maybe_say_hba(frame);
     }
@@ -733,14 +783,28 @@ pub(crate) fn ready(
         let prev_seen = list.memory_ready.seen.load(Ordering::Relaxed) as usize;
         m.refresh_for_list(list, frame, first_read, prev_seen.min(numbered));
     } else {
+        let once = crate::bvh_refresh_once::on();
+        if once && first_read {
+            crate::bvh_refresh_once::list(writes);
+        }
+        let mut counted = [0u64; 2];
         for (n, shadow) in m.copies.iter().enumerate() {
             let (start, len) = shadow.span();
-            if first_read || n >= numbered {
+            if (first_read || n >= numbered)
+                && crate::bvh_refresh_once::refresh(once, n >= numbered, m.refreshed_frame[n], frame)
+            {
+                m.refreshed_frame[n] = frame;
+                counted[0] += 1;
                 shadow.refresh(list, start, len);
+            } else if first_read {
+                counted[1] += 1;
             }
             if writes && !outputs && (first_write || n >= numbered) {
                 shadow.gpu_writes(list, start, len);
             }
+        }
+        if once {
+            crate::bvh_refresh_once::copies(counted[0], counted[1]);
         }
     }
     for n in declare {

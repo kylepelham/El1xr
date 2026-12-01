@@ -70,6 +70,10 @@ fn parse_keep(raw: Option<&str>) -> usize {
 /// `VICTORY_SKIP_WC_KEEP=<bytes>`: declared ranges of at most this many bytes
 /// are still fetched back even when inside write-combining title memory.
 pub(crate) fn keep_bytes() -> usize {
+    // (`VICTORY_SKIP_WC_FLOOR`) A floor set live stands instead.
+    if let Some(keep) = crate::wc_floor::keep() {
+        return keep;
+    }
     static KEEP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *KEEP.get_or_init(|| parse_keep(std::env::var("VICTORY_SKIP_WC_KEEP").ok().as_deref()))
 }
@@ -170,13 +174,18 @@ pub(crate) fn skip_back(declared: (usize, usize), bytes: u64) -> bool {
         return false;
     }
     let keep = keep_bytes();
-    if declared.1.saturating_sub(declared.0) <= keep {
-        return false;
-    }
+    let small = declared.1.saturating_sub(declared.0) <= keep;
     let wc = {
         let reservations = RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner());
         all_wc_in(&reservations, &[declared])
     };
+    // (`VICTORY_SKIP_WC_FLOOR`) Counted by size: what a floor would leave.
+    if wc {
+        crate::wc_floor::note(declared, !small);
+    }
+    if small {
+        return false;
+    }
     if wc {
         let n = SKIPPED[0].fetch_add(1, Ordering::Relaxed) + 1;
         let b = SKIPPED[1].fetch_add(bytes, Ordering::Relaxed) + bytes;
@@ -228,6 +237,20 @@ mod tests {
         assert!(!all_wc_in(&map, &[(0x10000, 0x10000)]));
         assert!(!all_wc_in(&map, &[(usize::MAX - 8, 1)]));
         assert!(!all_wc_in(&map, &[(usize::MAX - 8, usize::MAX)]));
+    }
+
+    /// (`VICTORY_SKIP_WC_FLOOR=1024`) A write-combined range of 1 KiB or more stays on the
+    /// card, one under it (an exposure value) comes back.
+    #[test]
+    fn a_floor_leaves_what_is_as_big_as_it() {
+        let base = 16 << 20;
+        let map = BTreeMap::from([(base, reservation(8 << 20, 0x404))]);
+        let keep = crate::wc_floor::keep_of(1024).unwrap();
+        assert!(!should_skip_in(&map, (base, base + 256), keep));
+        assert!(!should_skip_in(&map, (base, base + 1023), keep));
+        assert!(should_skip_in(&map, (base, base + 1024), keep));
+        assert!(should_skip_in(&map, (base, base + 65_536), keep));
+        assert!(!should_skip_in(&map, (base, base + 65_536), DEFAULT_KEEP_BYTES));
     }
 
     #[test]

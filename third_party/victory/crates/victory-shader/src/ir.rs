@@ -1117,6 +1117,11 @@ fn skips_left_out(p: &Program, deep: bool) -> Vec<(usize, usize, Vec<bool>)> {
         if crate::loop_skips::keeps(p, &inside) {
             return None;
         }
+        // a loop that, entered with no lane, never ends (`VICTORY_EMPTY_LOOP_GUARD=1`)
+        let guard = crate::empty_loop_guard::mode();
+        if guard > 0 && crate::empty_loop_guard::stalls(p, &inside, first, guard == 1) {
+            return None;
+        }
         // the join sees no scalar the region changed
         let join = &p.blocks[target];
         let empty = if deep && p.blocks[first].exit == Exit::Jump(target) {
@@ -2034,6 +2039,46 @@ mod tests {
             .iter()
             .filter(|b| b.insts.last().is_some_and(|i| i.name() == "s_cbranch_execz"))
             .count()
+    }
+
+    /// After foxhound PR #70 (Yoshi-233, GPL-3.0): a loop under the skip that, entered with
+    /// no lane, never ends.
+    #[test]
+    fn an_empty_wave_keeps_its_skip_around_a_loop_that_can_reach_the_watchdog() {
+        let vcc = 0x7D88_0000; // v_cmp_gt_u32 vcc, s0, v0
+        let until_any_lane = skip(&[vcc, 0xBF86_FFFE], &[]); // s_cbranch_vccz to the compare
+        let while_any_lane = skip(&[vcc, 0xBF87_FFFE], &[]); // s_cbranch_vccnz to the compare
+        let from_inactive_lane = skip(
+            &[
+                0x7E0C_0500, // v_readfirstlane_b32 s6, v0
+                0x8106_8106, // s_add_i32 s6, s6, 1
+                0xBF03_0006, // s_cmp_ge_i32 s6, s0
+                0xBF84_FFFD, // s_cbranch_scc0 to the increment
+            ],
+            &[],
+        );
+        let off = without_skips(&until_any_lane, false);
+        assert!(off.is_some(), "VICTORY_EMPTY_LOOP_GUARD=0: as before, the skip is left out");
+        crate::empty_loop_guard::with(2, || {
+            empty_wave_cases(&until_any_lane, &while_any_lane, &from_inactive_lane)
+        });
+        // `1`: only the loop proven to go round with no lane keeps its skip.
+        crate::empty_loop_guard::with(1, || {
+            for deep in [false, true] {
+                assert!(without_skips(&until_any_lane, deep).is_none(), "vccz loop, deep={deep}");
+                assert!(without_skips(&from_inactive_lane, deep).is_some(), "scalar loop, deep={deep}");
+                assert!(without_skips(&while_any_lane, deep).is_some(), "vccnz loop, deep={deep}");
+            }
+        });
+    }
+
+    fn empty_wave_cases(until_any_lane: &Program, while_any_lane: &Program, from_inactive_lane: &Program) {
+        for deep in [false, true] {
+            assert!(without_skips(until_any_lane, deep).is_none(), "vccz loop, deep={deep}");
+            assert!(without_skips(from_inactive_lane, deep).is_none(), "scalar loop, deep={deep}");
+            // With no active lane the comparison clears VCC, so this body runs once.
+            assert_eq!(skips(&without_skips(while_any_lane, deep).expect("safe to enter")), 0);
+        }
     }
 
     #[test]

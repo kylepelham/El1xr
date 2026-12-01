@@ -106,7 +106,7 @@ def test_a_json_plan_with_its_own_order_and_default_bench_options(tmp_path):
         ({"sets": {"on": {}, "off": {}}, "baseline": "x"}, "baseline"),
         ({"sets": {"on": {"VICTORY_X": [1]}, "off": {}}}, "string, number or boolean"),
         ({"sets": {"../on": {}, "off": {}}, "order": ["off"]}, "usable name"),
-        ({"sets": {"on": {}, "off": {}}, "profile": "lto"}, "profile: one of release, release-lto, not 'lto'"),
+        ({"sets": {"on": {}, "off": {}}, "profile": "lto"}, "profile: one of release, release-lto, release-dev, not 'lto'"),
         ({"sets": {"on": {"profile": "diag"}, "off": {}}}, "sets.on.profile: one of"),
     ],
 )
@@ -259,6 +259,19 @@ def test_snaps_set_the_switch_and_clear_an_earlier_runs_pictures(tmp_path):
     args = dev.build_parser().parse_args(["bench", "--snap-every", "15"])
     assert args.snap_every == 15.0
     assert dev.build_parser().parse_args(["bench"]).snap_every == 0.0
+
+
+def test_capture_counts_only_its_own_pngs(tmp_path):
+    dev = load_dev()
+    cap_dir = tmp_path / "cap_same"
+    dev.fresh_cap_dir(cap_dir)
+    (cap_dir / "frame-0001.png").write_bytes(b"old")
+    (cap_dir / "menu").mkdir()
+    (cap_dir / "menu" / "keep.png").write_bytes(b"x")
+    (cap_dir / "notes.txt").write_text("x", encoding="utf-8")
+    dev.fresh_cap_dir(cap_dir)
+    assert list(cap_dir.glob("*.png")) == []
+    assert sorted(p.name for p in cap_dir.iterdir()) == ["menu", "notes.txt"]
 
 
 def test_menu_selftest_sends_its_grabs_to_the_snap_folder_and_turns_the_menu_on(tmp_path):
@@ -568,7 +581,12 @@ def test_build_and_bench_take_a_release_family_profile(tmp_path, monkeypatch, ca
     assert steps[-1][0][1][:4] == ["cargo", "build", "--profile", "release-lto"]
     assert "--features" not in steps[-1][0][1]
     assert "DEV build PASS profile=release-lto" in capsys.readouterr().out
+    monkeypatch.setattr(dev.dev_buildprofile, "default_profile", lambda root: "release")
     assert dev.main(["build"]) == 0 and steps[-1][0][1][:3] == ["cargo", "build", "--release"]
+    monkeypatch.setattr(dev.dev_buildprofile, "default_profile", lambda root: "release-dev")
+    assert dev.main(["build"]) == 0 and steps[-1][0][1][:4] == ["cargo", "build", "--profile", "release-dev"]
+    assert "victory-engine" in steps[-1][0][1], "victory_engine.dll beside victory.exe, as for release"
+    assert dev.main(["build", "--release"]) == 0 and steps[-1][0][1][:3] == ["cargo", "build", "--release"]
     assert dev.main(["build", "--profile", "release"]) == 0 and steps[-1][0][1][:3] == ["cargo", "build", "--release"]
     with pytest.raises(SystemExit):
         dev.main(["build", "--profile", "release-lto", "--diag"])

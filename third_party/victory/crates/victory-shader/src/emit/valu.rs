@@ -3,7 +3,7 @@
 
 use super::{
     Attr, Bin, Cast, FIRST_HALF, Fields, HashSet, HwStage, Inst, Lower, MaskData, NULL, Operand,
-    Reg, V, Val, Why, flags, need, pred, uniform_all, uniform_lane,
+    Reg, V, Val, Why, flags, hi_v, need, pred, uniform_all, uniform_lane,
 };
 
 impl Lower<'_> {
@@ -94,7 +94,7 @@ impl Lower<'_> {
                 };
                 let (lo, hi) = self.split64(r);
                 self.write(inst, Reg::V(reg), lo, guard);
-                self.write(inst, Reg::V(reg + 1), hi, guard);
+                self.write(inst, hi_v(reg)?, hi, guard);
                 if let Some(Operand::Scalar { code, .. }) = v.carry
                     && let Some(w) = inst.write(Reg::S(code))
                 {
@@ -125,7 +125,7 @@ impl Lower<'_> {
                 };
                 let (lo, hi) = self.split64(r);
                 self.write(inst, Reg::V(reg), lo, guard);
-                self.write(inst, Reg::V(reg + 1), hi, guard);
+                self.write(inst, hi_v(reg)?, hi, guard);
                 Ok(())
             }
             "v_cubeid_f32" | "v_cubesc_f32" | "v_cubetc_f32" | "v_cubema_f32" => {
@@ -983,7 +983,7 @@ impl Lower<'_> {
             Ok(l.join64(lo, hi))
         };
         match op {
-            Operand::Vector { reg, .. } => pair(self, Reg::V(reg), Reg::V(reg + 1)),
+            Operand::Vector { reg, .. } => pair(self, Reg::V(reg), hi_v(reg)?),
             Operand::Scalar { code, .. } if code != NULL => {
                 pair(self, Reg::S(code), Reg::S(code + 1))
             }

@@ -30,7 +30,7 @@ SETTINGS_EXPERT = SETTINGS_TABLE.with_name("expert.rs")
 
 # The release-family cargo profiles (third_party/victory/Cargo.toml) `bench`, `train` and the launcher can run;
 # `diag` stays its own flag (it also needs the diagnostics feature).
-RELEASE_PROFILES = ("release", "release-lto")
+RELEASE_PROFILES = ("release", "release-lto", "release-dev")
 
 
 def victory_exe(repo_root: Path, diag: bool = False, profile: str = "release") -> Path:

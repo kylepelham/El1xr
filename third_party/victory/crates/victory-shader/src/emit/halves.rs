@@ -277,13 +277,18 @@ impl<'a> Lower<'a> {
     /// history (seen on NVIDIA as black blobs on faces and in the air).
     /// Supersedes `nan_guard` on those sites when enabled; part of the shader
     /// cache key. `VICTORY_NAN_SCRUB_INF=1`: an infinity is held at ±65504
-    /// instead ([`Lower::scrub_holding_infinity`]).
+    /// instead ([`Lower::scrub_holding_infinity`]); `VICTORY_NAN_SCRUB_BITS`: tested on the
+    /// bits, infinities kept with `nan` ([`Lower::scrub_on_bits`]).
     pub(super) fn scrub_nan(&mut self, f: V) -> V {
         if !nan_scrub() {
             return f;
         }
         if super::hdr_hold::scrub_holds_infinity() {
             return self.scrub_holding_infinity(f);
+        }
+        let bits = super::hdr_hold::scrub_bits();
+        if bits != super::hdr_hold::ScrubBits::Off {
+            return self.scrub_on_bits(f, bits);
         }
         // NaN or an infinity: |f| >= inf, unordered (true for NaN too).
         let c = self.cur;
@@ -294,14 +299,28 @@ impl<'a> Lower<'a> {
         self.s.m.select(c, bad, zero, f)
     }
 
+    /// `f` or 0 where it is NaN; an infinity kept (`VICTORY_WATER_KEEP_INF`,
+    /// [`super::keep_inf`]).
+    pub(super) fn scrub_nan_only(&mut self, f: V) -> V {
+        let c = self.cur;
+        let bad = self.s.m.cmp(c, pred::UNO, f, f);
+        let zero = self.s.m.f32(0);
+        self.s.m.select(c, bad, zero, f)
+    }
+
     /// `count` dwords from raw buffer `h` starting at byte address `addr`.
+    /// `VICTORY_CONST_WIDE_LOADS=1` ([`super::super::shader::constants_wide`]): up to four
+    /// dwords per load, one bounds-checked load where there were four.
     pub(super) fn raw_dwords(&mut self, h: V, addr: V, count: u32) -> Vec<V> {
         let c = self.cur;
+        let width = if super::super::shader::constants_wide() { 4 } else { 1 };
         let mut out = Vec::with_capacity(count as usize);
-        for k in 0..count {
+        let mut k = 0;
+        while k < count {
+            let n = width.min(count - k);
             let off = self.s.m.i32(4 * k);
             let a = self.s.m.bin(c, Bin::Add, addr, off);
-            let mask = self.s.m.i8(1);
+            let mask = self.s.m.i8((1u8 << n) - 1);
             let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
             let r = self.s.op(
                 c,
@@ -311,9 +330,12 @@ impl<'a> Lower<'a> {
                 139,
                 &[h, a, u, mask, al],
             );
-            let x = self.s.m.extract(c, r, 0);
-            let x = self.as_int(x);
-            out.push(x);
+            for j in 0..n {
+                let x = self.s.m.extract(c, r, j);
+                let x = self.as_int(x);
+                out.push(x);
+            }
+            k += n;
         }
         out
     }
@@ -362,6 +384,44 @@ impl<'a> Lower<'a> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_FAST_LEGACY_MUL: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// (`VICTORY_FAST_LEGACY_MUL=1`, XaviFortes/VIctory-RDNA `3fcc41e9`) Emits
+/// plain IEEE `fmul` / `fma` for `v_mul_legacy_f32` and `v_mad_legacy_f32`
+/// instead of the D3D9 `0 * inf = 0` + denorm-flush guard chains.
+pub(crate) fn fast_legacy_mul() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_FAST_LEGACY_MUL.with(|c| c.get()) {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_FAST_LEGACY_MUL").is_ok_and(|v| v == "1")
+    })
+}
+
+/// `VICTORY_LEGACY_MUL_MIN=1` (off by default): [`Lower::legacy_mul`] tests both factors for
+/// zero with one `min(|a|, |b|) < 2^-126` instead of two exponent masks and an or. Same
+/// results (NaN, infinity, subnormal and signed zero cases included); part of the translation.
+pub(super) fn legacy_mul_min() -> bool {
+    #[cfg(test)]
+    if let Some(on) = LEGACY_MUL_MIN_HERE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_LEGACY_MUL_MIN").is_ok_and(|v| v.trim() == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone: [`legacy_mul_min`].
+    pub(crate) static LEGACY_MUL_MIN_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 impl<'a> Lower<'a> {
     /// `0 × anything = 0`, as in D3D9. As on RDNA2, a denormal operand counts
     /// as zero, so the test is on the exponent bits rather than a float
@@ -374,8 +434,19 @@ impl<'a> Lower<'a> {
             return self.s.m.f32(0);
         }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
-        if a == b {
+        if a == b || fast_legacy_mul() {
             return m;
+        }
+        if legacy_mul_min() {
+            // min(|a|, |b|) below the smallest normal: a factor is zero or subnormal. D3D's
+            // min gives the other operand for one NaN, so NaN times 0 still tests zero; two
+            // NaNs compare unordered and keep the product.
+            let (fa, fb) = (self.unary(6, a), self.unary(6, b));
+            let least = self.binary(36, fa, fb);
+            let normal = self.s.m.f32(0x0080_0000);
+            let z = self.s.m.cmp(c, pred::OLT, least, normal);
+            let zero = self.s.m.f32(0);
+            return self.s.m.select(c, z, zero, m);
         }
         let exp = self.s.m.i32(0x7F80_0000);
         let izero = self.s.m.i32(0);
@@ -414,6 +485,12 @@ impl<'a> Lower<'a> {
     pub(super) fn legacy_fmad(&mut self, a: V, b: V, acc: V) -> V {
         let zero_factor = self.s.m.const_f32_bits(a).is_some_and(|bits| bits & 0x7F80_0000 == 0)
             || self.s.m.const_f32_bits(b).is_some_and(|bits| bits & 0x7F80_0000 == 0);
+        if fast_legacy_mul() {
+            if zero_factor {
+                return acc;
+            }
+            return self.fmad(a, b, acc);
+        }
         let acc = self.ftz(acc);
         let c = self.cur;
         let zero = self.s.m.f32(0);
@@ -509,6 +586,7 @@ fn control_regions(st: &Structured, skip_wide: bool) -> Option<Vec<(usize, Vec<b
         }
     }
     let mut regions = Vec::new();
+    let bodies = super::lane_loops::on().then(|| super::lane_loops::bodies(&succ));
     for (d, e) in st.exits.iter().enumerate() {
         let LaneExit::Branch { when, .. } = *e else { continue };
         // (a branch each host wave takes for itself separates the halves of a console wave)
@@ -517,17 +595,9 @@ fn control_regions(st: &Structured, skip_wide: bool) -> Option<Vec<(usize, Vec<b
         {
             continue; // a wave-wide or uniform branch: all lanes go the same way
         }
-        // blocks reachable from the lane branch that do not post-dominate it
-        let mut seen = vec![false; n];
-        let mut stack: Vec<usize> = succ[d].clone();
-        while let Some(b) = stack.pop() {
-            if seen[b] || pdom[d][b / 64] >> (b % 64) & 1 == 1 {
-                continue;
-            }
-            seen[b] = true;
-            stack.extend(succ[b].iter().copied());
-        }
-        regions.push((d, seen));
+        // blocks reachable from the lane branch that do not post-dominate it (and with
+        // `VICTORY_LANE_LOOP_REGIONS=1` the loops it splits, [`super::lane_loops`])
+        regions.push((d, super::lane_loops::region(&succ, &pdom, d, bodies.as_deref())));
     }
     Some(regions)
 }

@@ -20,6 +20,23 @@ thread_local! {
     pub(in crate::emit) static FORCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`partial_group`] for this thread.
+    pub(in crate::emit) static PARTIAL_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_MASK_PARTIAL_GROUP=1` (off by default; part of the translation):
+/// [`Lower::mask_by_writer_partial`].
+pub fn partial_group() -> bool {
+    #[cfg(test)]
+    if let Some(on) = PARTIAL_HERE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_MASK_PARTIAL_GROUP").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// Whether such masks are lowered (`VICTORY_MASK_ELSEWHERE=1`).
 pub fn on() -> bool {
     #[cfg(test)]
@@ -43,6 +60,40 @@ impl Lower<'_> {
         {
             return None;
         }
+        self.number_by_writer(v)
+    }
+
+    /// (`VICTORY_MASK_PARTIAL_GROUP=1`) A mask holding lanes outside EXEC, read as a number in
+    /// a group whose last console wave is partial (96 threads: lanes 96..127 do not exist), with
+    /// two host waves exchanging their halves: the number its scalar writer makes of its
+    /// operands, each read as the console holds it (a missing host wave's half is 0), where
+    /// every lane runs the writer's block. `s_not_b64 vcc` then sets the missing lanes' bits
+    /// and `s_andn2_b64 exec, vcc` does not, as on the console; the whole-wave ballot set
+    /// neither (trustno1-coder/VIctory-NVIDIA issue #3916).
+    pub(super) fn mask_by_writer_partial(&mut self, v: Value) -> Option<V> {
+        if !partial_group()
+            || self.mask_data != MaskData::Console
+            || self.twin.is_some()
+            || self.exchange.is_none()
+            || self.local
+        {
+            return None;
+        }
+        let crate::native::StageIo::Cs(cs) = &self.x.native.io else {
+            return None;
+        };
+        let threads: u32 = cs.threads.iter().product();
+        if threads.is_multiple_of(64) {
+            return None;
+        }
+        let b = *self.def_block.get(&v)?;
+        if !self.all_lanes(b) {
+            return None;
+        }
+        self.number_by_writer(v)
+    }
+
+    fn number_by_writer(&mut self, v: Value) -> Option<V> {
         let b = *self.def_block.get(&v)?;
         let inst = self.x.p.blocks[b]
             .insts

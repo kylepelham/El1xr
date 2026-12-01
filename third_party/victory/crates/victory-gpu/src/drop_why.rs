@@ -121,7 +121,7 @@ static FRAMES_AT: AtomicU64 = AtomicU64::new(0);
 /// Whether reasons are noted: counted here, or kept by the flicker
 /// catcher.
 fn noting() -> bool {
-    on() || crate::flicker_catch::on() || crate::skin_watch::on()
+    on() || crate::flicker_catch::on() || crate::skin_watch::on() || crate::mirror_watch::on()
 }
 
 /// Why the draw or dispatch being prepared on this thread failed: the reason noted, else the

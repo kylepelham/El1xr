@@ -53,6 +53,9 @@ pub(crate) struct Slot {
     presents: AtomicU64,
     /// Its cycles at the last line.
     cycles: AtomicU64,
+    /// Running sums of its binding and write-fault microseconds (`ours_by_thread`).
+    bind_total: AtomicU64,
+    fault_total: AtomicU64,
 }
 
 impl Slot {
@@ -67,6 +70,8 @@ impl Slot {
             closes: AtomicU64::new(0),
             presents: AtomicU64::new(0),
             cycles: AtomicU64::new(0),
+            bind_total: AtomicU64::new(0),
+            fault_total: AtomicU64::new(0),
         }
     }
 }
@@ -138,6 +143,9 @@ pub(crate) fn credit(phase: Phase, micros: u64) {
     }
     if let Some(slot) = slot() {
         slot.phase_us[phase as usize].fetch_add(micros, Relaxed);
+        if phase as usize == Phase::Bind as usize {
+            slot.bind_total.fetch_add(micros, Relaxed);
+        }
     }
 }
 
@@ -187,12 +195,34 @@ pub(crate) fn fault_end(began: Option<Instant>) {
         (TITLE, Some(slot)) => {
             slot.faults.fetch_add(1, Relaxed);
             slot.fault_us.fetch_add(us, Relaxed);
+            slot.fault_total.fetch_add(us, Relaxed);
         }
         _ => {
             OTHER_FAULTS[0].fetch_add(1, Relaxed);
             OTHER_FAULTS[1].fetch_add(us, Relaxed);
         }
     }
+}
+
+/// (`crate::thread_top`) Each title thread's binding and write-fault microseconds since the last
+/// call (title path on), by thread id.
+pub(crate) fn ours_by_thread() -> Vec<(u32, u64, u64)> {
+    static LAST: Mutex<Vec<(u32, u64, u64)>> = Mutex::new(Vec::new());
+    let slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let now: Vec<(u32, u64, u64)> = slots
+        .iter()
+        .map(|s| (s.tid, s.bind_total.load(Relaxed), s.fault_total.load(Relaxed)))
+        .collect();
+    let out = now
+        .iter()
+        .map(|&(t, b, f)| {
+            let (pb, pf) = last.iter().find(|l| l.0 == t).map_or((0, 0), |l| (l.1, l.2));
+            (t, b.saturating_sub(pb), f.saturating_sub(pf))
+        })
+        .collect();
+    *last = now;
+    out
 }
 
 /// One thread's counts over a window.
@@ -231,6 +261,17 @@ pub(crate) fn chosen(mut all: Vec<Taken>) -> Vec<Taken> {
     }
     out
 }
+
+/// The threads that ran most (the title's workers that record lists), busiest first: the
+/// frame waits on the slowest of them before the closer can submit. `BUSIEST` of them.
+pub(crate) fn busiest(all: &[Taken]) -> Vec<Taken> {
+    let mut by_cpu: Vec<Taken> = all.iter().filter(|t| t.cpu_us > 0).cloned().collect();
+    by_cpu.sort_by(|a, b| b.cpu_us.cmp(&a.cpu_us).then(a.tid.cmp(&b.tid)));
+    by_cpu.truncate(BUSIEST);
+    by_cpu
+}
+
+const BUSIEST: usize = 6;
 
 /// One thread's part of the line, per frame over `frames` frames of `frame_us` each.
 pub(crate) fn part(t: &Taken, frames: f64, frame_us: f64) -> String {
@@ -328,6 +369,10 @@ pub(crate) fn line(frames: f64, frame_ms: f64) {
     }
     let [other_faults, other_us] = [0, 1].map(|i| OTHER_FAULTS[i].swap(0, Relaxed));
     let busy = all.iter().filter(|t| t.cpu_us > 0).count();
+    let workers: Vec<String> = busiest(&all)
+        .iter()
+        .map(|t| part(t, frames, frame_ms * 1000.0))
+        .collect();
     let threads: Vec<String> = chosen(all)
         .iter()
         .map(|t| part(t, frames, frame_ms * 1000.0))
@@ -348,6 +393,30 @@ pub(crate) fn line(frames: f64, frame_ms: f64) {
         other_faults as f64 / frames,
         ms(other_us),
         threads.join("; "),
+    );
+    tracing::info!(
+        "title path busiest threads per frame (VICTORY_TITLE_PATH=1): frame {:.1} ms; {}",
+        frame_ms,
+        workers.join("; "),
+    );
+    // Taken here: their own line (watch.rs) prints only off the launcher's VICTORY_WATCH_RESERVATION=1.
+    let a = crate::fence::asked_taken();
+    let w = crate::frame::waits_taken();
+    tracing::info!(
+        "title path waits per frame (VICTORY_TITLE_PATH=1): fence events {:.2} asked for a value already reached, {:.2} for one not yet reached, \
+         set {:.1} ms after asked (summed); frame waits on a tick {:.2} origin ({:.1} ms slept) and {:.2} other ({:.1} ms), timed out {:.2} origin \
+         ({:.1} ms) and {:.2} other ({:.1} ms)",
+        a[0] as f64 / frames,
+        a[1] as f64 / frames,
+        ms(a[2]),
+        w[0] as f64 / frames,
+        ms(w[4]),
+        w[1] as f64 / frames,
+        ms(w[5]),
+        w[2] as f64 / frames,
+        ms(w[6]),
+        w[3] as f64 / frames,
+        ms(w[7]),
     );
 }
 
