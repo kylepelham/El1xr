@@ -562,8 +562,10 @@ fn library() -> Option<&'static Library> {
             if let (Some(d), Some(cap)) = (DIR.get(), super::library_cap::cap()) {
                 super::library_cap::at_open(d, &[LIBRARY_FILE, NEXT_FILE], cap);
             }
+            let opening = std::time::Instant::now();
             let blob = DIR.get().map_or(Blob::None, |d| Blob::of(d));
             let library = open(&device, blob);
+            super::boot_waits::opened(opening.elapsed());
             if library.is_none() {
                 tracing::warn!("no host pipeline library: pipelines are not kept");
             }
@@ -744,12 +746,15 @@ pub(crate) fn pipeline(
         MADE.fetch_add(1, Ordering::Relaxed);
         return create();
     }
+    let open_part = super::boot_waits::part(super::boot_waits::OPEN);
     let Some(library) = library() else {
         MADE.fetch_add(1, Ordering::Relaxed);
         return create();
     };
+    drop(open_part);
     let began = std::time::Instant::now();
     let loaded = {
+        let _part = super::boot_waits::part(super::boot_waits::LOAD);
         let _all = one_call();
         let _one = same_name(name);
         let _call = call("load", name);
@@ -771,6 +776,7 @@ pub(crate) fn pipeline(
     };
     // Compiled outside any lock: compiles take up to seconds.
     let pso = {
+        let _part = super::boot_waits::part(super::boot_waits::CREATE);
         let _call = call("make", name);
         create()?
     };

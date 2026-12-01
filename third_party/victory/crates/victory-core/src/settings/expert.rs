@@ -40,6 +40,7 @@ pub(super) const EXPERT: &[(&str, Apply)] = &[
     ("VICTORY_BOOT_KEEP_DXIL", Apply::Restart),
     ("VICTORY_BOOT_OFFLOAD", Apply::Restart),
     ("VICTORY_BOOT_PROF", Apply::Restart),
+    ("VICTORY_BOOT_WAITS", Apply::Restart),
     ("VICTORY_BUFFER_FORMAT_CHECK", Apply::Live),
     ("VICTORY_BUFFER_VIEW_MEMO", Apply::Live),
     ("VICTORY_BVH_BARRIER", Apply::Restart),
