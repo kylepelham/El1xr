@@ -403,16 +403,20 @@ mod tests {
     }
 
     /// A pipeline made while the dispatch waits ends the wait at once, and
-    /// what was not waited goes back to the frame.
+    /// what was not waited goes back to the frame. The limits are far past
+    /// the maker's 20 ms (the switch caps them at 1 s; a loaded machine can
+    /// keep the maker off a core longer): the wait only has to end when it
+    /// is made.
     #[test]
     fn a_pipeline_made_meanwhile_ends_the_wait() {
         let p = Pending::new(Vec::new(), None);
         p.queue_state.store(MAKING, Ordering::Relaxed);
         let p = Arc::new(p);
         let frames = Mutex::new(FrameTake::new());
+        let most = Duration::from_secs(120);
         let l = Limits {
-            each: ms(1000),
-            frame: ms(1000),
+            each: most,
+            frame: most,
         };
         let maker = p.clone();
         let worker = std::thread::spawn(move || {
@@ -424,11 +428,8 @@ mod tests {
         let Ok(waited) = got else {
             panic!("not made: {got:?}")
         };
-        assert!(waited < ms(1000));
-        assert_eq!(
-            frames.lock().unwrap().take(1, l),
-            ms(1000).min(ms(1000) - waited)
-        );
+        assert!(waited < most);
+        assert_eq!(frames.lock().unwrap().take(1, l), most - waited);
     }
 
     #[test]

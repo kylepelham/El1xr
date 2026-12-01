@@ -308,10 +308,13 @@ mod tests {
         // starved machine.
         let bound = Duration::from_secs(60);
         let woke = loop {
+            // Whether it had finished is read before what it saw: a daemon that notes its stop
+            // and exits between the two reads is not taken for one that exited without it.
+            let finished = handle.is_finished();
             if let Some(woke) = *super::STOPPED.lock().unwrap_or_else(|e| e.into_inner()) {
                 break woke;
             }
-            assert!(!handle.is_finished(), "mute daemon exited without seeing its stop");
+            assert!(!finished, "mute daemon exited without seeing its stop");
             assert!(start.elapsed() < bound, "mute daemon did not wake on stop");
             std::thread::sleep(Duration::from_millis(1));
         };

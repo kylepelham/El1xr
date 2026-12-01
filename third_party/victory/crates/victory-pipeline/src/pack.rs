@@ -792,6 +792,14 @@ mod tests {
         assert_eq!(second.get(&key(3)), None);
         drop(first);
         drop(second);
+        // The first's writer thread wakes every 250 ms and holds the pack meanwhile: if it held
+        // it at `drop(first)`, the lock goes when that thread lets go (a moment, or longer on a
+        // loaded machine), not here. A third opener after that writes.
+        let gave_up = Instant::now() + Duration::from_secs(60);
+        while writer_lock(tmp.path()).is_none() {
+            assert!(Instant::now() < gave_up, "the first's lock outlived it by 60 s");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let third = Pack::open(tmp.path(), 1 << 30).unwrap();
         assert!(!third.stats().read_only);
         assert_eq!(third.get(&key(3)), Some(payload(3, 64)));

@@ -197,7 +197,9 @@ mod tests {
     /// The child's first line: it has started and goes on to wait at `pause`.
     const READY: &str = "freezeguard-child-ready";
     /// ERROR_PARTIAL_COPY: a read of a process still starting (or changing) came back short.
-    const PARTIAL_COPY: &str = "(os error 299)";
+    /// `MiniDumpWriteDump` leaves it as an HRESULT (0x8007012B), which reads as a negative
+    /// os error; other calls leave the plain code.
+    const PARTIAL_COPY: [&str; 2] = ["(os error 299)", "(os error -2147024597)"];
 
     /// A dump of `pid`, again on a short read for at most 60 s: a loaded machine (the train
     /// gate beside builds) slows the child's start and its memory moves under the reads.
@@ -205,7 +207,7 @@ mod tests {
         let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
         loop {
             match minidump(pid, path) {
-                Err(e) if e.contains(PARTIAL_COPY) && std::time::Instant::now() < until => {
+                Err(e) if PARTIAL_COPY.iter().any(|c| e.contains(c)) && std::time::Instant::now() < until => {
                     std::thread::sleep(std::time::Duration::from_millis(200));
                 }
                 said => return said,

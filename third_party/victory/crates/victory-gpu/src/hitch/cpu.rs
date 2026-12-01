@@ -87,11 +87,33 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    /// The bounds are those of a thread that has the core to itself. On a
-    /// machine busy building, the spinning thread is raised above the
-    /// builds (they run below normal) and the spin is measured again, up to
-    /// five times, until one spin had its core; the sleeping thread's bound
-    /// holds under any load.
+    /// Spins until this thread has run `target` on its core, by the wall
+    /// clock read back to back: a gap over 50 us between two reads is time
+    /// the thread was off its core (another thread ran), and is not counted.
+    /// A loaded machine only makes the spin longer; at most 60 s of wall time.
+    fn run_for(target: Duration) -> Duration {
+        let gave_up = Instant::now() + Duration::from_secs(60);
+        let mut ran = Duration::ZERO;
+        let mut last = Instant::now();
+        while ran < target {
+            let now = Instant::now();
+            assert!(now < gave_up, "the spin ran {ran:?} of {target:?} in 60 s");
+            let gap = now - last;
+            if gap < Duration::from_micros(50) {
+                ran += gap;
+            }
+            last = now;
+            std::hint::spin_loop();
+        }
+        ran
+    }
+
+    /// A thread that ran 60 ms laps about 60,000 us, however long the wall
+    /// clock took to give it those 60 ms (the spin counts only the time it
+    /// had its core, see `run_for`); a sleeping thread laps little under any
+    /// load. The spinning thread is raised above the builds (they run below
+    /// normal), and the rate of the counter (`ticks_per_us`, two reads that
+    /// a preemption between them throws off) is given up to five spins.
     #[test]
     fn a_busy_thread_laps_its_wall_time_and_a_sleeping_one_little() {
         use windows_sys::Win32::System::Threading::{SetThreadPriority, THREAD_PRIORITY_HIGHEST};
@@ -103,19 +125,16 @@ mod tests {
             assert_eq!(lap(), None);
             let mut spins = Vec::new();
             for _ in 0..5 {
-                let spin = Instant::now();
-                while spin.elapsed() < Duration::from_millis(60) {
-                    std::hint::spin_loop();
-                }
+                let ran = run_for(Duration::from_millis(60));
                 let busy = lap().unwrap();
-                spins.push(busy);
+                spins.push((busy, ran.as_micros()));
                 if (40_000..=90_000).contains(&busy) {
                     break;
                 }
             }
             assert!(
-                spins.iter().any(|busy| (40_000..=90_000).contains(busy)),
-                "busy {spins:?} us"
+                spins.iter().any(|(busy, _)| (40_000..=90_000).contains(busy)),
+                "busy, ran {spins:?} us"
             );
             std::thread::sleep(Duration::from_millis(60));
             let idle = lap().unwrap();

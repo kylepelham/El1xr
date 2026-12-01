@@ -15,6 +15,12 @@ use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
 use windows_sys::Win32::System::Threading::{CreateThread, INFINITE, WaitForSingleObject};
 
+/// The images this binary attaches detach when it exits, within a deadline that ends the
+/// process with exit code 1 (after every test passed) when a loaded machine outlasts it.
+fn exit_unhurried() {
+    victory_loader::set_detach_deadline(std::time::Duration::from_secs(120));
+}
+
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..")
 }
@@ -98,6 +104,7 @@ fn host(dll: &str, name: &str) -> Option<usize> {
 
 #[test]
 fn loads_binds_and_calls_probe() {
+    exit_unhurried();
     let dll = build_probe();
     let original = std::fs::read(&dll).unwrap();
     let prepared = prepare(&original).unwrap();
@@ -248,6 +255,7 @@ fn loads_binds_and_calls_probe() {
 
 #[test]
 fn maps_a_title_dll_the_title_loads_itself() {
+    exit_unhurried();
     let title_dir = tempfile::tempdir().unwrap();
     let cache = tempfile::tempdir().unwrap();
     // Any real DLL will do; it imports only host DLLs, which are not in the folder.

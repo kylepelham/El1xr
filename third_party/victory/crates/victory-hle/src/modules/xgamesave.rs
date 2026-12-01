@@ -196,6 +196,12 @@ fn read_held(path: &Path) -> std::io::Result<Vec<u8>> {
         match std::fs::read(path) {
             Err(e) if tries < 20 && e.raw_os_error().is_some_and(|c| HELD.contains(&c)) => {
                 tries += 1;
+                #[cfg(test)]
+                tests::FOUND_HELD.with_borrow_mut(|f| {
+                    if let Some(f) = f {
+                        f();
+                    }
+                });
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
             done => return done,
@@ -1029,20 +1035,32 @@ mod tests {
     use super::*;
     use crate::modules::xgameruntime::method;
 
+    thread_local! {
+        /// Run by `read_held` on this thread each time it finds the file held, before it waits
+        /// to try again.
+        pub(super) static FOUND_HELD: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
     /// (auditfix #506) A manifest another program holds for a moment is read once it lets go.
+    /// The holder lets go when the read has found it held (not after a time a loaded machine
+    /// can outlast the read's tries by).
     #[cfg(windows)]
     #[test]
     fn a_manifest_held_for_a_moment_is_read() {
         use std::os::windows::fs::OpenOptionsExt;
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(MANIFEST), manifest("c", "d", &["b"])).unwrap();
-        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(dir.path().join(MANIFEST)).unwrap();
-        let free = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(200));
-            drop(held);
-        });
+        let mut held = Some(std::fs::OpenOptions::new().read(true).share_mode(0).open(dir.path().join(MANIFEST)).unwrap());
+        let found = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = found.clone();
+        FOUND_HELD.set(Some(Box::new(move || {
+            seen.set(seen.get() + 1);
+            drop(held.take());
+        })));
         let got = load(dir.path());
-        free.join().unwrap();
+        FOUND_HELD.set(None);
+        assert!(found.get() >= 1, "found held, then read");
         assert_eq!(got.unwrap(), Some(("c".into(), "d".into(), vec!["b".into()])));
     }
 

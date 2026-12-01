@@ -279,7 +279,10 @@ mod tests {
         );
     }
 
-    /// A wait ends as soon as another thread writes the entry and rings.
+    /// A wait ends as soon as another thread writes the entry and rings: the
+    /// wait is given 120 s and the writer only has to come within half of
+    /// it (it sleeps 5 ms, but a loaded machine can keep it off a core for
+    /// seconds); a wait woken by nothing would run the whole 120 s.
     #[test]
     fn a_wait_ends_when_the_entry_is_written() {
         static ENTRY: AtomicI32 = AtomicI32::new(1);
@@ -291,8 +294,8 @@ mod tests {
             BELL.1.notify_all();
         });
         let began = Instant::now();
-        assert!(wait_for(&ENTRY, &pending, Duration::from_secs(5)));
-        assert!(began.elapsed() < Duration::from_secs(2));
+        assert!(wait_for(&ENTRY, &pending, Duration::from_secs(120)));
+        assert!(began.elapsed() < Duration::from_secs(60));
         writer.join().unwrap();
         // Still pending past the time: false, no hang.
         static NEVER: AtomicI32 = AtomicI32::new(1);

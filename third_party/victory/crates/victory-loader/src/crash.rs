@@ -1166,27 +1166,37 @@ mod tests {
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY,
             PAGE_READWRITE, VirtualAlloc, VirtualFree,
         };
-        // SAFETY: reserves four pages of ours and commits three of them;
-        // nothing reads or writes them.
-        let base = unsafe {
-            let base = VirtualAlloc(std::ptr::null(), 0x4000, MEM_RESERVE, PAGE_NOACCESS);
-            assert!(!base.is_null());
-            let page = |i: usize, protect| {
-                let at = base.cast::<u8>().add(i * 0x1000).cast();
-                assert!(!VirtualAlloc(at, 0x1000, MEM_COMMIT, protect).is_null());
+        // Released memory is free until another thread of the process maps something there
+        // (the tests beside this one allocate): a release whose pages were taken again before
+        // the look is tried anew, at most 20 times.
+        let mut taken_again = Vec::new();
+        while taken_again.len() < 20 {
+            // SAFETY: reserves four pages of ours and commits three of them;
+            // nothing reads or writes them.
+            let base = unsafe {
+                let base = VirtualAlloc(std::ptr::null(), 0x4000, MEM_RESERVE, PAGE_NOACCESS);
+                assert!(!base.is_null());
+                let page = |i: usize, protect| {
+                    let at = base.cast::<u8>().add(i * 0x1000).cast();
+                    assert!(!VirtualAlloc(at, 0x1000, MEM_COMMIT, protect).is_null());
+                };
+                page(1, PAGE_READONLY);
+                page(2, PAGE_READWRITE | PAGE_GUARD);
+                page(3, PAGE_NOACCESS);
+                base as usize
             };
-            page(1, PAGE_READONLY);
-            page(2, PAGE_READWRITE | PAGE_GUARD);
-            page(3, PAGE_NOACCESS);
-            base as usize
-        };
-        assert_eq!(memory_at(base + 8), "reserved, never committed");
-        assert_eq!(memory_at(base + 0x1008), "read-only");
-        assert_eq!(memory_at(base + 0x2008), "a guard page");
-        assert_eq!(memory_at(base + 0x3008), "no access");
-        // SAFETY: releases the reservation made above.
-        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
-        assert_eq!(memory_at(base + 8), "nothing mapped there");
+            assert_eq!(memory_at(base + 8), "reserved, never committed");
+            assert_eq!(memory_at(base + 0x1008), "read-only");
+            assert_eq!(memory_at(base + 0x2008), "a guard page");
+            assert_eq!(memory_at(base + 0x3008), "no access");
+            // SAFETY: releases the reservation made above.
+            unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+            match memory_at(base + 8) {
+                free if free == "nothing mapped there" => break,
+                other => taken_again.push(other),
+            }
+        }
+        assert!(taken_again.len() < 20, "released pages read as {taken_again:?}");
         assert_eq!(memory_at(0), "nothing mapped there");
         assert_eq!(memory_at(usize::MAX), "outside the address space");
         // This test's own code: an image page, named by its module.

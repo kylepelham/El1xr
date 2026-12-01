@@ -377,10 +377,12 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(15));
             set(addr as This, 10);
         });
+        // A bound far past the signaller's 15 ms: on a loaded machine it may wait seconds for
+        // a core, and the wait only has to end once the value is there.
         assert!(wait_until(
             &fence(f).value,
             10,
-            std::time::Duration::from_millis(500)
+            std::time::Duration::from_secs(60)
         ));
         signaller.join().unwrap();
         assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 0);

@@ -1103,6 +1103,12 @@ impl ChangeBudget {
     /// Whether one more `CHANGE` line fits this second's budget; reports the
     /// previous second's dropped lines into `out` when the second rolls over.
     fn allow(&mut self, out: &mut Vec<String>) -> bool {
+        self.allow_within(change_logs_per_second(), out)
+    }
+
+    /// [`ChangeBudget::allow`] with `budget` lines a second (tests: not the live setting, which
+    /// another test changes meanwhile).
+    fn allow_within(&mut self, budget: u64, out: &mut Vec<String>) -> bool {
         if self.second != self.budget_second {
             if self.second_dropped > 0 {
                 out.push(format!(
@@ -1114,7 +1120,7 @@ impl ChangeBudget {
             self.second_changes = 0;
             self.second_dropped = 0;
         }
-        if self.second_changes < change_logs_per_second() {
+        if self.second_changes < budget {
             self.second_changes += 1;
             true
         } else {
@@ -1915,7 +1921,7 @@ mod tests {
         // A whole run's worth of changes early on (the old per-run cap was 4,000).
         for second in 0..20 {
             t.second = second;
-            let logged = (0..1000).filter(|_| t.allow(&mut out)).count() as u64;
+            let logged = (0..1000).filter(|_| t.allow_within(CHANGE_LOGS_PER_SECOND, &mut out)).count() as u64;
             assert_eq!(logged, CHANGE_LOGS_PER_SECOND);
         }
         assert_eq!(out.len(), 19);
@@ -1923,12 +1929,12 @@ mod tests {
         // A later second (the watch window that matters) gets its own budget.
         out.clear();
         t.second = 140;
-        assert!(t.allow(&mut out));
+        assert!(t.allow_within(CHANGE_LOGS_PER_SECOND, &mut out));
         assert_eq!(out, ["pixel watch: change budget: second=19 logged=400 dropped=600"]);
         // A quiet second reports nothing when it rolls over.
         out.clear();
         t.second = 141;
-        assert!(t.allow(&mut out));
+        assert!(t.allow_within(CHANGE_LOGS_PER_SECOND, &mut out));
         assert!(out.is_empty());
     }
 

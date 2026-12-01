@@ -61,15 +61,22 @@ static WAITS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// A stripe, locked: tried first, and only a lock that is held elsewhere waited for, timed.
 fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    WAITS[0].fetch_add(1, Relaxed);
+    locked_counted(m, &WAITS, || ())
+}
+
+/// [`locked`] counted in `waits`; `found_held` runs once the try found the lock held, before
+/// the wait (tests: the holder lets go only then).
+fn locked_counted<'a, T>(m: &'a Mutex<T>, waits: &[AtomicU64; 3], found_held: impl FnOnce()) -> MutexGuard<'a, T> {
+    waits[0].fetch_add(1, Relaxed);
     match m.try_lock() {
         Ok(g) => g,
         Err(TryLockError::Poisoned(e)) => e.into_inner(),
         Err(TryLockError::WouldBlock) => {
+            found_held();
             let began = std::time::Instant::now();
             let g = m.lock().unwrap_or_else(|e| e.into_inner());
-            WAITS[1].fetch_add(1, Relaxed);
-            WAITS[2].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+            waits[1].fetch_add(1, Relaxed);
+            waits[2].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
             g
         }
     }
@@ -366,20 +373,26 @@ mod tests {
         assert!(all.get(count as usize - 1).is_some());
     }
 
-    /// A stripe another thread holds is waited for, and the wait counted; one free is not.
+    /// A stripe another thread holds is waited for, and the wait counted; one free is not. The
+    /// holder lets go only once the waiter has found the stripe held (no sleep to race), and the
+    /// counts are the test's own (other tests take stripes at the same time).
     #[test]
     fn a_held_stripe_is_waited_for_and_counted() {
         let made = std::sync::Arc::new(Made::with_stripes(64, 4));
+        let waits = std::sync::Arc::new([const { AtomicU64::new(0) }; 3]);
+        drop(locked_counted(&made.stripes[1], &waits, || panic!("a free stripe is not waited for")));
+        assert_eq!(waits.each_ref().map(|c| c.load(Relaxed)), [1, 0, 0]);
         let held = made.lock_of(1).unwrap();
-        let other = made.clone();
+        let (found, found_held) = std::sync::mpsc::channel();
+        let (other, counts) = (made.clone(), waits.clone());
         let waiter = std::thread::spawn(move || {
-            let before = WAITS[1].load(Relaxed);
-            drop(other.lock_of(5).unwrap());
-            WAITS[1].load(Relaxed) > before
+            // Slot 5's stripe (`lock_of(5)`): 5 % 4 = 1.
+            drop(locked_counted(&other.stripes[1], &counts, || found.send(()).unwrap()));
         });
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        found_held.recv().expect("the waiter finds stripe 1 held");
         drop(held);
-        assert!(waiter.join().unwrap(), "the wait on stripe 1 is counted");
-        assert!(WAITS[0].load(Relaxed) > 0);
+        waiter.join().unwrap();
+        let [taken, waited, _] = waits.each_ref().map(|c| c.load(Relaxed));
+        assert_eq!((taken, waited), (2, 1), "the wait on stripe 1 is counted");
     }
 }

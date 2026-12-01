@@ -6,7 +6,7 @@
 //! callbacks, then a DLL's `DllMain`.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -86,8 +86,15 @@ unsafe extern "C" {
 static EXITING: AtomicBool = AtomicBool::new(false);
 
 /// How long title images may take to detach before the process ends anyway
-/// (a thread ended while holding a lock their detach code wants).
-const DETACH_DEADLINE: Duration = Duration::from_secs(5);
+/// (a thread ended while holding a lock their detach code wants), in ms.
+static DETACH_DEADLINE_MS: AtomicU64 = AtomicU64::new(5_000);
+
+/// Sets how long the exit may take to end the other threads and detach the title images
+/// before it ends the process with exit code 1 (5 s unless set). Tests on a loaded machine
+/// give it longer: their exit is not what they test.
+pub fn set_detach_deadline(deadline: Duration) {
+    DETACH_DEADLINE_MS.store(deadline.as_millis() as u64, Ordering::SeqCst);
+}
 
 /// Process exit (the CRT's `exit`, which titles call), in `ExitProcess`'s
 /// order: the title's exit functions have run; every other thread ends
@@ -118,11 +125,12 @@ extern "C" fn detach_all() {
     // needs the heap and the log writer's lock.
     // Its thread id, set when it runs its own code; 0 until then.
     static WATCHDOG: AtomicU32 = AtomicU32::new(0);
-    drop(std::thread::spawn(|| {
+    let deadline = Duration::from_millis(DETACH_DEADLINE_MS.load(Ordering::SeqCst));
+    drop(std::thread::spawn(move || {
         // SAFETY: a plain query of the calling thread.
         let id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
         WATCHDOG.store(id, Ordering::SeqCst);
-        std::thread::sleep(DETACH_DEADLINE);
+        std::thread::sleep(deadline);
         end_process();
     }));
     // Its start (loader notices, Rust's thread set-up) is done only when
@@ -133,7 +141,7 @@ extern "C" fn detach_all() {
     let waiting = Instant::now();
     let watchdog = loop {
         match WATCHDOG.load(Ordering::SeqCst) {
-            0 if waiting.elapsed() >= DETACH_DEADLINE => end_process(),
+            0 if waiting.elapsed() >= deadline => end_process(),
             0 => std::thread::yield_now(),
             id => break id,
         }
