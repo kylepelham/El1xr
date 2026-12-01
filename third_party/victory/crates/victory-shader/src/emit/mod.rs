@@ -86,6 +86,7 @@
 mod bitcode;
 mod container;
 mod denorm;
+mod key_normal;
 pub mod glass_record;
 pub(crate) mod glass_splice;
 pub(crate) mod shadow_splice;
@@ -328,14 +329,12 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.extend_from_slice(env!("VICTORY_SHADER_SOURCE_HASH").as_bytes());
     out.push(u8::from(cfg!(feature = "diagnostics")));
     out.push(u8::from(cfg!(debug_assertions)));
-    for name in env!("VICTORY_SHADER_SWITCHES").split(',').filter(|n| !n.is_empty()) {
-        out.extend_from_slice(name.as_bytes());
-        out.push(b'=');
-        if let Some(value) = std::env::var_os(name) {
-            out.extend_from_slice(value.as_encoded_bytes());
-        }
-        out.push(0);
-    }
+    // (hotswap) A translation under an overlay is keyed by the overlay's values.
+    let get = |name: &str| match crate::hot::var(name) {
+        Some(value) => Some(std::ffi::OsString::from(value.unwrap_or_default())),
+        None => std::env::var_os(name),
+    };
+    key_normal::switches(&mut out, get, key_normal::on());
     out.extend_from_slice(&lower::host_max_wave().to_le_bytes());
     out.extend_from_slice(&shader::view_heap_limit().to_le_bytes());
     // (heapcap) only when set: translations made without it keep their key
@@ -817,7 +816,7 @@ pub fn wave_collapse() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_WAVE_COLLAPSE").is_ok_and(|v| v.trim() == "1"))
+    crate::hot::flag("VICTORY_WAVE_COLLAPSE", &ON, |v| v.is_some_and(|v| v.trim() == "1"))
 }
 
 #[cfg(test)]

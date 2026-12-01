@@ -118,10 +118,28 @@ impl Reader<'_> {
     }
 }
 
+/// `VICTORY_BCPACK_BC7_FIX=1`: the BC7 dictionary is read with all 32 index
+/// slots in order ([`Tables::parse_with`]). Read by whoever builds the
+/// tables, and by any store that keeps decoded texture bytes across runs.
+pub fn bc7_fix_from_env() -> bool {
+    std::env::var_os("VICTORY_BCPACK_BC7_FIX").is_some_and(|v| v == "1")
+}
+
 impl Tables {
     /// The tables VIctory ships with.
     pub fn builtin() -> Result<Tables, Error> {
-        Tables::parse(include_bytes!("bcpack-tables.bin"))
+        Tables::builtin_with(false)
+    }
+
+    /// The shipped tables, the BC7 dictionary read as [`Tables::parse_with`].
+    pub fn builtin_with(bc7_all_slots: bool) -> Result<Tables, Error> {
+        Tables::parse_with(include_bytes!("bcpack-tables.bin"), bc7_all_slots)
+    }
+
+    /// [`Tables::parse_with`], BC7 dictionary entries after the first read
+    /// with the word after their widths skipped.
+    pub fn parse(bytes: &[u8]) -> Result<Tables, Error> {
+        Tables::parse_with(bytes, false)
     }
 
     /// Reads the table file: 128 x 9 u16 model frequencies (per bucket, the
@@ -129,9 +147,17 @@ impl Tables {
     /// alpha 64 B and colour 256 B, BC4 64 B, BC5 64 B), 512 u16 BC7 control
     /// words, then 255 dictionary entries per format in format order: BC1
     /// 6 + 16 B, BC3 8 + 32 B, BC4 2 + 16 B, BC5 4 + 32 B, BC6H (u8 mode,
-    /// 12 u16, u8 mode, 16 i16), BC7 (u16 control, 24 u16, 2 u8, 2 B,
-    /// 16 + 15 i16). Little-endian, no padding. Every model must tile 65536.
-    pub fn parse(bytes: &[u8]) -> Result<Tables, Error> {
+    /// 12 u16, u8 mode, 16 i16), BC7 (u16 control, 24 u16, 2 u8, 16 + 16
+    /// i16; in every entry but the first the first i16 repeats the two
+    /// widths). Little-endian, no padding. Every model must tile 65536.
+    ///
+    /// `bc7_all_slots`: the 32 BC7 index slots are read in order, as
+    /// Microsoft's decoder reads them, so in every entry but the first the
+    /// widths word is pixel 0's index. Otherwise that word is skipped and
+    /// the indices land one pixel early, which made most blocks of the
+    /// title's BC7 streams come out wrong (ProjectLeonida/mandy b589e0fe:
+    /// 2,101,646 of 2,866,176 blocks of 381 streams, none read this way).
+    pub fn parse_with(bytes: &[u8], bc7_all_slots: bool) -> Result<Tables, Error> {
         if bytes.len() != TABLES_SIZE {
             return Err(Error("table file has the wrong size"));
         }
@@ -222,10 +248,12 @@ impl Tables {
                     bits: [r.u8(), r.u8()],
                     ..Default::default()
                 };
-                // Entry 0 holds all 32 indices right after its widths; the
-                // others repeat the widths (unused) and hold 31, as set 1
-                // has only 15 slots, which no entry uses (0 bits).
-                let n = if k == 0 {
+                // Entry 0 holds all 32 indices right after its widths. The
+                // others repeat the widths: with `bc7_all_slots` that word is
+                // pixel 0's index and the last spills into set 1, which no
+                // entry uses (0 bits); after trustno1-coder/VIctory-NVIDIA
+                // f9de61c5 and ProjectLeonida/mandy b589e0fe (GPL-3.0).
+                let n = if k == 0 || bc7_all_slots {
                     32
                 } else {
                     r.u16();
@@ -1756,5 +1784,109 @@ mod tests {
             assert_eq!(t.bc7[1].1.ix[1][i], ((16 + i) as i16) + 1);
         }
         assert_eq!(t.bc7[1].1.ix[1][15], 0);
+    }
+
+    /// Offset of the BC7 dictionary in the table file; 116 bytes an entry.
+    const BC7_DICTIONARY: usize = TABLES_SIZE - DICTIONARY * (50 + 66);
+
+    /// Our tables with BC7 dictionary entry 1 as the format lays it out:
+    /// widths [4, 0], the widths again, then the 31 stored words `stored`.
+    fn tables_with_bc7_entry_1(stored: &[i16; 31]) -> Vec<u8> {
+        let mut raw = tables();
+        let e1 = &mut raw[BC7_DICTIONARY + 116..BC7_DICTIONARY + 232];
+        e1[50..54].copy_from_slice(&[4, 0, 4, 0]);
+        for (i, v) in stored.iter().enumerate() {
+            e1[54 + 2 * i..56 + 2 * i].copy_from_slice(&v.to_le_bytes());
+        }
+        raw
+    }
+
+    fn stored_words() -> [i16; 31] {
+        std::array::from_fn(|i| (i % 7) as i16 + 1)
+    }
+
+    /// With all slots read, an entry's widths word is pixel 0's index and
+    /// each stored word lands one pixel later; the last spills into set 1.
+    #[test]
+    fn bc7_dictionary_all_slots_read_in_order() {
+        let stored = stored_words();
+        let raw = tables_with_bc7_entry_1(&stored);
+        let t = Tables::parse_with(&raw, true).unwrap();
+        let ix = &t.bc7[1].1;
+        assert_eq!(ix.bits, [4, 0]);
+        assert_eq!(ix.ix[0][0], 4);
+        for p in 1..16 {
+            assert_eq!(ix.ix[0][p], stored[p - 1], "pixel {p}");
+        }
+        for p in 0..16 {
+            assert_eq!(ix.ix[1][p], stored[15 + p], "set 1 slot {p}");
+        }
+        // Off: the widths word skipped, as before.
+        let old = Tables::parse_with(&raw, false).unwrap();
+        for p in 0..16 {
+            assert_eq!(old.bc7[1].1.ix[0][p], stored[p], "pixel {p}");
+        }
+        assert_eq!(old.bc7[1].1.ix[1][15], 0);
+        // Entry 0 is read the same either way.
+        assert_eq!(t.bc7[0].1.ix, old.bc7[0].1.ix);
+    }
+
+    /// The shipped dictionary read with all slots: in every entry but the
+    /// first pixel 0 holds the widths word, and set 1 never has index bits.
+    #[test]
+    fn shipped_bc7_dictionary_all_slots_hold_the_widths_at_pixel_0() {
+        let t = Tables::builtin_with(true).unwrap();
+        assert_eq!(t.bc7[0].1.ix, Tables::builtin().unwrap().bc7[0].1.ix);
+        for (k, (_, ix)) in t.bc7.iter().enumerate().skip(1) {
+            let widths = i16::from(ix.bits[0]) | i16::from(ix.bits[1]) << 8;
+            assert!(
+                ix.bits[1] == 0 && ix.ix[0][0] == widths,
+                "entry {k}: {:?}",
+                ix.ix
+            );
+        }
+    }
+
+    /// The BC7 block mode 6 makes with zero endpoints and these indices.
+    fn bc7_mode6_zero_endpoints(ix: &[i16; 16]) -> [u8; 16] {
+        let mut w = Bits::default();
+        w.put(1 << 6, 7);
+        w.put(0, 8 * 7 + 2);
+        for (p, &v) in ix.iter().enumerate() {
+            w.put(u64::from(v as u16), if p == 0 { 3 } else { 4 });
+        }
+        w.v.to_le_bytes()
+    }
+
+    /// A block whose indices are dictionary entry 1's with no residual
+    /// comes out with the indices one pixel later than the stored words
+    /// when all slots are read, and as the stored words when not.
+    #[test]
+    fn bc7_block_from_the_dictionary_takes_its_indices_in_order() {
+        let stored = stored_words();
+        let raw = tables_with_bc7_entry_1(&stored);
+        // Block 0: both references 2 back, i.e. dictionary entry 1 (its
+        // endpoints are zero); code 0 (mode 6); no residuals.
+        let mut s = vec![0u8; 32];
+        s[3] = 1;
+        let fixed = Tables::parse_with(&raw, true).unwrap();
+        let src = stream(
+            &fixed,
+            &[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4],
+            2,
+            &[s],
+        );
+        let mut want = [0i16; 16];
+        want[0] = 4;
+        want[1..].copy_from_slice(&stored[..15]);
+        let mut dst = [0u8; 16];
+        decode(7, &src, &mut dst, &fixed).unwrap();
+        assert_eq!(dst, bc7_mode6_zero_endpoints(&want));
+        let old = Tables::parse_with(&raw, false).unwrap();
+        decode(7, &src, &mut dst, &old).unwrap();
+        assert_eq!(
+            dst,
+            bc7_mode6_zero_endpoints(&stored[..16].try_into().unwrap())
+        );
     }
 }

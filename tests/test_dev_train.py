@@ -261,6 +261,19 @@ def test_snaps_set_the_switch_and_clear_an_earlier_runs_pictures(tmp_path):
     assert dev.build_parser().parse_args(["bench"]).snap_every == 0.0
 
 
+def test_capture_counts_only_its_own_pngs(tmp_path):
+    dev = load_dev()
+    cap_dir = tmp_path / "cap_same"
+    dev.fresh_cap_dir(cap_dir)
+    (cap_dir / "frame-0001.png").write_bytes(b"old")
+    (cap_dir / "menu").mkdir()
+    (cap_dir / "menu" / "keep.png").write_bytes(b"x")
+    (cap_dir / "notes.txt").write_text("x", encoding="utf-8")
+    dev.fresh_cap_dir(cap_dir)
+    assert list(cap_dir.glob("*.png")) == []
+    assert sorted(p.name for p in cap_dir.iterdir()) == ["menu", "notes.txt"]
+
+
 def test_menu_selftest_sends_its_grabs_to_the_snap_folder_and_turns_the_menu_on(tmp_path):
     dev = load_dev()
     snap_dir = tmp_path / "snaps"

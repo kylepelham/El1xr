@@ -54,6 +54,7 @@ pub(crate) extern "system" fn set_interval(
         us => Duration::from_micros(u64::from(us)),
     };
     let interval = crate::load_rate::playing_interval().unwrap_or(interval);
+    crate::load_rate::hook_target();
     tracing::info!(?interval, "frame interval");
     // A new interval starts from now, after the last tick handed out.
     let first = LAST

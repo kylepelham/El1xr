@@ -2,6 +2,8 @@
 
 # Avancée et banc d'essai
 
+> Historique. Écrit pour l'ancien prototype (`PrototypeScarlett/`, `runtime/`), retiré le 2026-11-30 (#513) ; ses commandes n'existent plus que dans l'historique git. Pour lancer GTA VI aujourd'hui, voir [lancer-gta6.md](lancer-gta6.md).
+
 Mesures du 21 novembre 2026. Pour les reproduire : `python PrototypeScarlett/scarlett.py --banc <dossier>`.
 
 ## Méthode

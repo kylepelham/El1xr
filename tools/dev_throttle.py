@@ -714,7 +714,7 @@ ASIDE_CPUS = tuple(range(16, 32))
 def builds_aside(psutil_module=None, rescan_s: float = 2.0, cpus: tuple[int, ...] = ASIDE_CPUS) -> Iterator[int]:
     """Loud runs: pins every build (`_build_tree`) and worktree tool or test (`_worktree_tools`) to
     `cpus` at the idle priority class for the duration, rescanning every `rescan_s` seconds for new
-    ones, and gives each back all CPUs after. Nothing is paused, so writers' tests and gates keep
+    ones, and gives each back all CPUs and its own priority class after. Nothing is paused, so writers' tests and gates keep
     going. This dev.py, its parents and everything it starts (the game) are spared. Yields how many
     were moved at the start. A no-op without psutil or with fewer CPUs than `cpus` names."""
     psutil = psutil_module
@@ -734,7 +734,7 @@ def builds_aside(psutil_module=None, rescan_s: float = 2.0, cpus: tuple[int, ...
         spared.update(p.pid for p in me.parents())
     except Exception:
         pass
-    moved: dict[int, object] = {}
+    moved: dict[int, tuple[object, object]] = {}  # pid -> (process, its priority class before)
     lock = threading.Lock()
 
     def sweep() -> None:
@@ -749,13 +749,14 @@ def builds_aside(psutil_module=None, rescan_s: float = 2.0, cpus: tuple[int, ...
                 spared.add(proc.pid)
                 continue
             try:
+                before = proc.nice() if idle is not None else None
                 proc.cpu_affinity(list(cpus))
                 if idle is not None:
                     proc.nice(idle)
             except Exception:
                 continue
             with lock:
-                moved[proc.pid] = proc
+                moved[proc.pid] = (proc, before)
 
     sweep()
     first = len(moved)
@@ -776,11 +777,13 @@ def builds_aside(psutil_module=None, rescan_s: float = 2.0, cpus: tuple[int, ...
             watcher.join(timeout=10)
         with lock:
             procs = list(moved.values())
-        for proc in procs:
-            try:
+        for proc, before in procs:
+            with contextlib.suppress(Exception):
                 proc.cpu_affinity(every)
-            except Exception:
-                pass
+            if before is not None:
+                # Its own priority class back (a gate left at idle crawled for the rest of its run).
+                with contextlib.suppress(Exception):
+                    proc.nice(before)
 
 
 def below_normal_priority() -> None:
@@ -933,10 +936,64 @@ def wait_for_game_room(
 
 
 CARD_TESTS_DIR = "card_tests"
+# (gpud) A test run waiting for the gpu lock leaves `card_waiting/<pid>`: gpud, which holds the lock for its whole
+# life, ends its game at the next session boundary and lets the tests run (`card_waiting`).
+CARD_WAITING_DIR = "card_waiting"
 
 
 def card_marker(locks_dir: Path, pid: int) -> Path:
     return locks_dir / CARD_TESTS_DIR / str(pid)
+
+
+def _psutil():
+    try:
+        import psutil
+        return psutil
+    except ImportError:
+        return None
+
+
+def marker_text(name: str, pid: int, psutil_module=None) -> str:
+    """A card_tests/card_waiting marker's text: the run's name and its process's create time, so a marker a killed
+    run left behind is not taken for whatever process Windows later gives the same pid."""
+    ps = psutil_module or _psutil()
+    created = None
+    if ps is not None:
+        with contextlib.suppress(Exception):
+            created = _proc_create_time(ps.Process(pid))
+    return f"{name}\n" + (f"created={created!r}\n" if created is not None else "")
+
+
+def marker_created(text: str) -> float | None:
+    for line in text.splitlines():
+        if line.startswith("created="):
+            with contextlib.suppress(ValueError):
+                return float(line[len("created="):])
+    return None
+
+
+def marker_owner(psutil, pid: int, text: str, need_dev_py: bool = False):
+    """The live process that wrote this marker, or None: same pid AND the create time it recorded (a marker without
+    one cannot be checked and counts as stale); with `need_dev_py`, its command line also runs tools/dev.py (it is
+    about to be killed)."""
+    created = marker_created(text)
+    if created is None or psutil is None:
+        return None
+    try:
+        proc = psutil.Process(pid)
+    except Exception:
+        return None
+    actual = _proc_create_time(proc)
+    if actual is None or abs(actual - created) > 1.0:
+        return None
+    if need_dev_py:
+        try:
+            cmd = [str(c).replace("\\", "/").lower() for c in proc.cmdline()]
+        except Exception:
+            return None
+        if not any(c.endswith("dev.py") for c in cmd):
+            return None
+    return proc
 
 
 @contextlib.contextmanager
@@ -953,20 +1010,27 @@ def card_tests(
     poll_s = COMMIT_POLL_S if poll_s is None else poll_s
     marker = card_marker(locks_dir, os.getpid() if pid is None else pid)
     marker.parent.mkdir(parents=True, exist_ok=True)
+    waiting = locks_dir / CARD_WAITING_DIR / marker.name
     t0 = time.monotonic()
     said = None
+    text = marker_text(name, int(marker.name))
     while True:
-        marker.write_text(name + "\n", encoding="utf-8")
+        marker.write_text(text, encoding="utf-8")
         if not held_by_other(gpu_lock):
             break
         with contextlib.suppress(OSError):
             marker.unlink()
+        with contextlib.suppress(OSError):
+            waiting.parent.mkdir(parents=True, exist_ok=True)
+            waiting.write_text(text, encoding="utf-8")
         now = time.monotonic()
         if said is None or now - said >= 60:
             out(f"DEV {name}: waiting for the gpu lock: a game run holds the card and tests make devices "
                 f"on it ({now - t0:.0f}s)")
             said = now
         sleep(poll_s)
+    with contextlib.suppress(OSError):
+        waiting.unlink()
     waited = time.monotonic() - t0
     if said is not None:
         out(f"DEV {name}: the gpu lock is free after {waited:.0f}s; tests start")
@@ -977,13 +1041,49 @@ def card_tests(
             marker.unlink()
 
 
+def card_waiting(locks_dir: Path, pid_alive: Callable[[int], bool] | None = None, sub: str = CARD_WAITING_DIR,
+                 psutil_module=None) -> list[int]:
+    """The pids of live test runs waiting for the gpu lock (`sub=CARD_TESTS_DIR`: running); stale markers go. A
+    marker counts only while its pid is the process that wrote it (`marker_owner`: same create time), not a reused
+    pid (gpud would hand over the card for a waiter that never comes)."""
+    if pid_alive is None:
+        ps = psutil_module or _psutil()
+        if ps is None:
+            pid_alive = lambda pid: True  # noqa: E731
+        else:
+            def pid_alive(pid: int) -> bool:
+                try:
+                    text = (locks_dir / sub / str(pid)).read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    return False
+                return marker_owner(ps, pid, text) is not None
+    out = []
+    try:
+        markers = sorted((locks_dir / sub).iterdir())
+    except OSError:
+        return out
+    for m in markers:
+        try:
+            pid = int(m.name)
+        except ValueError:
+            continue
+        if pid_alive(pid):
+            out.append(pid)
+        else:
+            with contextlib.suppress(OSError):
+                m.unlink()
+    return out
+
+
 def clear_card_tests(
     locks_dir: Path, what: str, psutil_module=None, out: Callable[[str], None] = print,
     wait_s: float = 15.0,
 ) -> int:
     """Inside the gpu lock, before the card is used: kills the tests of every live card-test marker
     (`card_tests`; its dev.py lives on and retries after the run, `preempt`), waits up to `wait_s`
-    for them to exit, and drops stale markers. Returns how many test trees were stopped."""
+    for them to exit, and drops stale markers. A marker is live only while its pid is still the dev.py that wrote
+    it (`marker_owner`: recorded create time and a tools/dev.py command line): a pid Windows reused for another
+    program (a browser, an editor, another job's cargo) is never touched. Returns how many test trees were stopped."""
     folder = locks_dir / CARD_TESTS_DIR
     try:
         markers = sorted(folder.iterdir())
@@ -1004,17 +1104,21 @@ def clear_card_tests(
             continue
         if pid == me:
             continue
-        if psutil is None or not psutil.pid_exists(pid):
+        try:
+            text = marker.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        owner = marker_owner(psutil, pid, text, need_dev_py=True)
+        if owner is None:
             with contextlib.suppress(OSError):
                 marker.unlink()
             continue
         try:
-            owner = psutil.Process(pid)
             procs = owner.children(recursive=True)
             label = " ".join(owner.cmdline()[1:])[:120]
         except Exception:
             continue
-        out(f"DEV {what}: stopping the tests of pid {pid} ({label or marker.read_text(errors='replace').strip()}): "
+        out(f"DEV {what}: stopping the tests of pid {pid} ({label or text.splitlines()[0]}): "
             f"they make devices on the card; its dev.py retries after the run")
         preempt(Tree(pid, pid, procs, label=f"card tests: {label}"), locks_dir, what)
         with contextlib.suppress(Exception):
