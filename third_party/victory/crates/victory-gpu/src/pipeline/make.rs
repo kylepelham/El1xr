@@ -369,14 +369,20 @@ impl Pending {
             return;
         }
         self.made.get_or_init(|| {
+            let boot = super::boot_waits::make_begins();
             // A failed translation must complete this queue entry and wake its waiters.
-            match catch_unwind(AssertUnwindSafe(build)) {
+            let made = match catch_unwind(AssertUnwindSafe(build)) {
                 Ok(pipeline) => pipeline,
                 Err(_) => {
                     tracing::warn!(shaders = ?self.shaders, "host pipeline build panicked");
                     None
                 }
+            };
+            if boot.is_some() {
+                let early = super::library::wanted_early(&self.key).is_some();
+                super::boot_waits::make_ends(boot, &self.shaders, early);
             }
+            made
         });
         let (lock, done) = &self.completion;
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -900,6 +906,7 @@ fn wait(p: &Pending, frame: u64) {
         return;
     }
     let _hitch = crate::hitch::span(crate::hitch::Phase::PipelineWait);
+    let state_at_start = p.queue_state.load(Ordering::Relaxed);
     let (lock, done) = &p.completion;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
     while p.made.get().is_none() && !p.slow() {
@@ -920,6 +927,13 @@ fn wait(p: &Pending, frame: u64) {
     drop(held);
     compile_wait::after_wait(p, grace);
     wait_once::after(p);
+    super::boot_waits::waited(
+        started.elapsed(),
+        ["not queued", "early", "requested", "being made"].get(usize::from(state_at_start)).copied().unwrap_or("?"),
+        p.made.get().is_some(),
+        !super::library::opening(),
+        &p.shaders,
+    );
     let waited = started.elapsed().min(left);
     past.fetch_add(
         waited.saturating_sub(base).as_millis() as u64,
