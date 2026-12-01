@@ -876,6 +876,10 @@ class Group:
         return ids
 
 
+# A line the game logs only while it presents: the 5 s pacing window, or the host's stats line (about once a second).
+FRAME_LINE_RE = re.compile(r"frame pacing: \d+ frames in|draws/frame, dropped")
+# No frame line this long after the world is up: the game stopped presenting (render watchdog, `Monitor._frozen`).
+FROZEN_S = 20.0
 DSTORAGE_RE = re.compile(r"dstorage: last [0-9.]+ s requests=\d+ mb_per_s=([0-9.]+)")
 
 
@@ -920,6 +924,9 @@ class Monitor:
         self.ds_mbs: list[float] = []
         self.io0 = _disk_io()
         self.boot: dict | None = None
+        # The render watchdog: when the last frame line (pacing window or host stats line) came.
+        self.frame_at: float | None = None
+        self.log_path: Path | None = None
         if commit_free is None:
             import dev_throttle
             commit_free = dev_throttle.commit_free_gb
@@ -947,7 +954,26 @@ class Monitor:
         if self.freeze is not None:
             self.freeze.want(self.freeze_fps and fps_measuring(self.server)
                              or self.freeze_boot and self.server.world_at is None and self.server.ended is None)
-        return why or self._fast_exit(text, elapsed, exiting) or self._commit_floor(elapsed)
+        return (why or self._fast_exit(text, elapsed, exiting) or self._frozen(text, elapsed)
+                or self._commit_floor(elapsed))
+
+    def _frozen(self, text: str, elapsed: float) -> str | None:
+        """The render watchdog (gpud_14, 2026-12-01 01:05: the game stopped presenting, its window Not Responding,
+        and gpud served abab segments into it for 4 minutes): once the world is up, no frame line for FROZEN_S ends
+        the launch; the request in hand fails "the game stopped presenting" and the restart set counts a crash."""
+        s = self.server
+        if FRAME_LINE_RE.search(text):
+            self.frame_at = elapsed
+        if s.world_at is None or s.exiting_at is not None or s.ended is not None:
+            return None
+        last = self.frame_at if self.frame_at is not None else s.world_at
+        if elapsed - last < FROZEN_S:
+            return None
+        why = (f"the game stopped presenting: no frame line for {elapsed - last:.0f} s (last at {last:.0f} s)"
+               + (f"; log {self.log_path}" if self.log_path else ""))
+        s.out(f"DEV gpud: ending the launch: {why}")
+        s.ended = {"how": "frozen", "why": why, "at_s": round(elapsed, 1)}
+        return "frozen"
 
     def _boot_watch(self, text: str, elapsed: float) -> None:
         for m in DSTORAGE_RE.finditer(text):
@@ -1692,6 +1718,7 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
         old_target = os.environ.get("CARGO_TARGET_DIR")
         os.environ["CARGO_TARGET_DIR"] = str(bin_dir / "target")
         short_of_ram = None
+        run.monitor.log_path = log_path
         run.monitor.freeze_fps = dev_throttle.freeze_for_fps()
         run.monitor.freeze_boot = dev_throttle.freeze_for_boot()
         if run.monitor.freeze_fps or run.monitor.freeze_boot:
@@ -1719,6 +1746,8 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
         reset = before is not None and after is not None and after > before
         fatal = (server.ended or {}).get("how") == "fatal"
         kind_end, why = classify_end(reset, server.fatal if fatal else None, stats.get("died_why"))
+        if (server.ended or {}).get("how") == "frozen" and kind_end != "gpu":
+            kind_end, why = "crash", server.ended["why"]
         if reset:
             why = f"driver reset (resets {before} -> {after})"
         culprit = server.job.req["id"] if server.job is not None else None
