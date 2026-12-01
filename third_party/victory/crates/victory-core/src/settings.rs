@@ -439,6 +439,7 @@ pub fn apply_of(name: &str) -> Option<Apply> {
         || live_res
         || (hot::listed(name) && hot::on())
         || store().hooks.iter().any(|(n, _)| *n == name)
+        || shell::remote_hooked(name)
     {
         Some(Apply::Live)
     } else {
@@ -467,6 +468,14 @@ pub fn valid(kind: Kind, value: &str) -> bool {
 /// setting takes it within a frame or two (and its hooks run); the others
 /// at the next start ([`pending_restart`]). Kept in the file by [`save`].
 pub fn set(name: &str, value: &str) -> Result<Applied, SetError> {
+    if let Some(done) = shell::forward_set(name, value) {
+        return done;
+    }
+    set_here(name, value)
+}
+
+/// [`set`] in this copy's own store.
+fn set_here(name: &str, value: &str) -> Result<Applied, SetError> {
     let info = info(name).ok_or_else(|| SetError::Unknown(name.to_string()))?;
     if !value.is_empty() && !valid(info.kind, value) {
         return Err(SetError::Invalid {
@@ -492,7 +501,26 @@ pub fn set(name: &str, value: &str) -> Result<Applied, SetError> {
     for hook in hooks {
         hook(&now);
     }
+    shell::run_remote(name, &now);
     Ok(Applied::Now)
+}
+
+/// Runs this copy's hooks for `name` (the shell's `set` of an engine's hooked setting).
+fn run_local_hooks(name: &str, value: &str) {
+    let hooks: Vec<fn(&str)> = store()
+        .hooks
+        .iter()
+        .filter(|(n, _)| *n == name)
+        .map(|&(_, f)| f)
+        .collect();
+    for hook in hooks {
+        hook(value);
+    }
+}
+
+/// Every name this copy has a hook for.
+fn local_hook_names() -> Vec<&'static str> {
+    store().hooks.iter().map(|&(n, _)| n).collect()
 }
 
 /// Settings changed while running that wait for a restart.
@@ -517,6 +545,7 @@ pub fn pending_restart() -> Vec<&'static str> {
 /// such as the DLSS mode).
 pub fn on_change(name: &'static str, f: fn(&str)) {
     store().hooks.push((name, f));
+    shell::forward_hook(name);
 }
 
 /// Writes the settings file: the file's values with this run's changes on
