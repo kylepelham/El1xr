@@ -62,6 +62,7 @@ pub(crate) fn guard_4k_join() -> bool {
     guard4k::join()
 }
 mod guard_split;
+mod guards_shard;
 
 /// (feedcard, #88) The guard path's split line (`VICTORY_FLUSH_PROF`).
 pub(crate) fn guard_split_log(frames: f64) {
@@ -72,6 +73,10 @@ pub(crate) mod alias_skip;
 mod claim_narrow;
 /// (feedcard, #88) `VICTORY_FAULT_UNLOCKED=1`: a write fault opens its 4 KiB page beside a walk closing its block.
 mod fault_unlocked;
+/// (faultcut, #435) `VICTORY_FAULT_TRUST=1`: a fault on a page already open is let go without a `VirtualQuery`.
+mod fault_trust;
+/// (faultcut, #435) `VICTORY_DS_MARK=1`: writes beside the guards noted without opening them.
+mod ds_mark;
 mod hole_marks;
 mod holes;
 pub(crate) mod ask_split;
@@ -82,10 +87,14 @@ pub(crate) mod remap_split;
 pub(crate) mod look_skip;
 mod reservation;
 pub(crate) use reservation::line as reservation_line;
+/// (cpuhot, #469) `VICTORY_REFUSED_KEEP=1`: a range the kernel refused is not asked again for a while.
+mod refused_keep;
 /// (critpath #88) `VICTORY_PAGE_ASK=1`: a write fault asks about its one page.
 mod page_ask;
 /// (feedcard, #88) `VICTORY_SUBPAGES_SKIP=1`: skips dead `SUB_PAGES` lock/table when `VICTORY_WATCH_4K=1`.
 pub(crate) mod subpages_skip;
+/// (watchcut, #448) `VICTORY_HEAP_SYNC_4K=1`: the heap-sync pass takes written 4 KiB pages only.
+pub(crate) mod heap_4k;
 
 struct Journal {
     /// Room for the kernel's answer.
@@ -809,6 +818,9 @@ fn port6_count(what: usize, n: u64) {
 pub(crate) fn port_guard_line(frames: f64) {
     guard4k::line(frames);
     fault_predict::line(frames);
+    if frames > 0.0 {
+        ds_mark::line(frames);
+    }
     if frames <= 0.0 {
         return;
     }
@@ -901,11 +913,20 @@ fn publish(epochs: &[(usize, usize, u64)]) {
     if epochs.is_empty() || !light() {
         return;
     }
+    let mut pub_mask = 0u64;
+    for &(from, to, epoch) in epochs {
+        if epoch != 0 && from < to {
+            pub_mask |= guards_shard::mask_range(from, to);
+        }
+    }
+    if pub_mask == 0 {
+        return;
+    }
     if port_guard() {
         // Hold each block's claim while setting `PUBLISHED`: a concurrent fault
         // opening it clears `PUBLISHED` after this sets it, never before.
         let publishing = guard_split::start();
-        let g = guard_split::shared(&GUARDS);
+        let g = guards_shard::read_mask_timed(pub_mask);
         let try_only = guard_split::publish_try();
         for &(from, to, epoch) in epochs {
             if epoch == 0 || from >= to {
@@ -931,7 +952,7 @@ fn publish(epochs: &[(usize, usize, u64)]) {
         guard_split::finish(guard_split::S::PublishUs, publishing);
         return;
     }
-    let g = guards_read();
+    let g = guards_shard::read_mask(pub_mask);
     for &(from, to, epoch) in epochs {
         if epoch == 0 || from >= to {
             continue;
@@ -2094,9 +2115,10 @@ fn spread_each<T: Send + 'static>(
 fn kernel_written(first: usize, last: usize) -> Option<Vec<usize>> {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
-    if known_view(first * PAGE) {
+    if known_view(first * PAGE) || refused_keep::skip(first, last) {
         return None;
     }
+    let asked = std::time::Instant::now();
     thread_local! {
         static ASK_FOUND: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
     }
@@ -2122,6 +2144,7 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<usize>> {
             )
         } != 0;
         if failed {
+            refused_keep::refused(first, last, asked);
             return None;
         }
         #[cfg(feature = "diagnostics")]
@@ -2876,9 +2899,13 @@ fn ask_kernel_found(j: &mut Journal, first: usize, last: usize) -> Option<usize>
     // (Neptune) View memory the guards already hold cannot be write-watched, and a range that
     // starts in it fails as a whole: no asking (fxceless/victory-fork 9376fd6).
     let known = known_view(first * PAGE);
+    if !known && refused_keep::skip(first, last) {
+        return None;
+    }
     if !known {
         reservation::count_kernel(count);
     }
+    let asked = std::time::Instant::now();
     let split = ask_split::asking().then(std::time::Instant::now);
     // SAFETY: the answer buffer holds `count` entries.
     let failed = known
@@ -2893,6 +2920,9 @@ fn ask_kernel_found(j: &mut Journal, first: usize, last: usize) -> Option<usize>
             )
         } != 0;
     if failed {
+        if !known {
+            refused_keep::refused(first, last, asked);
+        }
         return None;
     }
     #[cfg(feature = "diagnostics")]
@@ -3168,7 +3198,7 @@ fn known_view(start: usize) -> bool {
     if clean_all(block, block + 1) || absent_kind(block) != ABSENT_NONE {
         return true;
     }
-    let g = guards_read();
+    let g = guards_shard::read_one(block);
     g.is_known_view_block(block)
 }
 
@@ -3543,26 +3573,22 @@ impl Guards {
 // behind one lock they stood in line with one another and with the thread that copies back
 // (a sixth of the submitting thread's time in a sample). With `VICTORY_PORT_GUARD=1`
 // write faults and refreshes also mutate disjoint blocks under `.read()` + `BUSY` claims.
-static GUARDS: std::sync::RwLock<Guards> = std::sync::RwLock::new(Guards {
+static GUARDS_DATA: Guards = Guards {
     protected: GuardBlocks::new(),
     clean: GuardBlocks::new(),
     absent: GuardBlocks::new(),
     placeholder_absent: GuardBlocks::new(),
     aliased: GuardBlocks::new(),
-});
+};
 
-fn guards() -> guard_split::Excl {
-    guards_by(guard_split::Who::Other)
+#[cfg(test)]
+fn guards() -> guards_shard::WriteGuard {
+    guards_shard::write_all(guard_split::Who::Other)
 }
 
-/// [`guards`], the hold counted for `who` (`VICTORY_FLUSH_PROF`).
-fn guards_by(who: guard_split::Who) -> guard_split::Excl {
-    guard_split::exclusive(&GUARDS, who)
-}
-
-/// The guards, to look at only.
-fn guards_read() -> std::sync::RwLockReadGuard<'static, Guards> {
-    GUARDS.read().unwrap_or_else(|e| e.into_inner())
+#[cfg(test)]
+fn guards_read() -> guards_shard::ReadGuard {
+    guards_shard::read_mask(u64::MAX)
 }
 
 /// For view memory: the pages of `[start, end)`'s blocks written since
@@ -3702,7 +3728,7 @@ fn guard_with_epochs_flags(
     }
     guard_split::finish(guard_split::S::PreUs, pre);
     let known = {
-        let g = guard_split::shared(&GUARDS);
+        let g = guards_shard::read_mask_timed(guards_shard::mask_range(first, last));
         let known = !ask
             && (g.is_known_view_block(first)
                 || crate::shadow::is_lazy_mapped_view_page(first)
@@ -3737,11 +3763,12 @@ fn guard_with_epochs_flags(
         guard_split::finish(guard_split::S::WalkUs, walking);
         return Some(walked);
     }
+    let lock_mask = || guards_shard::mask_with_aliases(first, last, view_guard());
     let g = if single_lock && known {
         if !INSTALLED.load(std::sync::atomic::Ordering::Acquire) {
             install();
         }
-        let g = guards();
+        let g = guards_shard::write_mask(lock_mask(), guard_split::Who::Other);
         if g.is_known_view_block(first)
             || crate::shadow::is_lazy_mapped_view_page(first)
             || (hot > 0 && left_open(first, frame, hot))
@@ -3753,14 +3780,14 @@ fn guard_with_epochs_flags(
                 return None;
             }
             install();
-            guards()
+            guards_shard::write_mask(lock_mask(), guard_split::Who::Other)
         }
     } else {
         if !known && !is_view(start, end) {
             return None;
         }
         install();
-        guards()
+        guards_shard::write_mask(lock_mask(), guard_split::Who::Other)
     };
     count(3, 1);
     crate::refresh_prof::add(crate::refresh_prof::P::GuardWalks, 1);
@@ -3769,6 +3796,7 @@ fn guard_with_epochs_flags(
     }
     Some(guard_locked(
         &g,
+        g.held_mask(),
         first,
         last,
         hot,
@@ -3789,6 +3817,7 @@ fn guard_with_epochs_flags(
 #[allow(clippy::too_many_arguments)]
 fn guard_locked(
     g: &Guards,
+    held_mask: u64,
     first: usize,
     last: usize,
     hot: u64,
@@ -3813,7 +3842,7 @@ fn guard_locked(
         // 1. Skip an entire contiguous clean interval in one step.
         if let Some(clean_end) = g.clean.run_end_in(cursor, last) {
             if let Some((rf, rt)) = run.take() {
-                protect(g, rf, rt, coalesce, alias_batch, &mut epochs);
+                protect(g, held_mask, rf, rt, coalesce, alias_batch, &mut epochs);
             }
             cursor = clean_end;
             continue;
@@ -3825,7 +3854,7 @@ fn guard_locked(
         }
         if next_lazy < lazy_pages.len() && lazy_pages[next_lazy] == cursor {
             if let Some((rf, rt)) = run.take() {
-                protect(g, rf, rt, coalesce, alias_batch, &mut epochs);
+                protect(g, held_mask, rf, rt, coalesce, alias_batch, &mut epochs);
             }
             let mut lazy_end = cursor + 1;
             next_lazy += 1;
@@ -3847,7 +3876,7 @@ fn guard_locked(
                 && let Some(ph_end) = g.placeholder_absent.run_end_in(cursor, seg_end)
             {
                 if let Some((rf, rt)) = run.take() {
-                    protect(g, rf, rt, coalesce, alias_batch, &mut epochs);
+                    protect(g, held_mask, rf, rt, coalesce, alias_batch, &mut epochs);
                 }
                 cursor = ph_end;
                 continue;
@@ -3859,7 +3888,7 @@ fn guard_locked(
             }
             if cursor < uncommitted_until {
                 if let Some((rf, rt)) = run.take() {
-                    protect(g, rf, rt, coalesce, alias_batch, &mut epochs);
+                    protect(g, held_mask, rf, rt, coalesce, alias_batch, &mut epochs);
                 }
                 cursor = uncommitted_until.min(seg_end);
                 continue;
@@ -3890,7 +3919,7 @@ fn guard_locked(
                 // mark clean in O(dirty) without re-calling VirtualProtect.
                 let clean_to = prot_end;
                 if let Some((rf, rt)) = run.take() {
-                    protect(g, rf, rt, coalesce, alias_batch, &mut epochs);
+                    protect(g, held_mask, rf, rt, coalesce, alias_batch, &mut epochs);
                 }
                 g.clean.insert_range(d, clean_to);
                 let ep = clean_set_range(d, clean_to, true);
@@ -3904,7 +3933,7 @@ fn guard_locked(
                     for blk in d..unprot_to {
                         if stays_open(g, blk, frame, hot) {
                             if let Some((rf, rt)) = run.take() {
-                                protect(g, rf, rt, coalesce, alias_batch, &mut epochs);
+                                protect(g, held_mask, rf, rt, coalesce, alias_batch, &mut epochs);
                             }
                         } else {
                             match &mut run {
@@ -3912,7 +3941,7 @@ fn guard_locked(
                                 Some((r_from, r_to)) => {
                                     let (rf, rt) = (*r_from, *r_to);
                                     run = Some((blk, blk + 1));
-                                    protect(g, rf, rt, coalesce, alias_batch, &mut epochs);
+                                    protect(g, held_mask, rf, rt, coalesce, alias_batch, &mut epochs);
                                 }
                                 None => run = Some((blk, blk + 1)),
                             }
@@ -3924,7 +3953,7 @@ fn guard_locked(
                         Some((r_from, r_to)) => {
                             let (rf, rt) = (*r_from, *r_to);
                             run = Some((d, unprot_to));
-                            protect(g, rf, rt, coalesce, alias_batch, &mut epochs);
+                            protect(g, held_mask, rf, rt, coalesce, alias_batch, &mut epochs);
                         }
                         None => run = Some((d, unprot_to)),
                     }
@@ -3936,7 +3965,7 @@ fn guard_locked(
     }
 
     if let Some((rf, rt)) = run.take() {
-        protect(g, rf, rt, coalesce, alias_batch, &mut epochs);
+        protect(g, held_mask, rf, rt, coalesce, alias_batch, &mut epochs);
     }
     (written, epochs)
 }
@@ -3960,7 +3989,9 @@ fn guard_shared(
     port6_count(P6_GUARDS, 1);
     count(3, 1);
     crate::refresh_prof::add(crate::refresh_prof::P::GuardWalks, 1);
-    let g = guard_split::shared(&GUARDS);
+    let mask = guards_shard::mask_with_aliases(first, last, view_guard());
+    let g = guards_shard::read_mask_timed(mask);
+    let held_mask = g.held_mask();
     if first >= last || g.clean.covers(first, last) {
         return (Vec::new(), Vec::new());
     }
@@ -3986,7 +4017,7 @@ fn guard_shared(
     while cursor < last {
         if let Some(clean_end) = g.clean.run_end_in(cursor, last) {
             if let Some((rf, rt)) = run.take() {
-                protect_claimed(&g, rf, rt, coalesce, alias_batch, &mut epochs);
+                protect_claimed(&g, held_mask, rf, rt, coalesce, alias_batch, &mut epochs);
             }
             cursor = clean_end;
             continue;
@@ -3997,7 +4028,7 @@ fn guard_shared(
         }
         if next_lazy < lazy_pages.len() && lazy_pages[next_lazy] == cursor {
             if let Some((rf, rt)) = run.take() {
-                protect_claimed(&g, rf, rt, coalesce, alias_batch, &mut epochs);
+                protect_claimed(&g, held_mask, rf, rt, coalesce, alias_batch, &mut epochs);
             }
             let mut lazy_end = cursor + 1;
             next_lazy += 1;
@@ -4018,7 +4049,7 @@ fn guard_shared(
                 && let Some(ph_end) = g.placeholder_absent.run_end_in(cursor, seg_end)
             {
                 if let Some((rf, rt)) = run.take() {
-                    protect_claimed(&g, rf, rt, coalesce, alias_batch, &mut epochs);
+                    protect_claimed(&g, held_mask, rf, rt, coalesce, alias_batch, &mut epochs);
                 }
                 cursor = ph_end;
                 continue;
@@ -4028,13 +4059,13 @@ fn guard_shared(
             }
             if cursor < uncommitted_until {
                 if let Some((rf, rt)) = run.take() {
-                    protect_claimed(&g, rf, rt, coalesce, alias_batch, &mut epochs);
+                    protect_claimed(&g, held_mask, rf, rt, coalesce, alias_batch, &mut epochs);
                 }
                 cursor = uncommitted_until.min(seg_end);
                 continue;
             }
             if let Some((rf, rt)) = run.take() {
-                protect_claimed(&g, rf, rt, coalesce, alias_batch, &mut epochs);
+                protect_claimed(&g, held_mask, rf, rt, coalesce, alias_batch, &mut epochs);
             }
             let mut claim = Claims::none();
             if claim.try_one(cursor) {
@@ -4064,11 +4095,11 @@ fn guard_shared(
         while d < dirty_end {
             if let Some(prot_end) = g.protected.run_end_in(d, dirty_end) {
                 if let Some((rf, rt)) = run.take() {
-                    protect_claimed(&g, rf, rt, coalesce, alias_batch, &mut epochs);
+                    protect_claimed(&g, held_mask, rf, rt, coalesce, alias_batch, &mut epochs);
                 }
                 if guard4k::on() && guard4k::runs() {
                     let cut = (coalesce, alias_batch);
-                    close_protected_runs(&g, d, prot_end, cut, &mut now, &mut pages_only, &mut epochs);
+                    close_protected_runs(&g, held_mask, d, prot_end, cut, &mut now, &mut pages_only, &mut epochs);
                     d = prot_end;
                     continue;
                 }
@@ -4103,6 +4134,7 @@ fn guard_shared(
                         let uncovered = if view_guard() {
                             cover_aliases_claimed(
                                 &g,
+                                held_mask,
                                 blk,
                                 blk + 1,
                                 coalesce,
@@ -4128,7 +4160,7 @@ fn guard_shared(
                     for blk in d..unprot_to {
                         if stays_open(&g, blk, frame, hot) {
                             if let Some((rf, rt)) = run.take() {
-                                protect_claimed(&g, rf, rt, coalesce, alias_batch, &mut epochs);
+                                protect_claimed(&g, held_mask, rf, rt, coalesce, alias_batch, &mut epochs);
                             }
                         } else {
                             match &mut run {
@@ -4136,7 +4168,7 @@ fn guard_shared(
                                 Some((r_from, r_to)) => {
                                     let (rf, rt) = (*r_from, *r_to);
                                     run = Some((blk, blk + 1));
-                                    protect_claimed(&g, rf, rt, coalesce, alias_batch, &mut epochs);
+                                    protect_claimed(&g, held_mask, rf, rt, coalesce, alias_batch, &mut epochs);
                                 }
                                 None => run = Some((blk, blk + 1)),
                             }
@@ -4148,7 +4180,7 @@ fn guard_shared(
                         Some((r_from, r_to)) => {
                             let (rf, rt) = (*r_from, *r_to);
                             run = Some((d, unprot_to));
-                            protect_claimed(&g, rf, rt, coalesce, alias_batch, &mut epochs);
+                            protect_claimed(&g, held_mask, rf, rt, coalesce, alias_batch, &mut epochs);
                         }
                         None => run = Some((d, unprot_to)),
                     }
@@ -4160,7 +4192,7 @@ fn guard_shared(
     }
 
     if let Some((rf, rt)) = run.take() {
-        protect_claimed(&g, rf, rt, coalesce, alias_batch, &mut epochs);
+        protect_claimed(&g, held_mask, rf, rt, coalesce, alias_batch, &mut epochs);
     }
     if !pages_only.is_empty() {
         written.retain(|b| pages_only.binary_search(b).is_err());
@@ -4171,8 +4203,10 @@ fn guard_shared(
 /// (#88) `VICTORY_GUARD_4K_RUNS`: the protected blocks `[from, to)` of a guard walk, claimed
 /// together, their open 4 KiB pages closed in runs over neighbouring blocks
 /// ([`guard4k::close_many`]), then each noted as the walk's block-by-block form does.
+#[allow(clippy::too_many_arguments)]
 fn close_protected_runs(
     g: &Guards,
+    held_mask: u64,
     from: usize,
     to: usize,
     (coalesce, alias_batch): (bool, bool),
@@ -4199,7 +4233,7 @@ fn close_protected_runs(
             guard4k::Closed::Pages { only: false } | guard4k::Closed::None => {}
         }
         let uncovered = if view_guard() {
-            cover_aliases_claimed(g, blk, blk + 1, coalesce, alias_batch, &mut claims)
+            cover_aliases_claimed(g, held_mask, blk, blk + 1, coalesce, alias_batch, &mut claims)
         } else {
             Vec::new()
         };
@@ -4216,8 +4250,10 @@ fn close_protected_runs(
 /// [`protect`] of `[from, to)` under shared `GUARDS.read()`: claims every
 /// free block via `try_one` and protects each claimed run together with its
 /// alias views (leaving any contended block unguarded for the next asking).
+#[allow(clippy::too_many_arguments)]
 fn protect_claimed(
     g: &Guards,
+    held_mask: u64,
     from: usize,
     to: usize,
     coalesce: bool,
@@ -4232,7 +4268,7 @@ fn protect_claimed(
         if claims.try_one(block) {
             if g.clean.contains(block) || g.absent.contains(block) {
                 if let Some(s) = start.take() {
-                    protect_run_claimed(g, s, block, coalesce, alias_batch, epochs, &mut claims);
+                    protect_run_claimed(g, held_mask, s, block, coalesce, alias_batch, epochs, &mut claims);
                 }
                 if narrow {
                     claims = Claims::none();
@@ -4241,14 +4277,14 @@ fn protect_claimed(
                 start.get_or_insert(block);
             }
         } else if let Some(s) = start.take() {
-            protect_run_claimed(g, s, block, coalesce, alias_batch, epochs, &mut claims);
+            protect_run_claimed(g, held_mask, s, block, coalesce, alias_batch, epochs, &mut claims);
             if narrow {
                 claims = Claims::none();
             }
         }
     }
     if let Some(s) = start {
-        protect_run_claimed(g, s, to, coalesce, alias_batch, epochs, &mut claims);
+        protect_run_claimed(g, held_mask, s, to, coalesce, alias_batch, epochs, &mut claims);
     }
 }
 
@@ -4256,8 +4292,10 @@ fn protect_claimed(
 /// their alias views while holding claims, and marks only fully covered runs
 /// clean (so no concurrent lock-free reader ever sees `CLEAN` set before all
 /// alias views are read-only).
+#[allow(clippy::too_many_arguments)]
 fn protect_run_claimed(
     g: &Guards,
+    held_mask: u64,
     from: usize,
     to: usize,
     coalesce: bool,
@@ -4268,7 +4306,7 @@ fn protect_run_claimed(
     let prot_runs = protect_here_shared(g, from, to, coalesce);
     for (pf, pt) in prot_runs {
         let mut uncovered = if view_guard() {
-            cover_aliases_claimed(g, pf, pt, coalesce, alias_batch, claims)
+            cover_aliases_claimed(g, held_mask, pf, pt, coalesce, alias_batch, claims)
         } else {
             Vec::new()
         };
@@ -4308,8 +4346,10 @@ fn protect_run_claimed(
 /// Covers alias views for protected blocks `[from, to)` under shared
 /// `GUARDS.read()` + `claims`. Returns the blocks in `[from, to)` whose
 /// aliases could not all be claimed/protected and must remain non-clean.
+#[allow(clippy::too_many_arguments)]
 fn cover_aliases_claimed(
     g: &Guards,
+    held_mask: u64,
     from: usize,
     to: usize,
     coalesce: bool,
@@ -4317,14 +4357,16 @@ fn cover_aliases_claimed(
     claims: &mut Claims,
 ) -> Vec<usize> {
     let t = guard_split::start();
-    let out = cover_aliases_claimed_untimed(g, from, to, coalesce, alias_batch, claims);
+    let out = cover_aliases_claimed_untimed(g, held_mask, from, to, coalesce, alias_batch, claims);
     guard_split::finish(guard_split::S::AliasUs, t);
     out
 }
 
 /// [`cover_aliases_claimed`], untimed.
+#[allow(clippy::too_many_arguments)]
 fn cover_aliases_claimed_untimed(
     g: &Guards,
+    held_mask: u64,
     from: usize,
     to: usize,
     coalesce: bool,
@@ -4342,7 +4384,7 @@ fn cover_aliases_claimed_untimed(
         }
         let mut all_claimed = true;
         for &p in &peers {
-            if !claims.holds(p) && !claims.try_one(p) {
+            if !guards_shard::mask_holds(held_mask, p) || (!claims.holds(p) && !claims.try_one(p)) {
                 all_claimed = false;
             }
         }
@@ -4391,7 +4433,7 @@ fn cover_aliases_claimed_untimed(
                 if ab == block {
                     continue;
                 }
-                if !claims.holds(ab) && !claims.try_one(ab) {
+                if !guards_shard::mask_holds(held_mask, ab) || (!claims.holds(ab) && !claims.try_one(ab)) {
                     covered = false;
                     continue;
                 }
@@ -4598,8 +4640,10 @@ fn os_virtual_query(
 /// physical pages at every other view of them are coalesced into contiguous
 /// runs and made read-only too.
 /// `VICTORY_VIEW_GUARD=0` leaves the other views as they are, as before.
+#[allow(clippy::too_many_arguments)]
 fn protect(
     g: &Guards,
+    held_mask: u64,
     from: usize,
     to: usize,
     coalesce: bool,
@@ -4621,6 +4665,11 @@ fn protect(
                 if pages.len() < 2 || pages.len() > MANY_VIEWS {
                     continue;
                 }
+                if !pages.iter().all(|&a| guards_shard::mask_holds(held_mask, a / BLOCK)) {
+                    g.clean.remove(block);
+                    clean_set(block, false);
+                    continue;
+                }
                 #[cfg(feature = "diagnostics")]
                 ALIASES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 for alias in pages {
@@ -4637,6 +4686,17 @@ fn protect(
     let (sources, all_aliased, peers) =
         crate::inplace::aliases_in_range(from.saturating_mul(BLOCK), to.saturating_mul(BLOCK));
     if sources == 0 {
+        return;
+    }
+    if !peers.iter().all(|&p| guards_shard::mask_holds(held_mask, p)) {
+        // A concurrent alias appeared in a stripe not held by this walk: leave
+        // the source blocks non-clean so the next asking acquires that stripe.
+        for &b in &all_aliased {
+            if b >= from && b < to {
+                g.clean.remove(b);
+                clean_set(b, false);
+            }
+        }
         return;
     }
     #[cfg(feature = "diagnostics")]
@@ -4962,6 +5022,36 @@ fn open(g: &Guards, start: usize, end: usize) -> bool {
     open_with(g, start, end, watch_coalesce(), watch_alias_batch())
 }
 
+/// Opens guarded blocks in `[start, end)` under exclusive sharded locks
+/// (`VICTORY_GUARDS_SHARD=1`), expanding to include any alias peer stripes in
+/// strictly ascending shard order before modifying metadata or protections.
+fn open_sharded(who: guard_split::Who, start: usize, end: usize) -> bool {
+    if start >= end {
+        return false;
+    }
+    let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
+    let mut mask = guards_shard::mask_range(first, last);
+    loop {
+        let g = guards_shard::write_mask(mask, who);
+        if g.held_mask() != u64::MAX && !g.aliased.is_empty() && g.aliased.intersects(first, last) {
+            let mut need = mask;
+            for b in first..last {
+                if g.aliased.contains(b) {
+                    for alias in crate::inplace::pages_of(b * BLOCK) {
+                        need |= guards_shard::shard_bit(alias / BLOCK);
+                    }
+                }
+            }
+            if need != mask {
+                drop(g);
+                mask = need;
+                continue;
+            }
+        }
+        return open(&g, start, end);
+    }
+}
+
 fn open_with(g: &Guards, start: usize, end: usize, coalesce: bool, alias_batch: bool) -> bool {
     if start >= end {
         return false;
@@ -5110,7 +5200,7 @@ fn open_faulted(at: usize) -> (usize, bool) {
 fn open_faulted_untimed(at: usize) -> (usize, bool) {
     let block = at / BLOCK;
     let began = std::time::Instant::now();
-    let g = guards_read();
+    let g = guards_shard::read_one(block);
     let waited = began.elapsed();
     port6_count(P6_FAULT_WAIT_NS, waited.as_nanos() as u64);
     guard_split::add(guard_split::S::FaultLockUs, waited.as_micros() as u64);
@@ -5128,7 +5218,7 @@ fn open_faulted_untimed(at: usize) -> (usize, bool) {
         && let Some(_shared) = claim_narrow::SharedClaim::wait(block, || BUSY.any(block, block + 1))
     {
         if !g.protected.contains(block) {
-            return (0, writable(at));
+            return (0, fault_trust::unguarded_writable(at));
         }
         if !g.aliased.contains(block)
             && let Some(answer) = guard4k::fault(&g, block, at)
@@ -5141,7 +5231,7 @@ fn open_faulted_untimed(at: usize) -> (usize, bool) {
     {
         let _claim = ClaimOne::wait(block);
         if !g.protected.contains(block) {
-            return (0, writable(at));
+            return (0, fault_trust::unguarded_writable(at));
         }
         if !g.aliased.contains(block) {
             // (feedcard) `VICTORY_GUARD_4K=1`: the 4 KiB page alone.
@@ -5151,7 +5241,7 @@ fn open_faulted_untimed(at: usize) -> (usize, bool) {
                 return answer;
             }
             if !g.protected.remove(block) {
-                return (0, writable(at));
+                return (0, fault_trust::unguarded_writable(at));
             }
             PROTECTED.clear(block);
             g.clean.remove(block);
@@ -5166,13 +5256,22 @@ fn open_faulted_untimed(at: usize) -> (usize, bool) {
             return (1, true);
         }
     }
-    // Aliased block: release the single claim first and acquire all alias views'
+    // Aliased block: release the single-shard read lock and acquire shared
+    // locks on all alias stripes (ascending shard order) before acquiring
     // claims in strictly ascending block order so no two faults can deadlock.
-    let mut views: Vec<usize> = vec![block];
+    drop(g);
+    let mut views: Vec<usize> = crate::inplace::pages_of(block * BLOCK)
+        .into_iter()
+        .map(|p| p / BLOCK)
+        .collect();
+    views.push(block);
+    views.sort_unstable();
+    views.dedup();
     loop {
+        let g = guards_shard::read_mask(guards_shard::mask_blocks(&views));
         let _claims = Claims::wait_for(&views);
         if !g.protected.contains(block) {
-            return (0, writable(at));
+            return (0, fault_trust::unguarded_writable(at));
         }
         let given = if g.aliased.contains(block) {
             let mut now: Vec<usize> = crate::inplace::pages_of(block * BLOCK)
@@ -5183,6 +5282,8 @@ fn open_faulted_untimed(at: usize) -> (usize, bool) {
             now.sort_unstable();
             now.dedup();
             if now.iter().any(|b| views.binary_search(b).is_err()) {
+                drop(_claims);
+                drop(g);
                 views = now;
                 continue;
             }
@@ -5195,7 +5296,7 @@ fn open_faulted_untimed(at: usize) -> (usize, bool) {
             port6_count(P6_FAULTS, 1);
             return (opened, true);
         }
-        return (0, writable(at));
+        return (0, fault_trust::unguarded_writable(at));
     }
 }
 
@@ -5260,7 +5361,7 @@ fn open_ahead_shared(from: usize, to: usize) {
     if from >= to {
         return;
     }
-    let g = guards_read();
+    let g = guards_shard::read_range(from, to);
     let mut claims = Claims::none();
     let mut opened = Vec::new();
     for b in from..to {
@@ -5313,14 +5414,14 @@ pub fn writing(at: usize, len: usize) {
     // (Neptune) Nothing guarded there (most of the copy-back's writes): looked at beside the
     // other readers in O(log K), and left at that.
     let guarded = if at < end {
-        let g = guards_read();
         let (first, last) = (at / BLOCK, end.div_ceil(BLOCK));
+        let g = guards_shard::read_range(first, last);
         g.protected.intersects(first, last) || g.aliased.intersects(first, last)
     } else {
         false
     };
     if guarded {
-        open(&guards_by(guard_split::Who::KernelWrite), at, end);
+        open_sharded(guard_split::Who::KernelWrite, at, end);
     }
     // A placed texture there changes with no descriptor written.
     crate::descriptor::host::remapped(at, len);
@@ -5423,14 +5524,44 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
             return;
         }
     }
+    if mode & 1 != 0
+        && ds_mark::on()
+        && let Some(guarded) = ds_mark::mark(at, end)
     {
-        let g = guards_by(guard_split::Who::DsWrite);
-        let guarded = g.protected.count_in(at / BLOCK, end.div_ceil(BLOCK)) as u64;
         if pages {
             WRITTEN[2].fetch_add(guarded, Relaxed);
         }
-        if mode & 1 != 0 && guarded != 0 {
-            open(&g, at, end);
+        crate::descriptor::host::page_written(at, len);
+        return;
+    }
+    {
+        let (first, last) = (at / BLOCK, end.div_ceil(BLOCK));
+        let mut mask = guards_shard::mask_range(first, last);
+        loop {
+            let g = guards_shard::write_mask(mask, guard_split::Who::DsWrite);
+            let guarded = g.protected.count_in(first, last) as u64;
+            if mode & 1 != 0 && guarded != 0 && g.held_mask() != u64::MAX && !g.aliased.is_empty() && g.aliased.intersects(first, last) {
+                let mut need = mask;
+                for b in first..last {
+                    if g.aliased.contains(b) {
+                        for alias in crate::inplace::pages_of(b * BLOCK) {
+                            need |= guards_shard::shard_bit(alias / BLOCK);
+                        }
+                    }
+                }
+                if need != mask {
+                    drop(g);
+                    mask = need;
+                    continue;
+                }
+            }
+            if pages {
+                WRITTEN[2].fetch_add(guarded, Relaxed);
+            }
+            if mode & 1 != 0 && guarded != 0 {
+                open(&g, at, end);
+            }
+            break;
         }
     }
     // A placed texture there changed with no descriptor written.
@@ -5456,7 +5587,11 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
     if !view_guard() {
         return;
     }
-    let g = guards_by(guard_split::Who::ViewsMapped);
+    let mut mask = 0u64;
+    for &(at, n) in &ranges {
+        mask |= guards_shard::mask_range(at / BLOCK, at.saturating_add(n).div_ceil(BLOCK));
+    }
+    let g = guards_shard::write_mask(mask, guard_split::Who::ViewsMapped);
     if light() {
         for &(at, n) in &ranges {
             let (first, last) = (at / BLOCK, at.saturating_add(n).div_ceil(BLOCK));
@@ -5708,6 +5843,7 @@ pub fn title_memory_reading_now(at: usize, len: usize) -> Option<Reading> {
 pub fn title_memory_remapped(at: usize, len: usize) {
     use remap_split::{Part, lap};
     let mut clock = remap_split::start(false);
+    refused_keep::forget(at, len);
     reservation::quiet::forget(at, len);
     lap(Part::Quiet, &mut clock);
     if empty_notice::skip(at, len) {
@@ -5742,7 +5878,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     clear_subpages_range(first, last);
     lap(Part::Subpages, &mut clock);
-    let g = guards_by(guard_split::Who::Remap);
+    let g = guards_shard::write_range(first, last, guard_split::Who::Remap);
     lap(Part::GuardsWait, &mut clock);
     VIEWS.clear_range(first, last);
     if guard_hot() > 0 {
@@ -5846,21 +5982,42 @@ fn install() {
         // Held across both checks: another thread may have opened the block
         // since this one faulted, and a copy may have guarded it again since
         // (then it is ours again, not read-only for some other reason).
-        let g = guards();
-        let block = at / BLOCK * BLOCK;
-        if open(&g, at, at + 1) {
-            if ahead > 1 {
-                open(&g, block + BLOCK, block + ahead * BLOCK);
+        let block_idx = at / BLOCK;
+        let block = block_idx * BLOCK;
+        let mut mask = guards_shard::shard_bit(block_idx);
+        let opened = loop {
+            let g = guards_shard::write_mask(mask, guard_split::Who::Other);
+            if g.held_mask() != u64::MAX && g.aliased.contains(block_idx) {
+                let mut need = mask;
+                for alias in crate::inplace::pages_of(block) {
+                    need |= guards_shard::shard_bit(alias / BLOCK);
+                }
+                if need != mask {
+                    drop(g);
+                    mask = need;
+                    continue;
+                }
             }
-            count(0, 1);
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::GuardFaults, 1);
-            return EXCEPTION_CONTINUE_EXECUTION;
-        }
-        if writable(at) {
-            EXCEPTION_CONTINUE_EXECUTION
-        } else {
-            EXCEPTION_CONTINUE_SEARCH
+            if open(&g, at, at + 1) {
+                break Some(true);
+            }
+            if writable(at) {
+                break Some(false);
+            }
+            break None;
+        };
+        match opened {
+            Some(true) => {
+                if ahead > 1 {
+                    open_sharded(guard_split::Who::Other, block + BLOCK, block + ahead * BLOCK);
+                }
+                count(0, 1);
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::GuardFaults, 1);
+                EXCEPTION_CONTINUE_EXECUTION
+            }
+            Some(false) => EXCEPTION_CONTINUE_EXECUTION,
+            None => EXCEPTION_CONTINUE_SEARCH,
         }
     }
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -5871,6 +6028,7 @@ fn install() {
         watch_coalesce(),
         watch_alias_batch(),
         port_guard(),
+        guards_shard::on(),
         guard_open_ahead(),
         guard4k::on(),
         crate::refresh_prof::on(),
@@ -5895,7 +6053,7 @@ pub(crate) fn install_veh() {
 
 #[cfg(test)]
 pub(crate) fn is_guarded(block: usize) -> bool {
-    guards_read().protected.contains(block)
+    guards_shard::read_one(block).protected.contains(block)
 }
 
 /// Before a caller invokes `VirtualFree` on title memory `[at, at + len)`:
@@ -5916,8 +6074,8 @@ pub(crate) fn before_virtual_free(at: usize, len: usize) {
             part.0[p % PART].store(0, std::sync::atomic::Ordering::Release);
         }
     }
-    let g = guards_by(guard_split::Who::BeforeFree);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    let g = guards_shard::write_range(first, last, guard_split::Who::BeforeFree);
     VIEWS.clear_range(first, last);
     let absent_runs = g.absent.take_range(first, last);
     if !absent_runs.is_empty() {
@@ -5943,7 +6101,7 @@ pub(crate) fn before_virtual_free(at: usize, len: usize) {
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn before_virtual_protect(at: usize, len: usize) {
     crate::shadow::lazy_flush_range(at, len);
-    open(&guards_by(guard_split::Who::BeforeProtect), at, at.saturating_add(len));
+    open_sharded(guard_split::Who::BeforeProtect, at, at.saturating_add(len));
 }
 
 /// Lock-free batch query: for each `(page, since)`, whether `PARTS` records a
@@ -5962,7 +6120,7 @@ pub(crate) fn was_written_since_batch(queries: &[(usize, u64)]) -> Vec<bool> {
 /// Batch query under ONE `GUARDS` read lock: for each 64 KiB `page`, whether it
 /// is currently clean-guarded (`protected && clean && !aliased`).
 pub(crate) fn clean_guarded_mask(pages: &[usize]) -> Vec<bool> {
-    let g = guards_read();
+    let g = guards_shard::read_mask(guards_shard::mask_blocks(pages));
     pages
         .iter()
         .map(|&p| g.protected.contains(p) && g.clean.contains(p) && !g.aliased.contains(p))
@@ -5986,7 +6144,7 @@ pub(crate) fn transition_clean_guards_run_to_noaccess(
     if run_first >= run_last {
         return Vec::new();
     }
-    let g = guards_by(guard_split::Who::LazyNoAccess);
+    let g = guards_shard::write_range(run_first, run_last, guard_split::Who::LazyNoAccess);
     let mut eligible: Vec<usize> = Vec::with_capacity(run_last - run_first);
     for block in run_first..run_last {
         if g.protected.contains(block) && g.clean.contains(block) && !g.aliased.contains(block) {
@@ -6786,7 +6944,7 @@ mod tests {
     /// caller still exclusively owns that VA range, so a recycled VA in a
     /// concurrent test (e.g. `written_pages_are_reported_to_every_asker`) does
     /// not observe stale stamps from this test.
-    fn clear_test_page_stamps(start: usize, len: usize) {
+    pub(super) fn clear_test_page_stamps(start: usize, len: usize) {
         let first = start / PAGE;
         let last = start.saturating_add(len).div_ceil(PAGE);
         clear_subpages_range(first, last);
@@ -8420,5 +8578,166 @@ mod mapping_tests {
         ask_ahead(std::iter::from_fn(|| {
             panic!("a kept asking must not consume another range plan")
         }));
+    }
+
+    /// Multi-threaded stress test for `VICTORY_GUARDS_SHARD=1`: spans multiple
+    /// 1-MiB guard stripes (24 blocks = 1.5 MiB) with 1 and 3 aliased views,
+    /// both `PORT_GUARD=0` and `PORT_GUARD=1`, and concurrent writes + refreshes
+    /// + kernel `writing()` notices to verify zero bytes are lost and no deadlock
+    /// occurs. (Every thread sharded: the switch is read once per process, and a
+    /// sharded thread does not take the global gate an unsharded one holds.)
+    #[test]
+    fn no_write_is_lost_with_sharded_guards() {
+        writes_to_views_are_not_lost_sharded::<1>(0, u32::MAX);
+    }
+
+    #[test]
+    fn no_write_is_lost_with_sharded_guards_three_views() {
+        writes_to_views_are_not_lost_sharded::<3>(0, u32::MAX);
+    }
+
+    #[test]
+    fn no_write_is_lost_with_sharded_guards_and_port_guard() {
+        writes_to_views_are_not_lost_sharded::<3>(u32::MAX, u32::MAX);
+    }
+
+    fn writes_to_views_are_not_lost_sharded<const VIEWS: usize>(port: u32, sharded: u32) {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        use super::{
+            PAGE, PORT_GUARD_IN_TEST, guards_shard, title_memory_remapped, writes, writing,
+        };
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
+            PAGE_READWRITE, UnmapViewOfFile,
+        };
+        const PAGES: usize = 24;
+        const SIZE: usize = PAGES * PAGE;
+        const WRITERS: usize = 3;
+        const REFRESHERS: usize = 3;
+        const ROUNDS: usize = 40;
+        // SAFETY: views of an anonymous pagefile section owned by this test.
+        let (section, all): (windows_sys::Win32::Foundation::HANDLE, [usize; VIEWS]) = unsafe {
+            let section = CreateFileMappingW(
+                -1isize as _,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                SIZE as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            crate::inplace::title_memory_section(section as usize, SIZE as u64, true);
+            let all = std::array::from_fn(|_| {
+                let at = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, SIZE).Value as usize;
+                assert!(at != 0 && at.is_multiple_of(PAGE));
+                title_memory_remapped(at, SIZE);
+                crate::inplace::title_memory_view(at, SIZE, section as usize, 0);
+                at
+            });
+            (section, all)
+        };
+        let missed = AtomicUsize::new(0);
+        let round_start = Barrier::new(WRITERS + REFRESHERS);
+        let round_end = Barrier::new(WRITERS + REFRESHERS);
+        let settle = Barrier::new(REFRESHERS);
+        std::thread::scope(|s| {
+            for w in 0..WRITERS {
+                let (round_start, round_end) = (&round_start, &round_end);
+                s.spawn(move || {
+                    PORT_GUARD_IN_TEST.set((port >> w) & 1 != 0);
+                    guards_shard::set_test_sharded((sharded >> w) & 1 != 0);
+                    let mut seed = w as u64 * 9973 + 3;
+                    let mut next = |n: usize| {
+                        seed = seed
+                            .wrapping_mul(6364136223846793005)
+                            .wrapping_add(1442695040888963407);
+                        (seed >> 33) as usize % n
+                    };
+                    for round in 0..ROUNDS {
+                        round_start.wait();
+                        for step in 0..16usize {
+                            let page = next(PAGES);
+                            let through = all[next(VIEWS)];
+                            let word = through + page * PAGE + (w * 8);
+                            if next(5) == 0 {
+                                writing(word, 8);
+                            }
+                            let val = ((round as u64 + 1) << 16) | (w as u64 * 100 + step as u64);
+                            // SAFETY: committed pages of our view; VEH opens guarded blocks.
+                            unsafe { (word as *mut u64).write_volatile(val) };
+                        }
+                        round_end.wait();
+                        // Quiet while refreshers verify byte-for-byte coherence.
+                        round_end.wait();
+                    }
+                    guards_shard::set_test_sharded(false);
+                    PORT_GUARD_IN_TEST.set(false);
+                });
+            }
+            for r in 0..REFRESHERS {
+                let (round_start, round_end, settle, missed) =
+                    (&round_start, &round_end, &settle, &missed);
+                s.spawn(move || {
+                    let tid = WRITERS + r;
+                    PORT_GUARD_IN_TEST.set((port >> tid) & 1 != 0);
+                    guards_shard::set_test_sharded((sharded >> tid) & 1 != 0);
+                    let at = all[r % VIEWS];
+                    let first = at / PAGE;
+                    // SAFETY: live mapped view, read only.
+                    let memory = unsafe { std::slice::from_raw_parts(at as *const u8, SIZE) };
+                    let (asked, _) = writes(at, at + SIZE, true).expect("a view");
+                    let mut copy = memory.to_vec();
+                    let mut copied = [asked; PAGES];
+                    let mut take = |copy: &mut [u8], from: usize, to: usize| {
+                        let (now, pages) =
+                            writes(at + from * PAGE, at + to * PAGE, true).expect("a view");
+                        for (p, w) in pages {
+                            let idx = p - first;
+                            if w > copied[idx] {
+                                let range = idx * PAGE..(idx + 1) * PAGE;
+                                copy[range.clone()].copy_from_slice(&memory[range]);
+                                copied[idx] = now;
+                            }
+                        }
+                    };
+                    for _ in 0..ROUNDS {
+                        round_start.wait();
+                        // Exercise sub-ranges crossing the 1-MiB stripe boundary (page 16).
+                        take(&mut copy, 0, 18);
+                        take(&mut copy, 12, PAGES);
+                        round_end.wait();
+                        take(&mut copy, 0, PAGES);
+                        settle.wait();
+                        take(&mut copy, 0, PAGES);
+                        if copy.as_slice() != memory {
+                            missed.fetch_add(1, Relaxed);
+                            copy.copy_from_slice(memory);
+                        }
+                        round_end.wait();
+                    }
+                    guards_shard::set_test_sharded(false);
+                    PORT_GUARD_IN_TEST.set(false);
+                });
+            }
+        });
+        assert_eq!(
+            missed.load(Relaxed),
+            0,
+            "sharded {VIEWS} views (port={port:#x}, sharded={sharded:#x}) missed writes"
+        );
+        for &at in &all {
+            super::tests::clear_test_page_stamps(at, SIZE);
+            title_memory_remapped(at, SIZE);
+            // SAFETY: our view.
+            unsafe {
+                UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: at as *mut _,
+                });
+            }
+        }
+        // SAFETY: our section handle.
+        unsafe { CloseHandle(section) };
     }
 }

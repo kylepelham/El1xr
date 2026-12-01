@@ -86,6 +86,7 @@
 mod bitcode;
 mod container;
 mod denorm;
+mod key_normal;
 pub mod glass_record;
 pub(crate) mod glass_splice;
 pub(crate) mod shadow_splice;
@@ -100,6 +101,8 @@ mod hit_only;
 mod descriptor_tests;
 #[cfg(all(test, windows))]
 mod typed_address_tests;
+#[cfg(all(test, windows))]
+mod table_cbv_apart_tests;
 #[cfg(all(test, windows))]
 mod uav_address_tests;
 #[cfg(all(test, windows))]
@@ -139,6 +142,7 @@ mod shader;
 mod shadow_raster;
 mod store_hold;
 mod sync_full;
+mod face_lds;
 mod threading;
 mod tree_cull;
 mod underwater;
@@ -194,10 +198,11 @@ pub use shadow_patch::{ShadowBinding, shadow_binding};
 pub use miss_sky::miss_sky_key;
 pub use shadow_raster::shadow_raster_key;
 pub use hit_only::with_rays_missed;
+pub use lower::table_cbv_apart::on as table_cbvs_apart;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY,
     SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TLAS, SLOT_TLAS_NEAR, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_VIEW_ADDRESS,
-    USER_GLASS_NATIVE, USER_SHADOW_BASE_FIRST, USER_SHADOW_BASE_SECOND, USER_THREAD_LIMIT, USER_VIEW_BIAS, constants_raw, set_title_view_limit, set_view_heap_limit,
+    USER_GLASS_NATIVE, USER_SHADOW_BASE_FIRST, USER_SHADOW_BASE_SECOND, USER_TABLE_CBV, USER_TABLE_KEPT, USER_THREAD_LIMIT, USER_VIEW_BIAS, constants_raw, set_title_view_limit, set_view_heap_limit,
     title_view_limit, view_heap_limit, REMAP_BASE, REMAP_LEN, SLOT_REMAP, set_title_remap_len,
     title_remap_len, FULL_REMAP, set_title_remap_full, title_remap_full, FAULT_DWORDS, FAULT_FLAG,
     set_title_fault_slot, title_fault_slot, SLOT_VIEW_ADDRESSES, VIEW_ADDRESSES_COUNT,
@@ -214,6 +219,8 @@ pub use lower::mask_elsewhere::on as mask_elsewhere;
 pub use lower::halves::{HalfViewsOff, half_views_off};
 pub use lower::f16_round::on as f16_round_mode;
 pub use lower::fma16::on as f16_fma_once;
+pub use lower::interp16::on as interp_f16_opsel;
+pub use face_lds::{key as lds_bounds_exempt_key, on as lds_bounds_exempt};
 pub use bitcode::opt::arms::on as select_arms;
 pub use div_zero::on as div_inf_zero;
 pub use denorm::mode as fp32_denorm;
@@ -328,14 +335,12 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.extend_from_slice(env!("VICTORY_SHADER_SOURCE_HASH").as_bytes());
     out.push(u8::from(cfg!(feature = "diagnostics")));
     out.push(u8::from(cfg!(debug_assertions)));
-    for name in env!("VICTORY_SHADER_SWITCHES").split(',').filter(|n| !n.is_empty()) {
-        out.extend_from_slice(name.as_bytes());
-        out.push(b'=');
-        if let Some(value) = std::env::var_os(name) {
-            out.extend_from_slice(value.as_encoded_bytes());
-        }
-        out.push(0);
-    }
+    // (hotswap) A translation under an overlay is keyed by the overlay's values.
+    let get = |name: &str| match crate::hot::var(name) {
+        Some(value) => Some(std::ffi::OsString::from(value.unwrap_or_default())),
+        None => std::env::var_os(name),
+    };
+    key_normal::switches(&mut out, get, key_normal::on());
     out.extend_from_slice(&lower::host_max_wave().to_le_bytes());
     out.extend_from_slice(&shader::view_heap_limit().to_le_bytes());
     // (heapcap) only when set: translations made without it keep their key
@@ -475,12 +480,12 @@ pub struct UserData {
 /// the sake of 9 that did not translate.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     store_hold::with_container(container, || {
-        match translate_retried(container) {
+        face_lds::with_container(container, || match translate_retried(container) {
             Err(ShaderError::Unsupported { what, .. }) if what == lower::CONSTANT_MASK => {
                 structure::without_live_quads(|| translate_retried(container))
             }
             other => other,
-        }
+        })
     })
 }
 
@@ -817,7 +822,7 @@ pub fn wave_collapse() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_WAVE_COLLAPSE").is_ok_and(|v| v.trim() == "1"))
+    crate::hot::flag("VICTORY_WAVE_COLLAPSE", &ON, |v| v.is_some_and(|v| v.trim() == "1"))
 }
 
 #[cfg(test)]
@@ -2912,6 +2917,43 @@ mod barycentric_tests {
         ];
         let shader = pixel_of(&words, PERSP_CENTER, true, Vec::new(), Vec::new()).unwrap();
         validate(&shader);
+    }
+
+    /// `VICTORY_INTERP_F16_OPSEL=1`: `v_interp_p2_f16` with op_sel[3] (the high half), omod or
+    /// clamp translates differently from the low-half write it was, and validates; with none of
+    /// them, and with the switch off, the translation is the same as before.
+    #[test]
+    fn interp_f16_opsel_omod_and_clamp_change_the_translation() {
+        let [e0, e1] = exp_mrt0(4);
+        let program = |w0: u32, w1: u32| {
+            [
+                0xD742_0002,
+                0x0002_0000, // v_interp_p1ll_f16 v2, v0, attr0.x
+                w0,
+                w1, // v_interp_p2_f16 v3, v1, attr0.x, v2 (modifiers in w0/w1)
+                0x7E08_1703, // v_cvt_f32_f16 v4, v3
+                e0,
+                e1,
+                0xBF81_0000,
+            ]
+        };
+        let translate = |on: bool, w0: u32, w1: u32| {
+            super::lower::interp16::FORCED.set(Some(on));
+            let shader = pixel_of(&program(w0, w1), PERSP_CENTER, true, Vec::new(), Vec::new());
+            super::lower::interp16::FORCED.set(None);
+            let shader = shader.unwrap();
+            validate(&shader);
+            shader.dxil
+        };
+        let (w0, w1) = (0xD75A_0003, 0x040A_0200);
+        assert_eq!(translate(false, w0, w1), translate(true, w0, w1), "no modifier: as before");
+        let high = w0 | 1 << 14; // op_sel[3]
+        assert_eq!(translate(false, high, w1), translate(false, w0, w1), "off: op_sel ignored");
+        assert_ne!(translate(true, high, w1), translate(false, high, w1), "op_sel[3]: the high half");
+        let clamp = w0 | 1 << 15;
+        assert_ne!(translate(true, clamp, w1), translate(false, clamp, w1), "clamp");
+        let omod = w1 | 1 << 27; // omod 1: times 2
+        assert_ne!(translate(true, w0, omod), translate(false, w0, omod), "omod");
     }
 
     /// A level-of-detail query of a 2D array texture: the layer is no coordinate of the

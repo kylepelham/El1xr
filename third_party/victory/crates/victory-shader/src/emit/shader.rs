@@ -171,6 +171,15 @@ pub const NO_TABLE_SLOT: u32 = 1 << 30;
 /// in render-target pixels ([`quad_place`]). The metadata's `slot` and `dword` are 0.
 /// Ported from ProjectLeonida/mandy `0807f9cb` (after trustno1-coder/VIctory-NVIDIA `0938dd9`).
 pub const USER_PIXEL_MASK: u32 = 0x10b;
+/// (`VICTORY_TABLE_CBV_APART=1`, [`super::table_cbvs_apart`]) `RootType::Other` code of a
+/// user-data dword the host sets: the view heap slot of the constant buffer at dword `dword` of
+/// the table of root parameter `slot`, a slot the host makes for that constant buffer alone
+/// (its bytes copied at submission, as for a table made afresh).
+pub const USER_TABLE_CBV: u32 = 0x10c;
+/// (`VICTORY_TABLE_CBV_APART=1`) `RootType::Other` code of a user-data dword nothing reads: the
+/// table of root parameter `slot` holds a constant buffer the shader may reach through the
+/// table's base, so the host makes that table afresh as before. The host writes 0.
+pub const USER_TABLE_KEPT: u32 = 0x10d;
 
 /// The pixels of a 2x2 quad that the console's 64-bit sample mask (`OMSetSampleMaskX`) keeps, as
 /// [`USER_PIXEL_MASK`] holds them: bit `i` is sample 0 of pixel `i`, whose 16 samples are bits

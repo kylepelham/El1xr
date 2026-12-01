@@ -383,7 +383,8 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
         drop(_uploads);
-        if !ran.contains(&i)
+        if crate::close_drop::let_go(&host)
+            || !ran.contains(&i)
             || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= idle_most().0
         {
             continue;
@@ -800,6 +801,13 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         list.earlier.clear();
         list.gate.clear();
+        // (`VICTORY_CLOSE_DROP`) a host list that would not close is let go for a fresh one
+        if list.host.as_ref().is_some_and(crate::close_drop::dead)
+            && let Some(fresh) = fresh_list()
+        {
+            crate::fresh_open::leave_open(&fresh);
+            list.host.replace(fresh).inspect(|dead| _ = crate::close_drop::let_go(dead));
+        }
         // Before `host_list` below: a list left open is not closed for it.
         if let Some(host) = list.host.as_ref() {
             crate::fresh_open::title_reset(host);
@@ -958,6 +966,13 @@ pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: 
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The transitions [`ensure_held_state`] recorded on this thread: list, host copy, from, to.
+    pub(crate) static BARRIERS: std::cell::RefCell<Vec<(usize, usize, u32, u32)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// [`ensure_state`] of a host copy the caller holds.
 #[cfg(windows)]
 pub(crate) fn ensure_held_state(
@@ -967,6 +982,10 @@ pub(crate) fn ensure_held_state(
 ) {
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
     if let Some((before, state)) = list.transition_held(copy, state) {
+        #[cfg(test)]
+        BARRIERS.with(|b| {
+            b.borrow_mut().push((std::ptr::from_ref(list) as usize, std::sync::Arc::as_ptr(copy) as usize, before, state))
+        });
         let barrier =
             crate::host::transition(&copy.texture, State(before as i32), State(state as i32));
         #[cfg(windows)]
@@ -1049,8 +1068,9 @@ fn card_copy(list: &crate::host::HostList, to: *mut u8, from: *const u8, len: u6
     // (Neptune) A buffer changes at this place in the list (see `HostList::changes`).
     list.changes
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_CARD_COPIES").is_none_or(|v| v != "0"))
+    static ON: victory_core::settings::Live =
+        victory_core::settings::Live::new("VICTORY_CARD_COPIES", |v| u64::from(v != Some("0")));
+    if !ON.get_bool()
         || len == 0
     {
         return false;
@@ -1946,7 +1966,14 @@ extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mu
     if this.is_null() || !align.is_power_of_two() {
         return std::ptr::null_mut();
     }
-    let mut block = vec![0u8; len];
+    // (lowmem #463) Null, as for a bad request, when the heap has no block
+    // that large: `vec!` ended the process.
+    let mut block = Vec::new();
+    if block.try_reserve_exact(len).is_err() {
+        tracing::warn!(size, alignment, "list upload memory refused: the heap has no block that large");
+        return std::ptr::null_mut();
+    }
+    block.resize(len, 0);
     let start = block.as_mut_ptr();
     // SAFETY: the offset is below `align`, so `size` bytes fit after it.
     let at = unsafe { start.add(start.align_offset(align)) };
@@ -2299,6 +2326,7 @@ extern "system" fn execute_indirect(
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
+    let _lap = crate::indirect_prof::Lap::start(args.first().map_or(u32::MAX, |a| a[0]));
     let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
     let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
     crate::drop_why::signature(args, stride, max, !count.is_null());
@@ -2378,6 +2406,8 @@ pub(crate) struct ValueWait {
     comparison: u32,
     reference: u64,
     wide: bool,
+    /// A 32-bit wait's mask (`crate::wait_mask`); all ones for a 64-bit one.
+    mask: u32,
 }
 
 impl ValueWait {
@@ -2442,7 +2472,7 @@ impl ValueWait {
         let (value, reference) = if self.wide {
             (value, self.reference)
         } else {
-            (value & 0xFFFF_FFFF, self.reference & 0xFFFF_FFFF)
+            crate::wait_mask::compared(value, self.reference, self.mask)
         };
         match self.comparison {
             1 => false,
@@ -2501,12 +2531,13 @@ pub(crate) fn waits_by_list(lists: &[This]) -> Vec<Vec<ValueWait>> {
     by
 }
 
-fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: bool) {
+fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: bool, mask: u32) {
     let wait = ValueWait {
         address,
         comparison,
         reference,
         wide,
+        mask,
     };
     static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
@@ -2515,6 +2546,7 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
             comparison,
             reference,
             wide,
+            mask = format_args!("{mask:#x}"),
             met = wait.met(),
             "a list waits for a memory value"
         );
@@ -2539,11 +2571,12 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
         .unwrap_or_else(|e| e.into_inner())
         .push((this as usize, wait));
 }
-extern "system" fn wait_value(this: This, address: u64, comparison: u32, reference: u64) {
-    wait_for(this, address, comparison, reference, false);
+extern "system" fn wait_value(this: This, address: u64, comparison: u32, reference: u64, mask: u32, flags: u32) {
+    crate::wait_mask::note(address, comparison, reference, mask, flags);
+    wait_for(this, address, comparison, reference, false, mask);
 }
 extern "system" fn wait_value64(this: This, address: u64, comparison: u32, reference: u64) {
-    wait_for(this, address, comparison, reference, true);
+    wait_for(this, address, comparison, reference, true, u32::MAX);
 }
 
 /// The enhanced barriers `(group count, groups)`: buffer, texture and
@@ -2893,6 +2926,7 @@ mod tests {
             allocate_upload(list, 8, 0x30).is_null(),
             "not a power of two"
         );
+        assert!(allocate_upload(list, 1 << 46, 16).is_null(), "more than the heap gives");
         assert_eq!(reset(list, allocator, null), S_OK);
         // SAFETY: the list is ours.
         assert!(

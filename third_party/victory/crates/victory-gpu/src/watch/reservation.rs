@@ -11,6 +11,8 @@ pub(super) mod outside;
 mod hot;
 /// (critpath) `VICTORY_ASK_QUIET_SKIP=<askings>`: ranges found clean lately answered from the journal.
 pub(super) mod quiet;
+/// (watchcut, #448) `VICTORY_ASK_GAP_COST=1`: pieces joined in one kernel call only across gaps cheaper than a call.
+mod gap_cost;
 
 pub(super) fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -39,6 +41,8 @@ pub(crate) fn line(frames: f64) {
     hot::line(frames);
     quiet::line(frames);
     super::look_skip::line(frames);
+    gap_cost::line(frames);
+    super::refused_keep::line(frames);
     if stats() && frames > 0.0 {
         let _journal = JOURNAL.read().unwrap_or_else(|e| e.into_inner());
         let [calls, pages, regions] = STATS.each_ref().map(|n| n.swap(0, Relaxed) as f64 / frames);
@@ -105,6 +109,14 @@ fn region_query(page: usize) -> Option<(usize, usize, bool)> {
 }
 
 fn can_join(first: usize, last: usize, next: (usize, usize)) -> bool {
+    if gap_cost::on() {
+        return gap_cost::join(first, last, next);
+    }
+    can_join_wide(first, last, next)
+}
+
+/// The joining rule without `VICTORY_ASK_GAP_COST`: gaps up to the smaller size, 8 MiB at least.
+fn can_join_wide(first: usize, last: usize, next: (usize, usize)) -> bool {
     last.max(next.1).saturating_sub(first) <= AHEAD_MAX
         && next.0.saturating_sub(last) <= AHEAD_GAP.max((last - first).min(next.1 - next.0))
 }
@@ -257,6 +269,7 @@ fn ask_timed(ranges: &[(usize, usize)], started: std::time::Instant) {
         start < end && !known_view(start)
     });
     add(split::PIECES, pieces.len() as u64);
+    gap_cost::count_pieces(&pieces);
     add_us(split::FILTER_US, started);
     if outside::on() {
         outside::ask(&pieces);

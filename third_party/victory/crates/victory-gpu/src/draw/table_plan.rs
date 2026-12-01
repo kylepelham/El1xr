@@ -45,6 +45,64 @@ pub(crate) struct TablePlan {
     /// (`VICTORY_HEAP_TABLE_BUFFERS=1`) Root-constant-indexed table buffer SRVs lowered to read
     /// by title address: their runtime-selected descriptor is ensured before `memory_ready`.
     pub(crate) address_indexed: Vec<RootIndexedView>,
+    /// (`VICTORY_TABLE_CBV_APART=1`) The constant buffers of tables the shader reads through
+    /// heap slots of their own: root parameter, dword in the table, and the user-data dword that
+    /// takes the slot (`State::table_cbvs`).
+    pub(crate) cbvs: Vec<(u8, u32, u32)>,
+    /// (`VICTORY_TABLE_CBV_APART=1`) Tables whose constant buffers were left out of `entries`
+    /// for that ([`cbvs_apart`]).
+    pub(crate) apart_groups: u32,
+}
+
+/// (`VICTORY_TABLE_CBV_APART=1`) The table root parameters whose constant buffers the host
+/// leaves out of the tables it makes (read through slots of their own): every table the shader
+/// does not mark kept (`USER_TABLE_KEPT`), unless it has unordered views or views picked by a
+/// root constant (made afresh as before). None for a spilled program, or with the switch off
+/// (translations are keyed by it, so all of a run's were made with the run's value).
+pub(crate) fn cbvs_apart(
+    used: &[UsedResource],
+    indexed: &[RootIndexedView],
+    user_data: &[UserData],
+    spilled: bool,
+) -> Vec<u8> {
+    if !victory_shader::emit::table_cbvs_apart() || spilled {
+        return Vec::new();
+    }
+    apart_slots(used, indexed, user_data)
+}
+
+/// [`cbvs_apart`] with the switch on.
+fn apart_slots(used: &[UsedResource], indexed: &[RootIndexedView], user_data: &[UserData]) -> Vec<u8> {
+    use victory_shader::emit::USER_TABLE_KEPT;
+    let kept = |slot: u8| {
+        user_data
+            .iter()
+            .any(|u| u.root == RootType::Other(USER_TABLE_KEPT) && u.slot == slot)
+    };
+    let mut slots: Vec<u8> = used
+        .iter()
+        .filter(|u| u.root == RootType::Table && u.kind == ResourceType::Cbv)
+        .map(|u| u.slot)
+        .filter(|&slot| {
+            !kept(slot)
+                && !used
+                    .iter()
+                    .any(|u| u.root == RootType::Table && u.slot == slot && u.kind == ResourceType::Uav)
+                && !indexed.iter().any(|v| v.table_slot == slot)
+        })
+        .collect();
+    slots.sort_unstable();
+    slots.dedup();
+    slots
+}
+
+/// (`VICTORY_TABLE_CBV_APART=1`) What the shader reads apart (`TablePlan::cbvs`).
+pub(crate) fn cbvs_read_apart(user_data: &[UserData]) -> Vec<(u8, u32, u32)> {
+    user_data
+        .iter()
+        .filter(|u| u.root == RootType::Other(victory_shader::emit::USER_TABLE_CBV))
+        .map(|u| (u.slot, u.dword, u.index))
+        .collect()
 }
 
 pub(crate) struct TableGroup {
@@ -63,6 +121,10 @@ pub(crate) struct TableGroup {
     /// (`VICTORY_HEAP_TABLE_BUFFERS=1`) Sorted, deduplicated table dword offsets whose buffer SRV
     /// was dropped from `entries` (read by title address): nulled when this table is made afresh.
     pub(crate) address_srvs: Vec<u32>,
+    /// (`VICTORY_TABLE_CBV_APART=1`) The shader reads this table's constant buffers only through
+    /// slots of their own (`table_cbv_skip::read_apart`): a table made afresh may leave their
+    /// slots out (`VICTORY_TABLE_CBV_SKIP`).
+    pub(crate) cbv_read_apart: bool,
     /// Descriptor number -> first declaration index in `entries`, matching the
     /// linear bind-time search.
     by_descriptor: Vec<(u32, usize)>,
@@ -74,6 +136,7 @@ impl TablePlan {
     /// `table_address_srvs`: `HostShader::table_address_srvs` (sorted); those table buffer SRVs
     /// are left out of `entries`. `table_address_places`: `HostShader::table_address_places`;
     /// ensured in `SLOT_BUFFER_RANGES` before each draw.
+    #[cfg(test)]
     pub(crate) fn new(
         used: &[UsedResource],
         indexed: &[RootIndexedView],
@@ -81,6 +144,20 @@ impl TablePlan {
         by_address: &[u8],
         table_address_srvs: &[(u8, u32)],
         table_address_places: &[(u8, u32)],
+    ) -> Self {
+        Self::new_with(used, indexed, half, by_address, table_address_srvs, table_address_places, &[])
+    }
+
+    /// [`TablePlan::new`]; `apart`: [`cbvs_apart`], those tables' constant buffers left out too
+    /// (read through slots of their own; nothing to make for them).
+    pub(crate) fn new_with(
+        used: &[UsedResource],
+        indexed: &[RootIndexedView],
+        half: &[(u8, u32)],
+        by_address: &[u8],
+        table_address_srvs: &[(u8, u32)],
+        table_address_places: &[(u8, u32)],
+        apart: &[u8],
     ) -> Self {
         let srv_dropped = |u: &UsedResource| {
             matches!(u.kind, ResourceType::Srv | ResourceType::Uav)
@@ -92,6 +169,7 @@ impl TablePlan {
         let through_table = |u: &&UsedResource| {
             u.root == RootType::Table
                 && !(u.kind == ResourceType::Cbv && by_address.binary_search(&u.slot).is_ok())
+                && !(u.kind == ResourceType::Cbv && apart.binary_search(&u.slot).is_ok())
                 && !srv_dropped(u)
         };
         let mut slots: Vec<u8> = used
@@ -134,6 +212,7 @@ impl TablePlan {
                         .collect(),
                     half: slot_half,
                     address_srvs: slot_addr_srvs,
+                    cbv_read_apart: false,
                 }
             })
             .collect();
@@ -203,11 +282,39 @@ impl TablePlan {
             direct,
             address_slots,
             address_indexed,
+            cbvs: Vec::new(),
+            apart_groups: apart.len() as u32,
+        }
+    }
+}
+
+impl TablePlan {
+    /// (`VICTORY_TABLE_CBV_APART=1`) Marks the tables of `slots` (`table_cbv_skip::read_apart`).
+    pub(crate) fn mark_read_apart(&mut self, slots: &[u8]) {
+        for g in &mut self.groups {
+            g.cbv_read_apart = slots.binary_search(&g.slot).is_ok();
         }
     }
 }
 
 impl TableGroup {
+    #[cfg(test)]
+    pub(crate) fn for_test(slot: u8) -> Self {
+        TableGroup {
+            slot,
+            has_cbv: false,
+            cbv_by_address: false,
+            has_uav: false,
+            max_dword: None,
+            entries: Vec::new(),
+            indexed: Vec::new(),
+            half: Vec::new(),
+            address_srvs: Vec::new(),
+            cbv_read_apart: false,
+            by_descriptor: Vec::new(),
+        }
+    }
+
     pub(crate) fn entry(&self, descriptor: u32) -> Option<&UsedResource> {
         let i = self
             .by_descriptor
@@ -462,5 +569,46 @@ mod tests {
         // Only the RootIndexedView into the dropped buffer SRV joins address_indexed.
         assert_eq!(plan.address_indexed.len(), 1);
         assert_eq!(plan.address_indexed[0].table_slot, 2);
+    }
+}
+
+#[cfg(test)]
+mod apart_tests {
+    use super::*;
+
+    fn entry(kind: ResourceType, slot: u8, at: u32) -> UsedResource {
+        UsedResource { kind, root: RootType::Table, table_offset_dwords: at, lower_bound: 0, stride: 0, dwords: 4, user_data: slot, slot }
+    }
+
+    fn ask(kind: u32, slot: u8, index: u32) -> UserData {
+        UserData { index, slot, root: RootType::Other(kind), dword: 0 }
+    }
+
+    /// (`VICTORY_TABLE_CBV_APART=1`) A table whose constant buffer the shader reads apart is
+    /// not made afresh for it; one it marks kept, or with an unordered view, still is.
+    #[test]
+    fn tables_read_apart_leave_their_constant_buffers_out() {
+        use victory_shader::emit::{USER_TABLE_CBV, USER_TABLE_KEPT};
+        let used = [
+            entry(ResourceType::Cbv, 1, 0),
+            entry(ResourceType::Srv, 1, 8),
+            entry(ResourceType::Cbv, 2, 0),
+            entry(ResourceType::Cbv, 3, 0),
+            entry(ResourceType::Uav, 3, 8),
+        ];
+        let words = [ask(USER_TABLE_CBV, 1, 10), ask(USER_TABLE_CBV, 2, 11), ask(USER_TABLE_KEPT, 2, 12), ask(USER_TABLE_CBV, 3, 13)];
+        let apart = apart_slots(&used, &[], &words);
+        assert_eq!(apart, vec![1]);
+        let mut plan = TablePlan::new_with(&used, &[], &[], &[], &[], &[], &apart);
+        plan.cbvs = cbvs_read_apart(&words);
+        let g = |slot| plan.groups.iter().find(|g| g.slot == slot).unwrap();
+        assert!(!g(1).has_cbv && g(1).entries.iter().all(|u| u.kind == ResourceType::Srv));
+        assert!(g(2).has_cbv && g(3).has_cbv);
+        assert_eq!(plan.cbvs, vec![(1, 0, 10), (2, 0, 11), (3, 0, 13)]);
+        assert_eq!(plan.apart_groups, 1);
+        // (`VICTORY_TABLE_CBV_SKIP`) Kept tables are not read apart; the UAV table is.
+        plan.mark_read_apart(&crate::draw::table_cbv_skip::read_apart(&words, &[]));
+        let read = |slot| plan.groups.iter().find(|g| g.slot == slot).unwrap().cbv_read_apart;
+        assert!(read(1) && !read(2) && read(3));
     }
 }

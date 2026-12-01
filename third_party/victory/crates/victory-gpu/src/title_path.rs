@@ -53,6 +53,9 @@ pub(crate) struct Slot {
     presents: AtomicU64,
     /// Its cycles at the last line.
     cycles: AtomicU64,
+    /// Running sums of its binding and write-fault microseconds (`ours_by_thread`).
+    bind_total: AtomicU64,
+    fault_total: AtomicU64,
 }
 
 impl Slot {
@@ -67,6 +70,8 @@ impl Slot {
             closes: AtomicU64::new(0),
             presents: AtomicU64::new(0),
             cycles: AtomicU64::new(0),
+            bind_total: AtomicU64::new(0),
+            fault_total: AtomicU64::new(0),
         }
     }
 }
@@ -138,6 +143,9 @@ pub(crate) fn credit(phase: Phase, micros: u64) {
     }
     if let Some(slot) = slot() {
         slot.phase_us[phase as usize].fetch_add(micros, Relaxed);
+        if phase as usize == Phase::Bind as usize {
+            slot.bind_total.fetch_add(micros, Relaxed);
+        }
     }
 }
 
@@ -187,12 +195,34 @@ pub(crate) fn fault_end(began: Option<Instant>) {
         (TITLE, Some(slot)) => {
             slot.faults.fetch_add(1, Relaxed);
             slot.fault_us.fetch_add(us, Relaxed);
+            slot.fault_total.fetch_add(us, Relaxed);
         }
         _ => {
             OTHER_FAULTS[0].fetch_add(1, Relaxed);
             OTHER_FAULTS[1].fetch_add(us, Relaxed);
         }
     }
+}
+
+/// (`crate::thread_top`) Each title thread's binding and write-fault microseconds since the last
+/// call (title path on), by thread id.
+pub(crate) fn ours_by_thread() -> Vec<(u32, u64, u64)> {
+    static LAST: Mutex<Vec<(u32, u64, u64)>> = Mutex::new(Vec::new());
+    let slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let now: Vec<(u32, u64, u64)> = slots
+        .iter()
+        .map(|s| (s.tid, s.bind_total.load(Relaxed), s.fault_total.load(Relaxed)))
+        .collect();
+    let out = now
+        .iter()
+        .map(|&(t, b, f)| {
+            let (pb, pf) = last.iter().find(|l| l.0 == t).map_or((0, 0), |l| (l.1, l.2));
+            (t, b.saturating_sub(pb), f.saturating_sub(pf))
+        })
+        .collect();
+    *last = now;
+    out
 }
 
 /// One thread's counts over a window.

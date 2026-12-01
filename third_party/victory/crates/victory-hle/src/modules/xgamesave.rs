@@ -522,6 +522,12 @@ impl Update {
         if let Err(e) = commit(&self.dir, number, &self.name, display.unwrap_or(""), &blobs) {
             return io_error(&self.dir, &e);
         }
+        #[cfg(windows)]
+        for (blob, data) in &self.changes {
+            if let Some(data) = data {
+                super::photo::note_blob(&self.name, blob, data);
+            }
+        }
         // The old version is garbage now; a crash here leaves it for later.
         if let Some(old) = &current {
             let _ = std::fs::remove_dir_all(&old.dir);

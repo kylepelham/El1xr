@@ -51,6 +51,9 @@ pub(super) mod pixel_mask;
 pub(super) mod heap_address;
 #[path = "buffer_address.rs"]
 pub(super) mod buffer_address;
+/// (cpuhot, #469) `VICTORY_TABLE_CBV_APART=1`: table constant buffers read through slots of their own.
+#[path = "table_cbv_apart.rs"]
+pub mod table_cbv_apart;
 #[path = "typed_address.rs"]
 pub(super) mod typed_address;
 #[path = "uav_address.rs"]
@@ -96,6 +99,8 @@ pub(super) mod halves;
 pub(super) mod f16_round;
 #[path = "fma16.rs"]
 pub(super) mod fma16;
+#[path = "interp16.rs"]
+pub(super) mod interp16;
 
 /// Infinities held at ±65504 by the NaN scrub, colours held to the HDR range
 /// (`VICTORY_NAN_SCRUB_INF=1`, `VICTORY_HDR_CLAMP`).
@@ -410,6 +415,9 @@ struct Lower<'a> {
     /// lowered to read by title address, and those still read through `self.handle()`.
     table_srv_by_address: std::collections::BTreeSet<(u8, u32)>,
     table_srv_kept: std::collections::BTreeSet<(u8, u32)>,
+    /// (`VICTORY_TABLE_CBV_APART=1`) Root parameters of tables holding a constant buffer the
+    /// code may reach through the table's base ([`Self::note_table_read`]).
+    kept_tables: std::collections::BTreeSet<u8>,
     /// (`VICTORY_HEAP_TABLE_BUFFERS=1`) Table descriptor places `(slot, dword)` read by address.
     table_address_places: std::collections::BTreeSet<(u8, u32)>,
     /// (`VICTORY_F16_ROUND_MODE`) [`f16_round::modes`], made at the first f16 result.
@@ -1138,7 +1146,8 @@ impl<'a> Lower<'a> {
             // threads in a row; the caller has checked that the console's waves are full
             let waves = cs.threads.iter().product::<u32>().div_ceil(64);
             s.threads = Some([32 * waves, 1, 1]);
-            lds_dwords = cs.lds_bytes() / 4;
+            // (`VICTORY_LDS_BOUNDS_EXEMPT`: a face program's grows.)
+            lds_dwords = super::face_lds::dwords(cs.lds_bytes() / 4);
             s.lds_dwords = lds_dwords;
             if waves > 1 {
                 // `wave_base`'s counter: a dword past the program's LDS, or the program's
@@ -1151,7 +1160,8 @@ impl<'a> Lower<'a> {
             s.wave_size = Some(32);
         } else if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
-            lds_dwords = cs.lds_bytes() / 4;
+            // (`VICTORY_LDS_BOUNDS_EXEMPT`: a face program's grows.)
+            lds_dwords = super::face_lds::dwords(cs.lds_bytes() / 4);
             s.lds_dwords = lds_dwords;
             // Code reading other lanes needs the console's wave size and
             // lane order; so do lane masks read as numbers, and LDS shared
@@ -1448,6 +1458,7 @@ impl<'a> Lower<'a> {
             halves_only: Default::default(),
             table_srv_by_address: Default::default(),
             table_srv_kept: Default::default(),
+            kept_tables: Default::default(),
             table_address_places: Default::default(),
             f16_modes: None,
             samplers: Vec::new(),
@@ -2547,6 +2558,7 @@ impl<'a> Lower<'a> {
         // (the reads have given the pixel inputs their modes)
         super::container::one_mode_per_register(&mut self.s.inputs, self.s.pixel);
         super::container::one_mode_per_register(&mut self.s.outputs, false);
+        self.ask_kept_tables();
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -3049,6 +3061,13 @@ impl<'a> Lower<'a> {
     /// computes when it binds (`root` says what, an `Other` code of
     /// `shader.rs`), placed after the layout's own dwords.
     fn host_word(&mut self, root: RootType, slot: u8, dword: u32) -> V {
+        let index = self.host_index(root, slot, dword);
+        self.user_at(index)
+    }
+
+    /// The user-data index of [`Self::host_word`]'s dword, given one if it has none yet
+    /// (nothing loads it).
+    fn host_index(&mut self, root: RootType, slot: u8, dword: u32) -> u32 {
         let known = self
             .user_reads
             .values()
@@ -3080,7 +3099,7 @@ impl<'a> Lower<'a> {
                 index
             }
         };
-        self.user_at(index)
+        index
     }
 
     /// User-data dword `index`, loaded in the entry block.
@@ -6730,6 +6749,12 @@ impl<'a> Lower<'a> {
                 if let Some(&h) = self.handles.get(&key) {
                     return Ok(h);
                 }
+                // (`VICTORY_TABLE_CBV_APART`) A table's constant buffer read through a slot of its own.
+                if let Some(index) = self.table_cbv(*load, *first, sampler, props) {
+                    let h = self.s.heap_handle(self.cur, index, false, false, props);
+                    self.handles.insert(key, h);
+                    return Ok(h);
+                }
                 let index = self.heap_index(*load, *first, sampler)?;
                 // A waterfall loop's load at the first lane's offset reads
                 // each lane's own entry (see `resource::Waterfall`).
@@ -7147,6 +7172,10 @@ impl<'a> Lower<'a> {
             .m
             .i32((offset as i32 as u32).wrapping_add(4 * u32::from(first)));
         at = self.s.m.bin(c, Bin::Add, at, k);
+        if !sampler {
+            // Each lane at its own place.
+            self.note_table_read(a, first, false);
+        }
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
         let index = self.s.m.bin(c, Bin::LShr, at, shift);
         Ok(if root == Some(RootType::ResourceHeap) && !sampler {
@@ -7189,9 +7218,15 @@ impl<'a> Lower<'a> {
             .m
             .i32((*offset as u32).wrapping_add(4 * u32::from(first)));
         addr = self.s.m.bin(c, Bin::Add, addr, k);
-        if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
+        let plain = matches!(soffset, Operand::Scalar { code: NULL, .. });
+        if !plain {
             let so = self.operand(li, soffset)?;
             addr = self.s.m.bin(c, Bin::Add, addr, so);
+        }
+        if !sampler {
+            // (A waterfall loop's load reads each lane's own entry.)
+            let fixed = plain && !self.x.res.waterfall.loads.contains(&load);
+            self.note_table_read(a, first, fixed);
         }
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
         let index = self.s.m.bin(c, Bin::LShr, addr, shift);
@@ -7969,8 +8004,13 @@ impl<'a> Lower<'a> {
                     self.as_int(f)
                 } else if f16 {
                     let f = half(self, h)?.ok_or("a packed input half no element holds")?;
-                    let lo = to_f16(self, f);
-                    self.low_half(inst, reg, lo)
+                    if interp16::on() {
+                        // `VICTORY_INTERP_F16_OPSEL`: op_sel[3], omod and clamp.
+                        self.interp_half(inst, reg, f)
+                    } else {
+                        let lo = to_f16(self, f);
+                        self.low_half(inst, reg, lo)
+                    }
                 } else if matches!(eval, Eval::Mode(1)) {
                     // The whole dword of a flat input: both halves.
                     let h = 2 * attribute.channel;

@@ -21,9 +21,11 @@ mod capture;
 mod barrier_skip;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod card_share;
+mod no_card;
 mod card_skip_compare;
 mod card_sync_upload;
 #[cfg_attr(not(windows), allow(dead_code))]
+mod close_drop;
 mod cold_skip;
 pub mod console;
 #[cfg(windows)]
@@ -36,6 +38,9 @@ mod commit_rest;
 mod idle_rings;
 #[cfg(windows)]
 mod vram_cap;
+mod wait_mask;
+#[cfg(windows)]
+mod heap_pass_cap;
 #[cfg(windows)]
 mod targets_settle;
 #[cfg(windows)]
@@ -62,6 +67,12 @@ pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
 mod alloc_backoff;
+#[cfg(windows)]
+mod refusal_relief;
+#[cfg(windows)]
+mod upload_survive;
+#[cfg(windows)]
+mod windowup_floor;
 #[cfg(windows)]
 mod stack_commit;
 #[cfg(windows)]
@@ -112,8 +123,13 @@ mod brlock;
 #[cfg(windows)]
 mod table_cbv_fast;
 mod table_prof;
+mod indirect_prof;
+#[cfg(windows)]
+mod table_miss;
 #[cfg(windows)]
 mod bake_watch;
+#[cfg(windows)]
+mod bake_whole;
 #[cfg(windows)]
 mod bake_why;
 #[cfg(windows)]
@@ -130,6 +146,8 @@ mod consumer_gate;
 mod hang_watch;
 #[cfg(windows)]
 mod raw_watch;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod drop_split;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod drop_why;
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -197,6 +215,8 @@ mod screenshot;
 #[cfg(windows)]
 mod snap;
 #[cfg(windows)]
+pub mod serve;
+#[cfg(windows)]
 mod scratch_spare;
 #[cfg(windows)]
 mod indirect;
@@ -236,6 +256,8 @@ mod rt_bind;
 mod rt_diag;
 #[cfg(windows)]
 mod rt_hit_only;
+#[cfg(windows)]
+mod rt_frost;
 pub mod object;
 pub mod pipeline;
 #[cfg(windows)]
@@ -258,11 +280,14 @@ mod table_null;
 #[cfg(windows)]
 mod readable_once;
 #[cfg(windows)]
+mod reap_idle;
+#[cfg(windows)]
 mod dlss;
 #[cfg(windows)]
 pub mod framegen;
 #[cfg(windows)]
 mod dlssg;
+mod dlssg_status;
 #[cfg(windows)]
 mod streamline;
 #[cfg(windows)]
@@ -294,6 +319,7 @@ mod wave_more;
 mod zero_out;
 mod zero_fill;
 mod shadow_idle;
+mod shadow_under;
 #[cfg(windows)]
 mod face_watch;
 mod exposure_reset_skip;
@@ -311,11 +337,15 @@ mod material_demand;
 #[cfg(windows)]
 mod char_keep;
 #[cfg(windows)]
+mod full_card_char;
+#[cfg(windows)]
 mod memory;
 #[cfg(windows)]
 pub mod bvh_premap;
 #[cfg(windows)]
 mod bvh_declare;
+#[cfg(windows)]
+mod bvh_refresh_once;
 #[cfg(windows)]
 mod skin_fill;
 #[cfg(windows)]
@@ -328,12 +358,16 @@ mod working_set_floor;
 mod shadow;
 #[cfg(windows)]
 mod copy_profile;
+#[cfg(windows)]
+mod copy_again;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod trace_va;
 #[cfg(windows)]
 mod refresh_prof;
 #[cfg(windows)]
 mod stale_batch;
+#[cfg(windows)]
+mod host_sweep_async;
 #[cfg(windows)]
 mod sweep_every;
 #[cfg(windows)]
@@ -365,6 +399,10 @@ mod title_waits;
 mod title_path;
 #[cfg(windows)]
 mod merge_runs;
+#[cfg(all(test, windows))]
+mod hot_switches_tests;
+#[cfg(windows)]
+mod hot_shaders;
 #[cfg(windows)]
 mod windowup;
 #[cfg(windows)]
@@ -387,6 +425,8 @@ mod texture;
 pub mod titlemem;
 #[cfg(windows)]
 mod ccd_place;
+/// (cpuhot, #469) `VICTORY_SPLIT_CCD`: the process's threads placed on the two CCDs by name.
+mod split_ccd;
 #[cfg(windows)]
 pub mod topology;
 #[cfg(windows)]
@@ -399,10 +439,55 @@ mod loop_cap;
 mod watch;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod wc_skip;
+/// (cpuhot, #469) `VICTORY_SKIP_WC_FLOOR=<bytes>`: the write-combined copy-back floor, live.
+mod wc_floor;
+/// (cpuhot, #469) `VICTORY_LOCK_WAITS=1`: waits on the list threads' hot locks, counted.
+mod lock_waits;
+/// (cpuhot, #469) Per-thread sums for counters added to on every bind.
+mod local_counts;
+/// (cpuhot, #469) Why tables made afresh were not remembered ready; root UAV and SLOT_STRIDES binds.
+mod table_unready;
+/// (cpuhot, #469) `VICTORY_TABLE_NAMED_READY=1`: tables ready for the slots their shaders name.
+mod table_named;
+/// (cpuhot, #469) `VICTORY_UAV_TABLE_READY=1`: tables with written buffer slots remembered ready.
+#[cfg(windows)]
+mod table_uav_ready;
+/// (cpuhot, #469) `VICTORY_TABLE_CROSS_LIST=1`: tables made in one list taken by others.
+#[cfg(windows)]
+mod table_cross;
+/// (cpuhot, #469) `VICTORY_TABLE_SHARED_CONSTANTS=1`: table constants in copies every list shares.
+#[cfg(windows)]
+mod shared_constants;
+/// (cpuhot, #469) `VICTORY_THREAD_TOP=1`: every thread by CPU a frame.
+#[cfg(windows)]
+mod thread_top;
+/// (cpuhot, #469) `VICTORY_TABLE_FILL_BESIDE=1`: table views made on a pool beside the recording threads.
+#[cfg(windows)]
+mod table_fill;
+/// (cpuhot, #469) `VICTORY_BUFFER_VIEW_MEMO=1`: table buffer views found again without their look-up.
+#[cfg(windows)]
+mod buffer_view_memo;
+/// (cpuhot, #469) `VICTORY_PLACED_SHARDS=1`: placed textures found again under shared locks (mandy `3472e6e6`).
+#[cfg(windows)]
+mod placed_shards;
+/// (cpuhot, #469) The placed-texture filler-twin count, kept in diagnostics builds only (audit #24).
+#[cfg(windows)]
+mod placed_twins;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod default_back;
 #[cfg(windows)]
 mod machine_load;
+mod stall_test;
+#[cfg(windows)]
+mod ws_trim;
+#[cfg(windows)]
+mod cache_files;
+#[cfg(windows)]
+mod driver_quiet;
+#[cfg(windows)]
+mod residency_priority;
+#[cfg(windows)]
+mod held_wake;
 
 #[cfg(windows)]
 pub fn place_process() {
@@ -428,6 +513,8 @@ pub fn off_the_frames_cores() -> usize {
 pub use defrag::log_defrag_counters;
 #[cfg(windows)]
 pub use host::on_failure;
+#[cfg(windows)]
+pub use screenshot::request_photo;
 #[cfg(windows)]
 pub use inplace::{before_virtual_free, free_hook_on, free_with_eviction, note_err87, title_memory_freeing, title_memory_section, title_memory_view};
 #[cfg(windows)]

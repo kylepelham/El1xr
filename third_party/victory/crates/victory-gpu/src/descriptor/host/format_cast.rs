@@ -24,7 +24,7 @@
 //! readable colour format of a depth one; the linear twin of an sRGB one for unordered access).
 //! Without it, that view is left null.
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -78,21 +78,22 @@ pub(super) fn kind(format: u32) -> Kind {
 
 /// `VICTORY_FORMAT_CAST`: 0 off, 1 the relaxed rules, 2 also float/non-float and SNORM/UNORM.
 fn level() -> u8 {
-    static LEVEL: OnceLock<u8> = OnceLock::new();
-    *LEVEL.get_or_init(|| {
-        let level = match std::env::var("VICTORY_FORMAT_CAST").ok().as_deref().map(str::trim) {
-            Some("1") => 1,
-            Some("2") => 2,
-            _ => 0,
-        };
-        if level > 0 {
+    static LEVEL: victory_core::settings::Live = victory_core::settings::Live::new("VICTORY_FORMAT_CAST", |v| match v.map(str::trim) {
+        Some("1") => 1,
+        Some("2") => 2,
+        _ => 0,
+    });
+    let level = LEVEL.get() as u8;
+    if level > 0 {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
             tracing::info!(
                 level,
                 "VICTORY_FORMAT_CAST: views of typed textures in another format of their family keep it where the host casts"
-            );
-        }
-        level
-    })
+            )
+        });
+    }
+    level
 }
 
 /// Whether a view of a typed texture in `own` keeps `view` (same family, checked by the
@@ -161,8 +162,8 @@ pub(super) fn note(view: u32, own: u32, unordered: bool, outcome: Outcome) {
 
 /// `VICTORY_TYPELESS_WHOLE_VIEW=1`.
 pub(super) fn whole_view() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TYPELESS_WHOLE_VIEW").is_some_and(|v| v == "1"))
+    static ON: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_TYPELESS_WHOLE_VIEW");
+    ON.get_bool()
 }
 
 /// The format a view without a description of a texture made in `own` (the title's format)
