@@ -1090,6 +1090,7 @@ fn start(p: &Arc<Pending>, priority: u8, rank: u32) {
 }
 
 fn next() -> (Arc<Pending>, bool) {
+    crate::boot_offload::place_worker("victory-pipelines");
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         if let Some(p) = queue.pop() {
