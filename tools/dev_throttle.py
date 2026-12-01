@@ -254,6 +254,24 @@ def _worktree_tools(psutil) -> list:
     return found
 
 
+def _writer_pythons(psutil) -> list:
+    """Python processes working in a writer's place (their current folder `is_worktree_tool`-like: a worktree, a
+    job's folder under the coordination root): a job's analysis script, its pytest. gpud_9 (2026-12-01 00:48): a
+    python at 21-23 cores beside a boot pinned to the V-cache CCD, dstorage's slowest read 4.8 s at the median, the
+    world after 150 s instead of 20. Only moved aside (`builds_aside`), never suspended: it may be a writer's dev.py."""
+    found = []
+    for proc in psutil.process_iter(["name"]):
+        if not (proc.info.get("name") or "").lower().startswith("python"):
+            continue
+        try:
+            cwd = proc.cwd() or ""
+        except Exception:
+            continue
+        if cwd and is_worktree_tool(cwd.rstrip("\\/") + "\\"):
+            found.append(proc)
+    return found
+
+
 SUSPENDED_STATE = "suspended_builds.json"
 
 
@@ -713,7 +731,8 @@ ASIDE_CPUS = tuple(range(16, 32))
 @contextlib.contextmanager
 def builds_aside(psutil_module=None, rescan_s: float = 2.0, cpus: tuple[int, ...] = ASIDE_CPUS,
                  lower: bool = True) -> Iterator[int]:
-    """Loud runs: pins every build (`_build_tree`) and worktree tool or test (`_worktree_tools`) to
+    """Loud runs: pins every build (`_build_tree`), worktree tool or test (`_worktree_tools`) and writer's Python
+    (`_writer_pythons`) to
     `cpus` at the idle priority class for the duration, rescanning every `rescan_s` seconds for new
     ones, and gives each back all CPUs and its own priority class after. Nothing is paused, so writers' tests and gates keep
     going. This dev.py, its parents and everything it starts (the game) are spared. Yields how many
@@ -743,7 +762,7 @@ def builds_aside(psutil_module=None, rescan_s: float = 2.0, cpus: tuple[int, ...
             spared.update(c.pid for c in me.children(recursive=True))
         except Exception:
             pass
-        for proc in _build_tree(psutil) + _worktree_tools(psutil):
+        for proc in _build_tree(psutil) + _worktree_tools(psutil) + _writer_pythons(psutil):
             if proc.pid in spared or proc.pid in moved:
                 continue
             if _started_by(proc, me.pid):
@@ -810,7 +829,9 @@ def freeze_for_fps() -> bool:
 
 # ANYXBOXX_FREEZE_BUILDS_FOR_BOOT=1 (off by default): gpud suspends builds and worktree tools from a launch's start
 # to its world (or FREEZE_MAX_S). Slow boots (45-150 s against 19-21 s) read the same 4.7 GB through dstorage at
-# 50-66 MB/s instead of 200-245 (2026-12-01), on E: shared with cargo's targets.
+# 50-66 MB/s instead of 200-245 (2026-12-01), on E: shared with cargo's targets. Left off: on C: (01:20 on) boots took
+# 18-25 s beside 2-6 rustc cores once the game's files were read once, 48-112 s while they were still cold (disk reads
+# 90-105 MB/s against 2-12); gpud_9's 150 s was a python at 21-23 cores (`_writer_pythons`), not a build.
 FREEZE_BOOT_ENV = "ANYXBOXX_FREEZE_BUILDS_FOR_BOOT"
 
 
