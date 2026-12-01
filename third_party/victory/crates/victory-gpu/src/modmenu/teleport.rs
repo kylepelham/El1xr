@@ -286,6 +286,7 @@ pub fn to_script(call: &mut Native, _: &[u64]) -> Option<[u64; 4]> {
         return None;
     };
     let ped = player(call)?;
+    super::tp_tasks::before_teleport(call, ped);
     move_to(call, hash, slots, ped, to);
     let now = coords(call, ped)?;
     *LANDED.lock().unwrap_or_else(|e| e.into_inner()) = Some((to, now));
