@@ -375,6 +375,9 @@ class _AsideProc(_SuspendProc):
     def cwd(self):
         return self.info.get("cwd") or ""
 
+    def cmdline(self):
+        return self.info.get("cmdline") or [self.info.get("exe") or ""]
+
 
 class _AsidePsutil(_SuspendPsutil):
     IDLE_PRIORITY_CLASS = "idle"
@@ -608,10 +611,12 @@ def test_a_writers_python_goes_to_the_second_ccd_but_kyles_and_the_venvs_stay(mo
     kyle = _AsideProc(604, "python.exe", r"C:\Python312\python.exe")
     kyle.info["cwd"] = r"E:\Gta6\AnyXboxX"
     hidden = _AsideProc(605, "python.exe", r"C:\Python312\python.exe")
-    ps = _AsidePsutil([job, script, coord, kyle, hidden])
+    gpud = _AsideProc(606, "python.exe", r"C:\Python312\python.exe")
+    gpud.info.update(cwd=r"E:\Gta6\AnyXboxX-wt\train", cmdline=["python.exe", "-u", "tools/dev.py", "gpud", "--train"])
+    ps = _AsidePsutil([job, script, coord, kyle, hidden, gpud])
     with dev_throttle.builds_aside(ps, rescan_s=0, lower=False) as moved:
         assert moved == 2
         assert job.cpus == script.cpus == list(range(16, 32))
-        assert coord.cpus == kyle.cpus == hidden.cpus == list(range(32))
+        assert coord.cpus == kyle.cpus == hidden.cpus == gpud.cpus == list(range(32)), "gpud's game inherits its CPUs"
         assert job.prio == "normal" and job.state == "running", "moved, never lowered or suspended"
     assert job.cpus == script.cpus == list(range(32))

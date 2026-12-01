@@ -258,7 +258,8 @@ def _writer_pythons(psutil) -> list:
     """Python processes working in a writer's place (their current folder `is_worktree_tool`-like: a worktree, a
     job's folder under the coordination root): a job's analysis script, its pytest. gpud_9 (2026-12-01 00:48): a
     python at 21-23 cores beside a boot pinned to the V-cache CCD, dstorage's slowest read 4.8 s at the median, the
-    world after 150 s instead of 20. Only moved aside (`builds_aside`), never suspended: it may be a writer's dev.py."""
+    world after 150 s instead of 20. Only moved aside (`builds_aside`), never suspended: it may be a writer's dev.py.
+    gpud itself (`dev.py gpud`, run from the train worktree) is never one: the game it starts inherits its CPUs."""
     found = []
     for proc in psutil.process_iter(["name"]):
         if not (proc.info.get("name") or "").lower().startswith("python"):
@@ -267,8 +268,14 @@ def _writer_pythons(psutil) -> list:
             cwd = proc.cwd() or ""
         except Exception:
             continue
-        if cwd and is_worktree_tool(cwd.rstrip("\\/") + "\\"):
-            found.append(proc)
+        if not cwd or not is_worktree_tool(cwd.rstrip("\\/") + "\\"):
+            continue
+        try:
+            if "gpud" in proc.cmdline()[1:]:
+                continue
+        except Exception:
+            continue
+        found.append(proc)
     return found
 
 
