@@ -122,7 +122,7 @@ pub(crate) fn fresh_tables(kind: &str) -> bool {
 /// The passes whose frame-line entry names every table view they read or write (the passes
 /// between the mirror G-buffer and the picture; the mirrored scene's draws read materials).
 pub(crate) fn views_logged(kind: &str) -> bool {
-    matches!(kind, "reproject" | "resolve" | "taa" | "volumetric" | "other")
+    matches!(kind, "reproject" | "resolve" | "taa" | "volumetric" | "composite" | "other")
 }
 
 /// Frame lines of a run at most.
@@ -132,8 +132,9 @@ pub(crate) const OTHER_BINDINGS: usize = 4;
 
 /// Program names (as their containers spell them) of the passes watched, and their short name.
 /// The first match wins, so the specific names come before `Mirror`.
-const PASSES: [(&str, &str); 9] = [
+const PASSES: [(&str, &str); 10] = [
     ("PS_ModifyGBufferMirror", "mark"),
+    ("PS_ResolvePortalReflection", "composite"),
     ("PS_ResolveMirrorReprojection", "reproject"),
     ("CS_ResolveToMirrorGBuffer", "resolve"),
     ("PS_MirrorReflection", "reflect"),
@@ -321,6 +322,10 @@ mod tests {
         assert_eq!(
             pass_of("ps_mirror_taa_default_4945d795_Wrapped"),
             Some("taa")
+        );
+        assert_eq!(
+            pass_of("PS_ResolvePortalReflection_e7eb57fc_Wrapped"),
+            Some("composite")
         );
         assert_eq!(
             pass_of("MS_VS_MirrorReflectionTransform_c9b03a37_Wrapped"),

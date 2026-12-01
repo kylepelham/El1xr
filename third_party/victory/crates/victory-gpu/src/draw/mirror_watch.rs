@@ -95,6 +95,7 @@ impl State {
                         let m = u64::from(view[10]) | u64::from(view[11]) << 32;
                         format!("f{f} {w}x{h} m={m:#x} placed")
                     }
+                    Some(View::Constant(a, n)) => format!("cbv {a:#x}+{n}"),
                     Some(_) => "other".to_owned(),
                     None => "-".to_owned(),
                 };
