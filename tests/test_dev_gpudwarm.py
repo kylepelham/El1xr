@@ -89,6 +89,12 @@ def test_a_failed_or_device_making_warm_up_is_tried_again_next_launch(tmp_path):
     assert call(FakeDev(tmp_path, SUMMARY_COLD), warmed, {"VICTORY_X": "1"})[0]["ok"]
 
 
+def test_a_launch_with_a_cache_folder_of_its_own_is_never_warmed(tmp_path):
+    dev, warmed = FakeDev(tmp_path, SUMMARY_COLD), dev_gpudwarm.Warmed()
+    cold = {"VICTORY_CACHE_DIR": "C:/Users/Kyle/AppData/Local/victory-cold/r18_wf0"}
+    assert call(dev, warmed, cold)[0] is None and not dev.commands
+
+
 def test_the_prewarm_command_runs_the_given_launcher():
     dev = load_dev()
     cmd = dev.prewarm_command(Path("C:/Gta6Game"), {"VICTORY_X": "1"}, True, False, False, 0, profile="release",

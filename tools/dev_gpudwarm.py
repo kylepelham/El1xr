@@ -23,6 +23,9 @@ from pathlib import Path
 import dev_prewarm
 
 # Launch overrides that are per launch and not read by the translator (serve's inbox, trainer and pad scripts).
+# A launch that names its own cache folder (hitchfree's cold-cache boots: VICTORY_CACHE_DIR=...victory-cold...)
+# wants that cache as it is: it is never warmed.
+OWN_CACHE = "VICTORY_CACHE_DIR"
 VOLATILE = ("VICTORY_SERVE_DIR", "VICTORY_TRAINER_SCRIPT", "VICTORY_PAD_SCRIPT")
 
 
@@ -56,7 +59,7 @@ def before_launch(dev, warmed: Warmed, launch: int, bin_name: str, launcher: Pat
     """Runs the translation-only warm-up for this launch unless `warmed` has its signature. Call it with
     CARGO_TARGET_DIR on the launch's snapshot (as the launch itself runs). None when skipped; else the counts."""
     sig = signature(bin_name, overrides)
-    if not warmed.needs(sig):
+    if OWN_CACHE in overrides or not warmed.needs(sig):
         return None
     game_dir = dev.resolve_game_dir(game_dir_arg)
     keyed, mute = dev.apply_mute_default({k: v for k, v in overrides.items() if k not in VOLATILE}, unmute)
