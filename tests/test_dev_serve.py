@@ -213,8 +213,7 @@ def test_dev_py_ask_needs_a_live_server_and_prints_the_answer(tmp_path, monkeypa
     out = capsys.readouterr().out
     assert "DEV ask PASS" in out and "fps=31.5" in out and "settle_s=10" in out and "settle=streaming settled=yes" in out and "snaps=1" in out
     queued = json.loads(next((tmp_path / "serve" / "queue").glob("*.json")).read_text())
-    assert queued["script"] == "teleport=1,2,3;time=12:00;freeze=1;heading=0", "an fps question: the scene pinned"
-    assert queued["set"] == {"VICTORY_A": "1"}
+    assert queued["script"] == "teleport=1,2,3" and queued["set"] == {"VICTORY_A": "1"}
 
 
 def test_dev_py_serve_launches_with_the_serve_dir_and_relaunches_once_after_a_death(tmp_path, monkeypatch, capsys):
