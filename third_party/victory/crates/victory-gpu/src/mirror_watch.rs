@@ -53,13 +53,16 @@ pub(crate) fn parse_addresses(v: Option<&str>) -> Vec<u64> {
 struct Users {
     frame: u64,
     frames: u64,
-    seen: BTreeMap<(u64, char, String), u32>,
+    seen: BTreeMap<(u64, char, String), (u32, u32)>,
+    /// Uses noted this frame, numbering each use's first sighting.
+    next: u32,
 }
 
 static USERS: Mutex<Users> = Mutex::new(Users {
     frame: u64::MAX,
     frames: 0,
     seen: BTreeMap::new(),
+    next: 0,
 });
 
 /// A draw or dispatch of `program` in `frame` used watched resources: (address, role) with role
@@ -77,26 +80,95 @@ pub(crate) fn note_users(frame: u64, program: impl FnOnce() -> String, hits: &[(
         u.frame = frame;
         u.frames += 1;
         u.seen.clear();
+        u.next = 0;
     }
     if hits.is_empty() {
         return;
     }
     let program = program();
     for &(a, role) in hits {
-        *u.seen.entry((a, role, program.clone())).or_default() += 1;
+        let next = u.next;
+        let e = u.seen.entry((a, role, program.clone())).or_insert((next, 0));
+        let first = e.1 == 0;
+        e.1 += 1;
+        if first {
+            u.next += 1;
+        }
     }
 }
 
-/// `0xfd2b30000: w prog x3, r prog x1 | 0x...: ...`, in the order of the watched addresses.
-pub(crate) fn users_line(seen: &BTreeMap<(u64, char, String), u32>) -> String {
+/// A native pipeline packet that writes stencil names a test value in `DB_STENCILREFMASK` (bits
+/// 0-7), which the host does not use (the draw's `OMSetStencilRef` is): logged once per
+/// (masks, operations) while the mirror watch is on.
+pub(crate) fn packet_stencil_value(masks: u32, ops: u32) {
+    if !on() {
+        return;
+    }
+    static SEEN: Mutex<Option<std::collections::HashSet<(u32, u32)>>> = Mutex::new(None);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.get_or_insert_with(Default::default).insert((masks, ops)) {
+        tracing::info!(
+            test_value = format_args!("{:#x}", masks & 0xff),
+            read_mask = format_args!("{:#x}", masks >> 8 & 0xff),
+            write_mask = format_args!("{:#x}", masks >> 16 & 0xff),
+            ops = format_args!("{ops:#x}"),
+            "mirror watch: a pipeline packet writes stencil with its own test value"
+        );
+    }
+}
+
+/// A clear or copy (`what`) wrote the watched resource at `memory`, in `frame`.
+pub(crate) fn note_write(frame: u64, memory: u64, what: impl FnOnce() -> String) {
+    if addresses().contains(&memory) {
+        note_users(frame, what, &[(memory, 'w')]);
+    }
+}
+
+/// A copy (`what`) from `src` into `dst`: noted for the watched ones (`w` into, `r` from).
+#[cfg(windows)]
+pub(crate) fn note_copy(what: &str, dst: crate::object::This, src: crate::object::This) {
+    if addresses().is_empty() {
+        return;
+    }
+    let memory = |r: crate::object::This| {
+        (!r.is_null())
+            .then(|| crate::resource::find_facts::object_brief(r).map(|(m, ..)| m))
+            .flatten()
+    };
+    let (d, s) = (memory(dst), memory(src));
+    let mut hits = Vec::new();
+    for (m, role) in [(d, 'w'), (s, 'r')] {
+        if let Some(m) = m
+            && addresses().contains(&m)
+        {
+            hits.push((m, role));
+        }
+    }
+    if !hits.is_empty() {
+        note_users(
+            crate::frame::current(),
+            || format!("{what}({:#x}<-{:#x})", d.unwrap_or(0), s.unwrap_or(0)),
+            &hits,
+        );
+    }
+}
+
+/// `| 0xfd2b30000: #0 w prog x3 #4 r prog x1 | 0x...: ...`: per watched address, its users in
+/// the order the frame first used them (`#n` numbers first uses across all addresses).
+pub(crate) fn users_line(seen: &BTreeMap<(u64, char, String), (u32, u32)>) -> String {
+    let mut rows: Vec<(u64, u32, char, &str, u32)> = seen
+        .iter()
+        .map(|((a, role, program), &(first, n))| (*a, first, *role, program.as_str(), n))
+        .collect();
+    rows.sort_unstable();
     let mut out: Vec<String> = Vec::new();
     let mut last = None;
-    for ((a, role, program), n) in seen {
-        if last != Some(*a) {
+    for (a, first, role, program, n) in rows {
+        if last != Some(a) {
             out.push(format!("| {a:#x}:"));
-            last = Some(*a);
+            last = Some(a);
         }
-        out.push(format!("{role} {program} x{n}"));
+        out.push(format!("#{first} {role} {program} x{n}"));
     }
     out.join(" ")
 }
@@ -282,6 +354,34 @@ pub(crate) fn line(passes: &BTreeMap<&'static str, Pass>) -> String {
         .join(" ")
 }
 
+/// What a draw's depth and stencil state writes, from its pipeline's state summary and stencil
+/// reference: `dw` (depth written), `s ref=0x41 wm=0xff pass=3 func=8` (stencil written: write
+/// mask nonzero), or none when it writes neither.
+pub(crate) fn stencil_writes(state: &str, reference: Option<u32>) -> Option<String> {
+    let mut parts = state.split("; ");
+    let depth = parts.next().unwrap_or("");
+    let stencil = parts.next().unwrap_or("");
+    let word = |s: &str, key: &str| {
+        s.split_once(key)
+            .and_then(|(_, r)| r.split_whitespace().next())
+            .map(|v| v.trim_end_matches(']').to_owned())
+    };
+    let mut out = Vec::new();
+    if depth.starts_with("depth true") && word(depth, "write ").is_some_and(|w| w != "0") {
+        out.push("dw".to_owned());
+    }
+    let wm = word(stencil, "write ").unwrap_or_default();
+    if stencil.starts_with("stencil true") && wm != "0x0" {
+        let r = reference.map_or_else(|| "-".to_owned(), |r| format!("{r:#x}"));
+        out.push(format!(
+            "s ref={r} wm={wm} pass={} func={}",
+            word(stencil, " pass ").unwrap_or_default(),
+            word(stencil, " func ").unwrap_or_default()
+        ));
+    }
+    (!out.is_empty()).then(|| out.join(" "))
+}
+
 /// The depth and stencil parts of a pipeline's state summary (`depth true write 0 func 3;
 /// stencil true read 0xff ...; cull ...`), with the clip switch: what decides which pixels a
 /// mirror draw may write.
@@ -341,10 +441,13 @@ mod tests {
         assert_eq!(parse_addresses(Some("0xfd2b30000, dbb4c0000;x;0")), vec![0xfd2b30000, 0xdbb4c0000]);
         assert!(parse_addresses(None).is_empty());
         let mut seen = BTreeMap::new();
-        seen.insert((0x10, 'r', "b(PS_B)".to_owned()), 2);
-        seen.insert((0x10, 'w', "a(PS_A)".to_owned()), 1);
-        seen.insert((0x20, 'r', "c(CS_C)".to_owned()), 1);
-        assert_eq!(users_line(&seen), "| 0x10: r b(PS_B) x2 w a(PS_A) x1 | 0x20: r c(CS_C) x1");
+        seen.insert((0x10, 'r', "b(PS_B)".to_owned()), (1, 2));
+        seen.insert((0x10, 'w', "a(PS_A)".to_owned()), (0, 1));
+        seen.insert((0x20, 'r', "c(CS_C)".to_owned()), (2, 1));
+        assert_eq!(
+            users_line(&seen),
+            "| 0x10: #0 w a(PS_A) x1 #1 r b(PS_B) x2 | 0x20: #2 r c(CS_C) x1"
+        );
     }
 
     #[test]
@@ -360,6 +463,17 @@ mod tests {
             depth_stencil(state),
             "depth true write 0 func 3; stencil true read 0xff write 0x0 front [3 1 1 1] back [3 1 1 1]; clip true"
         );
+    }
+
+    #[test]
+    fn stencil_and_depth_writes_are_named() {
+        let state = "depth true write 1 func 7; stencil true read 0xff write 0x7f front [fail 1 depth-fail 1 pass 3 func 8] back [fail 1 depth-fail 1 pass 3 func 8]; cull 0";
+        assert_eq!(
+            stencil_writes(state, Some(0x41)).as_deref(),
+            Some("dw s ref=0x41 wm=0x7f pass=3 func=8")
+        );
+        let none = "depth true write 0 func 7; stencil true read 0x7 write 0x0 front [fail 1 depth-fail 1 pass 1 func 3] back [x]; cull 0";
+        assert_eq!(stencil_writes(none, Some(6)), None);
     }
 
     #[test]
