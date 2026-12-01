@@ -158,6 +158,7 @@ fn run() {
                 q = WORK.wait(q).unwrap_or_else(|e| e.into_inner());
             }
         };
+        crate::boot_offload::place_worker("victory-translate-ahead");
         if shader.translated.get().is_some() {
             continue;
         }

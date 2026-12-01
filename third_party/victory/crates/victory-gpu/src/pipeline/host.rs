@@ -478,8 +478,11 @@ impl HostPipeline {
                 shaders,
             );
         }
-        for (s, _) in &stages {
-            s.translated()?;
+        {
+            let _part = super::boot_waits::part(super::boot_waits::TRANSLATE);
+            for (s, _) in &stages {
+                s.translated()?;
+            }
         }
         let host = host()?;
 
@@ -653,10 +656,12 @@ impl HostPipeline {
                 }
             };
         // Held until the pipeline is made: the descriptions point into them.
+        let dxil_part = super::boot_waits::part(super::boot_waits::DXIL);
         let mut dxils: Vec<Arc<Vec<u8>>> = stages
             .iter()
             .map(|(s, _)| s.dxil())
             .collect::<Option<_>>()?;
+        drop(dxil_part);
         // `VICTORY_MESH_LINK=1`: a mesh program past 32 KiB of outputs, linked to its pixel program.
         if mesh.is_some()
             && let [(ms, _), (ps, _)] = &stages[..]
@@ -679,13 +684,16 @@ impl HostPipeline {
                 ..Default::default()
             };
             let name = super::library::name("compute", &root_blob, &[&code_bytes(&code(0))], "");
-            let made = super::library::pipeline(
-                &name,
-                // SAFETY: the description points at live data.
-                |library, name| unsafe { library.LoadComputePipeline(name, &desc) },
-                // SAFETY: as above.
-                || unsafe { host.device.CreateComputePipelineState(&desc) },
-            );
+            let make = || {
+                super::library::pipeline(
+                    &name,
+                    // SAFETY: the description points at live data.
+                    |library, name| unsafe { library.LoadComputePipeline(name, &desc) },
+                    // SAFETY: as above.
+                    || unsafe { host.device.CreateComputePipelineState(&desc) },
+                )
+            };
+            let made = super::oom_retry::retry(make(), make);
             let pso = match made {
                 Ok(pso) => pso,
                 Err(e) => {
@@ -755,15 +763,8 @@ impl HostPipeline {
                 &[&code_bytes(&code(0)), &code_bytes(&code(1))],
                 &state,
             );
-            let pso = match mesh_pipeline(
-                &host.device,
-                &root,
-                code(0),
-                code(1),
-                g,
-                depth_bounds,
-                &name,
-            ) {
+            let make = || mesh_pipeline(&host.device, &root, code(0), code(1), g, depth_bounds, &name);
+            let pso = match super::oom_retry::retry(make(), make) {
                 Ok(pso) => pso,
                 Err(e) => {
                     // The state too: the shaders alone make a pipeline
@@ -887,6 +888,7 @@ impl HostPipeline {
             library_key = name(None);
             made = make(&desc, &library_key);
         }
+        let made = super::oom_retry::retry(made, || make(&desc, &library_key));
         let pso = match made {
             Ok(pso) => pso,
             Err(e) => {

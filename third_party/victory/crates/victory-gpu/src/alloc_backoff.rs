@@ -47,6 +47,8 @@ pub(crate) fn held(retry_at: u64, now: u64) -> bool {
 pub(crate) fn note(error: &windows::core::Error) {
     if arms(error.code().0) {
         RETRY_AT.fetch_max(until(now_ms()), Ordering::Relaxed);
+        // (lowmem #463, `VICTORY_REFUSAL_RELIEF`) The pools give memory back.
+        crate::refusal_relief::refused(error);
     }
 }
 
