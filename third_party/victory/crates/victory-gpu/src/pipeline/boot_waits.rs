@@ -15,6 +15,9 @@
 //!   queue state when the wait began, and whether the library was open;
 //! - the library's opening logs how long it took and on which thread.
 //!
+//! - (r16) a stall of 8 or more loads stuck 500 ms names the threads in
+//!   D3D12 or the driver meanwhile ([`crate::hitch::stall_stacks`]).
+//!
 //! Lines: `boot waits:`. Nothing a pipeline is changes: not in any cache key.
 
 use std::cell::Cell;
@@ -59,6 +62,10 @@ pub(crate) struct Part(Option<(usize, Instant)>);
 impl Drop for Part {
     fn drop(&mut self) {
         if let Some((i, began)) = self.0 {
+            #[cfg(windows)]
+            if i == LOAD {
+                crate::hitch::stall_stacks::load_ended();
+            }
             let ns = began.elapsed().as_nanos() as u64;
             SPENT.with(|s| s[i].set(s[i].get() + ns));
         }
@@ -66,7 +73,12 @@ impl Drop for Part {
 }
 
 pub(crate) fn part(i: usize) -> Part {
-    Part(before_world().then(|| (i, Instant::now())))
+    let on = before_world();
+    #[cfg(windows)]
+    if on && i == LOAD {
+        crate::hitch::stall_stacks::load_began();
+    }
+    Part(on.then(|| (i, Instant::now())))
 }
 
 /// At the start of a pipeline's making on this thread.
@@ -128,6 +140,9 @@ pub(crate) fn waited(
 /// The library took `took` to open.
 pub(crate) fn opened(took: Duration) {
     if on() {
+        // (r16) Which call holds a stall of the library's loads.
+        #[cfg(windows)]
+        crate::hitch::stall_stacks::start(crate::load_rate::in_world);
         tracing::info!(
             "boot waits: the host pipeline library opened in {:.1} ms on {}",
             took.as_secs_f64() * 1e3,
