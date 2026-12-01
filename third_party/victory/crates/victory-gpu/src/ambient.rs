@@ -252,7 +252,8 @@ pub(crate) fn on(role: Role) -> bool {
                 victory_core::settings::ray_tracing::on(),
                 crate::rt_hit_only::reflections_walk(),
                 crate::rt_hit_only::probes_walk(),
-            ))
+            )
+            && !crate::rt_frost::keeps(role))
 }
 
 /// Whether the screen probes' rays find nothing ([`rays_find`] for the diffuse light), the

@@ -28,7 +28,7 @@ pub fn on() -> bool {
         return true;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_F16_FMA_ONCE").is_some_and(|v| v == "1"))
+    crate::hot::flag("VICTORY_F16_FMA_ONCE", &ON, |v| v == Some("1"))
 }
 
 impl Lower<'_> {
