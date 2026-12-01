@@ -74,7 +74,7 @@ def summarize(events: list[dict], status: dict, now: float, window_s: float = WI
         if t1 <= t0:
             continue
         first = min(first, t0)
-        name = next((k for k, v in WALL.items() if e["state"] in v), "other")
+        name = wall_key(e["state"], WALL)
         wall[name] += t1 - t0
         if e.get("launch") is not None and e.get("served") is not None:
             lx = launches.setdefault(e["launch"], {"served": 0, "open": False, "s": 0.0})
@@ -144,12 +144,22 @@ WALL6 = {
     "settle": ("settling", "holding never wanted"),
     "exit": ("exiting", "ended"),
     "idle": ("idle",),
+    "timeline": ("idle: timeline",),
+    "held": ("idle: held group",),
     "ram_refused": ("waiting for free RAM",),
     "card_tests": ("waiting for card tests to end", "yielding to card tests"),
 }
-# gpud samples, this often, whether an idle base session idles because the only queued requests are held groups
-# (history lines {"kind": "held", "t", "s"}).
+# Before the idle labels (2026-11-30 round 8) gpud sampled held groups every HELD_SAMPLE_S into history lines
+# {"kind": "held", "t", "s"}; those still count.
 HELD_SAMPLE_S = 10.0
+
+
+def wall_key(state: str, table: dict) -> str:
+    """The share a state goes to: its exact entry, else any `idle: <cause>` to idle, else other."""
+    key = next((k for k, v in table.items() if state in v), None)
+    if key is None and state.startswith("idle"):
+        key = "idle" if "idle" in table else None
+    return key or "other"
 
 
 def six_hours(events: list[dict], status: dict, now: float, window_s: float = SIX_H_S) -> dict:
@@ -159,16 +169,25 @@ def six_hours(events: list[dict], status: dict, now: float, window_s: float = SI
     if cur is not None:
         states.append(cur)
     wall: Counter = Counter()
+    idle: Counter = Counter()
     first = now
     for e in states:
         t0, t1 = max(float(e["t0"]), since), min(float(e["t1"]), now)
         if t1 > t0:
             first = min(first, t0)
-            wall[next((k for k, v in WALL6.items() if e["state"] in v), "other")] += t1 - t0
+            key = wall_key(e["state"], WALL6)
+            wall[key] += t1 - t0
+            if key == "idle":
+                idle[e["state"].partition(": ")[2] or "unlabelled"] += t1 - t0
     held = sum(float(e.get("s") or 0) for e in events if e.get("kind") == "held" and float(e["t"]) >= since)
-    held = min(held, wall.get("idle", 0.0))
-    wall["idle"] = wall.get("idle", 0.0) - held
-    wall["held"] = held
+    held = min(held, idle.get("unlabelled", 0.0))
+    if held:
+        wall["idle"] -= held
+        idle["unlabelled"] -= held
+        wall["held"] += held
+    covered = max(now - first, 0.0)
+    # Time no state covers: gpud not running (a coordinator stop, a restart) between its states.
+    wall["down"] = max(0.0, covered - sum(wall.values()))
     hours = int(round(window_s / 3600.0))
     per_h = [0] * hours
     game = 0.0
@@ -177,8 +196,8 @@ def six_hours(events: list[dict], status: dict, now: float, window_s: float = SI
             continue
         per_h[min(hours - 1, int((float(e["t"]) - since) // 3600.0))] += 1
         game += float(e.get("served_s") or 0)
-    return {"wall": dict(wall), "covered_s": max(now - first, 0.0), "per_h": per_h, "served": sum(per_h),
-            "game_s": game}
+    return {"wall": dict(wall), "idle": {k: v for k, v in idle.items() if v > 0}, "covered_s": covered,
+            "per_h": per_h, "served": sum(per_h), "game_s": game}
 
 
 def six_hour_lines(root: Path, status: dict, now: float | None = None, window_s: float = SIX_H_S) -> list[str]:
@@ -187,9 +206,13 @@ def six_hour_lines(root: Path, status: dict, now: float | None = None, window_s:
     if not s["covered_s"] and not s["served"]:
         return []
     w = s["wall"]
-    keys = ("serving", "boot", "settle", "exit", "idle", "held", "ram_refused", "card_tests", "other")
+    keys = ("serving", "timeline", "boot", "settle", "exit", "idle", "held", "ram_refused", "card_tests", "down",
+            "other")
+    idle = sorted(s["idle"].items(), key=lambda kv: -kv[1])
     return [f"last {window_s / 3600:.0f} h wall min (of {_min(s['covered_s'])}): "
             + " ".join(f"{k} {_min(w.get(k, 0))}" for k in keys),
+            f"last {window_s / 3600:.0f} h idle split min: "
+            + (", ".join(f"{k} {_min(v)}" for k, v in idle) or "none"),
             f"last {window_s / 3600:.0f} h served per hour, oldest first: "
             + " ".join(str(n) for n in s["per_h"]) + f" ({s['served']} served, {_min(s['game_s'])} min inside "
             "requests)"]

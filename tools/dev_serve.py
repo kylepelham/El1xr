@@ -65,6 +65,7 @@ from pathlib import Path
 
 import dev_abab
 import dev_early
+import dev_timeline
 import dev_until
 import dev_window
 
@@ -172,6 +173,8 @@ PACING_FULL_RE = re.compile(
 )
 # The host's stats line (about once a second): draws dropped without a host pipeline, per frame.
 DROPPED_RE = re.compile(r"draws/frame, dropped ([0-9.]+) without a host pipeline")
+# The game's answer to an --abab segment's mark (sent with the segment's `set`): which value that segment ran.
+SEGMENT_MARK_RE = re.compile(r"serve: request \S+ mark request (\S+) segment (\d+) (\S+?)=(\S*) ok\b")
 OUT_RE = re.compile(r"serve: request (\S+) (.*) (ok|failed)(?: \((.*)\))?$")
 # A line the game did not run: an earlier one failed and VICTORY_SERVE_STOP_ON_REFUSAL=1 ended the request there.
 SKIPPED_RE = re.compile(r"serve: request (\S+) (.*) skipped \((.*)\)$")
@@ -735,6 +738,7 @@ class Job:
     windows: list[tuple] = field(default_factory=list)
     measure_from: float = 0.0
     steps_at: float | None = None
+    timeline: dev_timeline.Timeline | None = None
     marks: dict[str, float] = field(default_factory=dict)
     flip: dev_abab.Flip | None = None
     same_spot: bool = False
@@ -872,7 +876,9 @@ class Server:
             self.exiting_at = elapsed
             self.ended = {"how": "until", "why": f"idle {self.idle_s:.0f} s", "at_s": round(elapsed, 1)}
         # One state while the never wanted hold settles (it flipped with idle every poll: 2 history lines a second).
-        self.status("holding never wanted" if self.holding else "idle")
+        # gpud names why it idles (`idle_label(elapsed)`: "idle: <cause>"), for the 6 h idle split.
+        label = getattr(self, "idle_label", None)
+        self.status("holding never wanted" if self.holding else (label(elapsed) if label else "idle"))
         return None
 
     def _line(self, line: str, elapsed: float) -> None:
@@ -882,7 +888,7 @@ class Server:
             self.hold.line(line)
         if self.world_at is None:
             m = dev_early.PACING_RE.search(line)
-            if m and float(m.group(6)) >= dev_until.dev_stats.WORLD_DRAWS_MIN:
+            if m and float(m.group(6)) >= dev_until.dev_stats.WORLD_DRAWS_MIN or dev_until.WORLD_LINE in line:
                 self.world_at = elapsed
                 self.out(f"DEV serve: world up at {elapsed:.0f}s; checking for free roam from {elapsed + self.ready_s:.0f}s")
         m = SNAP_SAVED_RE.search(line)
@@ -919,6 +925,11 @@ class Server:
             d = DROPPED_RE.search(line)
             if d:
                 job.flip.dropped(float(d.group(1)), elapsed)
+            mk = SEGMENT_MARK_RE.search(line)
+            if mk and mk.group(1) == job.req["id"] and mk.group(3) == job.flip.spec["name"]:
+                job.flip.marked(int(mk.group(2)), mk.group(4))
+        if m and job.phase == "timeline":
+            job.timeline.saved(m.group(1).strip(), elapsed)
             load = dev_window.LOAD_RE.search(line)
             if load:
                 job.flip.load(float(load.group(1)), elapsed)
@@ -1145,6 +1156,20 @@ class Server:
             self._finish(None)
         if job.phase == "abab":
             self._abab_step(job, elapsed)
+        if job.phase == "timeline":
+            self._timeline_step(job, elapsed)
+
+    def _timeline_step(self, job: Job, elapsed: float) -> None:
+        """A folded timeline request (tools/dev_timeline.py): its time and its snaps-at, then its snap or measure."""
+
+        def send(lines: list[str]) -> None:
+            self.seq += 1
+            job.seq = self.seq
+            self._send(lines)
+
+        if job.timeline.step(elapsed, send):
+            job.result["session_snaps"] = job.timeline.answer(self.d["results"] / job.req["id"])
+            self._snap_or_measure(job, elapsed)
 
     def _check_place(self, job: Job, elapsed: float) -> None:
         """After the settle: a request that teleported asks where the player is (phase `place`); the rest go on."""
@@ -1235,7 +1260,7 @@ class Server:
         request's switches), its switch's value."""
         f = job.flip
         i = len(f.segments)
-        name, value = f.spec["name"], dev_abab.value_of(f.spec, i)
+        name, value = f.spec["name"], f.next_value()
         self.seq += 1
         job.seq = self.seq
         self._send([f"mark request {job.req['id']} segment {i + 1} {name}={value}"]
@@ -1322,6 +1347,14 @@ class Server:
         write_whole(dest / "abab.txt", "".join(row + "\n" for row in ab["table"]))
 
     def _snap_or_measure(self, job: Job, elapsed: float) -> None:
+        if job.req.get("timeline") and job.timeline is None:
+            # Its pad script and menu drive start now; its --seconds and --snaps-at count from here.
+            job.timeline = dev_timeline.Timeline(job.req["timeline"], elapsed)
+            self.seq += 1
+            job.seq = self.seq
+            self._send([f"mark request {job.req['id']} timeline"] + dev_timeline.lines(job.req["timeline"]))
+            self._next(job, "timeline", elapsed)
+            return
         if snap_count(job.req) > 0:
             note_adapting(job, elapsed)
             self.seq += 1

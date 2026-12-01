@@ -25,6 +25,7 @@ from typing import Iterator, NamedTuple
 
 import dev_abab
 import dev_autovis
+import dev_console
 import dev_driver
 import dev_early
 import dev_gate
@@ -1246,28 +1247,41 @@ def cmd_gpud(args: argparse.Namespace) -> int:
         (SERVE_DIR / "stop").write_text("stop\n", encoding="utf-8")
         print("DEV gpud: stop asked: it ends after the request in hand (the game exits cleanly)")
         return 0
+    if args.reload_tools:
+        dev_serve.dirs(SERVE_DIR)
+        (SERVE_DIR / dev_gpud.RELOAD).write_text("reload\n", encoding="utf-8")
+        print("DEV gpud: reload asked: gpud starts again with the tools on disk at the next launch boundary "
+              "(the launch in hand and the queue are kept)")
+        return 0
     if args.bump:
         ok = dev_gpud.bump(SERVE_DIR, args.bump, args.priority)
         print(f"DEV gpud {'PASS' if ok else 'FAIL'} bump {args.bump}" + ("" if ok else " (not queued)"))
         return 0 if ok else 1
-    return dev_gpud.run_daemon(_ThisModule(), args)
+    return dev_gpud.run_reloading(lambda: dev_gpud.run_daemon(_ThisModule(), args), sys.argv,
+                                  out=lambda line: print(line, flush=True))
 
 
 def _ask_session(args: argparse.Namespace) -> dict | None:
     times = dev_session.parse_times(args.snaps_at)
-    if not (args.build or args.save or args.restart or args.until or args.seconds or times or args.pair):
+    if not (args.build or args.save or args.restart or args.until or args.seconds or times or args.pair
+            or getattr(args, "clean_exit", False)):
         return None
+    profile = getattr(args, "profile", None) or "release"
+    if profile != "release" and not (args.build and args.build != "train"):
+        raise dev_gpud.GpudError(f"--profile {profile}: only with --build WORKTREE (train runs gpud's own profile)")
     if args.build and args.build != "train":
         build = dev_gpud.build_dir(args.build)
         head = subprocess.run(["git", "-C", str(build), "log", "-1", "--format=%ct"], capture_output=True,
                               text=True).stdout.strip()
-        why = dev_gpud.stale_build(build, float(head) if head.isdigit() else 0.0)
+        why = dev_gpud.stale_build(build, float(head) if head.isdigit() else 0.0, profile)
         if why:
             raise dev_gpud.GpudError(f"--build {args.build}: {why}")
     return {"build": args.build or "train", "save": args.save or dev_serve.SERVE_SAVE,
             "restart": parse_overrides(args.restart), "until": args.until or "",
             "seconds": max(float(args.seconds or 0), dev_session.least_seconds(times)), **(
-                {"snaps_at": times} if times else {}), **({"at_boot": True} if getattr(args, "at_boot", False) else {})}
+                {"snaps_at": times} if times else {}), **({"at_boot": True} if getattr(args, "at_boot", False) else {}),
+            **({"clean_exit": True} if getattr(args, "clean_exit", False) else {}),
+            **({"profile": profile} if profile != "release" else {})}
 
 
 def _pair_answer(pair_id: str) -> int:
@@ -1518,6 +1532,16 @@ def _quiet(args: argparse.Namespace, what: str) -> Iterator[None]:
     quiet = getattr(args, "quiet", False)
     tag = f"{JOB or 'main'}:{'quiet' if quiet else 'run'}-{what}"
     dev_throttle.resume_stale_builds(LOCKS_DIR, check_gpu_lock=False, out=lambda line: print(line, flush=True))
+    if dev_throttle.split_ccd() and not quiet:
+        # Opt-in (ANYXBOXX_SPLIT_CCD=1): the game on the V-cache CCD, builds and tools on the other at their own
+        # priority, even with builds free: writers keep building, on cores the game does not use.
+        vcache, others = dev_throttle.ccd_cpus()
+        with dev_throttle.game_on_vcache(cpus=vcache) as mine, \
+                dev_throttle.builds_aside(cpus=others, lower=False) as aside:
+            print(f"DEV {what}: split CCDs: the game on CPUs {mine[0]}-{mine[-1]}, {aside} builds/tools on "
+                  f"{others[0]}-{others[-1]}", flush=True)
+            yield
+        return
     if builds_free():
         print(f"DEV {what}: builds free: builds and tests left running beside the game", flush=True)
         yield
@@ -2166,6 +2190,18 @@ def train_quick(plan: dev_train.Plan, done: dict[int, dict[str, object]], train_
     return 0 if record["ok"] else 1
 
 
+def cmd_live_console(args: argparse.Namespace) -> int:
+    """`live "<cmd>"`: one line of the game's live console (hotswap #457, `tools/dev_console.py`)."""
+    try:
+        ok, lines = dev_console.ask(SERVE_DIR, args.cmd, args.write, args.timeout)
+    except (ValueError, OSError) as exc:
+        ok, lines = False, [str(exc)]
+    for line in lines:
+        print(line)
+    print(_dev_line("live", ok, {}))
+    return 0 if ok else 1
+
+
 def cmd_look(args: argparse.Namespace) -> int:
     """`look PLAN ARM`: one screen of an arm against the baseline (numbers, greps, visual sheets, verdict)."""
     try:
@@ -2433,7 +2469,7 @@ def build_parser() -> argparse.ArgumentParser:
     grp.add_argument("--both", action="store_true", help="Build both release and diag profiles.")
     grp.add_argument(
         "--profile", choices=dev_warm.RELEASE_PROFILES,
-        help="Build this release-family profile (release-lto: fat LTO, one codegen unit; target/release-lto).",
+        help="Build this release-family profile (release-lto: fat LTO, one codegen unit; release-dev: incremental, 256 codegen units, rebuilds a one-line change in seconds; target/<profile>).",
     )
     p_build.set_defaults(func=cmd_build)
 
@@ -2547,11 +2583,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_ask.add_argument("--grep", metavar="REGEX", help="Return the game-log lines matching it while the request ran.")
     p_ask.add_argument("--build", metavar="train|WORKTREE",
                        help="Session request: launch this build (train, or a worktree path, built first).")
+    p_ask.add_argument("--profile", choices=dev_warm.RELEASE_PROFILES,
+                       help="With --build WORKTREE: launch its target/<profile>/victory.exe (release-dev: "
+                            "`dev.py build --profile release-dev`, a one-line change rebuilt in seconds).")
     p_ask.add_argument("--save", help="Session request: launch on this save (AnyXboxX-coord/saves/<name>).")
     p_ask.add_argument("--restart", action="append", default=[], metavar="K=V",
                        help="Session request: a restart-only or shader-key switch for its launch.")
     p_ask.add_argument("--until", metavar="EVENT[+S]", help="Session request: keep the launch until world/steady(+S).")
     p_ask.add_argument("--seconds", type=float, default=0.0, help="Session request: keep the launch at least S s.")
+    p_ask.add_argument("--clean-exit", action="store_true",
+                       help="Session request: its launch ends by the game's own exit (teardown, ~6 s), not killed once "
+                            "the pipeline library is saved; for questions about the exit itself.")
     p_ask.add_argument("--at-boot", action="store_true",
                        help="Session request: keep every --restart switch at boot (gpud otherwise sets the Live ones per "
                             "request, sharing the launch, when the request measures; tools/dev_fold.py).")
@@ -2578,6 +2620,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_gpud = sub.add_parser("gpud", help="The one GPU owner: serves `dev.py ask` requests (tools/dev_gpud.py).")
     p_gpud.add_argument("--status", action="store_true", help="Session, build, queue with ETAs, last results.")
     p_gpud.add_argument("--stop", action="store_true", help="Ask the running gpud to stop after the request in hand.")
+    p_gpud.add_argument("--reload-tools", action="store_true",
+                        help="Ask the running gpud to start again with the tools on disk at its next launch boundary "
+                             "(a tools-only deploy; no session cut, queue kept).")
     p_gpud.add_argument("--bump", metavar="ID", help="Move a queued request ahead of all (or to --priority).")
     p_gpud.add_argument("--priority", choices=dev_gpud.PRIORITIES, help="With --bump: this class instead.")
     p_gpud.add_argument("--train", default=str(dev_gpud.DEFAULT_TRAIN), help="The train worktree (base session build).")
@@ -2709,6 +2754,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_train.add_argument("--game-dir", help="Game folder containing game_scarlett_master.exe.")
     p_train.set_defaults(func=cmd_train)
+
+    p_live = sub.add_parser(
+        "live",
+        help="One live console line to the running game (VICTORY_LIVE_CONSOLE=1): get, switches, peek, natives, counters.",
+    )
+    p_live.add_argument("cmd", help='The line, e.g. "peek image+0x1000 64", "natives 4f2", "counters".')
+    p_live.add_argument("--write", action="store_true", help="A line that changes the game (set, call); refused in a measure.")
+    p_live.add_argument("--timeout", type=float, default=dev_console.WAIT_S, help="Seconds to wait for the answer.")
+    p_live.set_defaults(func=cmd_live_console)
 
     p_look = sub.add_parser("look", help="One screen of a train arm against the baseline: numbers, greps, visual, verdict.")
     p_look.add_argument("plan", help="Plan file (.toml or .json).")

@@ -75,11 +75,13 @@ import dev_hold
 import dev_serve
 import dev_session
 import dev_throttle
+import dev_timeline
 import dev_until
 
 PRIORITIES = ("fps", "visual", "diag")
 RANK = {"fps": 0, "visual": 1, "diag": 2}
-BUMPED = -1
+BUMPED = -2
+AGED = -1
 STABLE_S = 60.0
 KEEP_BINS = 4
 BOOT_EST_S = 45.0
@@ -96,6 +98,11 @@ MAX_GROUPS_IN_ROW = 3
 # `gpud --group-hold-s 0` turns it off.
 GROUP_MIN = 3
 GROUP_HOLD_S = 600.0
+# Once the game was asked to exit, the launch is killed when the exit's pipeline library save is in the log (the
+# results are collected and the game state is throwaway; the teardown after it took 5-7 s of every exit, 14.5 min in
+# 6 h), or after EXIT_KILL_S without one. `ask --clean-exit` keeps its launch's own exit.
+EXIT_KILL_S = 4.0
+EXIT_SAVED = "host pipeline library saved"
 # How long a stop waits for a group launch's served requests to reach their --seconds, --snaps-at and --until.
 STOP_GRACE_S = 300.0
 BASE_CRASHES_MAX = 3
@@ -170,6 +177,14 @@ def build_dir(build: str | None, train: Path = DEFAULT_TRAIN) -> Path:
     return p.resolve()
 
 
+def key_build(build: str) -> tuple[Path, str]:
+    """(worktree, cargo profile) of a group key's build: `group_key` writes `<worktree>|<profile>` for a session
+    request that asked for another profile's exe (`ask --build WT --profile release-dev`), the bare worktree for
+    release."""
+    path, _, profile = build.partition("|")
+    return Path(path), profile or "release"
+
+
 def stale_build(build: Path, head_time: float, profile: str = "release") -> str | None:
     """Why a worktree's victory.exe cannot stand for its branch (gpud snapshots the exe as it is and builds
     nothing): missing, or older than the branch's last commit (`head_time`, seconds). None when it can.
@@ -177,11 +192,16 @@ def stale_build(build: Path, head_time: float, profile: str = "release") -> str 
     requests; it logged no `frame pacing:` line, so gpud never saw the world and served nothing."""
     exe = exe_of(build, profile)
     if not exe.is_file():
-        return f"{exe} does not exist: run `python tools/dev.py build` in {build} first"
+        return f"{exe} does not exist: run `python tools/dev.py build{_profile_arg(profile)}` in {build} first"
     if exe.stat().st_mtime < head_time:
-        return (f"{exe} is older than {build}'s last commit: run `python tools/dev.py build` there first "
+        return (f"{exe} is older than {build}'s last commit: run `python tools/dev.py build{_profile_arg(profile)}` "
+                "there first "
                 "(gpud launches the exe as it is)")
     return None
+
+
+def _profile_arg(profile: str) -> str:
+    return "" if profile == "release" else f" --profile {profile}"
 
 
 def tree_of(req: dict, train: Path = DEFAULT_TRAIN) -> tuple[Path, bool]:
@@ -203,6 +223,8 @@ def group_key(req: dict, train: Path = DEFAULT_TRAIN) -> tuple | None:
     if not s:
         return None
     build = str(build_dir(s.get("build"), train)).lower().replace("\\", "/")
+    if (s.get("profile") or "release") != "release":
+        build += "|" + s["profile"]
     key = (build, s.get("save") or dev_serve.SERVE_SAVE, tuple(sorted((s.get("restart") or {}).items())))
     p = req.get("pair")
     return key + (f"pair {p['id']} {p['launch']}",) if p else key
@@ -220,8 +242,11 @@ def urgent(req: dict, now: float | None = None) -> bool:
 
 
 def rank(req: dict, now: float | None = None) -> tuple:
-    """Bumped or aged (`urgent`) first, then fps, visual, diag; FIFO within."""
-    level = BUMPED if urgent(req, now) else RANK.get(req.get("priority") or "visual", RANK["visual"])
+    """Bumped first (in the order they were bumped), then aged, then fps, visual, diag; FIFO within. (2026-11-30: a
+    request bumped at 21:44 waited 45 min behind aged ones queued before it, both ranked "urgent" by queue time.)"""
+    if req.get("bumped"):
+        return (BUMPED, float(req.get("bumped_at") or req.get("queued_at", 0)), str(req.get("id", "")))
+    level = AGED if urgent(req, now) else RANK.get(req.get("priority") or "visual", RANK["visual"])
     return (level, float(req.get("queued_at", 0)), str(req.get("id", "")))
 
 
@@ -513,13 +538,14 @@ def label_of(build: Path, train: Path = DEFAULT_TRAIN) -> str:
     return "train" if str(build).lower().replace("\\", "/") == str(train).lower().replace("\\", "/") else build.name
 
 
-def snapshot(build: Path, bin_root: Path, label: str, profile: str = "release") -> Path:
+def snapshot(build: Path, bin_root: Path, label: str, profile: str = "release", source: str | None = None) -> Path:
     """`bin_root/<label>-<hash>/`: the build's victory.exe (+ pdb) under target/<profile>/ and its launcher under
-    tools/, copied once (a `ready` file marks a whole copy). Run it with CARGO_TARGET_DIR=<snapshot>/target."""
-    exe = exe_of(build, profile)
+    tools/, copied once (a `ready` file marks a whole copy). Run it with CARGO_TARGET_DIR=<snapshot>/target.
+    `source`: take the exe from target/<source>/ instead (a session request's `--profile`)."""
+    exe = exe_of(build, source or profile)
     if not exe.is_file():
         raise GpudError(f"{exe} does not exist: build {build} first")
-    dest = bin_root / f"{label}-{signature(build, profile)}"
+    dest = bin_root / f"{label}-{signature(build, source or profile)}"
     if (dest / "ready").is_file():
         return dest
     tmp = dest.with_name(dest.name + ".tmp")
@@ -558,9 +584,14 @@ class Bins:
     profile: str = "release"
     current_train: Path | None = None
 
-    def for_build(self, build: Path) -> Path:
+    def for_build(self, build: Path, profile: str | None = None) -> Path:
         """The snapshot to launch `build` from; for train, a newer stable build replaces the one in use (callers
-        ask only at a session boundary). Train's exe being linked at the daemon's start: its newest snapshot."""
+        ask only at a session boundary). Train's exe being linked at the daemon's start: its newest snapshot.
+        `profile`: the cargo profile whose exe a session request asked for; its snapshot holds that exe where the
+        daemon's own profile's would be, so the launch runs it unchanged."""
+        if profile not in (None, self.profile):
+            label = f"{label_of(build, self.train)}-{profile}"
+            return snapshot(build, self.root, label, self.profile, source=profile)
         if label_of(build, self.train) != "train":
             return snapshot(build, self.root, label_of(build, self.train), self.profile)
         if self.current_train is None:
@@ -603,6 +634,8 @@ class Bins:
 def estimate_s(req: dict) -> float:
     """Rough serving time of one request (for ETAs)."""
     t = LIVE_EST_S + 2.0 * dev_serve.snap_count(req) + float(req.get("measure_s") or 0)
+    if req.get("timeline"):
+        t += dev_timeline.total_s(req["timeline"])
     if (req.get("settle") or "") != "none" and (dev_serve.teleports(req.get("script")) or req.get("steady_s")):
         t += SETTLE_EST_S
     if req.get("abab"):
@@ -700,6 +733,7 @@ def bump(root: Path, rid: str, priority: str | None = None) -> bool:
         req.pop("bumped", None)
     else:
         req["bumped"] = True
+        req.setdefault("bumped_at", time.time())
     dev_serve.write_whole(path, json.dumps(req, indent=1))
     return True
 
@@ -741,6 +775,7 @@ class Group:
     def __post_init__(self) -> None:
         self.waiting: dict[str, dict] = {}
         self.schedule = dev_session.Schedule()
+        self.clean_exit = False
 
     @classmethod
     def of(cls, root: Path, key: tuple, train: Path = DEFAULT_TRAIN) -> Group:
@@ -765,6 +800,7 @@ class Group:
                 max([float(r["session"].get("seconds") or 0) for r in reqs] + [dev_session.least_seconds(times)],
                     default=0.0))
         g.schedule = dev_session.Schedule(times)
+        g.clean_exit = any((r.get("session") or {}).get("clean_exit") for r in reqs)
         return g
 
     def defer(self, result: dict, req: dict) -> bool:
@@ -775,6 +811,7 @@ class Group:
         dev_serve.write_whole(d / "partial.json", json.dumps(result, indent=1))
         self.waiting[req["id"]] = {"result": result, "req": req}
         self.schedule.add(dev_session.times_of(req))
+        self.clean_exit = self.clean_exit or bool((req.get("session") or {}).get("clean_exit"))
         return True
 
     def done(self, elapsed: float, fits=None) -> bool:
@@ -848,6 +885,16 @@ class Group:
         return ids
 
 
+def fps_measuring(server) -> bool:
+    """An --abab request inside a segment's run, or a --pair launch in its measure phase."""
+    job = getattr(server, "job", None)
+    if job is None:
+        return False
+    if job.req.get("abab"):
+        return job.phase == "abab" and getattr(job.flip, "state", None) == "run"
+    return bool(job.req.get("pair")) and job.phase == "measure"
+
+
 class Monitor:
     """The launch's monitor: the Server, and the group's `until` fed the same text."""
 
@@ -859,6 +906,10 @@ class Monitor:
         self.fed = threading.Event()
         self.fed_lock = threading.Lock()
         self.low_since: float | None = None
+        self.exit_saved = False
+        # ANYXBOXX_FREEZE_BUILDS_FOR_FPS (off by default): builds suspended while an --abab or --pair request
+        # measures (`fps_measuring`); `close()` at the launch's end always resumes them.
+        self.freeze = None
         if commit_free is None:
             import dev_throttle
             commit_free = dev_throttle.commit_free_gb
@@ -877,10 +928,30 @@ class Monitor:
                 self.fed.set()
         if self.group is not None and self.group.until is not None:
             self.group.until.feed(text, elapsed)
+        exiting = self.server.exiting_at is not None
         why = self.server.feed(text, elapsed)
         if self.group is not None:
             self.group.schedule.feed(text, elapsed, self.server)
-        return why or self._commit_floor(elapsed)
+        if self.freeze is not None:
+            self.freeze.want(fps_measuring(self.server))
+        return why or self._fast_exit(text, elapsed, exiting) or self._commit_floor(elapsed)
+
+    def close(self) -> None:
+        if self.freeze is not None:
+            self.freeze.close()
+
+    def _fast_exit(self, text: str, elapsed: float, was_exiting: bool) -> str | None:
+        """Kill the exiting game once its exit's library save is logged, or EXIT_KILL_S after the exit request."""
+        s = self.server
+        if s.exiting_at is None or (self.group is not None and self.group.clean_exit):
+            return None
+        if was_exiting and EXIT_SAVED in text:
+            self.exit_saved = True
+        if self.exit_saved or elapsed - s.exiting_at >= EXIT_KILL_S:
+            if s.ended is not None:
+                s.ended["killed_after_s"] = round(elapsed - s.exiting_at, 1)
+            return "exit: killed"
+        return None
 
     def _commit_floor(self, elapsed: float) -> str | None:
         """Ends the session (the request in hand failed, named) once free commit has stayed under the floor for
@@ -953,6 +1024,8 @@ def classify_end(reset: bool, server_fatal: str | None, died: str | None) -> tup
 def worst_s(req: dict) -> float:
     """The longest a request can take once taken: each phase's own timeout (dev_serve.Server) plus its measure."""
     t = dev_serve.SEND_WAIT_S + float(req.get("measure_s") or 0) + 10.0
+    if req.get("timeline"):
+        t += dev_timeline.total_s(req["timeline"]) + dev_timeline.SNAP_WAIT_S * len(req["timeline"]["snaps_at"])
     if req.get("script"):
         t += dev_serve.trainer_wait_s(req["script"])
     if (req.get("settle") or "none") != "none" or float(req.get("steady_s") or 0) > 0:
@@ -1073,6 +1146,35 @@ def base_yields(root: Path, train: Path, ledger: Ledger, now: float | None = Non
 
 # The daemon ------------------------------------------------------------------------------------------------------------
 
+# How often an idle base session looks again at why it idles (it reads the queue).
+IDLE_LOOK_S = 5.0
+
+
+def base_idle_cause(root: Path, train: Path, hold_s: float | None, facts: dict) -> str:
+    """Why the base session has nothing to serve now, as its status state."""
+    q = load_queue(root)
+    if facts.get("tests_waiting"):
+        return "idle: card tests waiting"
+    if facts.get("train_pending"):
+        return "idle: train build waiting to swap"
+    if not q:
+        # load_queue leaves deferred requests out: they wait for a build that knows their settings.
+        return "idle: deferred (build lacks their settings)" if deferred(root) else "idle: queue empty"
+    if held_groups(root, train, hold_s=hold_s):
+        return "idle: held group"
+    return "idle: nothing servable"
+
+
+def group_idle_cause(root: Path, group: Group, elapsed: float) -> str:
+    """Why a group launch idles: its served requests' script still runs (timeline), a stop, or it is ending."""
+    if (root / "stop").exists():
+        return "idle: stop wait"
+    if group.owed(elapsed) or group.schedule.pending or elapsed < group.seconds or (
+            group.until is not None and group.until.ended is None):
+        return "idle: timeline"
+    return "idle: group done"
+
+
 def wait_for_ram(root: Path, locks_dir: Path, facts: dict, phys=None, need=None, sleep=time.sleep,
                  clock=time.monotonic, max_s: float | None = None) -> float:
     """After a launch refused for free RAM: polls every RAM_POLL_S until free RAM is over the launch floor, a stop,
@@ -1092,6 +1194,33 @@ def wait_for_ram(root: Path, locks_dir: Path, facts: dict, phys=None, need=None,
             said = clock()
             write_status(root, "waiting for free RAM", {**facts, "free_gb": round(free, 1), "need_gb": floor})
         sleep(RAM_POLL_S)
+
+
+# `dev.py gpud --reload-tools` writes this file in the serve dir: gpud ends at the next launch boundary with
+# RELOAD_RC, and `dev.py gpud` starts its newest Python again with the same arguments (`run_reloading`): a tools-only
+# deploy cuts no session and loses no queued request.
+RELOAD = "reload"
+# A base session with nothing in hand this long ends for a tools reload, or for a newer train build that deferred
+# requests wait for.
+SWAP_SOON_S = 5.0
+RELOAD_RC = 75
+RELOADED_ENV = "ANYXBOXX_GPUD_RELOADED"
+
+
+def run_reloading(run, argv: list[str], out=print, call=None, env=None) -> int:
+    """`run()` (the daemon); while it ends with RELOAD_RC, the same command again as a child process with the tools
+    as they are on disk now. A reloaded child hands RELOAD_RC back to the first process, which starts the next."""
+    import subprocess
+    import sys
+    env = dict(os.environ if env is None else env)
+    rc = run()
+    if rc != RELOAD_RC or env.get(RELOADED_ENV):
+        return rc
+    call = call or (lambda cmd, env: subprocess.call(cmd, env=env))
+    while rc == RELOAD_RC:
+        out("DEV gpud: starting again with the tools on disk")
+        rc = call([sys.executable, *argv], {**env, RELOADED_ENV: "1"})
+    return rc
 
 
 # How long a new gpud waits for one asked to stop (the `stop` file) to go before refusing to start.
@@ -1167,6 +1296,7 @@ def run_daemon(dev, args) -> int:
     for rid in recover(root):
         out(f"DEV gpud: request {rid} was in hand when gpud last stopped: answered as failed")
     (root / "stop").unlink(missing_ok=True)
+    (root / RELOAD).unlink(missing_ok=True)
     bins = Bins(root / "bin", train)
     ledger = Ledger()
     snap_dir = dev.DEV_DIR / "gpud_snaps"
@@ -1314,6 +1444,11 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
         if (root / "stop").exists():
             rc, reason = stopped("stopped by `dev.py gpud --stop`", 0, launches)
             break
+        if (root / RELOAD).exists():
+            (root / RELOAD).unlink(missing_ok=True)
+            out("DEV gpud: reloading its tools at this launch boundary (`dev.py gpud --reload-tools`); the queue stays")
+            rc, reason = stopped("reloading tools", RELOAD_RC, launches)
+            break
         waiting = tests_waiting(dev)
         if waiting:
             out(f"DEV gpud: card tests of pids {waiting} wait for the card (a gate or test): letting them run")
@@ -1338,7 +1473,7 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
             key = base_key(train, args.save)
         write_status(root, "switching", {**base_facts, "launch": launches, "session": {"kind": kind}})
         try:
-            bin_dir = bins.for_build(Path(key[0]))
+            bin_dir = bins.for_build(*key_build(key[0]))
             # Each build adds a snapshot (exe + pdb): keep the newest KEEP_BINS at every boundary, not only at exit.
             prune(bins.root, {bin_dir} | ({bins.current_train} if bins.current_train else set()))
             base_env = read_base_env(root / "base.env")
@@ -1429,17 +1564,22 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
                 return (f"train build {facts['train_pending']} waiting knows the settings of deferred request(s) "
                         f"{', '.join(facts['deferred_known'])}")
             idle = elapsed - (server.idle_since if server.idle_since is not None else server.world_at or 0)
-            if facts.get("train_pending") and idle >= args.swap_idle_s:
+            if facts.get("train_pending") and (idle >= args.swap_idle_s
+                                               or idle >= SWAP_SOON_S and deferred(root)):
+                # Requests waiting for a build that knows their settings: swap once the request in hand is done.
                 return f"train build {facts['train_pending']} waiting, idle {idle:.0f} s"
+            if (root / RELOAD).exists() and idle >= SWAP_SOON_S:
+                return f"tools reload asked, idle {idle:.0f} s"
             if elapsed >= args.recycle_s:
                 return f"recycled after {args.recycle_s:.0f} s"
-            if elapsed - checked.get("held", -1e9) >= dev_gpudstat.HELD_SAMPLE_S:
-                # Idle with only held groups queued: the 6 h status counts it as `held`, not idle.
-                checked["held"] = elapsed
-                if held_groups(root, train, hold_s=args.group_hold_s):
-                    dev_serve._history(root, {"kind": "held", "t": round(time.time(), 1),
-                                              "s": dev_gpudstat.HELD_SAMPLE_S})
             return None
+
+        def base_idle(elapsed: float, server=server, facts=facts) -> str:
+            """Why the base session idles (its `idle: <cause>` state), looked at again every IDLE_LOOK_S."""
+            if elapsed - checked.get("idle_at", -1e9) >= IDLE_LOOK_S:
+                checked["idle_at"] = elapsed
+                checked["idle"] = base_idle_cause(root, train, args.group_hold_s, facts)
+            return checked["idle"]
 
         if group is not None:
             cap = group_cap(group.seconds, [dev_serve.read_json(p) or {} for p in pick_group(root, key, train)],
@@ -1476,6 +1616,7 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
             server.defer = group.defer
             server.requeue = unfold
             server.should_end = group_end
+            server.idle_label = lambda el, group=group: group_idle_cause(root, group, el)
         else:
             cap = args.recycle_s + 300
 
@@ -1512,9 +1653,10 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
             server.pick = pick_base
             server.requeue = requeue
             server.should_end = base_end
+            server.idle_label = base_idle
         run = argparse.Namespace(**vars(args))
         run.save, run.seconds, run.monitor = key[1], int(cap), Monitor(server, group)
-        run.launcher = Path(key[0]) / "tools" / "lancer_victory.ps1"
+        run.launcher = key_build(key[0])[0] / "tools" / "lancer_victory.ps1"
         run.snap_every, run.diag, run.build, run.fast_boot, run.longrun = (
             dev_serve.SNAP_EVERY_NEVER, False, False, True, False)
         out(f"DEV gpud: launch {launches}: {kind} session, {bin_dir.name}, save {key[1]}, "
@@ -1522,8 +1664,10 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
         old_target = os.environ.get("CARGO_TARGET_DIR")
         os.environ["CARGO_TARGET_DIR"] = str(bin_dir / "target")
         short_of_ram = None
+        if dev_throttle.freeze_for_fps():
+            run.monitor.freeze = dev_throttle.FpsFreeze(dev.LOCKS_DIR / dev_throttle.SUSPENDED_STATE, out=out)
         try:
-            with heartbeat(run.monitor):
+            with heartbeat(run.monitor), contextlib.closing(run.monitor):
                 stats, before, after, _ = dev.run_bench(run, overrides, log_path, snap_dir, "gpud")
         except dev.RoomRefused as exc:
             short_of_ram = str(exc)
