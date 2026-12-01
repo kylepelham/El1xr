@@ -3,16 +3,12 @@
 Noise floors come from same-set repeats: for each figure, the largest spread (max - min) between runs of one set
 that ran at least twice (any set: the baseline's repeats are the usual source), never under MIN_FLOOR. Without
 any repeat the floors are DEFAULT_FLOOR (batch 3: differences under ~4 fps / ~8 ms prep were noise with builds
-running), the fps floor FPS_FLOOR_PCT of the baseline's fps (audit round 7: 4 fps was 13% at 30 fps and 6.7% at 60).
-A set's median beyond the floor in its good direction counts as better, in the other as worse:
+running). A set's median beyond the floor in its good direction counts as better, in the other as worse:
 
 - a run of the set failed or was flagged (device removed, DEVICE_HUNG, panicked, WARN rise): DROP;
-- worse only: DROP; better only: KEEP; both: INCONCLUSIVE (mixed); neither: INCONCLUSIVE (within noise);
-- no run of the set says anything (never launched, driver reset), or every one was noisy: INVALID, not judged.
+- worse only: DROP; better only: KEEP; both: INCONCLUSIVE (mixed); neither: INCONCLUSIVE (within noise).
 
-Live arms are judged B against A with their own floor: the same-set spread across their segments (without one, the
-fps floor is LIVE_PAIRED_FLOOR_PCT of A's fps). An arm whose schedule was not applied, or with no usable segment of
-one side, is INVALID.
+Live arms are judged B against A with their own floor: the same-set spread across their segments.
 These are suggestions; the operator still looks at the PNGs and the logs.
 
 Window pairs (#273 noise census, ready.md round 6e): when runs carry the window figures (`tools/dev_window.py`,
@@ -54,8 +50,6 @@ LIVE_MIN_FLOOR = {"fps": 0.3, "prep_ms": 0.5, "p50_ms": 0.5, "p99_ms": 3.0, "ove
 FW_MIN_DIFF = 2.0
 CELL_MIN_DIFF = 1.0
 LIVE_PAIRED_FLOOR_PCT = 5.5
-# The fps floor without same-set repeats, in percent of the baseline's (about DEFAULT_FLOOR's 4 fps at 50 fps).
-FPS_FLOOR_PCT = 8.0
 NOISY_OTHERS_CORES = 1.0
 NOISY_CLOCK_DROP = 0.10
 GPU_COST = "VICTORY_GPU_COST"
@@ -147,14 +141,6 @@ def window_verdict(
     return ("KEEP" if mean > 0 else "DROP"), [text], figures
 
 
-def pct_floor(floor: dict[str, float], base_fps: list[float], pct: float, least: float) -> dict[str, float]:
-    """`floor` with its fps entry `pct` percent of the baseline's median fps (never under `least`)."""
-    fps = [f for f in base_fps if f > 0]
-    if not fps:
-        return floor
-    return {**floor, "fps": round(max(least, pct * statistics.median(fps) / 100.0), 2)}
-
-
 def floors(done: dict[int, dict[str, object]]) -> tuple[dict[str, float], list[str]]:
     """The noise floor per figure and the sets whose repeats gave it (empty: the defaults)."""
     by_set: dict[str, list[dict[str, object]]] = {}
@@ -229,8 +215,6 @@ def set_verdicts(
         if rec.get("kind", "set") == "set":
             by_set.setdefault(str(rec["set"]), []).append(rec)
     base_runs = [r["stats"] for r in by_set.get(baseline, []) if r.get("ok") and not not_judged(r)]
-    if not sources:
-        floor = pct_floor(floor, [float(s.get("fps", 0)) for s in base_runs], FPS_FLOOR_PCT, MIN_FLOOR["fps"])
     rows = []
     for name, recs in by_set.items():
         if name == baseline:
@@ -243,10 +227,7 @@ def set_verdicts(
         if failed:
             row["verdict"], row["why"] = "DROP", ["; ".join(failed)]
         elif not good:
-            row["verdict"], row["why"] = "INVALID", ["no run says anything: " + "; ".join(unjudged)]
-        elif all(r["step"] in noisy for r in recs if r.get("ok")):
-            row["verdict"], row["why"] = "INVALID", ["every run noisy: " + "; ".join(
-                f"{r['step']:02d} {noisy[r['step']]}" for r in recs if r.get("ok"))]
+            row["verdict"], row["why"] = "INCONCLUSIVE", ["no run says anything: " + "; ".join(unjudged)]
         elif not base_runs:
             row["verdict"], row["why"] = "INCONCLUSIVE", [f"no passed run of the baseline '{baseline}'"]
         else:
@@ -278,17 +259,12 @@ def set_verdicts(
 def live_verdict(result: dict[str, object]) -> dict[str, object]:
     spread = result.get("spread") or {}
     floor = {k: max(spread[k], LIVE_MIN_FLOOR[k]) if k in spread else LIVE_DEFAULT_FLOOR[k] for k, *_ in dev_live.METRICS}
-    if "fps" not in spread:
-        a_fps = float((result.get("sets") or {}).get("A", {}).get("fps", 0) or 0)
-        floor = pct_floor(floor, [a_fps], LIVE_PAIRED_FLOOR_PCT, LIVE_MIN_FLOOR["fps"])
     keys = " ".join(f"{k}={b}" for k, (_, b) in result["keys"].items())
     row = {"set": f"{result['b']} (live vs {result['a']})", "switches": keys,
            "runs": sum(1 for s in result["segments"] if "figures" in s)}
     paired = result.get("paired")
     if result["problems"]:
-        # No segment of one side applied (schedule not applied, segments matching neither set): not judged at all.
-        applied = all((result.get("sets") or {}).get(x) for x in ("A", "B"))
-        row["verdict"], row["why"] = ("INCONCLUSIVE" if applied else "INVALID"), list(result["problems"])
+        row["verdict"], row["why"] = "INCONCLUSIVE", list(result["problems"])
         return {**row, "deltas": result["delta"]}
     if result["delta"]:
         row["verdict"], row["why"] = judge(result["delta"], floor, [(k, s) for k, _, _, s in dev_live.METRICS])
@@ -296,7 +272,7 @@ def live_verdict(result: dict[str, object]) -> dict[str, object]:
             row["why"].append("no same-set repeat: default floors")
         median_rule = f"median rule: {row['verdict']} ({'; '.join(row['why'])})"
     else:
-        row["verdict"], row["why"] = "INVALID", ["no usable segment of one of the sets"]
+        row["verdict"], row["why"] = "INCONCLUSIVE", ["no usable segment of one of the sets"]
         median_rule = "median rule: none (segments under MIN_KEPT_S of pacing windows)"
     if paired and paired["n"] >= 2:
         row["verdict"], why = paired_verdict(paired)

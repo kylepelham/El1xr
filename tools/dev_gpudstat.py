@@ -15,14 +15,13 @@ waits); and the queue per job.
 from __future__ import annotations
 
 import json
-import statistics
 import time
 from collections import Counter
 from pathlib import Path
 
 WINDOW_S = 3600.0
 # phases_s keys (dev_serve `_next`) in each game time share.
-SHARES = {"measure": ("measure", "snap", "abab"), "settle": ("settle", "place"), "trainer": ("send", "trainer")}
+SHARES = {"measure": ("measure", "snap", "abab"), "settle": ("settle",), "trainer": ("send", "trainer")}
 # status.json states (gpud `write_status`, the serve loop's `status`) in each wall time share.
 WALL = {
     "serving": ("serving",),
@@ -75,7 +74,7 @@ def summarize(events: list[dict], status: dict, now: float, window_s: float = WI
         if t1 <= t0:
             continue
         first = min(first, t0)
-        name = wall_key(e["state"], WALL)
+        name = next((k for k, v in WALL.items() if e["state"] in v), "other")
         wall[name] += t1 - t0
         if e.get("launch") is not None and e.get("served") is not None:
             lx = launches.setdefault(e["launch"], {"served": 0, "open": False, "s": 0.0})
@@ -135,112 +134,3 @@ def throughput_lines(root: Path, status: dict, queue: list[dict], now: float | N
     jobs = Counter(e.get("job") or "?" for e in queue)
     lines.append("queued per job: " + (", ".join(f"{j} {n}" for j, n in jobs.most_common()) or "none"))
     return lines
-
-
-# The 6 h view (`gpud --status`, coordinator 2026-11-30 22:10): where the wall went, by state, and served per hour.
-SIX_H_S = 6 * 3600.0
-WALL6 = {
-    "serving": ("serving",),
-    "boot": ("switching", "copying", "boot", "starting", "waiting for the gpu lock"),
-    "settle": ("settling", "holding never wanted"),
-    "exit": ("exiting", "ended"),
-    "idle": ("idle",),
-    "timeline": ("idle: timeline",),
-    "held": ("idle: held group",),
-    "ram_refused": ("waiting for free RAM",),
-    "card_tests": ("waiting for card tests to end", "yielding to card tests"),
-}
-# Before the idle labels (2026-11-30 round 8) gpud sampled held groups every HELD_SAMPLE_S into history lines
-# {"kind": "held", "t", "s"}; those still count.
-HELD_SAMPLE_S = 10.0
-
-
-def wall_key(state: str, table: dict) -> str:
-    """The share a state goes to: its exact entry, else any `idle: <cause>` to idle, else other."""
-    key = next((k for k, v in table.items() if state in v), None)
-    if key is None and state.startswith("idle"):
-        key = "idle" if "idle" in table else None
-    return key or "other"
-
-
-def six_hours(events: list[dict], status: dict, now: float, window_s: float = SIX_H_S) -> dict:
-    since = now - window_s
-    states = [e for e in events if e.get("kind") == "state"]
-    cur = _open_state(status, now)
-    if cur is not None:
-        states.append(cur)
-    wall: Counter = Counter()
-    idle: Counter = Counter()
-    first = now
-    for e in states:
-        t0, t1 = max(float(e["t0"]), since), min(float(e["t1"]), now)
-        if t1 > t0:
-            first = min(first, t0)
-            key = wall_key(e["state"], WALL6)
-            wall[key] += t1 - t0
-            if key == "idle":
-                idle[e["state"].partition(": ")[2] or "unlabelled"] += t1 - t0
-    held = sum(float(e.get("s") or 0) for e in events if e.get("kind") == "held" and float(e["t"]) >= since)
-    held = min(held, idle.get("unlabelled", 0.0))
-    if held:
-        wall["idle"] -= held
-        idle["unlabelled"] -= held
-        wall["held"] += held
-    covered = max(now - first, 0.0)
-    # Time no state covers: gpud not running (a coordinator stop, a restart) between its states.
-    wall["down"] = max(0.0, covered - sum(wall.values()))
-    hours = int(round(window_s / 3600.0))
-    per_h = [0] * hours
-    game = 0.0
-    for e in events:
-        if e.get("kind") != "request" or e.get("requeued") or float(e["t"]) < since:
-            continue
-        per_h[min(hours - 1, int((float(e["t"]) - since) // 3600.0))] += 1
-        game += float(e.get("served_s") or 0)
-    return {"wall": dict(wall), "idle": {k: v for k, v in idle.items() if v > 0}, "covered_s": covered,
-            "per_h": per_h, "served": sum(per_h), "game_s": game}
-
-
-def six_hour_lines(root: Path, status: dict, now: float | None = None, window_s: float = SIX_H_S) -> list[str]:
-    now = time.time() if now is None else now
-    s = six_hours(read_history(root, now - window_s), status, now, window_s)
-    if not s["covered_s"] and not s["served"]:
-        return []
-    w = s["wall"]
-    keys = ("serving", "timeline", "boot", "settle", "exit", "idle", "held", "ram_refused", "card_tests", "down",
-            "other")
-    idle = sorted(s["idle"].items(), key=lambda kv: -kv[1])
-    return [f"last {window_s / 3600:.0f} h wall min (of {_min(s['covered_s'])}): "
-            + " ".join(f"{k} {_min(w.get(k, 0))}" for k in keys),
-            f"last {window_s / 3600:.0f} h idle split min: "
-            + (", ".join(f"{k} {_min(v)}" for k, v in idle) or "none"),
-            f"last {window_s / 3600:.0f} h served per hour, oldest first: "
-            + " ".join(str(n) for n in s["per_h"]) + f" ({s['served']} served, {_min(s['game_s'])} min inside "
-            "requests)"]
-
-
-# A boot slower than this is "slow" in the 6 h boot line.
-SLOW_BOOT_S = 35.0
-SLOW_DSTORAGE_MBS = 100.0
-
-
-def boot_lines(root: Path, now: float | None = None, window_s: float = SIX_H_S) -> list[str]:
-    """`last 6 h boots`: world_s p50/p90, how many were slow and how many of those read dstorage slowly or ran beside
-    heavy disk writes (gpud's `boot` history lines, from 2026-12-01)."""
-    now = time.time() if now is None else now
-    boots = [e for e in read_history(root, now - window_s) if e.get("kind") == "boot" and e.get("world_s")]
-    if not boots:
-        return []
-    secs = sorted(float(b["world_s"]) for b in boots)
-    slow = [b for b in boots if float(b["world_s"]) > SLOW_BOOT_S]
-    slow_ds = sum(1 for b in slow if b.get("dstorage_mbs") is not None and b["dstorage_mbs"] < SLOW_DSTORAGE_MBS)
-    fast = [b for b in boots if float(b["world_s"]) <= SLOW_BOOT_S]
-
-    def med(rows, k):
-        v = [float(r[k]) for r in rows if r.get(k) is not None]
-        return f"{statistics.median(v):.0f}" if v else "?"
-    return [f"last {window_s / 3600:.0f} h boots: {len(boots)}, world_s p50 {secs[len(secs) // 2]:.0f} p90 "
-            f"{secs[min(len(secs) - 1, int(len(secs) * 0.9))]:.0f}; slow (>{SLOW_BOOT_S:.0f} s) {len(slow)}, "
-            f"{slow_ds} of them reading dstorage under {SLOW_DSTORAGE_MBS:.0f} MB/s; median dstorage MB/s "
-            f"fast {med(fast, 'dstorage_mbs')} slow {med(slow, 'dstorage_mbs')}, disk writes MB/s fast "
-            f"{med(fast, 'disk_write_mbs')} slow {med(slow, 'disk_write_mbs')}"]

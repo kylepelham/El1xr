@@ -711,8 +711,7 @@ ASIDE_CPUS = tuple(range(16, 32))
 
 
 @contextlib.contextmanager
-def builds_aside(psutil_module=None, rescan_s: float = 2.0, cpus: tuple[int, ...] = ASIDE_CPUS,
-                 lower: bool = True) -> Iterator[int]:
+def builds_aside(psutil_module=None, rescan_s: float = 2.0, cpus: tuple[int, ...] = ASIDE_CPUS) -> Iterator[int]:
     """Loud runs: pins every build (`_build_tree`) and worktree tool or test (`_worktree_tools`) to
     `cpus` at the idle priority class for the duration, rescanning every `rescan_s` seconds for new
     ones, and gives each back all CPUs and its own priority class after. Nothing is paused, so writers' tests and gates keep
@@ -728,7 +727,7 @@ def builds_aside(psutil_module=None, rescan_s: float = 2.0, cpus: tuple[int, ...
         yield 0
         return
     every = list(range(psutil.cpu_count()))
-    idle = getattr(psutil, "IDLE_PRIORITY_CLASS", None) if lower else None
+    idle = getattr(psutil, "IDLE_PRIORITY_CLASS", None)
     me = psutil.Process()
     spared: set[int] = {me.pid}
     try:
@@ -785,129 +784,6 @@ def builds_aside(psutil_module=None, rescan_s: float = 2.0, cpus: tuple[int, ...
                 # Its own priority class back (a gate left at idle crawled for the rest of its run).
                 with contextlib.suppress(Exception):
                     proc.nice(before)
-
-
-# Two opt-in ways to quiet the CPU for fps A/Bs (coordinator 2026-11-30 23:15; neither is on by default).
-#
-# ANYXBOXX_SPLIT_CCD=1: every game run (`dev.py` `_quiet`) pins this dev.py, so the launcher and the game it starts,
-# to the V-cache CCD, and builds and worktree tools to the other CCD at their own priority (`builds_aside(lower=False)`),
-# even with `locks/builds_free`. Measured on this PC (GetLogicalProcessorInformationEx, RelationCache, 2026-11-30):
-# L3 96 MB on logical CPUs 0-15 (CCD0, V-cache), L3 32 MB on 16-31 (CCD1).
-SPLIT_CCD_ENV = "ANYXBOXX_SPLIT_CCD"
-# ANYXBOXX_FREEZE_BUILDS_FOR_FPS=1: gpud suspends builds and worktree tools (`builds_suspended`) while an --abab or
-# --pair request measures, and resumes them when it stops measuring, the launch ends, or FREEZE_MAX_S passes.
-FREEZE_ENV = "ANYXBOXX_FREEZE_BUILDS_FOR_FPS"
-FREEZE_MAX_S = 300.0
-
-
-def split_ccd() -> bool:
-    return os.environ.get(SPLIT_CCD_ENV, "").strip() == "1"
-
-
-def freeze_for_fps() -> bool:
-    return os.environ.get(FREEZE_ENV, "").strip() == "1"
-
-
-# ANYXBOXX_FREEZE_BUILDS_FOR_BOOT=1 (off by default): gpud suspends builds and worktree tools from a launch's start
-# to its world (or FREEZE_MAX_S). Slow boots (45-150 s against 19-21 s) read the same 4.7 GB through dstorage at
-# 50-66 MB/s instead of 200-245 (2026-12-01), on E: shared with cargo's targets.
-FREEZE_BOOT_ENV = "ANYXBOXX_FREEZE_BUILDS_FOR_BOOT"
-
-
-def freeze_for_boot() -> bool:
-    return os.environ.get(FREEZE_BOOT_ENV, "").strip() == "1"
-
-
-def l3_groups() -> list[tuple[int, tuple[int, ...]]]:
-    """(L3 bytes, logical CPUs) per L3 cache, from GetLogicalProcessorInformationEx; empty off Windows or on error."""
-    if os.name != "nt":
-        return []
-    import ctypes
-    import struct
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    size = ctypes.c_ulong(0)
-    kernel32.GetLogicalProcessorInformationEx(2, None, ctypes.byref(size))  # RelationCache
-    buf = ctypes.create_string_buffer(size.value)
-    if not size.value or not kernel32.GetLogicalProcessorInformationEx(2, buf, ctypes.byref(size)):
-        return []
-    raw, off, out = buf.raw, 0, []
-    while off + 8 <= size.value:
-        _, rec = struct.unpack_from("<II", raw, off)
-        level, _, _, cache_bytes, _ = struct.unpack_from("<BBHII", raw, off + 8)
-        mask, group = struct.unpack_from("<QH", raw, off + 40)
-        if level == 3 and group == 0:
-            out.append((cache_bytes, tuple(i for i in range(64) if mask >> i & 1)))
-        off += rec or size.value
-    return out
-
-
-def ccd_cpus(groups=None) -> tuple[tuple[int, ...], tuple[int, ...]]:
-    """(the V-cache CCD's logical CPUs: the largest L3, every other CCD's): from `l3_groups`, else 0-15 / 16-31."""
-    groups = l3_groups() if groups is None else groups
-    if len(groups) < 2:
-        return tuple(range(16)), ASIDE_CPUS
-    groups = sorted(groups, key=lambda g: -g[0])
-    return groups[0][1], tuple(sorted(c for _, cpus in groups[1:] for c in cpus))
-
-
-@contextlib.contextmanager
-def game_on_vcache(psutil_module=None, cpus: tuple[int, ...] | None = None) -> Iterator[tuple[int, ...] | None]:
-    """With ANYXBOXX_SPLIT_CCD=1: this process (so the launcher and the game it starts, which inherit it) on the
-    V-cache CCD's CPUs, and its own affinity back after. Yields the CPUs, or None when off."""
-    psutil = psutil_module
-    if psutil is None and split_ccd():
-        try:
-            import psutil
-        except ImportError:
-            psutil = None
-    if not split_ccd() or psutil is None:
-        yield None
-        return
-    cpus = cpus if cpus is not None else ccd_cpus()[0]
-    me = psutil.Process()
-    before = me.cpu_affinity()
-    me.cpu_affinity(list(cpus))
-    try:
-        yield tuple(cpus)
-    finally:
-        with contextlib.suppress(Exception):
-            me.cpu_affinity(before)
-
-
-class FpsFreeze:
-    """ANYXBOXX_FREEZE_BUILDS_FOR_FPS: builds suspended while `want(True)` holds, resumed on `want(False)`, `close()`
-    or FREEZE_MAX_S after the freeze began (the watchdog: a request stuck measuring frees the builds). The resume
-    guard of `builds_suspended` resumes them too if gpud dies."""
-
-    def __init__(self, state_file: Path | None, suspend=None, clock=time.monotonic, out=print,
-                 max_s: float | None = None):
-        self.suspend = suspend or (lambda: builds_suspended(state_file=state_file))
-        self.clock = clock
-        self.out = out
-        self.max_s = FREEZE_MAX_S if max_s is None else max_s
-        self.ctx = None
-        self.since: float | None = None
-        self.spent = False
-
-    def want(self, on: bool) -> None:
-        if on and self.ctx is None and not self.spent:
-            self.ctx = self.suspend()
-            n = self.ctx.__enter__()
-            self.since = self.clock()
-            self.out(f"DEV gpud: {n} build/tool processes suspended while the fps request measures "
-                     f"({FREEZE_ENV})")
-        elif self.ctx is not None and (not on or self.clock() - self.since >= self.max_s):
-            if on:
-                self.spent = True
-                self.out(f"DEV gpud: builds resumed: frozen {self.max_s:.0f} s (watchdog)")
-            self.close()
-        if not on:
-            self.spent = False
-
-    def close(self) -> None:
-        ctx, self.ctx = self.ctx, None
-        if ctx is not None:
-            ctx.__exit__(None, None, None)
 
 
 def below_normal_priority() -> None:
@@ -1056,70 +932,6 @@ def wait_for_game_room(
     waited = time.monotonic() - t0
     if said is not None:
         out(f"DEV {name}: going on after waiting {waited:.0f}s for the game run")
-    return waited
-
-
-# (gpud) While a launch is refused for want of free RAM and requests wait, gpud keeps `gpud_wants_ram` fresh in the
-# locks dir; new builds, tests and gates wait for it to go (coordinator 2026-11-30 22:00: 9 of 22 launches refused in
-# an hour while builds took the RAM; the game must win it). Even with `builds_free`. A marker older than
-# WANT_RAM_FRESH_S is a gpud that died; a writer waits at most WANT_RAM_MAX_S (RAM held by something else).
-WANT_RAM = "gpud_wants_ram"
-WANT_RAM_FRESH_S = 30.0
-WANT_RAM_MAX_S = 900.0
-WANT_RAM_POLL_S = 2.0
-
-
-def want_ram(locks_dir: Path, need_gb: float, free_gb: float | None, queued: int) -> None:
-    """gpud: its launch waits for `need_gb` of free RAM with `queued` requests waiting."""
-    locks_dir.mkdir(parents=True, exist_ok=True)
-    tmp = locks_dir / f"{WANT_RAM}.{os.getpid()}.tmp"
-    tmp.write_text(json.dumps({"pid": os.getpid(), "need_gb": need_gb, "free_gb": free_gb, "queued": queued,
-                               "at": time.time()}), encoding="utf-8")
-    os.replace(tmp, locks_dir / WANT_RAM)
-
-
-def clear_want_ram(locks_dir: Path) -> None:
-    (locks_dir / WANT_RAM).unlink(missing_ok=True)
-
-
-def gpud_wants_ram(locks_dir: Path, now: float | None = None) -> dict | None:
-    """gpud's fresh `want_ram` marker, or None."""
-    path = locks_dir / WANT_RAM
-    try:
-        age = (time.time() if now is None else now) - path.stat().st_mtime
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    return data if age <= WANT_RAM_FRESH_S else None
-
-
-def wait_for_gpud_ram(locks_dir: Path, name: str, out: Callable[[str], None] = print,
-                      sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic,
-                      max_s: float | None = None, wants=None) -> float:
-    """A new build, test or gate: waits while gpud waits for free RAM to launch (`want_ram`), at most `max_s`.
-    Returns the seconds waited."""
-    max_s = WANT_RAM_MAX_S if max_s is None else max_s
-    wants = wants or (lambda: gpud_wants_ram(locks_dir))
-    t0 = clock()
-    said = None
-    while True:
-        w = wants()
-        if w is None:
-            break
-        now = clock()
-        if now - t0 >= max_s:
-            out(f"DEV {name}: going on: gpud has waited for free RAM over {max_s:.0f} s (not builds holding it)")
-            return now - t0
-        if said is None or now - said >= 60:
-            free = w.get("free_gb")
-            out(f"DEV {name}: waiting: gpud's launch needs {w.get('need_gb')} GB of free RAM "
-                f"({'?' if free is None else f'{free:.1f}'} GB free, {w.get('queued')} request(s) queued); the game "
-                "goes first")
-            said = now
-        sleep(WANT_RAM_POLL_S)
-    waited = clock() - t0
-    if said is not None:
-        out(f"DEV {name}: going on after waiting {waited:.0f}s for gpud's launch")
     return waited
 
 

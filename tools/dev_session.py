@@ -7,12 +7,7 @@
 - `snaps_at` (`ask --snaps-at 62,66,72`): the group launch snaps at those seconds after the pad script started (the
   `@N` clock of VICTORY_PAD_SCRIPT; without its start line, the launch clock: seconds after the game mapped), between
   requests (never inside one), and stays up until the last is taken. Each request gets the PNGs it asked for as
-  `results/<id>/session-<t>s.png` (result field `session_snaps`). A snap sent more than LATE_S after its time (a
-  request was in hand) says how late. Until 2026-11-30 21:45 none was ever collected: the game's `snap saved` line
-  carries ANSI colour codes around `path=`, which this module did not strip, so each snap waited out SNAP_WAIT_S
-  (30 s), pushing every later one 30 s further back (savereload: "scheduled snap at 64 s (pad clock 92.9 s)").
-- `timed_snaps`: a session whose restart switches set VICTORY_SNAP_EVERY_S gets the launch's `snap-*.png` copied
-  into `results/<id>/timed/` (result field `session_timed_snaps`) before the next launch empties the snap folder."""
+  `results/<id>/session-<t>s.png` (result field `session_snaps`)."""
 
 from __future__ import annotations
 
@@ -29,10 +24,6 @@ PAD_START_RE = re.compile(r"pad script: VICTORY_PAD_SCRIPT holds pad inputs")
 # How long the launch stays up after the last scheduled snap's time, and the most a request may ask for.
 TAIL_S = 5.0
 MOST = 60
-# A scheduled snap sent more than this after its time says so (`late_s`).
-LATE_S = 2.0
-# The most timed snaps copied per request.
-TIMED_MOST = 200
 # Lines kept in session_grep.txt, and in the result.
 GREP_MAX = 20000
 GREP_FIRST = 50
@@ -69,7 +60,6 @@ class Schedule:
         self.origin: float | None = None
         self.asked: tuple[float, float] | None = None
         self.taken: dict[float, dict] = {}
-        self._partial = ""
 
     @classmethod
     def of(cls, reqs: list[dict]) -> Schedule:
@@ -85,13 +75,9 @@ class Schedule:
         return bool(self.todo) or self.asked is not None
 
     def feed(self, text: str, elapsed: float, server: dev_serve.Server) -> None:
-        # Whole lines without colour codes, as the Server reads them: `path=` comes wrapped in them.
-        lines = (self._partial + text).split("\n")
-        self._partial = lines.pop()
         if not self.pending:
             return
-        for raw in lines:
-            line = dev_early.ANSI_RE.sub("", raw)
+        for line in text.splitlines():
             if self.origin is None and PAD_START_RE.search(line):
                 self.origin = elapsed
             m = dev_serve.SNAP_SAVED_RE.search(line)
@@ -104,10 +90,6 @@ class Schedule:
             self.taken[t] = {"at_s": t, "took_at_s": round(at - (self.origin or 0.0), 1), "path": None,
                              "note": f"no snap written in {dev_serve.SNAP_WAIT_S:.0f} s"}
             self.asked = None
-        for t, got in self.taken.items():
-            late = got["took_at_s"] - t
-            if late > LATE_S and "late_s" not in got:
-                got["late_s"] = round(late, 1)
         free = (server.ready and server.job is None and server.exiting_at is None and server.ended is None
                 and server.fatal is None)
         if self.asked is None and self.todo and free and elapsed >= (self.origin or 0.0) + self.todo[0]:
@@ -133,49 +115,6 @@ class Schedule:
                     got.update(path=None, note=f"the game's PNG {src} is gone")
             out.append(got)
         return out
-
-
-def timed_every(req: dict) -> float:
-    """The VICTORY_SNAP_EVERY_S a session request's restart switches set (0: none; gpud's own 86400 is none)."""
-    try:
-        every = float(((req.get("session") or {}).get("restart") or {}).get("VICTORY_SNAP_EVERY_S") or 0)
-    except ValueError:
-        return 0.0
-    return every if 0 < every < dev_serve.SNAP_EVERY_NEVER else 0.0
-
-
-def saved_snaps(log: Path) -> list[Path]:
-    """The `snap-*.png` the launch log says the game saved, in order."""
-    out = []
-    try:
-        with open(log, encoding="utf-8", errors="replace") as f:
-            for raw in f:
-                if "snap saved" not in raw:
-                    continue
-                m = dev_serve.SNAP_SAVED_RE.search(dev_early.ANSI_RE.sub("", raw))
-                if m and Path(m.group(1).strip()).name.startswith("snap-"):
-                    out.append(Path(m.group(1).strip()))
-    except OSError:
-        pass
-    return out
-
-
-def timed_snaps(req: dict, saved: list[Path], dest: Path) -> dict:
-    """The launch's snaps (`saved_snaps`) copied into `dest` for a request that set VICTORY_SNAP_EVERY_S."""
-    copied, gone = [], 0
-    for src in saved[:TIMED_MOST]:
-        if not src.is_file():
-            gone += 1
-            continue
-        dest.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, dest / src.name)
-        copied.append(src.name)
-    out = {"every_s": timed_every(req), "count": len(copied), "dir": str(dest), "first": copied[:5]}
-    if gone:
-        out["gone"] = gone
-    if len(saved) > TIMED_MOST:
-        out["left_out"] = len(saved) - TIMED_MOST
-    return out
 
 
 def session_grep(log: Path, wants: dict[str, str], dest_root: Path) -> dict[str, dict]:
