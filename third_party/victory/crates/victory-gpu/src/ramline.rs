@@ -323,6 +323,13 @@ pub(crate) fn log_beside() {
 /// Logs one line, called every five seconds from the host's frame stats.
 pub(crate) fn log() {
     sampler();
+    // (lowmem #463) The launcher's low-memory profile, once: on and why.
+    static PROFILE: std::sync::Once = std::sync::Once::new();
+    PROFILE.call_once(|| {
+        if let Some(why) = victory_core::settings::get("VICTORY_LOW_MEMORY_PROFILE").filter(|w| !w.is_empty()) {
+            tracing::info!("low-memory profile on: {why} (library cap 1024 MB, pool slack under 8 GB free commit, refusal relief, window overflow floor 4 GB; VICTORY_LOW_MEMORY=0 turns it off)");
+        }
+    });
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -479,13 +486,14 @@ fn upload_line() -> String {
     let mb = |v: u64| v >> 20;
     let [pool, peak, overflow, overflows] = crate::windowup::stats();
     format!(
-        "; window upload: transient windows {}, pool {} MB (peak {} MB, overflow slabs alive {} MB, overflow allocations {}), \
+        "; window upload: transient windows {}, pool {} MB (peak {} MB, overflow slabs alive {} MB, overflow allocations {}, not made under the commit floor {}), \
          sent from chunks since the last line {} MB, buffers not folded into one {}, shader writes to one (bug) {}",
         TRANSIENT[0].load(Relaxed),
         mb(pool),
         mb(peak),
         mb(overflow),
         overflows,
+        crate::windowup_floor::held(),
         mb(crate::windowup::SENT.swap(0, Relaxed)),
         TRANSIENT[1].load(Relaxed),
         TRANSIENT[2].load(Relaxed),

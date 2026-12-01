@@ -75,6 +75,8 @@ mod refusal_relief;
 #[cfg(windows)]
 mod upload_survive;
 #[cfg(windows)]
+mod windowup_floor;
+#[cfg(windows)]
 mod stack_commit;
 #[cfg(windows)]
 mod buffer_ahead;

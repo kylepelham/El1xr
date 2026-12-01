@@ -67,7 +67,18 @@ const DEVICES: usize = PADS + 2;
 
 /// Readings kept per device for next/previous lookups.
 const HISTORY: usize = 256;
-const POLL: Duration = Duration::from_millis(8);
+/// (El1xr, port of trustno1 #2548) How long the polling thread sleeps between reads of the
+/// host's input: 8 ms, or 2 ms with `VICTORY_FAST_INPUT=1` (live), for less delay between a
+/// press and the reading the title gets, at a little more CPU time.
+fn poll_interval(fast: bool) -> Duration {
+    Duration::from_millis(if fast { 2 } else { 8 })
+}
+
+fn fast_input() -> bool {
+    static FAST: victory_core::settings::Live =
+        victory_core::settings::Live::flag("VICTORY_FAST_INPUT");
+    FAST.get_bool()
+}
 
 /// The keyboard's stand-in gamepad (virtual key, button); README lists it.
 /// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C.
@@ -521,7 +532,7 @@ impl Hub {
         hub.poll();
         std::thread::spawn(move || {
             loop {
-                std::thread::sleep(POLL);
+                std::thread::sleep(poll_interval(fast_input()));
                 hub.poll();
             }
         });
@@ -2364,6 +2375,12 @@ mod tests {
         ] {
             assert_ne!(pad.buttons & bit, 0, "expected bit {bit:#x} to be set");
         }
+    }
+
+    #[test]
+    fn fast_input_poll_is_opt_in() {
+        assert_eq!(poll_interval(false), Duration::from_millis(8));
+        assert_eq!(poll_interval(true), Duration::from_millis(2));
     }
 
     #[test]

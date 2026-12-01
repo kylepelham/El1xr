@@ -577,6 +577,46 @@ def snapshot(build: Path, bin_root: Path, label: str, profile: str = "release", 
     return dest
 
 
+# (round 18) The first boot of a new snapshot took 42 s at the median against 20 s for later boots of the same one
+# (gpud's boot lines, 2026-12-01 21:00-03:10: 22 first boots, 16 over 35 s; 31 later, 2 over 35 s), at the same
+# load. Each first boot made a new ~295 MB folder in %LOCALAPPDATA%/D3DSCache (the driver's shader cache, one per
+# program path: 60 such folders in 6 h, 70 GB in all): the driver compiled every pipeline again for the new path.
+# With ANYXBOXX_FIXED_EXE_PATH=1 (or a `fixed_exe_path` file in the serve folder, read at each launch) every launch
+# runs from one path, `<bins>/_run/` (hard links to the snapshot's files), so that cache is the same one each time.
+# The boot lines say `exe_path` fixed; `gpud --status` compares first boots both ways.
+FIXED_EXE_ENV = "ANYXBOXX_FIXED_EXE_PATH"
+FIXED_EXE_FILE = "fixed_exe_path"
+RUN_DIR = "_run"
+
+
+def launch_dir(bin_root: Path, bin_dir: Path, out=print) -> Path:
+    """The folder a launch of the snapshot `bin_dir` runs from: `bin_dir`, or with ANYXBOXX_FIXED_EXE_PATH=1
+    `<bin_root>/_run` holding hard links to its files (copies across volumes), others there removed. `bin_dir` when
+    that cannot be done (a file still held)."""
+    if os.environ.get(FIXED_EXE_ENV, "").strip() != "1" and not (bin_root.parent / FIXED_EXE_FILE).exists():
+        return bin_dir
+    run = bin_root / RUN_DIR
+    try:
+        files = {f.relative_to(bin_dir) for f in bin_dir.rglob("*") if f.is_file() and f.name != "ready"}
+        for old in [f for f in run.rglob("*") if f.is_file()] if run.is_dir() else []:
+            if old.relative_to(run) not in files:
+                old.unlink()
+        for rel in sorted(files):
+            src, dest = bin_dir / rel, run / rel
+            if dest.exists() and os.path.samefile(src, dest):
+                continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.unlink(missing_ok=True)
+            try:
+                os.link(src, dest)
+            except OSError:
+                shutil.copy2(src, dest)
+    except OSError as exc:
+        out(f"DEV gpud: {FIXED_EXE_ENV}: {run} not brought up to {bin_dir.name} ({exc}); launching from the snapshot")
+        return bin_dir
+    return run
+
+
 def prune(bin_root: Path, keep: set[Path], n: int = KEEP_BINS) -> list[Path]:
     """Removes all but the newest `n` snapshots (never one in `keep`); the removed ones."""
     snaps = sorted((p for p in bin_root.glob("*") if (p / "ready").is_file()), key=lambda p: p.stat().st_mtime,
@@ -1790,7 +1830,8 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
         out(f"DEV gpud: launch {launches}: {kind} session, {bin_dir.name}, save {key[1]}, "
             f"restart {dict(key[2]) or 'none'}; log {log_path}")
         old_target = os.environ.get("CARGO_TARGET_DIR")
-        os.environ["CARGO_TARGET_DIR"] = str(bin_dir / "target")
+        run_from = launch_dir(bins.root, bin_dir, out)
+        os.environ["CARGO_TARGET_DIR"] = str(run_from / "target")
         short_of_ram = None
         run.monitor.log_path = log_path
         run.monitor.freeze_fps = dev_throttle.freeze_for_fps()
@@ -1832,7 +1873,8 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
                          at_s=float((server.ended or {}).get("at_s") or server.elapsed))
         if run.monitor.boot is not None:
             dev_serve._history(root, {"kind": "boot", "t": round(time.time(), 1), "launch": launches,
-                                      "label": bin_dir.name, "group": kind != "base", **run.monitor.boot})
+                                      "label": bin_dir.name, "group": kind != "base", **run.monitor.boot,
+                                      **({"exe_path": "fixed"} if run_from != bin_dir else {})})
         out(f"DEV gpud: launch {launches} ended: boot_s={float(stats.get('boot_s') or 0):.1f} "
             f"served={len(server.served)} ({(server.ended or {}).get('why') or why or 'cap'})")
         if kind_end == "gpu":
