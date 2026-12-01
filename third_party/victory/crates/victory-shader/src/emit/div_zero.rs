@@ -23,5 +23,5 @@ pub fn on() -> bool {
         return true;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_DIV_INF_ZERO").is_some_and(|v| v == "1"))
+    crate::hot::flag("VICTORY_DIV_INF_ZERO", &ON, |v| v == Some("1"))
 }

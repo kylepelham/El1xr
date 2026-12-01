@@ -1236,7 +1236,9 @@ mod tests {
         assert_eq!(XAsyncGetStatus(&mut block, false), E_PENDING);
 
         assert!(release.send(()).is_ok());
-        assert!(ended.recv_timeout(Duration::from_secs(5)).is_ok());
+        // Only the work thread waking and signalling is waited for; on a starved machine
+        // that alone has taken over 5 s, and a hang still fails.
+        assert!(ended.recv_timeout(Duration::from_secs(60)).is_ok());
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!(XAsyncGetStatus(&mut block, false), E_PENDING, "the second call is still pending");
         XAsyncComplete(&mut block, S_OK, 0);

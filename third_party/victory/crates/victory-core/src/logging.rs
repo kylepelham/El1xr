@@ -37,9 +37,24 @@ pub fn init(default_level: &str) {
         .with(
             tracing_subscriber::fmt::layer()
                 .with_target(true)
-                .with_writer(std::io::stderr),
+                .with_writer(|| ToShell),
         )
         .try_init();
+}
+
+/// (quickresume #533) Where formatted lines go: the shell's sink when this copy is an engine's
+/// (`engine_abi::write_log`), else stderr.
+struct ToShell;
+
+impl std::io::Write for ToShell {
+    fn write(&mut self, text: &[u8]) -> std::io::Result<usize> {
+        crate::engine_abi::write_log(text);
+        Ok(text.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// `VICTORY_LOG` changed while running: the new filter from now on (an

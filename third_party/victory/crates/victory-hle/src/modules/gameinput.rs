@@ -723,6 +723,9 @@ pub extern "system" fn GameInputCreate(out: *mut This) -> HRESULT {
     if out.is_null() {
         return E_INVALIDARG;
     }
+    for table in [INPUT.0.as_ptr(), DEVICE.0.as_ptr(), READING.0.as_ptr()] {
+        victory_core::quickresume::table_handed_out(table);
+    }
     // SAFETY: checked non-null; the title passes room for a pointer.
     unsafe { out.write(&HUB.object) };
     S_OK
@@ -777,6 +780,10 @@ extern "system" fn current_reading(
     input_trace::current(kind);
     // (El1xr) The trainer's native calls run here, on the title's thread, before our lock.
     victory_gpu::modmenu::game_tick();
+    victory_gpu::serve::start();
+    if victory_gpu::modmenu::script::exit_requested() {
+        super::lifecycle::end_title("trainer script exit", Box::new(|| {}));
+    }
     let hub = hub(this);
     let state = hub.state();
     let newest = |i: usize| {

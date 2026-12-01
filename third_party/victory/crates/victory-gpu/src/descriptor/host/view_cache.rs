@@ -70,8 +70,45 @@ pub(crate) fn any_on() -> bool {
 
 /// Locks the entries are spread over, by record.
 const SHARDS: usize = 64;
-/// Slots of the heap each shard owns: 65,536 in all (2 MB).
+/// Slots of the heap each shard uses: 65,536 in all (2 MB).
 const PER_SHARD: u32 = 1024;
+
+/// (tablereuse, #434) Slots each shard owns in the heap, and uses with `VICTORY_VIEW_CACHE_WIDE=1`:
+/// 524,288 in all (16 MB of descriptors the card does not see).
+const PER_SHARD_WIDE: u32 = 8192;
+
+static WIDE: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_VIEW_CACHE_WIDE");
+
+/// (tablereuse, #434) `VICTORY_VIEW_CACHE_WIDE=1` (Live, off by default): each shard's ring holds
+/// [`PER_SHARD_WIDE`] views, not [`PER_SHARD`]. In game (train, dock, VIEW_MISS_DIAG) 12-13k views a
+/// frame were made into the cache at 1.8-2.5 us each (21-33 ms a frame over all threads): 2-4k a
+/// frame named as let go by the ring, and most of the 8-11k "new records" are too (the diag's
+/// memory of let-go records holds 16k, under 2 frames of churn), while records new within two
+/// frames are about 1.2k a frame (`VICTORY_TABLE_MISS_DIAG`). With 65,536 slots a record lived
+/// about 5 frames.
+pub(crate) fn wide_on() -> bool {
+    #[cfg(test)]
+    if let Some(wide) = WIDE_FORCED.get() {
+        return wide;
+    }
+    WIDE.get_bool()
+}
+
+#[cfg(test)]
+thread_local! {
+    static WIDE_FORCED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// This test thread's `VICTORY_VIEW_CACHE_WIDE` (None: the setting).
+#[cfg(test)]
+pub(crate) fn force_wide_for_test(wide: Option<bool>) {
+    WIDE_FORCED.set(wide);
+}
+
+/// Slots each shard's ring uses now.
+fn per_shard() -> u32 {
+    if wide_on() { PER_SHARD_WIDE } else { PER_SHARD }
+}
 
 /// Copied from the cache, made into it, left to the table's slot; of
 /// those, buffer views copied and made; since the last line.
@@ -130,14 +167,15 @@ impl Shard {
             return old.slot;
         }
         if self.owners.is_empty() {
-            self.owners = vec![None; PER_SHARD as usize];
+            self.owners = vec![None; PER_SHARD_WIDE as usize];
         }
-        let at = self.next;
-        self.next = (at + 1) % PER_SHARD;
+        // (A ring narrowed live starts again at its first slot; entries past it stay valid.)
+        let at = if self.next >= per_shard() { 0 } else { self.next };
+        self.next = (at + 1) % per_shard();
         if let Some(owner) = self.owners[at as usize].replace(key) {
             self.entries.remove(&owner);
             if miss_diag::on() {
-                if self.let_go.len() >= 1 << 14 {
+                if self.let_go.len() >= 1 << 16 {
                     self.let_go.clear();
                 }
                 self.let_go.insert(owner);
@@ -199,7 +237,7 @@ pub(super) fn cache() -> Option<&'static ViewCache> {
                     .device
                     .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                         Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                        NumDescriptors: SHARDS as u32 * PER_SHARD,
+                        NumDescriptors: SHARDS as u32 * PER_SHARD_WIDE,
                         ..Default::default()
                     })
                     .ok()?;
@@ -270,25 +308,60 @@ impl ViewCache {
             return None;
         };
         let resource = title as crate::object::This;
+        if super::view_cache_fast::on() {
+            // (tablereuse) The host copy from this thread's generation-checked cache (no lock
+            // on the texture shared by every recording thread), and its first shown level from
+            // that same copy instead of a second lookup.
+            let found = crate::resource::with_host_copy_cached(resource, |copy| {
+                let first = if crate::tiles::wanted() {
+                    copy.tiled.as_ref().and_then(crate::tiles::Tiled::first_shown)
+                } else {
+                    None
+                };
+                self.copy_texture_on(shown, key, to, title, copy, first)
+            });
+            return match found {
+                Some(found) => found,
+                None => {
+                    miss_diag::note(Why::NoHostCopy);
+                    None
+                }
+            };
+        }
         let Some(copy) = crate::resource::host_copy(resource) else {
             miss_diag::note(Why::NoHostCopy);
             return None;
         };
+        let first = crate::resource::first_shown(resource);
+        self.copy_texture_on(shown, key, to, title, &copy, first)
+    }
+
+    /// [`copy_texture_memo`](Self::copy_texture_memo) once texture `title`'s host copy `copy`
+    /// and its first shown level `first` are known.
+    fn copy_texture_on(
+        &self,
+        shown: &View,
+        key: [u32; 3],
+        to: D3D12_CPU_DESCRIPTOR_HANDLE,
+        title: usize,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        first: Option<u32>,
+    ) -> Option<(ID3D12Resource, bool)> {
         let shows = Shows {
             title,
-            copy: std::sync::Arc::as_ptr(&copy),
-            first: crate::resource::first_shown(resource),
+            copy: std::sync::Arc::as_ptr(copy),
+            first,
             prefilled: copy.prefilled.load(std::sync::atomic::Ordering::Acquire),
             copies: [0; 2],
         };
         let memoizable = copy.tiled.is_none() || shows.first.is_some();
         let device = &crate::host::host()?.device;
         let s = shard_of(&key);
-        let base = s as u32 * PER_SHARD;
+        let base = s as u32 * PER_SHARD_WIDE;
         let mut shard = self.shards[s].lock().unwrap_or_else(|e| e.into_inner());
         if let Some(slot) = shard.found(&key, &shows) {
             // `make`'s note of a view with no level uploaded, as for a view made.
-            super::flicker::made_view(&copy, shows.first);
+            super::flicker::made_view(copy, shows.first);
             // SAFETY: a slot of the cache made from this record and these; `to` a heap's slot.
             unsafe {
                 device.CopyDescriptorsSimple(
@@ -319,7 +392,7 @@ impl ViewCache {
             Entry {
                 slot,
                 shows,
-                _copy: std::sync::Arc::downgrade(&copy),
+                _copy: std::sync::Arc::downgrade(copy),
             },
         );
         // SAFETY: as above.
@@ -354,7 +427,7 @@ impl ViewCache {
         let shown = copies.1.as_ref().map_or(&copies.0, |own| &own.0).buffer.clone();
         let device = &crate::host::host()?.device;
         let s = shard_of(&key);
-        let base = s as u32 * PER_SHARD;
+        let base = s as u32 * PER_SHARD_WIDE;
         let mut shard = self.shards[s].lock().unwrap_or_else(|e| e.into_inner());
         let slot = match shard.found(&key, &shows) {
             Some(slot) => {
@@ -454,10 +527,11 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     tracing::info!(
-        "table views per frame (VICTORY_TABLE_VIEW_CACHE={} BUFFERS={}): {:.0} copied from the cache, \
+        "table views per frame (VICTORY_TABLE_VIEW_CACHE={} BUFFERS={} WIDE={}): {:.0} copied from the cache, \
          {:.0} made into it, {:.0} made in the table as before; buffer views {:.0} copied, {:.0} made",
         u8::from(on()),
         u8::from(buffers_on()),
+        u8::from(wide_on()),
         c[0] as f64 / frames,
         c[1] as f64 / frames,
         c[2] as f64 / frames,
