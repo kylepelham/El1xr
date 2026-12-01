@@ -10,8 +10,16 @@
 //!   jobs it still held;
 //! - the card: the host queue's fence reached and signalled, at `Present`'s entry and exit;
 //! - the swap chain: `Present`'s HRESULT (occluded, device removed), the present count before and
-//!   after, `GetFrameStatistics`, the window (foreground, minimised, visible, size), fullscreen,
-//!   buffers and flags (whether it has a frame-latency waitable object).
+//!   after, `GetFrameStatistics`, the window (foreground, minimised, visible, size), buffers and
+//!   flags (whether it has a frame-latency waitable object). Not `GetFullscreenState`: fullscreen
+//!   calls of DXGI may send the window a message, and a blocked window thread would hold the
+//!   present forever.
+//!
+//! A present that never returns is told too: a watchdog thread logs `present in flight` once a
+//! second while one has taken over the threshold, with the last part it finished, whether it is
+//! inside the swap chain's `Present`, `victory-send` and the card fence. (r27: at the prison the
+//! picture stopped for 207 s until the title was ended, 01:01:31 in gpud_13.log, and no line said
+//! where.)
 //!
 //! Every present with the probe on also adds to the counts of [`line`], said with each `frame
 //! pacing:` window: presents over the threshold and the longest one's parts.
@@ -71,7 +79,6 @@ pub(crate) struct Chain {
     pub foreground: bool,
     pub iconic: bool,
     pub visible: bool,
-    pub fullscreen: bool,
     pub size: (u32, u32),
     pub buffers: u32,
     pub flags: u32,
@@ -90,7 +97,74 @@ pub(crate) fn begin() {
         BEGAN.set(Some(Instant::now()));
         TAKEN.set([0; PARTS]);
         CHAIN.set(None);
+        watchdog();
+        STAGE.store(0, Ordering::Relaxed);
+        IN_FLIGHT.store(epoch().elapsed().as_micros() as u64 + 1, Ordering::Relaxed);
     }
+}
+
+/// When the present under way began (µs since [`epoch`] plus one; 0: none), for the watchdog.
+static IN_FLIGHT: AtomicU64 = AtomicU64::new(0);
+/// The last part the present under way finished, plus one (0: none yet); [`IN_PRESENT`] while in
+/// the swap chain's `Present`.
+static STAGE: AtomicU64 = AtomicU64::new(0);
+const IN_PRESENT: u64 = u64::MAX;
+
+/// The swap chain's `Present` is called now.
+pub(crate) fn entering_present() {
+    if on() {
+        STAGE.store(IN_PRESENT, Ordering::Relaxed);
+    }
+}
+
+fn stage_text(stage: u64) -> String {
+    match stage {
+        0 => "none".to_string(),
+        IN_PRESENT => "inside the swap chain's Present".to_string(),
+        n => format!("{} done", NAMES.get(n as usize - 1).copied().unwrap_or("?")),
+    }
+}
+
+/// Starts the watchdog thread once.
+fn watchdog() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new().name("victory-present-watch".into()).spawn(|| {
+            let mut told_at = 0u64;
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                let threshold_us = MS.get() * 1000;
+                let since = IN_FLIGHT.load(Ordering::Relaxed);
+                if threshold_us == 0 || since == 0 {
+                    told_at = 0;
+                    continue;
+                }
+                let now = epoch().elapsed().as_micros() as u64;
+                let us = now.saturating_sub(since - 1);
+                if us < threshold_us || now.saturating_sub(told_at) < 1_000_000 {
+                    continue;
+                }
+                told_at = now;
+                #[cfg(windows)]
+                let (jobs, reached, signalled) = crate::host::send_thread::probe();
+                #[cfg(not(windows))]
+                let (jobs, reached, signalled) = (0, 0, 0);
+                tracing::info!(
+                    "{}",
+                    in_flight_line(MS.get(), us, STAGE.load(Ordering::Relaxed), send_in_job_ms(), jobs, reached, signalled)
+                );
+            }
+        });
+    });
+}
+
+fn in_flight_line(ms: u64, us: u64, stage: u64, send_ms: f64, jobs: u64, reached: u64, signalled: u64) -> String {
+    let jobs = if jobs == u64::MAX { "its queue's lock held".to_string() } else { format!("{jobs} jobs held") };
+    format!(
+        "present in flight (VICTORY_PRESENT_PROBE={ms}): {:.1} ms so far, last part: {}; victory-send {jobs}, {send_ms:.1} ms in its job; card fence reached {reached} of {signalled} signalled",
+        us as f64 / 1000.0,
+        stage_text(stage)
+    )
 }
 
 /// `us` of a part of the present on this thread.
@@ -99,6 +173,7 @@ pub(crate) fn part(p: Part, us: u64) {
         let mut t = TAKEN.get();
         t[p as usize] += us;
         TAKEN.set(t);
+        STAGE.store(p as u64 + 1, Ordering::Relaxed);
     }
 }
 
@@ -149,6 +224,7 @@ static WINDOW: Mutex<Window> = Mutex::new(Window {
 
 /// `queue::present_now` ends: frame `frame`'s present is told when it took the threshold or more.
 pub(crate) fn end(frame: u64) {
+    IN_FLIGHT.store(0, Ordering::Relaxed);
     let Some(began) = BEGAN.take() else {
         return;
     };
@@ -202,7 +278,7 @@ fn slow_line(
         Some(c) => s.push_str(&format!(
             "; Present hr {:#010x} sync {}, present count {} -> {}, frame statistics hr {:#010x} present {} refresh {} sync refresh {}; \
              card fence reached {} of {} signalled at entry, {} at exit; victory-send {} jobs held, {:.1} ms in its job; \
-             window foreground {} minimised {} visible {} {}x{}, fullscreen {}, {} buffers, flags {:#x} (waitable {})",
+             window foreground {} minimised {} visible {} {}x{}, {} buffers, flags {:#x} (waitable {})",
             c.hr as u32,
             c.sync,
             c.count_before,
@@ -221,7 +297,6 @@ fn slow_line(
             c.visible,
             c.size.0,
             c.size.1,
-            c.fullscreen,
             c.buffers,
             c.flags,
             c.flags & WAITABLE != 0,
@@ -312,10 +387,6 @@ pub(crate) mod around {
             c.buffers = desc.BufferCount;
             c.flags = desc.Flags as u32;
         }
-        let mut full = windows::core::BOOL::default();
-        // SAFETY: our swap chain; `full` is written.
-        c.fullscreen = unsafe { swap_chain.GetFullscreenState(Some(&mut full), None) }.is_ok()
-            && full.as_bool();
         // SAFETY: our swap chain.
         if let Ok(hwnd) = unsafe { swap_chain.GetHwnd() } {
             use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -383,5 +454,17 @@ mod tests {
             slow_line(250, 1, 300_000, &[0; PARTS], None)
                 .ends_with("the rest 300.0 ms; no swap chain Present on this thread")
         );
+    }
+
+    #[test]
+    fn a_present_in_flight_says_where_it_stands() {
+        let line = in_flight_line(250, 3_456_700, IN_PRESENT, 0.0, 0, 7, 9);
+        assert_eq!(
+            line,
+            "present in flight (VICTORY_PRESENT_PROBE=250): 3456.7 ms so far, last part: inside the swap chain's Present; victory-send 0 jobs held, 0.0 ms in its job; card fence reached 7 of 9 signalled"
+        );
+        let line = in_flight_line(250, 300_000, Part::Hold as u64 + 1, 12.5, u64::MAX, 9, 9);
+        assert!(line.contains("last part: hold done; victory-send its queue's lock held, 12.5 ms in its job"), "{line}");
+        assert!(in_flight_line(250, 300_000, 0, 0.0, 1, 0, 0).contains("last part: none;"));
     }
 }
