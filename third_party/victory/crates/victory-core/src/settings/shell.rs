@@ -72,15 +72,25 @@ pub fn read_from_shell(shell: &'static SettingsAbi) -> Result<(), u32> {
 }
 
 /// The shell's settings when this copy is an engine's.
+#[inline]
 fn shell() -> Option<&'static SettingsAbi> {
+    // A load first: every `Live::get` on every thread comes here, and a write (the swap) on each
+    // call made the line bounce between cores (11.5% of all samples in a train profile).
+    if !LOOKED.load(Ordering::Acquire) {
+        look_once();
+    }
+    // SAFETY: null or a `&'static SettingsAbi` stored by `read_from_shell`.
+    unsafe { SHELL.load(Ordering::Acquire).as_ref() }
+}
+
+#[cold]
+fn look_once() {
     if !LOOKED.swap(true, Ordering::AcqRel)
         && let Some(abi) = crate::engine_abi::shell()
     {
         // A shell of another version: this copy keeps its own store, as without a shell.
         let _ = read_from_shell(abi.settings);
     }
-    // SAFETY: null or a `&'static SettingsAbi` stored by `read_from_shell`.
-    unsafe { SHELL.load(Ordering::Acquire).as_ref() }
 }
 
 /// The generation in effect: the shell's when reading from one.
