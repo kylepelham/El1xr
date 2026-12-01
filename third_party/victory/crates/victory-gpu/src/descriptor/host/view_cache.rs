@@ -37,7 +37,6 @@
 //! view finds them, and the slot keeps the one it shows alive (`keep`).
 //! Unordered access is still made in the slot (its making notes writes).
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, Weak};
 
@@ -150,13 +149,13 @@ struct Entry {
 
 #[derive(Default)]
 struct Shard {
-    entries: HashMap<[u32; 3], Entry>,
+    entries: crate::bind_hash::Map<[u32; 3], Entry>,
     /// The record each of the shard's slots holds (`None`: free), and the
     /// slot to take next when every slot holds one.
     owners: Vec<Option<[u32; 3]>>,
     next: u32,
     /// (`VICTORY_VIEW_MISS_DIAG`) Records the ring let go, to tell them from new ones.
-    let_go: std::collections::HashSet<[u32; 3]>,
+    let_go: crate::bind_hash::Set<[u32; 3]>,
 }
 
 impl Shard {

@@ -2857,99 +2857,15 @@ mod pool_tests {
 const NOT_WATCHED: u8 = 2;
 
 // Fixed-size equality compiles to two SIMD comparisons on Windows x64.
-// Only the first or last unequal chunk needs a byte-wise search.
-const DIFF_CHUNK: usize = 32;
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn first_difference_avx2(a: &[u8], b: &[u8]) -> Option<usize> {
-    use std::arch::x86_64::*;
-    let len = a.len().min(b.len());
-    let (ap, bp) = (a.as_ptr(), b.as_ptr());
-    let mut i = 0usize;
-    while i + 32 <= len {
-        let va = unsafe { _mm256_loadu_si256(ap.add(i) as *const __m256i) };
-        let vb = unsafe { _mm256_loadu_si256(bp.add(i) as *const __m256i) };
-        let mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(va, vb)) as u32;
-        if mask != u32::MAX {
-            return Some(i + (!mask).trailing_zeros() as usize);
-        }
-        i += 32;
-    }
-    a[i..len]
-        .iter()
-        .zip(&b[i..len])
-        .position(|(x, y)| x != y)
-        .map(|j| i + j)
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn last_difference_avx2(a: &[u8], b: &[u8]) -> Option<usize> {
-    use std::arch::x86_64::*;
-    let len = a.len().min(b.len());
-    let tail = len & 31;
-    let body = len - tail;
-    if let Some(j) = a[body..len]
-        .iter()
-        .zip(&b[body..len])
-        .rposition(|(x, y)| x != y)
-    {
-        return Some(body + j);
-    }
-    let (ap, bp) = (a.as_ptr(), b.as_ptr());
-    let mut i = body;
-    while i >= 32 {
-        i -= 32;
-        let va = unsafe { _mm256_loadu_si256(ap.add(i) as *const __m256i) };
-        let vb = unsafe { _mm256_loadu_si256(bp.add(i) as *const __m256i) };
-        let mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(va, vb)) as u32;
-        if mask != u32::MAX {
-            return Some(i + 31 - (!mask).leading_zeros() as usize);
-        }
-    }
-    None
-}
-
-/// Where `a` and `b` first differ within their common length.
+/// Where `a` and `b` first differ within their common length (`victory_cpu_kernels`, from a hot
+/// DLL under `VICTORY_HOT_CPU`).
 fn first_difference(a: &[u8], b: &[u8]) -> Option<usize> {
-    #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") && a.len().min(b.len()) >= 32 {
-        // SAFETY: AVX2 checked at runtime.
-        return unsafe { first_difference_avx2(a, b) };
-    }
-    let len = a.len().min(b.len());
-    let (a_chunks, a_tail) = a[..len].as_chunks::<DIFF_CHUNK>();
-    let (b_chunks, b_tail) = b[..len].as_chunks::<DIFF_CHUNK>();
-    let (offset, a, b) = match a_chunks.iter().zip(b_chunks).position(|(x, y)| x != y) {
-        Some(i) => (i * DIFF_CHUNK, &a_chunks[i][..], &b_chunks[i][..]),
-        None => (len - a_tail.len(), a_tail, b_tail),
-    };
-    a.iter()
-        .zip(b)
-        .position(|(x, y)| x != y)
-        .map(|i| offset + i)
+    crate::hot_cpu::first_difference(a, b)
 }
 
-/// Where `a` and `b` last differ within their common length.
+/// Where `a` and `b` last differ within their common length (as [`first_difference`]).
 fn last_difference(a: &[u8], b: &[u8]) -> Option<usize> {
-    #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") && a.len().min(b.len()) >= 32 {
-        // SAFETY: AVX2 checked at runtime.
-        return unsafe { last_difference_avx2(a, b) };
-    }
-    let len = a.len().min(b.len());
-    let (a_chunks, a_tail) = a[..len].as_chunks::<DIFF_CHUNK>();
-    let (b_chunks, b_tail) = b[..len].as_chunks::<DIFF_CHUNK>();
-    if let Some(i) = a_tail.iter().zip(b_tail).rposition(|(x, y)| x != y) {
-        return Some(len - a_tail.len() + i);
-    }
-    let chunk = a_chunks.iter().zip(b_chunks).rposition(|(x, y)| x != y)?;
-    a_chunks[chunk]
-        .iter()
-        .zip(&b_chunks[chunk])
-        .rposition(|(x, y)| x != y)
-        .map(|i| chunk * DIFF_CHUNK + i)
+    crate::hot_cpu::last_difference(a, b)
 }
 
 #[cfg(test)]

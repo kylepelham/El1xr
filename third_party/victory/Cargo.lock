@@ -681,6 +681,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "victory-cpu-hot"
+version = "0.1.0"
+dependencies = [
+ "victory-cpu-kernels",
+]
+
+[[package]]
+name = "victory-cpu-kernels"
+version = "0.1.0"
+
+[[package]]
 name = "victory-engine"
 version = "0.1.0"
 dependencies = [
@@ -722,6 +733,7 @@ dependencies = [
  "tempfile",
  "tracing",
  "victory-core",
+ "victory-cpu-kernels",
  "victory-formats",
  "victory-menu-abi",
  "victory-pipeline",

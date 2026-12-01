@@ -269,16 +269,23 @@ impl State {
 
     /// Collects screen-sized 2D UAV texture resources written by a compute dispatch.
     fn pixel_watch_compute_uavs(&self, p: &HostPipeline) -> Vec<(u16, usize)> {
+        self.pixel_watch_uavs(p, true)
+    }
+
+    /// Collects screen-sized 2D UAV texture resources the bound pipeline writes: a compute
+    /// dispatch's, or (`compute` false) a graphics pipeline's pixel stage's.
+    fn pixel_watch_uavs(&self, p: &HostPipeline, compute: bool) -> Vec<(u16, usize)> {
         use crate::resource::find_facts::object_brief;
+        let roots = if compute { &self.compute } else { &self.graphics };
         let mut out = Vec::new();
-        for stage in &p.stages {
+        for stage in p.stages.iter().filter(|s| compute || s.shader.stage == "pixel") {
             for u in stage
                 .translated()
                 .used
                 .iter()
                 .filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Table)
             {
-                let Some(Root::Table(table)) = self.compute.get(usize::from(u.slot)) else {
+                let Some(Root::Table(table)) = roots.get(usize::from(u.slot)) else {
                     continue;
                 };
                 let handle = table + u64::from(u.table_offset_dwords) * 4;
@@ -648,13 +655,38 @@ impl State {
             let (textures, heap_indexed) = self.pixel_watch_textures(&p, false);
             if let Some(pass) = self.pixel_watch.active_gfx.as_mut() {
                 pass.covers.push(DrawCover {
-                    shader_hash: hash,
+                    shader_hash: hash.clone(),
                     pipeline_name: p.name.clone(),
                     draws: 1,
                     sig,
                     heap_indexed,
                     textures,
                 });
+            }
+        }
+        // (mirrorfix, #532) A pixel stage that writes screen-sized UAVs (the mirror composite
+        // writes the reflection signal so): those UAVs read back right after this draw, as a
+        // compute dispatch's are (`pass=uN` lines with this draw's cover).
+        let uavs = self.pixel_watch_uavs(&p, false);
+        if !uavs.is_empty() {
+            let (textures, heap_indexed) = self.pixel_watch_textures(&p, false);
+            let cover = [DrawCover {
+                shader_hash: hash.clone(),
+                pipeline_name: p.name.clone(),
+                draws: 1,
+                sig,
+                heap_indexed,
+                textures,
+            }];
+            let tag = pixel_watch::fnv64(hash.as_bytes());
+            self.pixel_watch.frame = frame;
+            for (reg, res) in uavs {
+                let copy = match crate::resource::host_side(res as This) {
+                    Some((_, Some(twin))) => twin.colour.clone(),
+                    Some((copy, None)) => copy,
+                    None => continue,
+                };
+                self.record_target_sample(list, &copy, PassKind::Uav, reg, res, tag, 1, &cover, mask);
             }
         }
     }

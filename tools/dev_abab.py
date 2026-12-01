@@ -16,6 +16,12 @@ less) or its PNGs are picture=dark. A request served without a settle starts wit
 judged: such first segments ran 12% slow). Segments where other programs took more than NOISY_OTHERS_CORES cores
 (`machine load:` lines, VICTORY_MACHINE_LOAD=1) are marked and left out of the verdict.
 
+A segment's fps for the verdict is the card clock's (`the card's clock per frame`, about one line a second: frame ms =
+idle ms / (1 - busy)): the mean of its per-line fps from CARD_DROP_S after the change, from CARD_MIN_SAMPLES lines;
+a segment without them falls back on its pacing windows (5 s each, so a 12 s segment holds one or two). An
+INCONCLUSIVE verdict whose standard error is over EXTEND_SE_PCT (the noise, not the floor, decided), or an INVALID
+one, gets EXTEND more segments once, in the same request (`Flip.extend`; `extended` in the result).
+
 Live switches only: a restart-only or shader-key switch (`Apply::Restart`/`Retranslate` in the settings table)
 does nothing until a launch, so `ask` refuses it (`check_live`); judge those with session requests.
 
@@ -25,6 +31,7 @@ Prior art: mandy's LEONIDA_AB (phases every N s in one run), `dev_multilive` (tr
 from __future__ import annotations
 
 import math
+import re
 import statistics
 from dataclasses import dataclass, field
 
@@ -34,10 +41,11 @@ NOISY_OTHERS_CORES = dev_verdict.NOISY_OTHERS_CORES
 # A segment whose other programs' CPU is this far from the request's median is left out of the verdict.
 NOISY_SWING_CORES = 4.0
 
-# 8 x 15 s (audit round 7 item 7): 4 bracketed B segments, not 2. Segments of 20-30 s had the same same-side spread
-# (15.5-17.4%), so shorter segments in larger number tighten the verdict for about the same card time.
-SEGMENTS = 8
-SEGMENT_S = 15.0
+# 6 x 12 s (round 17, Kyle: faster judging; was 8 x 15 s, and most asks gave 4 x 20 s): 3 bracketed B segments read
+# from the card clock. Null spread of adjacent segments over gpud's launches of 2026-12-01 (237 triples): 12 s of
+# card-clock fps with 2 s dropped 4.4% robust sd per difference, 20 s of pacing windows with 5 s dropped 5.6%.
+SEGMENTS = 6
+SEGMENT_S = 12.0
 # A pacing window covers the 5 s before its line: one logged this long after a change holds only frames after it.
 DROP_S = 5.0
 MIN_SEGMENT_S = DROP_S + 5.0
@@ -46,6 +54,12 @@ MIN_SEGMENT_S = DROP_S + 5.0
 # left out of its table). It goes to the segment it began in.
 LONG_FRAME_MS = 1000.0
 MAX_SEGMENTS = 16
+CARD_RE = re.compile(r"the card's clock per frame: nothing of ours queued ([0-9.]+) ms \(the card about ([0-9.]+)% busy")
+# The card-clock lines from this long after a change count (their 1 s covers frames after it).
+CARD_DROP_S = 2.0
+CARD_MIN_SAMPLES = 3
+EXTEND = 2
+EXTEND_SE_PCT = dev_verdict.LIVE_PAIRED_FLOOR_PCT / 2
 SIDES = "AB"
 # B dropping more draws than this (per frame, and 10% over A) cannot be a KEEP.
 DROP_MARGIN = 0.5
@@ -97,7 +111,7 @@ def value_of(spec: dict, index: int) -> str:
 def worst_s(spec: dict, snap_wait_s: float, send_wait_s: float) -> float:
     """The longest the segments can take: each its time (or the wait for the game's answer) and its PNG, and a
     warm-up segment."""
-    return (spec["segments"] + 1) * (max(spec["segment_s"], send_wait_s) + snap_wait_s)
+    return (spec["segments"] + 1 + EXTEND) * (max(spec["segment_s"], send_wait_s) + snap_wait_s)
 
 
 def estimate_s(spec: dict) -> float:
@@ -112,6 +126,8 @@ class Segment:
     seq: int
     drop_s: float
     ends: float
+    # Frame ms of the card-clock lines in the measured part (from CARD_DROP_S after the change).
+    card: list[float] = field(default_factory=list)
     answered: bool = False
     windows: list[tuple] = field(default_factory=list)
     grep: int = 0
@@ -196,6 +212,30 @@ class Flip:
         if seg is not None:
             seg.drops.append(per_frame)
 
+    def card_line(self, line: str, elapsed: float) -> None:
+        """A card-clock line (`CARD_RE`) for the running segment, from CARD_DROP_S after its change."""
+        m = CARD_RE.search(line)
+        seg = self.current if self.segments else None
+        if m is None or seg is None or self.state != "run" or not seg.began + CARD_DROP_S <= elapsed <= seg.ends:
+            return
+        idle, busy = float(m.group(1)), float(m.group(2))
+        if idle > 0.0 and busy < 99.5:
+            seg.card.append(idle / (1.0 - busy / 100.0))
+
+    def extend(self) -> bool:
+        """After the last segment: EXTEND more (once, within MAX_SEGMENTS) when the verdict is INVALID or an
+        INCONCLUSIVE whose standard error is over EXTEND_SE_PCT; whether it did."""
+        if self.spec.get("extended") or self.spec["segments"] + EXTEND > MAX_SEGMENTS:
+            return False
+        p = paired(self.result()["segments"])
+        if p is not None and p["n"] >= 2:
+            v, _ = dev_verdict.paired_verdict(p)
+            if v != "INCONCLUSIVE" or p["se_pct"] <= EXTEND_SE_PCT:
+                return False
+        self.spec["extended"] = EXTEND
+        self.spec["segments"] += EXTEND
+        return True
+
     def load(self, others_cores: float, elapsed: float) -> None:
         """A `machine load:` line's other programs' CPU (cores) for the measured segment."""
         seg = self._measuring(elapsed)
@@ -223,10 +263,15 @@ class Flip:
                  "others_cores": round(max(s.loads), 2) if s.loads else None,
                  "noisy": False} for s in self.segments]
         mark_noisy(segs)
+        card_figures(segs, self.segments)
         out = {**{k: self.spec[k] for k in ("name", "values", "segment_s", "drop_s")},
-               "segments_asked": self.spec["segments"], "warmup": bool(self.spec.get("warmup")), "segments": segs,
-               "sides": sides(segs)}
+               "segments_asked": self.spec["segments"] - int(self.spec.get("extended") or 0),
+               "extended": int(self.spec.get("extended") or 0), "card_drop_s": CARD_DROP_S,
+               "warmup": bool(self.spec.get("warmup")), "segments": segs, "sides": sides(segs)}
         out["verdict"] = verdict(segs, out["sides"])
+        if out["extended"]:
+            out["verdict"]["why"].append(f"extended by {out['extended']} segments: the first verdict was INVALID or "
+                                         f"INCONCLUSIVE with se over {EXTEND_SE_PCT:g}%")
         unmarked = [s.index + 1 for s in self.segments if s.applied is None]
         off = [s.index + 1 for s in self.segments if s.applied is not None and s.applied != s.value]
         if off:
@@ -236,6 +281,15 @@ class Flip:
             out["verdict"]["why"].append(f"segments {unmarked}: no mark line seen, labelled by place")
         out["table"] = table(out)
         return out
+
+
+
+def card_figures(segs: list[dict], segments: list[Segment]) -> None:
+    """Each segment's card-clock fps (`card_fps`: the mean of its lines' fps, from CARD_MIN_SAMPLES) and count."""
+    for d, s in zip(segs, segments):
+        d["card_n"] = len(s.card)
+        d["card_fps"] = (round(statistics.fmean(1000.0 / ms for ms in s.card), 2)
+                         if len(s.card) >= CARD_MIN_SAMPLES else None)
 
 
 def dark_side(flip: Flip, jump: float) -> str | None:
@@ -296,10 +350,15 @@ def sides(segs: list[dict]) -> dict:
     return out
 
 
+def seg_fps(s: dict) -> float | None:
+    """A segment's fps for the verdict: the card clock's, else its pacing windows'."""
+    return s.get("card_fps") or s["measure"].get("fps")
+
+
 def paired(segs: list[dict]) -> dict | None:
     """Each judged B segment against the mean of the judged A segments next to it, in percent of log fps (the
-    `dev_live.bracketed` rule); the warm-up, noisy segments and segments without a window are not judged."""
-    judged = [s if s["side"] in SIDES and not s.get("noisy") and s["measure"].get("fps") else None for s in segs
+    `dev_live.bracketed` rule); the warm-up, noisy segments and segments without a figure are not judged."""
+    judged = [s if s["side"] in SIDES and not s.get("noisy") and seg_fps(s) else None for s in segs
               if s["side"] != "W"]
     diffs = []
     for i, s in enumerate(judged):
@@ -307,8 +366,7 @@ def paired(segs: list[dict]) -> dict | None:
             continue
         around = [judged[j] for j in (i - 1, i + 1) if 0 <= j < len(judged) and judged[j] is not None]
         if around:
-            diffs.append(100.0 * (math.log(s["measure"]["fps"])
-                                  - statistics.fmean(math.log(a["measure"]["fps"]) for a in around)))
+            diffs.append(100.0 * (math.log(seg_fps(s)) - statistics.fmean(math.log(seg_fps(a)) for a in around)))
     if not diffs:
         return None
     se = statistics.stdev(diffs) / math.sqrt(len(diffs)) if len(diffs) >= 2 else float("inf")
@@ -325,7 +383,8 @@ def verdict(segs: list[dict], sides_: dict) -> dict:
     half = T95.get(p["n"] - 1, 2.0) * p["se_pct"]
     out = {"verdict": v, "why": list(why), "n": p["n"], "mean_pct": round(p["mean_pct"], 2),
            "se_pct": round(p["se_pct"], 2), "ci95_pct": [round(p["mean_pct"] - half, 2), round(p["mean_pct"] + half, 2)],
-           "diffs_pct": [round(x, 2) for x in p["diffs"]]}
+           "diffs_pct": [round(x, 2) for x in p["diffs"]],
+           "card_segments": sum(1 for s in segs if s.get("card_fps") and s["side"] != "W")}
     a, b = sides_.get("A", {}), sides_.get("B", {})
     if v == "KEEP" and a.get("dropped") is not None and b.get("dropped") is not None and \
             b["dropped"] > a["dropped"] * 1.1 + DROP_MARGIN:
@@ -365,7 +424,7 @@ def table(ab: dict) -> list[str]:
     """The per-segment table and the per-side lines, as `ask` prints them and abab.txt holds them."""
     head = (f"abab {ab['name']}: A={ab['values'][0]!r} B={ab['values'][1]!r}, {len(ab['segments'])}/"
             f"{ab['segments_asked']} segments of {ab['segment_s']:g} s (first {ab['drop_s']:g} s of each not measured)")
-    cols = (f"{'seg':>3} {'side':4} {'at_s':>7} {'fps':>6} {'p50':>6} {'p99':>6} {'max':>6} {'>100':>4} "
+    cols = (f"{'seg':>3} {'side':4} {'at_s':>7} {'card':>6} {'fps':>6} {'p50':>6} {'p99':>6} {'max':>6} {'>100':>4} "
             f"{'win':>3} {'drop':>5} {'grep':>5} picture")
     rows = [head, cols]
     for s in ab["segments"]:
@@ -375,7 +434,8 @@ def table(ab: dict) -> list[str]:
         win = m.get("windows", 0)
         drop = f"{s['dropped']:5.1f}" if s.get("dropped") is not None else f"{'-':>5}"
         mark = " noisy" if s.get("noisy") else (" warm-up" if s["side"] == "W" else "")
-        rows.append(f"{s['segment']:3d} {s['side']:4} {s['at_s']:7.1f} {num} {win:3d} {drop} {s['grep']:5d} "
+        card = f"{s['card_fps']:6.1f}" if s.get("card_fps") else f"{'-':>6}"
+        rows.append(f"{s['segment']:3d} {s['side']:4} {s['at_s']:7.1f} {card} {num} {win:3d} {drop} {s['grep']:5d} "
                     f"{s['picture'] or '-'}{mark}")
     for side in SIDES:
         x = ab["sides"][side]
@@ -391,7 +451,8 @@ def table(ab: dict) -> list[str]:
                     + (f" dropped/frame {d['dropped']:+.2f}" if "dropped" in d else ""))
     v = ab.get("verdict")
     if v:
-        ci = (f" paired {v['mean_pct']:+.1f}% (95% {v['ci95_pct'][0]:+.1f}..{v['ci95_pct'][1]:+.1f}, n={v['n']})"
+        ci = (f" paired {v['mean_pct']:+.1f}% (se {v['se_pct']:.1f}%, 95% {v['ci95_pct'][0]:+.1f}.."
+              f"{v['ci95_pct'][1]:+.1f}, n={v['n']}, card clock in {v.get('card_segments', 0)} segments)"
               if "ci95_pct" in v else "")
         rows.append(f"verdict: {v['verdict']}{ci}: " + "; ".join(v["why"]))
     return rows
@@ -406,7 +467,8 @@ def fields(ab: dict) -> str:
     if v:
         parts.append(f"verdict={v['verdict']}")
         if "ci95_pct" in v:
-            parts.append(f"paired={v['mean_pct']:+.1f}%[{v['ci95_pct'][0]:+.1f},{v['ci95_pct'][1]:+.1f}]")
+            parts.append(f"paired={v['mean_pct']:+.1f}%[{v['ci95_pct'][0]:+.1f},{v['ci95_pct'][1]:+.1f}] "
+                         f"se={v['se_pct']:.1f}%")
     if d:
         parts += [f"A_fps={a['fps']}", f"B_fps={b['fps']}", f"dfps={d['fps']:+.1f}", f"dp99={d['p99_ms']:+.1f}",
                   f"dover100={d['over100']:+d}"]

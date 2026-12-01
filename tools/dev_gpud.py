@@ -70,6 +70,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import dev_abab
+import dev_buildprofile
 import dev_early
 import dev_fold
 import dev_gpudstat
@@ -577,6 +578,46 @@ def snapshot(build: Path, bin_root: Path, label: str, profile: str = "release", 
     return dest
 
 
+# (round 18) The first boot of a new snapshot took 42 s at the median against 20 s for later boots of the same one
+# (gpud's boot lines, 2026-12-01 21:00-03:10: 22 first boots, 16 over 35 s; 31 later, 2 over 35 s), at the same
+# load. Each first boot made a new ~295 MB folder in %LOCALAPPDATA%/D3DSCache (the driver's shader cache, one per
+# program path: 60 such folders in 6 h, 70 GB in all): the driver compiled every pipeline again for the new path.
+# With ANYXBOXX_FIXED_EXE_PATH=1 (or a `fixed_exe_path` file in the serve folder, read at each launch) every launch
+# runs from one path, `<bins>/_run/` (hard links to the snapshot's files), so that cache is the same one each time.
+# The boot lines say `exe_path` fixed; `gpud --status` compares first boots both ways.
+FIXED_EXE_ENV = "ANYXBOXX_FIXED_EXE_PATH"
+FIXED_EXE_FILE = "fixed_exe_path"
+RUN_DIR = "_run"
+
+
+def launch_dir(bin_root: Path, bin_dir: Path, out=print) -> Path:
+    """The folder a launch of the snapshot `bin_dir` runs from: `bin_dir`, or with ANYXBOXX_FIXED_EXE_PATH=1
+    `<bin_root>/_run` holding hard links to its files (copies across volumes), others there removed. `bin_dir` when
+    that cannot be done (a file still held)."""
+    if os.environ.get(FIXED_EXE_ENV, "").strip() != "1" and not (bin_root.parent / FIXED_EXE_FILE).exists():
+        return bin_dir
+    run = bin_root / RUN_DIR
+    try:
+        files = {f.relative_to(bin_dir) for f in bin_dir.rglob("*") if f.is_file() and f.name != "ready"}
+        for old in [f for f in run.rglob("*") if f.is_file()] if run.is_dir() else []:
+            if old.relative_to(run) not in files:
+                old.unlink()
+        for rel in sorted(files):
+            src, dest = bin_dir / rel, run / rel
+            if dest.exists() and os.path.samefile(src, dest):
+                continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.unlink(missing_ok=True)
+            try:
+                os.link(src, dest)
+            except OSError:
+                shutil.copy2(src, dest)
+    except OSError as exc:
+        out(f"DEV gpud: {FIXED_EXE_ENV}: {run} not brought up to {bin_dir.name} ({exc}); launching from the snapshot")
+        return bin_dir
+    return run
+
+
 def prune(bin_root: Path, keep: set[Path], n: int = KEEP_BINS) -> list[Path]:
     """Removes all but the newest `n` snapshots (never one in `keep`); the removed ones."""
     snaps = sorted((p for p in bin_root.glob("*") if (p / "ready").is_file()), key=lambda p: p.stat().st_mtime,
@@ -598,6 +639,9 @@ class Bins:
     train: Path = DEFAULT_TRAIN
     profile: str = "release"
     current_train: Path | None = None
+    # The profile whose exe train builds and gpud runs for base launches (dev_buildprofile.TRAIN_PROFILE); its
+    # snapshot holds it where `profile`'s exe would be, so the launch is unchanged.
+    train_profile: str = dev_buildprofile.TRAIN_PROFILE
 
     def for_build(self, build: Path, profile: str | None = None) -> Path:
         """The snapshot to launch `build` from; for train, a newer stable build replaces the one in use (callers
@@ -610,16 +654,21 @@ class Bins:
         if label_of(build, self.train) != "train":
             return snapshot(build, self.root, label_of(build, self.train), self.profile)
         if self.current_train is None:
-            if stable(exe_of(self.train, self.profile)):
-                self.current_train = snapshot(self.train, self.root, "train", self.profile)
+            if stable(exe_of(self.train, self.train_profile)):
+                self.current_train = self._train_snapshot()
             else:
                 old = sorted(self.root.glob("train-*/ready"), key=lambda p: p.stat().st_mtime)
                 if not old:
-                    raise GpudError(f"{exe_of(self.train, self.profile)} is being built and no train snapshot exists")
+                    raise GpudError(f"{exe_of(self.train, self.train_profile)} is being built and no train snapshot "
+                                    "exists")
                 self.current_train = old[-1].parent
         elif self.pending() is not None:
-            self.current_train = snapshot(self.train, self.root, "train", self.profile)
+            self.current_train = self._train_snapshot()
         return self.current_train
+
+    def _train_snapshot(self) -> Path:
+        source = None if self.train_profile == self.profile else self.train_profile
+        return snapshot(self.train, self.root, "train", self.profile, source=source)
 
     def next_train(self) -> tuple[Path, str] | None:
         """(exe, snapshot name) the next base launch runs: a waiting train build, else the one in use; None before
@@ -628,16 +677,16 @@ class Bins:
             return None
         sig = self.pending()
         if sig is not None:
-            return exe_of(self.train, self.profile), f"train-{sig}"
+            return exe_of(self.train, self.train_profile), f"train-{sig}"
         return self.current_train / "target" / self.profile / "victory.exe", self.current_train.name
 
     def pending(self) -> str | None:
         """The newer train build's hash when train's exe differs from the snapshot in use and is stable."""
-        exe = exe_of(self.train, self.profile)
+        exe = exe_of(self.train, self.train_profile)
         if self.current_train is None or not stable(exe):
             return None
         try:
-            sig = signature(self.train, self.profile)
+            sig = signature(self.train, self.train_profile)
         except OSError:
             return None
         return None if self.current_train.name.endswith(sig) else sig
@@ -1680,7 +1729,7 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
             if elapsed - checked["at"] >= 30:
                 checked["at"] = elapsed
                 facts["train_pending"] = bins.pending()
-                facts["deferred_known"] = (waiting_knows(root, exe_of(train, bins.profile), known)
+                facts["deferred_known"] = (waiting_knows(root, exe_of(train, bins.train_profile), known)
                                            if facts["train_pending"] else [])
             if facts.get("deferred_known"):
                 return (f"train build {facts['train_pending']} waiting knows the settings of deferred request(s) "
@@ -1784,7 +1833,8 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
         out(f"DEV gpud: launch {launches}: {kind} session, {bin_dir.name}, save {key[1]}, "
             f"restart {dict(key[2]) or 'none'}; log {log_path}")
         old_target = os.environ.get("CARGO_TARGET_DIR")
-        os.environ["CARGO_TARGET_DIR"] = str(bin_dir / "target")
+        run_from = launch_dir(bins.root, bin_dir, out)
+        os.environ["CARGO_TARGET_DIR"] = str(run_from / "target")
         short_of_ram = None
         run.monitor.log_path = log_path
         run.monitor.freeze_fps = dev_throttle.freeze_for_fps()
@@ -1831,7 +1881,8 @@ def _serve(dev, args, root, d, train, out, cli, bins, snap_dir, launches, base_f
                          at_s=float((server.ended or {}).get("at_s") or server.elapsed))
         if run.monitor.boot is not None:
             dev_serve._history(root, {"kind": "boot", "t": round(time.time(), 1), "launch": launches,
-                                      "label": bin_dir.name, "group": kind != "base", **run.monitor.boot})
+                                      "label": bin_dir.name, "group": kind != "base", **run.monitor.boot,
+                                      **({"exe_path": "fixed"} if run_from != bin_dir else {})})
         out(f"DEV gpud: launch {launches} ended: boot_s={float(stats.get('boot_s') or 0):.1f} "
             f"served={len(server.served)} ({(server.ended or {}).get('why') or why or 'cap'})")
         if kind_end == "gpu":

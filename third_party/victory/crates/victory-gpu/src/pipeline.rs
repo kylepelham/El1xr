@@ -2074,6 +2074,8 @@ pub(crate) fn translation_fresh() {
     make::translation_fresh();
 }
 #[cfg(windows)]
+mod boot_waits;
+#[cfg(windows)]
 mod eager;
 #[cfg(windows)]
 mod recipe;

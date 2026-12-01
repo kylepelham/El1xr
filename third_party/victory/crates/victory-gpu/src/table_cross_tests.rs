@@ -449,7 +449,7 @@ impl Kept {
     fn made(&self, k: Key, views: &[View]) -> u32 {
         for _ in 0..1000 {
             let mut a = Lists::default();
-            let first = alloc_own(&mut a, 0x7c05_aaaa, &self.heap, 2, false).expect("slots of its own");
+            let first = alloc_own(&mut a, 0x7c05_aaaa, &self.heap, 2, false, &k).expect("slots of its own");
             offered(&mut a, k, first, views);
             release(&mut a, &[]);
             let stood = take(&mut Lists::default(), &crate::host::host().unwrap().new_list().unwrap(), k).is_some();
@@ -555,7 +555,7 @@ fn a_kept_table_goes_stale_when_its_constants_change() {
     let mut taken = None;
     for _ in 0..1000 {
         let mut a = Lists::default();
-        let first = alloc_own(&mut a, 0x7c05_aaaa, &kept.heap, 2, false).unwrap();
+        let first = alloc_own(&mut a, 0x7c05_aaaa, &kept.heap, 2, false, &k).unwrap();
         let (buffer, _, hash) = crate::shared_constants::place(at, 256).unwrap();
         let mut making = Making::new(false);
         making.cbvs = 1;
@@ -580,4 +580,27 @@ fn a_kept_table_goes_stale_when_its_constants_change() {
 #[test]
 fn the_keep_switch_is_live() {
     victory_core::settings::check_live("VICTORY_TABLE_KEEP_FRAMES", "2", || KEEP.get(), 0, 2);
+}
+
+/// (`VICTORY_TABLE_KEEP_SEEN`) A key gets slots of its own only once it was made in an earlier
+/// frame.
+#[test]
+fn a_table_is_kept_only_from_its_second_frame() {
+    let Some(kept) = Kept::new() else {
+        return;
+    };
+    FORCED_SEEN.set(true);
+    let k = key(80);
+    let mut a = Lists::default();
+    assert!(alloc_own(&mut a, 0x7c05_aaaa, &kept.heap, 2, false, &k).is_none(), "first frame");
+    assert!(alloc_own(&mut a, 0x7c05_aaaa, &kept.heap, 2, false, &k).is_none(), "same frame again");
+    Kept::at(1);
+    assert!(alloc_own(&mut a, 0x7c05_aaaa, &kept.heap, 2, false, &k).is_some(), "a later frame");
+    FORCED_SEEN.set(false);
+    release(&mut a, &[]);
+}
+
+#[test]
+fn the_seen_switch_is_live() {
+    victory_core::settings::check_live("VICTORY_TABLE_KEEP_SEEN", "1", || SEEN_ON.get_bool(), false, true);
 }

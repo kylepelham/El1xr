@@ -1196,6 +1196,8 @@ fn unlike(dst: This, src: This) -> bool {
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     #[cfg(windows)]
+    crate::mirror_watch::note_copy("CopyResource", dst, src);
+    #[cfg(windows)]
     if crate::heap_find::on() {
         crate::heap_find::copy_resources("CopyResource", this as usize, dst, src);
     }
@@ -1283,6 +1285,12 @@ extern "system" fn copy_texture_region(
     src: *const CopyLocation,
     source_box: *const [u32; 6],
 ) {
+    #[cfg(windows)]
+    if crate::mirror_watch::on() && !dst.is_null() && !src.is_null() {
+        // SAFETY: the title passes two copy locations.
+        let (d, s) = unsafe { ((*dst).resource, (*src).resource) };
+        crate::mirror_watch::note_copy("CopyTextureRegion", d, s);
+    }
     #[cfg(windows)]
     {
         use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
@@ -1792,6 +1800,13 @@ extern "system" fn clear_dsv(
             // SAFETY: the title passes `count` rectangles, laid out as the host's.
             unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
         });
+        if crate::mirror_watch::on()
+            && let Some((memory, ..)) = crate::resource::find_facts::object_brief(record.resource)
+        {
+            crate::mirror_watch::note_write(crate::frame::current(), memory, || {
+                format!("clear_dsv(f={flags} d={depth} s={stencil:#x} rects={count})")
+            });
+        }
         const DEPTH_WRITE: u32 = 0x10;
         // A depth texture shaders also write: what they wrote, first (the
         // clear may be of one slice or of some rectangles).
