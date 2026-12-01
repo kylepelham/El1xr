@@ -35,3 +35,13 @@ def test_a_multi_line_answer_comes_back_whole():
 def test_no_inbox_is_answered_without_waiting(tmp_path):
     ok, lines = dev_console.ask(tmp_path, "counters", False, wait_s=0.1)
     assert not ok and "has not run" in lines[0]
+
+
+def test_dev_prints_non_ascii_lines_on_a_cp1252_console():
+    import os
+    import subprocess
+
+    code = "import sys; sys.path.insert(0, r'%s'); import dev; dev._safe_streams(); print('\\u2191\\u2193 back \\u2715')" % TOOLS
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, env={**os.environ, "PYTHONIOENCODING": "cp1252"})
+    assert r.returncode == 0, r.stderr
+    assert "\u2191".encode() in r.stdout

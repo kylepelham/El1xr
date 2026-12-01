@@ -2725,7 +2725,16 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _safe_streams() -> None:
+    """Game-log lines (grep, menu hints) carry characters a cp1252 console cannot print: write them
+    as UTF-8 and replace what cannot be encoded rather than crash after the answer is in."""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
+
 def main(argv: list[str] | None = None) -> int:
+    _safe_streams()
     parser = build_parser()
     raw = sys.argv[1:] if argv is None else list(argv)
     args = parser.parse_args(normalize_argv(raw))
