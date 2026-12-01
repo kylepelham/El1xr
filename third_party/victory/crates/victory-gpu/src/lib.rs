@@ -452,6 +452,9 @@ mod table_named;
 /// (cpuhot, #469) `VICTORY_UAV_TABLE_READY=1`: tables with written buffer slots remembered ready.
 #[cfg(windows)]
 mod table_uav_ready;
+/// (cpuhot, #469) `VICTORY_TABLE_CROSS_LIST=1`: tables made in one list taken by others.
+#[cfg(windows)]
+mod table_cross;
 /// (cpuhot, #469) `VICTORY_BUFFER_VIEW_MEMO=1`: table buffer views found again without their look-up.
 #[cfg(windows)]
 mod buffer_view_memo;
