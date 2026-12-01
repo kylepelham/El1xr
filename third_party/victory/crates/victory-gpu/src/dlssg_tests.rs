@@ -299,6 +299,54 @@ fn the_multiplier_never_goes_above_the_device() {
 }
 
 #[test]
+fn the_menu_blur_counts_for_its_frame_and_the_two_after() {
+    assert!(!blur_recent(0, 0));
+    assert!(!blur_recent(0, 5));
+    // Drew in frame 10 (stored 11).
+    assert!(blur_recent(11, 10));
+    assert!(blur_recent(11, 11));
+    assert!(blur_recent(11, 12));
+    assert!(!blur_recent(11, 13));
+}
+
+#[test]
+fn a_deformation_resets_for_its_frame_and_the_frames_after() {
+    assert!(!deform_recent(11, 10, 0), "off");
+    assert!(!deform_recent(0, 10, 8), "never deformed");
+    // Deformed in frame 10 (stored 11), 8 frames.
+    assert!(deform_recent(11, 10, 8));
+    assert!(deform_recent(11, 17, 8));
+    assert!(!deform_recent(11, 19, 8));
+}
+
+#[test]
+fn show_generated_sets_only_its_flag() {
+    let vram = sl::DLSSG_FLAG_REQUEST_VRAM_ESTIMATE;
+    assert_eq!(show_generated_flags(0, true), sl::DLSSG_FLAG_SHOW_ONLY_INTERPOLATED);
+    assert_eq!(show_generated_flags(vram | 1, false), vram);
+    assert_eq!(show_generated_flags(vram, true), vram | 1);
+    victory_core::settings::check_live("VICTORY_FG_SHOW_GENERATED", "1", show_generated_on, false, true);
+}
+
+#[test]
+fn a_long_gap_resets_only_past_its_limit() {
+    assert!(!gap_too_long(500.0, 0), "off");
+    assert!(!gap_too_long(90.0, 100));
+    assert!(gap_too_long(120.0, 100));
+    victory_core::settings::check_live("VICTORY_FG_GAP_RESET_MS", "100", gap_reset_ms, 0, 100);
+}
+
+#[test]
+fn deform_reset_is_live() {
+    victory_core::settings::check_live("VICTORY_FG_DEFORM_RESET", "8", deform_reset_frames, 0, 8);
+}
+
+#[test]
+fn blur_reset_is_live() {
+    victory_core::settings::check_live("VICTORY_FG_BLUR_RESET", "1", blur_reset_on, false, true);
+}
+
+#[test]
 fn the_multiplier_is_live() {
     victory_core::settings::check_live("VICTORY_FRAME_GEN_MULT", "6", asked_frames, Some(frames_to_generate()), Some(5));
 }
@@ -482,3 +530,8 @@ fn streamline_probe() {
     }
 }
 
+
+#[test]
+fn the_reflex_sleep_switch_is_live() {
+    victory_core::settings::check_live("VICTORY_DLSSG_SLEEP", "0", sleep_on, true, false);
+}

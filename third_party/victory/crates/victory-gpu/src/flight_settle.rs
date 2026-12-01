@@ -84,10 +84,12 @@ fn effective_under_writes_runs((explicit, base): (bool, usize), room_on: bool) -
 /// in the log). Explicit `VICTORY_LATE_WAIT_LISTS`, `VICTORY_UNDER_WRITES_RUNS`,
 /// or `VICTORY_MERGE_RUNS` overrides are always respected.
 pub(crate) fn settle_room() -> bool {
-    static MODE: OnceLock<u8> = OnceLock::new();
-    match *MODE
-        .get_or_init(|| parse_settle_room(std::env::var("VICTORY_SETTLE_ROOM").ok().as_deref()))
-    {
+    // (hotswap) a Live cell: with `VICTORY_HOT_SWITCHES=1` a change applies at the next settle
+    fn parse(value: Option<&str>) -> u64 {
+        u64::from(parse_settle_room(value))
+    }
+    static MODE: victory_core::settings::Live = victory_core::settings::Live::new("VICTORY_SETTLE_ROOM", parse);
+    match MODE.get() as u8 {
         MODE_OFF => false,
         MODE_ON => true,
         _ => {

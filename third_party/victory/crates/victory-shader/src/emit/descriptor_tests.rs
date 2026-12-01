@@ -1355,3 +1355,106 @@ fn table_buffer_srv_mixed_with_narrow_load_stays_kept_in_table_plan() {
         "lowered dword load still needs its slot ensured in SLOT_BUFFER_RANGES"
     );
 }
+
+/// The size-reading program of the first test, translated with `VICTORY_HEAP_MIRROR=2` on or off.
+fn translate_mirror(on: bool) -> HostShader {
+    let program = native(&[
+        0x9014_9E09, // s_lshr_b32 s20, s9, 30
+        0x8F15_820A, // s_lshl_b32 s21, s10, 2
+        0x8814_1514, // s_or_b32 s20, s20, s21
+        0x8714_FF14,
+        0x0000_3FFF, // s_and_b32 s20, s20, 0x3fff
+        0x8114_8114, // s_add_i32 s20, s20, 1
+        0x9396_FF0A,
+        0x000E_000E, // s_bfe_u32 s22, s10, 0x000e000e (bits 14-27)
+        0x8116_8116, // s_add_i32 s22, s22, 1
+        0x7E02_0214, // v_mov_b32 v1, s20
+        0x7E04_0216, // v_mov_b32 v2, s22
+        0xE070_0000,
+        0x8004_0100, // buffer_store_dword v1, off, s[16:19], 0
+        0xE070_0004,
+        0x8004_0200, // buffer_store_dword v2, off, s[16:19], 0 offset:4
+    ]);
+    let was = super::shader::TABLE_MIRROR_HERE.replace(Some(on));
+    let shader = translate(&program);
+    super::shader::TABLE_MIRROR_HERE.set(was);
+    shader
+}
+
+#[test]
+fn a_flagged_table_reads_the_host_slots_the_mirror_table_gives_under_heap_mirror_2() {
+    // (heapmirror) Host heap: texture 13 x 7 at 0, the UAV at 1, texture 5 x 3 at 2, texture
+    // 4 x 4 at 3. The mirror table: title 0 -> 2, title 1 -> 1, title 900,000 -> 3 and
+    // 900,001 -> 1 (a table in the title's ring past the host heap), the rest null.
+    use super::shader::{MIRROR_FLAG, MIRROR_SLOTS};
+    let on = translate_mirror(true);
+    let off = translate_mirror(false);
+    assert_ne!(on.dxil, off.dxil);
+    assert!(on.root_srvs.contains(&super::shader::SLOT_MIRROR));
+    assert!(!off.root_srvs.contains(&super::shader::SLOT_MIRROR));
+    let (t0, t2, t3) = (
+        [[0.0f32; 4]; 13 * 7],
+        [[0.0f32; 4]; 5 * 3],
+        [[0.0f32; 4]; 4 * 4],
+    );
+    let views = [
+        View::Texture(13, 7, &t0),
+        View::RawUav(4),
+        View::Texture(5, 3, &t2),
+        View::Texture(4, 4, &t3),
+    ];
+    let mut table = vec![0u32; MIRROR_SLOTS as usize];
+    table[0] = 2;
+    table[1] = 1;
+    table[900_000] = 3;
+    table[900_001] = 1;
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {label} device; skipped");
+            continue;
+        };
+        let (root, pso) = host
+            .compute_pipeline(&on)
+            .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
+        let size = |offset: u32| {
+            let mut ud = vec![0u32; on.user_data_dwords().max(1) as usize];
+            for u in &on.user_data {
+                if u.root == RootType::Table {
+                    ud[u.index as usize] = offset;
+                }
+            }
+            let words = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots: vec![
+                            (0, Root::Constants(ud)),
+                            (
+                                1,
+                                Root::View {
+                                    srv: true,
+                                    data: table.clone(),
+                                },
+                            ),
+                        ],
+                        views: &views,
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+            words[0][..2].to_vec()
+        };
+        assert_eq!(size(0), [13, 7], "{label}: unflagged: the slots as before");
+        assert_eq!(size(MIRROR_FLAG), [5, 3], "{label}: flagged: title 0 reads host 2");
+        assert_eq!(
+            size(MIRROR_FLAG | 900_000 * 32),
+            [4, 4],
+            "{label}: flagged past the host heap: title 900,000 reads host 3"
+        );
+    }
+}

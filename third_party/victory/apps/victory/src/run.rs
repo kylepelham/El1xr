@@ -12,7 +12,7 @@ pub fn run(
     execute: bool,
     console: Console,
     title_args: &[String],
-) -> Result<()> {
+) -> Result<u32> {
     use std::sync::Arc;
     use victory_hle::{HleResolver, HostPolicy};
     use victory_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
@@ -224,6 +224,8 @@ pub fn run(
         // VICTORY_SIM_FREE_STEP=1 (Live): the game timers step the real frame time (floor 1/3000 s).
         // SAFETY: as above.
         unsafe { victory_loader::sim_free::arm(image.base(), size) };
+        // VICTORY_FREEZE_GUARD / _KEY (off without them): the heartbeat `victory guard` reads.
+        victory_gpu::freeze_guard::start();
         // The settings that can then change live (the in-game menu's).
         crate::live_hooks::register(take && upscale_mode.is_some(), live_res);
         // VICTORY_UPSCALE_LIVE_TEST (off without it): live upscale changes on a timer.
@@ -245,12 +247,23 @@ pub fn run(
     // (avatarmanz/VIctory-7900XTX PR #449)
     #[cfg(windows)]
     if execute && let Some(load) = victory_loader::frame_rate::asked_load_rate() {
-        use victory_loader::frame_rate::{Patched, SITES, apply, change};
+        use victory_loader::frame_rate::{Patched, SITES, apply, apply_rush, asked_rush_rate, change, change_frame_time};
         use victory_loader::sim_target::playing_rate;
         let size = image.info().size_of_image as usize;
         let base = image.base();
+        // (loadfast) VICTORY_LOAD_RUSH=<rate>: the frame time at that rate
+        // until the first bake draw, the timers' step at the loading rate.
+        let rush = asked_rush_rate(load);
         // SAFETY: the image stays mapped and nothing of it has run yet.
-        let done = unsafe { apply(base, size, load, &SITES) };
+        let done = unsafe {
+            match rush {
+                Some(r) => apply_rush(base, size, load, r, &SITES),
+                None => apply(base, size, load, &SITES),
+            }
+        };
+        if let Some(r) = rush {
+            println!("frame rate: the title's frame time at {r} until its first bake draw, its timers' shortest step at 1/{load} (VICTORY_LOAD_RUSH)");
+        }
         let patched = done.iter().filter(|d| **d == Patched::Done).count();
         println!(
             "frame rate: the title's rate {load} while it loads, {} after ({patched} of {} reads of its setting patched)",
@@ -259,6 +272,15 @@ pub fn run(
         );
         if patched > 0 {
             std::thread::spawn(move || {
+                use std::sync::atomic::Ordering::Relaxed;
+                if let Some(r) = rush {
+                    while !victory_core::BAKE_SEEN.load(Relaxed) && !victory_core::LOADING_OVER.load(Relaxed) {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    // SAFETY: the title's image, mapped for the run.
+                    let changed = unsafe { change_frame_time(base, size, r, load, &SITES) };
+                    tracing::info!(rush = r, load, changed, "frame rate: loading rush over at the first bake draw, the title's frame time at the loading rate (VICTORY_LOAD_RUSH)");
+                }
                 while !victory_core::LOADING_OVER.load(std::sync::atomic::Ordering::Relaxed) {
                     std::thread::sleep(std::time::Duration::from_millis(250));
                 }
@@ -271,11 +293,15 @@ pub fn run(
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");
-        return Ok(());
+        return Ok(0);
     }
     victory_loader::report_crashes();
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     victory_loader::sample_profile::start();
+    victory_loader::quickresume_probe::start();
+    victory_loader::quickresume_hold::start();
+    victory_loader::door_tables::install();
+    victory_loader::quickresume_piece::start();
     victory_hle::runtime::use_console_timers();
     victory_hle::modules::audio::mute::start();
     struct MuteStop;
@@ -304,7 +330,7 @@ pub fn run(
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     println!("title exited with {code}");
-    Ok(())
+    Ok(code)
 }
 
 /// The debugging aids (README): scheduled stack dumps, watched values and
@@ -629,6 +655,6 @@ mod tests {
 }
 
 #[cfg(not(windows))]
-pub fn run(_: &Path, _: Unimplemented, _: bool, _: bool, _: Console, _: &[String]) -> Result<()> {
+pub fn run(_: &Path, _: Unimplemented, _: bool, _: bool, _: Console, _: &[String]) -> Result<u32> {
     anyhow::bail!("running titles requires Windows")
 }

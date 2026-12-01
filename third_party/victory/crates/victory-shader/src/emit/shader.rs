@@ -99,6 +99,17 @@ pub const REMAP_LEN: u32 = SLOT_STRIDES_COUNT - REMAP_BASE - 1;
 /// ([`title_remap_full`]): dword `i` the host slot of title view slot `i`; indices at or past
 /// the last read the last, a null slot.
 pub const FULL_REMAP: u32 = 1 << 21;
+/// (heapmirror, `VICTORY_HEAP_MIRROR=2`) The root SRV `t<SLOT_MIRROR>` in [`ROOT_CBV_SPACE`] of
+/// a shader translated with [`table_mirror`]: dword `i` the host view slot showing title view
+/// slot `i`, [`MIRROR_SLOTS`] of them (indices past the last read the last). Read only for a
+/// table whose byte offset carries [`MIRROR_FLAG`]; any other table reads its slots as before.
+pub const SLOT_MIRROR: u8 = 245;
+/// (heapmirror) Dwords of the [`SLOT_MIRROR`] table: every title view slot.
+pub const MIRROR_SLOTS: u32 = 1 << 21;
+/// (heapmirror) Set by the host in a table's user-data byte offset: the table is the title's own
+/// (its slots past the host heap's), read through the [`SLOT_MIRROR`] table. Title view heaps
+/// are far below 2^26 slots, so a byte offset plus the shader's own never reaches this bit.
+pub const MIRROR_FLAG: u32 = 1 << 31;
 /// (heapcap, `VICTORY_HEAP_CAP=5`) A whole-heap table entry with this bit set asks for a fault
 /// note: the shader still reads the host slot in the other bits, and writes the title slot to
 /// the fault buffer ([`title_fault_slot`]).
@@ -171,6 +182,15 @@ pub const NO_TABLE_SLOT: u32 = 1 << 30;
 /// in render-target pixels ([`quad_place`]). The metadata's `slot` and `dword` are 0.
 /// Ported from ProjectLeonida/mandy `0807f9cb` (after trustno1-coder/VIctory-NVIDIA `0938dd9`).
 pub const USER_PIXEL_MASK: u32 = 0x10b;
+/// (`VICTORY_TABLE_CBV_APART=1`, [`super::table_cbvs_apart`]) `RootType::Other` code of a
+/// user-data dword the host sets: the view heap slot of the constant buffer at dword `dword` of
+/// the table of root parameter `slot`, a slot the host makes for that constant buffer alone
+/// (its bytes copied at submission, as for a table made afresh).
+pub const USER_TABLE_CBV: u32 = 0x10c;
+/// (`VICTORY_TABLE_CBV_APART=1`) `RootType::Other` code of a user-data dword nothing reads: the
+/// table of root parameter `slot` holds a constant buffer the shader may reach through the
+/// table's base, so the host makes that table afresh as before. The host writes 0.
+pub const USER_TABLE_KEPT: u32 = 0x10d;
 
 /// The pixels of a 2x2 quad that the console's 64-bit sample mask (`OMSetSampleMaskX`) keeps, as
 /// [`USER_PIXEL_MASK`] holds them: bit `i` is sample 0 of pixel `i`, whose 16 samples are bits
@@ -311,6 +331,31 @@ pub fn title_fault_slot() -> u32 {
     TITLE_FAULT_SLOT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// (heapmirror, `VICTORY_HEAP_MIRROR=2`) Table view reads go through the [`SLOT_MIRROR`] table
+/// when the table's byte offset carries [`MIRROR_FLAG`]. Set by the host; part of the
+/// translation fingerprint when on.
+static TABLE_MIRROR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone: [`table_mirror`].
+    pub(crate) static TABLE_MIRROR_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// See [`TABLE_MIRROR`].
+pub fn set_table_mirror(on: bool) {
+    TABLE_MIRROR.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`TABLE_MIRROR`].
+pub fn table_mirror() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TABLE_MIRROR_HERE.get() {
+        return on;
+    }
+    TABLE_MIRROR.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// See [`TITLE_REMAP_FULL`].
 pub fn set_title_remap_full(on: bool) {
     TITLE_REMAP_FULL.store(on, std::sync::atomic::Ordering::Relaxed);
@@ -357,6 +402,25 @@ pub fn title_view_limit() -> u32 {
 thread_local! {
     /// For a test's thread alone: [`constants_raw`].
     pub(crate) static CONSTANTS_RAW_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone: [`constants_wide`].
+    pub(crate) static CONSTANTS_WIDE_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_CONST_WIDE_LOADS=1` (off by default): with [`constants_raw`], a scalar load of
+/// several dwords from a constant buffer read as raw bytes is one raw load of up to four
+/// dwords per four, not one load per dword (Gather_Classified_11 had 613 one-dword loads,
+/// each with its own bounds check on the host). Same dwords; part of the translation.
+pub fn constants_wide() -> bool {
+    #[cfg(test)]
+    if let Some(on) = CONSTANTS_WIDE_HERE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_CONST_WIDE_LOADS").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// Renderer port 5 (`VICTORY_PORT_CBV=1`; off by default): constant buffers are read as raw

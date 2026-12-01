@@ -9,6 +9,10 @@
 //! takes none. The picture is the title's game plane, without a second (UI) plane over it.
 //! `VICTORY_SNAP_FULL=1` writes it at full size instead: halving keeps every other row, so a
 //! fault on alternate rows (scanlines) cannot show in a half-size snap.
+//!
+//! `VICTORY_SNAP_EVERY_S` and `VICTORY_SNAP_DIR` are live: a new period counts from the present
+//! that sees it (0 turns timed snaps off), and each snap is written into the folder set when it is
+//! written. `VICTORY_SNAP_FULL` is read at start.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -23,24 +27,28 @@ const MIN_EVERY: Duration = Duration::from_secs(1);
 const LAND_TIMEOUT: Duration = Duration::from_secs(30);
 const LAND_POLL: Duration = Duration::from_millis(5);
 
-pub(crate) struct Config {
-    every: Duration,
-    folder: PathBuf,
-    /// `VICTORY_SNAP_FULL=1`: full-size pictures.
-    full: bool,
+/// `VICTORY_SNAP_EVERY_S` (live): the period in ms, 0 when off.
+static EVERY: victory_core::settings::Live = victory_core::settings::Live::new("VICTORY_SNAP_EVERY_S", |v| {
+    v.and_then(parse_every).map_or(0, |d| d.as_millis().max(1) as u64)
+});
+
+/// The period of timed snaps; `None` when they are off.
+fn every() -> Option<Duration> {
+    match EVERY.get() {
+        0 => None,
+        ms => Some(Duration::from_millis(ms)),
+    }
 }
 
-fn config() -> Option<&'static Config> {
-    static CONFIG: OnceLock<Option<Config>> = OnceLock::new();
-    CONFIG
-        .get_or_init(|| {
-            let every = parse_every(&std::env::var("VICTORY_SNAP_EVERY_S").ok()?)?;
-            let folder = std::env::var_os("VICTORY_SNAP_DIR").map_or_else(|| PathBuf::from("snaps"), PathBuf::from);
-            let full = std::env::var("VICTORY_SNAP_FULL").is_ok_and(|v| v.trim() == "1");
-            tracing::info!(every_s = every.as_secs_f64(), folder = %folder.display(), full, "timed snaps on (VICTORY_SNAP_EVERY_S)");
-            Some(Config { every, folder, full })
-        })
-        .as_ref()
+/// The snap folder (`VICTORY_SNAP_DIR`, live: read for each picture written), default `snaps`.
+pub(crate) fn folder() -> PathBuf {
+    victory_core::settings::live_var("VICTORY_SNAP_DIR").map_or_else(|| PathBuf::from("snaps"), PathBuf::from)
+}
+
+/// `VICTORY_SNAP_FULL=1`: full-size pictures (read at start).
+fn full() -> bool {
+    static FULL: OnceLock<bool> = OnceLock::new();
+    *FULL.get_or_init(|| std::env::var("VICTORY_SNAP_FULL").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// Seconds between snaps; `None` (off) for 0, a negative or no number; at least [`MIN_EVERY`].
@@ -69,6 +77,8 @@ struct State {
     /// The first present seen: snaps are named by the seconds since.
     start: Option<Instant>,
     due: Option<Instant>,
+    /// The period `due` was set by: a present that sees another (a live change) sets it again.
+    period: Option<Duration>,
     /// A snap is being written: no other is taken.
     busy: bool,
     /// The readback buffer is being made.
@@ -85,6 +95,7 @@ struct State {
 static STATE: Mutex<State> = Mutex::new(State {
     start: None,
     due: None,
+    period: None,
     busy: false,
     making: false,
     buffer: None,
@@ -104,7 +115,7 @@ pub(crate) fn seconds() -> Option<f64> {
 /// (serve) A snap at the next present, whenever the next timed one is due; an error with
 /// `VICTORY_SNAP_EVERY_S` unset or no readback buffer.
 pub(crate) fn request() -> Result<(), String> {
-    if config().is_none() {
+    if every().is_none() {
         return Err("snaps are off (VICTORY_SNAP_EVERY_S unset)".into());
     }
     let mut s = lock(&STATE);
@@ -137,8 +148,23 @@ pub(crate) fn record(
     texture: &ID3D12Resource,
     frame: u64,
 ) -> Option<Pending> {
-    let config = config()?;
-    record_in(&STATE, config.every, device, list, texture, frame)
+    let every = every()?;
+    record_in(&STATE, every, device, list, texture, frame)
+}
+
+/// The period is `every` from `now` on: the first one seen leaves `due` as it is (a period after
+/// the first present, or a snap asked for); a changed one (live) makes the next snap a period from
+/// now, or sooner when one was due sooner. True when the period changed.
+fn retime(s: &mut State, every: Duration, now: Instant) -> bool {
+    let first = s.period.is_none();
+    if s.period.replace(every) == Some(every) {
+        return false;
+    }
+    if !first {
+        s.due = Some(s.due.map_or(now + every, |due| due.min(now + every)));
+    }
+    tracing::info!(every_s = every.as_secs_f64(), folder = %folder().display(), full = full(), "timed snaps on (VICTORY_SNAP_EVERY_S)");
+    true
 }
 
 fn record_in(
@@ -151,6 +177,7 @@ fn record_in(
 ) -> Option<Pending> {
     let now = Instant::now();
     let mut s = lock(state);
+    retime(&mut s, every, now);
     let start = *s.start.get_or_insert(now);
     let due = *s.due.get_or_insert(start + every);
     if s.busy || s.off || now < due {
@@ -261,8 +288,8 @@ fn make_buffer(state: &'static Mutex<State>, device: Device, size: u64) {
 /// After the present's list is sent: `flight` is the submission to wait for (0: it was waited
 /// for already). The snap is written on a thread of its own.
 pub(crate) fn finish(pending: Option<Pending>, flight: u64) {
-    if let (Some(pending), Some(config)) = (pending, config()) {
-        finish_in(&STATE, pending, flight, config.folder.clone(), config.full);
+    if let Some(pending) = pending {
+        finish_in(&STATE, pending, flight, folder(), full());
     }
 }
 
@@ -307,7 +334,10 @@ fn write(pending: &Pending, folder: &Path, full: bool) {
         if pending.buffer.0.Map(0, None, Some(&mut data)).is_err() || data.is_null() {
             return;
         }
-        let rows = std::slice::from_raw_parts(data.cast::<u8>(), pitch * h);
+        let rows = std::slice::from_raw_parts(
+            data.cast::<u8>(),
+            crate::screenshot::readback_len(&pending.buffer.0, pitch, h),
+        );
         let rgb = crate::screenshot::to_rgb(f.Format.0 as u32, w, h, pitch, rows);
         pending.buffer.0.Unmap(0, None);
         rgb
@@ -348,6 +378,33 @@ fn halve(rgb: &[u8], w: usize, h: usize) -> (Vec<u8>, usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_period_and_the_folder_take_effect_when_set_while_running() {
+        use victory_core::settings::check_live;
+        check_live("VICTORY_SNAP_EVERY_S", "5", every, None, Some(Duration::from_secs(5)));
+        if std::env::var_os("VICTORY_SNAP_EVERY_S").is_none() {
+            assert_eq!(request(), Err("snaps are off (VICTORY_SNAP_EVERY_S unset)".into()));
+        }
+        check_live("VICTORY_SNAP_DIR", "elsewhere", folder, PathBuf::from("snaps"), PathBuf::from("elsewhere"));
+    }
+
+    /// A live change of the period: the next snap is a period from the present that sees it (or
+    /// the one already due sooner); the same period again changes nothing.
+    #[test]
+    fn a_changed_period_retimes_the_next_snap_from_now() {
+        let t = Instant::now();
+        let mut s = State::default();
+        s.due = Some(t + Duration::from_secs(3600));
+        assert!(retime(&mut s, Duration::from_secs(3600), t), "the first period seen");
+        assert_eq!(s.due, Some(t + Duration::from_secs(3600)), "left as it was");
+        assert!(!retime(&mut s, Duration::from_secs(3600), t + Duration::from_secs(9)));
+        assert!(retime(&mut s, Duration::from_secs(10), t + Duration::from_secs(20)));
+        assert_eq!(s.due, Some(t + Duration::from_secs(30)), "a period from the present that saw it");
+        s.due = Some(t + Duration::from_secs(21));
+        assert!(retime(&mut s, Duration::from_secs(60), t + Duration::from_secs(20)));
+        assert_eq!(s.due, Some(t + Duration::from_secs(21)), "one due sooner stays");
+    }
 
     #[test]
     fn the_period_is_seconds_of_at_least_one() {
@@ -414,6 +471,7 @@ mod tests {
         static STATE: Mutex<State> = Mutex::new(State {
             start: None,
             due: None,
+            period: None,
             busy: false,
             making: false,
             buffer: None,

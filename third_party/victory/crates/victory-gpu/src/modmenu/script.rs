@@ -72,6 +72,8 @@ pub enum Action {
     HealthFull,
     Heading(f32),
     Camera(String),
+    /// `cam=x,y,z,pitch,roll,yaw[,fov]`, `cam=off`, `cam=here` ([`super::campin`]).
+    Cam(super::campin::Step),
     /// Save this spot.
     SpotSave,
     /// A jump from the Teleport tab: the rows it sets.
@@ -146,6 +148,14 @@ const STAGE_WHAT: [&str; 9] = [
 /// (heapcap run 20261130T040554493).
 pub const PROBING: [usize; 6] = [1, 3, 5, 6, 7, 8];
 pub const PROBE_VAR: &str = "VICTORY_TRAINER_PROBE";
+/// [`PROBE_VAR`], live: the game thread takes a change at its next step ([`tick`]), so a step
+/// given after it is set may run a probing finder held back before.
+static PROBE: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_TRAINER_PROBE");
+
+/// Whether the probing finders may run now ([`PROBE`]).
+pub fn probe_wanted() -> bool {
+    PROBE.get_bool()
+}
 
 /// A finder gets this long before the script gives up on it and goes on.
 pub const FINDER_TIMEOUT_S: f64 = 300.0;
@@ -269,6 +279,7 @@ fn action(name: &str, value: Option<&str>) -> Result<Action, String> {
             Action::Heading(v.parse().map_err(|_| format!("{v}: want degrees"))?)
         }
         "camera" => Action::Camera(need()?.to_string()),
+        "cam" => Action::Cam(super::campin::parse_step(need()?)?),
         "spot" => match value {
             None => Action::SpotSave,
             Some(_) => {
@@ -415,6 +426,7 @@ pub fn rows(action: &Action) -> Result<Vec<(&'static str, String)>, String> {
         Action::Weapon(w) => vec![("MOD_WEAPON_GIVE", w.clone())],
         Action::Heading(h) => vec![("MOD_HEADING", h.to_string())],
         Action::Camera(_) => return Err(NO_CAMERA.into()),
+        Action::Cam(_) => Vec::new(),
         Action::SpotSave => vec![("MOD_SPOT_SAVE", "save".into())],
         Action::Jump(rows) => rows.clone(),
         Action::Marker([x, y, z]) => vec![("MOD_TP_MARKER", format!("{x},{y},{z}"))],
@@ -484,6 +496,7 @@ fn settle(action: &Action) -> u32 {
         Action::Teleport { .. } => 10,
         Action::Invincible(_) => 15,
         Action::SpotSave => spot::WAIT_TICKS + 5,
+        Action::Cam(_) => super::campin::VERIFY_TICKS + 6,
         Action::Jump(_) => super::jump::SCRIPT_TICKS,
         Action::Direct(..) => 10,
         // A survey asks [`super::survey::PER_TICK`] names a tick: about 15 ticks for the lists.
@@ -521,6 +534,12 @@ pub trait World {
     fn spot_written(&mut self) -> Option<Result<String, String>> {
         None
     }
+    /// Hands a `cam=` step to the camera pin.
+    fn cam(&mut self, _step: &super::campin::Step) {}
+    /// The camera pin's last line (taken).
+    fn cam_line(&mut self) -> Option<Result<String, String>> {
+        None
+    }
     /// Whether a jump is asked for or in progress, and what the last one said.
     fn jumping(&self) -> bool {
         false
@@ -528,12 +547,27 @@ pub trait World {
     fn jump_said(&self) -> String {
         String::new()
     }
+    /// Whether a vehicle step's spawn (and seat) has its final outcome, so its fixed
+    /// [`settle`] may end early (`VICTORY_TRAINER_VEHICLE_EARLY`).
+    fn vehicle_settled(&self, _action: &Action) -> bool {
+        false
+    }
 }
+
+/// (itspeed #423) `VICTORY_TRAINER_VEHICLE_EARLY=1` (Live): a vehicle step made through the game's
+/// cheats (`VICTORY_TRAINER_DIRECT=1`) ends once [`super::cheat::settled`] says the spawn and its
+/// seat have their outcome, not after the fixed `LOAD_TICKS * 6` ticks (about 12 s, a full second
+/// or less of which the spawn takes).
+static VEHICLE_EARLY: victory_core::settings::Live =
+    victory_core::settings::Live::flag("VICTORY_TRAINER_VEHICLE_EARLY");
 
 /// The live trainer.
 pub struct Live;
 
 impl World for Live {
+    fn vehicle_settled(&self, action: &Action) -> bool {
+        VEHICLE_EARLY.get_bool() && direct(action) && super::cheat::settled()
+    }
     fn has(&self, stage: usize) -> bool {
         match stage {
             0 => teleport::native().is_some(),
@@ -571,6 +605,12 @@ impl World for Live {
     }
     fn spot_written(&mut self) -> Option<Result<String, String>> {
         spot::take_written()
+    }
+    fn cam(&mut self, step: &super::campin::Step) {
+        super::campin::request(step);
+    }
+    fn cam_line(&mut self) -> Option<Result<String, String>> {
+        super::campin::take_line()
     }
     fn jumping(&self) -> bool {
         super::jump::busy()
@@ -891,7 +931,11 @@ impl Runner {
                 }
                 return;
             }
-            if job.settle > 0 && !(matches!(step.action, Action::Jump(_)) && !world.jumping()) {
+            if job.settle > 0
+                && !(matches!(step.action, Action::Jump(_)) && !world.jumping())
+                && !(matches!(step.action, Action::Vehicle(_))
+                    && world.vehicle_settled(&step.action))
+            {
                 job.settle -= 1;
                 return;
             }
@@ -946,6 +990,9 @@ impl Runner {
                 }
                 if matches!(step.action, Action::Vehicle(_)) {
                     world.spawn_line();
+                }
+                if let Action::Cam(c) = &step.action {
+                    world.cam(c);
                 }
                 if let Action::Extra(v) = &step.action {
                     super::cheat::extra(v);
@@ -1317,6 +1364,11 @@ fn check(action: &Action, call: &mut Native, world: &mut dyn World) -> Result<St
             Some(Err(e)) => Err(e),
             None => Err("no spot written in time".into()),
         },
+        Action::Cam(step) => match (world.cam_line(), step) {
+            (Some(r), _) => r,
+            (None, super::campin::Step::Off) => Ok("nothing was pinned".into()),
+            (None, _) => Err("no camera line in time".into()),
+        },
         Action::Extra(_) => super::cheat::take_result().unwrap_or_else(|| Err("no result in time".into())),
         Action::State | Action::Exit | Action::Placeholder(_) | Action::Camera(_) => {
             Err("nothing to check".into())
@@ -1369,7 +1421,7 @@ pub fn init() {
             }
             let t = super::model::Trainer::new(super::model::OPTIONS, &super::QUEUE);
             let mut runner = Runner::new(steps);
-            runner.probe = std::env::var(PROBE_VAR).is_ok_and(|v| v.trim() == "1");
+            runner.probe = probe_wanted();
             *RUNNER.lock().unwrap_or_else(|e| e.into_inner()) = Some((runner, t));
         }
         Err(e) => tracing::warn!("trainer script: {VAR} refused ({e}); nothing runs"),
@@ -1392,6 +1444,7 @@ pub fn tick(call: &mut Native) {
         world: crate::load_rate::world_ms().map(|w| ms.saturating_sub(w) as f64 / 1000.0),
         launch: ms as f64 / 1000.0,
     };
+    runner.probe = probe_wanted();
     let pushed = std::mem::take(&mut *PUSHED.lock().unwrap_or_else(|e| e.into_inner()));
     if !pushed.is_empty() {
         runner.append(pushed, now);

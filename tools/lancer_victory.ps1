@@ -105,6 +105,16 @@
   Optional. Isolated data directory for saves and persistent local storage (VICTORY_DATA_DIR). Set before -Override so
   -Override @{ VICTORY_DATA_DIR = '...' } still wins.
 
+.PARAMETER FreezeGuard
+  Optional. Turns on the freeze guard (freezeguard #514): VICTORY_FREEZE_GUARD=1, VICTORY_FREEZE_GUARD_KEY=ctrl+alt+end
+  and VICTORY_FREEZE_GUARD_RESUME=1, each also settable on its own (settings file, -Override). A watcher
+  (`victory guard`) runs beside the game: when no frame and no shader or pipeline work came for 30 s
+  (VICTORY_FREEZE_GUARD_S) it saves a minidump, the log's last lines and the memory figures in
+  %LOCALAPPDATA%\victory\freezeguard\freeze-<time> (VICTORY_FREEZE_GUARD_DIR), then asks: start the game
+  again, end it, or wait (VICTORY_FREEZE_GUARD_RESTART_S=<s>: starts again by itself). Ctrl+Alt+End ends a
+  frozen game at once. After a restart it offers to go back where the player was. The game's log is also
+  written to game.log in that folder.
+
 .PARAMETER VictoryExe
   Optional. Runs this victory.exe (a release package, or a build made elsewhere) instead of building the copy of this
   repository: no cargo, and no third_party/victory needed beside the script (the El1xr launcher app passes it).
@@ -143,6 +153,15 @@
   the display refresh where the card and driver have it. Live: the menu's Frame generation multiplier changes it in game.
   Set before -Override, so -Override @{ VICTORY_FRAME_GEN_MULT = '2' } still wins.
 
+.PARAMETER Fps60
+  Optional. The card-time preset for 60 fps (job upscale60): the title's 3D scene drawn at half the output's width and
+  height and NVIDIA DLSS restoring the picture (VICTORY_UPSCALE=dlss, VICTORY_UPSCALE_QUALITY=performance: 1920x1080
+  at 4K output instead of the title's 2560x1440), DLSS model K (VICTORY_DLSS_PRESET=k) and NIS sharpening after DLSS
+  (VICTORY_SHARPEN=0.3), and the title's own 30 fps cap lifted to 60 with game time kept at real speed
+  (VICTORY_SIM_TARGET_FPS=60, physdetach; without it nothing passes 30). The CPU side still limits the frame rate.
+  Set after the settings file and before -Override, so -Override @{ VICTORY_UPSCALE_QUALITY = 'ultra_performance' }
+  goes lower and still wins.
+
 .PARAMETER StreamlineDir
   Optional. Folder with the Streamline DLLs (sl.interposer.dll); default: a vendor\streamline\bin\x64 folder next to
   this copy of El1xr or one of its parent folders.
@@ -166,7 +185,7 @@ param(
     [switch]$AutoA,
     [switch]$FrametimeDump,
     [switch]$Diag,
-    [ValidateSet('release', 'release-lto')][string]$CargoProfile = 'release',
+    [ValidateSet('release', 'release-lto', 'release-dev')][string]$CargoProfile = 'release',
     [switch]$SkipBuild,
     [string]$SkipPipelines,
     [switch]$NoTunedSettings,
@@ -176,12 +195,14 @@ param(
     [switch]$BatchCardRehash,
     [switch]$Quality,
     [switch]$Mute,
+    [switch]$Fps60,
     [switch]$SkipIntro,
     [ValidateSet('windowed', 'borderless')][string]$WindowMode,
     [switch]$FrameGen,
     [ValidateSet('2', '3', '4', '5', '6', 'auto')][string]$FrameGenMult,
     [string]$StreamlineDir,
     [string]$DataDir,
+    [switch]$FreezeGuard,
     [string]$VictoryExe,
     [switch]$PrintEnv,
     [switch]$KillOld,
@@ -248,7 +269,8 @@ if ($useDiag) {
     $profileArgs = @('--profile', $CargoProfile, '-p', 'victory')
     $exe = Join-Path $target "$CargoProfile\victory.exe"
 } else {
-    $profileArgs = @('--release', '-p', 'victory')
+    # (quickresume #533) victory_engine.dll beside victory.exe, for VICTORY_QUICKRESUME_ENGINE=1.
+    $profileArgs = @('--release', '-p', 'victory', '-p', 'victory-engine')
     $exe = Join-Path $target 'release\victory.exe'
 }
 if ($VictoryExe) {
@@ -322,6 +344,9 @@ $env:VICTORY_DISCORD = '0'
 # our copy (texback.rs); without it they read memory nothing wrote and boats sit on the sea bed. Linear layouts only
 # (VICTORY_TEXTURE_BACK_MODES left unset): the height maps are linear, XOR modes turned the water to foam.
 $env:VICTORY_OCEAN_READBACK = '1'
+# The six one-wave scene kernels' wave-wide form (emit/mod.rs is_scene_kernel) was the code default from
+# 05769baa until the second audit (#5) made it opt-in; every run, tuned or not, keeps it as it was.
+$env:VICTORY_SCENE_KERNEL_WIDE = '1'
 if (-not $NoTunedSettings) {
     # Neptune (VIctory Edit.) 2026-11-25c, play.ps1, Series X path. Its VICTORY_WAVE_OWN_LDS_GROUPS is left out: no code
     # of this tree reads it (Neptune's shader translator, from soldsawn/victory-nvidia-8gb, dropped that wave rule).
@@ -366,7 +391,6 @@ if (-not $NoTunedSettings) {
         VICTORY_CARD_BUFFERS_MB          = '1536'
         VICTORY_CARD_WINDOW_UPLOAD       = '1'
         VICTORY_DROP_DXIL                = '1'
-        VICTORY_DESC_DATA                = '1'         # shaders that read a descriptor as data translate
         VICTORY_VRAM_IDLE_MS             = '8000,2000,1000'    # an unused texture is kept 8 s while the card has room
         VICTORY_TEXTURE_ROOM_PERCENT     = '93'        # textures use up to 93 % of the card's room
         VICTORY_HEAP_PASS_DIRTY          = '1'         # the heap pass looks only at slots marked since its last pass
@@ -645,8 +669,20 @@ if ($settingsFile -and $settingsFile -ne 'none' -and (Test-Path -LiteralPath $se
         Set-Item -Path "Env:$name" -Value $value
     }
 }
+# rtbudget (#460): VICTORY_RAYMISS_LEAVE_OUT is for ray tracing off (sky grain under BVH_NO_HIT); with ray tracing on
+# it would leave traced metal and glass black (trustno1 #3058) should the builder stop. -Override still wins.
+if ($env:VICTORY_RAY_TRACING -in @('on', 'native')) {
+    Remove-Item -Path Env:VICTORY_RAYMISS_LEAVE_OUT -ErrorAction SilentlyContinue
+}
 if ($Mute) {
     $env:VICTORY_MUTE = '1'
+}
+if ($Fps60) {
+    $env:VICTORY_UPSCALE = 'dlss'
+    $env:VICTORY_UPSCALE_QUALITY = 'performance'
+    $env:VICTORY_DLSS_PRESET = 'k'
+    $env:VICTORY_SHARPEN = '0.3'
+    $env:VICTORY_SIM_TARGET_FPS = '60'
 }
 if ($FrameGenMult) {
     $FrameGen = $true
@@ -683,6 +719,11 @@ if ($WindowMode) {
 }
 if ($PSBoundParameters.ContainsKey('DataDir') -and $DataDir) {
     $env:VICTORY_DATA_DIR = $DataDir
+}
+if ($FreezeGuard) {
+    $env:VICTORY_FREEZE_GUARD = '1'
+    if (-not $env:VICTORY_FREEZE_GUARD_KEY) { $env:VICTORY_FREEZE_GUARD_KEY = 'ctrl+alt+end' }
+    $env:VICTORY_FREEZE_GUARD_RESUME = '1'
 }
 foreach ($name in $Override.Keys) {
     if ($name -notlike 'VICTORY_*') { throw "-Override takes VICTORY_* names only: '$name'." }
@@ -815,19 +856,60 @@ if ($guardOn -and $commitFreeMb -gt 0 -and $commitFreeMb -lt $gameNeedsMb -and -
     exit $exitLowMemory
 }
 
+$titleTail = @()
+if ($TitleArgs.Count -gt 0) { $titleTail = @('--') + $TitleArgs }
+
+# (freezeguard #514) The freeze guard's watcher beside the game: a separate process, since a frozen game
+# cannot save itself. Off unless VICTORY_FREEZE_GUARD=1 or VICTORY_FREEZE_GUARD_KEY is set.
+$guard = $null
+$guardKey = $env:VICTORY_FREEZE_GUARD_KEY -and $env:VICTORY_FREEZE_GUARD_KEY -ne '0'
+if ($env:VICTORY_FREEZE_GUARD -eq '1' -or $guardKey) {
+    if (-not $env:VICTORY_FREEZE_GUARD_DIR) {
+        $env:VICTORY_FREEZE_GUARD_DIR = Join-Path $env:LOCALAPPDATA 'victory\freezeguard'
+    }
+    $guardDir = $env:VICTORY_FREEZE_GUARD_DIR
+    New-Item -ItemType Directory -Force -Path $guardDir | Out-Null
+    $gameLog = Join-Path $guardDir 'game.log'
+    $guard = Start-Process -FilePath $exe -PassThru -WindowStyle Minimized `
+        -ArgumentList @('guard', '--launcher', $PID, '--log', "`"$gameLog`"", '--dir', "`"$guardDir`"")
+    Write-Host "Freeze guard: watching (window 'victory guard', folder $guardDir)$(if ($guardKey) { "; $($env:VICTORY_FREEZE_GUARD_KEY) ends the game at once" })"
+}
+
 $prevErrorAction = $ErrorActionPreference
 try {
     $ErrorActionPreference = 'Continue'
-    if ($TitleArgs.Count -gt 0) {
-        $titleTail = @('--') + $TitleArgs
-        & $exe run $gameExe --execute @titleTail
-    } else {
-        & $exe run $gameExe --execute
-    }
+    do {
+        $again = $false
+        if ($guard) {
+            Remove-Item -LiteralPath (Join-Path $guardDir 'relaunch') -ErrorAction SilentlyContinue
+            # The game's log goes on to the console (or the caller's file) and into game.log for the evidence.
+            $logWriter = New-Object System.IO.StreamWriter($gameLog, $false, (New-Object System.Text.UTF8Encoding($false)))
+            $logWriter.AutoFlush = $true
+            try {
+                & $exe run $gameExe --execute @titleTail 2>&1 | ForEach-Object { $line = "$_"; $logWriter.WriteLine($line); $line }
+                $code = $LASTEXITCODE
+            } finally {
+                $logWriter.Dispose()
+            }
+            if (Test-Path -LiteralPath (Join-Path $guardDir 'relaunch')) {
+                $again = $true
+                $position = Join-Path $guardDir 'position.txt'
+                if ($env:VICTORY_FREEZE_GUARD_RESUME -eq '1' -and (Test-Path -LiteralPath $position)) {
+                    Copy-Item -LiteralPath $position -Destination (Join-Path $guardDir 'resume.txt') -Force
+                }
+                Copy-Item -LiteralPath $gameLog -Destination (Join-Path $guardDir 'game.before-freeze.log') -Force
+                Write-Host 'Freeze guard: the game froze and was ended; starting it again...'
+            }
+        } else {
+            & $exe run $gameExe --execute @titleTail
+            $code = $LASTEXITCODE
+        }
+    } while ($again)
 } finally {
     $ErrorActionPreference = $prevErrorAction
+    if ($guard -and -not $guard.HasExited) { Stop-Process -Id $guard.Id -ErrorAction SilentlyContinue }
 }
-$launcherExit = $LASTEXITCODE
+$launcherExit = $code
 } finally {
     Get-ChildItem Env: | Where-Object { -not $envBefore.ContainsKey($_.Name) } |
         ForEach-Object { Remove-Item -LiteralPath "Env:$($_.Name)" -ErrorAction SilentlyContinue }

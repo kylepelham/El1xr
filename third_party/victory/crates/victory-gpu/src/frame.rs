@@ -85,6 +85,11 @@ pub(crate) fn restart(interval: Duration) {
     });
 }
 
+/// The clock's interval, once the title (or a restart) has set one.
+pub(crate) fn interval() -> Option<Duration> {
+    clock().as_ref().map(|c| c.interval)
+}
+
 /// (bootfast) Our clock started again from now at its own interval, after
 /// the last tick handed out: frame waits that did not sleep
 /// (`VICTORY_LOAD_UNPACED`) took ticks ahead of the clock, and paced again
@@ -218,6 +223,7 @@ pub(crate) extern "system" fn wait(
     WAITS[slot].fetch_add(1, Ordering::Relaxed);
     WAITS[4 + slot].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
     crate::boot_prof::paced(origin, started.elapsed().as_micros() as u64);
+    crate::pace_waits::frame_wait(origin, hr == S_OK, started.elapsed().as_micros() as u64);
     WAITS[8].fetch_max(u64::from(timeout_ms.min(100_000)), Ordering::Relaxed);
     #[cfg(all(windows, feature = "diagnostics"))]
     {

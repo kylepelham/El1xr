@@ -100,7 +100,9 @@ struct Seen {
     read: Vec<[f32; 4]>,
 }
 
-fn pass(host: &crate::host::Host, cast: bool, supported: bool, at: u64) -> Seen {
+/// `shader_first`: the placed shader view (and its texture) is made before
+/// the target's unordered view, the order batch 10 saw in game.
+fn pass(host: &crate::host::Host, cast: bool, supported: bool, at: u64, shader_first: bool) -> Seen {
     let was = (
         alias_cast::TEST_ON.replace(Some(cast)),
         alias_cast::TEST_SUPPORTED.replace(Some(supported)),
@@ -116,7 +118,6 @@ fn pass(host: &crate::host::Host, cast: bool, supported: bool, at: u64) -> Seen 
     let Some(View::Unordered(target, _, _)) = placed_texture(&uav) else {
         panic!("a placed unordered texture");
     };
-    assert!(make(&uav, heap.cpu(1)).and_then(|k| k.0).is_some());
     let mut srv = [0u32; 16];
     (srv[0], srv[1], srv[2], srv[5]) = (67, 4, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, 1);
     (srv[10], srv[11]) = (at as u32, (at >> 32) as u32);
@@ -124,10 +125,17 @@ fn pass(host: &crate::host::Host, cast: bool, supported: bool, at: u64) -> Seen 
     let Some(View::Shader(placed, _)) = placed_texture(&srv) else {
         panic!("a placed shader texture");
     };
+    let make_uav = || assert!(make(&uav, heap.cpu(1)).and_then(|k| k.0).is_some());
+    if !shader_first {
+        make_uav();
+    }
     assert!(
         make(&srv, heap.cpu(2)).and_then(|k| k.0).is_some(),
         "the shader view is made"
     );
+    if shader_first {
+        make_uav();
+    }
     let (target, placed) = (target as crate::object::This, placed as crate::object::This);
     assert_eq!(
         crate::resource::alias_of(placed).map(|h| h.get()),
@@ -343,7 +351,7 @@ fn a_castable_target_and_its_rgb9e5_view_are_one_texture_and_read_the_same_as_th
             .collect::<Vec<_>>()
     };
 
-    let off = pass(host, false, true, 0x7fed_6100_0000);
+    let off = pass(host, false, true, 0x7fed_6100_0000, false);
     assert!(
         !off.one_texture && !off.castable,
         "switch off: two textures, as before"
@@ -351,7 +359,7 @@ fn a_castable_target_and_its_rgb9e5_view_are_one_texture_and_read_the_same_as_th
     assert_eq!(off.counts, [0; 5], "switch off: nothing counted");
     assert_eq!(bits(&off.read), bits(&want), "switch off: the alias copy");
 
-    let on = pass(host, true, true, 0x7fed_6200_0000);
+    let on = pass(host, true, true, 0x7fed_6200_0000, false);
     assert!(on.castable, "the target is made castable");
     assert!(on.one_texture, "the placed view's texture is the target's");
     assert_eq!(
@@ -365,7 +373,7 @@ fn a_castable_target_and_its_rgb9e5_view_are_one_texture_and_read_the_same_as_th
         "switch on: read with no copy, the same floats"
     );
 
-    let refused = pass(host, true, false, 0x7fed_6300_0000);
+    let refused = pass(host, true, false, 0x7fed_6300_0000, false);
     assert!(
         !refused.one_texture && !refused.castable,
         "no relaxed casting: two textures"
@@ -380,6 +388,16 @@ fn a_castable_target_and_its_rgb9e5_view_are_one_texture_and_read_the_same_as_th
         bits(&want),
         "no relaxed casting: the alias copy"
     );
+    // The placed view's texture before the target's: the target is made
+    // first, castable, and shared (batch 10: 59 of 59 kept apart without).
+    let late = pass(host, true, true, 0x7fed_6400_0000, true);
+    assert!(late.castable && late.one_texture, "shader view first: still one texture");
+    assert_eq!(late.counts, [1, 1, 1, 0, 0], "shader view first: shared, copy left out");
+    assert_eq!(bits(&late.read), bits(&want), "shader view first: the same floats");
+    // Switch off in that order: two textures and the copy, as before.
+    let late_off = pass(host, false, true, 0x7fed_6500_0000, true);
+    assert!(!late_off.one_texture, "switch off, shader view first: two textures");
+    assert_eq!(bits(&late_off.read), bits(&want), "switch off, shader view first: the alias copy");
     if crate::host::on_warp() {
         crate::test_d3d12_debug::assert_clean(&host.device, "descriptor::host::alias_cast_tests");
     }

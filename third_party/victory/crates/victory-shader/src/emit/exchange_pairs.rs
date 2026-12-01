@@ -15,10 +15,18 @@
 //! trailing meeting, so what the blocks after it were lowered for stays true. A program the
 //! turns leave with as many meetings as before is lowered again without them, so it comes out
 //! as with the switch off.
+//!
+//! `VICTORY_EXCHANGE_PAIRS=2`: the set is chosen as the code runs, not as it is lowered. Each
+//! console wave keeps a parity (an `i32`, 0 or 1: the set its next exchange writes), flipped by
+//! every exchange and joined at each block's start by a phi, as `lowerer` mandy #2688
+//! (bobcatchris, GPL-3.0) double-buffers its exchange banks. Along any path the sets alternate,
+//! so no exchange needs its trailing meeting and no join or loop header needs one before its
+//! first exchange either: a loop with one exchange meets once a round, not twice. An exchange
+//! placed into a block lowered earlier uses that block's parity and keeps its trailing meeting.
 
 use std::collections::HashMap;
 
-use super::{Bin, Lower};
+use super::{Bin, Lower, V};
 
 /// Sets that may still be read: bit 0 the first, bit 1 the second.
 const BOTH: u8 = 3;
@@ -30,14 +38,34 @@ pub fn enabled() -> bool {
     if let Some(on) = TEST_PAIRS.get() {
         return on;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_EXCHANGE_PAIRS").is_ok_and(|v| v.trim() == "1"))
+    setting() > 0
+}
+
+/// Whether the set is a parity carried at run time (`VICTORY_EXCHANGE_PAIRS=2`).
+pub fn parity() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_PARITY.get() {
+        return on;
+    }
+    setting() == 2
+}
+
+fn setting() -> u8 {
+    static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_EXCHANGE_PAIRS").as_deref().map(str::trim) {
+        Ok("1") => 1,
+        Ok("2") => 2,
+        _ => 0,
+    })
 }
 
 #[cfg(test)]
 thread_local! {
     /// A test's choice for [`enabled`], for its thread only.
     pub(crate) static TEST_PAIRS: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+    /// A test's choice for [`parity`], for its thread only.
+    pub(crate) static TEST_PARITY: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
 }
 
@@ -57,14 +85,26 @@ pub(super) struct ExchangePairs {
     /// Meetings added where both sets may be unread, and trailing meetings left out.
     pub added: u32,
     pub saved: u32,
+    /// `VICTORY_EXCHANGE_PAIRS=2` ([`parity`]): the parity where the code lowered so far ends,
+    /// per IR block the phi at its start and the parity at its exit, and per emitted block
+    /// that ends an IR block its parity there.
+    dynamic: bool,
+    now: Option<V>,
+    starts: Vec<Option<V>>,
+    ends: Vec<Option<V>>,
+    tail_parity: HashMap<usize, V>,
 }
 
 impl ExchangePairs {
     pub(super) fn new(on: bool, stride: u32, blocks: usize) -> Self {
+        let dynamic = on && parity();
         Self {
             on,
             stride,
             exits: if on { vec![None; blocks] } else { Vec::new() },
+            dynamic,
+            starts: if dynamic { vec![None; blocks] } else { Vec::new() },
+            ends: if dynamic { vec![None; blocks] } else { Vec::new() },
             ..Self::default()
         }
     }
@@ -77,6 +117,8 @@ pub(super) struct Turn {
     pub offset: u32,
     pub(super) set: u8,
     pub(super) current: bool,
+    /// With [`parity`]: the parity the exchange's set is.
+    parity: Option<V>,
 }
 
 impl Lower<'_> {
@@ -85,6 +127,17 @@ impl Lower<'_> {
     /// before it (the program's inputs) left.
     pub(super) fn exchange_entry(&mut self, b: usize) {
         if !self.xpairs.on {
+            return;
+        }
+        if self.xpairs.dynamic {
+            let now = if self.x.p.blocks[b].preds.is_empty() {
+                self.s.m.i32(0)
+            } else {
+                let phi = self.s.m.phi(self.cur, self.s.t.i32);
+                self.xpairs.starts[b] = Some(phi);
+                phi
+            };
+            self.xpairs.now = Some(now);
             return;
         }
         let mut reached = false;
@@ -107,6 +160,31 @@ impl Lower<'_> {
         }
         self.xpairs.exits[b] = Some(self.xpairs.unread);
         self.xpairs.tails.insert(self.cur, self.xpairs.unread);
+        if let Some(now) = self.xpairs.now.filter(|_| self.xpairs.dynamic) {
+            self.xpairs.ends[b] = Some(now);
+            self.xpairs.tail_parity.insert(self.cur, now);
+        }
+    }
+
+    /// With [`parity`], after every block is lowered: each block's parity phi joins its
+    /// predecessors' parities where they end.
+    pub(super) fn exchange_phis(&mut self) {
+        if !self.xpairs.dynamic {
+            return;
+        }
+        for b in 0..self.xpairs.starts.len() {
+            let Some(phi) = self.xpairs.starts[b] else {
+                continue;
+            };
+            let mut incoming = Vec::new();
+            for q in self.x.p.blocks[b].preds.clone() {
+                let Some(qb) = self.tail[q] else { continue };
+                let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
+                let v = self.xpairs.ends[q].unwrap_or_else(|| self.s.m.i32(0));
+                incoming.push((v, qb));
+            }
+            self.s.m.set_phi(phi, incoming);
+        }
     }
 
     /// Before an exchange's store in `at`: the block to store in (after one more meeting where
@@ -116,11 +194,24 @@ impl Lower<'_> {
             offset: 0,
             set: 0,
             current: false,
+            parity: None,
         };
         if !self.xpairs.on {
             return (at, off);
         }
         let current = at == self.cur;
+        if self.xpairs.dynamic {
+            let parity = if current {
+                self.xpairs.now
+            } else {
+                self.xpairs.tail_parity.get(&at).copied()
+            };
+            return match parity {
+                Some(p) => (at, Turn { current, parity: Some(p), ..off }),
+                // (a block whose parity is not known: a meeting, then either set)
+                None => (self.order_waves(at, self.reached_by_group()), off),
+            };
+        }
         let mut unread = if current {
             self.xpairs.unread
         } else {
@@ -137,12 +228,18 @@ impl Lower<'_> {
             offset: u32::from(set) * self.xpairs.stride,
             set,
             current,
+            parity: None,
         };
         (at, turn)
     }
 
     /// `pair` (the console wave's first exchange dword) moved to the turn's set.
     pub(super) fn exchange_set(&mut self, at: usize, pair: super::V, turn: Turn) -> super::V {
+        if let Some(p) = turn.parity {
+            let stride = self.s.m.i32(self.xpairs.stride);
+            let k = self.s.m.bin(at, Bin::Mul, p, stride);
+            return self.s.m.bin(at, Bin::Add, pair, k);
+        }
         if turn.offset == 0 {
             return pair;
         }
@@ -153,6 +250,12 @@ impl Lower<'_> {
     /// After the exchange's loads in `at`: its trailing meeting, unless the turns make it
     /// unneeded. The block the code goes on in.
     pub(super) fn exchange_done(&mut self, at: usize, turn: Turn) -> usize {
+        if let (Some(p), true) = (turn.parity, turn.current) {
+            let one = self.s.m.i32(1);
+            self.xpairs.now = Some(self.s.m.bin(at, Bin::Xor, p, one));
+            self.xpairs.saved += 1;
+            return at;
+        }
         if self.xpairs.on && turn.current {
             self.xpairs.unread = 1 << turn.set;
             self.xpairs.saved += 1;
@@ -220,6 +323,39 @@ mod tests {
     /// The console's lanes of wave `w` whose thread is below `x`.
     fn lanes(x: u32, w: u32) -> u32 {
         x.saturating_sub(64 * w).min(64)
+    }
+
+    /// A count in a loop of eight rounds (a scalar counter), summed: one exchange a round.
+    fn in_a_loop() -> NativeProgram {
+        let mut words = vec![
+            0xBE94_0380, // s_mov_b32 s20, 0
+            0xBE95_0380, // s_mov_b32 s21, 0
+        ];
+        let start = words.len();
+        words.extend_from_slice(&[
+            below(0),
+            count(16),
+            0x8015_1015, // s_add_u32 s21, s21, s16
+            0x8014_8114, // s_add_u32 s20, s20, 1
+            0xBF04_8814, // s_cmp_lt_i32 s20, 8
+        ]);
+        let rel = (start as isize - (words.len() as isize + 1)) as i16 as u16;
+        words.push(0xBF85_0000 | u32::from(rel)); // s_cbranch_scc1 to the count
+        words.extend_from_slice(&[
+            0xBE90_0315, // s_mov_b32 s16, s21
+            0xBE91_0380, // s_mov_b32 s17, 0
+            0xBE92_0380, // s_mov_b32 s18, 0
+        ]);
+        words.extend_from_slice(&STORE);
+        native_of(&words, true, 128)
+    }
+
+    /// [`lowered`] with the parity form (`VICTORY_EXCHANGE_PAIRS=2`).
+    fn lowered_parity(native: &NativeProgram) -> (HostShader, u32) {
+        let was = super::TEST_PARITY.replace(Some(true));
+        let out = lowered(native, true);
+        super::TEST_PARITY.set(was);
+        out
     }
 
     /// The program for a host of 32-lane waves with the turns on or off, and its group barriers.
@@ -344,6 +480,55 @@ mod tests {
                     };
                     assert_eq!(got, want, "{name}, s3 {s3}, threads below {s:?}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn exchanges_in_a_loop_meet_once_a_round_with_the_parity() {
+        let native = in_a_loop();
+        let (off, off_barriers) = lowered(&native, false);
+        let (_, sets_barriers) = lowered(&native, true);
+        let (on, on_barriers) = lowered_parity(&native);
+        assert!(on_barriers < off_barriers, "{on_barriers} meetings with the parity, {off_barriers} without");
+        assert!(on_barriers <= sets_barriers, "{on_barriers} with the parity, {sets_barriers} with sets chosen as lowered");
+        let _one = crate::emit::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        for s0 in [128u32, 40, 0, 64, 33, 127] {
+            let want: Vec<u32> = (0..128).map(|t| 8 * lanes(s0, t / 64)).collect();
+            for (name, shader) in [("off", &off), ("parity", &on)] {
+                let Some(got) = on_warp(shader, [s0, 0, 0, 0]) else {
+                    return;
+                };
+                assert_eq!(got, want, "{name}, threads below {s0}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_parity_counts_both_halves_in_a_row_and_out_of_step() {
+        let _one = crate::emit::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let (row, row_barriers) = lowered_parity(&in_a_row());
+        assert_eq!(lowered(&in_a_row(), false).1, row_barriers + 3, "one meeting fewer per exchange");
+        let (step, _) = lowered_parity(&out_of_step());
+        for s3 in [0u32, 1] {
+            for s in [[128, 128, 128], [40, 100, 70], [0, 64, 127], [33, 1, 96]] {
+                let want_row: Vec<u32> =
+                    (0..128).map(|t| lanes(s[0], t / 64) | lanes(s[1], t / 64) << 8 | lanes(s[2], t / 64) << 16).collect();
+                let want_step: Vec<u32> = (0..128)
+                    .map(|t| {
+                        let w = t / 64;
+                        let second = if s3 == 0 { 0 } else { lanes(s[1], w) };
+                        lanes(s[0], w) | second << 8 | lanes(s[2], w) << 16
+                    })
+                    .collect();
+                let Some(got) = on_warp(&row, [s[0], s[1], s[2], s3]) else {
+                    return;
+                };
+                assert_eq!(got, want_row, "in a row, threads below {s:?}");
+                let Some(got) = on_warp(&step, [s[0], s[1], s[2], s3]) else {
+                    return;
+                };
+                assert_eq!(got, want_step, "out of step, s3 {s3}, threads below {s:?}");
             }
         }
     }

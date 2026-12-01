@@ -72,7 +72,7 @@ pub(crate) fn start() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         let names = names();
-        if names.is_empty() {
+        if names.is_empty() && !crate::hot_code::on() {
             return;
         }
         for &name in names {
@@ -82,9 +82,10 @@ pub(crate) fn start() {
     });
 }
 
-/// A hot switch changed: the values translations take from now on.
-fn changed(_: &str) {
-    let now: Vec<(String, Option<String>)> = names()
+/// A hot switch changed (or the hot translator, `crate::hot_code`): the values translations take
+/// from now on.
+pub(crate) fn changed(_: &str) {
+    let mut now: Vec<(String, Option<String>)> = names()
         .iter()
         .map(|&n| (n.to_owned(), victory_core::settings::live_var(n)))
         .collect();
@@ -92,6 +93,9 @@ fn changed(_: &str) {
         .iter()
         .map(|&n| (n.to_owned(), std::env::var(n).ok()))
         .collect();
+    if let Some(id) = crate::hot_code::current_id() {
+        now.push((crate::hot_code::TRANSLATOR.to_owned(), Some(id)));
+    }
     let current = (now != launch).then(|| {
         let overlay = Overlay::new(now.clone());
         (key_of(&overlay), Arc::new(overlay))
@@ -267,6 +271,19 @@ static WORK: Condvar = Condvar::new();
 /// The hot threads.
 const THREADS: usize = 4;
 
+/// How many hot threads make variants now (`VICTORY_HOT_THREADS`, Live, 1 to 4; 4 unless set):
+/// fewer spread a generation's pipeline making over a longer time.
+fn threads() -> usize {
+    static N: victory_core::settings::Live = victory_core::settings::Live::new("VICTORY_HOT_THREADS", parse_threads);
+    N.get() as usize
+}
+
+fn parse_threads(value: Option<&str>) -> u64 {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(THREADS as u64, |n| n.clamp(1, THREADS as u64))
+}
+
 fn enqueue(job: Job) {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
@@ -274,7 +291,7 @@ fn enqueue(job: Job) {
             if let Err(e) = std::thread::Builder::new()
                 .name(format!("victory-hot-shaders-{i}"))
                 .stack_size(64 << 20)
-                .spawn(run)
+                .spawn(move || run(i))
             {
                 tracing::warn!(error = %e, "a hot shaders thread could not be started");
             }
@@ -285,7 +302,7 @@ fn enqueue(job: Job) {
     WORK.notify_one();
 }
 
-fn run() {
+fn run(index: usize) {
     crate::topology::pin_background("victory-hot-shaders");
     // SAFETY: a plain call on our own thread.
     unsafe {
@@ -296,10 +313,19 @@ fn run() {
         let job = {
             let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             loop {
-                if let Some(job) = q.pop_front() {
+                if index < threads()
+                    && let Some(job) = q.pop_front()
+                {
                     break job;
                 }
-                q = WORK.wait(q).unwrap_or_else(|e| e.into_inner());
+                q = if index < threads() {
+                    WORK.wait(q).unwrap_or_else(|e| e.into_inner())
+                } else {
+                    // parked by the cap: look again in a while (the cap is Live)
+                    WORK.wait_timeout(q, std::time::Duration::from_millis(500))
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0
+                };
             }
         };
         let began = std::time::Instant::now();
@@ -410,6 +436,22 @@ static STATS: Mutex<Stats> = Mutex::new(Stats {
     ms: 0,
     swaps: 0,
 });
+
+/// The current generation's figures (`crate::console`).
+pub(crate) fn stats_line() -> String {
+    let s = STATS.lock().unwrap_or_else(|e| e.into_inner());
+    format!(
+        "hot shaders: generation={} queued={} same_code={} made={} refused={} swapped={} ms={} translator={}",
+        s.generation,
+        s.queued,
+        s.outcomes[0],
+        s.outcomes[1],
+        s.outcomes[2],
+        s.swaps,
+        s.ms,
+        crate::hot_code::current_id().as_deref().unwrap_or("built-in")
+    )
+}
 
 /// A draw got a made variant in place of what it had.
 fn swapped(generation: u64) {

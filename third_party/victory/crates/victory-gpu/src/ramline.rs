@@ -252,8 +252,8 @@ fn sampler() {
                 mb(s.1),
                 mb(c.WorkingSetSize as u64),
                 started.elapsed().as_millis(),
-                mb(victory_core::heapcount::RUST_HEAP[0].load(Relaxed)),
-                mb(victory_core::heapcount::RUST_HEAP[1].load(Relaxed)),
+                mb(victory_core::heapcount::live()),
+                mb(victory_core::heapcount::peak()),
             );
             crate::commit_rest::log(&regions, c.PagefileUsage as u64, by_kind[3].0);
         });
@@ -358,9 +358,10 @@ pub(crate) fn log() {
     let (idle, idle_bytes) = crate::list::idle_pool();
     let allocators = crate::alloc_count::counts();
     let drops = [0, 1, 2].map(|i| crate::pipeline::DXIL_DROPS[i].load(Relaxed));
+    let keep = crate::pipeline::dxil_keep::line();
     tracing::info!(
         "ram line (shaders): containers {} {} MB, translations {} with host code {} MB kept (let go so far {} MB, \
-         brought back {}x {} MB; VICTORY_DROP_DXIL), pipeline library file {} MB; idle host lists {} (upload {} MB, \
+         brought back {}x {} MB in {} ms, {} within 60 s of their drop; VICTORY_DROP_DXIL; VICTORY_DXIL_KEEP_S {} kept {}), pipeline library file {} MB; idle host lists {} (upload {} MB, \
          destroyed by VICTORY_LIST_POOL_IDLE_S {}); rust heap {} MB; title bytes told written after view writes (VICTORY_DS_NOTIFY) {} MB; \
          command allocators alive {} (most {}, made {})",
         k[0],
@@ -370,11 +371,15 @@ pub(crate) fn log() {
         mb(drops[0]),
         drops[1],
         mb(drops[2]),
+        keep[0],
+        keep[1],
+        keep[3],
+        keep[2],
         mb(k[4]),
         idle,
         mb(idle_bytes),
         crate::list::TRIMMED_LISTS.load(Relaxed),
-        mb(victory_core::heapcount::RUST_HEAP[0].load(Relaxed)),
+        mb(victory_core::heapcount::live()),
         mb(crate::watch::NOTIFIED.swap(0, Relaxed)),
         allocators.0,
         allocators.2,

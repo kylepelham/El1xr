@@ -301,6 +301,18 @@ fn scene() -> (Scene, Vec<Vec<Case>>) {
     let ids2 = [8, bvh::NONE, 24, 0x1fff_fffc];
     box_nodes.push((s.add(nodes::box32(ids2, around), 32), 5));
     box_nodes.push((s.add(nodes::box16(ids2, around), 16), 4));
+    // Inverted boxes (min above max), as the title's builder leaves empty
+    // or collapsed slots: on every axis, on one axis, a point, and a whole
+    // box for comparison.
+    let inverted = [
+        [1.0, 1.0, 1.0, -1.0, -1.0, -1.0],
+        [-1.0, 1.0, -1.0, 1.0, -1.0, 1.0],
+        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        moved(UNIT, [0.0, 0.0, 3.0]),
+    ];
+    let ids3 = [0x2005, 0x200d, 0x2015, 0x201d];
+    box_nodes.push((s.add(nodes::box32(ids3, inverted), 32), 5));
+    box_nodes.push((s.add(nodes::box16(ids3, inverted), 16), 4));
     // Random boxes.
     for n in 0..6 {
         let boxes: [[f32; 6]; 4] = std::array::from_fn(|_| {
@@ -639,6 +651,31 @@ fn the_32_bit_node_test_over_title_memory_matches_the_reference_on_the_card() {
     run(false, descriptor, 0, true);
 }
 
+/// `VICTORY_BVH_WIDE=1` and `=2` (`lower::intersect::wide`): every node
+/// test above, NaN lanes, box growing and resident pages give the same
+/// dwords as the plain box test.
+#[test]
+fn the_wide_box_test_gives_the_same_dwords_on_the_card() {
+    use super::lower::intersect::wide::TEST_WIDE;
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_WIDE.set(None);
+        }
+    }
+    let _reset = Reset;
+    for v in [1, 2] {
+        TEST_WIDE.set(Some(v));
+        the_64_bit_node_test_in_a_host_buffer_matches_the_reference_on_the_card();
+        the_32_bit_node_test_in_a_host_buffer_matches_the_reference_on_the_card();
+        the_64_bit_node_test_over_title_memory_matches_the_reference_on_the_card();
+        the_32_bit_node_test_over_title_memory_matches_the_reference_on_the_card();
+        nan_and_bounds::nan_inactive_lanes_miss_boxes_and_triangles_without_clamping_nan_inverse();
+        nan_and_bounds::descriptor_box_grow_and_size_bounds_match_reference_on_gpu_and_warp();
+        residency::box_children_require_the_pages_containing_their_pointer_and_bounds();
+    }
+}
+
 #[test]
 fn a_descriptor_of_numbers_is_title_memory_read_through_the_directory() {
     for wide in [true, false] {
@@ -684,6 +721,82 @@ fn a_node_test_that_answers_no_hit_reads_nothing() {
         // And with it off again, as before.
         let (shader, _) = build(wide, WHOLE).expect("lowers through the directory");
         assert!(shader.root_srvs.contains(&super::SLOT_MEMORY));
+    }
+}
+
+/// `VICTORY_SHADOW_RAYS_BLOCKED=1` in a shadow ray program, with every ray a miss: a box
+/// enters the stand-in triangle, a triangle is hit just short of the ray's end, other kinds are
+/// missed, nothing is read; on the card as on WARP.
+#[test]
+fn a_shadow_program_node_test_answers_as_occluding_geometry_on_the_card() {
+    use super::shadow_blocked::{OCCLUDER, OCCLUDER_AT, TEST_ACTIVE};
+    let built = |wide| {
+        super::lower::intersect::TEST_NO_HIT.set(true);
+        TEST_ACTIVE.set(true);
+        let built = build(wide, Descriptor::Table);
+        TEST_ACTIVE.set(false);
+        super::lower::intersect::TEST_NO_HIT.set(false);
+        built.expect("lowers as occluding geometry")
+    };
+    let want = |case: &Case| -> [u32; 4] {
+        let Some((_, kind, ray)) = case else {
+            return BEFORE;
+        };
+        match kind & 7 {
+            4 | 5 => [OCCLUDER, bvh::NONE, bvh::NONE, bvh::NONE],
+            0..=3 => {
+                let t = ray.extent * OCCLUDER_AT;
+                let t = if t < 1e38 { t } else { 1e38 };
+                [t, 1.0, 0.25, 0.25].map(f32::to_bits)
+            }
+            _ => bvh::MISS.map(f32::to_bits),
+        }
+    };
+    let (scene, batches) = scene();
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for wide in [true, false] {
+        let (shader, _) = built(wide);
+        assert!(!shader.root_srvs.contains(&super::SLOT_MEMORY));
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let Ok(host) = Host::new(warp) else {
+                eprintln!("no SM 6.6 {label} device; skipped");
+                continue;
+            };
+            let (root, pso) = host
+                .compute_pipeline(&shader)
+                .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
+            for batch in batches.iter().take(2) {
+                let data = buffer(&scene, batch, u64::from(NODES));
+                let out = host
+                    .dispatch(
+                        &root,
+                        &pso,
+                        &Dispatch {
+                            roots: vec![(0, Root::Constants(vec![0; 5]))],
+                            views: &[
+                                View::Buffer {
+                                    data: &data,
+                                    stride: Stride::Raw,
+                                },
+                                View::RawUav(4 * THREADS),
+                            ],
+                            samplers: &[],
+                            groups: [1, 1, 1],
+                        },
+                    )
+                    .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+                for t in 0..THREADS as usize {
+                    let case = batch.get(t).cloned().flatten();
+                    assert_eq!(
+                        &out[0][4 * t..4 * t + 4],
+                        want(&case),
+                        "{label}, wide {wide}, thread {t}"
+                    );
+                }
+            }
+        }
     }
 }
 

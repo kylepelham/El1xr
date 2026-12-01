@@ -240,7 +240,7 @@ fn a_job_signals_its_fence_from_the_thread_on_a_card() {
     // SAFETY: the card runs what follows only once the gate opens.
     unsafe { host.queue.Wait(&gate, 1).unwrap() };
     let fence = 1u64 << 41;
-    let job = Job { host, card: None, lists: vec![list.list.cast().ok()], apart: None, fence, signalled: false };
+    let job = Job { host, card: None, lists: vec![list.list.cast().ok()], apart: None, fence, signalled: false, timeline: None, more: Vec::new() };
     assert!(s.hand_over(job).is_ok());
     s.wait_idle();
     // SAFETY: plain queries and our gate.
@@ -353,7 +353,7 @@ fn a_card_list_recorded_on_the_thread_writes_the_same_bytes() {
         }
         assert_eq!(card.is_some(), on_thread);
         let fence = (1u64 << 42) + k as u64;
-        let job = Job { host, card, lists: vec![prelude.1.cast().ok()], apart: None, fence, signalled: false };
+        let job = Job { host, card, lists: vec![prelude.1.cast().ok()], apart: None, fence, signalled: false, timeline: None, more: Vec::new() };
         assert!(s.hand_over(job).is_ok());
         s.wait_idle();
         host.wait_fence(fence);
@@ -495,4 +495,101 @@ fn a_ticket_waits_for_the_jobs_before_it_and_not_after() {
     let at = |what: &str| seen.iter().position(|s| s == what).unwrap();
     assert!(at("present") > at("signal 1"), "{seen:?}");
     assert!(at("present") < at("signal 4"), "the Present waited for the next frame's jobs: {seen:?}");
+}
+
+/// (`VICTORY_SEND_COALESCE`) On a card (WARP): jobs handed over behind one
+/// go in its call and every fence value is signalled; off, none is taken.
+#[test]
+fn jobs_taken_along_signal_every_value_on_a_card() {
+    use windows::core::Interface;
+    let Some(host) = Host::new_warp() else { return };
+    let host: &'static Host = Box::leak(Box::new(host));
+    let job = |fence: u64| {
+        let list = host.new_list().ok()?;
+        list.close();
+        Some(Job { host, card: None, lists: vec![list.list.cast().ok()], apart: None, fence, signalled: false, timeline: None, more: Vec::new() })
+    };
+    let base = 1u64 << 42;
+    let (Some(mut a), Some(b), Some(c), Some(d)) = (job(base), job(base + 1), job(base + 2), job(base + 1)) else {
+        return;
+    };
+    if std::env::var_os("VICTORY_SEND_COALESCE").is_none() {
+        let b = a.absorb(b).err().expect("off: nothing taken along");
+        victory_core::settings::set("VICTORY_SEND_COALESCE", "1").unwrap();
+        assert!(a.absorb(b).is_ok());
+    } else {
+        assert!(a.absorb(b).is_ok());
+    }
+    assert!(a.absorb(c).is_ok());
+    assert!(a.absorb(d).is_err(), "a value not above the last is not taken");
+    victory_core::settings::set("VICTORY_SEND_COALESCE", "").unwrap();
+    assert_eq!(a.absorbed(), 2);
+    a.run().unwrap();
+    host.wait_fence(base + 2);
+    // SAFETY: a plain query.
+    assert!(unsafe { host.fence.GetCompletedValue() } >= base + 2);
+    crate::test_d3d12_debug::assert_clean_queue(host.messages.as_ref(), "host_send_thread::coalesce");
+}
+
+/// (`VICTORY_SEND_WAIT_COUNTED`, second audit #7) A wait for a ticket counts as a waiter while
+/// it waits, so nothing handed over meanwhile joins a job it waits for.
+#[test]
+fn a_ticket_wait_counts_as_a_waiter_with_the_switch() {
+    if std::env::var_os("VICTORY_SEND_WAIT_COUNTED").is_some() {
+        return;
+    }
+    victory_core::settings::set("VICTORY_SEND_WAIT_COUNTED", "1").unwrap();
+    let s = sender();
+    let q = queue();
+    let mut slow = Fake::new(1, &q);
+    slow.sleep_ms = 200;
+    assert!(s.hand_over(slow).is_ok());
+    let ticket = s.handed();
+    let waiter = std::thread::spawn(move || s.wait_done(ticket));
+    let began = std::time::Instant::now();
+    let mut seen = 0;
+    while seen == 0 && !waiter.is_finished() && began.elapsed() < Duration::from_secs(5) {
+        seen = s.state.lock().unwrap().waiters;
+        std::thread::yield_now();
+    }
+    waiter.join().unwrap();
+    victory_core::settings::set("VICTORY_SEND_WAIT_COUNTED", "").unwrap();
+    assert_eq!(seen, 1, "the ticket wait was not counted");
+    assert_eq!(s.state.lock().unwrap().waiters, 0, "counted out when done");
+}
+
+/// (`VICTORY_PRESENT_TICKET`, `VICTORY_FETCH_TICKET`; speed audit round 5 #15, #5) With the
+/// switch on, a wait returns once the jobs handed over before it are done, not waiting for one
+/// handed over during the wait; with it off (and no tile batching) it waits for that one too.
+#[test]
+fn a_ticket_switch_waits_only_for_jobs_before_the_call() {
+    if crate::tiles::batch_send::on() || std::env::var_os("VICTORY_PRESENT_TICKET").is_some() {
+        return;
+    }
+    let switch = &super::PRESENT_TICKET;
+    let s = sender();
+    let q = queue();
+    s.wait_idle();
+    for (on, name) in [(true, "1"), (false, "")] {
+        victory_core::settings::set("VICTORY_PRESENT_TICKET", name).unwrap();
+        assert_eq!(switch.get_bool(), on);
+        let mut first = Fake::new(1, &q);
+        first.sleep_ms = 30;
+        assert!(s.hand_over(first).is_ok());
+        let later_q = q.clone();
+        let pusher = std::thread::spawn(move || {
+            while s.state.lock().unwrap().waiters == 0 {
+                std::thread::yield_now();
+            }
+            let mut later = Fake::new(2, &later_q);
+            later.sleep_ms = 150;
+            assert!(s.hand_over(later).is_ok());
+        });
+        s.wait_before(switch);
+        let waited_for_later = q.lock().unwrap().iter().any(|e| e == "signal 2");
+        pusher.join().unwrap();
+        s.wait_idle();
+        q.lock().unwrap().clear();
+        assert_eq!(waited_for_later, !on, "switch {on}");
+    }
 }

@@ -8,10 +8,12 @@
 //! * [`render_plan`]: the output resolution and upscaler quality mode, as switches.
 
 pub mod config;
+pub mod engine_abi;
 pub mod heapcount;
 pub mod live_resolution;
 pub mod logging;
 pub mod policy;
+pub mod quickresume;
 pub mod render_plan;
 pub mod settings;
 
@@ -22,6 +24,11 @@ pub use policy::{PolicyError, ensure_outside_repo};
 /// for a while: `victory-gpu`'s `load_rate`); the loader then gives the
 /// title its playing frame rate (`VICTORY_LOAD_FPS`, avatarmanz PR #449).
 pub static LOADING_OVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// (loadfast) Set at the title's first skin and decoration bake draw while
+/// `VICTORY_LOAD_FPS` holds the loading rate (`victory-gpu`'s
+/// `load_rate::bake_seen`): `VICTORY_LOAD_RUSH` ends there.
+pub static BAKE_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Set at the world's first frame (`victory-gpu`'s `load_rate::world_frame`): the start screens are
 /// behind, so `VICTORY_AUTO_A_UNTIL_WORLD=1` stops the auto-press of A (A is jump in the world).

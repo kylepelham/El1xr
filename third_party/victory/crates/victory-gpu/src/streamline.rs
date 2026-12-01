@@ -49,6 +49,11 @@ pub(crate) const DLSSG_MODE_ON: u32 = 1;
 /// `DLSSGMode::eDynamic`: Dynamic Multi Frame Generation (only with
 /// `DLSSGState::bIsDynamicMFGSupported`).
 pub(crate) const DLSSG_MODE_DYNAMIC: u32 = 3;
+/// `DLSSGFlags::eRequestVRAMEstimate`: `slDLSSGGetState` fills
+/// `estimatedVRAMUsageInBytes`.
+pub(crate) const DLSSG_FLAG_REQUEST_VRAM_ESTIMATE: u32 = 1 << 2;
+/// `DLSSGFlags::eShowOnlyInterpolatedFrame`: only generated frames are shown.
+pub(crate) const DLSSG_FLAG_SHOW_ONLY_INTERPOLATED: u32 = 1 << 0;
 pub(crate) const DLSSG_FLAG_RETAIN_RESOURCES_WHEN_OFF: u32 = 1 << 3;
 
 /// `sl::ReflexMode`.

@@ -2343,8 +2343,25 @@ fn a_format_load_read_as_halves_loads_the_integer() {
 
 #[test]
 fn v_mul_legacy_f32_treats_denormals_as_zero() {
+    v_mul_legacy_f32_cases(false);
+}
+
+/// `VICTORY_LEGACY_MUL_MIN=1`: the min-of-magnitudes zero test gives the same bits.
+#[test]
+fn v_mul_legacy_f32_min_test_matches() {
+    let off = build_valu_cs(&vop3(0x107, 0, vgpr(1), vgpr(2), vgpr(0)));
+    super::lower::halves::LEGACY_MUL_MIN_HERE.set(Some(true));
+    let on = build_valu_cs(&vop3(0x107, 0, vgpr(1), vgpr(2), vgpr(0)));
+    super::lower::halves::LEGACY_MUL_MIN_HERE.set(None);
+    assert_ne!(off.dxil, on.dxil, "the switch changes the translation");
+    v_mul_legacy_f32_cases(true);
+}
+
+fn v_mul_legacy_f32_cases(min_test: bool) {
     // v_mul_legacy_f32 v0, v1, v2 (VOP2 opcode 0x007 in its VOP3 encoding)
+    super::lower::halves::LEGACY_MUL_MIN_HERE.set(Some(min_test));
     let shader = build_valu_cs(&vop3(0x107, 0, vgpr(1), vgpr(2), vgpr(0)));
+    super::lower::halves::LEGACY_MUL_MIN_HERE.set(None);
     let f = f32::to_bits;
     let (denorm, neg_denorm, min_normal) = (0x0000_0001u32, 0x8040_0000u32, 0x0080_0000u32);
 
@@ -2361,6 +2378,12 @@ fn v_mul_legacy_f32_treats_denormals_as_zero() {
         // Ordinary products.
         (f(1.5), f(-4.0), f(-6.0)),
         (f(3.0), f(0.5), f(1.5)),
+        // A signed zero factor is +0; non-finite factors without a zero keep IEEE rules.
+        (f(-0.0), f(-3.0), f(0.0)),
+        (f(-3.0), f(0.0), f(0.0)),
+        (f(f32::INFINITY), f(-2.0), f(f32::NEG_INFINITY)),
+        (f(f32::NEG_INFINITY), min_normal, f(f32::NEG_INFINITY)),
+        (f(0.0), denorm, f(0.0)),
     ];
 
     let inputs: Vec<[u32; 4]> = cases.iter().map(|&(a, b, _)| [a, b, 0, 0]).collect();
@@ -2529,6 +2552,32 @@ fn legacy_multiply_adds_fuse_their_product_and_flush_their_sources() {
 /// Squaring (`a == b`) and constant zero factors in `v_mul_legacy_f32` and
 /// `v_mad_legacy_f32` preserve `+0.0`, `-0.0`, subnormals, `±inf`, and `NaN`
 /// with the plain product/fma fast paths.
+#[test]
+fn fast_legacy_mul_drops_guard_chains_and_validates() {
+    use crate::emit::lower::halves::TEST_FAST_LEGACY_MUL;
+    let off_mul = build_valu_cs(&[vop2(0x07, 0, vgpr(1), 2)]);
+    let off_mad = build_valu_cs(&vop3(0x140, 0, vgpr(1), vgpr(2), vgpr(3)));
+
+    TEST_FAST_LEGACY_MUL.with(|c| c.set(Some(true)));
+    let on_mul = build_valu_cs(&[vop2(0x07, 0, vgpr(1), 2)]);
+    let on_mad = build_valu_cs(&vop3(0x140, 0, vgpr(1), vgpr(2), vgpr(3)));
+    TEST_FAST_LEGACY_MUL.with(|c| c.set(None));
+
+    // Fast path strips the denorm-flush & zero-guard select chains (build_valu_cs already runs Validator).
+    assert!(
+        on_mul.dxil.len() < off_mul.dxil.len(),
+        "fast legacy mul should shrink DXIL: {} vs {}",
+        on_mul.dxil.len(),
+        off_mul.dxil.len()
+    );
+    assert!(
+        on_mad.dxil.len() < off_mad.dxil.len(),
+        "fast legacy mad should shrink DXIL: {} vs {}",
+        on_mad.dxil.len(),
+        off_mad.dxil.len()
+    );
+}
+
 #[test]
 fn legacy_square_and_zero_fastpaths_match_full_semantics() {
     let mul_sq = build_valu_cs(&[vop2(0x07, 0, vgpr(1), 1)]);

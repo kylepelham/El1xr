@@ -4,14 +4,20 @@
 //! the user's cache directory (outside the repository).
 
 mod census;
+#[cfg(windows)]
+mod guard;
 mod inspect;
 #[cfg(windows)]
 mod live_hooks;
 mod live_res;
+#[cfg(all(windows, not(victory_engine)))]
+mod engine_shell;
 mod run;
 mod shader;
 mod translate;
 mod discord;
+mod dump_out;
+mod exit_code;
 
 /// Counts the Rust heap's live bytes and their peak for the resident line. Not in diagnostics
 /// builds, where `victory-gpu`'s allocator does the counting. With the `mimalloc` feature the
@@ -19,10 +25,13 @@ mod discord;
 #[cfg(not(feature = "diagnostics"))]
 struct Counting;
 
-#[cfg(all(not(feature = "diagnostics"), not(feature = "mimalloc")))]
+#[cfg(all(not(feature = "diagnostics"), not(feature = "mimalloc"), not(victory_engine)))]
 const INNER: std::alloc::System = std::alloc::System;
-#[cfg(all(not(feature = "diagnostics"), feature = "mimalloc"))]
+#[cfg(all(not(feature = "diagnostics"), feature = "mimalloc", not(victory_engine)))]
 const INNER: victory_gpu::heap::Chosen = victory_gpu::heap::Chosen;
+/// (quickresume #533) The engine DLL's blocks come from the shell exe's heap.
+#[cfg(all(not(feature = "diagnostics"), victory_engine))]
+const INNER: victory_core::engine_abi::ShellAlloc = victory_core::engine_abi::ShellAlloc;
 
 // SAFETY: every call goes to the inner allocator unchanged; only counters are kept beside it.
 #[cfg(not(feature = "diagnostics"))]
@@ -211,6 +220,20 @@ enum Command {
     },
     /// Show the resolved configuration and check it.
     Config,
+    /// (freezeguard #514) Watch the running game for freezes (`VICTORY_FREEZE_GUARD=1`) and hold
+    /// its kill key (`VICTORY_FREEZE_GUARD_KEY`); the launcher starts it beside the game.
+    Guard {
+        /// End with this process (the launcher).
+        #[arg(long)]
+        launcher: Option<u32>,
+        /// The game's log, for the evidence's last lines.
+        #[arg(long)]
+        log: Option<PathBuf>,
+        /// The guard's folder (default `VICTORY_FREEZE_GUARD_DIR`, else
+        /// `%LOCALAPPDATA%\victory\freezeguard`).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -245,16 +268,37 @@ unsafe impl Sync for SdkPath {}
 #[used]
 pub static D3D12SDKPath: SdkPath = SdkPath(b".\\D3D12\\\0".as_ptr());
 
+/// (quickresume #533, P1b step d) `victory_engine.dll` (`apps/victory-engine`, this source as a
+/// DLL): victory.exe runs it instead of its own code when `VICTORY_QUICKRESUME_ENGINE` asks
+/// (`engine_shell.rs`); the process's own command line; the exit code.
+#[cfg(victory_engine)]
+#[unsafe(no_mangle)]
+pub extern "C" fn victory_engine_main() -> i32 {
+    match main() {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("Error: {e:?}");
+            1
+        }
+    }
+}
+
 fn main() -> Result<()> {
+    // (quickresume #533) `VICTORY_QUICKRESUME_ENGINE` (environment only): the engine DLL does
+    // all the rest, the settings file included.
+    #[cfg(all(windows, not(victory_engine)))]
+    if let Some(dll) = engine_shell::asked() {
+        std::process::exit(engine_shell::run(&dll)?);
+    }
     // The user's settings file (`VICTORY_SETTINGS_FILE`), into the environment before any
     // thread starts or reads it; nothing without a file.
-    let settings = victory_core::settings::init();
+    let settings = victory_core::settings::init_with(victory_gpu::rt_budget::card_budget_mb);
     // (El1xr) `VICTORY_RESOLUTION` / `VICTORY_UPSCALE_QUALITY`: the output size and upscaler
     // quality as the switches that do them, into the environment too; nothing without them.
     // The file's values (also when the launcher copied them) give way to the plan.
     let from_file = victory_core::settings::from_file();
     let render_plan = victory_core::render_plan::derive_env(&from_file, victory_gpu::menu::primary_display_size);
-    // `VICTORY_HEAP_COUNT=1`: the Rust heap's live bytes for the resident line (off: it slowed loading).
+    // `VICTORY_HEAP_COUNT=1`: the Rust heap's live bytes for the resident line (sharded per thread).
     victory_core::heapcount::enable(std::env::var_os("VICTORY_HEAP_COUNT").is_some_and(|v| v == "1"));
     // (Neptune) Discord Rich Presence while a title runs (`discord.rs`).
     if std::env::args().nth(1).as_deref() == Some("run") {
@@ -345,13 +389,21 @@ fn main() -> Result<()> {
             let console = resolve_console(console, env_console.as_deref());
             let result = run::run(&exe, unimplemented, strict, execute, console, &title_args);
             // The process's own end, as `main`'s Result maps it: Ok is 0,
-            // Err is 1. A title that ends the process itself logs its own
-            // line and never returns here.
-            let code = if result.is_ok() { 0 } else { 1 };
+            // Err is 1; with `VICTORY_TITLE_EXIT_CODE=1` the title's own code. A
+            // title that ends the process itself logs its own line and never
+            // returns here.
+            let code = exit_code::code(&result, exit_code::on());
             tracing::info!("runtime exit: code {code}");
-            result
+            if code != 0 && result.is_ok() {
+                std::process::exit(code);
+            }
+            result.map(|_| ())
         }
         Command::Config => show_config(),
+        #[cfg(windows)]
+        Command::Guard { launcher, log, dir } => guard::run(launcher, log, dir),
+        #[cfg(not(windows))]
+        Command::Guard { .. } => anyhow::bail!("the freeze guard is Windows only"),
     }
 }
 

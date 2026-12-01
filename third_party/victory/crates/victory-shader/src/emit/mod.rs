@@ -102,6 +102,8 @@ mod descriptor_tests;
 #[cfg(all(test, windows))]
 mod typed_address_tests;
 #[cfg(all(test, windows))]
+mod table_cbv_apart_tests;
+#[cfg(all(test, windows))]
 mod uav_address_tests;
 #[cfg(all(test, windows))]
 mod diff_tests;
@@ -115,6 +117,7 @@ mod intersect_tests;
 mod glass_splice_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
+pub mod hot_abi;
 #[cfg(test)]
 pub mod host_tlas;
 mod idiom;
@@ -137,8 +140,11 @@ mod ray_query_warp_tests;
 mod rect;
 mod sampler;
 mod shader;
+mod shadow_blocked;
 mod shadow_raster;
+mod program_loop;
 mod store_hold;
+mod keep_inf;
 mod sync_full;
 mod face_lds;
 mod threading;
@@ -148,6 +154,8 @@ mod underwater;
 pub mod validator;
 #[cfg(all(test, windows))]
 mod quad_lod_tests;
+#[cfg(all(test, windows))]
+mod quad_perm_tests;
 #[cfg(all(test, windows))]
 mod shaderfix_tests;
 #[cfg(all(test, windows))]
@@ -160,6 +168,8 @@ mod waterfall_tests;
 mod wave32_nvidia_tests;
 #[cfg(all(test, windows))]
 mod wave64_tests;
+#[cfg(all(test, windows))]
+mod uav_order_tests;
 mod wave;
 mod water_tile_slots;
 
@@ -172,6 +182,7 @@ pub use link::{link_mesh, mesh_fits};
 pub use mesh_launch::{LAUNCH_SPACE, mesh_payload_bytes};
 pub use sampler::StaticSampler;
 pub use lower::set_host_max_wave;
+pub use lower::uav_order::{ordered_programs as uav_ordered_programs, take_ordered as uav_take_ordered};
 pub use lower::with_uniform_strict;
 pub use lower::pixel_mask::{PixelMask, with_pixel_mask};
 
@@ -189,19 +200,24 @@ pub fn position_row(dxil: &[u8]) -> Option<u32> {
 }
 pub use rect::rect_list_gs;
 pub use glass_splice::{GLASS_TRACE, Marker, native_glass};
-pub use shadow_splice::native_shadow;
+pub use shadow_splice::{native_first_hit, native_shadow};
+pub use ray_query::ray_guard;
+pub use lower::ray_share;
 pub use vbuffer_near::{native_vbuffer_near, native_vbuffer_near_level};
 pub use walk_splice::{native_shadow_auto, native_vbuffer, shadow_auto_binding};
 pub use shadow_patch::{ShadowBinding, shadow_binding};
 pub use miss_sky::miss_sky_key;
+pub use shadow_blocked::shadow_blocked_key;
 pub use shadow_raster::shadow_raster_key;
 pub use hit_only::with_rays_missed;
+pub use lower::table_cbv_apart::on as table_cbvs_apart;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY,
     SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TLAS, SLOT_TLAS_NEAR, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_VIEW_ADDRESS,
-    USER_GLASS_NATIVE, USER_SHADOW_BASE_FIRST, USER_SHADOW_BASE_SECOND, USER_THREAD_LIMIT, USER_VIEW_BIAS, constants_raw, set_title_view_limit, set_view_heap_limit,
+    USER_GLASS_NATIVE, USER_SHADOW_BASE_FIRST, USER_SHADOW_BASE_SECOND, USER_TABLE_CBV, USER_TABLE_KEPT, USER_THREAD_LIMIT, USER_VIEW_BIAS, constants_raw, set_title_view_limit, set_view_heap_limit,
     title_view_limit, view_heap_limit, REMAP_BASE, REMAP_LEN, SLOT_REMAP, set_title_remap_len,
     title_remap_len, FULL_REMAP, set_title_remap_full, title_remap_full, FAULT_DWORDS, FAULT_FLAG,
+    SLOT_MIRROR, MIRROR_SLOTS, MIRROR_FLAG, set_table_mirror, table_mirror,
     set_title_fault_slot, title_fault_slot, SLOT_VIEW_ADDRESSES, VIEW_ADDRESSES_COUNT,
     SLOT_BUFFER_RANGES, BUFFER_RANGES_COUNT, BUFFER_RANGE_DIRECT, USER_TABLE_SLOT, TABLE_SLOT_KEPT, NO_TABLE_SLOT,
     LOOP_CAP_PROGRAMS, SLOT_LOOP_CAP, USER_LOOP_CAP_ID, USER_PIXEL_MASK, quad_pixels, quad_place,
@@ -327,15 +343,27 @@ pub fn shader_opt() -> u32 {
 /// wave, view heap limit) and the settings above. The shader cache keys on
 /// this instead of on the whole executable, so a rebuild that leaves the
 /// translator alone keeps its translations. Call it after the device is made.
+/// Switches whose `0` translates as unset: keyed alike, so an OFF arm written `=0` finds the
+/// translations the launches without the switch made (batch 10: `VICTORY_NAN_SCRUB_BITS=0` and
+/// `VICTORY_UAV_ORDER=0` launches translated 2,900 shaders each the base cache held).
+const ZERO_IS_UNSET: [&str; 2] = ["VICTORY_NAN_SCRUB_BITS", "VICTORY_UAV_ORDER"];
+
+fn zero_is_unset(name: &str, value: &std::ffi::OsStr) -> bool {
+    ZERO_IS_UNSET.contains(&name) && value.to_str().is_some_and(|v| matches!(v.trim(), "" | "0"))
+}
+
 pub fn translation_fingerprint() -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(env!("VICTORY_SHADER_SOURCE_HASH").as_bytes());
     out.push(u8::from(cfg!(feature = "diagnostics")));
     out.push(u8::from(cfg!(debug_assertions)));
     // (hotswap) A translation under an overlay is keyed by the overlay's values.
-    let get = |name: &str| match crate::hot::var(name) {
-        Some(value) => Some(std::ffi::OsString::from(value.unwrap_or_default())),
-        None => std::env::var_os(name),
+    let get = |name: &str| {
+        let value = match crate::hot::var(name) {
+            Some(value) => Some(std::ffi::OsString::from(value.unwrap_or_default())),
+            None => std::env::var_os(name),
+        };
+        value.filter(|v| !zero_is_unset(name, v))
     };
     key_normal::switches(&mut out, get, key_normal::on());
     out.extend_from_slice(&lower::host_max_wave().to_le_bytes());
@@ -351,6 +379,9 @@ pub fn translation_fingerprint() -> Vec<u8> {
             out.extend_from_slice(b"title_fault_slot");
             out.extend_from_slice(&shader::title_fault_slot().to_le_bytes());
         }
+    }
+    if shader::table_mirror() {
+        out.extend_from_slice(b"table_mirror");
     }
     if shader::title_remap_len() != 0 {
         out.extend_from_slice(b"title_remap_len");
@@ -476,12 +507,18 @@ pub struct UserData {
 /// already translated came out changed (an extra evaluation in each), for
 /// the sake of 9 that did not translate.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    program_loop::with_container(container, || translate_held(container))
+}
+
+fn translate_held(container: &[u8]) -> Result<HostShader, ShaderError> {
     store_hold::with_container(container, || {
-        face_lds::with_container(container, || match translate_retried(container) {
-            Err(ShaderError::Unsupported { what, .. }) if what == lower::CONSTANT_MASK => {
-                structure::without_live_quads(|| translate_retried(container))
-            }
-            other => other,
+        keep_inf::with_container(container, || {
+            face_lds::with_container(container, || match translate_retried(container) {
+                Err(ShaderError::Unsupported { what, .. }) if what == lower::CONSTANT_MASK => {
+                    structure::without_live_quads(|| translate_retried(container))
+                }
+                other => other,
+            })
         })
     })
 }
@@ -497,7 +534,8 @@ fn translate_retried(container: &[u8]) -> Result<HostShader, ShaderError> {
 
 /// Brings a console program into the form this host translates, where one differs from the
 /// program as the title has it: on a host of 32-lane waves, with `VICTORY_WATER_TILE_SLOTS=1`,
-/// the water light's tile lists take a slot a lane ([`water_tile_slots`]). [`translate`] does
+/// the water light's tile lists take a slot a lane ([`water_tile_slots`]), and with
+/// `VICTORY_WATER_LOCAL_PLAIN=1` the tiles with lamps join the plain list. [`translate`] does
 /// this itself; a caller that parses the container and calls [`emit`] calls this first.
 /// Returns whether the program changed.
 pub fn host_form(c: &Container, native: &mut NativeProgram) -> bool {
@@ -515,10 +553,12 @@ pub fn host_form(c: &Container, native: &mut NativeProgram) -> bool {
     {
         return true;
     }
-    lower::host_max_wave() == 32
-        && c.digest == water_tile_slots::CONTAINER
-        && water_tile_slots::on()
-        && water_tile_slots::rewrite(native)
+    if lower::host_max_wave() != 32 || c.digest != water_tile_slots::CONTAINER {
+        return false;
+    }
+    let slots = water_tile_slots::on() && water_tile_slots::rewrite(native);
+    let plain = water_tile_slots::local_plain() && water_tile_slots::local_to_plain(native);
+    slots || plain
 }
 
 /// The part whose data holds a container's native programs, as the translator reads it: `DXIL`,
@@ -584,7 +624,9 @@ pub fn emit(
 ) -> Result<HostShader, ShaderError> {
     sync_full::with_container(c, || {
         shadow_raster::with_container(c, || {
-            miss_sky::with_container(c, || emit_listed(c, native, p, st, io, res))
+            shadow_blocked::with_container(c, || {
+                miss_sky::with_container(c, || emit_listed(c, native, p, st, io, res))
+            })
         })
     })
 }
@@ -839,6 +881,17 @@ pub fn defrag_lds_sites() -> (u32, u32) {
     lower::meet_lds_sites()
 }
 
+/// `VICTORY_SCENE_KERNEL_WIDE=1` (off by default; the launcher sets it): the one-wave scene
+/// kernels of [`is_scene_kernel`] take the wave-wide form while `VICTORY_WAVE_WIDE` is unset.
+/// That list came from DoubleGhosty/cool_fox `3c1f8bd4ff` (port 05769baa, 2026-11-26) with
+/// unit tests and DXIL validation only; no A/B in game proved it, so it is opt-in. Every
+/// launcher run since 2026-11-26 ran with it, and none of the device losses on record names
+/// these programs (runs 121-124 were `ptfx_CS_lightAtlas_Sprite`/`_Trail`, not in the list).
+pub fn scene_kernel_wide() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_SCENE_KERNEL_WIDE").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// One logical wave per group (64 threads), with a validated wave32 PSO on RTX.
 fn is_scene_kernel(io: &crate::native::StageIo, digest: [u8; 16]) -> bool {
     matches!(io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
@@ -991,7 +1044,7 @@ fn emit_forms(
         };
         let tree_wide =
             tree_cull::listed(threads, c.digest) && wide_option.as_ref().is_none_or(|v| v != "0");
-        let scene_kernel = is_scene_kernel(&native.io, c.digest)
+        let scene_kernel = scene_kernel_wide() && is_scene_kernel(&native.io, c.digest)
             || underwater::listed(threads, c.digest)
             || tree_wide;
         let wide_on = wide_option.as_ref().map_or(scene_kernel, |v| v == "1");
@@ -2360,7 +2413,8 @@ mod tests {
     /// Renderer port 5 (`VICTORY_PORT_CBV=1`): a table's constant buffer is
     /// read as raw bytes directly through its descriptor slot, at a constant
     /// and at a computed offset, and gives the dwords the constant buffer read
-    /// gives without the switch.
+    /// gives without the switch. With `VICTORY_CONST_WIDE_LOADS=1` too, the four dwords are one
+    /// load and the dwords the same.
     #[test]
     #[cfg(windows)]
     fn table_constant_buffers_read_as_raw_bytes_directly() {
@@ -2404,13 +2458,14 @@ mod tests {
             io: crate::native::StageIo::Cs(crate::native::ComputeIo { rsrc2: 5 << 1, threads: [1, 1, 1] }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
-        let lowered = |raw: bool| {
+        let lowered = |raw: bool, wide: bool| {
             super::shader::CONSTANTS_RAW_HERE.set(Some(raw));
+            super::shader::CONSTANTS_WIDE_HERE.set(Some(wide));
             let p = crate::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
             let res = crate::resource::track(&p, &native.layout, native.stage, None).unwrap();
             let io = crate::io::raise(&p, &native).unwrap();
             let st = crate::structure::structure(&p).unwrap();
-            let l = super::lower::lower(&super::lower::Parts {
+            let parts = super::lower::Parts {
                 native: &native,
                 p: &p,
                 st: &st,
@@ -2420,18 +2475,22 @@ mod tests {
                 outputs: Vec::new(),
                 prims: Vec::new(),
                 mesh_stride: 0,
-            })
-            .unwrap();
+            };
+            let l = super::lower::lower(&parts).unwrap();
             super::shader::CONSTANTS_RAW_HERE.set(None);
+            super::shader::CONSTANTS_WIDE_HERE.set(None);
             l
         };
-        let (before, after) = (lowered(false), lowered(true));
+        let (before, after, wide) = (lowered(false, false), lowered(true, false), lowered(true, true));
         assert_ne!(before.dxil, after.dxil, "the switch changes the translation");
+        // VICTORY_CONST_WIDE_LOADS=1: the x4 load is one raw load, not four.
+        assert_ne!(after.dxil, wide.dxil, "VICTORY_CONST_WIDE_LOADS changes the translation");
+        assert_eq!(before.dxil, lowered(false, true).dxil, "wide loads touch only raw constants");
         let data: Vec<u32> = (0..16u32).map(|i| 0x0101_0101u32.wrapping_mul(i + 3) ^ 0x4000_0000).collect();
         let s0 = 8u32;
         let want: Vec<u32> = vec![data[4], data[5], data[6], data[7], data[(s0 / 4) as usize]];
         let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-        for (raw, l) in [(false, before), (true, after)] {
+        for (raw, l) in [(false, before), (true, after), (true, wide)] {
             let mut dxil = l.dxil;
             if let Ok(mut v) = super::validator::Validator::load(super::validator::Validator::default_path().as_deref()) {
                 v.validate(&mut dxil).unwrap();
@@ -2869,6 +2928,42 @@ mod barycentric_tests {
         assert!(both != clamped && both != held_inf);
         assert_eq!(translated(false, false), plain);
         assert_eq!(HDR_MAX, 65024.0);
+    }
+
+    /// `0` keys as unset for the default-off switches listed, and for no other.
+    #[test]
+    fn zero_keys_as_unset_only_where_listed() {
+        let os = std::ffi::OsStr::new;
+        assert!(super::zero_is_unset("VICTORY_NAN_SCRUB_BITS", os("0")));
+        assert!(super::zero_is_unset("VICTORY_UAV_ORDER", os(" 0 ")));
+        assert!(!super::zero_is_unset("VICTORY_NAN_SCRUB_BITS", os("nan")));
+        assert!(!super::zero_is_unset("VICTORY_UAV_ORDER", os("1")));
+        assert!(!super::zero_is_unset("VICTORY_WAVE_PAIRS", os("0")));
+        assert!(!super::zero_is_unset("VICTORY_SCRUB_KEEP_INT", os("0")));
+    }
+
+    /// `VICTORY_NAN_SCRUB_BITS`: `1` and `nan` each translate the scrub to another program
+    /// than the float compare (and than each other), both valid; off, the one before.
+    #[test]
+    fn scrub_on_the_bits_when_asked() {
+        use lower::hdr_hold::{ScrubBits, TEST_SCRUB_BITS};
+        let [e0, e1] = exp_mrt0(2);
+        let words = [v_add_f32(2, 0, 1), e0, e1, 0xBF81_0000];
+        let translated = |set: ScrubBits| {
+            let was = TEST_SCRUB_BITS.replace(Some(set));
+            let shader = pixel(&words, PERSP_CENTER);
+            TEST_SCRUB_BITS.set(was);
+            let shader = shader.expect("the pixel program translates");
+            validate(&shader);
+            shader.dxil
+        };
+        let plain = translated(ScrubBits::Off);
+        let bits = translated(ScrubBits::Bits);
+        let nan = translated(ScrubBits::NanOnly);
+        assert_ne!(bits, plain, "the bit test changed nothing");
+        assert_ne!(nan, plain, "the NaN-only test changed nothing");
+        assert_ne!(nan, bits, "NaN-only and NaN-or-infinity translate alike");
+        assert_eq!(translated(ScrubBits::Off), plain);
     }
 
     /// Custom interpolation reads I and J (v0, v1 with PERSP_CENTER) as

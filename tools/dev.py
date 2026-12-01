@@ -25,6 +25,7 @@ from typing import Iterator, NamedTuple
 
 import dev_abab
 import dev_autovis
+import dev_console
 import dev_driver
 import dev_early
 import dev_gate
@@ -34,6 +35,7 @@ import dev_longrun
 import dev_look
 import dev_mlrun
 import dev_multilive
+import dev_pair
 import dev_profile
 import dev_png
 import dev_prewarm
@@ -50,6 +52,7 @@ import dev_until
 import dev_verdict
 import dev_window
 import dev_visual
+import dev_buildprofile
 import dev_warm
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -113,7 +116,8 @@ def read_log_text(path: Path) -> str:
 
 
 def resolve_game_dir(explicit: str | None) -> Path:
-    candidates = [explicit, os.environ.get("VICTORY_GAME_DIR"), "E:/Gta6/Game"]
+    # The game moved to C:/Gta6Game on 2026-12-01 (VICTORY_GAME_DIR); E:/Gta6/Game is the old place.
+    candidates = [explicit, os.environ.get("VICTORY_GAME_DIR"), "C:/Gta6Game", "E:/Gta6/Game"]
     for item in candidates:
         if not item:
             continue
@@ -275,13 +279,19 @@ def wait_for_game_room(name: str) -> float:
 
 @contextlib.contextmanager
 def _slot_with_room(name: str) -> Iterator[None]:
-    """One build slot, taken only while no game run is short of commit or RAM (rechecked once it is held:
-    a writer queued for a slot may get it while a game run starts)."""
+    """One build slot, taken only while no game run is short of commit or RAM and gpud is not waiting for free RAM
+    to launch (even with `builds_free`: the game wins RAM); rechecked once it is held: a writer queued for a slot may
+    get it while a game run starts."""
     tag = f"{JOB or 'main'}:{name}"
+    out = lambda line: print(line, flush=True)  # noqa: E731
+    began = time.monotonic()
     while True:
         wait_for_game_room(name)
+        left = max(0.0, dev_throttle.WANT_RAM_MAX_S - (time.monotonic() - began))
+        dev_throttle.wait_for_gpud_ram(LOCKS_DIR, name, out=out, max_s=left)
         with dev_throttle.build_slot(LOCKS_DIR, tag):
-            if builds_free() or dev_throttle.room_short(LOCKS_DIR / GPU_LOCK.name) is None:
+            room = builds_free() or dev_throttle.room_short(LOCKS_DIR / GPU_LOCK.name) is None
+            if room and (left <= 0 or dev_throttle.gpud_wants_ram(LOCKS_DIR) is None):
                 yield
                 return
         time.sleep(dev_throttle.COMMIT_POLL_S)
@@ -810,7 +820,9 @@ def parse_victory_log(text: str) -> dict[str, object]:
 def cmd_build(args: argparse.Namespace) -> int:
     rel_step = (
         "cargo build release",
-        ["cargo", "build", "--release", "-p", "victory", "--manifest-path", str(VICTORY_MANIFEST)],
+        # (quickresume #533) victory_engine.dll beside victory.exe: VICTORY_QUICKRESUME_ENGINE=1 runs it.
+        ["cargo", "build", "--release", "-p", "victory", "-p", "victory-engine", "--manifest-path",
+         str(VICTORY_MANIFEST)],
         REPO_ROOT,
     )
     diag_step = (
@@ -825,10 +837,12 @@ def cmd_build(args: argparse.Namespace) -> int:
         profile, steps = "both", [rel_step, diag_step]
     elif args.diag:
         profile, steps = "diag", [diag_step]
-    elif args.profile and args.profile != "release":
-        profile, steps = args.profile, [(
-            f"cargo build {args.profile}",
-            ["cargo", "build", "--profile", args.profile, "-p", "victory", "--manifest-path", str(VICTORY_MANIFEST)],
+    elif (chosen := args.profile or ("release" if args.release else dev_buildprofile.default_profile(REPO_ROOT))) != "release":
+        # (buildfast #534) a job worktree's default: release-dev (dev_buildprofile); victory_engine.dll as for release.
+        profile, steps = chosen, [(
+            f"cargo build {chosen}",
+            ["cargo", "build", "--profile", chosen, "-p", "victory", "-p", "victory-engine", "--manifest-path",
+             str(VICTORY_MANIFEST)],
             REPO_ROOT,
         )]
     else:
@@ -1239,28 +1253,123 @@ def cmd_gpud(args: argparse.Namespace) -> int:
         (SERVE_DIR / "stop").write_text("stop\n", encoding="utf-8")
         print("DEV gpud: stop asked: it ends after the request in hand (the game exits cleanly)")
         return 0
+    if args.reload_tools:
+        dev_serve.dirs(SERVE_DIR)
+        (SERVE_DIR / dev_gpud.RELOAD).write_text("reload\n", encoding="utf-8")
+        print("DEV gpud: reload asked: gpud starts again with the tools on disk at the next launch boundary "
+              "(the launch in hand and the queue are kept)")
+        return 0
     if args.bump:
         ok = dev_gpud.bump(SERVE_DIR, args.bump, args.priority)
         print(f"DEV gpud {'PASS' if ok else 'FAIL'} bump {args.bump}" + ("" if ok else " (not queued)"))
         return 0 if ok else 1
-    return dev_gpud.run_daemon(_ThisModule(), args)
+    return dev_gpud.run_reloading(lambda: dev_gpud.run_daemon(_ThisModule(), args), sys.argv,
+                                  out=lambda line: print(line, flush=True))
+
+
+def ask_profile(build: Path, head_time: float, asked: str | None) -> tuple[str, str | None]:
+    """(profile, why it cannot run) for `ask --build WORKTREE`: the asked one; without --profile the worktree's
+    `dev.py build` default (dev_buildprofile), else release when only that exe is up to date (buildfast #534)."""
+    if asked:
+        return asked, dev_gpud.stale_build(build, head_time, asked)
+    first = dev_buildprofile.default_profile(build)
+    why = dev_gpud.stale_build(build, head_time, first)
+    if why and first != "release" and dev_gpud.stale_build(build, head_time, "release") is None:
+        return "release", None
+    return first, why
 
 
 def _ask_session(args: argparse.Namespace) -> dict | None:
     times = dev_session.parse_times(args.snaps_at)
-    if not (args.build or args.save or args.restart or args.until or args.seconds or times):
+    if not (args.build or args.save or args.restart or args.until or args.seconds or times or args.pair
+            or getattr(args, "clean_exit", False)):
         return None
+    profile = getattr(args, "profile", None) or "release"
+    if profile != "release" and not (args.build and args.build != "train"):
+        raise dev_gpud.GpudError(f"--profile {profile}: only with --build WORKTREE (train runs gpud's own profile)")
     if args.build and args.build != "train":
         build = dev_gpud.build_dir(args.build)
         head = subprocess.run(["git", "-C", str(build), "log", "-1", "--format=%ct"], capture_output=True,
                               text=True).stdout.strip()
-        why = dev_gpud.stale_build(build, float(head) if head.isdigit() else 0.0)
+        profile, why = ask_profile(build, float(head) if head.isdigit() else 0.0, getattr(args, "profile", None))
         if why:
             raise dev_gpud.GpudError(f"--build {args.build}: {why}")
     return {"build": args.build or "train", "save": args.save or dev_serve.SERVE_SAVE,
             "restart": parse_overrides(args.restart), "until": args.until or "",
             "seconds": max(float(args.seconds or 0), dev_session.least_seconds(times)), **(
-                {"snaps_at": times} if times else {}), **({"at_boot": True} if getattr(args, "at_boot", False) else {})}
+                {"snaps_at": times} if times else {}), **({"at_boot": True} if getattr(args, "at_boot", False) else {}),
+            **({"clean_exit": True} if getattr(args, "clean_exit", False) else {}),
+            **({"profile": profile} if profile != "release" else {})}
+
+
+# Pinned by default for an fps question that places the player (2026-12-01: the same dock spot drew 3.7k-6.9k draws
+# a frame from one launch to the next, 13-19 fps): noon with the clock frozen, and a fixed heading when the teleport
+# gives none. The weather cannot be pinned on this build: `weather=` fails "not found: weather setter".
+PIN_TIME = "time=12:00;freeze=1"
+PIN_HEADING = 0.0
+
+
+def pin_scene(script: str | None) -> str | None:
+    """`script` with noon, a frozen clock and a heading added when it teleports and does not set them."""
+    if not script or not dev_serve.teleports(script):
+        return script
+    steps = [p.partition("@")[0].strip() for p in script.split(";") if p.strip()]
+    names = {s.split("=", 1)[0].strip().lower() for s in steps}
+    add = []
+    if "time" not in names:
+        add.append(PIN_TIME if not names & {"freeze", "pause"} else "time=12:00")
+    tele = [s for s in steps if s.split("=", 1)[0].strip().lower() in ("teleport", "tp")]
+    if "heading" not in names and "spot" not in names and all(len(s.split("=", 1)[1].split(",")) < 4 for s in tele):
+        add.append(f"heading={PIN_HEADING:g}")
+    return dev_trainer.join_scripts(script, ";".join(add)) if add else script
+
+
+def _pair_answer(pair_id: str) -> int:
+    """`ask --pair-result ID`: the pair's launches so far and its verdict (exit 2 while any is pending)."""
+    manifest = dev_pair.read_manifest(SERVE_DIR, pair_id)
+    if manifest is None:
+        print(f"DEV ask FAIL reason=no_pair id={pair_id} ({SERVE_DIR / 'pairs'} has no such pair)")
+        return 1
+    results = {x["id"]: dev_serve.read_json(SERVE_DIR / "results" / f"{x['id']}.json") for x in manifest["launches"]}
+    j = dev_pair.judge(manifest, results)
+    for line in dev_pair.lines(j):
+        print(f"  {line}")
+    v = j["verdict"]
+    ci = f" paired={v['mean_pct']:+.1f}%[{v['ci95_pct'][0]:+.1f},{v['ci95_pct'][1]:+.1f}]" if "ci95_pct" in v else ""
+    if j["pending"]:
+        print(f"DEV ask PENDING pair={pair_id} pending={len(j['pending'])}/{len(j['launches'])}")
+        return 2
+    print(f"DEV ask PASS pair={pair_id} {j['name']} verdict={v['verdict']}{ci}")
+    return 0
+
+
+def _ask_pair(args: argparse.Namespace, req: dict, alive: dict | None) -> int:
+    """`ask --pair`: queue the pair's launches (tools/dev_pair.py), then wait for them unless --submit."""
+    try:
+        reqs = dev_pair.requests(req, dev_pair.parse_spec(args.pair, args.launches))
+    except dev_pair.PairError as exc:
+        print(f"error: {exc}")
+        print("DEV ask FAIL reason=request")
+        return 1
+    if alive is not None and "pair" not in (alive.get("features") or []):
+        print(f"error: the running gpud (pid {alive.get('pid')}) predates --pair: it would merge the launches of one "
+              "arm. Ask the coordinator to deploy it.")
+        print("DEV ask FAIL reason=no_pair")
+        return 1
+    dev_pair.write_manifest(SERVE_DIR, reqs)
+    for r in reqs:
+        dev_serve.queue_request(SERVE_DIR, r)
+    pair_id = reqs[0]["id"]
+    if args.submit:
+        print(f"DEV ask SUBMITTED pair={pair_id} launches={len(reqs)} (collect with --pair-result {pair_id})")
+        print(pair_id)
+        return 0
+    for r in reqs:
+        print(f"DEV ask: queued {r['id']} ({r['pair']['arm']})", flush=True)
+        if dev_serve.wait_result(SERVE_DIR, r["id"], args.timeout, out=lambda line: print(line, flush=True)) is None:
+            print(f"DEV ask FAIL reason=no_answer id={r['id']}")
+            return 1
+    return _pair_answer(pair_id)
 
 
 def _print_answer(result: dict, rid: str, total: float | None) -> int:
@@ -1288,6 +1397,8 @@ def _print_answer(result: dict, rid: str, total: float | None) -> int:
 def cmd_ask(args: argparse.Namespace) -> int:
     """`dev.py ask`: queue one request for gpud (or `dev.py serve`) and wait for its answer; `--submit` returns at
     once with its id, `--wait ID` and `--result ID` collect it."""
+    if args.pair_result:
+        return _pair_answer(args.pair_result)
     if args.result:
         result = dev_serve.read_json(SERVE_DIR / "results" / f"{args.result}.json")
         if result is None:
@@ -1311,13 +1422,17 @@ def cmd_ask(args: argparse.Namespace) -> int:
         if args.spot:
             text = dev_trainer.spots_file().read_text(encoding="utf-8") if dev_trainer.spots_file().is_file() else None
             script = dev_trainer.join_scripts(dev_trainer.spot_script(args.spot, text, at=0.0), script)
+        fps_question = (args.measure > 0 and not args.no_measure) or args.abab or args.pair
+        if fps_question and not args.no_pin:
+            script = pin_scene(script)
         sets = parse_overrides(args.set)
         snap = args.snap or (not args.no_snap and not args.snaps)
         abab = None
         if args.abab:
             abab = dev_abab.parse_spec(args.abab, args.segments, args.segment_s)
             dev_abab.check_live(abab["name"], [dev_warm.apply_kinds(REPO_ROOT), dev_warm.apply_kinds(Path(args.train))])
-        req = dev_serve.make_request(JOB or "main", script, sets, args.steady, snap, args.measure, args.timeout,
+        req = dev_serve.make_request(JOB or "main", script, sets, args.steady, snap,
+                                     0.0 if args.no_measure else args.measure, args.timeout,
                                      settle=args.settle, priority=args.priority, unset=args.unset, snaps=args.snaps,
                                      grep=args.grep, session=_ask_session(args), abab=abab)
     except (ValueError, OSError) as exc:
@@ -1339,13 +1454,17 @@ def cmd_ask(args: argparse.Namespace) -> int:
         print("error: a session request (--build/--save/--restart/--until/--seconds) needs gpud, not `dev.py serve`")
         print("DEV ask FAIL reason=no_gpud")
         return 1
-    full = dev_serve.queue_full(SERVE_DIR, req["job"])
+    if getattr(args, "for_job", None):
+        req["for"] = args.for_job
+    full = dev_serve.queue_full(SERVE_DIR, req["job"], req.get("for"))
     if full:
         print(f"error: {full}")
         print("DEV ask FAIL reason=queue_full")
         return 1
     began = time.monotonic()
     try:
+        if args.pair:
+            return _ask_pair(args, req, alive)
         dev_serve.queue_request(SERVE_DIR, req)
     except dev_serve.UnsafeRequest as exc:
         print(f"error: {exc}")
@@ -1458,6 +1577,16 @@ def _quiet(args: argparse.Namespace, what: str) -> Iterator[None]:
     quiet = getattr(args, "quiet", False)
     tag = f"{JOB or 'main'}:{'quiet' if quiet else 'run'}-{what}"
     dev_throttle.resume_stale_builds(LOCKS_DIR, check_gpu_lock=False, out=lambda line: print(line, flush=True))
+    if dev_throttle.split_ccd() and not quiet:
+        # Opt-in (ANYXBOXX_SPLIT_CCD=1): the game on the V-cache CCD, builds and tools on the other at their own
+        # priority, even with builds free: writers keep building, on cores the game does not use.
+        vcache, others = dev_throttle.ccd_cpus()
+        with dev_throttle.game_on_vcache(cpus=vcache) as mine, \
+                dev_throttle.builds_aside(cpus=others, lower=False) as aside:
+            print(f"DEV {what}: split CCDs: the game on CPUs {mine[0]}-{mine[-1]}, {aside} builds/tools on "
+                  f"{others[0]}-{others[-1]}", flush=True)
+            yield
+        return
     if builds_free():
         print(f"DEV {what}: builds free: builds and tests left running beside the game", flush=True)
         yield
@@ -1723,9 +1852,9 @@ def write_verdict(
 def train_verdict(plan: dev_train.Plan, done: dict[int, dict[str, object]], train_dir: Path) -> int:
     text, rows, sources = write_verdict(plan, done, train_dir)
     print(text, end="")
-    counts = {v: sum(1 for r in rows if r["verdict"] == v) for v in ("KEEP", "DROP", "INCONCLUSIVE")}
+    counts = {v: sum(1 for r in rows if r["verdict"] == v) for v in ("KEEP", "DROP", "INCONCLUSIVE", "INVALID")}
     print(f"DEV train-verdict PASS rows={len(rows)} keep={counts['KEEP']} drop={counts['DROP']} "
-          f"inconclusive={counts['INCONCLUSIVE']} floors={'repeats' if sources else 'defaults'} "
+          f"inconclusive={counts['INCONCLUSIVE']} invalid={counts['INVALID']} floors={'repeats' if sources else 'defaults'} "
           f"verdict={train_dir / 'verdict.md'} (suggestions)")
     return 0
 
@@ -2106,6 +2235,18 @@ def train_quick(plan: dev_train.Plan, done: dict[int, dict[str, object]], train_
     return 0 if record["ok"] else 1
 
 
+def cmd_live_console(args: argparse.Namespace) -> int:
+    """`live "<cmd>"`: one line of the game's live console (hotswap #457, `tools/dev_console.py`)."""
+    try:
+        ok, lines = dev_console.ask(SERVE_DIR, args.cmd, args.write, args.timeout)
+    except (ValueError, OSError) as exc:
+        ok, lines = False, [str(exc)]
+    for line in lines:
+        print(line)
+    print(_dev_line("live", ok, {}))
+    return 0 if ok else 1
+
+
 def cmd_look(args: argparse.Namespace) -> int:
     """`look PLAN ARM`: one screen of an arm against the baseline (numbers, greps, visual sheets, verdict)."""
     try:
@@ -2373,7 +2514,7 @@ def build_parser() -> argparse.ArgumentParser:
     grp.add_argument("--both", action="store_true", help="Build both release and diag profiles.")
     grp.add_argument(
         "--profile", choices=dev_warm.RELEASE_PROFILES,
-        help="Build this release-family profile (release-lto: fat LTO, one codegen unit; target/release-lto).",
+        help="Build this release-family profile (release-lto: fat LTO, one codegen unit; release-dev: incremental, 256 codegen units, lto off, rebuilds a one-line change in seconds; target/<profile>). Default: release-dev in a job worktree, release in train/next/stage and Kyle's checkout (tools/dev_buildprofile.py); --release forces release.",
     )
     p_build.set_defaults(func=cmd_build)
 
@@ -2471,7 +2612,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_ask.add_argument("--snap", action="store_true", help="One PNG once steady (the default; --no-snap for none).")
     p_ask.add_argument("--no-snap", action="store_true", help="No PNG: every request answers with one as proof unless this is given.")
-    p_ask.add_argument("--measure", type=float, default=0.0, metavar="S", help="Measure S s of pacing windows.")
+    p_ask.add_argument("--measure", type=float, default=0.0, metavar="S",
+                       help="Measure S s of pacing windows (none unless given: a visual or diag question needs none).")
+    p_ask.add_argument("--no-pin", action="store_true",
+                       help="An fps question (--measure/--abab/--pair) that teleports gets time=12:00;freeze=1 and "
+                            "heading=0 unless its script sets them; this leaves them out.")
+    p_ask.add_argument("--no-measure", action="store_true",
+                       help="No measure phase, even with --measure (for wrappers that add one; SPEED.md 4).")
     p_ask.add_argument("--timeout", type=float, default=900.0, help="Give up after this long (queue wait included).")
     p_ask.add_argument("--submit", action="store_true", help="Queue it and print its id at once (no waiting).")
     p_ask.add_argument("--wait", metavar="ID", help="Wait for a submitted request's answer (--timeout).")
@@ -2484,11 +2631,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_ask.add_argument("--grep", metavar="REGEX", help="Return the game-log lines matching it while the request ran.")
     p_ask.add_argument("--build", metavar="train|WORKTREE",
                        help="Session request: launch this build (train, or a worktree path, built first).")
+    p_ask.add_argument("--profile", choices=dev_warm.RELEASE_PROFILES,
+                       help="With --build WORKTREE: launch its target/<profile>/victory.exe (default: the "
+                            "worktree's `dev.py build` default, release-dev in a job worktree, or release when "
+                            "only that exe is up to date).")
     p_ask.add_argument("--save", help="Session request: launch on this save (AnyXboxX-coord/saves/<name>).")
     p_ask.add_argument("--restart", action="append", default=[], metavar="K=V",
                        help="Session request: a restart-only or shader-key switch for its launch.")
     p_ask.add_argument("--until", metavar="EVENT[+S]", help="Session request: keep the launch until world/steady(+S).")
     p_ask.add_argument("--seconds", type=float, default=0.0, help="Session request: keep the launch at least S s.")
+    p_ask.add_argument("--for", dest="for_job", metavar="JOB",
+                       help="(coordinator) Ask on JOB's behalf: shown in --status and capped at 4 queued per JOB.")
+    p_ask.add_argument("--clean-exit", action="store_true",
+                       help="Session request: its launch ends by the game's own exit (teardown, ~6 s), not killed once "
+                            "the pipeline library is saved; for questions about the exit itself.")
     p_ask.add_argument("--at-boot", action="store_true",
                        help="Session request: keep every --restart switch at boot (gpud otherwise sets the Live ones per "
                             "request, sharing the launch, when the request measures; tools/dev_fold.py).")
@@ -2498,16 +2654,26 @@ def build_parser() -> argparse.ArgumentParser:
                        help="One-request ABAB of a Live switch: one teleport and settle, then --segments segments of "
                             "--segment-s s, the switch A, B, A, B, ...; each segment measured and snapped "
                             "(tools/dev_abab.py). A|B when a value holds commas.")
-    p_ask.add_argument("--segments", type=int, default=dev_abab.SEGMENTS, help="With --abab: how many segments (4).")
+    p_ask.add_argument("--segments", type=int, default=dev_abab.SEGMENTS, help="With --abab: how many segments (6, plus a warm-up when not settled, plus 2 when the verdict is undecided by noise).")
     p_ask.add_argument("--segment-s", type=float, default=dev_abab.SEGMENT_S,
-                       help="With --abab: each segment's seconds (20; the first 5 s after a change are not measured).")
+                       help="With --abab: each segment's seconds (12; fps from the card clock 2 s after a change, pacing windows from 5 s).")
     p_ask.add_argument("--train", default=str(dev_gpud.DEFAULT_TRAIN),
                        help="With --abab: the train worktree whose settings table also tells Live switches.")
+    p_ask.add_argument("--pair", metavar="VICTORY_X=A,B",
+                       help="OFF/ON of a restart-only or shader-key switch over launches of its own: a warm-up launch "
+                            "with B, then --launches launches in ABBA order, each measured (--measure); judged by "
+                            "--pair-result (tools/dev_pair.py).")
+    p_ask.add_argument("--launches", type=int, default=dev_pair.LAUNCHES,
+                       help="With --pair: judged launches, even, 2 to 8 (4: A B B A), after the warm-up.")
+    p_ask.add_argument("--pair-result", metavar="ID", help="A --pair's launches so far and its verdict (exit 2: pending).")
     p_ask.set_defaults(func=cmd_ask)
 
     p_gpud = sub.add_parser("gpud", help="The one GPU owner: serves `dev.py ask` requests (tools/dev_gpud.py).")
     p_gpud.add_argument("--status", action="store_true", help="Session, build, queue with ETAs, last results.")
     p_gpud.add_argument("--stop", action="store_true", help="Ask the running gpud to stop after the request in hand.")
+    p_gpud.add_argument("--reload-tools", action="store_true",
+                        help="Ask the running gpud to start again with the tools on disk at its next launch boundary "
+                             "(a tools-only deploy; no session cut, queue kept).")
     p_gpud.add_argument("--bump", metavar="ID", help="Move a queued request ahead of all (or to --priority).")
     p_gpud.add_argument("--priority", choices=dev_gpud.PRIORITIES, help="With --bump: this class instead.")
     p_gpud.add_argument("--train", default=str(dev_gpud.DEFAULT_TRAIN), help="The train worktree (base session build).")
@@ -2517,8 +2683,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_gpud.add_argument("--group-cap-s", type=float, default=900.0, help="A group session's cap beyond its seconds.")
     p_gpud.add_argument("--lock-wait-s", type=float, default=4 * 3600.0, help="Wait this long for the gpu file lock.")
     p_gpud.add_argument("--ready-s", type=float, default=dev_serve.READY_S, help="As serve --ready-s.")
+    p_gpud.add_argument("--group-hold-s", type=float, default=dev_gpud.GROUP_HOLD_S,
+                        help=f"Hold a group launch until it has {dev_gpud.GROUP_MIN} requests, its jobs can add no more, "
+                             "or its oldest has waited this long (0: launch at once).")
     p_gpud.add_argument("--no-fold", action="store_true",
                         help="Launch every session request's restart set as asked (no Live switch set per request).")
+    p_gpud.add_argument("--measure-max-s", type=float, default=0.0,
+                        help="Measure a request at most this long (0: as asked); its answer says measure_capped.")
     p_gpud.add_argument("--no-same-spot", action="store_true",
                         help="Teleport and settle every request, even one placing the player where the last left them.")
     add_bench_args(p_gpud)
@@ -2592,7 +2763,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     mode.add_argument(
         "--verdict", action="store_true",
-        help="KEEP/DROP/INCONCLUSIVE per set (and live arm) against the baseline, with noise floors from same-set repeats.",
+        help="KEEP/DROP/INCONCLUSIVE/INVALID per set (and live arm) against the baseline, with noise floors from same-set repeats.",
     )
     mode.add_argument(
         "--all", action="store_true",
@@ -2634,6 +2805,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_train.add_argument("--game-dir", help="Game folder containing game_scarlett_master.exe.")
     p_train.set_defaults(func=cmd_train)
+
+    p_live = sub.add_parser(
+        "live",
+        help="One live console line to the running game (VICTORY_LIVE_CONSOLE=1): get, switches, peek, natives, counters.",
+    )
+    p_live.add_argument("cmd", help='The line, e.g. "peek image+0x1000 64", "natives 4f2", "counters".')
+    p_live.add_argument("--write", action="store_true", help="A line that changes the game (set, call); refused in a measure.")
+    p_live.add_argument("--timeout", type=float, default=dev_console.WAIT_S, help="Seconds to wait for the answer.")
+    p_live.set_defaults(func=cmd_live_console)
 
     p_look = sub.add_parser("look", help="One screen of a train arm against the baseline: numbers, greps, visual, verdict.")
     p_look.add_argument("plan", help="Plan file (.toml or .json).")
@@ -2703,7 +2883,16 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _safe_streams() -> None:
+    """Game-log lines (grep, menu hints) carry characters a cp1252 console cannot print: write them
+    as UTF-8 and replace what cannot be encoded rather than crash after the answer is in."""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
+
 def main(argv: list[str] | None = None) -> int:
+    _safe_streams()
     parser = build_parser()
     raw = sys.argv[1:] if argv is None else list(argv)
     args = parser.parse_args(normalize_argv(raw))

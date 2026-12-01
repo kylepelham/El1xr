@@ -21,6 +21,8 @@ use crate::host::host;
 mod launch;
 pub(crate) use launch::Launch;
 mod mesh_link;
+#[path = "host_mirror.rs"]
+mod mirror;
 mod state_bytes;
 
 /// A stream's graphics state, owned (the title's stream lives only for the
@@ -338,6 +340,10 @@ pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
     /// The root parameter of its user data, and its size in dwords.
     pub(crate) user_data: Option<(u32, u32)>,
+    /// (`VICTORY_TABLE_CBV_APART=1`) That parameter is a root constant buffer, not root
+    /// constants: the root signature would not fit in 64 dwords otherwise
+    /// (`super::fit_user_data`).
+    pub(crate) user_view: bool,
     /// Root parameters of its root views: (title root parameter, ours).
     pub(crate) root_cbvs: Vec<(u8, u32)>,
     pub(crate) root_srvs: Vec<(u8, u32)>,
@@ -429,7 +435,8 @@ impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader.
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
-        let made = Self::create(shaders, g);
+        let mirror = g.and_then(|g| mirror::unstenciled(g, shaders));
+        let made = Self::create(shaders, mirror.as_ref().or(g));
         if made.is_some() {
             // `VICTORY_DROP_DXIL=1`: the code was read to make the pipeline and is not needed again.
             shaders.iter().for_each(|s| s.release_dxil());
@@ -478,8 +485,11 @@ impl HostPipeline {
                 shaders,
             );
         }
-        for (s, _) in &stages {
-            s.translated()?;
+        {
+            let _part = super::boot_waits::part(super::boot_waits::TRANSLATE);
+            for (s, _) in &stages {
+                s.translated()?;
+            }
         }
         let host = host()?;
 
@@ -497,6 +507,7 @@ impl HostPipeline {
             let mut stage = Stage {
                 shader: shader.clone(),
                 user_data: None,
+                user_view: false,
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
@@ -546,6 +557,7 @@ impl HostPipeline {
                     } else {
                         slot == victory_shader::emit::SLOT_STRIDES
                             || slot == victory_shader::emit::SLOT_REMAP
+                            || slot == victory_shader::emit::SLOT_MIRROR
                             || slot == victory_shader::emit::SLOT_VIEW_ADDRESSES
                             || slot == victory_shader::emit::SLOT_BUFFER_RANGES
                             || slot == victory_shader::emit::SLOT_MEMORY
@@ -632,6 +644,7 @@ impl HostPipeline {
                     crate::draw::BAKE_PIXEL_SHADERS.contains(&s.shader.hash.as_str())
                         || crate::bake_name::extra(&s.shader)
                 });
+        super::fit_user_data::fit(&mut params, &mut bound);
         // (fxceless/victory-fork b1d777a) The launch stage's parameters after the
         // translated stages' (five root words); without them if over the limit.
         let mut launch_roots = (mesh.is_some() && crate::launch::on()).then(|| launch::add_params(&mut params));
@@ -653,10 +666,12 @@ impl HostPipeline {
                 }
             };
         // Held until the pipeline is made: the descriptions point into them.
+        let dxil_part = super::boot_waits::part(super::boot_waits::DXIL);
         let mut dxils: Vec<Arc<Vec<u8>>> = stages
             .iter()
             .map(|(s, _)| s.dxil())
             .collect::<Option<_>>()?;
+        drop(dxil_part);
         // `VICTORY_MESH_LINK=1`: a mesh program past 32 KiB of outputs, linked to its pixel program.
         if mesh.is_some()
             && let [(ms, _), (ps, _)] = &stages[..]

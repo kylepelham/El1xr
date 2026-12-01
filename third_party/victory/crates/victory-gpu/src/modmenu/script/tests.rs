@@ -69,6 +69,11 @@ struct Fake {
     /// Finder stages that run but find nothing.
     nothing: Vec<usize>,
     spot: Option<Result<String, String>>,
+    /// `cam=` steps handed to the pin, and the pin's answer.
+    cams: Vec<super::super::campin::Step>,
+    cam_line: Option<Result<String, String>>,
+    /// The spawn reports its outcome once seated (`vehicle_settled`).
+    early: bool,
 }
 
 impl Fake {
@@ -89,6 +94,9 @@ impl Fake {
             spawn_line: None,
             nothing: Vec::new(),
             spot: None,
+            cams: Vec::new(),
+            cam_line: None,
+            early: false,
         }
     }
 
@@ -203,6 +211,19 @@ impl World for Fake {
     }
     fn spot_written(&mut self) -> Option<Result<String, String>> {
         self.spot.take()
+    }
+    fn cam(&mut self, step: &super::super::campin::Step) {
+        self.cams.push(step.clone());
+        self.cam_line = match step {
+            super::super::campin::Step::Off => None,
+            _ => Some(Ok("pinned at cam=1".into())),
+        };
+    }
+    fn cam_line(&mut self) -> Option<Result<String, String>> {
+        self.cam_line.take()
+    }
+    fn vehicle_settled(&self, _: &Action) -> bool {
+        self.early && self.seated
     }
 }
 
@@ -672,6 +693,27 @@ fn without_a_seat_native_the_vehicle_still_spawns_and_says_why_it_is_empty() {
 }
 
 #[test]
+fn a_vehicle_step_ends_once_seated_with_vehicle_early_and_waits_its_settle_without() {
+    let ok_by = |early: bool, ticks: usize| {
+        let mut fake = Fake::new([true; 9]);
+        fake.early = early;
+        let (log, _) = run("vehicle=found@0;state@0", &mut fake, ticks);
+        log.iter()
+            .any(|l| l.contains("vehicle=found ok") && l.contains("seated in Test Car"))
+            && log.iter().any(|l| l.starts_with("trainer state:"))
+    };
+    assert!(
+        ok_by(true, 30),
+        "made and seated: the step and the next end within a few ticks"
+    );
+    assert!(
+        !ok_by(false, 300),
+        "the fixed settle (LOAD_TICKS * 6) still holds without it"
+    );
+    assert!(ok_by(false, 400));
+}
+
+#[test]
 fn probing_finders_run_only_when_allowed() {
     let mut has = [true; 9];
     has[1] = false;
@@ -835,4 +877,31 @@ fn appended_steps_run_after_the_rest_with_times_from_when_they_came() {
     }
     assert_eq!(log.iter().filter(|l| l.starts_with("trainer script: where ok")).count(), 2, "{log:?}");
     assert!(runner.exit && runner.done());
+}
+
+#[test]
+fn cam_steps_go_to_the_pin_and_read_its_line_back() {
+    use super::super::campin::{Pose, Step};
+    let mut fake = Fake::new([true; 9]);
+    let (log, sets) = run("cam=1,2,3,-10,0,90,40@0;cam=here@1;cam=off@2", &mut fake, 60);
+    assert!(sets.is_empty(), "the pin sets no trainer row: {sets:?}");
+    assert_eq!(
+        fake.cams,
+        [
+            Step::Pin(Pose { pos: [1.0, 2.0, 3.0], rot: [-10.0, 0.0, 90.0], fov: 40.0 }),
+            Step::Here,
+            Step::Off
+        ]
+    );
+    let ok = |s: &str| log.iter().any(|l| l.starts_with(s) && l.contains(" ok "));
+    assert!(ok("trainer script: cam=1,2,3,-10,0,90,40 ok"), "{log:?}");
+    assert!(ok("trainer script: cam=here ok"), "{log:?}");
+    assert!(ok("trainer script: cam=off ok"), "{log:?}");
+    assert!(parse("cam=1,2,3").is_err());
+}
+
+#[test]
+fn probing_is_live() {
+    assert_eq!(PROBE.name(), PROBE_VAR);
+    victory_core::settings::check_live(PROBE_VAR, "1", probe_wanted, false, true);
 }

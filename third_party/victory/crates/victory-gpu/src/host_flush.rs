@@ -7,6 +7,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
+#[path = "host_fanout.rs"]
+mod fanout;
+
 type HostCopy = ShadowBatch<Arc<crate::shadow::Shadow>>;
 
 /// Refresh steps this long or longer are cut into pieces of [`SPLIT_CHUNK`]
@@ -194,6 +197,26 @@ pub(super) fn refresh(copies: Vec<HostCopy>, wide: bool) {
 }
 
 fn refresh_wide(copies: Vec<HostCopy>) {
+    // (`VICTORY_FANOUT_LEARN`) Timed, and run here alone where fanning out lost.
+    let learn = fanout::Flush::start(&copies);
+    let learn = match learn {
+        Some(learn) if learn.inline() => {
+            for copy in copies {
+                copy.run();
+            }
+            learn.ran_inline();
+            return;
+        }
+        learn => learn,
+    };
+    let timer = learn.as_ref().map(fanout::Flush::timer);
+    refresh_wide_passes(copies, timer);
+    if let Some(learn) = learn {
+        learn.fanned();
+    }
+}
+
+fn refresh_wide_passes(copies: Vec<HostCopy>, timer: Option<fanout::Timer>) {
     let prof = crate::refresh_prof::on();
     let one_pass = super::one_pass::on();
     let small = SMALL_ALONE.get_bool();
@@ -217,6 +240,9 @@ fn refresh_wide(copies: Vec<HostCopy>) {
             let alone = Instant::now();
             for copy in pending {
                 copy.run();
+            }
+            if let Some(timer) = &timer {
+                timer.done(alone.elapsed());
             }
             let us = alone.elapsed().as_micros() as u64;
             add(F::AloneUs, us);
@@ -260,7 +286,9 @@ fn refresh_wide(copies: Vec<HostCopy>) {
         let keys = Arc::new(keys);
         let total = tasks.len();
         add(F::SplitUs, pass.elapsed().as_micros() as u64);
+        let timer = timer.clone();
         crate::shadow::wide_chunks(total, 1, move |start, end| {
+            let piece = timer.as_ref().map(|_| Instant::now());
             let mut copied = 0usize;
             let mut busy_us = 0u64;
             let mut max_us = 0u64;
@@ -316,6 +344,9 @@ fn refresh_wide(copies: Vec<HostCopy>) {
             }
             if busy_us > 0 {
                 task_done(busy_us, max_us, max_span);
+            }
+            if let (Some(timer), Some(piece)) = (&timer, piece) {
+                timer.done(piece.elapsed());
             }
         });
         let us = pass.elapsed().as_micros() as u64;
@@ -475,6 +506,8 @@ pub(super) fn log(frames: f64) {
     crate::shadow::run_lean::line(frames);
     super::send_thread::line(frames);
     super::card_rec::line(frames);
+    crate::texture::reinterpret::line(frames);
+    crate::texture::alias_cast::line(frames);
     crate::land_aside::line(frames);
     crate::refresh_prof::log(frames);
     crate::read_back_pool::line(frames);
@@ -490,6 +523,7 @@ pub(super) fn log(frames: f64) {
     crate::shadow::refresh_gaps::line(frames);
     super::scoped_flush::line(frames);
     super::refresh_runs::line(frames);
+    fanout::line(frames);
     crate::compare_apart::line(frames);
     crate::shadow::wide_wake::line(frames);
     crate::scratch_landing::line(frames);

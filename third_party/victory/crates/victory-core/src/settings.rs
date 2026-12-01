@@ -16,9 +16,12 @@
 //! read through a [`Live`] cell, which re-reads its value after [`set`].
 
 mod expert;
+pub mod shell;
 pub mod frame_gen;
 pub mod hot;
 pub mod ray_tracing;
+pub mod rt_budget;
+mod safe_defaults;
 pub mod schedule;
 mod table;
 
@@ -211,14 +214,23 @@ pub struct Loaded {
     pub problems: Vec<String>,
     /// What `VICTORY_RAY_TRACING=on` added ([`ray_tracing`]).
     pub ray_tracing: Option<String>,
+    /// What `VICTORY_RT_BUDGET_GUARD` decided ([`rt_budget`]).
+    pub rt_budget: Option<String>,
     /// What `VICTORY_FRAME_GEN=dlss` added ([`frame_gen`]).
     pub frame_gen: Option<String>,
+    /// The RTX 5090-safe defaults put into the environment ([`safe_defaults`]).
+    pub safe: Option<String>,
 }
 
 impl Loaded {
     /// The lines to log once logging is up; none when there was no file.
     pub fn lines(&self) -> Vec<String> {
-        let mut out: Vec<String> = self.ray_tracing.iter().chain(&self.frame_gen).cloned().collect();
+        let mut out: Vec<String> = (self.rt_budget.iter())
+            .chain(&self.ray_tracing)
+            .chain(&self.frame_gen)
+            .chain(&self.safe)
+            .cloned()
+            .collect();
         let Some(path) = &self.path else {
             return out;
         };
@@ -243,10 +255,30 @@ impl Loaded {
 
 /// Reads the settings file and puts its values into the environment for
 /// the settings the environment leaves unset, then what
-/// `VICTORY_RAY_TRACING=on` adds ([`ray_tracing`]). Call it first in `main`,
-/// before any thread starts. Without a file and that switch nothing changes.
+/// `VICTORY_RAY_TRACING=on` adds ([`ray_tracing`]), then the RTX 5090-safe defaults the
+/// environment leaves unset ([`safe_defaults`]). Call it first in `main`, before any thread
+/// starts.
 pub fn init() -> Loaded {
+    init_with(|| None)
+}
+
+/// [`init`], with `card_budget_mb` (the card's memory budget in MB) for
+/// `VICTORY_RT_BUDGET_GUARD` ([`rt_budget`]): asked only with the guard on
+/// and `VICTORY_RAY_TRACING=on`; on a card too small for it ray tracing is
+/// turned off before anything reads the environment.
+pub fn init_with(card_budget_mb: impl FnOnce() -> Option<u64>) -> Loaded {
     let mut loaded = read_file();
+    let verdict = rt_budget::judge(
+        rt_budget::guard_level() > 0,
+        ray_tracing::on(),
+        rt_budget::forced(),
+        card_budget_mb,
+    );
+    if let Some(rt_budget::Verdict::TooSmall(mb)) = verdict {
+        // SAFETY: as in `read_file`: first in `main`, before any other thread.
+        unsafe { std::env::set_var(ray_tracing::NAME, "off") };
+        rt_budget::set_fell_back(mb);
+    }
     let value = std::env::var(ray_tracing::NAME).ok();
     let native_allowed = ray_tracing::native_on();
     let added = ray_tracing::expansion_with_native(value.as_deref(), native_allowed, |name| {
@@ -257,6 +289,7 @@ pub fn init() -> Loaded {
         unsafe { std::env::set_var(name, v) };
     }
     loaded.ray_tracing = ray_tracing::line_with_native(value.as_deref(), native_allowed, &added);
+    loaded.rt_budget = verdict.map(rt_budget::line);
     let exe = std::env::current_exe().ok();
     let frame_gen = frame_gen::expansion(
         std::env::var(frame_gen::NAME).ok().as_deref(),
@@ -268,6 +301,12 @@ pub fn init() -> Loaded {
         unsafe { std::env::set_var(name, v) };
     }
     loaded.frame_gen = frame_gen::line(&frame_gen);
+    let safe = safe_defaults::missing(|name| std::env::var_os(name).is_some());
+    for (name, v) in &safe {
+        // SAFETY: as above.
+        unsafe { std::env::set_var(name, v) };
+    }
+    loaded.safe = safe_defaults::line(&safe);
     loaded
 }
 
@@ -300,7 +339,9 @@ fn read_file() -> Loaded {
         overridden,
         problems,
         ray_tracing: None,
+        rt_budget: None,
         frame_gen: None,
+        safe: None,
     };
     let mut s = store();
     s.start = file.clone();
@@ -395,7 +436,7 @@ pub fn launched(name: &str) -> Option<String> {
 /// [`launched`]. For a live setting that is the value in effect; for the
 /// others the one the next start takes.
 pub fn get(name: &str) -> Option<String> {
-    let changed = store().changed.get(name).cloned();
+    let changed = shell::changed(name);
     match changed {
         Some(v) if !v.is_empty() => Some(v),
         _ => launched(name),
@@ -408,7 +449,7 @@ fn live_value(name: &str) -> Option<String> {
     // A change of a setting that is not live waits for the next start, even when another
     // setting's change makes the cells read again.
     let changed = if apply_of(name) == Some(Apply::Live) {
-        store().changed.get(name).cloned()
+        shell::changed(name)
     } else {
         None
     };
@@ -438,6 +479,7 @@ pub fn apply_of(name: &str) -> Option<Apply> {
         || live_res
         || (hot::listed(name) && hot::on())
         || store().hooks.iter().any(|(n, _)| *n == name)
+        || shell::remote_hooked(name)
     {
         Some(Apply::Live)
     } else {
@@ -466,6 +508,14 @@ pub fn valid(kind: Kind, value: &str) -> bool {
 /// setting takes it within a frame or two (and its hooks run); the others
 /// at the next start ([`pending_restart`]). Kept in the file by [`save`].
 pub fn set(name: &str, value: &str) -> Result<Applied, SetError> {
+    if let Some(done) = shell::forward_set(name, value) {
+        return done;
+    }
+    set_here(name, value)
+}
+
+/// [`set`] in this copy's own store.
+fn set_here(name: &str, value: &str) -> Result<Applied, SetError> {
     let info = info(name).ok_or_else(|| SetError::Unknown(name.to_string()))?;
     if !value.is_empty() && !valid(info.kind, value) {
         return Err(SetError::Invalid {
@@ -491,7 +541,26 @@ pub fn set(name: &str, value: &str) -> Result<Applied, SetError> {
     for hook in hooks {
         hook(&now);
     }
+    shell::run_remote(name, &now);
     Ok(Applied::Now)
+}
+
+/// Runs this copy's hooks for `name` (the shell's `set` of an engine's hooked setting).
+fn run_local_hooks(name: &str, value: &str) {
+    let hooks: Vec<fn(&str)> = store()
+        .hooks
+        .iter()
+        .filter(|(n, _)| *n == name)
+        .map(|&(_, f)| f)
+        .collect();
+    for hook in hooks {
+        hook(value);
+    }
+}
+
+/// Every name this copy has a hook for.
+fn local_hook_names() -> Vec<&'static str> {
+    store().hooks.iter().map(|&(n, _)| n).collect()
 }
 
 /// Settings changed while running that wait for a restart.
@@ -516,6 +585,7 @@ pub fn pending_restart() -> Vec<&'static str> {
 /// such as the DLSS mode).
 pub fn on_change(name: &'static str, f: fn(&str)) {
     store().hooks.push((name, f));
+    shell::forward_hook(name);
 }
 
 /// Writes the settings file: the file's values with this run's changes on
@@ -615,14 +685,27 @@ impl Live {
 
     #[inline]
     pub fn get(&self) -> u64 {
-        let generation = GENERATION.load(Ordering::Acquire) + 1;
+        let generation = shell::generation() + 1;
         if self.seen.load(Ordering::Acquire) == generation {
             return self.bits.load(Ordering::Relaxed);
         }
         let bits = (self.parse)(live_value(self.name).as_deref());
+        self.keep(generation, bits);
+        bits
+    }
+
+    /// (auditfix #506) Keeps `bits`, parsed at `generation`, unless the cell already holds a
+    /// value of a later generation: a reader that parsed before a [`set`] and stores after
+    /// another reader stored the new value would otherwise leave the old value marked current,
+    /// and the change would not take. One keeper at a time, so `bits` and `seen` agree.
+    fn keep(&self, generation: u64, bits: u64) {
+        static KEEPING: Mutex<()> = Mutex::new(());
+        let _one = KEEPING.lock().unwrap_or_else(|e| e.into_inner());
+        if self.seen.load(Ordering::Relaxed) > generation {
+            return;
+        }
         self.bits.store(bits, Ordering::Relaxed);
         self.seen.store(generation, Ordering::Release);
-        bits
     }
 
     pub fn get_bool(&self) -> bool {
@@ -685,7 +768,7 @@ impl<T: Copy> Derived<T> {
     }
 
     pub fn get(&self) -> T {
-        let generation = GENERATION.load(Ordering::Acquire) + 1;
+        let generation = shell::generation() + 1;
         let mut value = self.value.lock().unwrap_or_else(|e| e.into_inner());
         if self.seen.load(Ordering::Relaxed) == generation
             && let Some(v) = *value

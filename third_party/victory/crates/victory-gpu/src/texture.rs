@@ -37,22 +37,28 @@ pub(crate) mod own_copy;
 mod partial_grown;
 mod partial_write_reread;
 #[cfg(all(test, windows))]
+mod alias_live_tests;
+#[cfg(all(test, windows))]
 mod inside_copy_tests;
 pub(crate) mod prepare;
 pub(crate) mod prepare_fenced;
 #[cfg(all(test, windows))]
 mod read_marks_tests;
 mod recheck_mips;
-mod reinterpret;
+pub(crate) mod reinterpret;
 pub(crate) mod settle_reread;
 mod short_remap;
 mod slice_len;
 mod stage_unlocked;
 pub(crate) mod staged_ask;
+pub(crate) mod stage_first;
+pub(crate) mod detile_retry;
 mod stale_audit;
 mod staging_flight;
 pub(crate) mod stream_ahead;
 pub(crate) mod take_by_table;
+pub(crate) mod written_shared;
+mod through_fits;
 mod through_unlocked;
 pub(crate) mod zero_skip;
 
@@ -163,7 +169,16 @@ static STAGING: Mutex<Option<HashMap<usize, Arc<Staging>>>> = Mutex::new(None);
 /// texture's layout first. No buffer when the formats copy texture to
 /// texture (`reinterpret::direct`).
 struct Through {
-    buffer: Option<ID3D12Resource>,
+    /// The buffer, made at the first copy through it ([`Through::buffer`]).
+    buffer: std::sync::OnceLock<ID3D12Resource>,
+    /// Its size and name.
+    bytes: u64,
+    name: String,
+    /// The formats are one: always texture to texture.
+    same: bool,
+    /// The formats copy texture to texture with `VICTORY_ALIAS_DIRECT`
+    /// (`reinterpret::direct`), read at each copy (the switch is Live).
+    reinterpret: bool,
     parts: Vec<(
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
@@ -174,6 +189,22 @@ struct Through {
 }
 
 impl Through {
+    /// Whether this copy goes texture to texture.
+    fn direct(&self) -> bool {
+        self.same || (self.reinterpret && reinterpret::on())
+    }
+
+    /// The buffer to copy through, made now if this is its first copy.
+    /// `None`: none could be made (the caller fills from title memory).
+    fn buffer(&self, host: &crate::host::Host) -> Option<&ID3D12Resource> {
+        if let Some(buffer) = self.buffer.get() {
+            return Some(buffer);
+        }
+        let buffer = host.uav_buffer(self.bytes)?;
+        crate::host::name(&buffer, || self.name.clone());
+        Some(self.buffer.get_or_init(|| buffer))
+    }
+
     /// The written texture's subresource that part `index` is copied from.
     fn from(&self, index: usize) -> usize {
         self.from_parts.as_ref().map_or(index, |p| p[index] as usize)
@@ -232,6 +263,19 @@ unsafe impl Sync for Through {}
 
 /// The copy buffers of [`alias`], by the placed view's texture.
 static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
+
+/// (`VICTORY_ALIAS_REFIT`) Drops the layouts kept for `view` if they were made for other textures
+/// than `from` and `to` are now (trustno1 #3776).
+fn through_fits_or_drop(map: &mut HashMap<usize, Arc<Through>>, view: usize, from: &ID3D12Resource, to: &ID3D12Resource) {
+    let Some(through) = map.get(&view) else { return };
+    // SAFETY: live textures.
+    let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
+    let direct = reinterpret::on() && reinterpret::direct(of_from.Format, of_to.Format);
+    if !through_fits::fits(&through.parts, !through.direct(), &of_from, &of_to, direct) {
+        through_fits::stale(view, &through.parts, &of_from, &of_to);
+        map.remove(&view);
+    }
+}
 
 /// Brings `placed`, the texture of a view the title placed in the memory
 /// of `source` in another format (`crate::resource::alias_of`), up to date
@@ -295,6 +339,9 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         through
     } else {
         let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
+        if through_fits::on() {
+            through_fits_or_drop(map.get_or_insert_with(HashMap::new), placed as usize, from, to);
+        }
         match map.get_or_insert_with(HashMap::new).get(&(placed as usize)) {
             Some(through) => through.clone(),
             None => {
@@ -356,21 +403,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 if bytes[0] == 0 || bytes[0] != bytes[1] || !alike {
                     return false;
                 }
-                let direct = reinterpret::on() && reinterpret::direct(of_from.Format, of_to.Format);
-                let buffer = if direct {
-                    None
-                } else {
-                    let Some(buffer) = host.uav_buffer(bytes[0]) else {
-                        return false;
-                    };
-                    crate::host::name(&buffer, || {
-                        format!(
-                            "alias copy {}x{} f{} to f{}",
-                            of_from.Width, of_from.Height, of_from.Format.0, of_to.Format.0
-                        )
-                    });
-                    Some(buffer)
-                };
+                let reinterpret = reinterpret::direct(of_from.Format, of_to.Format);
                 tracing::info!(
                     view = ?placed,
                     texture = ?source,
@@ -379,12 +412,20 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                     parts,
                     written_as = of_from.Format.0,
                     read_as = of_to.Format.0,
-                    direct = buffer.is_none(),
+                    reinterpret,
+                    direct = reinterpret && reinterpret::on(),
                     "a view placed in the memory of a texture the host writes, in another format: read from that texture by a copy on the host"
                 );
                 let [of_written, of_read] = rows;
                 let through = Arc::new(Through {
-                    buffer,
+                    buffer: std::sync::OnceLock::new(),
+                    bytes: bytes[0],
+                    name: format!(
+                        "alias copy {}x{} f{} to f{}",
+                        of_from.Width, of_from.Height, of_from.Format.0, of_to.Format.0
+                    ),
+                    same: false,
+                    reinterpret,
                     parts: of_written.into_iter().zip(of_read).collect(),
                     from_parts: None,
                 });
@@ -393,6 +434,12 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             }
         }
     };
+    // (`VICTORY_ALIAS_DIRECT` is Live: the path is picked at each copy.)
+    let direct = through.direct();
+    let buffer = if direct { None } else { through.buffer(host) };
+    if !direct && buffer.is_none() {
+        return false;
+    }
     let first = alias_copy_due(list, placed as usize, source as usize);
     // The source's first use in the list records nothing (its prelude
     // brings it to the state); a use in another way since the last copy
@@ -436,7 +483,8 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     crate::gpucost::mark(&list.list, || "ours: alias copy");
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("alias copy of {source:?} into {placed:?}"));
-    let Some(buffer) = &through.buffer else {
+    reinterpret::count(direct);
+    let Some(buffer) = buffer else {
         alias_skip::under(&list.list, predicate.as_ref(), || match &through.from_parts {
             Some(parts) => inside_copy::record_direct(&list.list, from, to, parts),
             None => reinterpret::record(&list.list, from, to, through.parts.len()),
@@ -895,7 +943,8 @@ pub(crate) fn let_go_idle() {
 
 /// Textures the host GPU wrote by a copy or resolve: their contents are on
 /// the host, not in title memory, which stays as it was.
-static HOST_WRITTEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+/// Behind a `RwLock`: `VICTORY_HOST_WRITTEN_SHARED` ([`written_shared`]).
+static HOST_WRITTEN: std::sync::RwLock<written_shared::Set> = std::sync::RwLock::new(None);
 
 /// A host copy or resolve writes `resource`.
 pub(crate) fn host_written(resource: This) {
@@ -914,7 +963,7 @@ pub(crate) fn host_written_in(resource: This, sub: Option<u32>, list: usize) {
     own_copy::wrote(resource as usize, list);
     card_mips::wrote(resource as usize, sub);
     let new = {
-        let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+        let mut set = written_shared::write(&HOST_WRITTEN);
         set.get_or_insert_with(Default::default)
             .insert(resource as usize)
     };
@@ -997,7 +1046,7 @@ pub(crate) fn mark_adopted(resource: This, mips: Option<Arc<[u64]>>) {
     unstage(resource);
     card_mips::restore(resource as usize, mips);
     {
-        let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+        let mut set = written_shared::write(&HOST_WRITTEN);
         set.get_or_insert_with(Default::default)
             .insert(resource as usize);
     }
@@ -1066,11 +1115,9 @@ pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14], resource: u
 /// ([`host_written`]): its host copy cannot be made again from title
 /// memory.
 pub(crate) fn host_wrote(resource: usize) -> bool {
-    HOST_WRITTEN
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_some_and(|set| set.contains(&resource))
+    written_shared::read(&HOST_WRITTEN, |set| {
+        set.as_ref().is_some_and(|set| set.contains(&resource))
+    })
 }
 
 /// The title released a resource.
@@ -1086,7 +1133,7 @@ pub(crate) fn forget(resource: usize) {
     crate::idle_evict::forget(resource);
     card_mips::forget(resource);
     own_copy::forget(resource);
-    let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut set = written_shared::write(&HOST_WRITTEN);
     if let Some(set) = set.as_mut() {
         set.remove(&resource);
     }
@@ -1393,6 +1440,7 @@ impl PreludeUpload {
         self.copy
             .uploaded_from
             .fetch_min(self.staging.first, std::sync::atomic::Ordering::AcqRel);
+        self.copy.note_sent();
         if crate::bake_watch::on() {
             let (at, len) = self.staging.memory();
             if let Some((baked_at, baked)) = in_host_written(at as u64, len as u64, self.resource) {
@@ -1600,7 +1648,7 @@ fn prefill_levels(
     if total as usize > bytes.len() {
         return Prefilled::Never;
     }
-    let Some((buffer, data)) = host.upload_buffer(total) else {
+    let Some((buffer, data)) = crate::resalloc::within("prefill", || host.upload_buffer(total)) else {
         return Prefilled::NoRoom;
     };
     // SAFETY: the mapping holds `total` bytes.
@@ -1685,7 +1733,7 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
     if bytes == 0 || bytes == u64::MAX {
         return;
     }
-    let Some((buffer, data)) = list.upload(host, bytes) else {
+    let Some((buffer, data)) = crate::resalloc::within("zeros", || list.upload(host, bytes)) else {
         return;
     };
     // SAFETY: a mapped buffer of `bytes` bytes, just made.
@@ -1776,7 +1824,7 @@ pub(crate) fn card_writes(
                     Some(&mut bytes),
                 );
             }
-            let Some((buffer, data)) = list.upload(host, bytes) else {
+            let Some((buffer, data)) = crate::resalloc::within("zeros for new levels", || list.upload(host, bytes)) else {
                 // (With the levels that share its tiles, if it is one of
                 // the small ones.)
                 unzeroed |= tiled.with_level(level);
@@ -2048,6 +2096,7 @@ impl Staging {
         let start = self.memory as usize;
         let mut last = waited(0, || self.last.lock().unwrap_or_else(|e| e.into_inner()));
         let last = &mut *last;
+        detile_retry::forget(self.resource, &mut last.hash, &mut last.asked);
         let asked_before = last.asked;
         if let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, false))
         {
@@ -2347,7 +2396,7 @@ impl Staging {
         staging_flight::detiled(self.resource, &self.flight, tiled.len());
         // `VICTORY_STAGING_FLIGHT_WAIT`: a spare when a copy may still read it.
         let (slot, data) = self.flight.target(self.data, || {
-            let (buffer, data, _) = stage_buffer(host()?, self.bytes, false)?;
+            let (buffer, data, _) = crate::resalloc::within("staging", || stage_buffer(host()?, self.bytes, false))?;
             if let Some(gpu) = &self.gpu {
                 // SAFETY: a new spare's mapping of `raw.bytes`, ours alone.
                 unsafe { gpu_detile::prepare(gpu, &self.layout, data) };
@@ -2413,6 +2462,8 @@ impl Staging {
                     .detile(tiled, mip, slice, linear, pitch, pitch * rows as usize)
             {
                 tracing::warn!(?e, mip, slice, "texture not detiled");
+                // (`VICTORY_DETILE_RETRY`) Read and detiled again at the next refresh.
+                detile_retry::failed(self.resource, detile_retry::on());
                 if data == self.data {
                     // SAFETY: our own buffer's mapping of `bytes`, under `last`.
                     unsafe { self.unzeroed.detiled(data, self.bytes as usize, Some(footprint.Offset as usize)) };
@@ -3076,27 +3127,40 @@ fn build_staging_untimed(
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
     let (first, size) = staged_part(&layout, u32::from(d.MipLevels), first);
-    let count = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
-        u32::from(d.MipLevels)
-    } else {
-        u32::from(d.MipLevels) * u32::from(d.DepthOrArraySize) - first
-    };
+    let three_d = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    stage_first::note(three_d, u32::from(d.DepthOrArraySize), first);
+    // (`VICTORY_STAGE_FIRST_FIX`) The runs of subresources the parts are, laid out in a row.
+    let runs = stage_first::runs(
+        three_d,
+        u32::from(d.MipLevels),
+        u32::from(d.DepthOrArraySize),
+        first,
+        stage_first::on(),
+    );
+    let count: u32 = runs.iter().map(|r| r.1).sum();
     let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); count as usize];
     let mut rows = vec![0u32; count as usize];
     let mut row_bytes = vec![0u64; count as usize];
-    let mut total = 0;
-    // SAFETY: outputs for `count` subresources.
-    unsafe {
-        host.device.GetCopyableFootprints(
-            &d,
-            first,
-            count,
-            0,
-            Some(footprints.as_mut_ptr()),
-            Some(rows.as_mut_ptr()),
-            Some(row_bytes.as_mut_ptr()),
-            Some(&mut total),
-        );
+    let mut total = 0u64;
+    let mut at = 0usize;
+    for (from, n) in runs {
+        let base = total.next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT));
+        let mut run_total = 0;
+        // SAFETY: outputs for `n` subresources, inside the vectors of `count`.
+        unsafe {
+            host.device.GetCopyableFootprints(
+                &d,
+                from,
+                n,
+                base,
+                Some(footprints.as_mut_ptr().add(at)),
+                Some(rows.as_mut_ptr().add(at)),
+                Some(row_bytes.as_mut_ptr().add(at)),
+                Some(&mut run_total),
+            );
+        }
+        total = if at == 0 { run_total } else { base + run_total };
+        at += n as usize;
     }
     // On the card's way (`VICTORY_GPU_DETILE=1`): its dispatches and buffer,
     // and the staging buffer holds the bytes as laid out, the mask and tables.
@@ -3121,7 +3185,7 @@ fn build_staging_untimed(
     let (piece, buffer, base, data, unzeroed) = match crate::texpool::staging(host, total, lazy) {
         Some((piece, buffer, base, data, unzeroed)) => (Some(piece), buffer, base, data, unzeroed),
         None => {
-            let (buffer, data, unzeroed) = stage_buffer(host, total, lazy)?;
+            let (buffer, data, unzeroed) = crate::resalloc::within("staging", || stage_buffer(host, total, lazy))?;
             crate::host::name(&buffer, || {
                 format!(
                     "staging of {resource:?} {}x{}x{} f{}",

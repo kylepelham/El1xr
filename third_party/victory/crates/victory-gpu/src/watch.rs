@@ -37,8 +37,11 @@ const KERNEL_PAGE: usize = 4096;
 pub(crate) struct Tracked {
     start: usize,
     end: usize,
-    seen: Mutex<std::collections::BTreeMap<usize, u64>>,
+    seen: Mutex<seen::Seen>,
 }
+
+/// (watchcut, #448; CPU audit r6 #17) [`Tracked`]'s last-taken stamps, one slot a page.
+mod seen;
 
 /// Tracks a runtime GPU-memory range, including physical-page views when
 /// `views` is true. Other process memory is not tracked.
@@ -50,12 +53,18 @@ pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
     Some(Tracked {
         start,
         end,
-        seen: Mutex::default(),
+        seen: Mutex::new(seen::Seen::new(start, end)),
     })
 }
 
 mod fault_predict;
 mod guard4k;
+/// (watchcut, #448) `VICTORY_FAULT_BIT_FIRST=1`: a fault on a page noted open is let go before the claim.
+mod fault_first;
+/// (watchcut, #448) `VICTORY_GUARD_CLAIM_RELEASE=1`: a guard walk lets go of claims as it is done with them.
+mod claim_release;
+/// (watchcut, #448) `VICTORY_GUARD_4K_KEEP_HEAPS=N`: `GUARD_4K_KEEP` for shader-visible heaps only.
+pub(crate) mod keep_heaps;
 
 /// (feedcard, #88) `VICTORY_GUARD_4K_JOIN`, for the flush profile's line.
 pub(crate) fn guard_4k_join() -> bool {
@@ -87,12 +96,20 @@ pub(crate) mod remap_split;
 pub(crate) mod look_skip;
 mod reservation;
 pub(crate) use reservation::line as reservation_line;
+/// (cpuhot, #469) `VICTORY_REFUSED_KEEP=1`: a range the kernel refused is not asked again for a while.
+mod refused_keep;
 /// (critpath #88) `VICTORY_PAGE_ASK=1`: a write fault asks about its one page.
 mod page_ask;
 /// (feedcard, #88) `VICTORY_SUBPAGES_SKIP=1`: skips dead `SUB_PAGES` lock/table when `VICTORY_WATCH_4K=1`.
 pub(crate) mod subpages_skip;
 /// (watchcut, #448) `VICTORY_HEAP_SYNC_4K=1`: the heap-sync pass takes written 4 KiB pages only.
 pub(crate) mod heap_4k;
+/// (watchcut, #448) Which way the last `writes` on this thread was answered.
+pub(crate) mod take_path;
+/// (watchcut, #448) `VICTORY_WATCH_PER_SUBMIT=1`: one write-watch asking record per submission.
+pub(crate) mod per_submit;
+/// (watchcut, #448) `VICTORY_ASK_SHARE=1`: queued submissions keep one asking made for them all.
+pub(crate) mod ask_share;
 
 struct Journal {
     /// Room for the kernel's answer.
@@ -782,6 +799,13 @@ impl Claims {
     fn holds(&self, block: usize) -> bool {
         self.0.contains(&block)
     }
+
+    /// Lets go of the last claim taken (`claim_release`).
+    fn release_last(&mut self) {
+        if let Some(block) = self.0.pop() {
+            BUSY.clear(block);
+        }
+    }
 }
 
 impl Drop for Claims {
@@ -1003,10 +1027,7 @@ fn nothing_new_after_nonzero(
 ) -> bool {
     let (fb, lb) = (start / BLOCK, end.div_ceil(BLOCK));
     if !published_all(fb, lb) {
-        let ahead = {
-            let j = JOURNAL.read().unwrap_or_else(|e| e.into_inner());
-            reservation::covered(&j, first, last)
-        };
+        let ahead = per_submit::standing(first, last).is_some();
         if !ahead {
             return false;
         }
@@ -1085,10 +1106,7 @@ pub(crate) fn nothing_new_atomic(
     }
     let (fb, lb) = (start / BLOCK, end.div_ceil(BLOCK));
     if !published_all(fb, lb) {
-        let ahead = {
-            let j = JOURNAL.read().unwrap_or_else(|e| e.into_inner());
-            reservation::covered(&j, first, last)
-        };
+        let ahead = per_submit::standing(first, last).is_some();
         if !ahead {
             return false;
         }
@@ -1135,10 +1153,7 @@ pub(crate) fn nothing_new_cold(
     };
     let (fb, lb) = (start / BLOCK, end.div_ceil(BLOCK));
     if !published_all(fb, lb) {
-        let ahead = {
-            let j = JOURNAL.read().unwrap_or_else(|e| e.into_inner());
-            reservation::covered(&j, first, last)
-        };
+        let ahead = per_submit::standing(first, last).is_some();
         if !ahead {
             return false;
         }
@@ -2113,9 +2128,10 @@ fn spread_each<T: Send + 'static>(
 fn kernel_written(first: usize, last: usize) -> Option<Vec<usize>> {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
-    if known_view(first * PAGE) {
+    if known_view(first * PAGE) || refused_keep::skip(first, last) {
         return None;
     }
+    let asked = std::time::Instant::now();
     thread_local! {
         static ASK_FOUND: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
     }
@@ -2141,6 +2157,7 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<usize>> {
             )
         } != 0;
         if failed {
+            refused_keep::refused(first, last, asked);
             return None;
         }
         #[cfg(feature = "diagnostics")]
@@ -2895,9 +2912,13 @@ fn ask_kernel_found(j: &mut Journal, first: usize, last: usize) -> Option<usize>
     // (Neptune) View memory the guards already hold cannot be write-watched, and a range that
     // starts in it fails as a whole: no asking (fxceless/victory-fork 9376fd6).
     let known = known_view(first * PAGE);
+    if !known && refused_keep::skip(first, last) {
+        return None;
+    }
     if !known {
         reservation::count_kernel(count);
     }
+    let asked = std::time::Instant::now();
     let split = ask_split::asking().then(std::time::Instant::now);
     // SAFETY: the answer buffer holds `count` entries.
     let failed = known
@@ -2912,6 +2933,9 @@ fn ask_kernel_found(j: &mut Journal, first: usize, last: usize) -> Option<usize>
             )
         } != 0;
     if failed {
+        if !known {
+            refused_keep::refused(first, last, asked);
+        }
         return None;
     }
     #[cfg(feature = "diagnostics")]
@@ -2951,10 +2975,7 @@ fn ask_kernel_found(j: &mut Journal, first: usize, last: usize) -> Option<usize>
 /// it). `None` if the kernel would have to be asked.
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    let standing = {
-        let j = JOURNAL.read().unwrap_or_else(|e| e.into_inner());
-        reservation::covered(&j, first, last).then_some(j.ahead_asked)
-    };
+    let standing = per_submit::standing(first, last);
     standing.map(|asked| (asked, written_in(first, last)))
 }
 
@@ -2998,16 +3019,15 @@ fn writes_with(
     // Asked ahead with the submission's other ranges: the journal has it. (Neptune) The lock
     // is held for the look alone, and the kernel is asked without it: the pages are
     // noted in a table of their own (`written_set`).
-    let standing = {
-        let j = JOURNAL.read().unwrap_or_else(|e| e.into_inner());
-        reservation::covered(&j, first, last).then_some(j.ahead_asked)
-    };
+    let standing = per_submit::standing(first, last);
     if let Some(asked) = standing {
+        take_path::set(take_path::JOURNAL);
         return Some((asked, read_pages(marks.as_deref_mut())));
     }
     let (first_b, last_b) = (start / BLOCK, end.div_ceil(BLOCK));
     if guarded && light() && start < end && published_all(first_b, last_b) {
         crate::refresh_prof::add(crate::refresh_prof::P::PublishedCalls, 1);
+        take_path::set(take_path::PUBLISHED);
         return Some((next_asking(), read_pages(marks.as_deref_mut())));
     }
     let t_path = crate::refresh_prof::start();
@@ -3103,6 +3123,7 @@ fn writes_with(
             slow(started.elapsed().as_micros() as u64);
         }
         let now = next_asking();
+        take_path::set(if failed { take_path::GUARDS } else { take_path::KERNEL });
         note_kernel_batch(&found[..count], now);
         let noting = if failed { guard_split::start() } else { None };
         guard_split::note_written(&guarded_pages, now);
@@ -4252,12 +4273,15 @@ fn protect_claimed(
     let mut claims = Claims::none();
     let mut start = None;
     // (#88) `VICTORY_GUARD_CLAIM_NARROW`: each finished part let go of at once.
-    let narrow = claim_narrow::on();
+    let release = claim_release::on();
+    let narrow = claim_narrow::on() || release;
     for block in from..to {
         if claims.try_one(block) {
             if g.clean.contains(block) || g.absent.contains(block) {
                 if let Some(s) = start.take() {
                     protect_run_claimed(g, held_mask, s, block, coalesce, alias_batch, epochs, &mut claims);
+                } else if release {
+                    claims.release_last();
                 }
                 if narrow {
                     claims = Claims::none();
@@ -5188,11 +5212,23 @@ fn open_faulted(at: usize) -> (usize, bool) {
 /// [`open_faulted`], untimed.
 fn open_faulted_untimed(at: usize) -> (usize, bool) {
     let block = at / BLOCK;
-    let began = std::time::Instant::now();
-    let g = guards_shard::read_one(block);
-    let waited = began.elapsed();
-    port6_count(P6_FAULT_WAIT_NS, waited.as_nanos() as u64);
-    guard_split::add(guard_split::S::FaultLockUs, waited.as_micros() as u64);
+    // (watchcut, #448; CPU audit r6 #19) Timed only for `VICTORY_REFRESH_PROF`: two clock reads
+    // a fault otherwise (the port 6 line's wait reads 0 then).
+    let g = if guard_split::on() {
+        let began = std::time::Instant::now();
+        let g = guards_shard::read_one(block);
+        let waited = began.elapsed();
+        port6_count(P6_FAULT_WAIT_NS, waited.as_nanos() as u64);
+        guard_split::add(guard_split::S::FaultLockUs, waited.as_micros() as u64);
+        g
+    } else {
+        guards_shard::read_one(block)
+    };
+    if fault_first::on()
+        && let Some(answer) = fault_first::fault(&g, block, at)
+    {
+        return answer;
+    }
     // (#88) `VICTORY_FAULT_UNLOCKED`: beside a walk closing the block, without its claim.
     if guard4k::on()
         && fault_unlocked::on()
@@ -5691,6 +5727,38 @@ pub fn title_memory_remapping_range(at: usize, len: usize) -> Remapping {
     }
 }
 
+/// [`title_memory_remapping_range`] for several ranges at once (a page-mapping
+/// copy's destinations, `VICTORY_MAP_ONCE`): every shard any of them meets,
+/// each taken once, in ascending order as for one range.
+#[track_caller]
+pub fn title_memory_remapping_ranges(ranges: &[(usize, usize)]) -> Remapping {
+    #[cfg(feature = "diagnostics")]
+    let asked = std::time::Instant::now();
+    let guards = shards_of(ranges)
+        .into_iter()
+        .map(|s| MAPPING[s].write().unwrap_or_else(|e| e.into_inner()))
+        .collect();
+    let lazy = crate::shadow::lazy_begin_remapping_barrier();
+    Remapping {
+        _guards: guards,
+        _lazy: lazy,
+        #[cfg(feature = "diagnostics")]
+        taken: (
+            std::time::Instant::now(),
+            asked.elapsed().as_micros() as u64,
+            std::panic::Location::caller(),
+        ),
+    }
+}
+
+/// The locks of [`MAPPING`] covering any of `ranges`, ascending, each once.
+fn shards_of(ranges: &[(usize, usize)]) -> Vec<usize> {
+    let mut all: Vec<usize> = ranges.iter().flat_map(|&(at, len)| shards(at, len.max(1))).collect();
+    all.sort_unstable();
+    all.dedup();
+    all
+}
+
 /// [`title_memory_remapping_range`] if every lock can be had at once (`None` otherwise, holding
 /// none): for the runtime's unmapping thread (`VICTORY_UNMAP_LATER`), which must never wait on a
 /// lock a title thread holds while that thread waits for it.
@@ -5832,6 +5900,7 @@ pub fn title_memory_reading_now(at: usize, len: usize) -> Option<Reading> {
 pub fn title_memory_remapped(at: usize, len: usize) {
     use remap_split::{Part, lap};
     let mut clock = remap_split::start(false);
+    refused_keep::forget(at, len);
     reservation::quiet::forget(at, len);
     lap(Part::Quiet, &mut clock);
     if empty_notice::skip(at, len) {
@@ -8418,7 +8487,7 @@ mod tests {
 #[cfg(test)]
 mod mapping_tests {
     use super::{
-        SHARDS, shards, title_memory_reading, title_memory_reading_now, title_memory_reading_range,
+        SHARDS, shards, shards_of, title_memory_reading, title_memory_reading_now, title_memory_reading_range,
         title_memory_remapping, title_memory_remapping_range,
     };
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -8498,6 +8567,18 @@ mod mapping_tests {
         // Spans that wrap past the last lock come back to the first.
         assert_eq!(shards(255 << 24, 32 * mb), vec![0, 255]);
         assert_eq!(shards(0, 256 << 24).len(), SHARDS);
+    }
+
+    /// Several ranges take each lock any of them meets once, ascending (a
+    /// page-mapping copy's destinations, `VICTORY_MAP_ONCE`).
+    #[test]
+    fn ranges_take_each_lock_once_ascending() {
+        let mb = 1 << 20;
+        let base = 0x1_0000_0000;
+        let ranges = [(base + 20 * mb, 2 * mb), (base + 3 * mb, mb), (base + 15 * mb, 2 * mb), (base + (40 << 24), mb)];
+        assert_eq!(shards_of(&ranges), vec![0, 1, 40]);
+        assert_eq!(shards_of(&[(base, 0)]), vec![0]);
+        assert!(shards_of(&[]).is_empty());
     }
 
     /// A read in place holds off a change of the addresses it reads, and

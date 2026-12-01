@@ -255,6 +255,7 @@ pub(crate) fn log(card: [u64; 4], private: u64, peak_private: u64) {
     crate::pipeline::sweep_dxil_ahead();
     crate::idle_rings::tick();
     crate::heap_trim::tick();
+    crate::resalloc::tick();
     crate::texpool::shared_split_tick();
     {
         let m = memory_status();

@@ -91,6 +91,7 @@ pub(crate) static TAKEN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// The frame line, with the switch on.
 pub(crate) fn line(frames: f64) {
+    crate::send_own_copied::line(frames);
     let [bytes, sends, blocks, missed] = [0, 1, 2, 3].map(|i| TAKEN[i].swap(0, Ordering::Relaxed));
     if on() {
         tracing::info!(

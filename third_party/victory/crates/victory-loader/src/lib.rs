@@ -23,6 +23,7 @@
 
 #[cfg(windows)]
 mod alloc_fail;
+mod code_patch;
 #[cfg(windows)]
 mod console_insn;
 mod crash;
@@ -33,6 +34,17 @@ pub mod live_render;
 pub mod no_watchdog;
 pub mod watchdog_s;
 pub mod prepare;
+#[cfg(windows)]
+pub mod door_tables;
+pub mod doors;
+#[cfg(windows)]
+pub mod engine;
+#[cfg(windows)]
+pub mod quickresume_hold;
+#[cfg(windows)]
+pub mod quickresume_piece;
+#[cfg(windows)]
+pub mod quickresume_probe;
 pub mod resolution;
 pub mod resolve;
 pub mod sim_free;

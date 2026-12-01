@@ -14,6 +14,9 @@ use std::mem::offset_of;
 
 #[cfg(windows)]
 mod barrier_dedup;
+mod enhanced_barrier;
+#[cfg(windows)]
+mod buffer_barrier_skip;
 #[cfg(windows)]
 pub(crate) mod uav_clear;
 
@@ -928,14 +931,30 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             .collect();
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
-        if barriers.iter().any(|b| {
+        let on_buffer = |b: &&Barrier| {
             b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
-        }) {
+        };
+        let skip_mode = buffer_barrier_skip::mode();
+        let list_at = std::ptr::from_ref(list) as usize;
+        if barriers.iter().any(|b| on_buffer(&b))
+            && !(skip_mode != 0 && {
+                use buffer_barrier_skip as skip;
+                let changes = list.changes.load(std::sync::atomic::Ordering::Relaxed);
+                let reads = barriers.iter().filter(on_buffer);
+                let reads = reads.map(|b| skip::read_to_read(b.kind, b.flags, b.second, b.last));
+                skip::note(skip::decide(reads, skip::quiet_since_global(list_at, changes)))
+            })
+        {
             host.push(UAV_BARRIER);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         }
         barrier_dedup::apply(&mut host);
+        barrier_dedup::apply_uav_dedup(&mut host);
+        if skip_mode != 0 && host.iter().any(|b| b.kind == 2 && b.first.is_null()) {
+            let changes = list.changes.load(std::sync::atomic::Ordering::Relaxed);
+            buffer_barrier_skip::global_at(list_at, changes);
+        }
         if !host.is_empty() {
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
             const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
@@ -966,6 +985,13 @@ pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: 
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The transitions [`ensure_held_state`] recorded on this thread: list, host copy, from, to.
+    pub(crate) static BARRIERS: std::cell::RefCell<Vec<(usize, usize, u32, u32)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// [`ensure_state`] of a host copy the caller holds.
 #[cfg(windows)]
 pub(crate) fn ensure_held_state(
@@ -975,6 +1001,10 @@ pub(crate) fn ensure_held_state(
 ) {
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
     if let Some((before, state)) = list.transition_held(copy, state) {
+        #[cfg(test)]
+        BARRIERS.with(|b| {
+            b.borrow_mut().push((std::ptr::from_ref(list) as usize, std::sync::Arc::as_ptr(copy) as usize, before, state))
+        });
         let barrier =
             crate::host::transition(&copy.texture, State(before as i32), State(state as i32));
         #[cfg(windows)]
@@ -1026,6 +1056,12 @@ extern "system" fn copy_buffer_region(
         && let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
     {
+        // (`VICTORY_SLOT_COPY_LATE`) Out of a compacted-size slot: once the
+        // list has run, behind the builder's answer.
+        if crate::bvh_issue66::is_size_slot(from as u64, len) {
+            list.defer_write(to, crate::queue::Written::CopyOf(from as usize), len as usize);
+            return;
+        }
         if !card_copy(list, to, from, len) {
             list.defer_copy(to, from, len as usize);
         }
@@ -1160,6 +1196,8 @@ fn unlike(dst: This, src: This) -> bool {
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     #[cfg(windows)]
+    crate::mirror_watch::note_copy("CopyResource", dst, src);
+    #[cfg(windows)]
     if crate::heap_find::on() {
         crate::heap_find::copy_resources("CopyResource", this as usize, dst, src);
     }
@@ -1248,6 +1286,12 @@ extern "system" fn copy_texture_region(
     source_box: *const [u32; 6],
 ) {
     #[cfg(windows)]
+    if crate::mirror_watch::on() && !dst.is_null() && !src.is_null() {
+        // SAFETY: the title passes two copy locations.
+        let (d, s) = unsafe { ((*dst).resource, (*src).resource) };
+        crate::mirror_watch::note_copy("CopyTextureRegion", d, s);
+    }
+    #[cfg(windows)]
     {
         use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
         use windows::core::Interface;
@@ -1307,6 +1351,8 @@ extern "system" fn copy_texture_region(
         let mut from = src;
         // Both sides are the same subresource of one host texture (set below).
         let mut same = false;
+        // (`VICTORY_MIP_COPY_STATE`) Two subresources of one host texture: the source's.
+        let mut between_mips = None;
         let _upload; // keeps the source alive while this call records it
         #[cfg(feature = "diagnostics")]
         let mut read = None;
@@ -1341,6 +1387,16 @@ extern "system" fn copy_texture_region(
                 && src.kind != FOOTPRINT
                 && dst.kind != FOOTPRINT
                 && src.footprint.offset as u32 == dst.footprint.offset as u32;
+            if crate::mip_copy::on()
+                && crate::mip_copy::between(
+                    texture.as_raw() == to.as_raw() && src.kind != FOOTPRINT && dst.kind != FOOTPRINT,
+                    src.footprint.offset as u32,
+                    dst.footprint.offset as u32,
+                    crate::resource::host_copy(dst.resource).map_or(0, |c| c.legal(COPY_DEST)),
+                )
+            {
+                between_mips = Some(src.footprint.offset as u32);
+            }
             list.twin_use(src.resource, false, false);
             if crate::texture::title_written(texture) {
                 crate::texture::upload(list, src.resource, texture);
@@ -1444,7 +1500,7 @@ extern "system" fn copy_texture_region(
             assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
         // SAFETY: an open list; both locations in the host's layout, naming
         // live resources; the box is the title's (same layout).
-        unsafe {
+        let copy = || unsafe {
             list.list.CopyTextureRegion(
                 (&raw const to_location).cast(),
                 x,
@@ -1454,6 +1510,11 @@ extern "system" fn copy_texture_region(
                 host_box,
             )
         };
+        match between_mips {
+            // SAFETY: an open list; `to` is live and in COPY_DEST as a whole (just above).
+            Some(sub) => unsafe { crate::mip_copy::around(&list.list, to, sub, copy) },
+            None => copy(),
+        }
         if crate::copykeep::on() && dst.kind != FOOTPRINT && crate::texture::title_written(to) {
             crate::copykeep::copied(list, dst.resource, to, Some(dst.footprint.offset as u32));
         }
@@ -1739,6 +1800,13 @@ extern "system" fn clear_dsv(
             // SAFETY: the title passes `count` rectangles, laid out as the host's.
             unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
         });
+        if crate::mirror_watch::on()
+            && let Some((memory, ..)) = crate::resource::find_facts::object_brief(record.resource)
+        {
+            crate::mirror_watch::note_write(crate::frame::current(), memory, || {
+                format!("clear_dsv(f={flags} d={depth} s={stencil:#x} rects={count})")
+            });
+        }
         const DEPTH_WRITE: u32 = 0x10;
         // A depth texture shaders also write: what they wrote, first (the
         // clear may be of one slice or of some rectangles).
@@ -2593,6 +2661,9 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     {
         #[cfg(feature = "diagnostics")]
         crate::trace_va::list_op("barrier groups", list as *const crate::host::HostList as usize, u64::from(count));
+        if enhanced_barrier::try_emit(list, count, groups) {
+            return;
+        }
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
         // SAFETY: the same layout; no resource named.
         let barrier =

@@ -115,6 +115,8 @@ pub enum Want {
     Vehicle,
     /// Puts the map marker at x, y, z (scripts and tests).
     Marker([f32; 3]),
+    /// (freezeguard #514) Back where the player was before a freeze.
+    Back([f32; 3]),
 }
 
 /// How the jump sets the player down.
@@ -376,6 +378,7 @@ pub fn plan(want: Want, call: &mut Native) -> Result<Jump, String> {
             j.seat = Some((veh, at));
             Ok(j)
         }
+        Want::Back(at) => Ok(Jump::new(BACK, [at[0], at[1]], Goal::Known(at[2]))),
         Want::Marker(at) => {
             if !set_marker(call, at) {
                 return Err("Could not set the map marker".into());
@@ -482,9 +485,14 @@ pub fn tick(call: &mut Native) {
     }
 }
 
+/// A jump back where the player was before a freeze ([`Want::Back`]).
+pub const BACK: &str = "where you were before the freeze";
+
 /// A jump's name as the tab says it.
 fn label(what: &str) -> String {
-    if what.starts_with("waypoint") {
+    if what == BACK {
+        what.into()
+    } else if what.starts_with("waypoint") {
         "the map marker".into()
     } else if what.starts_with("last vehicle") {
         "your last vehicle".into()

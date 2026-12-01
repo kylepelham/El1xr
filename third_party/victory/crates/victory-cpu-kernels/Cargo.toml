@@ -1,0 +1,11 @@
+[package]
+name = "victory-cpu-kernels"
+description = "CPU kernels the game calls built in or from a hot DLL (VICTORY_HOT_CPU, quickresume #533): their ABI and their code."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

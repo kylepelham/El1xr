@@ -69,9 +69,10 @@ pub(crate) struct Shader {
     pub(crate) hdr: Option<u8>,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
-    /// A skin lighting pixel stage (`crate::skin_fill`), looked up on first asking.
+    /// A skin (2) or other material (1) lighting pixel stage, or neither (0)
+    /// (`crate::skin_fill`), looked up on first asking.
     #[cfg(windows)]
-    skin: OnceLock<bool>,
+    skin: OnceLock<u8>,
     /// What its dispatches become under `VICTORY_ZERO_OUT` (`crate::zero_out`), looked up on
     /// first asking.
     #[cfg(windows)]
@@ -110,10 +111,36 @@ impl Shader {
         crate::camera_diag::program_name(&self.container, &self.hash)
     }
 
+    /// Whether its container holds `name` (an entry point's name; `crate::reflect_fallback`).
+    #[cfg(windows)]
+    pub(crate) fn holds_name(&self, name: &[u8]) -> bool {
+        self.container.windows(name.len()).any(|w| w == name)
+    }
+
     /// Whether it is a skin lighting pixel stage (`crate::skin_fill`).
     #[cfg(windows)]
     pub(crate) fn skin(&self) -> bool {
-        *self.skin.get_or_init(|| self.stage == "pixel" && crate::skin_fill::skin_program(&self.container))
+        self.lighting() == 2
+    }
+
+    /// Whether it is a material lighting pixel stage, skin's or another's (`crate::skin_fill`,
+    /// `VICTORY_SHEEN_FILL`).
+    #[cfg(windows)]
+    pub(crate) fn material_lighting(&self) -> bool {
+        self.lighting() != 0
+    }
+
+    #[cfg(windows)]
+    fn lighting(&self) -> u8 {
+        *self.skin.get_or_init(|| {
+            if self.stage != "pixel" {
+                0
+            } else if crate::skin_fill::skin_program(&self.container) {
+                2
+            } else {
+                u8::from(crate::skin_fill::material_program(&self.container))
+            }
+        })
     }
 
     /// Whether `VICTORY_ZERO_OUT` names it (a compute program), and what its dispatches
@@ -330,6 +357,8 @@ pub(crate) struct Translated {
     /// `VICTORY_DROP_DXIL=1` it is let go after each pipeline and translated
     /// again (the disk cache) when another needs it ([`Shader::dxil`]).
     dxil: Mutex<Option<Arc<Vec<u8>>>>,
+    /// When the DXIL was last used and let go (`VICTORY_DXIL_KEEP_S`, [`dxil_keep`]).
+    keep: dxil_keep::Stamp,
 }
 
 /// `VICTORY_DROP_DXIL=1` (off by default): shaders' host DXIL is let go once their pipeline is
@@ -380,7 +409,10 @@ pub(crate) fn library_is_mapped() -> bool {
 #[cfg(windows)]
 pub(crate) fn sweep_dxil_ahead() -> u64 {
     use std::sync::atomic::Ordering::Relaxed;
-    if !drop_dxil_ahead()
+    // (bootfast) `VICTORY_BOOT_KEEP_DXIL=1`: nothing before the world; after it, what was kept
+    // goes here even with `VICTORY_DROP_DXIL_AHEAD` off.
+    if boot_keep_dxil::keeping()
+        || !(drop_dxil_ahead() || (drop_dxil() && (boot_keep_dxil::on() || dxil_keep::on())))
         || crate::shader_cache::cache().is_none()
         || KEPT[3].load(Relaxed) == 0
     {
@@ -499,8 +531,11 @@ impl Shader {
         use std::sync::atomic::Ordering::Relaxed;
         let t = self.translated()?;
         let mut held = t.dxil.lock().unwrap_or_else(|e| e.into_inner());
+        t.keep.used();
         if held.is_none() {
+            let since = std::time::Instant::now();
             let again = reload(&self.container)?;
+            t.keep.read_back(since);
             DXIL_DROPS[1].fetch_add(1, Relaxed);
             DXIL_DROPS[2].fetch_add(again.len() as u64, Relaxed);
             KEPT[3].fetch_add(again.len() as u64, Relaxed);
@@ -515,7 +550,11 @@ impl Shader {
         let Some(Some(t)) = self.translated.get() else {
             return 0;
         };
-        if let Some(d) = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let mut held = t.dxil.lock().unwrap_or_else(|e| e.into_inner());
+        if held.is_some() && !t.keep.may_drop() {
+            return 0;
+        }
+        if let Some(d) = held.take() {
             let bytes = d.len() as u64;
             KEPT[3].fetch_sub(bytes, Relaxed);
             DXIL_DROPS[0].fetch_add(bytes, Relaxed);
@@ -527,7 +566,7 @@ impl Shader {
     /// With `VICTORY_DROP_DXIL=1`: lets the host DXIL go (a pipeline being made holds its own
     /// `Arc` until it is done).
     pub(crate) fn release_dxil(&self) {
-        if !drop_dxil() {
+        if !drop_dxil() || boot_keep_dxil::keeping() {
             return;
         }
         self.release_dxil_inner();
@@ -537,7 +576,7 @@ impl Shader {
     /// after translate-ahead or a refused pipeline so it does not stay resident in RAM.
     pub(crate) fn release_dxil_ahead(&self) {
         use std::sync::atomic::Ordering::Relaxed;
-        if !drop_dxil_ahead() || crate::shader_cache::cache().is_none() {
+        if !drop_dxil_ahead() || crate::shader_cache::cache().is_none() || boot_keep_dxil::keeping() {
             return;
         }
         let n = self.release_dxil_inner();
@@ -675,25 +714,29 @@ fn translate(
     let stores = programs.is_empty() || programs.iter().any(stores);
     let memory_stores = programs.is_empty() || programs.iter().any(memory_stores);
     let raw_memory = programs.is_empty() || programs.iter().any(raw_memory);
-    let used = programs
-        .into_iter()
-        .find(|p| {
-            matches!(
-                p.stage,
-                HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs
-            )
-        })
-        .map(|p| p.used)
-        .unwrap_or_default();
+    let program = programs.into_iter().find(|p| {
+        matches!(
+            p.stage,
+            HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs
+        )
+    });
+    // (`VICTORY_TABLE_CBV_APART=1`) The translator reads no table's constant buffer apart in a
+    // spilled program.
+    let spilled = program.as_ref().is_some_and(victory_shader::spill::is_spilled);
+    let used = program.map(|p| p.used).unwrap_or_default();
     let by_address = crate::draw::table_plan::cbvs_by_address(&host.user_data);
-    let tables = crate::draw::TablePlan::new(
+    let apart = crate::draw::table_plan::cbvs_apart(&used, &host.root_indexed_views, &host.user_data, spilled);
+    let mut tables = crate::draw::TablePlan::new_with(
         &used,
         &host.root_indexed_views,
         &host.half_views,
         &by_address,
         &host.table_address_srvs,
         &host.table_address_places,
+        &apart,
     );
+    tables.cbvs = crate::draw::table_plan::cbvs_read_apart(&host.user_data);
+    tables.mark_read_apart(&crate::draw::table_cbv_skip::read_apart(&host.user_data, &host.root_indexed_views));
     Ok(Translated {
         host,
         used,
@@ -702,6 +745,7 @@ fn translate(
         memory_stores,
         raw_memory,
         dxil,
+        keep: Default::default(),
     })
 }
 
@@ -1998,6 +2042,8 @@ static FUNCTIONS: Table<24> = {
 
 #[cfg(windows)]
 pub(crate) mod host;
+/// (cpuhot, #469) `VICTORY_TABLE_CBV_APART=1`: user data as root constant buffers when a root signature would not fit.
+pub(crate) mod fit_user_data;
 pub(crate) mod native_retry;
 #[cfg(windows)]
 mod oom_retry;
@@ -2006,6 +2052,13 @@ pub(crate) mod pieces;
 mod early;
 #[cfg(windows)]
 mod library;
+
+/// (freezeguard #514) Host pipelines made or loaded since the start.
+#[cfg(windows)]
+pub(crate) fn pipelines_done() -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    library::MADE.load(Relaxed) + library::LOADED.load(Relaxed)
+}
 #[cfg(windows)]
 mod library_beside;
 #[cfg(windows)]
@@ -2021,6 +2074,8 @@ pub(crate) fn translation_fresh() {
     make::translation_fresh();
 }
 #[cfg(windows)]
+mod boot_waits;
+#[cfg(windows)]
 mod eager;
 #[cfg(windows)]
 mod recipe;
@@ -2030,6 +2085,11 @@ mod pso_canon;
 pub use recipe::{Warmed as RecipesWarmed, warm as warm_recipes};
 #[cfg(windows)]
 mod translate_ahead;
+#[cfg(windows)]
+mod boot_keep_dxil;
+/// (memcut #190) `VICTORY_DXIL_KEEP_S`: DXIL used lately is not let go.
+#[cfg(windows)]
+pub(crate) mod dxil_keep;
 
 /// Lets the pipeline library's mapped file go from memory when no pipeline
 /// has loaded for a while (`library::trim`); called by the host's sweep.
@@ -2341,6 +2401,7 @@ mod tests {
             memory_stores: false,
             raw_memory: false,
             dxil: Mutex::new(Some(Arc::new(dxil))),
+            keep: Default::default(),
         }));
         let shader = Shader {
             stage: "compute",

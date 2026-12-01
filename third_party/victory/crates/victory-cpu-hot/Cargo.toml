@@ -1,0 +1,17 @@
+[package]
+name = "victory-cpu-hot"
+description = "victory_cpu_hot.dll: the CPU kernels of victory-cpu-kernels as a DLL a running title loads anew (VICTORY_HOT_CPU, quickresume #533)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+victory-cpu-kernels = { path = "../victory-cpu-kernels" }
+
+[lints]
+workspace = true

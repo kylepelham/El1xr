@@ -5,6 +5,11 @@
 
 use super::*;
 
+/// (watchcut, #448; speed audit r5 #17) The relay's sets of pieces with [`AddressHash`] in place of
+/// SipHash: looked up and inserted only, never walked in an order that matters.
+type FastSet<K> = std::collections::HashSet<K, std::hash::BuildHasherDefault<AddressHash>>;
+type FastMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<AddressHash>>;
+
 impl Host {
     pub(super) fn make_card_work(&self) -> windows::core::Result<CardWork> {
         use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
@@ -313,6 +318,7 @@ impl Host {
         runs: &[&HostList],
         flown: bool,
         defer: bool,
+        once: Option<&[super::Declared]>,
     ) -> (
         Option<CardPlan>,
         Option<std::sync::MutexGuard<'static, u64>>,
@@ -331,7 +337,10 @@ impl Host {
             std::collections::HashMap::new();
         // Each copy's ranges sorted and joined here, once (`decl_join`).
         let mut joined_decl = crate::card_prof::decl_join();
-        if joined_decl {
+        if let Some(all) = once.filter(|_| !joined_decl) {
+            // (`VICTORY_DECLARED_ONCE`) Collected once by the submission.
+            declared = super::declared_once::carded(all);
+        } else if joined_decl {
             let mut join = crate::card_prof::DeclJoin::new();
             let mut gathered = 0u64;
             for list in runs {
@@ -838,8 +847,8 @@ impl Host {
         let check = crate::fetch_check::on();
         // (El1xr) `VICTORY_FETCH_CHECK`: per piece, the hash of the last
         // compare of it, and of the compare that kept it.
-        let mut latest_hash: std::collections::HashMap<(usize, u32), u32> = Default::default();
-        let mut kept_hash: std::collections::HashMap<(usize, u32), u32> = Default::default();
+        let mut latest_hash: FastMap<(usize, u32), u32> = Default::default();
+        let mut kept_hash: FastMap<(usize, u32), u32> = Default::default();
         if let Some((differs, dwords)) = differs {
             // SAFETY: the mapping of the results. The compares of these
             // plans have run, and their dwords are given to no other plan
@@ -856,17 +865,15 @@ impl Host {
             // Per plan, the pieces to fetch; and for each piece the last
             // plan that flagged it, with the number of the slot its compare
             // kept it in, if it did.
-            let mut flagged: Vec<std::collections::HashSet<(usize, u32)>> =
-                Vec::with_capacity(plans.len());
-            let mut last: std::collections::HashMap<(usize, u32), (usize, Option<u32>)> =
-                std::collections::HashMap::new();
+            let mut flagged: Vec<FastSet<(usize, u32)>> = Vec::with_capacity(plans.len());
+            let mut last: FastMap<(usize, u32), (usize, Option<u32>)> = FastMap::default();
             let mut done = SNAP_DONE.load(Ordering::Acquire);
             let mut adds_up = true;
             for (k, plan) in plans.iter().enumerate() {
                 let mut flags: Vec<(usize, u32, bool)> = Vec::new();
                 let mut numbers: Vec<((usize, u32), u32)> = Vec::new();
                 let mut count = 0u32;
-                let mut counted = std::collections::HashSet::new();
+                let mut counted = FastSet::default();
                 for r in &plan.ranges {
                     let copy = Arc::as_ptr(&r.shadow) as usize;
                     for p in 0..r.span.pieces {
@@ -902,7 +909,7 @@ impl Host {
                         }
                     }
                 }
-                let fetched = flagged_pieces(&flags);
+                let fetched: FastSet<(usize, u32)> = flags.iter().filter(|f| f.2).map(|f| (f.0, f.1)).collect();
                 for key in &fetched {
                     last.insert(*key, (k, None));
                 }
@@ -927,7 +934,7 @@ impl Host {
             }
             let own = own && adds_up;
             let slots = snaps.as_ref().map_or(0, |s| s.1);
-            let mut seen = std::collections::HashSet::new();
+            let mut seen = FastSet::default();
             for (plan, fetched) in plans.iter().zip(&flagged) {
                 for r in &plan.ranges {
                     let copy = Arc::as_ptr(&r.shadow) as usize;
@@ -971,6 +978,7 @@ impl Host {
                     }
                     crate::shadow::CARD_STATS[2]
                         .fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
+                    crate::card_compare_top::note(&r.shadow, r.span.pieces);
                 }
             }
         }
@@ -1124,8 +1132,8 @@ impl Host {
                     // far are ahead of this fetch, every later one behind it.
                     let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
                     // Sends handed to the thread that sends (`VICTORY_SEND_THREAD`) are counted in `order`.
-                    super::send_thread::wait_idle();
-                    self.queue.ExecuteCommandLists(&lists);
+                    super::send_thread::wait_fetch();
+                    crate::submit_gap::execute(&self.queue, &lists);
                     let after = *order;
                     drop(order);
                     self.card_sent();
@@ -1379,6 +1387,7 @@ impl Host {
         for plan in plans {
             for r in &plan.ranges {
                 crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
+                crate::card_compare_top::note(&r.shadow, r.span.pieces);
             }
         }
         COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);

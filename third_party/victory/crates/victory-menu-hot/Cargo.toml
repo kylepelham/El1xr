@@ -1,0 +1,17 @@
+[package]
+name = "victory-menu-hot"
+description = "The mod menu's hot layer as a DLL a running title loads anew (VICTORY_HOT_MENU, hotswap #457)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+victory-menu-abi = { path = "../victory-menu-abi" }
+
+[lints]
+workspace = true

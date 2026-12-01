@@ -71,7 +71,7 @@ pub(crate) struct Plan {
 }
 
 /// Group 0's processor sets as `(id, efficiency_class, logical_index, core_index)`.
-fn cpu_sets() -> Vec<(u32, u8, u8, u8)> {
+pub(crate) fn cpu_sets() -> Vec<(u32, u8, u8, u8)> {
     crate::cores::cpu_records()
         .into_iter()
         .map(|r| (r.id, r.class, r.logical, r.core))
@@ -79,7 +79,7 @@ fn cpu_sets() -> Vec<(u32, u8, u8, u8)> {
 }
 
 /// Group 0's last-level caches: `(logical_processor_mask, size_in_bytes)`.
-fn last_level_caches() -> Vec<(usize, u32)> {
+pub(crate) fn last_level_caches() -> Vec<(usize, u32)> {
     use windows_sys::Win32::System::SystemInformation::{
         CACHE_RELATIONSHIP, GetLogicalProcessorInformationEx, RelationCache,
         SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
@@ -398,7 +398,7 @@ fn keep_runtime_compiles_off_the_frames_cores() {
     }
 }
 
-fn is_d3d_background_thread(name: &str) -> bool {
+pub(crate) fn is_d3d_background_thread(name: &str) -> bool {
     name.starts_with("D3D") && name.to_lowercase().contains("background")
 }
 
