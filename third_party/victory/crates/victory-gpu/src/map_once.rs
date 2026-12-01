@@ -81,8 +81,15 @@ pub fn took_lock() {
 
 /// [calls, ranges, pages, locks, µs in all, longest µs, calls of 5 ms or more,
 /// calls mapped at once, µs draining earlier copies, µs landing card writes,
-/// longest drain µs, longest landing µs] since the last line.
-static COUNTS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+/// longest drain µs, longest landing µs, ranges joined, views they made]
+/// since the last line.
+static COUNTS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+
+/// (`VICTORY_MAP_JOIN`) `ranges` ranges of a copy were mapped as one, in `views` views.
+pub fn joined(ranges: u64, views: u64) {
+    COUNTS[12].fetch_add(ranges, Relaxed);
+    COUNTS[13].fetch_add(views, Relaxed);
+}
 const ONCE: usize = 7;
 
 /// What a copy does before it maps ([`Timed::mark`]).
@@ -172,7 +179,7 @@ fn line() {
 }
 
 /// The 5 s line from the counts.
-fn summary(c: &[u64; 12], secs: f64) -> String {
+fn summary(c: &[u64; 14], secs: f64) -> String {
     let per_call = |n: u64| {
         if c[0] == 0 {
             0.0
@@ -181,7 +188,7 @@ fn summary(c: &[u64; 12], secs: f64) -> String {
         }
     };
     format!(
-        "page-mapping copies over {secs:.0} s (VICTORY_REMAP_TIMING): {} calls, {} ranges ({:.1} a call), {} pages, {} locks taken ({:.1} a call), {:.1} ms in them, the longest {:.2} ms, {} of 5 ms or more, {} mapped at once (VICTORY_MAP_ONCE); before mapping: {:.1} ms draining earlier copies (the longest {:.2} ms), {:.1} ms landing card writes (the longest {:.2} ms)",
+        "page-mapping copies over {secs:.0} s (VICTORY_REMAP_TIMING): {} calls, {} ranges ({:.1} a call), {} pages, {} locks taken ({:.1} a call), {:.1} ms in them, the longest {:.2} ms, {} of 5 ms or more, {} mapped at once (VICTORY_MAP_ONCE); before mapping: {:.1} ms draining earlier copies (the longest {:.2} ms), {:.1} ms landing card writes (the longest {:.2} ms); {} ranges joined into {} views (VICTORY_MAP_JOIN)",
         c[0],
         c[1],
         per_call(c[1]),
@@ -196,6 +203,8 @@ fn summary(c: &[u64; 12], secs: f64) -> String {
         c[10] as f64 / 1e3,
         c[9] as f64 / 1e3,
         c[11] as f64 / 1e3,
+        c[12],
+        c[13],
     )
 }
 
@@ -205,7 +214,7 @@ mod tests {
 
     #[test]
     fn the_line_says_ranges_and_locks_a_call() {
-        let line = summary(&[4, 10, 40, 22, 12_500, 9_000, 1, 3, 600, 8_000, 400, 7_500], 5.0);
+        let line = summary(&[4, 10, 40, 22, 12_500, 9_000, 1, 3, 600, 8_000, 400, 7_500, 6, 2], 5.0);
         assert!(
             line.contains("4 calls, 10 ranges (2.5 a call), 40 pages, 22 locks taken (5.5 a call)"),
             "{line}"
@@ -220,7 +229,8 @@ mod tests {
             line.contains("0.6 ms draining earlier copies (the longest 0.40 ms), 8.0 ms landing card writes (the longest 7.50 ms)"),
             "{line}"
         );
-        assert!(summary(&[0; 12], 5.0).contains("0 ranges (0.0 a call)"));
+        assert!(line.contains("6 ranges joined into 2 views"), "{line}");
+        assert!(summary(&[0; 14], 5.0).contains("0 ranges (0.0 a call)"));
     }
 
     #[test]

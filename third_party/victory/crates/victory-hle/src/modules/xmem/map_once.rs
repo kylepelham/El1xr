@@ -81,14 +81,27 @@ fn map_held<L>(
         let _held = lock(&ranges);
         let _joined = tell_joined::begin();
         let _once = Hold::begin();
-        ops.iter().fold(true, |ok, op| {
-            let done = if op.constant {
+        let join = super::map_join::on();
+        let mut ok = true;
+        let mut i = 0;
+        while i < ops.len() {
+            let n = if join { super::map_join::run_len(&ops[i..]) } else { 1 };
+            if n > 1
+                && let Some((done, joined)) = super::map_join::map(physical, &ops[i..i + n])
+            {
+                ok &= done;
+                i += joined;
+                continue;
+            }
+            let op = &ops[i];
+            ok &= if op.constant {
                 super::alias_constant_in(physical, op.to, op.from, op.len)
             } else {
                 super::alias_in(physical, op.to, op.from, op.len)
             };
-            ok & done
-        })
+            i += 1;
+        }
+        ok
     };
     for (at, len) in WRITES.with(|w| std::mem::take(&mut *w.borrow_mut())) {
         victory_gpu::kernel_will_write(at, len);

@@ -47,6 +47,8 @@ mod own_search;
 pub use alias_later::map_aliases_later;
 /// (trustno1 #3850) `VICTORY_MAP_ONCE=1`: a page-mapping copy's ranges mapped under locks taken once.
 mod map_once;
+/// (mapfast, #500) `VICTORY_MAP_JOIN=1`: a copy's ranges that follow on at the destination mapped as one.
+mod map_join;
 pub use map_once::map_aliases_once;
 mod probe;
 mod refused;
