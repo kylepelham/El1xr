@@ -181,6 +181,90 @@ impl State {
         out.join("; ")
     }
 
+    /// The composite's buffer views of title memory (its per-view constants and view record) as
+    /// the GPU reads them: their host copies' bytes copied into a read-back buffer at this place
+    /// in the list, logged once the list has run beside what the CPU held at record time.
+    fn mirror_watch_gpu_bytes(&self, list: &HostList, compute: bool) {
+        use crate::descriptor::View;
+        use victory_shader::{ResourceType, RootType};
+        const SLOT: u64 = 2048;
+        const SLOTS: usize = 4;
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            return;
+        };
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let roots = self.roots_ref(compute);
+        let mut reads: Vec<(u32, u64, u64)> = Vec::new();
+        for stage in p.stages.iter().filter(|s| compute || s.shader.stage != "vertex") {
+            for u in &stage.translated().used {
+                if u.kind != ResourceType::Srv || u.root != RootType::Table || reads.len() == SLOTS {
+                    continue;
+                }
+                let Some(&Root::Table(table)) = roots.get(usize::from(u.slot)) else {
+                    continue;
+                };
+                if let Some(View::Placed(false, res, view)) =
+                    crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)
+                {
+                    let (w, h, _, _) = crate::resource::find_facts::words_brief(&res);
+                    let m = u64::from(view[10]) | u64::from(view[11]) << 32;
+                    if h <= 1 && (64..=SLOT).contains(&w) && m != 0 {
+                        reads.push((u.lower_bound, m, w));
+                    }
+                }
+            }
+        }
+        if reads.is_empty() {
+            return;
+        }
+        let Some(back) = host.read_back_buffer(SLOT * SLOTS as u64) else {
+            return;
+        };
+        let mut landed: Vec<(u32, u64, u64, u64, Vec<u8>)> = Vec::new();
+        for (i, &(reg, m, len)) in reads.iter().enumerate() {
+            let Some(copy) = crate::shadow::find_existing(m, len) else {
+                tracing::info!(register = reg, address = format_args!("{m:#x}"), "mirror watch gpu bytes: no host copy");
+                continue;
+            };
+            // SAFETY: an open list; the host copy and our read-back buffer are live buffers the
+            // list keeps (the read-back buffer by the closure below).
+            unsafe {
+                list.list
+                    .CopyBufferRegion(&back, i as u64 * SLOT, &copy.buffer, copy.offset(m), len);
+            }
+            let cpu = crate::modmenu::vehicle::live_read(m as usize, len as usize).unwrap_or_default();
+            landed.push((reg, m, len, i as u64 * SLOT, cpu));
+        }
+        let frame = crate::frame::current();
+        list.defer_after(move || {
+            let mut data = std::ptr::null_mut();
+            // SAFETY: our read-back buffer, after the list that wrote it has run.
+            let bytes = unsafe {
+                if back.Map(0, None, Some(&mut data)).is_err() || data.is_null() {
+                    return;
+                }
+                let b = std::slice::from_raw_parts(data.cast::<u8>(), (SLOT * SLOTS as u64) as usize)
+                    .to_vec();
+                back.Unmap(0, None);
+                b
+            };
+            for (reg, m, len, at, cpu) in &landed {
+                let gpu = &bytes[*at as usize..(*at + *len) as usize];
+                tracing::info!(
+                    frame,
+                    register = reg,
+                    address = format_args!("{m:#x}"),
+                    same = cpu.as_slice() == gpu,
+                    differ = %crate::mirror_watch::differing_words(cpu, gpu),
+                    gpu = %crate::mirror_watch::floats_of(gpu),
+                    "mirror watch gpu bytes"
+                );
+            }
+        });
+    }
+
     /// (`VICTORY_MIRROR_WATCH_ADDRS`) Notes the watched resources the bound pipeline writes
     /// (targets, depth, UAVs) or reads (table SRVs).
     fn mirror_watch_users(&self) {
@@ -256,7 +340,7 @@ impl State {
 
     /// After a draw, mesh dispatch, indirect call or dispatch (`how`) that ran (`ran`) or was
     /// dropped: noted if its pipeline is a mirror pass's.
-    pub(super) fn mirror_watch(&self, ran: bool, how: &str) {
+    pub(super) fn mirror_watch(&self, list: &HostList, ran: bool, how: &str) {
         if ran && !crate::mirror_watch::addresses().is_empty() {
             self.mirror_watch_users();
         }
@@ -266,6 +350,9 @@ impl State {
         let Some((kind, compute)) = self.mirror_watch_kind() else {
             return;
         };
+        if ran && kind == "composite" && crate::mirror_watch::gpu_bytes_due(crate::frame::current()) {
+            self.mirror_watch_gpu_bytes(list, compute);
+        }
         let why = crate::drop_why::why_now();
         crate::mirror_watch::note(crate::frame::current(), kind, ran, why, || {
             let bound = if compute {
