@@ -698,8 +698,8 @@ pub(crate) mod mesh_one;
 /// on the card running every group of the record, which the RTX 5090 does
 /// (`split_raw_tests`); D3D12 leaves it undefined. No bound on the record's groups either.
 pub(crate) fn split_raw() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SPLIT_RAW").is_some_and(|v| v == "1"))
+    static ON: victory_core::settings::Live = victory_core::settings::Live::flag("VICTORY_SPLIT_RAW");
+    ON.get_bool()
 }
 
 /// Since the last frame line: dispatches run in one piece by [`split_raw`].
@@ -1153,7 +1153,7 @@ void main() {
                 }
                 debug_layer_tests::enable();
                 let mut device: Option<ID3D12Device> = None;
-                D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
+                crate::no_card::D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
                 let device = device?;
                 let debug = debug_layer_tests::messages(&device);
                 let queue: ID3D12CommandQueue = device
@@ -2787,7 +2787,7 @@ void work() {
             // views are made in heaps that live as long as the rig.
             unsafe {
                 let mut device: Option<ID3D12Device> = None;
-                D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
+                crate::no_card::D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
                 let device = device?;
                 let desc = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
                     .and_then(|factory| {

@@ -127,13 +127,54 @@ fn last_error() -> HRESULT {
     (0x8007_0000 | (code & 0xffff)) as i32
 }
 
-// shortcut: screenshots fail as if capture were unavailable. Taking one needs
-// a hook in the GPU side: the last presented frame read back as BGRA8 (size,
-// row pitch, bytes) on request, e.g. `victory_gpu::last_frame() ->
-// Option<Frame>`, copied from the back buffer after `PresentX`.
-extern "system" fn take_screenshot(_: This, _user: *const c_void, _result: *mut c_void) -> HRESULT {
+/// `XAppCaptureTakeScreenshot`. Fails as if capture were unavailable (the
+/// title's Photo Studio then says it could not save), unless
+/// `VICTORY_PHOTO_SAVE=1` (photomode #502): then the next presented frame goes
+/// to Pictures\GTA VI ([`super::photo`]) and the call succeeds, with a local
+/// id and the SDR format flag in the result.
+// shortcut: no screenshot stream (`XAppCaptureOpenScreenshotStream`) serves
+// the id.
+extern "system" fn take_screenshot(_: This, _user: *const c_void, result: *mut c_void) -> HRESULT {
+    #[cfg(windows)]
+    if super::photo::enabled() {
+        let Some(path) = super::photo::screenshot_path() else {
+            tracing::warn!("photo save: screenshot not taken: no Pictures folder");
+            return NOT_SUPPORTED;
+        };
+        tracing::info!(path = %path.display(), "photo save: console screenshot asked");
+        victory_gpu::request_photo(path);
+        if !result.is_null() {
+            // SAFETY: the title passes its `XAppCaptureTakeScreenshotResult`.
+            unsafe { fill_screenshot_result(result.cast()) };
+        }
+        return super::xgameruntime::S_OK;
+    }
+    let _ = result;
     tracing::info!("screenshot not taken");
     NOT_SUPPORTED
+}
+
+/// The local id of every screenshot taken with `VICTORY_PHOTO_SAVE=1`.
+const SCREENSHOT_ID: &[u8] = b"el1xr-photo\0";
+/// `XAppCaptureTakeScreenshotResult`: the id's char array
+/// (`APPCAPTURE_MAX_LOCALID_LENGTH`), then `availableScreenshotFormats` on the
+/// next 4-byte boundary. Layout and flag from NitricAcidDev/VIctory-Omega-Fork
+/// (`scripts/nvidia-photo-capture.patch`, Gooseman), tested in this title's
+/// Photo Studio.
+const LOCAL_ID_BYTES: usize = 250;
+/// `XAppCaptureScreenshotFormatFlag::SDR`.
+const SDR: u32 = 1;
+
+/// Writes [`SCREENSHOT_ID`] and the SDR flag into a screenshot result.
+///
+/// # Safety
+/// `result` points at a screenshot result the title owns.
+pub(crate) unsafe fn fill_screenshot_result(result: *mut u8) {
+    // SAFETY: both writes lie inside the result, as the caller promises.
+    unsafe {
+        result.copy_from_nonoverlapping(SCREENSHOT_ID.as_ptr(), SCREENSHOT_ID.len());
+        result.add(LOCAL_ID_BYTES.next_multiple_of(4)).cast::<u32>().write_unaligned(SDR);
+    }
 }
 
 static HDR_VTABLE: Methods<5> = Methods([

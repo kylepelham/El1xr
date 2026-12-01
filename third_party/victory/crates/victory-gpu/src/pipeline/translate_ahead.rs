@@ -161,6 +161,7 @@ fn run() {
         if shader.translated.get().is_some() {
             continue;
         }
+        crate::other_die::place("victory-translate-ahead");
         let began = std::time::Instant::now();
         let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             shader.translated();

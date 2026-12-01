@@ -33,6 +33,8 @@ pub mod media;
 #[cfg(windows)]
 pub mod net;
 #[cfg(windows)]
+pub mod photo;
+#[cfg(windows)]
 pub mod placement;
 pub mod speech;
 pub mod storage;

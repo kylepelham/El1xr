@@ -25,6 +25,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use super::Shader;
 use super::host::GraphicsState;
 
+#[path = "recipe_ahead.rs"]
+pub(super) mod ahead;
+
 /// The recipes' file, beside the library's.
 pub(crate) const FILE: &str = "pipeline-recipes.bin";
 const MAGIC: &[u8; 8] = b"VPRECIP1";

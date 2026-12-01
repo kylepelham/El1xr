@@ -211,6 +211,40 @@ fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
 /// modules take this lock too.
 pub(super) static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// How long [`host_waiting`] asks for a device that is there.
+const DEVICE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// [`Host::new`], asked again for up to [`DEVICE_WAIT`] when it fails for
+/// another reason than a missing or too old device: a card that another
+/// process holds or that is being reset can refuse a device for a while.
+/// Once one wait has run out, later calls in the process ask only once.
+fn host_waiting(label: &str, warp: bool) -> Result<Host, String> {
+    static GAVE_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let start = std::time::Instant::now();
+    let mut said = false;
+    loop {
+        match Host::new(warp) {
+            Err(e)
+                if !e.starts_with("the default device is the software adapter")
+                    && !e.starts_with("the device supports SM")
+                    && e != super::host::NO_CARD
+                    && !GAVE_UP.load(std::sync::atomic::Ordering::Relaxed) =>
+            {
+                if start.elapsed() >= DEVICE_WAIT {
+                    GAVE_UP.store(true, std::sync::atomic::Ordering::Relaxed);
+                    return Err(format!("{e}, still after {DEVICE_WAIT:?}"));
+                }
+                if !said {
+                    eprintln!("{label}: no device yet ({e}); asking again");
+                    said = true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+            made => return made,
+        }
+    }
+}
+
 /// Runs `shader` on every available SM 6.6 host (hardware GPU and WARP) for
 /// each 4-dword input set and invokes `check(backend, case_index, inputs, result_dword)`.
 fn run_cases(
@@ -230,9 +264,12 @@ fn run_cases_on(
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let mut ran = 0;
     for &(label, warp) in devices {
-        let Ok(host) = Host::new(warp) else {
-            eprintln!("no SM 6.6 {label} device; skipped");
-            continue;
+        let host = match host_waiting(label, warp) {
+            Ok(host) => host,
+            Err(e) => {
+                eprintln!("no SM 6.6 {label} device ({e}); skipped");
+                continue;
+            }
         };
         let (root, pso) = host
             .compute_pipeline(shader)
@@ -2658,6 +2695,34 @@ fn lds_out_of_bounds_reads_zero_and_drops_writes_and_atomics() {
     );
 }
 
+/// `VICTORY_LDS_BOUNDS_EXEMPT`: a named program's shared memory runs on past its header (512
+/// bytes here) up to `face_lds::EXEMPT_DWORDS`: a write there is read back; past that a read
+/// still gives 0.
+#[test]
+fn an_exempt_program_keeps_shared_memory_past_its_header() {
+    let ds = |op: u32, addr: u32, data0: u32, vdst: u32| -> [u32; 2] {
+        [0xD800_0000 | (op << 18), (vdst << 24) | (data0 << 8) | addr]
+    };
+    let mut body = Vec::new();
+    body.extend_from_slice(&ds(0x0D, 1, 2, 0)); // ds_write_b32 v1, v2
+    body.extend_from_slice(&ds(0x36, 1, 0, 0)); // ds_read_b32 v0, v1
+    let shader = super::face_lds::with_here_for_test(|| build_cs(&body, 64, 512));
+    let end = super::face_lds::EXEMPT_DWORDS * 4;
+    run_cases(
+        &shader,
+        &[
+            [4, 0x1234_5678, 0, 0],
+            [512, 0xDEAD_BEEF, 0, 0],
+            [end - 4, 0x0BAD_F00D, 0, 0],
+            [end, 0xDEAD_BEEF, 0, 0],
+        ],
+        |backend, i, _, got| {
+            let want = [0x1234_5678, 0xDEAD_BEEF, 0x0BAD_F00D, 0][i];
+            assert_eq!(got, want, "{backend}: exempt LDS case {i} = {got:#x}, want {want:#x}");
+        },
+    );
+}
+
 /// A 32-bit literal in a signed 64-bit operand is sign-extended (an
 /// unsigned one's is zero-extended): -100 compared with `v[1:2]`, and
 /// shifted by `s_ashr_i64`.
@@ -3525,7 +3590,21 @@ fn selects_read_by_an_arm_of_their_condition_store_the_same() {
     run_cases(&off, &cases, |backend, i, _, got| {
         want.insert((backend.to_string(), i), got);
     });
+    // A backend that gave no device to one of the two runs has nothing to compare.
+    let mut on_ran = std::collections::BTreeSet::new();
     run_cases(&on, &cases, |backend, i, c, got| {
+        on_ran.insert(backend.to_string());
+        if !want.contains_key(&(backend.to_string(), 0)) {
+            return;
+        }
         assert_eq!(Some(&got), want.get(&(backend.to_string(), i)), "{backend}: case {c:08x?}");
     });
+    let off_ran: std::collections::BTreeSet<String> = want.into_keys().map(|(b, _)| b).collect();
+    for backend in off_ran.symmetric_difference(&on_ran) {
+        eprintln!("{backend}: no device for one of the two runs; not compared");
+    }
+    assert!(
+        off_ran.intersection(&on_ran).next().is_some(),
+        "no backend ran both with and without the pass"
+    );
 }
