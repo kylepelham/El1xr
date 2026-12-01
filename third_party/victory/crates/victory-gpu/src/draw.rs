@@ -6103,7 +6103,7 @@ impl State {
                 unsafe { crate::table_miss::made(seen, self.fresh_tables.contains_key(&key), table, n) };
             }
             // (`VICTORY_TABLE_KEEP_FRAMES`) Slots of its own, for a table kept across frames.
-            let own = crate::table_cross::alloc_own(&mut self.cross, std::ptr::from_ref(heap) as usize, host, n, group.has_uav);
+            let own = crate::table_cross::alloc_own(&mut self.cross, std::ptr::from_ref(heap) as usize, host, n, group.has_uav, &cross_key);
             let Some(first) = own.or_else(|| self.alloc_dynamic(std::ptr::from_ref(heap) as usize, host, n))
             else {
                 // No room: the draw must not run with the title's own
