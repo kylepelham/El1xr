@@ -114,7 +114,7 @@ STREAM_IDLE_MBS = 15.0
 STREAM_DROP = 0.5
 STREAM_QUIET_WINDOWS = 2
 # With VICTORY_DSTORAGE_LINE_S=1 (a line a second) the quiet run must also cover this long; 5 s lines cover it in one.
-STREAM_QUIET_S = 4.0
+STREAM_QUIET_S = 3.0
 STREAM_PEAK_S = 5.0
 STREAM_MIN_S = 5.0
 # Some spots stream 25-100 MB/s for good (no quiet window ever: 41 of 372 settles of 2026-11-29/30 waited the whole
@@ -656,9 +656,10 @@ class Trainer:
 class Streaming:
     """Streaming has stopped once DirectStorage reads fell to at most max(STREAM_IDLE_MBS, STREAM_DROP x the peak
     since `started`) for STREAM_QUIET_WINDOWS windows and STREAM_QUIET_S in a row, STREAM_MIN_S or more after
-    `started` (`how` quiet), or held level after the peak (`flat`) from STREAM_FLAT_FROM_S on. The peak is what the
-    last STREAM_PEAK_S of windows read per second and a shorter window's quiet bar is cut in proportion, so a line
-    every second (VICTORY_DSTORAGE_LINE_S=1) is judged as the 5 s lines are, only sooner."""
+    `started` (`how` quiet), or held level after the peak (`flat`) from STREAM_FLAT_FROM_S on. Lines shorter than
+    STREAM_PEAK_S (VICTORY_DSTORAGE_LINE_S=1) are judged by the mean of the last STREAM_PEAK_S of them, as one 5 s
+    line would be, only every second. (r11 compared each 1 s line with a tenth of the peak: the steady 20-50 MB/s
+    between bursts was never quiet, and 44 settles of 2026-11-30/12-01 ran to the flat rule, median 26.6 s.)"""
 
     started: float
     peak: float = 0.0
@@ -678,11 +679,10 @@ class Streaming:
         w = DSTORAGE_SECS_RE.search(line)
         self.mbs.append(v)
         self.secs.append(float(w.group(1)) if w else STREAM_PEAK_S)
-        level = self.level()
-        if level > self.peak:
-            self.peak, self.peak_i = level, len(self.mbs) - 1
-        # A 5 s line averages the tail of a burst with what follows; a shorter one must fall further.
-        quiet = v <= max(STREAM_IDLE_MBS, STREAM_DROP * self.peak * min(1.0, self.secs[-1] / STREAM_PEAK_S))
+        level, full = self.level()
+        if full > self.peak:
+            self.peak, self.peak_i = full, len(self.mbs) - 1
+        quiet = level <= max(STREAM_IDLE_MBS, STREAM_DROP * self.peak)
         self.quiet = self.quiet + 1 if quiet else 0
         self.quiet_s = self.quiet_s + self.secs[-1] if quiet else 0.0
         if elapsed - self.started < STREAM_MIN_S:
@@ -703,10 +703,13 @@ class Streaming:
                 break
         return out[::-1]
 
-    def level(self) -> float:
-        """What the newest STREAM_PEAK_S of windows read, per second of STREAM_PEAK_S (a 5 s line's figure)."""
+    def level(self) -> tuple[float, float]:
+        """MB/s over the newest STREAM_PEAK_S of windows (a 5 s line's figure), and the same per second of the whole
+        STREAM_PEAK_S, for the peak: one early 1 s line does not count as a 5 s burst."""
         idx = self.span(STREAM_PEAK_S)
-        return sum(self.mbs[i] * self.secs[i] for i in idx) / max(sum(self.secs[i] for i in idx), STREAM_PEAK_S)
+        read = sum(self.mbs[i] * self.secs[i] for i in idx)
+        covered = sum(self.secs[i] for i in idx)
+        return read / max(covered, 1e-9), read / max(covered, STREAM_PEAK_S)
 
     def flat(self) -> bool:
         """The windows after the peak over the last STREAM_FLAT_S held level: the later half's mean within
