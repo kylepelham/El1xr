@@ -52,6 +52,7 @@ pub mod jump;
 pub mod model;
 pub mod names;
 pub mod natives;
+pub mod pc_context;
 pub mod ped;
 pub mod pedspawn;
 pub mod pins;
@@ -332,6 +333,7 @@ pub fn game_tick() {
     pedspawn::tick_read(TICKS.load(Relaxed), table.base);
     script::tick(&mut native);
     spot::tick(&mut native);
+    pc_context::tick(&mut native);
     ped::tick(&mut native);
     clock::tick(&mut native);
     god::hold(TICKS.load(Relaxed), stats::god_on(), &mut native);

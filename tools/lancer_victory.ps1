@@ -113,6 +113,12 @@
   Optional. Prints every VICTORY_* variable the game would get, one NAME=value line each, sorted by name, then stops:
   no build, no warm, no game. The El1xr launcher app and its tests read the launcher's choices this way.
 
+.PARAMETER KillOld
+  Optional. Ends a victory.exe still running (a game left over from a crash holds its memory) instead of stopping.
+
+.PARAMETER IgnoreMemory
+  Optional. Starts the game even with less free memory (RAM + page file) than it needs (about 30 GB).
+
 .PARAMETER TitleArgs
   Optional. Arguments forwarded to the title executable after `--` (e.g. -TitleArgs @('-skipToIIS')).
 
@@ -178,6 +184,8 @@ param(
     [string]$DataDir,
     [string]$VictoryExe,
     [switch]$PrintEnv,
+    [switch]$KillOld,
+    [switch]$IgnoreMemory,
     [string[]]$TitleArgs = @(),
     [hashtable]$Override = @{}
 )
@@ -195,6 +203,38 @@ if (-not $VictoryExe -and -not (Test-Path -LiteralPath $manifest)) {
 $gameExe = Join-Path $GameDir 'game_scarlett_master.exe'
 if (-not (Test-Path -LiteralPath $gameExe)) {
     throw "game_scarlett_master.exe not found in '$GameDir'."
+}
+
+# (lowmem #463) Pre-start guard. A game left over from a crash keeps its memory (Joe, 2026-11-30: 33 GB held by
+# something else at start, commit spent 77 s in) and locks victory.exe for the build. EL1XR_TEST_* stand in for the PC
+# in tests: EL1XR_TEST_RUNNING ('none' or pids, comma separated), EL1XR_TEST_FREE_COMMIT_MB, EL1XR_TEST_TOP
+# ('name=MB;...'). EL1XR_GUARD = 'off' skips it (dev.py and gpud, which run one game at a time themselves).
+$exitOldGame = 20
+$exitLowMemory = 21
+$guardOn = $env:EL1XR_GUARD -ne 'off'
+function Get-OldGames {
+    if ($null -ne $env:EL1XR_TEST_RUNNING) {
+        if ($env:EL1XR_TEST_RUNNING -eq 'none') { return @() }
+        return @($env:EL1XR_TEST_RUNNING -split ',' | ForEach-Object { [pscustomobject]@{ Id = [int]$_; PrivateMemorySize64 = 0 } })
+    }
+    return @(Get-Process -Name 'victory' -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne $PID })
+}
+if ($guardOn -and -not $PrintEnv) {
+    $oldGames = @(Get-OldGames)
+    if ($oldGames.Count -gt 0) {
+        $held = [math]::Round((($oldGames | Measure-Object -Property PrivateMemorySize64 -Sum).Sum) / 1GB, 1)
+        $pids = ($oldGames | ForEach-Object { $_.Id }) -join ', '
+        if (-not $KillOld) {
+            Write-Host "victory.exe is still running (pid $pids, $held GB): a game left over from an earlier run holds its memory."
+            Write-Host "Close it in Task Manager, or start again with -KillOld to end it."
+            exit $exitOldGame
+        }
+        if ($null -eq $env:EL1XR_TEST_RUNNING) {
+            $oldGames | Stop-Process -Force -ErrorAction SilentlyContinue
+            $oldGames | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue
+        }
+        Write-Host "Ended the victory.exe left running (pid $pids, $held GB)."
+    }
 }
 
 # VIctory is its own Cargo workspace: its target folder is third_party\victory\target
@@ -516,6 +556,8 @@ if (-not $NoTunedSettings) {
         VICTORY_KEEP_PER_LIST            = '1'         # base.env KEEP (ABAB in STATE 2026-11-30)
         VICTORY_HOT_SWITCHES             = '1'         # hotswap #457: 30 restart switches follow the menu live; base.env since train 872618f9, every gpud request ran with it
         VICTORY_HOT_SHADERS              = '1'         # hotswap #457: five translator switches live, pipelines swap at a draw; base.env since train 872618f9
+        VICTORY_PC_CONTROLS              = '1'         # pcinput #438: keyboard and mouse play (walk, drive, enter/exit), proven in game 2026-11-30
+        VICTORY_PC_MENU_GUARD            = '1'         # pcinput #438: keys held as a menu closes do not reach the game
         VICTORY_DROP_SPLIT               = '1'         # dropdraws #489: log only, ray work left out on purpose counted apart from real drops; base.env since train 870a8986
         VICTORY_CLOSE_DROP               = '1'         # heapcap #492: a host list that will not close is left out instead of ending the run (ABAB 181757674: fps same, picture clean)
         VICTORY_ASK_OUTSIDE              = '1'         # watchcut #448: write-watch asking's kernel calls outside the journal lock (ABAB 145233779: fps same, p99 86 -> 75 ms)
@@ -528,6 +570,46 @@ if (-not $NoTunedSettings) {
     foreach ($name in $tuned.Keys) {
         Set-Item -Path "Env:$name" -Value $tuned[$name]
     }
+}
+# (lowmem #463) Low-memory profile: on a PC with under 48 GB of RAM or a commit limit (RAM + page file) under 96 GB,
+# the pools and caches that hold the PC's commit are kept small, so the run does not end when commit runs out (Joe's
+# 31 GB PC: 32 GB private, commit spent 2-3 min in). VICTORY_LOW_MEMORY = '1' forces it on, '0' off; unset: detected.
+# Before the settings file and -Override, so both still win over each of its values.
+$lowMemoryRamMb = 0
+$lowMemoryCommitMb = 0
+if ($env:VICTORY_LOW_MEMORY -ne '0' -and $env:VICTORY_LOW_MEMORY -ne '1') {
+    $os = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue
+    if ($os) {
+        $lowMemoryRamMb = [math]::Floor($os.TotalVisibleMemorySize / 1024)
+        $lowMemoryCommitMb = [math]::Floor($os.TotalVirtualMemorySize / 1024)
+    }
+    if ($env:EL1XR_TEST_RAM_MB) { $lowMemoryRamMb = [int64]$env:EL1XR_TEST_RAM_MB }
+    if ($env:EL1XR_TEST_COMMIT_MB) { $lowMemoryCommitMb = [int64]$env:EL1XR_TEST_COMMIT_MB }
+}
+$lowMemoryWhy = if ($env:VICTORY_LOW_MEMORY -eq '1') {
+    'forced on (VICTORY_LOW_MEMORY=1)'
+} elseif ($env:VICTORY_LOW_MEMORY -eq '0') {
+    ''
+} elseif ($lowMemoryRamMb -gt 0 -and $lowMemoryRamMb -lt 49152) {
+    "RAM $lowMemoryRamMb MB is under 48 GB (commit limit $lowMemoryCommitMb MB)"
+} elseif ($lowMemoryCommitMb -gt 0 -and $lowMemoryCommitMb -lt 98304) {
+    "commit limit $lowMemoryCommitMb MB (RAM + page file) is under 96 GB (RAM $lowMemoryRamMb MB)"
+} else {
+    ''
+}
+if ($lowMemoryWhy) {
+    # Kept to what measured safe (r29 5090 pair: the wider set cost fps and saved nothing; idle evict let nothing go).
+    $lowMemory = [ordered]@{
+        VICTORY_LIBRARY_CAP_MB        = '1024'      # pipeline library and its save buffer bounded; above Joe's 698 MB so starts stay warm
+        VICTORY_POOL_SLACK_MB         = '8192'      # under 8 GB free commit every pool keeps 1 empty 64 MB block (Joe: 12 kept, 768 MB)
+        VICTORY_REFUSAL_RELIEF        = '1'         # pools give empty blocks back on a refusal
+        VICTORY_WINDOW_OVERFLOW_FLOOR_MB = '4096'   # under 4 GB free commit window copies wait for the upload pool, no 1 MB slabs (loads)
+    }
+    foreach ($name in $lowMemory.Keys) {
+        Set-Item -Path "Env:$name" -Value $lowMemory[$name]
+    }
+    $env:VICTORY_LOW_MEMORY_PROFILE = $lowMemoryWhy
+    Write-Host "Low-memory profile on: $lowMemoryWhy. VICTORY_LOW_MEMORY=0 turns it off."
 }
 if ($Quality) {
     # Picture first: windows and buffers are read fresh each frame instead of kept as card copies (0 = no windows),
@@ -706,6 +788,31 @@ if ($Precompile) {
 
 if ($NoGame) {
     exit 0
+}
+
+# (lowmem #463) Memory check before the game: the page file, and the commit free now.
+$pageFileAdviceMb = 73728
+$gameNeedsMb = 30720
+$os = if ($guardOn -and $null -eq $env:EL1XR_TEST_FREE_COMMIT_MB) { Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue }
+$commitLimitMb = if ($env:EL1XR_TEST_COMMIT_MB) { [int64]$env:EL1XR_TEST_COMMIT_MB } elseif ($os) { [int64][math]::Floor($os.TotalVirtualMemorySize / 1024) } else { 0 }
+$commitFreeMb = if ($env:EL1XR_TEST_FREE_COMMIT_MB) { [int64]$env:EL1XR_TEST_FREE_COMMIT_MB } elseif ($os) { [int64][math]::Floor($os.FreeVirtualMemory / 1024) } else { 0 }
+if ($guardOn -and $commitLimitMb -gt 0 -and $commitLimitMb -lt $pageFileAdviceMb) {
+    Write-Host "Memory: RAM + page file is $([math]::Round($commitLimitMb / 1024)) GB; the game needs about 72 GB. Set a fixed page file:"
+    Write-Host "  Win+R, SystemPropertiesAdvanced, Performance Settings, Advanced, Virtual memory, Change."
+    Write-Host "  Untick 'Automatically manage', pick a drive with 60 GB free, Custom size: Initial 49152, Maximum 49152, Set, OK. Restart the PC."
+}
+if ($guardOn -and $commitFreeMb -gt 0 -and $commitFreeMb -lt $gameNeedsMb -and -not $IgnoreMemory) {
+    Write-Host "Not enough free memory: $([math]::Round($commitFreeMb / 1024, 1)) GB free (RAM + page file), the game needs about 30 GB."
+    Write-Host "Programs holding the most:"
+    $top = if ($null -ne $env:EL1XR_TEST_TOP) {
+        @($env:EL1XR_TEST_TOP -split ';' | ForEach-Object { $n, $mb = $_ -split '='; [pscustomobject]@{ Name = $n; Mb = [int64]$mb } })
+    } else {
+        @(Get-Process | Sort-Object PrivateMemorySize64 -Descending | Select-Object -First 5 |
+            ForEach-Object { [pscustomobject]@{ Name = $_.ProcessName; Mb = [int64]($_.PrivateMemorySize64 / 1MB) } })
+    }
+    foreach ($p in $top) { Write-Host ("  {0,-28} {1,6:N1} GB" -f $p.Name, ($p.Mb / 1024)) }
+    Write-Host "Close some of them (or restart the PC), or start again with -IgnoreMemory to play anyway."
+    exit $exitLowMemory
 }
 
 $prevErrorAction = $ErrorActionPreference
